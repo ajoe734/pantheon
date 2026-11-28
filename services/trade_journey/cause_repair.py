@@ -203,6 +203,7 @@ class RepairRunReport:
     recoverable_refusals: int = 0
     health_only_evaluations: int = 0
     proven_variances: int = 0
+    quantity_adjustments: int = 0
     irrecoverable_records: int = 0
     needs_update_rows: int = 0
     already_repaired_rows: int = 0
@@ -234,6 +235,7 @@ class RepairRunReport:
                 "health_only_evaluations": self.health_only_evaluations,
                 "proven_variances": self.proven_variances,
                 "irrecoverable_records": self.irrecoverable_records,
+                "quantity_adjustments": self.quantity_adjustments,
             },
             "needs_update_rows": self.needs_update_rows,
             "already_repaired_rows": self.already_repaired_rows,
@@ -371,6 +373,23 @@ def _verify_scoped_telemetry(
     if ev_tenant != tenant_id or ev_env != environment or ev_journey != journey_id:
         return None
     return payload
+
+
+_QUANTITY_ADJUSTMENT_FIELDS = (
+    "resized_at_submission", "resize_reason", "original_quantity", "resized_quantity",
+)
+
+
+def _quantity_adjustment_fields(payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    if payload is None:
+        return {}
+    metadata = payload.get("metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    fields = {
+        key: payload.get(key) if payload.get(key) is not None else metadata.get(key)
+        for key in _QUANTITY_ADJUSTMENT_FIELDS
+    }
+    return {key: value for key, value in fields.items() if value is not None} if fields["resized_at_submission"] is True else {}
 
 
 def _derive_order_refusal_repair(
@@ -1993,8 +2012,14 @@ class InMemoryCauseRepairBackend:
             for row in self.stages.values()
             if row.tenant_id == tenant_id
             and row.environment == environment
-            and row.stage_status == "failed"
-            and row.stage_name in {"order_submission", "reconciliation"}
+            and (
+                (row.stage_status == "failed" and row.stage_name in {"order_submission", "reconciliation"})
+                or _quantity_adjustment_fields(_verify_scoped_telemetry(
+                    self.telemetry_events.get(row.source_event_id),
+                    tenant_id=tenant_id, environment=environment,
+                    journey_id=row.journey_id, expected_event_id=row.source_event_id,
+                ))
+            )
             and (allowed_journeys is None or row.journey_id in allowed_journeys)
             and (after_key is None or row.cursor_key > after_key)
         ]
@@ -2275,8 +2300,10 @@ class PostgresCauseRepairBackend:
         clauses = [
             "js.tenant_id = %s",
             "js.environment = %s",
-            "js.stage_status = 'failed'",
-            "js.stage_name IN ('order_submission', 'reconciliation')",
+            "((js.stage_status = 'failed' AND js.stage_name IN ('order_submission', 'reconciliation')) "
+            f'OR EXISTS (SELECT 1 FROM "{self.source_schema}"."{self.source_relation}" te '
+            "WHERE te.event_id = js.source_event_id AND "
+            "COALESCE(te.payload->'resized_at_submission', te.payload->'metadata'->'resized_at_submission') = 'true'::jsonb))",
         ]
         params: list[Any] = [tenant_id, environment]
         if journey_ids:
@@ -2953,7 +2980,16 @@ def run_cause_repair(
                 journey_id=r.journey_id,
                 expected_event_id=r.source_event_id,
             )
-            if r.stage_name == "order_submission":
+            resize_fields = _quantity_adjustment_fields(src_pay)
+            if not (r.stage_status == "failed" and r.stage_name in {"order_submission", "reconciliation"}):
+                updated = {**r.contract_fields, **resize_fields}
+                decision = StageRepairDecision(
+                    row=r, classification="quantity_adjustments",
+                    repaired_contract_fields=updated,
+                    needs_update=updated != r.contract_fields,
+                    reason_code=str(resize_fields.get("resize_reason") or "reason_not_recorded"),
+                )
+            elif r.stage_name == "order_submission":
                 decision = _derive_order_refusal_repair(r, source_payload=src_pay)
             else:
                 src_meta = (
@@ -3059,7 +3095,16 @@ def run_cause_repair(
                     broker_orders=broker_orders,
                 )
 
-            if decision.classification == "recoverable_refusals":
+            if resize_fields:
+                updated = {**decision.repaired_contract_fields, **resize_fields}
+                decision = StageRepairDecision(
+                    row=r, classification=decision.classification,
+                    repaired_contract_fields=updated, needs_update=updated != r.contract_fields,
+                    reason_code=decision.reason_code, summary_note=decision.summary_note,
+                )
+            if decision.classification == "quantity_adjustments":
+                report.quantity_adjustments += 1
+            elif decision.classification == "recoverable_refusals":
                 report.recoverable_refusals += 1
             elif decision.classification == "health_only_evaluations":
                 report.health_only_evaluations += 1

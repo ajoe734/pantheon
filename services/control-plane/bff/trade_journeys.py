@@ -972,6 +972,26 @@ def _order_quantities(timeline: Sequence[Mapping[str, Any]], summary_quantity: A
     return requested, filled
 
 
+def _quantity_adjustment(
+    timeline: Sequence[Mapping[str, Any]], requested: Any, filled: Optional[float], status: Any,
+) -> Optional[Dict[str, Any]]:
+    for event in timeline:
+        if event.get("resized_at_submission") is True:
+            return {
+                "requested_quantity": _float_or_none(event.get("original_quantity")),
+                "adjusted_quantity": _float_or_none(event.get("resized_quantity")),
+                "reason_code": str(event.get("resize_reason") or "").strip() or _REASON_NOT_RECORDED,
+            }
+    requested_number = _float_or_none(requested)
+    if status in {"completed", "completed_with_variance"} and requested_number is not None and filled is not None and filled < requested_number:
+        return {
+            "requested_quantity": requested_number,
+            "adjusted_quantity": filled,
+            "reason_code": _REASON_NOT_RECORDED,
+        }
+    return None
+
+
 def _rejection_evidence(event: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     if not isinstance(event, Mapping):
         return {
@@ -1502,6 +1522,7 @@ def _list_row(
         "severity": _severity(snapshot, diagnostics),
         **summary,
         "filled_quantity": filled_quantity,
+        "quantity_adjustment": _quantity_adjustment(projection.timeline, quantity, filled_quantity, status),
         "persona_name": persona.get("name"),
         "persona_is_probe": bool(persona.get("is_probe", False)),
         "outcome": outcome,

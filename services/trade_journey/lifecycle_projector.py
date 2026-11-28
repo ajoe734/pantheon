@@ -217,6 +217,10 @@ _PASSTHROUGH_FIELDS = (
     "price",
     "reason_detail",
     "expression_reason_code",
+    "resized_at_submission",
+    "resize_reason",
+    "original_quantity",
+    "resized_quantity",
 )
 
 
