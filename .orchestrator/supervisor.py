@@ -10355,10 +10355,9 @@ def _review_exception_capacity_evidence(
 
     Only computed when owner and reviewer share a family; best effort and
     bounded (one health lookup per configured agent, once per reassignment).
-    Every other family gets a concrete reason: the first agent's terminal
-    unavailability, "cannot_take_task" when a task-level gate refused it, or
-    "available:<agent>" when an agent could take the task but the pair was
-    pinned (e.g. incumbent-only recovery).
+    Every other family gets concrete diagnostic reasons. Assignment admission
+    separately requires terminal reasons, so cannot_take_task and available
+    remain diagnostic values rather than grounds for a same-family exception.
     """
 
     owner_family = agent_family(owner)
@@ -10429,7 +10428,9 @@ def other_review_families_terminal(
             if family is None or family == owner_family:
                 continue
             reason = assignment_terminal_unavailability(config, state, agent_id)
-            if reason not in {"configured_zero_capacity", "configured_no_delivery_endpoint"} and not (
+            if reason not in {
+                "configured_zero_capacity", "configured_no_delivery_endpoint"
+            } and not (
                 reason and reason.startswith(("terminal_quota:", "terminal_auth:"))
             ):
                 return False
@@ -10512,7 +10513,10 @@ def _persist_task_reassignment_locked(
         # operator reassignment remains available through governed ai-status.
         return False
     exception = None
-    if agent_family(new_owner) is not None and agent_family(new_owner) == agent_family(new_reviewer):
+    if (
+        agent_family(new_owner) is not None
+        and agent_family(new_owner) == agent_family(new_reviewer)
+    ):
         # Recheck the live snapshot at the canonical mutation boundary. The
         # planner's snapshot may have aged, or a caller may have pinned a pair.
         # This read is lock-free: task_state must not acquire runtime_admission.
