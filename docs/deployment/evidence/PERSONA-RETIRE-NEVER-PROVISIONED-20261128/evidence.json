@@ -2,7 +2,7 @@
   "task_id": "PERSONA-RETIRE-NEVER-PROVISIONED-20261128",
   "root_cause_class": "RC2 / persona-loop: merged retirement command unusable for never-provisioned personas",
   "owner": "Codex",
-  "reviewer": "Antigravity",
+  "reviewer": "Claude2",
   "delivery": {
     "source": "implemented; independent review pending",
     "merged": false,
@@ -13,7 +13,7 @@
     "owner": "Exactly draft -> retired added with governance-plane roles; activation remains persona.admin; draft -> frozen invalid; retired terminal.",
     "evaluator": "Mirrors the single new owner edge; unchanged test_transitions_mirror_persona_owner verifies equality.",
     "bff": "No ledger: authenticated owner read, exact tenant check, then draft/frozen -> retired or research_only -> frozen -> retired through existing AdvanceLifecycle HTTP owner. Every step retains authoritative readback. Provisioned and release paths unchanged.",
-    "shared_error_receipt": "Two necessary supporting files beyond the initial artifact list: command_adapters/base.py adds an optional domain_receipt to ActionUnavailableError; command_executor.py preserves it on failed command receipts. Other errors retain their previous shape."
+    "shared_error_receipt": "Two supporting files added to the canonical artifact contract by Human/Ops on 2026-11-28: command_adapters/base.py adds an optional domain_receipt to ActionUnavailableError; command_executor.py preserves it on failed command receipts. Each supporting file changes by exactly two added lines; other errors retain their previous shape."
   },
   "verification": [
     {
@@ -60,6 +60,39 @@
     "cleanup": "Existing Persona owner record and command/audit retention remain authoritative; no new table, file, cache, queue, temporary runtime directory, or writer to register.",
     "new_persistent_writer": false
   },
+  "resume_validation": {
+    "base_commit": "f0da1946e06512d0704d3a1839c05ffd40a850ce",
+    "base_integration_commit": "34a37ad3eb54331fdd1d599e912419992fa87077",
+    "scope_reconciliation": "Canonical show confirms owner Codex, reviewer Claude2, status in_progress and both shared receipt files in the artifact contract. Each shared file remains +2/-0 relative to refreshed dev.",
+    "verification": [
+      {
+        "command": "timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/persona/test_lifecycle_approval_verifier.py services/persona-evaluator-agent/test_persona_evaluator_agent.py services/control-plane/bff/tests/test_persona_case_retire_command.py",
+        "exit_code": 0,
+        "result": "150 passed, 1 skipped, 3 existing dependency warnings; 15.89s"
+      },
+      {
+        "command": "task_test_tmp=$(mktemp -d /tmp/persona-retire-recheck-XXXXXX); TMPDIR=\"$task_test_tmp\" timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q --tb=short -x services/control-plane/bff/tests/test_persona_lifecycle_forward.py tests/persona_capital_write_owner/test_persistent_owners.py services/control-plane/bff/tests/test_command_adapters_router.py::test_typed_domain_command_dispatch_and_receipt services/control-plane/bff/tests/test_command_adapters_router.py::test_main_app_final_command_submission_regression services/control-plane/bff/tests/test_command_adapters_router.py::test_accepted_wrapped_alias_dispatches_successfully services/control-plane/bff/tests/test_command_adapters_router.py::test_unavailable_runtime_verb_has_no_downstream_dispatch",
+        "exit_code": 0,
+        "result": "214 passed, 1 skipped, 3 existing dependency warnings; 91.49s. Uses a separate existing TMPDIR because the original supervisor worker temp directory disappeared during the first attempt."
+      },
+      {
+        "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed=true; failures=[]; 382 entries, 4 waivers"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0,
+        "result": "passed"
+      }
+    ],
+    "unsuccessful_validation_attempt": {
+      "command": "Same refreshed lifecycle/owner/selected command regression batch without isolated TMPDIR or --tb=short -x",
+      "exit_code": 1,
+      "result": "3 failed, 129 passed, 1 skipped, 82 errors in 74.88s. The supervisor-provided TMPDIR disappeared while fixtures were using it, producing FileNotFoundError for .personas.json.lock and subsequent stores. Not counted as passing evidence; the isolated rerun above passed."
+    },
+    "verification_summary": "364 passed, 2 skipped across both completed refreshed-base pytest batches; storage manifest and diff checks passed. Historical architecture/probe simulation results above remain separately recorded."
+  },
   "hosted_acceptance": {
     "status": "pending independent review, merge and governed dev deployment; no hosted writes performed by this worker",
     "persona_ids": [
@@ -67,11 +100,11 @@
       "persona-strat-hosted-all12-h12-claude-20261027-4923-src-106b4057d07a",
       "persona-strat-tw-official:tw_price_daily:TWSE:2330:e4b598d99f084c19-60f9c8a78715"
     ],
-    "authorized_action": "The task brief records operator consent dated 2026-11-28 to retire exactly these three never-provisioned drafts on dev after deployment.",
+    "authorized_action": "The canonical task records operator consent dated 2026-11-28 for coordinator session d10d818c alone to retire exactly these three never-provisioned drafts on dev after deployment. This worker does not press retire. d10d818c must first verify that the merge commit is an ancestor of hosted deployment.json bffCommit and no Root deployment is in progress, then send command ids, readback and screenshots to the persona-loop owner.",
     "steps": [
       "Verify the hosted manifest serves the merged change and every expected steady service is healthy at that release. Read current environment identity from vm-dev-staging-prod-management-plan.md section 3.1.",
       "Resolve the exact three trading persona ids from hosted registry facts. Run the read-only probe in phase before and retain stdout as the baseline evidence artifact.",
-      "In the existing admintest browser session, visit /management/personas/<id> for each listed draft and press the existing retire button. Retain the three command ids and terminal executed receipts.",
+      "Coordinator session d10d818c alone uses the existing admintest browser session, visits /management/personas/<id> for each listed draft and presses the existing retire button. Retain the three command ids, terminal executed receipts and screenshots for the persona-loop owner.",
       "Run the read-only probe in phase after. Verify authoritative owner lifecycle_state retired and BFF listScope retired for all three, and unchanged lifecycle/admin status/listScope for persona-risk-officer, persona-red-team and the three trading personas.",
       "Record browser and readback artifacts through canonical status/evidence workflow; do not mark accepted based on local tests."
     ],
@@ -94,6 +127,11 @@
       "finding": "Existing dryRun planning still requires a provisioning ledger and returns persona_case_not_found for never-provisioned personas. The task explicitly preserves existing dry-run assertions and scopes the fix to actual retirement execution; contract now distinguishes the two.",
       "owner": "persona-loop coordinator / RC2 retirement command work package",
       "disposition": "Recorded for coordinator triage; no new task opened or dry-run semantics widened."
+    },
+    {
+      "finding": "The supervisor-provided worker TMPDIR disappeared during the resumed regression batch, causing missing fixture/store directories. The same batch passed with an independently allocated /tmp/persona-retire-recheck-* TMPDIR. The deleting actor and cause are unknown.",
+      "owner": "Development tooling coordinator",
+      "disposition": "Residual for coordinator classification and cleanup-race investigation; no supervisor or cleanup code changed in this product task."
     }
   ],
   "unsuccessful_validation_attempts": [
@@ -120,7 +158,7 @@
   ],
   "review_independence": {
     "owner_family": "Codex",
-    "assigned_reviewer": "Antigravity",
+    "assigned_reviewer": "Claude2",
     "exception": null
   },
   "verification_summary": "403 passed, 2 skipped across the four completed pytest batches; storage manifest and read-only probe simulation passed. No timeout batch counted as passed.",
