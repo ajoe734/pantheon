@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "root_cause_class": "RC1 WP1.2 inbox owner reads",
-  "delivery_state": "Blocked before review; draft source only, not merged, deployed or accepted.",
+  "delivery_state": "Source resumed under expanded artifact contract; validation pending. Not merged, deployed or accepted.",
   "baseline": {
     "source_commit": "292379ab4c1cb0899e40585b13c96a6f6a38242d",
     "events": [
@@ -73,7 +73,8 @@
     "Socket timeout and remaining-budget bounds increase 0.4 -> 0.8 because both owners share the former two sequential 40% phases.",
     "The consultation late fake increases 0.5 -> 0.9 seconds so it still exceeds the owner deadline; response bound increases 0.48 -> 0.88 seconds and stays below the unchanged 1.0 second surface cap.",
     "Surface-cap parametrization is retained; expected owner fraction increases 0.4 -> 0.8 and the test name describes the new shared phases.",
-    "The existing 30-read consultation test keeps its 0.4 second elapsed assertion and its three-party barrier. No existing test removed or disabled."
+    "The existing 30-read consultation test keeps its 0.4 second elapsed assertion and its three-party barrier. No existing test removed or disabled.",
+    "On the resumed dispatch, only the allowance assertion in test_slow_consultation_retains_research_items_and_uses_contributor_budget changes from 0 < timeout <= 0.4 to 0 < timeout <= 0.8. Its fixture explicitly sets the surface timeout to 1.0 seconds; the shared 80% owner deadline is therefore 0.8 seconds and remains below the unchanged cap. Both meeting_action retention assertions and all other tests in that file are unchanged. This implements AC2/AC3 rather than relaxing retention or total contributor bounds."
   ],
   "validation": [
     {
@@ -124,7 +125,15 @@
       "reason": "The existing regression asserts every consultation socket timeout <=0.4, whereas the common parallel owner deadline now allows 0.8. This required test file is absent from the task artifacts.",
       "task_rule": "if an item here is wrong or a needed file is missing from the artifact contract then block with the exact reason instead of working around it",
       "required_action": "Coordinator must add this test file to the canonical artifact contract before the worker updates the obsolete allowance assertion, reruns regressions and hands off for Claude2 review.",
-      "disposition": "Stop implementation; preserve scoped anchors and draft PR. No out-of-contract file changed; no assertion bypass or special-case budget added."
+      "disposition": "Resolved by canonical artifact-contract extension and scoped allowance assertion update; regression verification pending.",
+      "resolution": {
+        "status": "resolved",
+        "canonical_artifact_added_at": "2026-11-28T20:28:21Z",
+        "canonical_reopened_at": "2026-11-28T20:29:08Z",
+        "authorized_by": "Human/Ops under operator standing approval 2026-11-17",
+        "change": "Only the named allowance assertion is updated; both meeting_action retention assertions remain unchanged.",
+        "verification": "Pending resumed regression run."
+      }
     }
   ],
   "row_provenance": {
@@ -136,7 +145,7 @@
     "owner_family": "Codex",
     "reviewer_family": "Claude",
     "exception": null,
-    "status": "Not handed off for review because artifact contract must first be extended."
+    "status": "Assigned Claude2 independent review follows resumed regression verification; no approval claimed."
   },
   "local_measurements": [
     {
@@ -251,16 +260,15 @@
     "5": "PENDING operator hosted acceptance: 60 sequential reads.",
     "6": "RECORDED: fixed shared four-worker Research pool, bounded slots, no persistent writer or recurring job.",
     "7": "PENDING operator hosted acceptance: first two post-deploy Roots.",
-    "8": "BLOCKED: no test deleted or disabled; necessary new allowance contradicts an unchanged assertion outside the artifact contract. Scoped assertion changes justified above."
+    "8": "Assertion update authorized and justified above; no tests removed or disabled. Resumed regression verification pending."
   },
-  "blocker": {
-    "kind": "artifact_contract_missing_required_test",
-    "path": "services/control-plane/bff/tests/test_meeting_action_human_response.py",
-    "line": 583,
-    "test": "test_slow_consultation_retains_research_items_and_uses_contributor_budget",
-    "reason": "The existing regression asserts every consultation socket timeout <=0.4, whereas the common parallel owner deadline now allows 0.8. This required test file is absent from the task artifacts.",
-    "task_rule": "if an item here is wrong or a needed file is missing from the artifact contract then block with the exact reason instead of working around it",
-    "required_action": "Coordinator must add this test file to the canonical artifact contract before the worker updates the obsolete allowance assertion, reruns regressions and hands off for Claude2 review.",
-    "disposition": "Stop implementation; preserve scoped anchors and draft PR. No out-of-contract file changed; no assertion bypass or special-case budget added."
+  "blocker": null,
+  "contract_resumption": {
+    "status": "resolved",
+    "canonical_artifact_added_at": "2026-11-28T20:28:21Z",
+    "canonical_reopened_at": "2026-11-28T20:29:08Z",
+    "authorized_by": "Human/Ops under operator standing approval 2026-11-17",
+    "change": "Only the named allowance assertion is updated; both meeting_action retention assertions remain unchanged.",
+    "verification": "Pending resumed regression run."
   }
 }
