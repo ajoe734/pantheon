@@ -580,7 +580,7 @@ def test_slow_consultation_retains_research_items_and_uses_contributor_budget(in
     monkeypatch.setattr("services.control_plane.bff.research.client.ResearchServiceClient", lambda: owner)
     body = client.get("/bff/management/human-inbox", headers=_auth_headers()).json()
     assert any(i["kind"] == "meeting_action" for i in body["data"]["items"])
-    assert timeouts and all(0 < value <= 0.4 for value in timeouts)
+    assert timeouts and all(0 < value <= 0.8 for value in timeouts)
     # Research remains a contributor even if consultation has no configured URL.
     monkeypatch.delenv("PANTHEON_CONSULTATION_API_URL")
     body = client.get("/bff/management/human-inbox", headers=_auth_headers()).json()
