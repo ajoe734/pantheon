@@ -57,7 +57,7 @@ from services.control_plane.cron.persona_cron_registrar import (
 from services.control_plane.bff.core.owner_reads import (
     ReadSnapshots, authorization as owner_authorization, cached_owner_call,
     request_read_scope, selected_tenant, shared_persona_directory_list, submit_owner_read,
-    reusable_read_snapshot,
+    reusable_read_snapshot, read_model_snapshot, cockpit_read_reuse,
 )
 
 from ..models import (
@@ -2734,11 +2734,6 @@ def _persona_fleet_prefetch_independent_reads(tenant_id: Optional[str] = None) -
             _PERSONA_FLEET_READ_EXECUTOR,
             _fleet_persona_directory,
             warm_key="persona_fleet_persona_directory",
-        ),
-        submit_owner_read(
-            _PERSONA_FLEET_READ_EXECUTOR,
-            lambda: _persona_provisioning_records_shared(_persona_provisioning_store(), clean_tenant),
-            warm_key=f"persona_fleet_provisioning:{clean_tenant}",
         ),
         submit_owner_read(
             _PERSONA_FLEET_READ_EXECUTOR,
@@ -9736,7 +9731,7 @@ def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[s
             include_route_policy=False,
             include_health=False,
             include_allowed_actions=False,
-            reuse_request_read=True,
+            reuse_request_read=cockpit_read_reuse.get(),
         )
 
     store = _get_active_read_store()
@@ -9752,7 +9747,7 @@ def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[s
 
 
 def _pm12_borrowed_league_rows(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
-    token = _pm12_borrow_rows.set(True)
+    token = _pm12_borrow_rows.set(cockpit_read_reuse.get())
     try:
         return _pm12_persona_league_rows_shared(tenant_id=tenant_id)
     finally:
@@ -19211,6 +19206,7 @@ class PersonaService:
         finally:
             _current_persona_service.reset(token)
 
+    @read_model_snapshot
     def get_quarterly_ranking(
         self,
         *,
@@ -19536,6 +19532,7 @@ class PersonaService:
             _current_persona_service.reset(token)
 
     @request_read_scope()
+    @read_model_snapshot
     def get_persona_league(
         self,
         *,
@@ -19644,6 +19641,7 @@ class PersonaService:
             },
         }
 
+    @read_model_snapshot
     def get_persona_league_rankings(
         self,
         *,

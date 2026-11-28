@@ -31,20 +31,23 @@ _COCKPIT_READ_PATHS = frozenset(
 )
 
 
-def _snapshot_size(value: Any, seen: Optional[set[int]] = None) -> int:
-    """Account retained JSON containers, including keys; reject domain objects."""
-    seen = seen if seen is not None else set()
-    if id(value) in seen:
-        return 0
-    seen.add(id(value))
-    size = sys.getsizeof(value)
-    if isinstance(value, dict):
-        return size + sum(_snapshot_size(k, seen) + _snapshot_size(v, seen) for k, v in value.items())
-    if isinstance(value, (tuple, list)):
-        return size + sum(_snapshot_size(v, seen) for v in value)
-    if value is None or isinstance(value, (str, int, float, bool, bytes, weakref.ReferenceType)):
-        return size
-    raise TypeError("Only read snapshot values can be reused")
+def _snapshot_size(value: Any) -> int:
+    """Account retained JSON containers and keys once, without recursive calls."""
+    size, seen, pending = 0, set(), [value]
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        size += sys.getsizeof(item)
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif item is not None and not isinstance(item, (str, int, float, bool, bytes, weakref.ReferenceType)):
+            raise TypeError("Only read snapshot values can be reused")
+    return size
 
 
 class ReadSnapshots:
@@ -54,8 +57,9 @@ class ReadSnapshots:
     retained. In-flight slots are bounded as well as retained entries/bytes.
     Oversized or saturated reads compute normally without retention.
     """
-    def __init__(self, *, entries=128, bytes_limit=32 * 1024 * 1024, ttl=10.0):
+    def __init__(self, *, entries=128, bytes_limit=64 * 1024 * 1024, ttl=10.0, clock=None):
         self.limit, self.bytes_limit, self.ttl = entries, bytes_limit, min(ttl, 30.0)
+        self.clock = clock or (lambda: time.monotonic())
         self.lock = threading.Lock()
         self.entries = OrderedDict()
         self.inflight = {}
@@ -67,7 +71,7 @@ class ReadSnapshots:
             self.bytes = 0
 
     def read(self, key, compute):
-        now = time.monotonic()
+        now = self.clock()
         with self.lock:
             for old_key, (expires, _, size) in list(self.entries.items()):
                 if now >= expires:
@@ -103,7 +107,7 @@ class ReadSnapshots:
             except TypeError:
                 size = self.bytes_limit + 1
             with self.lock:
-                if size <= self.bytes_limit and time.monotonic() < now + self.ttl:
+                if size <= self.bytes_limit and self.clock() < now + self.ttl:
                     while self.entries and (len(self.entries) >= self.limit or self.bytes + size > self.bytes_limit):
                         _, (_, _, old_size) = self.entries.popitem(last=False)
                         self.bytes -= old_size
@@ -122,6 +126,26 @@ class ReadSnapshots:
 cockpit_snapshots = ReadSnapshots()
 
 
+def _seed_request_sources(caller: bytes) -> None:
+    """Hydrate request keys used by ports' batch-aware detail lookups.
+
+    A projection hit can skip the collection read that originally primed
+    these keys. Replaying only completed source tuples prevents a page's
+    allowed-actions enrichment from falling back to N single-persona reads.
+    """
+    cache = request_read_cache.get()
+    if cache is None:
+        return
+    tenant = selected_tenant.get()
+    now = cockpit_snapshots.clock()
+    with cockpit_snapshots.lock:
+        for key, (expires, value, _) in cockpit_snapshots.entries.items():
+            if (expires > now and key[:2] == (caller, tenant)
+                    and isinstance(key[2], tuple) and key[2]
+                    and key[2][0] in {"pcr_personas", "pcr_bindings", "pcr_runtime_bindings", "pcr_pools", "pcr_plans"}):
+                cache.setdefault(key[2], (True, value))
+
+
 def reusable_read_snapshot(key: Any, compute: Any) -> Any:
     """Explicit opt-in borrowed snapshot, partitioned by caller and tenant.
 
@@ -131,7 +155,41 @@ def reusable_read_snapshot(key: Any, compute: Any) -> Any:
     if not cockpit_read_reuse.get() or not authorization.get():
         return compute()
     caller = hashlib.sha256(authorization.get().encode()).digest()
-    return cockpit_snapshots.read((caller, selected_tenant.get(), key), compute)
+    value = cockpit_snapshots.read((caller, selected_tenant.get(), key), compute)
+    _seed_request_sources(caller)
+    return value
+
+
+def read_model_snapshot(fn):
+    """Reuse a read-only service DTO after its HTTP route authenticated the caller.
+
+    Snapshot time is the time of computation, preserved on hits. Identity is
+    partitioned by the authenticated caller, not by a freshly-created identity
+    object's address. Request progress dictionaries are never retained.
+    """
+    def freeze(value):
+        if isinstance(value, dict):
+            return tuple(sorted((k, freeze(v)) for k, v in value.items()))
+        if isinstance(value, (tuple, list)):
+            return tuple(freeze(v) for v in value)
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        return weakref.ref(value)
+
+    @wraps(fn)
+    def shared(*args, **kwargs):
+        if not cockpit_read_reuse.get() or not authorization.get():
+            return fn(*args, **kwargs)
+        try:
+            key = ("read_model", weakref.ref(fn), freeze(args), freeze({
+                k: v for k, v in kwargs.items()
+                if k not in {"snapshot_at", "identity", "completed_sections"}
+            }))
+            hash(key)
+        except TypeError:
+            return fn(*args, **kwargs)
+        return reusable_read_snapshot(key, lambda: fn(*args, **kwargs))
+    return shared
 
 
 def json_read_response(fn):

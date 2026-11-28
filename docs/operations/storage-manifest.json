@@ -4971,7 +4971,7 @@
    "bound_status": "bounded",
    "cap": "each row is at most 20 KB (TRADER_REPORT_MAX_BYTES = 20480 enforced in AgoraStore.put_trader_report); recurring weekly job ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py runs at most once per 3600s (DEFAULT_WEEKLY_TICK_INTERVAL_SECONDS = 3600), scans at most 50 active trader/strategy scopes (WEEKLY_TICK_MAX_TRADER_SCOPES = 50), requests POST /api/attribution/runs via HttpAttributionPort idempotently once per (tenant_id, iso_week), and writes at most 1 weekly report per (tenant_id, user_id, strategy_id, iso_week) capped at 26 weekly reports per trader and strategy (~6 months, TRADER_REPORT_WEEKLY_HISTORY_CAP = 26); on-demand reports are capped at 3 per trader per day (TRADER_REPORT_ONDEMAND_DAILY_CAP = 3) with 7-day retention (TRADER_REPORT_ONDEMAND_RETENTION_DAYS = 7), leaving at most 780 rows (<= 16 MB) at hosted scale (10 traders x 3 strategies)",
    "cleanup": "AgoraStore.prune_trader_reports on each write deletes weekly reports beyond the newest 26 per trader and strategy and deletes expired on-demand reports; AgoraStore.purge_expired_trader_reports (invoked hourly via ServantTurnWorker.maybe_purge in scripts/run_agora_interaction_worker.py) purges on-demand reports older than 7 days",
-   "growth_driver": "recurring weekly tick ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py (3600s check interval, idempotent per tenant_id + ISO week, calling MeetingTriggers.run_without_persona_cycle -> ensure_weekly_attribution_run via HttpAttributionPort and writing 1 weekly report per active trader and strategy after weekly attribution) + at most 3 on-demand reports per trader per day via POST /bff/agora/servant/reports or command bar 整理本週報表 (SD 9.3)",
+   "growth_driver": "recurring weekly tick ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py (3600s check interval, idempotent per tenant_id + ISO week, calling MeetingTriggers.run_without_persona_cycle -> ensure_weekly_attribution_run via HttpAttributionPort and writing 1 weekly report per active trader and strategy after weekly attribution) + at most 3 on-demand reports per trader per day via POST /bff/agora/servant/reports or command bar \u6574\u7406\u672c\u9031\u5831\u8868 (SD 9.3)",
    "growth_per_day": "at hosted scale (10 traders x 3 strategies): recurring weekly job writes 30 weekly rows/week (<= 600 KB/week, ~86 KB/day; 0 B on repeat ticks in the same ISO week) plus <= 30 on-demand rows/day (<= 600 KB/day) = <= 686 KB/day before pruning; steady-state bounded to <= 780 rows (<= 16 MB)",
    "kind": "schema_table",
    "name": "agora.trader_reports",
@@ -6530,7 +6530,7 @@
    "writer": "AgoraPaperIntentConsumer.consume once per paper-signal-producer tick (PAPER_PRODUCER_INTERVAL_SECONDS, 60 s): drains at most 100 open paper_execution handoffs per tenant through GET /internal/agora/paper-execution/handoffs, writes state back through POST /internal/agora/paper-execution/handoffs/{id}/state, and enqueues one paper signal per accepted handoff through DecisionSignalProducer",
    "task": "AGORA-PAPER-INTENT-EXECUTION-20261127",
    "register_class": "RC4",
-   "cadence": "event-driven by trader decisions (確認執行 / 修改部位 with stage paper); one handoff, one paper signal and one broker paper order per confirmed decision; one drain GET per tenant per tick and at most three state writes per handoff (accepted, then filled / partially_filled / rejected)",
+   "cadence": "event-driven by trader decisions (\u78ba\u8a8d\u57f7\u884c / \u4fee\u6539\u90e8\u4f4d with stage paper); one handoff, one paper signal and one broker paper order per confirmed decision; one drain GET per tenant per tick and at most three state writes per handoff (accepted, then filled / partially_filled / rejected)",
    "cap": "AGORA_PAPER_INTENT_DAILY_CAP = 50 executed (accepted) intents per trader servant per Taipei day, enforced by the consumer with write-once slot records agora-intent-cap:<servant>:<day>:<1..50>; the 51st is rejected with reason_code daily_cap (the BFF stamps daily_cap 50 on each request). Drain page capped at 100 (route maximum 200); state_history capped at 10 entries per handoff",
    "size": "measured: handoff record 1,073 B at submit, 1,816 B after filled (paper_execution block about 740 B); Redis per admitted intent: admission record 324 B, cap slot 48 B, enqueued marker 92 B (464 B); paper signal 1,925 B (queue item, removed on ack; processed marker 24 h)",
    "size_per_day": "at the cap: 50 x 1.8 KB = about 91 KB of handoff JSONB and 50 x 464 B = about 23 KB of Redis records per trader per day; hosted Dev today has no trader decision locks (decision-events items=[] on 2026-11-26), so expected near 0",
@@ -6613,6 +6613,31 @@
    "bound_proof": {
     "file": "scripts/openclaw-configure-shared-model-pool.sh",
     "contains": "retired-stock-bootstrap"
+   }
+  },
+  {
+   "name": "BFF cockpit read snapshots (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF read path",
+   "task": "BFF-COCKPIT-FANOUT-CPU-20261128",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "cadence": "On-demand GET reads only; no timer, recurring job, emitter, workflow input or persistent writer.",
+   "count_at_hosted_scale": "170 persona ledger rows (165 retired, 4 succeeded, 1 provisioning), 3 active paper runtimes; measured cold seven-read fanout retains 35 cockpit entries, 1 league entry and 1 fleet entry.",
+   "size": "Local hosted-shape fixture: accounted retained bytes 10,548,055 cockpit + 920,534 league + 186,988 fleet = 11,655,577 B; conservative per-entry object/key accounting may count shared objects in multiple entries. This is functional fixture evidence, not a hosted RSS measurement.",
+   "growth_driver": "Caller/tenant, owner source collection, service projection, query/filter/page/viewer scope; bounded independently of request count.",
+   "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed the entry and byte caps.",
+   "cap": "Cockpit 128 entries / 64 MiB, league 16 / 16 MiB, fleet 32 / 8 MiB, each with at most its entry cap in-flight keys; retained value+key bytes <= 88 MiB total, plus bounded map/event metadata. 10 s TTL from computation start (hard ceiling 30 s); auth+tenant+scope partition; failures not retained; oversized values not retained.",
+   "cleanup": "Expired entries are unusable immediately and pruned on the next access; LRU overflow eviction by entries and bytes. Process restart releases all memory. No disk/table/queue/image/temp-directory state.",
+   "readers": [
+    "services/control-plane/bff/core/owner_reads.py",
+    "services/control-plane/bff/personas/service.py",
+    "services/control-plane/bff/management_read_models/service.py",
+    "services/control-plane/bff/capital/router.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/core/owner_reads.py",
+    "contains": "class ReadSnapshots"
    }
   }
  ]

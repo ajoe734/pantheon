@@ -7,7 +7,7 @@ Manager client, auth guards, and response helpers when it mounts the router.
 """
 from __future__ import annotations
 
-from services.control_plane.bff.core.owner_reads import json_read_response
+from services.control_plane.bff.core.owner_reads import json_read_response, read_model_snapshot
 
 import hashlib
 import http.client
@@ -54,6 +54,9 @@ except (ImportError, ValueError):
         _pm12_portfolio_book_pools_response,
         _pm12_portfolio_book_response,
     )
+
+
+_pm12_portfolio_book_response = read_model_snapshot(_pm12_portfolio_book_response)
 
 
 def _pm12_params(request: Request) -> Tuple[Dict[str, Any], Optional[str], int]:
