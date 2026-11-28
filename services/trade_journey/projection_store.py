@@ -2292,12 +2292,14 @@ class NonLifecycleReceiptPruneJob:
             self._store = store = ProjectionStore(
                 self._dsn, schema=self._schema, reuse_connections=True
             )
-        return store.prune_non_lifecycle_receipts(
+        result = store.prune_non_lifecycle_receipts(
             after_ingested_seq=self._pass_after_seq(),
             batch_size=self._batch_size,
             max_batches=self._max_batches_per_run,
             statement_timeout_ms=self._statement_timeout_ms,
         )
+        self._record_cursor(result)
+        return result
 
     def _pass_after_seq(self) -> int:
         return 0 if self._clock() >= self._next_full_scan else self._after_seq
@@ -2337,7 +2339,7 @@ class NonLifecycleReceiptPruneJob:
                     statement_timeout_ms=self._statement_timeout_ms,
                     projection_schema=self._schema,
                 )
-            self._record_cursor(result)
+                self._record_cursor(result)
             self._runs_completed += 1
             self._total_rows_deleted += result.rows_deleted
             self._last_run_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
