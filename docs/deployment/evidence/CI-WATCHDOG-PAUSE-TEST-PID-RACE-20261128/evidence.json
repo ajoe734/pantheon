@@ -2,7 +2,6 @@
   "task_id": "CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128",
   "owner": "Codex",
   "reviewer": "Claude2",
-  "delivery_state": "implementation anchored; validation in progress",
   "scope": [
     "scripts/test_dev_remote_watchdog.py",
     "docs/deployment/evidence/CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128/evidence.json"
@@ -15,7 +14,12 @@
     "exception": "ValueError: invalid literal for int() with base 10: ''",
     "line": "child_pid = int(pid_file.read_text().strip())",
     "retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/141125645209/logs",
-    "note": "The job endpoint returns the original failure; gh run view --job --log instead returned the successful 22:38Z rerun."
+    "note": "The job endpoint returns the original failure; gh run view --job --log instead returned the successful 22:38Z rerun.",
+    "rerun": {
+      "log_timestamp": "2026-11-28T22:39:35.7528645Z",
+      "result": "scripts/test_dev_remote_watchdog.py: 4 passed in 5.45s",
+      "attempt": 2
+    }
   },
   "fix": "Wait for newline-terminated decimal PID contents using the existing bounded polling helper. Keep the real shell writer and pause/resume/exit assertions.",
   "regression": "A real temporary file starts empty; mocked polling sleep publishes a numeric prefix without newline, invalid content, then a complete PID. The helper must return the final PID after all three retries.",
@@ -26,10 +30,6 @@
       "result": "5 passed in 5.51s"
     }
   ],
-  "pending": [
-    "dev CI 0.8 second bound history",
-    "20 consecutive whole-file runs with concurrent CPU load"
-  ],
   "runtime_budget": {
     "new_hosted_file_writer_job_or_workflow_input": false,
     "hosted_cadence": "none",
@@ -37,8 +37,1013 @@
     "hosted_count": 0,
     "growth_bytes_per_day": 0,
     "cap": 0,
-    "cleanup": "No hosted writer. Test-only TemporaryDirectory fixtures are removed at context exit."
+    "cleanup": "No hosted writer. Test-only TemporaryDirectory fixtures are removed at context exit.",
+    "new_test_fixture": {
+      "cadence": "once per test-file invocation; local/CI only",
+      "size_bytes_max": 32,
+      "file_count": 1,
+      "directory_count": 1,
+      "retained_growth_bytes_per_day": 0,
+      "cap": "one temporary directory/file per active regression invocation",
+      "cleanup": "TemporaryDirectory context exit, including assertion failures; no hosted registration needed."
+    }
   },
   "hosted_verification": "Not performed; separate operator acceptance task owns hosted verification. No VM, SSH, or operator-key access.",
-  "residual_findings": []
+  "residual_findings": [],
+  "ci_history": {
+    "query_command": "gh api --paginate 'repos/ajoe734/pantheon/actions/workflows/branch-ci.yml/runs?branch=dev&created=%3E%3D2026-11-16&per_page=100' --jq '.workflow_runs[] | {id,created_at,conclusion,run_attempt,head_sha}'",
+    "test_introduced_by": "3729bf6a30c6328829a16b35d5c2658cbef5024b (2026-11-16T11:40:20Z)",
+    "window": "2026-11-16T00:00:00Z through 2026-11-28 query snapshot; latest run 46190195437",
+    "dev_runs_enumerated": 570,
+    "selection": "All final failure/timed_out runs plus every run_attempt > 1, including retries whose final conclusion is success.",
+    "selected_runs": 30,
+    "failed_attempt_jobs_inspected": 42,
+    "job_command": "gh api --paginate repos/ajoe734/pantheon/actions/runs/<run>/jobs?filter=all&per_page=100 --jq .jobs[]",
+    "log_command": "gh api repos/ajoe734/pantheon/actions/jobs/<job>/logs",
+    "retrieval_errors": [],
+    "existing_0_8_second_bound_failure_observed": false,
+    "decision": "Keep the 0.8 s pause wait and assertLess unchanged: no failure of that bound was found in the inspected dev CI failed-attempt logs.",
+    "limitations": "279 cancelled runs were excluded; successful jobs were not searched for swallowed failures. This is an observation of available failed-attempt history, not proof that a timing bound can never fail under arbitrary load.",
+    "watchdog_failures_found": [
+      {
+        "run": 45181350800,
+        "job": 137715902179,
+        "test": "test_large_envelope_exceeding_pause_succeeds_within_startup_timeout",
+        "failure": "exit 75 instead of 0; distinct failure fixed by CI-REQUIRED-CHECK-TIMING-FLAKES-20261123 (558f1777f)"
+      },
+      {
+        "run": 46190195437,
+        "job": 141125645209,
+        "test": "test_runtime_pause_still_triggers_at_pause_after_launch",
+        "failure": "ValueError from empty PID contents, before the pause assertion"
+      }
+    ],
+    "inspected_runs": [
+      {
+        "run_id": 43813346197,
+        "created_at": "2026-11-16T05:55:24Z",
+        "conclusion": "success",
+        "latest_attempt": 2,
+        "all_jobs_count": 20,
+        "failed_jobs": [
+          {
+            "job_id": 133119838485,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "fcde562d983136beaf25e439e3ff4a89e925902808cae9f82edf0e7537a41a65",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 43921743688,
+        "created_at": "2026-11-16T17:45:43Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 133502845614,
+            "job_name": "Service suites (postgres)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "49cf1b81572291dbcaf5877d59a48bd3df688fe13937b2150e079e14280b87c6",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 133502845661,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "d75f9427823e4b061b962c42b2bf73a0e7802f2e0047bb2671dfb91ab34b112d",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 133513169388,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "ba41cf5ca90f1b3c10bba949f12af302803bb225346615a105e85d328a11f59e",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44039955079,
+        "created_at": "2026-11-17T07:35:58Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 133892990972,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "07295bc462cea233be98c10b7ad23df49650353fe93fe8fcaf01b7fb8b8c5a5d",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44207002512,
+        "created_at": "2026-11-18T00:20:25Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134480167358,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "d2184865f98ecf0476d679d0ae43072b6a5da8dd9642c7dc56ffc35d32785739",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44219437749,
+        "created_at": "2026-11-18T01:55:21Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134518079970,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "671446d758502bf37112d5177cde732b78bbb1c34f3ad8fc8f9ca10aa02c8774",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44233184595,
+        "created_at": "2026-11-18T03:50:20Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134572219248,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "50f7d8d0b7903d263f05ca1d7f6b870dda56b8840c31dc20670fc059b6efc5d0",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44262647940,
+        "created_at": "2026-11-18T07:55:20Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134659947680,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "5ef892625d12e9efedcdd73ef49e5b32ea8831123ec2d76e2c94157b920e5987",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44284444972,
+        "created_at": "2026-11-18T10:20:19Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134733635071,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "589059f10c417da38bb440b1af9d309584ce5fdd8a259c25ff3de30a69a7ccb7",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44288368617,
+        "created_at": "2026-11-18T10:45:20Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134747080766,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "7fc7f9efe1cb1225a1b52057145040d5cb47b94a4d179cb4658aebb784017f6b",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44315256672,
+        "created_at": "2026-11-18T13:35:29Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134840340555,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "e76337655177895f0407388c27366c7a68864d1cdc73ff64cb262c91980c5406",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44317826538,
+        "created_at": "2026-11-18T13:50:29Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134855294154,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "e1aa4e7bd51b13c0be4e8915c142dc13c9760e3a60b970c5feae63516272ac1f",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44333540921,
+        "created_at": "2026-11-18T15:15:36Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 10,
+        "failed_jobs": [
+          {
+            "job_id": 134905042195,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "17ad722079d8db6d21359ce650fd2d39f97e806a26b8a85c0b7bd55d8e0e3c0e",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44541777061,
+        "created_at": "2026-11-19T14:15:27Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 135625100069,
+            "job_name": "Test sweep (shard 10)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "47b57d3bf1bbded4afcb94f9d6f28b549090348cf61a2697bee931b68cd6b934",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 135628215121,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "421c9e03555ddcba38b565f50ebd60c8f0832a325ddba66eee3a065aafcc9434",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 44741245295,
+        "created_at": "2026-11-20T13:05:25Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 136310656140,
+            "job_name": "Test sweep (shard 4)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "70a6724885202996d8b85a68d2b35b890b67e607d623944f6816eb6b24552856",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 136322491145,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "168329460cea5d1db4e00ef778fdc4bac5f4efeb64b0fa4da4fddc8eb8efb8d7",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45114368522,
+        "created_at": "2026-11-23T04:52:15Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 137536033268,
+            "job_name": "Research suite",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "06b8c7fc85bcf1e13de33d7bac1f9357f4e2a8d1a917192f3b3e99fbb73b9df8",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45181350800,
+        "created_at": "2026-11-23T13:10:52Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 137715902179,
+            "job_name": "Test sweep (shard 11)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "1938b901b33fbd32c8c330e0897950b061fcea8b0754c9b42a80a48b2de102f2",
+            "watchdog_excerpts": [
+              "2026-11-23T13:12:45.9439745Z ok      1.4s acceptance/test_persona_day.py  20 passed in 1.19s",
+              "2026-11-23T13:12:45.9440780Z ok      1.3s scripts/git/test_canonical_review_check.py  39 passed in 1.09s",
+              "2026-11-23T13:12:45.9442088Z ok      1.8s scripts/git/test_canonical_review_gate_workflow.py  55 passed, 15 subtests passed in 1.48s",
+              "2026-11-23T13:12:45.9442823Z ok      1.5s scripts/test_dev_acceptance_stage.py  16 passed in 1.25s",
+              "2026-11-23T13:12:45.9443610Z FAIL    3.9s scripts/test_dev_remote_watchdog.py  1 failed, 3 passed in 3.60s",
+              "2026-11-23T13:12:45.9444178Z .F..                                                                     [100%]",
+              "2026-11-23T13:12:45.9444684Z =================================== FAILURES ===================================",
+              "2026-11-23T13:12:45.9445356Z _ TestDevRemoteWatchdog.test_large_envelope_exceeding_pause_succeeds_within_startup_timeout _",
+              "2026-11-23T13:12:45.9446279Z scripts/test_dev_remote_watchdog.py:150: in test_large_envelope_exceeding_pause_succeeds_within_startup_timeout",
+              "2026-11-23T13:12:45.9446965Z     self.assertEqual(code, 0, stderr)",
+              "2026-11-23T13:12:45.9447445Z E   AssertionError: 75 != 0 : [artifact-watchdog] guarded execution failed",
+              "2026-11-23T13:12:45.9448023Z =========================== short test summary info ============================",
+              "2026-11-23T13:12:45.9449303Z FAILED scripts/test_dev_remote_watchdog.py::TestDevRemoteWatchdog::test_large_envelope_exceeding_pause_succeeds_within_startup_timeout - AssertionError: 75 != 0 : [artifact-watchdog] guarded execution failed",
+              "2026-11-23T13:12:45.9450451Z 1 failed, 3 passed in 3.60s",
+              "2026-11-23T13:12:45.9450660Z ",
+              "2026-11-23T13:12:45.9450979Z ok      2.2s scripts/test_persona_provisioning_compose_contract.py  14 passed in 1.89s",
+              "2026-11-23T13:12:45.9451614Z ok      0.7s scripts/test_release_hardening.py  5 passed in 0.40s",
+              "2026-11-23T13:12:45.9452172Z ok      0.7s scripts/test_run_ep5_canary_readiness.py  12 passed in 0.40s",
+              "2026-11-23T13:12:45.9452868Z ok      1.4s scripts/test_source_ingest_scheduler_health_compose_contract.py  3 passed in 1.10s",
+              "2026-11-23T13:12:45.9453865Z ok      0.5s scripts/test_verify_e2e_telemetry_pipeline_health.py  6 passed in 0.26s",
+              "2026-11-23T13:12:45.9454498Z ok      0.7s scripts/test_verify_hosted_scenarios.py  14 passed in 0.45s",
+              "2026-11-23T13:12:45.9455131Z ok      1.3s scripts/test_wait_for_bff_lifecycle_readiness.py  43 passed in 1.06s",
+              "2026-11-23T13:12:45.9455792Z ok      1.2s scripts/test_write_bff_live_evidence_preflight.py  10 passed in 0.94s",
+              "2026-11-23T13:12:45.9456756Z ok      2.9s services/control-plane/bff/agora/decision_projection/test_agora_projections_decision_producer.py  4 passed, 3 warnings in 2.40s"
+            ]
+          },
+          {
+            "job_id": 137719524765,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "07780220a9675e5308f5a208d811cec93c68d835e38499ac68e083b77099d180",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45184603936,
+        "created_at": "2026-11-23T13:30:31Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 137742892634,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "a862be0f0f7ccd81447d935ec7036dbab97a3b7217c8a2fedc79643867541a82",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45363449414,
+        "created_at": "2026-11-24T09:15:23Z",
+        "conclusion": "success",
+        "latest_attempt": 2,
+        "all_jobs_count": 46,
+        "failed_jobs": [
+          {
+            "job_id": 138345263613,
+            "job_name": "Test sweep (shard 4)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "d53636dd76fd64c2aaa0b8f51428d195526002c53cbeb4f2f0fba119cb361bd6",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 138349769300,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "82789712cd6f76b24604c78fe053a16bdfcffd6473fd3fb35557c4f01eea46cb",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45452059947,
+        "created_at": "2026-11-24T17:45:23Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 138651839919,
+            "job_name": "Test sweep (shard 1)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "202fa55633426a4666e404e69ff0bfff686be0f089e2ddcec7a76973c4103229",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 138656744649,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "9d68b9bf5422fd343650416fea82e4a53418c37874baacd7df83ef60b2c2a1be",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45604350942,
+        "created_at": "2026-11-25T11:25:45Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 139190589966,
+            "job_name": "Test sweep (shard 0)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "390e366c3611ade5aefc56f1f3cbc183c805eb8dabec38fa989edf9aa6779174",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 139204909088,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "cc6994ba89b3889037b543f7a33adf2af3c3d9032879d80c57608d587f79c24d",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45615265822,
+        "created_at": "2026-11-25T12:35:45Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 139217647085,
+            "job_name": "Test sweep (shard 1)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "afe4bc089b106668fcd27b469758361e01ef1a744b95ddc0b134066f52c2e29e",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 139226894365,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "63d6d2e3b4c683198e2e8e04a52fb3f35df20d9ed0b7e58fc84d2796d767584a",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45738428349,
+        "created_at": "2026-11-26T01:50:21Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 139637391768,
+            "job_name": "Research suite",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "0509ae551ec1af838b4f757ba3e4f26544e9b89ff8e7a6b37e9a21393652dd39",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45750418536,
+        "created_at": "2026-11-26T03:40:27Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 139684041165,
+            "job_name": "Research suite",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "402a552414b543c0641b0f6bc425ddc03e7fb619663c358015a1b314e04b0f23",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45754040057,
+        "created_at": "2026-11-26T04:15:22Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 139694135573,
+            "job_name": "Research suite",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "6534144b06f3d4f2780de5dd3428d6446b0fbee360b640f0666c2fb20a0c3ab4",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45759831994,
+        "created_at": "2026-11-26T05:10:27Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 139707163183,
+            "job_name": "Research suite",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "218869a53d616d398401ea73aeb361680ad738b776580ef92a048e031dee8c9e",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45886604000,
+        "created_at": "2026-11-26T19:50:22Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 140148315380,
+            "job_name": "Service suites (postgres)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "04c62d51dfd62d474b1612e16e5d2759a8113b07d90101ccf5a615f6c96012ea",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 140156117030,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "1c5b4d7a951f23f0728a21bafff82310453e8ef1e513c5626fe02e0fc72776fc",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 45977723080,
+        "created_at": "2026-11-27T09:55:22Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 140433805538,
+            "job_name": "Service suites (runtime)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "b0939a2c5791d4fa87084f791f7dac25de4029280264706368073d30b5baba34",
+            "watchdog_excerpts": []
+          },
+          {
+            "job_id": 140440031236,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "ea44c0f923bdd90881019f6d33fbed1190d8d22b3e0840625b10a4e0a3b553ad",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 46015911896,
+        "created_at": "2026-11-27T14:26:12Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 140574003301,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "b5aa1e959e1a9ff733a59d610ffaf16254dd49eb79f478c036372ee214d4ae1b",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 46151678493,
+        "created_at": "2026-11-28T13:51:19Z",
+        "conclusion": "failure",
+        "latest_attempt": 1,
+        "all_jobs_count": 23,
+        "failed_jobs": [
+          {
+            "job_id": 141002748001,
+            "job_name": "Smoke acceptance",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "506b497b4f4642c172308328b4d3096f13303341bbe7f6ac7d6fbdc524871781",
+            "watchdog_excerpts": []
+          }
+        ]
+      },
+      {
+        "run_id": 46190195437,
+        "created_at": "2026-11-28T21:10:21Z",
+        "conclusion": "success",
+        "latest_attempt": 2,
+        "all_jobs_count": 46,
+        "failed_jobs": [
+          {
+            "job_id": 141125645209,
+            "job_name": "Test sweep (shard 11)",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "a918568d11f7284fa784bd4ed209531d70608942f8ed2458ddf1b7c6190a0c4d",
+            "watchdog_excerpts": [
+              "2026-11-28T21:36:34.5296161Z ok      8.1s acceptance/test_persona_day.py  43 passed in 7.20s",
+              "2026-11-28T21:36:34.5297059Z ok      2.7s scripts/git/test_canonical_review_check.py  39 passed in 2.15s",
+              "2026-11-28T21:36:34.5298142Z ok      3.5s scripts/git/test_canonical_review_gate_workflow.py  55 passed, 15 subtests passed in 3.02s",
+              "2026-11-28T21:36:34.5299239Z ok      4.5s scripts/test_dev_acceptance_stage.py  41 passed in 4.10s",
+              "2026-11-28T21:36:34.5300168Z FAIL    5.5s scripts/test_dev_remote_watchdog.py  1 failed, 3 passed in 5.01s",
+              "2026-11-28T21:36:34.5301052Z ..F.                                                                     [100%]",
+              "2026-11-28T21:36:34.5301793Z =================================== FAILURES ===================================",
+              "2026-11-28T21:36:34.5302742Z _ TestDevRemoteWatchdog.test_runtime_pause_still_triggers_at_pause_after_launch _",
+              "2026-11-28T21:36:34.5303993Z scripts/test_dev_remote_watchdog.py:192: in test_runtime_pause_still_triggers_at_pause_after_launch",
+              "2026-11-28T21:36:34.5305277Z     child_pid = int(pid_file.read_text().strip())",
+              "2026-11-28T21:36:34.5306284Z                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+              "2026-11-28T21:36:34.5306968Z E   ValueError: invalid literal for int() with base 10: ''",
+              "2026-11-28T21:36:34.5307758Z =========================== short test summary info ============================",
+              "2026-11-28T21:36:34.5309422Z FAILED scripts/test_dev_remote_watchdog.py::TestDevRemoteWatchdog::test_runtime_pause_still_triggers_at_pause_after_launch - ValueError: invalid literal for int() with base 10: ''",
+              "2026-11-28T21:36:34.5310940Z 1 failed, 3 passed in 5.01s",
+              "2026-11-28T21:36:34.5311269Z ",
+              "2026-11-28T21:36:34.5311827Z ok      1.3s scripts/test_paper_image_dependencies.py  5 passed in 0.83s",
+              "2026-11-28T21:36:34.5312702Z ok      5.1s scripts/test_persona_provisioning_compose_contract.py  14 passed in 4.51s",
+              "2026-11-28T21:36:34.5313634Z ok      1.4s scripts/test_release_hardening.py  5 passed in 0.76s",
+              "2026-11-28T21:36:34.5314422Z ok      2.2s scripts/test_run_dev_trading_pulse_readonly_qa.py  30 passed in 1.79s",
+              "2026-11-28T21:36:34.5355798Z ok      1.5s scripts/test_run_ep5_canary_readiness.py  12 passed in 1.03s",
+              "2026-11-28T21:36:34.5357110Z ok      2.8s scripts/test_source_ingest_scheduler_health_compose_contract.py  3 passed in 2.16s",
+              "2026-11-28T21:36:34.5358384Z ok      1.4s scripts/test_verify_e2e_telemetry_pipeline_health.py  6 passed in 0.80s",
+              "2026-11-28T21:36:34.5359467Z ok      2.0s scripts/test_verify_hosted_scenarios.py  14 passed in 1.19s",
+              "2026-11-28T21:36:34.5360879Z ok      2.5s scripts/test_wait_for_bff_lifecycle_readiness.py  43 passed in 2.01s"
+            ]
+          },
+          {
+            "job_id": 141128120976,
+            "job_name": "Service suites",
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_sha256": "e854c2636fff0b8f14c41c738b4a418a05eece0137ef5fdefd75d85a28727944",
+            "watchdog_excerpts": []
+          }
+        ]
+      }
+    ]
+  },
+  "assertions": {
+    "removed_or_weakened": [],
+    "unchanged": [
+      "startup_timeout=1.5, pause=0.12, silence_kill=2.0, poll=0.01",
+      "real shell echo $$ > child.pid followed by sleep 0.45",
+      "child reaches /proc state T within existing 0.8 s timeout and assertLess(elapsed, 0.8)",
+      "heartbeat resumes child within existing 1.0 s timeout",
+      "watchdog exits 0 within existing 4 s process wait",
+      "large envelope, fail-closed startup, and default timing tests"
+    ],
+    "new": [
+      "wait returns the complete 12345 PID, never the partial 12 prefix",
+      "exactly three retries cover initially empty, numeric partial, and invalid contents"
+    ],
+    "new_wall_clock_bounds": false
+  },
+  "regression_negative_control": {
+    "description": "Run the new regression with _wait_for_pid replaced in memory by the previous exists-then-int sequence.",
+    "exit_code": 0,
+    "observed": "Regression fails with the original ValueError: invalid literal for int() with base 10: ''. The driver asserts this exact error, so exit 0 confirms detection of the old defect.",
+    "production_or_source_mutation": false
+  },
+  "functional_validation": "passed; independent review pending",
+  "recorded_at": "2026-11-28T23:41:57.504002+00:00",
+  "stress_validation": {
+    "whole_file_command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+    "driver_commands": [
+      "python3 /tmp/ci-watchdog-stress.py --start 1 --count 5",
+      "python3 /tmp/ci-watchdog-stress.py --start 6 --count 5",
+      "python3 /tmp/ci-watchdog-stress.py --start 11 --count 5",
+      "python3 /tmp/ci-watchdog-stress.py --start 16 --count 5"
+    ],
+    "driver_exit_codes": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "driver_source": "import argparse\nimport json\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport time\n\nparser = argparse.ArgumentParser()\nparser.add_argument('--start', type=int, required=True)\nparser.add_argument('--count', type=int, default=5)\nargs = parser.parse_args()\nload_code = '''import hashlib,time\npayload=b'x'*1048576\nend=time.monotonic()+60\nwhile time.monotonic()<end:\n    hashlib.sha256(payload).digest()\n'''\nworkers = [subprocess.Popen([sys.executable, '-c', load_code], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) for _ in range(2)]\nresults = []\ntry:\n    for number in range(args.start, args.start+args.count):\n        assert all(p.poll() is None for p in workers), 'CPU load exited before test'\n        started=time.monotonic()\n        p = subprocess.run([str(Path('.venv-pantheon/bin/python3').absolute()), '-m', 'pytest', '-q', 'scripts/test_dev_remote_watchdog.py'], capture_output=True, text=True, timeout=40)\n        row={'iteration': number, 'exit_code': p.returncode, 'elapsed_seconds': round(time.monotonic()-started, 3), 'stdout': p.stdout.strip(), 'stderr': p.stderr.strip()}\n        results.append(row)\n        print(json.dumps(row), flush=True)\n        assert all(p.poll() is None for p in workers), 'CPU load exited during test'\n        p.check_returncode()\nfinally:\n    stats=[]\n    for p in workers:\n        fields=Path(f'/proc/{p.pid}/stat').read_text().rsplit(')',1)[1].split()\n        stats.append({'pid':p.pid,'cpu_seconds':round((int(fields[11])+int(fields[12]))/os.sysconf('SC_CLK_TCK'),3)})\n        p.terminate()\n    for p in workers:\n        try:\n            p.wait(timeout=3)\n        except subprocess.TimeoutExpired:\n            p.kill()\n            p.wait(timeout=3)\n        p.stderr.close()\n    data={'start':args.start,'count':args.count,'cpu_load':{'workers':2,'algorithm':'continuous SHA-256 of a 1 MiB buffer','own_deadline_seconds':60,'workers_stats':stats,'cleanup_exit_codes':[p.returncode for p in workers]},'results':results}\n    Path(f'/tmp/ci-watchdog-stress-{args.start}.json').write_text(json.dumps(data,indent=2)+'\\n')\n    print('load cleaned:',json.dumps(data['cpu_load']),flush=True)\n",
+    "consecutive_runs": 20,
+    "tests_per_run": 5,
+    "total_passes": 100,
+    "failed_runs": 0,
+    "collection": "Four bounded foreground batches. Every test subprocess was collected synchronously with its terminal output and exit code before proceeding; every CPU-load worker was waited after cleanup.",
+    "load_cleanup": "Only the two load generators are intentionally terminated at batch end (exit -15); all test commands and batch drivers exit 0. No timeout, killed test, or incomplete collection is counted as passed.",
+    "batches": [
+      {
+        "start": 1,
+        "count": 5,
+        "cpu_load": {
+          "workers": 2,
+          "algorithm": "continuous SHA-256 of a 1 MiB buffer",
+          "own_deadline_seconds": 60,
+          "workers_stats": [
+            {
+              "pid": 623,
+              "cpu_seconds": 27.69
+            },
+            {
+              "pid": 624,
+              "cpu_seconds": 27.71
+            }
+          ],
+          "cleanup_exit_codes": [
+            -15,
+            -15
+          ]
+        },
+        "results": [
+          {
+            "iteration": 1,
+            "exit_code": 0,
+            "elapsed_seconds": 5.634,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.15s",
+            "stderr": ""
+          },
+          {
+            "iteration": 2,
+            "exit_code": 0,
+            "elapsed_seconds": 5.613,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.08s",
+            "stderr": ""
+          },
+          {
+            "iteration": 3,
+            "exit_code": 0,
+            "elapsed_seconds": 5.457,
+            "stdout": ".....                                                                    [100%]\n5 passed in 4.97s",
+            "stderr": ""
+          },
+          {
+            "iteration": 4,
+            "exit_code": 0,
+            "elapsed_seconds": 5.471,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.01s",
+            "stderr": ""
+          },
+          {
+            "iteration": 5,
+            "exit_code": 0,
+            "elapsed_seconds": 5.551,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.06s",
+            "stderr": ""
+          }
+        ]
+      },
+      {
+        "start": 6,
+        "count": 5,
+        "cpu_load": {
+          "workers": 2,
+          "algorithm": "continuous SHA-256 of a 1 MiB buffer",
+          "own_deadline_seconds": 60,
+          "workers_stats": [
+            {
+              "pid": 1590,
+              "cpu_seconds": 27.54
+            },
+            {
+              "pid": 1591,
+              "cpu_seconds": 27.54
+            }
+          ],
+          "cleanup_exit_codes": [
+            -15,
+            -15
+          ]
+        },
+        "results": [
+          {
+            "iteration": 6,
+            "exit_code": 0,
+            "elapsed_seconds": 5.505,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.02s",
+            "stderr": ""
+          },
+          {
+            "iteration": 7,
+            "exit_code": 0,
+            "elapsed_seconds": 5.646,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.17s",
+            "stderr": ""
+          },
+          {
+            "iteration": 8,
+            "exit_code": 0,
+            "elapsed_seconds": 5.564,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.05s",
+            "stderr": ""
+          },
+          {
+            "iteration": 9,
+            "exit_code": 0,
+            "elapsed_seconds": 5.422,
+            "stdout": ".....                                                                    [100%]\n5 passed in 4.96s",
+            "stderr": ""
+          },
+          {
+            "iteration": 10,
+            "exit_code": 0,
+            "elapsed_seconds": 5.416,
+            "stdout": ".....                                                                    [100%]\n5 passed in 4.96s",
+            "stderr": ""
+          }
+        ]
+      },
+      {
+        "start": 11,
+        "count": 5,
+        "cpu_load": {
+          "workers": 2,
+          "algorithm": "continuous SHA-256 of a 1 MiB buffer",
+          "own_deadline_seconds": 60,
+          "workers_stats": [
+            {
+              "pid": 1773,
+              "cpu_seconds": 27.49
+            },
+            {
+              "pid": 1774,
+              "cpu_seconds": 27.49
+            }
+          ],
+          "cleanup_exit_codes": [
+            -15,
+            -15
+          ]
+        },
+        "results": [
+          {
+            "iteration": 11,
+            "exit_code": 0,
+            "elapsed_seconds": 5.411,
+            "stdout": ".....                                                                    [100%]\n5 passed in 4.96s",
+            "stderr": ""
+          },
+          {
+            "iteration": 12,
+            "exit_code": 0,
+            "elapsed_seconds": 5.54,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.06s",
+            "stderr": ""
+          },
+          {
+            "iteration": 13,
+            "exit_code": 0,
+            "elapsed_seconds": 5.533,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.09s",
+            "stderr": ""
+          },
+          {
+            "iteration": 14,
+            "exit_code": 0,
+            "elapsed_seconds": 5.512,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.04s",
+            "stderr": ""
+          },
+          {
+            "iteration": 15,
+            "exit_code": 0,
+            "elapsed_seconds": 5.517,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.02s",
+            "stderr": ""
+          }
+        ]
+      },
+      {
+        "start": 16,
+        "count": 5,
+        "cpu_load": {
+          "workers": 2,
+          "algorithm": "continuous SHA-256 of a 1 MiB buffer",
+          "own_deadline_seconds": 60,
+          "workers_stats": [
+            {
+              "pid": 1911,
+              "cpu_seconds": 27.81
+            },
+            {
+              "pid": 1912,
+              "cpu_seconds": 27.87
+            }
+          ],
+          "cleanup_exit_codes": [
+            -15,
+            -15
+          ]
+        },
+        "results": [
+          {
+            "iteration": 16,
+            "exit_code": 0,
+            "elapsed_seconds": 5.509,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.04s",
+            "stderr": ""
+          },
+          {
+            "iteration": 17,
+            "exit_code": 0,
+            "elapsed_seconds": 5.704,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.21s",
+            "stderr": ""
+          },
+          {
+            "iteration": 18,
+            "exit_code": 0,
+            "elapsed_seconds": 5.508,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.04s",
+            "stderr": ""
+          },
+          {
+            "iteration": 19,
+            "exit_code": 0,
+            "elapsed_seconds": 5.685,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.22s",
+            "stderr": ""
+          },
+          {
+            "iteration": 20,
+            "exit_code": 0,
+            "elapsed_seconds": 5.476,
+            "stdout": ".....                                                                    [100%]\n5 passed in 5.00s",
+            "stderr": ""
+          }
+        ]
+      }
+    ],
+    "temporary_validation_artifacts": "Driver and small result JSONs/logs live only under /tmp for this task; no new repository executable, recurring job, or hosted writer. Full driver and results are embedded here for repeatability."
+  },
+  "scope_verification": {
+    "base_commit": "f0da1946e06512d0704d3a1839c05ffd40a850ce",
+    "changed_paths": [
+      "docs/deployment/evidence/CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128/evidence.json",
+      "scripts/test_dev_remote_watchdog.py"
+    ],
+    "other_test_files_changed": false,
+    "protected_files_unchanged": {
+      "scripts/dev_remote_watchdog.py": "f76c84c1800971cdd0f0738878271cd4aa4f582e",
+      "scripts/dev_remote_guarded_exec.py": "e8f3a029e8ebaee9a2718f001f2c7d736b6a36a9"
+    },
+    "validated_test_sha256": "83c3cb723d751f7b30e87d99742f1bf48e8eae57d4d3e667bdd4b617bd686282",
+    "git_diff_check_exit_code": 0
+  },
+  "review": {
+    "assigned_reviewer": "Claude2",
+    "status": "pending independent exact-head review",
+    "handoff_note": "No new outside-scope defect found; historical large-envelope failure already belongs to CI-REQUIRED-CHECK-TIMING-FLAKES-20261123."
+  }
 }
