@@ -1,0 +1,44 @@
+{
+  "task_id": "CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "delivery_state": "implementation anchored; validation in progress",
+  "scope": [
+    "scripts/test_dev_remote_watchdog.py",
+    "docs/deployment/evidence/CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128/evidence.json"
+  ],
+  "incident": {
+    "run": 46190195437,
+    "job": 141125645209,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/46190195437/job/141125645209",
+    "original_failure_log_timestamp": "2026-11-28T21:36:34.5306968Z",
+    "exception": "ValueError: invalid literal for int() with base 10: ''",
+    "line": "child_pid = int(pid_file.read_text().strip())",
+    "retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/141125645209/logs",
+    "note": "The job endpoint returns the original failure; gh run view --job --log instead returned the successful 22:38Z rerun."
+  },
+  "fix": "Wait for newline-terminated decimal PID contents using the existing bounded polling helper. Keep the real shell writer and pause/resume/exit assertions.",
+  "regression": "A real temporary file starts empty; mocked polling sleep publishes a numeric prefix without newline, invalid content, then a complete PID. The helper must return the final PID after all three retries.",
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+      "exit_code": 0,
+      "result": "5 passed in 5.51s"
+    }
+  ],
+  "pending": [
+    "dev CI 0.8 second bound history",
+    "20 consecutive whole-file runs with concurrent CPU load"
+  ],
+  "runtime_budget": {
+    "new_hosted_file_writer_job_or_workflow_input": false,
+    "hosted_cadence": "none",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap": 0,
+    "cleanup": "No hosted writer. Test-only TemporaryDirectory fixtures are removed at context exit."
+  },
+  "hosted_verification": "Not performed; separate operator acceptance task owns hosted verification. No VM, SSH, or operator-key access.",
+  "residual_findings": []
+}
