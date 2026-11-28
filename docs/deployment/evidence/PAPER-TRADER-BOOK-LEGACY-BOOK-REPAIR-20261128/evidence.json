@@ -135,7 +135,7 @@
         "growth_per_day_append": "0 B/day steady state; one replacement appends ~61.5 KB once per replaced legacy book (hosted has exactly 1)",
         "cap_append": "TRADER_PAPER_BOOK_MAX_GENERATIONS=3 per ledger row enforced in code (trader_paper_book_generation_cap): at most 2 retired generations (<= ~123 KB), row <= ~185 KB",
         "cleanup_append": "no cleanup job: retired generations are the audit trail of retired owner ids, kept for the life of the row and bounded by the generation cap",
-        "status": "not registered: docs/operations/storage-manifest.json is outside this task's artifact contract and artifact-contract add is limited to todo/blocked tasks by Human/Ops; this task is blocked on Human/Ops to either add the manifest to this task's artifacts (then this lane applies the exact text above) or register it through an owning lane. The runtime budget is NOT complete until that commit exists."
+        "status": "registered: the four *_append texts above were applied to the existing services/control-plane/bff/persona_provisioning.py::{self.table} entry of docs/operations/storage-manifest.json (no other entry changed); python3 scripts/check_storage_manifest.py passed (failures: []) and scripts/test_check_storage_manifest.py 11 passed; commit recorded in git log for this task (subject: register trader paper book generations in storage manifest)."
       }
     },
     "AC6_hosted_proof_after_deploy": {
