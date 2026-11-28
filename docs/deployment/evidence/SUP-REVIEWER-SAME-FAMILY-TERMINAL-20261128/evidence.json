@@ -15,6 +15,13 @@
     "state": "pending independent review; not merged, deployed or accepted",
     "runtime_promoted": false
   },
+  "owner_readmission": {
+    "reason": "Human/Ops added both CI-return tests to the artifact contract and reopened this existing task. Refresh the current base before a new Claude2 exact-head handoff.",
+    "base_sha": "f0da1946e06512d0704d3a1839c05ffd40a850ce",
+    "base_refresh_commit": "276914817eca1177ba532af8e89ee4f610409467",
+    "method": "Merge current origin/dev without conflict or rewriting published task commits. Task diff remains the five declared artifacts.",
+    "previous_head_ci": "a72088050006673462504be839f4f6708d6089d5 passed Branch CI Gate and Pantheon Stage 0 CI; refreshed head needs its own independent review and CI."
+  },
   "event_reconstruction": {
     "source": "live supervisor runtime/task-state/task-state-events-v2.jsonl",
     "method": "Read-only reverse 1 MiB chunks from the end; select TaskStore sequences 84734 and 87886, then the committed status_activity_outbox assignment events. No whole activity-log or current-work scan.",
@@ -143,6 +150,17 @@
     }
   ],
   "validation": [
+    {
+      "command": "task_suite_tmp=$(mktemp -d /tmp/sup-reviewer-rehandoff-XXXXXX); TMPDIR=\"$task_suite_tmp\" timeout 240 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py --tb=short",
+      "exit_status": 0,
+      "result": "After merging current dev: 461 passed, 290 subtests passed in 78.65s. Foreground batch collected to terminal exit 0; no test exclusions or source changes.",
+      "terminal_output": "/tmp/sup-reviewer-rehandoff-suite.log"
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD && python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py",
+      "exit_status": 0,
+      "result": "Refreshed branch: all four Python files compile and task diff whitespace checks pass."
+    },
     {
       "command": "python3 scripts/dev/provision_python_distribution.py",
       "exit_status": 0,
