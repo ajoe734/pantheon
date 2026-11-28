@@ -678,7 +678,7 @@
    "bound_status": "bounded",
    "cap": "16 MiB (DEFAULT_MAX_BEFORE_IMAGE_BYTES = 16 * 1024 * 1024) and 25,000 stage records (DEFAULT_MAX_BEFORE_IMAGE_RECORDS = 25000) under /tmp/pantheon-journey-cause-repair/",
    "cleanup": "automatic 7-day TTL prune on every repair invocation (DEFAULT_TEMP_RETENTION_SECONDS = 7 * 86400 in cleanup_temp_evidence) plus explicit --cleanup-temp removal after post-apply verification",
-   "growth_driver": "one before-image JSONL line per modified order_submission|failed or reconciliation|failed stage row during operator-invoked historical cause repair (0 lines written on dry-run or repeat apply of already-repaired rows)",
+   "growth_driver": "one before-image JSONL line per modified order_submission|failed or reconciliation|failed stage row, or stage whose exact source event carries resized_at_submission=true (TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128: six rows of one recorded hosted journey), during operator-invoked historical cause repair (0 lines written on dry-run or repeat apply of already-repaired rows)",
    "growth_per_day": "0 bytes/day steady-state (operator-invoked one-time/bounded historical repair only; ~5.4 MiB for all 7,276 affected hosted dev stage rows)",
    "kind": "jsonl",
    "name": "paper_journey_cause_repair_before_image.jsonl",
@@ -4867,6 +4867,21 @@
     "temp_evidence_cleanup": "scoped before-image paper_journey_cause_repair_before_image.jsonl capped at 16 MiB / 25,000 records under /tmp/pantheon-journey-cause-repair/, auto-pruned after 7 days (DEFAULT_TEMP_RETENTION_SECONDS = 604800) and explicitly removable via --cleanup-temp"
    },
    "kind": "table",
+   "quantity_adjustment_fields": {
+    "task": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128",
+    "fields": [
+     "contract_fields.resized_at_submission",
+     "contract_fields.resize_reason",
+     "contract_fields.original_quantity",
+     "contract_fields.resized_quantity"
+    ],
+    "cadence": "existing projector stage writes only; no new emitter, job, table or row; one-off existing cause repair updates the exact source-event stages",
+    "count_at_hosted_scale": "one recorded resized journey, six affected existing stage rows; remaining sources gain zero keys",
+    "size": "four scalar keys; recorded JSONB payload delta measured in task evidence (JSON serialized estimate about 130-150 bytes/stage)",
+    "growth_per_day": "4 scalar values per resized source stage/day; current one-off six stages; planning envelope 50-200 journeys/day * at most 6 resized stages/journey * about 130-150 bytes = 39-180 KB/day if every journey resizes; actual resized-event rate not measured",
+    "cap": "fixed four keys/stage, zero new rows; whole-table retention remains unreviewed under RC3 WP3.1; existing repair before-image capped at 16 MiB / 25000 records, batches <=2000 and default max_batches=100",
+    "cleanup": "existing before-image 7-day TTL and --cleanup-temp; stage table cleanup unchanged, none verified (RC3 WP3.1)"
+   },
    "name": "trade_journey_projection.journey_stages",
    "owner": "trade_journey",
    "readers": [

@@ -2820,7 +2820,7 @@ def run_cause_repair(
             break
 
         report.batches_processed += 1
-        batch_journey_ids = sorted({r.journey_id for r in batch})
+        batch_journey_ids = sorted({r.journey_id for r in batch if r.stage_status == "failed"})
         companions = backend.fetch_journey_companion_stages(
             tenant_id=clean_tenant,
             environment=clean_env,
@@ -2854,7 +2854,7 @@ def run_cause_repair(
                 and isinstance(src_pay.get("metadata"), Mapping)
                 else {}
             )
-            if r.stage_name == "reconciliation":
+            if r.stage_name == "reconciliation" and r.stage_status == "failed":
                 eval_id = _first_str(
                     (src_pay or {}).get("reconciliation_evaluation_id"),
                     src_meta.get("reconciliation_evaluation_id"),
@@ -2899,7 +2899,7 @@ def run_cause_repair(
         # Discover any fill event IDs referenced inside newly fetched snapshot payloads
         tertiary_event_ids: set[str] = set()
         for r in batch:
-            if r.stage_name != "reconciliation":
+            if r.stage_name != "reconciliation" or r.stage_status != "failed":
                 continue
             src_pay = _verify_scoped_telemetry(
                 telemetry_map.get(r.source_event_id),
@@ -2984,7 +2984,7 @@ def run_cause_repair(
             if not (r.stage_status == "failed" and r.stage_name in {"order_submission", "reconciliation"}):
                 updated = {**r.contract_fields, **resize_fields}
                 decision = StageRepairDecision(
-                    row=r, classification="quantity_adjustments",
+                    row=r, classification="quantity_adjustments" if resize_fields else "irrecoverable_records",
                     repaired_contract_fields=updated,
                     needs_update=updated != r.contract_fields,
                     reason_code=str(resize_fields.get("resize_reason") or "reason_not_recorded"),
