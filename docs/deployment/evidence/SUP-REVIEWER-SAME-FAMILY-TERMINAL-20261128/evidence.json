@@ -122,7 +122,7 @@
     "AC4": "All-terminal recovery asserts each exact bounded family=reason appears in task next, assignment event message and pending reviewer handoff.",
     "AC5": "Existing cross-family owner fallback and reviewer-role recovery tests retained; full-suite outcome recorded under validation with any base failures explicitly distinguished.",
     "AC6": "runtime_budget preserves the existing exception bound and adds no recurring writer/file/job.",
-    "AC7": "No test deleted or weakened. The two intentionally changed tests now reject previously allowed transient/healthy same-family assignments and still prove valid terminal assignment/evidence."
+    "AC7": "No tests deleted or weakened. Four documented fixture/assertion adjustments retain original coverage while enforcing healthy-other-family rejection and valid terminal exceptions; includes CI-return continuation and real-source shared-account tests."
   },
   "changed_existing_assertions": [
     {
@@ -163,6 +163,17 @@
       "command": "TMPDIR=$(mktemp -d /tmp/sup-return-fixed-XXXXXX) timeout 60 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py --tb=short",
       "exit_status": 0,
       "result": "26 passed, 116 subtests passed in 3.23s."
+    },
+    {
+      "command": "TMPDIR=$(mktemp -d /tmp/sup-return-suite-XXXXXX) timeout 240 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py --tb=short",
+      "exit_status": 0,
+      "result": "461 passed, 290 subtests passed in 73.61s. Full supervisor suite plus both CI-return files; no exclusion, skip or production guard changes.",
+      "terminal_output": "/tmp/sup-same-family-return-suite.log"
+    },
+    {
+      "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py; git diff --check",
+      "exit_status": 0,
+      "result": "All four Python files compile; whitespace check passed."
     }
   ],
   "runtime_budget": {
