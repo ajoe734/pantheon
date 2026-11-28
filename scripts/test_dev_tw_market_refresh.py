@@ -3951,7 +3951,11 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
 
 
 # Read-only post-merge proof must reject the historical restore failure and unrelated runs.
-@pytest.mark.parametrize("case", ["restored", "retired", "kept", "step_failed", "wrong_head", "wrong_workflow", "no_outcome"])
+@pytest.mark.parametrize("case", [
+    "restored", "retired", "kept", "stale_failed", "step_failed", "wrong_head",
+    "wrong_workflow", "no_outcome", "noop", "zero_entry", "zero_restore",
+    "echoed_counters", "echoed_receipt", "split_counters", "missing_job",
+])
 def test_restore_acceptance_probe_requires_the_merged_refresh_and_healthy_posture(monkeypatch, capsys, case):
     import sys
     from scripts import probe_tw_refresh_restore as probe
@@ -3960,10 +3964,14 @@ def test_restore_acceptance_probe_requires_the_merged_refresh_and_healthy_postur
     comparison = {"status": "ahead"}
     job = {"name": "Taiwan Market Daily Refresh", "id": 123, "steps": [{"name": "Verify and restore steady source-ingest posture", "conclusion": "success"}]}
     logs = "2026-11-28T06:24Z [remote-deploy] steady posture check: status=healthy reason=bounded_runtime_restored_once\n"
+    counters = "2026-11-28T06:24:20.1234567Z bounded runtime: recreates=1+1 memory.peak=6364991488 limit=6442450944 oom_killed=False\n"
+    logs += counters
     if case == "retired":
         logs += "[remote-deploy] bounded runtime record retired: run=1 phase=entered reason=restored_in_place recorded_image=x\n"
     elif case == "kept":
         logs += "[remote-deploy] bounded runtime record /tmp/record kept: restore failed at source_ingest_restore\n"
+    elif case == "stale_failed":
+        logs = "[remote-deploy] steady posture check: status=blocked reason=bounded_runtime_stale_restore_failed\n"
     elif case == "step_failed":
         job["steps"][0]["conclusion"] = "failure"
     elif case == "wrong_head":
@@ -3971,7 +3979,23 @@ def test_restore_acceptance_probe_requires_the_merged_refresh_and_healthy_postur
     elif case == "wrong_workflow":
         run["path"] = ".github/workflows/nonprod-deploy.yml"
     elif case == "no_outcome":
-        logs = ""
+        logs = counters
+    elif case == "noop":
+        logs = '2026-11-28T06:24:20Z preflight: {"status":"noop","reason":"already_fresh"}\n[remote-deploy] steady posture check: status=healthy reason=already_steady\n'
+    elif case in ("zero_entry", "zero_restore"):
+        logs = logs.replace("recreates=1+1", "recreates=0+1" if case == "zero_entry" else "recreates=1+0")
+    elif case in ("echoed_counters", "echoed_receipt"):
+        # Even literal counts/reasons in echoed workflow source are not runtime evidence.
+        logs = '[remote-deploy] steady posture check: status=healthy reason=already_steady\n'
+        logs += '2026-11-28T06:24:20Z \x1b[36;1mprint("bounded runtime: recreates=1+1")\x1b[0m\n'
+        logs += "2026-11-28T06:24:20Z print(f\"bounded runtime: recreates={br.get('enter_recreates')}+{br.get('restore_recreates')}\")\n"
+        if case == "echoed_receipt":
+            logs += '2026-11-28T06:24:20Z echo "[remote-deploy] bounded runtime record retired: run=1 reason=restored_in_place"\n'
+    elif case == "split_counters":
+        logs = logs.replace("recreates=1+1", "recreates=1+0") + counters.replace("recreates=1+1", "recreates=0+1")
+    if case == "retired":
+        # Retirement of an already restored record requires no new recreate.
+        logs = logs.replace(counters, "")
 
     def fake_gh(*args, raw=False):
         path = args[1]
@@ -3980,14 +4004,21 @@ def test_restore_acceptance_probe_requires_the_merged_refresh_and_healthy_postur
         if "/compare/" in path:
             return comparison
         if "/jobs?" in path:
-            return {"jobs": [job]}
+            return {"jobs": [] if case == "missing_job" else [job]}
         return run
 
     monkeypatch.setattr(probe, "gh", fake_gh)
     monkeypatch.setattr(sys, "argv", ["probe", "--run-id", "1", "--merged-commit", "b" * 40])
     expected = case in ("restored", "retired")
-    assert probe.main() == (0 if expected else 1)
+    not_exercised = case in ("noop", "zero_entry", "zero_restore", "echoed_counters", "echoed_receipt", "split_counters")
+    assert probe.main() == (0 if expected else 2 if not_exercised else 1)
     verdict = json.loads(capsys.readouterr().out)
     assert verdict["passed"] is expected
+    assert verdict["status"] == ("passed" if expected else "not_exercised" if not_exercised else "failed")
+    assert "removed" not in verdict["record_disposition"]
+    if not_exercised:
+        assert verdict["failures"] == []
+    if not expected:
+        assert verdict["record_disposition"] == "unproven"
     if case == "retired":
         assert verdict["restored_in_place_receipts"] == 1
