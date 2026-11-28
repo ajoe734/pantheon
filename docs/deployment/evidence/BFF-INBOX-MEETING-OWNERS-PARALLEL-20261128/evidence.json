@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "root_cause_class": "RC1 WP1.2 inbox owner reads",
-  "delivery_state": "Source resumed under expanded artifact contract; validation pending. Not merged, deployed or accepted.",
+  "delivery_state": "Ready for independent source review of PR #8045; not merged, deployed or accepted. Hosted acceptance remains pending.",
   "baseline": {
     "source_commit": "292379ab4c1cb0899e40585b13c96a6f6a38242d",
     "events": [
@@ -106,13 +106,79 @@
       "command": "git diff --check",
       "exit_code": 0,
       "result": "passed"
+    },
+    {
+      "command": "timeout 180 /tmp/bff-meeting-action-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_research_router.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_owner_read_context_lifespan.py -o junit_family=legacy --junitxml=/tmp/bff-owners-resumed-regression.xml",
+      "exit_code": 1,
+      "junit_summary": {
+        "tests": 353.0,
+        "failures": 1.0,
+        "errors": 0.0,
+        "skipped": 0.0,
+        "time": 97.577
+      },
+      "result": "352 passed, 1 failed in 97.57 s. deadline-get_catalogue returned in 0.9264800288947299 s, exceeding its unchanged 0.88 s test threshold while remaining below the 1.0 s surface cap. No assertion changed in response; the failure is retained here."
+    },
+    {
+      "command": "timeout 30 /tmp/bff-meeting-action-venv/bin/python -m pytest -q 'services/control-plane/bff/tests/test_meetings_human_inbox.py::test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]' services/control-plane/bff/tests/test_meeting_action_human_response.py::test_slow_consultation_retains_research_items_and_uses_contributor_budget --durations=5 --junitxml=/tmp/bff-owners-resumed-isolated.xml",
+      "exit_code": 0,
+      "junit_summary": {
+        "tests": 2.0,
+        "failures": 0.0,
+        "errors": 0.0,
+        "skipped": 0.0,
+        "time": 2.093
+      },
+      "result": "2 passed in 2.09 s, including both unchanged meeting_action retention assertions and the unchanged deadline timing threshold."
+    },
+    {
+      "command": "timeout 180 /tmp/bff-meeting-action-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_research_router.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_owner_read_context_lifespan.py -o junit_family=legacy --junitxml=/tmp/bff-owners-resumed-regression-repeat.xml",
+      "exit_code": 1,
+      "junit_summary": {
+        "tests": 353.0,
+        "failures": 5.0,
+        "errors": 23.0,
+        "skipped": 0.0,
+        "time": 88.919
+      },
+      "source_subset": {
+        "tests": 308,
+        "failures": 0,
+        "errors": 0,
+        "files": [
+          "test_meetings_human_inbox.py",
+          "test_meeting_action_human_response.py",
+          "test_meetings_views.py",
+          "test_research_router.py",
+          "test_research_tasks_read.py"
+        ]
+      },
+      "result": "325 passed, 5 failed, 23 errors in 88.93 s. All 308 meetings/Research tests passed, including the unchanged deadline threshold. All 28 failures/errors name missing temporary paths under the inherited worker TMPDIR, which no longer existed after collection. This complete batch is FAILED, not passed. No production or test changes occurred between batches."
+    },
+    {
+      "command": "timeout 190 python3 /tmp/bff-owners-run-inbox-regression.py",
+      "runner_source": "import os\nimport subprocess\nimport sys\nimport tempfile\n\nfiles = [\n    'test_human_inbox_governance_latency.py',\n    'test_human_inbox_truth.py',\n    'test_bff_b3_human_inbox.py',\n    'test_human_inbox_owner_filtered_reads.py',\n    'test_owner_read_context_lifespan.py',\n]\ncommand = ['/tmp/bff-meeting-action-venv/bin/python', '-m', 'pytest', '-q']\ncommand += ['services/control-plane/bff/tests/' + name for name in files]\ncommand += ['-o', 'junit_family=legacy', '--junitxml=/tmp/bff-owners-resumed-inbox.xml']\nwith tempfile.TemporaryDirectory(prefix='bff-owners-validation-', dir='/tmp') as directory:\n    env = dict(os.environ, TMPDIR=directory)\n    with open('/tmp/bff-owners-resumed-inbox.log', 'w') as output:\n        result = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=180)\nprint(open('/tmp/bff-owners-resumed-inbox.log').read())\nsys.exit(result.returncode)\n",
+      "exit_code": 0,
+      "junit_summary": {
+        "tests": 45.0,
+        "failures": 0.0,
+        "errors": 0.0,
+        "skipped": 0.0,
+        "time": 26.878
+      },
+      "result": "45 inbox/context tests passed in a fresh task-specific temporary directory under /tmp, cleaned by TemporaryDirectory after the bounded subprocess returned. Together with the 308 successful source tests in the previous batch this covers all 353 requested regression cases. No complete 353-test batch is claimed green."
+    },
+    {
+      "command": "git diff --check; exact comparison of restricted test file against origin/dev with only the authorized 0.4 -> 0.8 allowance replacement",
+      "exit_code": 0,
+      "result": "Only that single assertion differs in test_meeting_action_human_response.py; both meeting_action retention assertions and all other tests in that file are unchanged."
     }
   ],
   "hosted_acceptance": {
-    "status": "pending operator acceptance; no VM or SSH access performed",
+    "status": "Pending source merge and hosted dev deployment; no VM or SSH access performed.",
     "required": [
-      "60 sequential hosted meeting inbox reads with both owner sub-surfaces ok",
-      "probe:meeting-review-disposition on the first two post-deploy Roots"
+      "60 sequential hosted GET /bff/management/human-inbox?source_type=meeting reads; record exact served backend identity, time, latency and consultation/research sub-surfaces; both owners must be ok for all 60.",
+      "Record probe:meeting-review-disposition success on the first two Roots after the change deploys, with Root ids and exact hosted release identities. The existing acceptance probe is unchanged."
     ],
     "claims": "Local fake HTTP timing and regression tests are functional evidence only; they do not establish deployed or accepted delivery."
   },
@@ -125,15 +191,27 @@
       "reason": "The existing regression asserts every consultation socket timeout <=0.4, whereas the common parallel owner deadline now allows 0.8. This required test file is absent from the task artifacts.",
       "task_rule": "if an item here is wrong or a needed file is missing from the artifact contract then block with the exact reason instead of working around it",
       "required_action": "Coordinator must add this test file to the canonical artifact contract before the worker updates the obsolete allowance assertion, reruns regressions and hands off for Claude2 review.",
-      "disposition": "Resolved by canonical artifact-contract extension and scoped allowance assertion update; regression verification pending.",
+      "disposition": "Resolved: canonical artifact contract extended, only the authorized allowance assertion changed, and resumed regression passed.",
       "resolution": {
         "status": "resolved",
         "canonical_artifact_added_at": "2026-11-28T20:28:21Z",
         "canonical_reopened_at": "2026-11-28T20:29:08Z",
         "authorized_by": "Human/Ops under operator standing approval 2026-11-17",
         "change": "Only the named allowance assertion is updated; both meeting_action retention assertions remain unchanged.",
-        "verification": "Pending resumed regression run."
+        "verification": "Authorized allowance test passed in isolation and in the 308-test source subset; all 45 inbox/context tests passed after providing a fresh test-only temporary directory. Both retention assertions unchanged."
       }
+    },
+    {
+      "kind": "local_deadline_test_timing_variation",
+      "test": "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+      "observation": "Initial combined batch measured 0.9264800288947299 s against the unchanged 0.88 s assertion; still below the unchanged 1.0 s contributor cap. The cause of the extra elapsed time was not established.",
+      "disposition": "Reported for independent review; isolated retry and all 308 source tests in the identical combined repeat passed without any code or assertion change. No claim that the timing variation is fixed."
+    },
+    {
+      "kind": "worker_temporary_root_disappeared_during_validation",
+      "owned_domain": "Development tooling worker/runtime temporary-directory lifecycle; outside this product task scope.",
+      "observation": "Inherited TMPDIR /tmp/pantheon-worker-temp/2453749-codex-20261128T203059Z-d96438cb disappeared during the repeated batch; all 28 failed/error cases named paths beneath it. Directory absence was confirmed after collection. The deleting actor and cause were not established.",
+      "disposition": "Coordinator must attach this finding to the owning register class/work package. Product files and command runtime were not changed. Validation continued in a fresh test-only temporary directory, automatically cleaned after the bounded subprocess."
     }
   ],
   "row_provenance": {
@@ -145,7 +223,7 @@
     "owner_family": "Codex",
     "reviewer_family": "Claude",
     "exception": null,
-    "status": "Assigned Claude2 independent review follows resumed regression verification; no approval claimed."
+    "status": "Ready for assigned Claude2 exact-head independent source review; no approval claimed."
   },
   "local_measurements": [
     {
@@ -256,11 +334,11 @@
     "1": "PASS: baseline slow fake measurements record serial owner phases and distinct deadlines.",
     "2": "PASS: four-party barrier and identical absolute deadlines with slow consultation and slow Research independently.",
     "3": "PASS locally: configured 0.3, 0.6 and capped 1.0 second surface budgets, plus exhausted and shorter parent deadlines. Other contributor regression batch passed.",
-    "4": "PASS in scoped tests: consultation read_timeout:<read>, partial item retention and private filtering preserved.",
+    "4": "PASS locally: read_timeout:<read> naming, both owner partial retention directions, both original meeting_action retention assertions, authorization and private filtering preserved in the 308 source tests and 45 inbox/context tests. Earlier timing failure and missing temporary directory separately retained.",
     "5": "PENDING operator hosted acceptance: 60 sequential reads.",
     "6": "RECORDED: fixed shared four-worker Research pool, bounded slots, no persistent writer or recurring job.",
     "7": "PENDING operator hosted acceptance: first two post-deploy Roots.",
-    "8": "Assertion update authorized and justified above; no tests removed or disabled. Resumed regression verification pending."
+    "8": "PASS for source: no test deleted or disabled; scoped allowance changes justified in assertion_changes. Reopened contract explicitly authorizes only the 0.4 -> 0.8 assertion in the added test file; both retention assertions unchanged. The timing failure triggered no assertion or production change."
   },
   "blocker": null,
   "contract_resumption": {
@@ -269,6 +347,6 @@
     "canonical_reopened_at": "2026-11-28T20:29:08Z",
     "authorized_by": "Human/Ops under operator standing approval 2026-11-17",
     "change": "Only the named allowance assertion is updated; both meeting_action retention assertions remain unchanged.",
-    "verification": "Pending resumed regression run."
+    "verification": "Authorized allowance test passed in isolation and in the 308-test source subset; all 45 inbox/context tests passed after providing a fresh test-only temporary directory. Both retention assertions unchanged."
   }
 }
