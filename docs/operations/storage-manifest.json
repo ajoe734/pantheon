@@ -4877,8 +4877,8 @@
     ],
     "cadence": "existing projector stage writes only; no new emitter, job, table or row; one-off existing cause repair updates the exact source-event stages",
     "count_at_hosted_scale": "one recorded resized journey, six affected existing stage rows; remaining sources gain zero keys",
-    "size": "four scalar keys; recorded JSONB payload delta measured in task evidence (JSON serialized estimate about 130-150 bytes/stage)",
-    "growth_per_day": "4 scalar values per resized source stage/day; current one-off six stages; planning envelope 50-200 journeys/day * at most 6 resized stages/journey * about 130-150 bytes = 39-180 KB/day if every journey resizes; actual resized-event rate not measured",
+    "size": "four scalar keys; 132-140 bytes/stage uncompressed JSONB delta measured in disposable PostgreSQL against all six recorded hosted stages (820 bytes total)",
+    "growth_per_day": "4 scalar values per resized source stage/day; current one-off six stages; planning envelope 50-200 journeys/day * 6 resized stages/journey * 132-140 bytes = about 40-168 KB/day if every journey resizes; actual resized-event rate not measured",
     "cap": "fixed four keys/stage, zero new rows; whole-table retention remains unreviewed under RC3 WP3.1; existing repair before-image capped at 16 MiB / 25000 records, batches <=2000 and default max_batches=100",
     "cleanup": "existing before-image 7-day TTL and --cleanup-temp; stage table cleanup unchanged, none verified (RC3 WP3.1)"
    },
