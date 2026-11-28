@@ -1014,18 +1014,9 @@ class PersonaProvisioningCoordinator:
             ("first_evaluation_schedule", lambda r: (r, self._retire_schedule(r))),
             ("compensation", lambda r: self._retire_compensation(r, ids)),
             ("deployment_saga", lambda r: (r, self._retire_saga(r, ids))),
-            (
-                "runtime_bindings",
-                lambda r: (
-                    r,
-                    self._retire_runtime_bindings(
-                        r,
-                        ids,
-                        reader=runtime_binding_reader,
-                        retirer=runtime_binding_retirer,
-                    ),
-                ),
-            ),
+            ("runtime_bindings", lambda r: (r, self._retire_runtime_bindings(
+                r, ids, reader=runtime_binding_reader, retirer=runtime_binding_retirer,
+            ))),
             ("persona_capital_binding", lambda r: (r, self._retire_pcb(r, ids))),
             ("capital_pool", lambda r: (r, self._retire_pool(r, ids))),
             ("persona", lambda r: (r, self._retire_persona(r))),
