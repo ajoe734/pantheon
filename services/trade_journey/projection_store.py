@@ -1849,6 +1849,10 @@ class ProjectionStore:
         Runs in bounded batches, each inside its own transaction with a
         transaction-local ``statement_timeout``. Lifecycle-type receipts
         (applied, quarantined, and superseded-retry ignored) are never deleted.
+        ``after_ingested_seq`` is a process-local scan cursor, not a consumer
+        checkpoint. Exhausting candidates proves the entire safe range was
+        examined, including gaps and rows skipped because they were locked.
+        The periodic job revisits those skipped rows in its daily full pass.
         """
         after_seq = max(0, int(after_ingested_seq))
         t0 = time.monotonic()
@@ -2197,7 +2201,11 @@ async def run_non_lifecycle_receipt_prune(
 
 
 class NonLifecycleReceiptPruneJob:
-    """Periodic bounded job that deletes ignored non-lifecycle receipts at or below min controller checkpoint."""
+    """Bounded incremental prune, with a full retry of the safe range daily.
+
+    The cursor and daily deadline live only in this process. One-shot helpers
+    still default to a full pass; no database cursor or new writer is added.
+    """
 
     def __init__(
         self,
@@ -2219,6 +2227,7 @@ class NonLifecycleReceiptPruneJob:
             self._store = None
             self._dsn = str(store_or_dsn or "").strip()
             self._schema = str(projection_schema or DEFAULT_PROJECTION_SCHEMA)
+        self._owns_store = False
         self._batch_size = max(
             1,
             int(
@@ -2292,6 +2301,7 @@ class NonLifecycleReceiptPruneJob:
             self._store = store = ProjectionStore(
                 self._dsn, schema=self._schema, reuse_connections=True
             )
+            self._owns_store = True
         result = store.prune_non_lifecycle_receipts(
             after_ingested_seq=self._pass_after_seq(),
             batch_size=self._batch_size,
@@ -2392,6 +2402,8 @@ class NonLifecycleReceiptPruneJob:
         if self._async_connection is not None:
             await self._async_connection.close()
             self._async_connection = None
+        if self._owns_store:
+            self._store.close()
 
     async def _loop(self) -> None:
         while self._running:

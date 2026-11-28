@@ -1629,7 +1629,8 @@ class RelationalLifecycleProjector:
         mutation.source_frontier_seq = int(source_frontier_seq)
         previous = self._controller()
         unchanged = (
-            int(source_frontier_seq) <= int(previous.checkpoint_seq)
+            0 <= int(source_frontier_seq) <= mutation.source_high_watermark
+            and int(source_frontier_seq) <= int(previous.checkpoint_seq)
             and max(mutation.source_high_watermark, int(previous.checkpoint_seq))
             == int(previous.source_high_watermark)
             and mutation.backlog_count == int(previous.backlog_count)

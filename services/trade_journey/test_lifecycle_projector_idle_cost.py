@@ -500,3 +500,29 @@ def test_worker_reuses_source_sessions_for_all_idle_ticks(monkeypatch):
         assert connects[-1].closed
 
     asyncio.run(retry())
+
+
+def test_retained_source_window_below_checkpoint_still_has_only_heartbeat_writes():
+    clock = Clock()
+    recording = _RecordingRelationalStore()
+    projector = RelationalLifecycleProjector(recording, monotonic_clock=clock)
+    projector.record_poll(source_high_watermark=100, backlog=0, mode="live", source_frontier_seq=100)
+    for tick in range(1, 61):
+        clock.now = tick
+        projector.record_poll(source_high_watermark=0, backlog=0, mode="live")
+    assert len(recording.mutations) == 3
+    assert projector.checkpoint == 100
+
+
+@pytest.mark.parametrize("high,frontier", [(100, -1), (50, 80)])
+def test_heartbeat_does_not_hide_invalid_source_frontier(high, frontier):
+    recording = _RecordingRelationalStore()
+    projector = RelationalLifecycleProjector(recording, monotonic_clock=Clock())
+    projector.record_poll(source_high_watermark=100, backlog=0, mode="live", source_frontier_seq=100)
+
+    def reject(*args):
+        raise ValueError("invalid source frontier reached the transaction validator")
+
+    recording.execute_batch_transaction = reject
+    with pytest.raises(ValueError, match="source frontier"):
+        projector.record_poll(source_high_watermark=high, backlog=0, mode="live", source_frontier_seq=frontier)
