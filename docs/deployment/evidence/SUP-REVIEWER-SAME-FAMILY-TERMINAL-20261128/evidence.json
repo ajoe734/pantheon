@@ -6,7 +6,9 @@
   "root_cause_class": "RC4 WP4.3 / SUP-RECOVERY-CROSS-FAMILY-REVIEWER-20261120",
   "scope": [
     ".orchestrator/supervisor.py",
-    ".orchestrator/test_supervisor.py"
+    ".orchestrator/test_supervisor.py",
+    ".orchestrator/rewrite/test_worker_recovery.py",
+    ".orchestrator/test_shared_quota_config.py"
   ],
   "source_base": "87e8e8b80",
   "delivery": {
@@ -130,6 +132,14 @@
     {
       "test": "test_real_lock_same_family_reassignment_records_concrete_reasons",
       "justification": "Healthy Antigravity must forbid a same-family reassignment. Assert rejection, unchanged generation and no event; then save terminal_auth health and retain the original successful real-lock evidence assertions. Replace available:antigravity with the exact terminal reason and add message/bound assertions."
+    },
+    {
+      "test": "RecoveryContinuationTests (all existing continuation tests retained)",
+      "justification": "Use Codex/Claude2 instead of Codex/Codex2 as the synthetic pair and update the expected rejection actor accordingly. Recovery swaps remain independent across repeated losses. Every generation, source continuity, rejection, replay, forged pointer, workspace and no-authority-copy assertion is preserved; the same-family gate is neither mocked nor bypassed."
+    },
+    {
+      "test": "SharedQuotaConfigTests.test_real_schema_shared_account_and_independent_identity",
+      "justification": "Retain all account/provider/endpoint/logical-identity assertions. Replace the now-forbidden unconditional same-family assignment with two assertions using real source config: healthy other families reject the pinned pair, then terminal quota of each other configured lane permits the original Antigravity/Antigravity2 pair. This strengthens policy coverage while retaining the original shared-account identity proof."
     }
   ],
   "validation": [
@@ -148,6 +158,11 @@
       "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py; git diff --check",
       "exit_status": 0,
       "result": "Syntax and whitespace checks passed."
+    },
+    {
+      "command": "TMPDIR=$(mktemp -d /tmp/sup-return-fixed-XXXXXX) timeout 60 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py --tb=short",
+      "exit_status": 0,
+      "result": "26 passed, 116 subtests passed in 3.23s."
     }
   ],
   "runtime_budget": {
@@ -173,5 +188,14 @@
     "First full run using shared worker TMPDIR overlapped a baseline diagnostic: 5 failed, 431 passed, 173 subtests passed. Missing temporary files and cleanup killed the overlapping baseline process (exit 137). Not counted as passed.",
     "A separate baseline recent-unmerged-worktree test also failed under shared worker TMPDIR (exit 1). No repository policy test changed. Single-suite rerun with a fresh isolated TMPDIR passed all 435 tests and 174 subtests; no test exclusion or product fix was needed."
   ],
-  "test_environment_note": "Use a fresh TMPDIR for the full suite and do not overlap another suite using the same temporary root; cleanup tests can remove or kill fixtures/processes from the overlapping run. Final complete run was isolated and passed."
+  "test_environment_note": "Use a fresh TMPDIR for the full suite and do not overlap another suite using the same temporary root; cleanup tests can remove or kill fixtures/processes from the overlapping run. Final complete run was isolated and passed.",
+  "ci_source_owned_return": {
+    "pr": 8052,
+    "returned_head": "6898c5f46c0a2ba0179f8ca872ba9a656d4d6993",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46187632711",
+    "shard_5": "Seven RecoveryContinuationTests failures: the same-family fixture now fails closed at persist_task_reassignment without a runtime snapshot.",
+    "shard_8": "SharedQuotaConfigTests.test_real_schema_shared_account_and_independent_identity expected a same-family pair with other-family capacity unknown/healthy.",
+    "reproduction": "Fresh-TMPDIR focused run: exit 1, 8 failed, 18 passed, 97 subtests passed. Both failures caused by this task policy change; repaired in this source PR without changing production admission.",
+    "log_collection": "Completed job logs fetched through GitHub actions/jobs/<id>/logs (141111710883 and 141111710999); gh run view --log could not collect while the aggregate run was still in progress."
+  }
 }
