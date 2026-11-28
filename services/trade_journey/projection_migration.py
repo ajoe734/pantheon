@@ -1394,7 +1394,9 @@ def sql_reclassify_batch_runner(connect: Callable[[], Any]) -> Callable[[datetim
     The transaction reclassifies stale open journeys together with their linked
     loop_runs (one statement, one commit). An empty sweep issues exactly that one
     bounded statement. ``connect()`` returns a psycopg connection usable as a
-    context manager.
+    context manager, or a ProjectionStore lease that commits this transaction
+    and retains the session for the next sweep. The runner never owns the
+    lifetime of a leased session.
     """
 
     def run_batch(as_of: datetime, deadline_seconds: int, batch_size: int) -> Mapping[str, int]:

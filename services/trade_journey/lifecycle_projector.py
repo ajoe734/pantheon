@@ -82,6 +82,7 @@ RELATIONAL_WRITER_DEFAULT_SCHEMA = "trade_journey_projection"
 RELATIONAL_CONTROLLER_ID = "canonical-lifecycle-projector"
 RELATIONAL_CONTROLLER_TENANT_SCOPE = "*"
 RELATIONAL_CONTROLLER_ENVIRONMENT_SCOPE = "*"
+CONTROLLER_HEARTBEAT_SECONDS = 30.0
 
 LIFECYCLE_EVENT_TYPES = frozenset(
     {
@@ -354,10 +355,13 @@ class RelationalLifecycleProjector:
         tenant_scope: str = RELATIONAL_CONTROLLER_TENANT_SCOPE,
         environment_scope: str = RELATIONAL_CONTROLLER_ENVIRONMENT_SCOPE,
         persist_non_lifecycle_receipts: bool = False,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.store = store
         self.deployment_sha = str(deployment_sha or "unknown")
         self.clock = clock
+        self._monotonic_clock = monotonic_clock
+        self._last_controller_write: float | None = None
         self.controller_id = str(controller_id)
         self.tenant_scope = str(tenant_scope)
         self.environment_scope = str(environment_scope)
@@ -1592,6 +1596,7 @@ class RelationalLifecycleProjector:
             mutation,
         )
         self._materializer = materializer
+        self._last_controller_write = self._monotonic_clock()
         current = self._controller()
         return ProjectionResult(
             checkpoint=int(current.checkpoint_seq),
@@ -1622,12 +1627,31 @@ class RelationalLifecycleProjector:
             backlog=backlog,
         )
         mutation.source_frontier_seq = int(source_frontier_seq)
+        previous = self._controller()
+        unchanged = (
+            int(source_frontier_seq) <= int(previous.checkpoint_seq)
+            and mutation.source_high_watermark == int(previous.source_high_watermark)
+            and mutation.backlog_count == int(previous.backlog_count)
+            and mutation.mode == previous.mode
+            and mutation.status == previous.status
+            and mutation.accepted_live == previous.accepted_live
+            and mutation.deployment_sha == previous.deployment_sha
+            and mutation.error_message == previous.last_error_message
+        )
+        now = self._monotonic_clock()
+        if (
+            unchanged
+            and self._last_controller_write is not None
+            and now - self._last_controller_write < CONTROLLER_HEARTBEAT_SECONDS
+        ):
+            return
         self._controller_state = self.store.execute_batch_transaction(
             self.controller_id,
             self.tenant_scope,
             self.environment_scope,
             mutation,
         )
+        self._last_controller_write = self._monotonic_clock()
 
     def record_source_failure(self, error: str, *, backlog: int | None = None) -> None:
         previous = self._controller()
@@ -1644,6 +1668,7 @@ class RelationalLifecycleProjector:
             self.environment_scope,
             mutation,
         )
+        self._last_controller_write = self._monotonic_clock()
 
 
 LifecycleProjector = RelationalLifecycleProjector
@@ -2049,6 +2074,7 @@ def _configured_relational_projector() -> RelationalLifecycleProjector:
         connect_timeout_seconds=connect_timeout,
         statement_timeout_seconds=statement_timeout,
         lock_timeout_seconds=lock_timeout,
+        reuse_connections=True,
     )
     return RelationalLifecycleProjector(
         store,
@@ -2278,6 +2304,10 @@ async def run_worker(*, include_non_lifecycle: bool | None = None) -> int:
             await source.wait(interval)
     finally:
         await source.close()
+        if receipt_pruner is not None:
+            await receipt_pruner.stop()
+        if projector is not None and hasattr(getattr(projector, "store", None), "close"):
+            projector.store.close()
 
 
 def healthcheck() -> int:
