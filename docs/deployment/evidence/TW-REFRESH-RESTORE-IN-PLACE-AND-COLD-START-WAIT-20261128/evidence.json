@@ -260,7 +260,21 @@
       "historical_scope": "Each historical run was compared with its own head only to test log classification. This is not post-merge acceptance of this repair and does not inspect current hosted record directories.",
       "base": "origin/dev f0da1946e06512d0704d3a1839c05ffd40a850ce integrated without conflicts in bdadf2f6002bed1503f204ed094443a225c9a87a.",
       "static_checks": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD; python3 scripts/check_storage_manifest.py: exit 0, passed=true, 382 entries, no failures.",
-      "scope": "Probe, fixture tests and task evidence/register only in this revision. Keep the 600s reserve and 00:25:45Z/00:30:00Z boundary tests. N1 elapsed-time emitter recommendation remains deferred; no runtime emitter or writer changed by this revision."
+      "scope": "Probe, fixture tests and task evidence/register only in this revision. Keep the 600s reserve and 00:25:45Z/00:30:00Z boundary tests. N1 elapsed-time emitter recommendation remains deferred; no runtime emitter or writer changed by this revision.",
+      "initial_integrated_full_batch": {
+        "command": "timeout 600 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --tb=short",
+        "terminal_result": "exit 1; 52 failed, 215 passed, 2 skipped, 177 errors in 254.12s",
+        "environment_failure": "The supervisor-supplied TMPDIR /tmp/pantheon-worker-temp/2638317-codex-20261128T231814Z-16a3e6e8 disappeared during execution. First failure could not execute its sleep stub; subsequent tempfile/pytest setup calls raised FileNotFoundError. Read-only ls after the batch confirmed the directory absent. Remover unknown; not counted as passing."
+      },
+      "isolated_integrated_full_batch": {
+        "command": "TMPDIR=/tmp/tw-restore-validation-b2-20261128 timeout 600 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --tb=short --basetemp=/tmp/tw-restore-validation-b2-20261128/pytest",
+        "terminal_result": "exit 124; reached the 600s bound with no pytest terminal summary; not passed. No failure/error markers before timeout. All terminal output collected; no remaining timeout process."
+      },
+      "final_focused_integrated_batch": {
+        "command": "TMPDIR=/tmp/tw-restore-validation-b2-20261128 timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --tb=short --basetemp=/tmp/tw-restore-validation-b2-20261128/focused -k \"kept_entered_record or restore_readiness_timeout or injected_monotonic_deadline or manage_restore or restored_in_place_match or market_open_guard or broker_backfill_market_open_guard or exact_restore or restore_acceptance_probe or test_finmind_broker_backfill or test_manage_source_ingest_refresh_runtime_waits_for_readyz\"",
+        "terminal_result": "exit 0; 74 passed, 372 deselected in 53.16s",
+        "scope": "Task-affected cases across all three requested test files at the integrated PR head, using a fresh isolated temporary directory. Includes default guard boundaries and all probe/restore/backfill regressions, plus the bounded retry test whose fixture disappeared during the first full batch. Earlier failed/timed-out batches retain their recorded outcomes. Final full CI must still pass on the published PR head."
+      }
     }
   },
   "hosted_acceptance": {
@@ -284,6 +298,11 @@
       "class": "RC3 storage",
       "owner": "problem register RC3 owner",
       "finding": "Existing failed bounded runtime directories lack a global count/age cap; receipt cap does not bound them."
+    },
+    {
+      "class": "development tooling temporary-directory lifecycle; coordinator classification required",
+      "owner": "supervisor/development-tooling coordinator (via RC2 domain owner cb4f6795 handoff)",
+      "finding": "Worker-supplied TMPDIR disappeared during active foreground validation, destroying pytest fixtures and shell stubs. Remover unknown; isolated TMPDIR rerun used for validation. Investigate live-worker temp cleanup ownership; no supervisor/cleanup code changed in this product task."
     }
   ],
   "independent_review": {
