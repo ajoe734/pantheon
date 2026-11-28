@@ -160,6 +160,11 @@
       "same 10 manifest suites -> 327 passed, 4 skipped, 78.23s, exit 0 (adds test_stale_authority_coordination_never_checkpoints_old_ids_into_newer_generation)",
       "reviewer reproduction /tmp/test_paper_book_review_authority_fence.py -> 1 passed; request A raises trader_paper_book_generation_stale, generation=2 state=succeeded, changed_reference_keys=[]",
       "git diff --check -> clean"
+    ],
+    "ci_repair_round_5": [
+      "PR #8033 head adc38e2a6 Test sweep shard 8 failed: test_persona_case_retire_command.py::test_step_order_matches_the_coordinator_source parses retire_case steps with ^\\s+(\"name\", lambda r: and the multi-line runtime_bindings step was invisible to it.",
+      "Fix e8f71ff93: runtime_bindings step head kept on one line in persona_provisioning_coordinator.py retire_case; no behavior change.",
+      "pytest test_persona_case_retire_command.py test_trader_paper_book_legacy_book_repair.py test_trader_paper_book_enrollment_skip_and_refusal_cap.py test_trader_paper_book_provisioning.py test_persona_agent_provision_integration.py -> 81 passed, exit 0"
     ]
   },
   "residual_findings": [
