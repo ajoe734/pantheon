@@ -3,7 +3,7 @@
   "task_id": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
   "owner": "Codex",
   "reviewer": "Codex2",
-  "updated_at": "2026-11-29T13:37:53.723322+00:00",
+  "updated_at": "2026-11-29T13:38:49.725205+00:00",
   "claims": {
     "source_ready_for_independent_review": true,
     "merged": false,
@@ -13,7 +13,7 @@
     "hosted_price_writes": 0,
     "hosted_bulk_intake_executed": false
   },
-  "base_commit": "7055a8c4f4fd05d19c66bb5645e13a467eaaddc1",
+  "base_commit": "5e4a71edde789275dc39f3f913169b9c3fab1898",
   "composition": {
     "owned": "Opt-in status-only historical recollection, normal auxiliary intake and source-owned attestation overlay.",
     "not_changed": "Price rows/run files, daily_bars manifests/lineage, hosted config, schedules and live collection.",
@@ -354,6 +354,7 @@
     "preservation": "All 13 task Python change sets compared against the prior frozen-base diff, excluding imports already provided by dev; identical.",
     "review": "Prior Codex2 source review found no blocking code defect but canonical admission rejected the conflicted head. Fresh exact-head review and current reviewer-family capacity check remain required.",
     "current_base_anchor": "e7cd9054d2982335967caa1f516c0639dfdad6d5",
-    "current_base_composition": "During CI dev advanced with unrelated Agora/BFF PR #8061. Merge imports its eight files unchanged to satisfy first-handoff current-base admission; all 13 task Python change sets remain identical (imports already on dev excluded). Fresh exact-head CI must finish before reviewer approval."
+    "current_base_composition": "During CI dev advanced with unrelated Agora/BFF PR #8061. Merge imports its eight files unchanged to satisfy first-handoff current-base admission; all 13 task Python change sets remain identical (imports already on dev excluded). Fresh exact-head CI must finish before reviewer approval.",
+    "docs_only_admission_refresh": "First handoff was rejected because dev advanced again to 5e4a71edd with #7892: two management acceptance evidence files only. Imported unchanged; no Python or runtime configuration changed, so 745/7 current-source validation and 7055a8c4f negative controls still apply. Fresh final-head CI remains pending before approval."
   }
 }
