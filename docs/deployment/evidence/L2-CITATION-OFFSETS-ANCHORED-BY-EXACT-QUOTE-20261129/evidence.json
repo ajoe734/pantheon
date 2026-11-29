@@ -183,7 +183,7 @@
   },
   "tests": {
     "command_regression": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_discovery_summary.py services/source_ingestion/tests/test_semantic_extraction.py services/openclaw-gateway-adapter/tests/test_hypothesis_card_schema_contract.py acceptance/test_discovery_pipeline_day.py -q --tb=short --disable-warnings",
-    "regression": "516 passed, 3 warnings in 142.48s; terminal exit 0",
+    "regression": "540 passed, 3 warnings in 170.27s; terminal exit 0 after refreshing to dev d3f2ecad40df357baa4cd91b583b3471cedae993. Includes the final strengthened read-only probe fixture and current dev acceptance cases.",
     "command_strengthened_probe": "timeout 60 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_hypothesis_extraction.py::test_citation_hosted_probe_reads_real_stores_without_writes -q --tb=short",
     "strengthened_probe": "1 passed in 1.59s; terminal exit 0. After broad test collection, strengthened probe to require daily accounting, prior testable card for compile events and actual compiled outcome for a matching draft; fixture reserves both calls. This focused rerun covers the final probe and fixture.",
     "coverage": "10 hosted recorded prefix/document cases; nearest repeated occurrence, earlier tie and overlapping occurrences; 15/16 Unicode floor; normalized-only whitespace/NFKC/absent mismatches including out-of-range offsets; all card/idea/prediction layers; corrected card cache replay and ledger count; unchanged digest and schemas; historical traced rejection one-shot reattempt and old/new/untraced refusal exclusions; legacy partial-index migration; probe positive/refusal/count-completeness and database byte-preservation checks.",
@@ -219,8 +219,9 @@
     }
   ],
   "base_refresh": {
-    "base": "b677b2fbe",
-    "incoming": "PR #8057 watchdog PID race test and its evidence only; merged cleanly before handoff",
-    "validation": "Citation runtime, extraction tests and probe unchanged by refresh; retain 516 + 1 terminal passing results. git diff origin/dev --check passed."
+    "base": "d3f2ecad40df357baa4cd91b583b3471cedae993",
+    "incoming": "Merged current dev cleanly without rewriting the published task branch. Relative to dev, only the four approved task artifacts differ; no new runtime changes on this dispatch.",
+    "validation": "Full focused regression rerun: 540 passed, 3 warnings, terminal exit 0. Storage manifest: passed=true, 382 entries, failures=[], terminal exit 0. git diff origin/dev --check passed.",
+    "artifact_contract": "Canonical contract_revision updated by Human/Ops at 2026-11-29T09:48:51Z explicitly adds services/source_ingestion/distillation_worker.py. Its changes only extend the existing fixed-defect partial-index upgrade/index predicate and selector predicate with hypothesis_rejected:%. PR #8062 is resubmitted to Claude2 for exact-head independent review; hosted observation remains pending."
   }
 }
