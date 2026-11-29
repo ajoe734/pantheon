@@ -164,6 +164,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:persona-pool-member-rules",
         "probe:persona-risk-profile-change",
         "probe:trade-journey-parked-expired",
+        "probe:trade-journey-quantity-adjustment",
         "probe:trade-journey-readable",
         "probe:trading-pulse-operator",
     ]
