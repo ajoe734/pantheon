@@ -2,11 +2,11 @@
   "task_id": "CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129",
   "owner": "Codex",
   "reviewer": "Claude2",
-  "recorded_at": "2026-11-29T02:49:41.975563+00:00",
+  "recorded_at": "2026-11-29T02:56:14.837955+00:00",
   "evidence_kind": "local functional evidence only; no hosted acceptance claim",
   "implementation_base": "ae9c1350338e3175873d3e0b15b13823cea34154",
-  "implementation_anchor": "fd2ff5f57",
-  "status": "in progress: expanded-scope loaded repetition pending",
+  "implementation_anchor": "fd2ff5f57e422387ea74ae369f4a4f987f7ee586",
+  "status": "ready for independent review; local acceptance satisfied",
   "scope": [
     "services/control-plane/bff/tests/test_meetings_human_inbox.py",
     "docs/deployment/evidence/CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129/evidence.json"
@@ -398,10 +398,55 @@
         ".venv-pantheon/bin/python3 /tmp/ci-inbox-event-expanded-load.py 11 15",
         ".venv-pantheon/bin/python3 /tmp/ci-inbox-event-expanded-load.py 16 20"
       ],
-      "runner_exit_statuses": "pending terminal collection",
+      "runner_exit_statuses": [
+        0,
+        0,
+        0,
+        0
+      ],
       "requested_acceptance": "Every parametrized case of the file passes 20 consecutive times while CPU-heavy work runs.",
-      "achieved_consecutive_full_file_passes": 5,
-      "total_case_executions": 190,
+      "achieved_consecutive_full_file_passes": 20,
+      "total_case_executions": 760,
+      "case_pass_counts": {
+        "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]": 20,
+        "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]": 20,
+        "test_both_late_owners_finish_contributor_inside_surface_cap[10]": 20,
+        "test_common_owner_deadline_never_extends_parent[-1]": 20,
+        "test_common_owner_deadline_never_extends_parent[0.15]": 20,
+        "test_consultation_capacity_is_bounded_and_reported": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]": 20,
+        "test_exhausted_parent_budget_names_all_three_reads": 20,
+        "test_human_inbox_200_meetings_within_budget": 20,
+        "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails": 20,
+        "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals": 20,
+        "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed": 20,
+        "test_late_research_retains_slot_until_finished_then_reuses_it": 20,
+        "test_one_late_owner_retains_other_owner_items[consultation]": 20,
+        "test_one_late_owner_retains_other_owner_items[research]": 20,
+        "test_owner_pagination_remains_degraded_and_preserves_available_items": 20,
+        "test_research_capacity_is_bounded_without_hiding_consultation": 20,
+        "test_research_error_keeps_consultation_review[401]": 20,
+        "test_research_error_keeps_consultation_review[403]": 20,
+        "test_research_error_keeps_consultation_review[503]": 20,
+        "test_research_pagination_is_preserved": 20,
+        "test_secondary_auth_denial_does_not_publish_partial_consultation_data": 20,
+        "test_secondary_owner_outage_keeps_incident_review[get_catalogue]": 20,
+        "test_secondary_owner_outage_keeps_incident_review[list_proposals]": 20,
+        "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]": 20,
+        "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]": 20,
+        "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]": 20,
+        "test_three_owner_reads_share_one_allowance_concurrently": 20,
+        "test_two_owners_start_together_with_identical_deadline[consultation]": 20,
+        "test_two_owners_start_together_with_identical_deadline[research]": 20
+      },
       "load": "Same contention as original blocked attempt: tests and two CPU-heavy PBKDF2 subprocesses share affinity CPUs [0,1]. Each bounded batch has five whole-file subprocesses (60 s timeout each); first failure stops the batch. CPU workers stay alive throughout each batch and are terminated and waited in finally. Process CPU seconds, each test case, properties, exact terminal output and exit statuses are below.",
       "batches": [
         {
@@ -741,6 +786,1020 @@
               }
             }
           ]
+        },
+        {
+          "affinity_cpus": [
+            0,
+            1
+          ],
+          "load_workers": 2,
+          "load_code": "import hashlib\nwhile True: hashlib.pbkdf2_hmac('sha256', b'inbox-ci-load', b'event-proof', 10000)",
+          "load_cpu_seconds": [
+            95.72,
+            89.82
+          ],
+          "load_cleanup_exit_statuses": [
+            -15,
+            -15
+          ],
+          "runs": [
+            {
+              "iteration": 6,
+              "exit_status": 0,
+              "seconds": 24.471,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "a7fdab84df287fd17ebd2ca7e1c8d382cee02f39981e6a44f9e69998cfc6ec62",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 16.95s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.07979267300106585",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.001047384983394295, \"max\": 0.0014813700690865517, \"count\": 30}, \"list_proposals\": {\"median\": 0.0002569250063970685, \"max\": 0.0034289289033040404, \"count\": 30}, \"get_catalogue\": {\"median\": 8.102046558633447e-05, \"max\": 0.00010523002129048109, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.028184332535602152, \"max\": 0.0922578009776771}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.039767906069755554, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.030053507070988417, \"deadline_seconds\": 0.8293366370489821, \"timeout\": 0.7993767299922183, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.03190917707979679}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.03145883709657937, \"deadline_seconds\": 0.8293366370489821, \"timeout\": 0.7980146099580452, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.032253847108222544}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.03164022706914693, \"deadline_seconds\": 0.8293366370489821, \"timeout\": 0.7977466400479898, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.0323682070011273}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.03174594708252698, \"deadline_seconds\": 0.8293366370489821, \"timeout\": 0.7976251200307161, \"start_order\": 4, \"end_order\": 6, \"end_seconds\": 0.032096997019834816}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.07076124404557049, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.06255076499655843, \"deadline_seconds\": 0.8619752250378951, \"timeout\": 0.7995051100151613, \"start_order\": 1, \"end_order\": 7, \"end_seconds\": 0.06370554503519088}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.06265263503883034, \"deadline_seconds\": 0.8619752250378951, \"timeout\": 0.7993510100059211, \"start_order\": 2, \"end_order\": 5, \"end_seconds\": 0.06348138500470668}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.06274774495977908, \"deadline_seconds\": 0.8619752250378951, \"timeout\": 0.7992513200733811, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.06359327503014356}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.06336845504119992, \"deadline_seconds\": 0.8619752250378951, \"timeout\": 0.7990116900764406, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.06665134499780834}]}"
+                }
+              }
+            },
+            {
+              "iteration": 7,
+              "exit_status": 0,
+              "seconds": 26.653,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "5c63a8a67b47e149ec118b591e17a810e00898a2ae78cc4e10a4256083ef6a14",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 16.79s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.0778498318977654",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0011734500294551253, \"max\": 0.002046360052190721, \"count\": 30}, \"list_proposals\": {\"median\": 0.002383584971539676, \"max\": 0.005165450042113662, \"count\": 30}, \"get_catalogue\": {\"median\": 8.03199945949018e-05, \"max\": 0.00012063002213835716, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.023576423001941293, \"max\": 0.10213446104899049}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.0692290139850229, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.06472104403655976, \"deadline_seconds\": 0.8639321840601042, \"timeout\": 0.7993687590351328, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.06542561401147395}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.06505205505527556, \"deadline_seconds\": 0.8639321840601042, \"timeout\": 0.7989434800110757, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.06574522401206195}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.06515708495862782, \"deadline_seconds\": 0.8639321840601042, \"timeout\": 0.7988117299973965, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.0658415750367567}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.06523601501248777, \"deadline_seconds\": 0.8639321840601042, \"timeout\": 0.7987254890613258, \"start_order\": 4, \"end_order\": 6, \"end_seconds\": 0.06560826406348497}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.09929642092902213, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.0928331419127062, \"deadline_seconds\": 0.8924991419771686, \"timeout\": 0.799753490020521, \"start_order\": 1, \"end_order\": 7, \"end_seconds\": 0.09415817190892994}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.09296409192029387, \"deadline_seconds\": 0.8924991419771686, \"timeout\": 0.799595299991779, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.09400164196267724}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.09329369198530912, \"deadline_seconds\": 0.8924991419771686, \"timeout\": 0.7993290800368413, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.0942701519234106}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.09339794190600514, \"deadline_seconds\": 0.8924991419771686, \"timeout\": 0.7991400300525129, \"start_order\": 4, \"end_order\": 5, \"end_seconds\": 0.093834591913037}]}"
+                }
+              }
+            },
+            {
+              "iteration": 8,
+              "exit_status": 0,
+              "seconds": 25.946,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "b148723d7ddc12cae48a79df2f26390f8794935d1a11f2f9a006ad31efa025d3",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 16.44s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.034079496981576085",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0009219544590450823, \"max\": 0.0012698100181296468, \"count\": 30}, \"list_proposals\": {\"median\": 0.001830159977544099, \"max\": 0.0035310289822518826, \"count\": 30}, \"get_catalogue\": {\"median\": 5.3750467486679554e-05, \"max\": 0.00010023009963333607, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.013469618512317538, \"max\": 0.08612029301002622}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.08174172299914062, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.07055847404990345, \"deadline_seconds\": 0.8699286740738899, \"timeout\": 0.7994751200312749, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.0723677440546453}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.0715909639839083, \"deadline_seconds\": 0.8699286740738899, \"timeout\": 0.7984418900450692, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.07253066403791308}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.0717082240153104, \"deadline_seconds\": 0.8699286740738899, \"timeout\": 0.7982563400873914, \"start_order\": 3, \"end_order\": 7, \"end_seconds\": 0.07335577404592186}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.07177566399332136, \"deadline_seconds\": 0.8699286740738899, \"timeout\": 0.7981752100167796, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.07352031406480819}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.04157419700641185, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.038077717064879835, \"deadline_seconds\": 0.8378361770883203, \"timeout\": 0.7998308400856331, \"start_order\": 1, \"end_order\": 7, \"end_seconds\": 0.03913473698776215}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.038163537974469364, \"deadline_seconds\": 0.8378361770883203, \"timeout\": 0.7997011390980333, \"start_order\": 2, \"end_order\": 5, \"end_seconds\": 0.038924106978811324}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.038217136985622346, \"deadline_seconds\": 0.8378361770883203, \"timeout\": 0.7996393900830299, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.0390267469920218}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.03880960703827441, \"deadline_seconds\": 0.8378361770883203, \"timeout\": 0.7991124000400305, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.039210036979056895}]}"
+                }
+              }
+            },
+            {
+              "iteration": 9,
+              "exit_status": 0,
+              "seconds": 24.776,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "ca2cfb7fcef2159a92278d0ead5f83d4945f700d509c97f8b5c7f3f9ce54ae3d",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 15.60s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.08752686204388738",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0009658949566073716, \"max\": 0.002216739929281175, \"count\": 30}, \"list_proposals\": {\"median\": 0.0022789594950154424, \"max\": 0.004748099017888308, \"count\": 30}, \"get_catalogue\": {\"median\": 7.634947542101145e-05, \"max\": 0.00010157993528991938, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.027423317485954612, \"max\": 0.07792609301395714}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.03426649700850248, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.0312628069659695, \"deadline_seconds\": 0.8306972970021889, \"timeout\": 0.7995382100343704, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.03173157700803131}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.03148843697272241, \"deadline_seconds\": 0.8306972970021889, \"timeout\": 0.799251849995926, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.031967677059583366}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.031557347043417394, \"deadline_seconds\": 0.8306972970021889, \"timeout\": 0.7991642199922353, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.032042236998677254}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.03161425702273846, \"deadline_seconds\": 0.8306972970021889, \"timeout\": 0.7991030199918896, \"start_order\": 4, \"end_order\": 6, \"end_seconds\": 0.0318790270248428}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.03277231694664806, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.029627396957948804, \"deadline_seconds\": 0.8293981470633298, \"timeout\": 0.799844830064103, \"start_order\": 1, \"end_order\": 6, \"end_seconds\": 0.0304261069977656}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.02987494703847915, \"deadline_seconds\": 0.8293981470633298, \"timeout\": 0.7996005701133981, \"start_order\": 2, \"end_order\": 8, \"end_seconds\": 0.030784516944549978}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.030039716977626085, \"deadline_seconds\": 0.8293981470633298, \"timeout\": 0.7993914200924337, \"start_order\": 3, \"end_order\": 7, \"end_seconds\": 0.030499737011268735}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.030099877039901912, \"deadline_seconds\": 0.8293981470633298, \"timeout\": 0.7993200001074001, \"start_order\": 4, \"end_order\": 5, \"end_seconds\": 0.030311136972159147}]}"
+                }
+              }
+            },
+            {
+              "iteration": 10,
+              "exit_status": 0,
+              "seconds": 22.31,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "df13eb60d80aa27c1957dd7d54f3c01bba829334567e031fe84d80c4075103b7",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 15.29s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.07996885292232037",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0014424700057134032, \"max\": 0.0019203099654987454, \"count\": 30}, \"list_proposals\": {\"median\": 0.0029063750407658517, \"max\": 0.007875239010900259, \"count\": 30}, \"get_catalogue\": {\"median\": 7.691449718549848e-05, \"max\": 0.00013063009828329086, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.0219777884776704, \"max\": 0.04303191602230072}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.0379912470234558, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.028667937964200974, \"deadline_seconds\": 0.8281150379916653, \"timeout\": 0.7995657100109383, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.030352497939020395}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.028932226938195527, \"deadline_seconds\": 0.8281150379916653, \"timeout\": 0.7992541900603101, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.03061342693399638}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.029014308005571365, \"deadline_seconds\": 0.8281150379916653, \"timeout\": 0.7991277299588546, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.030499917920678854}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.030130536993965507, \"deadline_seconds\": 0.8281150379916653, \"timeout\": 0.7980949600460008, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.03500643698498607}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.031734917080029845, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.02848389802966267, \"deadline_seconds\": 0.82823627803009, \"timeout\": 0.7998126200400293, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.028977847076021135}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.02856845804490149, \"deadline_seconds\": 0.82823627803009, \"timeout\": 0.7996947700157762, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.02938503702171147}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.02862553799059242, \"deadline_seconds\": 0.82823627803009, \"timeout\": 0.7996311800088733, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.029302338021807373}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.028844377025961876, \"deadline_seconds\": 0.82823627803009, \"timeout\": 0.799472969956696, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.02976209798362106}]}"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "affinity_cpus": [
+            0,
+            1
+          ],
+          "load_workers": 2,
+          "load_code": "import hashlib\nwhile True: hashlib.pbkdf2_hmac('sha256', b'inbox-ci-load', b'event-proof', 10000)",
+          "load_cpu_seconds": [
+            85.66,
+            86.05
+          ],
+          "load_cleanup_exit_statuses": [
+            -15,
+            -15
+          ],
+          "runs": [
+            {
+              "iteration": 11,
+              "exit_status": 0,
+              "seconds": 21.963,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "2c2f9de0fb45a56f4e2d93a23e8578cb276470cfec91082ac62fd56f153b4001",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 15.63s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.07088232401292771",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0010179545497521758, \"max\": 0.0017924399580806494, \"count\": 30}, \"list_proposals\": {\"median\": 0.0023000945220701396, \"max\": 0.006481789983808994, \"count\": 30}, \"get_catalogue\": {\"median\": 7.878500036895275e-05, \"max\": 0.00012839003466069698, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.030861727485898882, \"max\": 0.08706437202636153}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.03953154699411243, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.029405937995761633, \"deadline_seconds\": 0.8288637980585918, \"timeout\": 0.7995565610472113, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.03294363699387759}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.02963614696636796, \"deadline_seconds\": 0.8288637980585918, \"timeout\": 0.799269111128524, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.03325208695605397}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.02970890700817108, \"deadline_seconds\": 0.8288637980585918, \"timeout\": 0.7991791310487315, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.03311433701310307}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.03273509698919952, \"deadline_seconds\": 0.8288637980585918, \"timeout\": 0.7962320310762152, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.03335641697049141}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.09407451096922159, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.08277969202026725, \"deadline_seconds\": 0.8823169521056116, \"timeout\": 0.7996421391144395, \"start_order\": 1, \"end_order\": 8, \"end_seconds\": 0.0859136120416224}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.08382934203837067, \"deadline_seconds\": 0.8823169521056116, \"timeout\": 0.7985882901120931, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.08569187205284834}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.08398433204274625, \"deadline_seconds\": 0.8823169521056116, \"timeout\": 0.7983821501256898, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.08534330199472606}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.08467564196325839, \"deadline_seconds\": 0.8823169521056116, \"timeout\": 0.7977203601039946, \"start_order\": 4, \"end_order\": 5, \"end_seconds\": 0.0851284220116213}]}"
+                }
+              }
+            },
+            {
+              "iteration": 12,
+              "exit_status": 0,
+              "seconds": 23.544,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "40c8d3dd2f5d2082bf1de371eb7628803a744da536c646919a401e6d9342ed68",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 16.03s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.04312027699779719",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0014340500347316265, \"max\": 0.004418930038809776, \"count\": 30}, \"list_proposals\": {\"median\": 0.0033218495082110167, \"max\": 0.006106368964537978, \"count\": 30}, \"get_catalogue\": {\"median\": 7.433496648445725e-05, \"max\": 0.0001174599165096879, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.021979878016281873, \"max\": 0.06519196403678507}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.06934431393165141, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.06212863395921886, \"deadline_seconds\": 0.8615133439889178, \"timeout\": 0.7995092299534008, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.06263296399265528}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.062394113978371024, \"deadline_seconds\": 0.8615133439889178, \"timeout\": 0.799164570053108, \"start_order\": 2, \"end_order\": 8, \"end_seconds\": 0.06291352398693562}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.062462143949232996, \"deadline_seconds\": 0.8615133439889178, \"timeout\": 0.7990757600637153, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.06273863394744694}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.06251829396933317, \"deadline_seconds\": 0.8615133439889178, \"timeout\": 0.7990160500630736, \"start_order\": 4, \"end_order\": 7, \"end_seconds\": 0.06283372396137565}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.07612652296666056, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.0718393229180947, \"deadline_seconds\": 0.8715577829862013, \"timeout\": 0.7998073600465432, \"start_order\": 1, \"end_order\": 6, \"end_seconds\": 0.0727298129349947}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.07193297299090773, \"deadline_seconds\": 0.8715577829862013, \"timeout\": 0.799651850014925, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.07282545289490372}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.07243943295907229, \"deadline_seconds\": 0.8715577829862013, \"timeout\": 0.7994582400424406, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.0731618229765445}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.07252755295485258, \"deadline_seconds\": 0.8715577829862013, \"timeout\": 0.7990632799919695, \"start_order\": 4, \"end_order\": 5, \"end_seconds\": 0.07260744296945632}]}"
+                }
+              }
+            },
+            {
+              "iteration": 13,
+              "exit_status": 0,
+              "seconds": 23.264,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "d71d996ee6d45a16e564c81032e104230a6cbb3aac964d05b0dea6d8eae35a96",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 16.59s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.03750742704141885",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0009920555748976767, \"max\": 0.0033864500001072884, \"count\": 30}, \"list_proposals\": {\"median\": 0.002089754503685981, \"max\": 0.0057669400703161955, \"count\": 30}, \"get_catalogue\": {\"median\": 7.335044210776687e-05, \"max\": 0.00014021003153175116, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.02807052800199017, \"max\": 0.04395479604136199}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.0691198839340359, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.06482834392227232, \"deadline_seconds\": 0.8641054140171036, \"timeout\": 0.7994257800746709, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.06546306400559843}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.06512446398846805, \"deadline_seconds\": 0.8641054140171036, \"timeout\": 0.7990345701109618, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.06566872401162982}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.06523349392227829, \"deadline_seconds\": 0.8641054140171036, \"timeout\": 0.79892389010638, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.06590815400704741}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.06531110394280404, \"deadline_seconds\": 0.8641054140171036, \"timeout\": 0.7988220601109788, \"start_order\": 4, \"end_order\": 7, \"end_seconds\": 0.06580380396917462}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.07511571294162422, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.07018398400396109, \"deadline_seconds\": 0.8696561839897186, \"timeout\": 0.7996337700169533, \"start_order\": 1, \"end_order\": 8, \"end_seconds\": 0.07171170390211046}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.07037123397458345, \"deadline_seconds\": 0.8696561839897186, \"timeout\": 0.7993470900692046, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.07131556398235261}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.0704740840010345, \"deadline_seconds\": 0.8696561839897186, \"timeout\": 0.799216530052945, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.07113632396794856}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.07054580398835242, \"deadline_seconds\": 0.8696561839897186, \"timeout\": 0.7991364300251007, \"start_order\": 4, \"end_order\": 5, \"end_seconds\": 0.0709621439455077}]}"
+                }
+              }
+            },
+            {
+              "iteration": 14,
+              "exit_status": 0,
+              "seconds": 24.283,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "0bba5763c1c850fec0315844af1d53effd8d1fd65edab984b6f4a6f9ae628094",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 16.90s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.07374424405861646",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0010937844635918736, \"max\": 0.0019052899442613125, \"count\": 30}, \"list_proposals\": {\"median\": 0.0024526200140826404, \"max\": 0.005453419988043606, \"count\": 30}, \"get_catalogue\": {\"median\": 9.199499618262053e-05, \"max\": 0.0001390700927004218, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.03232390701305121, \"max\": 0.09314368199557066}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.07116449298337102, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.06542077392805368, \"deadline_seconds\": 0.8648521340219304, \"timeout\": 0.7995423501124606, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.067351063946262}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.06651996390428394, \"deadline_seconds\": 0.8648521340219304, \"timeout\": 0.7984378400724381, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.06850937393028289}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.06664519396144897, \"deadline_seconds\": 0.8648521340219304, \"timeout\": 0.7982400500914082, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.0683496039127931}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.0667105239117518, \"deadline_seconds\": 0.8648521340219304, \"timeout\": 0.7981650701258332, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.06860820390284061}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.03874597593676299, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.028677696944214404, \"deadline_seconds\": 0.828415096970275, \"timeout\": 0.7997973100282252, \"start_order\": 1, \"end_order\": 7, \"end_seconds\": 0.0318150669336319}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.02875141694676131, \"deadline_seconds\": 0.828415096970275, \"timeout\": 0.7996886899927631, \"start_order\": 2, \"end_order\": 5, \"end_seconds\": 0.031524866935797036}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.028818056918680668, \"deadline_seconds\": 0.828415096970275, \"timeout\": 0.7996183099457994, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.03169531701132655}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.03102900693193078, \"deadline_seconds\": 0.828415096970275, \"timeout\": 0.7975053399568424, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.03218461701180786}]}"
+                }
+              }
+            },
+            {
+              "iteration": 15,
+              "exit_status": 0,
+              "seconds": 22.883,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "4c478b086dcbf3954fc5d3d88de1a09b51eca8e8d3e99ff486e818f62fa94ded",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 14.47s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.07079569390043616",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0010155150084756315, \"max\": 0.005535730044357479, \"count\": 30}, \"list_proposals\": {\"median\": 0.0019494150183163583, \"max\": 0.004550489014945924, \"count\": 30}, \"get_catalogue\": {\"median\": 6.677501369267702e-05, \"max\": 0.00012046995107084513, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.0145734689431265, \"max\": 0.04138972598593682}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.03616519703064114, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.03290985699277371, \"deadline_seconds\": 0.832319948123768, \"timeout\": 0.7995164911262691, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.033458997029811144}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.03315992699936032, \"deadline_seconds\": 0.832319948123768, \"timeout\": 0.7992092401254922, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.03358976705931127}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.033265647012740374, \"deadline_seconds\": 0.832319948123768, \"timeout\": 0.7990833111107349, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.033746657078154385}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.033332407008856535, \"deadline_seconds\": 0.832319948123768, \"timeout\": 0.7990109911188483, \"start_order\": 4, \"end_order\": 7, \"end_seconds\": 0.033681227010674775}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.02997341798618436, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.02691153809428215, \"deadline_seconds\": 0.8266811480280012, \"timeout\": 0.799835370038636, \"start_order\": 1, \"end_order\": 7, \"end_seconds\": 0.0276427180506289}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.0269817280350253, \"deadline_seconds\": 0.8266811480280012, \"timeout\": 0.7997228800086305, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.02755130804143846}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.027035558014176786, \"deadline_seconds\": 0.8266811480280012, \"timeout\": 0.7996655999450013, \"start_order\": 3, \"end_order\": 5, \"end_seconds\": 0.027468068059533834}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.02739163802471012, \"deadline_seconds\": 0.8266811480280012, \"timeout\": 0.7993727199500427, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.0279367680195719}]}"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "affinity_cpus": [
+            0,
+            1
+          ],
+          "load_workers": 2,
+          "load_code": "import hashlib\nwhile True: hashlib.pbkdf2_hmac('sha256', b'inbox-ci-load', b'event-proof', 10000)",
+          "load_cpu_seconds": [
+            88.25,
+            83.72
+          ],
+          "load_cleanup_exit_statuses": [
+            -15,
+            -15
+          ],
+          "runs": [
+            {
+              "iteration": 16,
+              "exit_status": 0,
+              "seconds": 25.43,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "b0db84dfe391c544860876ebedb57d7e0f455b0908ec7e0a740e4257321417a2",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 16.31s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.07246141403447837",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.001021110510919243, \"max\": 0.0019632800249382854, \"count\": 30}, \"list_proposals\": {\"median\": 0.00201913999626413, \"max\": 0.005369719001464546, \"count\": 30}, \"get_catalogue\": {\"median\": 6.425951141864061e-05, \"max\": 0.0001022400101646781, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.01528734399471432, \"max\": 0.10472644097171724}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.0390774259576574, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.029263686970807612, \"deadline_seconds\": 0.8287360570393503, \"timeout\": 0.7995824300451204, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.031177686993032694}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.02967536693904549, \"deadline_seconds\": 0.8287360570393503, \"timeout\": 0.7991509600542486, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.03154815698508173}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.029783606994897127, \"deadline_seconds\": 0.8287360570393503, \"timeout\": 0.7989948000758886, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.031388636911287904}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.030908626969903708, \"deadline_seconds\": 0.8287360570393503, \"timeout\": 0.7979477200424299, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.03167700697667897}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.07817553298082203, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.07108546397648752, \"deadline_seconds\": 0.8706953440560028, \"timeout\": 0.7997124900575727, \"start_order\": 1, \"end_order\": 8, \"end_seconds\": 0.07240773399826139}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.07123991404660046, \"deadline_seconds\": 0.8706953440560028, \"timeout\": 0.799527551047504, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.07201974396593869}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.07132191397249699, \"deadline_seconds\": 0.8706953440560028, \"timeout\": 0.7994017010787502, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.07189089397434145}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.07167542399838567, \"deadline_seconds\": 0.8706953440560028, \"timeout\": 0.7990546900546178, \"start_order\": 4, \"end_order\": 5, \"end_seconds\": 0.07176920399069786}]}"
+                }
+              }
+            },
+            {
+              "iteration": 17,
+              "exit_status": 0,
+              "seconds": 22.62,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "715be01dd864e8a2612225c0cb1045a48b69e14045e480630a49fba12a75064c",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 16.02s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.05981804395560175",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0010178800439462066, \"max\": 0.00148426101077348, \"count\": 30}, \"list_proposals\": {\"median\": 0.00028180499793961644, \"max\": 0.005758840008638799, \"count\": 30}, \"get_catalogue\": {\"median\": 8.573493687435985e-05, \"max\": 0.0001104200491681695, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.031069357530213892, \"max\": 0.08385097200516611}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.07803658302873373, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.07194969395641237, \"deadline_seconds\": 0.8713308140868321, \"timeout\": 0.7995294200954959, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.07250817399471998}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.07221601402852684, \"deadline_seconds\": 0.8713308140868321, \"timeout\": 0.7991637201048434, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.07268605404533446}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.07228703401051462, \"deadline_seconds\": 0.8713308140868321, \"timeout\": 0.7990682300878689, \"start_order\": 3, \"end_order\": 7, \"end_seconds\": 0.0728188439970836}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.07236883405130357, \"deadline_seconds\": 0.8713308140868321, \"timeout\": 0.7989951401250437, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.07293253403622657}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.09279336198233068, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.08252487296704203, \"deadline_seconds\": 0.8822265730705112, \"timeout\": 0.799777390086092, \"start_order\": 1, \"end_order\": 7, \"end_seconds\": 0.08411140297539532}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.08261768298689276, \"deadline_seconds\": 0.8822265730705112, \"timeout\": 0.7996366600273177, \"start_order\": 2, \"end_order\": 5, \"end_seconds\": 0.083671192987822}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.08268854301422834, \"deadline_seconds\": 0.8822265730705112, \"timeout\": 0.7995613100938499, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.08378768304828554}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.08329023304395378, \"deadline_seconds\": 0.8822265730705112, \"timeout\": 0.7990298200165853, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.08503919304348528}]}"
+                }
+              }
+            },
+            {
+              "iteration": 18,
+              "exit_status": 0,
+              "seconds": 22.658,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "e79f763927661ba34e10a84c2f986cc808a56f86d70513e294a15965fed2cac5",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 15.70s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.07463099400047213",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0009627199615351856, \"max\": 0.0038637700490653515, \"count\": 30}, \"list_proposals\": {\"median\": 0.0019036799785681069, \"max\": 0.0035643400624394417, \"count\": 30}, \"get_catalogue\": {\"median\": 6.137002492323518e-05, \"max\": 8.480099495500326e-05, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.014163913496304303, \"max\": 0.09250144194811583}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.03940811601933092, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.028786537004634738, \"deadline_seconds\": 0.8282988670980558, \"timeout\": 0.799603580031544, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.030556237092241645}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.02907239703927189, \"deadline_seconds\": 0.8282988670980558, \"timeout\": 0.7992626300547272, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.030761547037400305}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.03005802701227367, \"deadline_seconds\": 0.8282988670980558, \"timeout\": 0.7983288200339302, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.032978637027554214}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.030349887092597783, \"deadline_seconds\": 0.8282988670980558, \"timeout\": 0.7980500101111829, \"start_order\": 4, \"end_order\": 7, \"end_seconds\": 0.0308922870317474}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.07696787395980209, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.07165177399292588, \"deadline_seconds\": 0.8713902640156448, \"timeout\": 0.7998189700301737, \"start_order\": 1, \"end_order\": 6, \"end_seconds\": 0.07305628398898989}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.07173253397922963, \"deadline_seconds\": 0.8713902640156448, \"timeout\": 0.7996821299893782, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.07321521395351738}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.07200254395138472, \"deadline_seconds\": 0.8713902640156448, \"timeout\": 0.7994935699971393, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.07358277402818203}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.07208444399293512, \"deadline_seconds\": 0.8713902640156448, \"timeout\": 0.7993323099799454, \"start_order\": 4, \"end_order\": 5, \"end_seconds\": 0.07274271396454424}]}"
+                }
+              }
+            },
+            {
+              "iteration": 19,
+              "exit_status": 0,
+              "seconds": 22.142,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "58301ef1c64477b341f3b32bed3d8ccacb9ce23fbd8ebf2dd7ae8f4c210fe44e",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 15.55s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.08015096304006875",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0010481849894858897, \"max\": 0.0023762299679219723, \"count\": 30}, \"list_proposals\": {\"median\": 0.0020624694880098104, \"max\": 0.006443988997489214, \"count\": 30}, \"get_catalogue\": {\"median\": 8.197047282010317e-05, \"max\": 0.0001457200851291418, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.027322907524649054, \"max\": 0.08679685299284756}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.030701717943884432, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.027725307969376445, \"deadline_seconds\": 0.8272111280821264, \"timeout\": 0.7995837801136076, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.028182317968457937}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.027926716953516006, \"deadline_seconds\": 0.8272111280821264, \"timeout\": 0.7993214400485158, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.028340058051981032}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.028029148001223803, \"deadline_seconds\": 0.8272111280821264, \"timeout\": 0.7992076700320467, \"start_order\": 3, \"end_order\": 8, \"end_seconds\": 0.028510618023574352}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.02809130703099072, \"deadline_seconds\": 0.8272111280821264, \"timeout\": 0.7991401611361653, \"start_order\": 4, \"end_order\": 7, \"end_seconds\": 0.028424978023394942}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.07520098390523344, \"events\": [{\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.06988706393167377, \"deadline_seconds\": 0.8695642940001562, \"timeout\": 0.799755520070903, \"start_order\": 1, \"end_order\": 7, \"end_seconds\": 0.07163287396542728}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.06996868399437517, \"deadline_seconds\": 0.8695642940001562, \"timeout\": 0.7996246300172061, \"start_order\": 2, \"end_order\": 6, \"end_seconds\": 0.07152145390864462}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.0700295849237591, \"deadline_seconds\": 0.8695642940001562, \"timeout\": 0.7995576490648091, \"start_order\": 3, \"end_order\": 5, \"end_seconds\": 0.0713769739959389}, {\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.07063416391611099, \"deadline_seconds\": 0.8695642940001562, \"timeout\": 0.7990398900583386, \"start_order\": 4, \"end_order\": 8, \"end_seconds\": 0.0719915539957583}]}"
+                }
+              }
+            },
+            {
+              "iteration": 20,
+              "exit_status": 0,
+              "seconds": 23.513,
+              "cases": 38,
+              "passed": 38,
+              "case_names": [
+                "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+                "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+                "test_human_inbox_200_meetings_within_budget",
+                "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+                "test_three_owner_reads_share_one_allowance_concurrently",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+                "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+                "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+                "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+                "test_exhausted_parent_budget_names_all_three_reads",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+                "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+                "test_consultation_capacity_is_bounded_and_reported",
+                "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+                "test_owner_pagination_remains_degraded_and_preserves_available_items",
+                "test_two_owners_start_together_with_identical_deadline[consultation]",
+                "test_two_owners_start_together_with_identical_deadline[research]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+                "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+                "test_one_late_owner_retains_other_owner_items[consultation]",
+                "test_one_late_owner_retains_other_owner_items[research]",
+                "test_research_error_keeps_consultation_review[401]",
+                "test_research_error_keeps_consultation_review[403]",
+                "test_research_error_keeps_consultation_review[503]",
+                "test_research_capacity_is_bounded_without_hiding_consultation",
+                "test_research_pagination_is_preserved",
+                "test_common_owner_deadline_never_extends_parent[-1]",
+                "test_common_owner_deadline_never_extends_parent[0.15]",
+                "test_late_research_retains_slot_until_finished_then_reuses_it"
+              ],
+              "output_sha256": "690d096ea2a3b22086c39be1efdb77a6bd9e1f1049298ccf8e8148a5aec342e7",
+              "terminal_output": "......................................                                   [100%]\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n38 passed, 3 warnings in 15.82s\n",
+              "properties": {
+                "test_human_inbox_200_meetings_within_budget": {
+                  "human_inbox_200_meetings_seconds": "0.032638737000525",
+                  "human_inbox_surface_budget_seconds": "1.0"
+                },
+                "test_three_owner_reads_share_one_allowance_concurrently": {
+                  "local_measurements_json": "{\"kind\": \"local simulated transport; not hosted evidence\", \"calls\": 30, \"owner_reads_seconds\": {\"list_meetings\": {\"median\": 0.0010214450303465128, \"max\": 0.0016933599254116416, \"count\": 30}, \"list_proposals\": {\"median\": 0.0021322090178728104, \"max\": 0.006717448937706649, \"count\": 30}, \"get_catalogue\": {\"median\": 6.743997801095247e-05, \"max\": 0.0001047300174832344, \"count\": 30}}, \"inbox_seconds\": {\"median\": 0.014583719021175057, \"max\": 0.09654461208265275}}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[consultation]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"consultation\", \"inbox_seconds\": 0.08076190296560526, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.06708498392254114, \"deadline_seconds\": 0.8664571540430188, \"timeout\": 0.799507710034959, \"start_order\": 1, \"end_order\": 5, \"end_seconds\": 0.07034722401294857}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.06737971294205636, \"deadline_seconds\": 0.8664571540430188, \"timeout\": 0.7991269300691783, \"start_order\": 2, \"end_order\": 8, \"end_seconds\": 0.07232980302069336}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.06843339302577078, \"deadline_seconds\": 0.8664571540430188, \"timeout\": 0.7981243110261858, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.07133488298859447}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.06853602302726358, \"deadline_seconds\": 0.8664571540430188, \"timeout\": 0.797954110079445, \"start_order\": 4, \"end_order\": 7, \"end_seconds\": 0.07149426301475614}]}"
+                },
+                "test_two_owners_start_together_with_identical_deadline[research]": {
+                  "parallel_owner_measurements_json": "{\"kind\": \"local simulated HTTP transport; not hosted evidence\", \"slow_owner\": \"research\", \"inbox_seconds\": 0.08189452299848199, \"events\": [{\"owner\": \"research\", \"path\": \"/api/research/tickets\", \"start_seconds\": 0.07232160400599241, \"deadline_seconds\": 0.8719591040862724, \"timeout\": 0.7997230200562626, \"start_order\": 1, \"end_order\": 8, \"end_seconds\": 0.07411533303093165}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings\", \"start_seconds\": 0.0729818029794842, \"deadline_seconds\": 0.8719591040862724, \"timeout\": 0.799054570030421, \"start_order\": 2, \"end_order\": 7, \"end_seconds\": 0.07373640302103013}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/proposals\", \"start_seconds\": 0.07308465300593525, \"deadline_seconds\": 0.8719591040862724, \"timeout\": 0.7989045110298321, \"start_order\": 3, \"end_order\": 6, \"end_seconds\": 0.07363493298180401}, {\"owner\": \"consultation\", \"path\": \"/api/consult/meetings/catalogue\", \"start_seconds\": 0.0731443630065769, \"deadline_seconds\": 0.8719591040862724, \"timeout\": 0.7988368200603873, \"start_order\": 4, \"end_order\": 5, \"end_seconds\": 0.07348002307116985}]}"
+                }
+              }
+            }
+          ]
         }
       ]
     }
@@ -753,7 +1812,7 @@
       "root_cause_class": "Required check that fails under CI load (market-data owner)",
       "disposition": "Coordinator explicitly widened same-file scope in the canonical task and reopened this existing task; repaired by event/deadline proof in this delivery. Original failed run preserved in validation.pre_scope_expansion_cpu_load_full_file.",
       "previous_disposition": "Blocking acceptance 5. Coordinator must attach this residual to the existing register class and authorize a scoped repair or provide the owning task before this chain closes. This worker did not change the register or the out-of-scope assertion.",
-      "status": "source repair under validation"
+      "status": "resolved in source; independent review pending"
     }
   ],
   "runtime_budget": {
@@ -766,7 +1825,7 @@
     "cleanup": "No new hosted resource. Existing static repository evidence updated. Bounded local validation batches use two CPU subprocesses; all load workers terminated and waited before any handoff. Temporary XML/logs are local validation artifacts under /tmp; no recurring writer or cleanup job added."
   },
   "hosted_verification": "Not performed. No VM/SSH/key access. Hosted verification remains with the later operator acceptance task.",
-  "next_action": "Collect every bounded test/load batch terminal result before publication/handoff.",
+  "next_action": "Publish exact source/evidence head to PR #8064 and hand off to assigned reviewer Claude2; no owner approval, merge or done before canonical gates.",
   "scope_authorization": {
     "source": "canonical task next and generated task-scoped brief on resumed owned_in_progress_dispatch",
     "scope": "All wall-clock pass/fail conditions in this one test file; every other assertion remains. No product, other test file or register edits.",
