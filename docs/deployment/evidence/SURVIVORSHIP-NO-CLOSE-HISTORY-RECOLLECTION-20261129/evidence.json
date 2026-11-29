@@ -3,7 +3,7 @@
   "task_id": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
   "owner": "Codex",
   "reviewer": "Codex2",
-  "updated_at": "2026-11-29T13:32:32.603505+00:00",
+  "updated_at": "2026-11-29T13:37:53.723322+00:00",
   "claims": {
     "source_ready_for_independent_review": true,
     "merged": false,
@@ -284,6 +284,12 @@
       "command": "PYTHONPATH=deploy/collector:. timeout 240 .venv-pantheon/bin/python -m pytest deploy/collector/tests services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py services/source_ingestion/tests/test_collector_paused_recovery.py -q",
       "exit_code": 0,
       "result": "745 passed, 7 skipped in 156.71s after composing current dev 7055a8c4f; no code changes during batch. Current-base storage manifest and git diff --check also terminal exit 0."
+    },
+    {
+      "command": "gh run view 46265628979 --json status,conclusion; gh run view 46265628911 --json status,conclusion",
+      "exit_code": 0,
+      "head": "9ac93096eedd7b0f7dca6faee57306dfe1af6583",
+      "result": "Both runs terminal completed/success on prior refreshed head. Current base subsequently advanced with unrelated Agora/BFF #8061; source changes are preserved and local 745/7 batch repeated on that composition. Fresh final-head CI must be collected before approval; these are not its results."
     }
   ],
   "negative_control": {
