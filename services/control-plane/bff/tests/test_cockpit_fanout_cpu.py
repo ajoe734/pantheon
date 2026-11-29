@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -372,6 +373,21 @@ def test_snapshot_entry_byte_and_ttl_limits(monkeypatch):
         with pytest.raises(ValueError):
             snapshots.read("error", lambda: (_ for _ in ()).throw(ValueError("owner unavailable")))
     assert "error" not in snapshots.entries
+
+
+@pytest.mark.parametrize("route,cache_name", [
+    ("/bff/management/persona-league", "_pm12_league_snapshots"),
+    ("/bff/management/persona-fleet", "_persona_fleet_snapshots"),
+])
+def test_persona_snapshot_keys_retain_only_caller_digest(hosted_client, route, cache_name):
+    client, _ = hosted_client
+    caller = source._make_auth_header()
+    assert client.get(route, headers={"Authorization": caller}).status_code == 200
+    keys = list(getattr(ps, cache_name).entries)
+    assert keys
+    digest = hashlib.sha256(caller.encode()).digest()
+    assert all(digest in key for key in keys)
+    assert all(caller not in key for key in keys)
 
 
 def test_snapshot_caller_tenant_and_command_isolation():

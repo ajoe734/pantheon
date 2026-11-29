@@ -9737,7 +9737,8 @@ def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[s
     store = _get_active_read_store()
     try:
         key = (weakref.ref(store), id(_persona_provisioning_store()),
-               str(tenant_id or "").strip(), selected_tenant.get(), owner_authorization.get())
+               str(tenant_id or "").strip(), selected_tenant.get(),
+               hashlib.sha256((owner_authorization.get() or "").encode()).digest())
         hash(key)
     except TypeError:
         return compute()
@@ -11880,7 +11881,7 @@ def _persona_fleet_shared_payload(
         store_ref,
         id(_persona_provisioning_store()),
         str(tenant_id or "").strip(),
-        selected_tenant.get(), owner_authorization.get(),
+        selected_tenant.get(), hashlib.sha256((owner_authorization.get() or "").encode()).digest(),
         state, health, deployment_stage, market_scope, q, purpose, data_scope,
         archived, page_token, page_size, viewer_user_id,
     )
