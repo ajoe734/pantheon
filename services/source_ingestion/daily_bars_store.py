@@ -800,17 +800,20 @@ class DailyBarsStore:
         connector_id: str | None = None,
         observed_at: str | None = None,
     ) -> dict[str, Any]:
-        """Record the venue captures a day's lineage lacks, together with the bars of those captures.
+        """Add the bars of the retained venue captures that a day does not hold, and record their captures.
 
-        ``rows`` are ``extract_rows`` output of the retained run files. Only rows of a venue whose capture the committed
-        day does not back (``lineage_venues``: a lineage entry left by an interrupted write does not count) are
-        considered, and only keys the day does not hold are added (under ``ingest_run_id``). The capture facts are the
-        ones an ordinary ``write_day`` of the same rows records (``_captures_of``: one per distinct ``row_source_id``),
-        so the not traded join of the survivorship attestation reads a repaired day like a written one. A stored row
-        is never changed, so prices and volumes of a stored key stay as they are. A day with no manifest (never stored)
-        is created. A venue with nothing to add is reported in ``venues_unrecorded`` and not recorded, because a
-        capture without its bars would claim coverage the store does not have. A second call finds the venue
-        recorded and writes nothing."""
+        ``rows`` are ``extract_rows`` output of the retained run files (conflicting duplicates already refused there).
+        Every row that carries a venue capture (TWSE, TPEx) is compared with the committed day by key, over all its
+        manifest files (price and ``status_only``), whether or not the day's lineage already records that venue: a
+        recorded venue whose capture is partial gets its missing keys too (review R2 B1). Only keys the day does not
+        hold are added (under ``ingest_run_id``); a stored row is never changed, so prices and volumes of a stored key
+        stay as they are, and a stored key whose run file copy has other prices is counted (``differs_from_stored``),
+        never replaced. The capture facts recorded are the ones an ordinary ``write_day`` of the added rows records
+        (``_captures_of``: one per distinct ``row_source_id``), so the not traded join of the survivorship attestation
+        reads a repaired day like a written one. A day with no manifest (never stored) is created. A venue that is not
+        recorded and has nothing to add stays unrecorded (``venues_unrecorded``), because a capture without its bars
+        would claim coverage the store does not have. ``per_venue`` is the stored-vs-run key comparison per venue. A
+        second call finds every key stored and writes nothing."""
         pa, pq = _require_pyarrow()
         if validate_trade_date(trade_date) != trade_date:
             raise DailyBarsError(f"trade_date {trade_date!r} is not an ISO date")
@@ -818,37 +821,52 @@ class DailyBarsStore:
             if row.get("trade_date") != trade_date:
                 raise DailyBarsError("row trade_date does not match the partition being written")
         out: dict[str, Any] = {"trade_date": trade_date, "added_rows": 0, "kept_existing": 0, "venues_recorded": [],
-                               "venues_unrecorded": [], "written": False, "created_day": False}
+                               "venues_unrecorded": [], "written": False, "created_day": False, "per_venue": {},
+                               "stored_keys_before": 0, "stored_keys_after": 0}
         self.bars_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
         with self._lock, open(self.manifest_dir / ".lock", "a+") as lock_handle:
             fcntl.flock(lock_handle, fcntl.LOCK_EX)
             try:
                 recorded = self.lineage_venues(trade_date)
-                wanted = [r for r in rows if (r.get("_capture") or {}).get("venue") not in recorded and r.get("_capture")]
-                if not wanted:
-                    return out
                 manifest = self.read_manifest(trade_date)
                 current = self._read_day_rows(manifest) if manifest else {}
+                out["stored_keys_before"] = out["stored_keys_after"] = len(current)
+                wanted = [r for r in rows if (r.get("_capture") or {}).get("venue")]
+                per_venue = out["per_venue"]
+                for venue in sorted({r["_capture"]["venue"] for r in wanted} | recorded):
+                    per_venue[venue] = {"recorded_before": venue in recorded, "run_keys": 0, "already_stored": 0,
+                                        "added": 0, "differs_from_stored": 0}
+                if not wanted:
+                    return out
                 merged = {key: {k: old.get(k) for k in _RAW_ROW_FIELDS} for key, old in current.items()}
                 added: list[dict[str, Any]] = []
                 for row in wanted:
                     key = (row["market"], row["symbol"], row["trade_date"])
+                    count = per_venue[row["_capture"]["venue"]]
+                    count["run_keys"] += 1
                     if key in merged:
                         out["kept_existing"] += 1
+                        count["already_stored"] += 1
+                        old = current.get(key) or merged[key]
+                        if any(old.get(f) != row.get(f) for f in ("open", "high", "low", "close")):
+                            count["differs_from_stored"] += 1
                         continue
                     fixed = {**row, "ingest_run_id": ingest_run_id, "lineage_ref": ingest_run_id}
                     merged[key] = {k: fixed.get(k) for k in _RAW_ROW_FIELDS}
                     added.append(fixed)
-                out["venues_unrecorded"] = sorted({r["_capture"]["venue"] for r in wanted} - {r["_capture"]["venue"] for r in added})
+                    count["added"] += 1
+                added_venues = {r["_capture"]["venue"] for r in added}
+                out["venues_unrecorded"] = sorted(v for v in per_venue if v not in recorded and v not in added_venues)
                 if not added:
                     return out
                 out["added_rows"] = len(added)
-                out["venues_recorded"] = sorted({r["_capture"]["venue"] for r in added})
+                out["venues_recorded"] = sorted(added_venues)
                 out["created_day"] = manifest is None
                 out["written"] = self._publish_day(
                     pa, pq, trade_date, manifest, merged, ingest_run_id=ingest_run_id, calendar_evidence=None,
                     connector_id=connector_id, observed_at=observed_at, captures=self._captures_of(added))
+                out["stored_keys_after"] = len(merged)
                 return out
             finally:
                 fcntl.flock(lock_handle, fcntl.LOCK_UN)

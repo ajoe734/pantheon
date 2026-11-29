@@ -423,16 +423,105 @@ def test_a_session_whose_run_files_hold_a_venue_capture_the_lineage_lacks_is_rep
         ("TWSE", "collector-tw-twse-price-history", "MI_INDEX", "s-2330")]  # the shape write_day records
 
 
-def test_a_session_that_already_holds_both_captures_is_untouched(tmp_path):
+def test_a_session_that_already_holds_every_run_key_of_both_captures_is_untouched(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    twse = [venue_rec("2330", DAY, 2010.0, "TWSE"), _not_traded("1102", DAY, "TWSE")]  # price and status_only files
+    store.write_records(twse, ingest_run_id="ingest-twse", default_market="TW")
+    store.write_records([venue_rec("6488", DAY, 500.0, "TPEx")], ingest_run_id="ingest-tpex", default_market="TW")
+    write_run(tmp_path, DAY, "ingest-twse", [run_line(r) for r in twse])
+    write_run(tmp_path, DAY, "ingest-tpex", [run_line(venue_rec("6488", DAY, 500.0, "TPEx"))])
+    manifest, lineage = store.read_manifest(DAY), (store.lineage_dir / f"date={DAY}.json").read_bytes()
+    report = DailyBarsCompleter(store).run(capture_repair=True)
+    assert report["capture_repaired_days"] == [] and report["capture_complete_days"] == 1
+    assert report["capture_partial_days"] == {} and report["capture_pending_days"] == 0
+    assert store.read_manifest(DAY) == manifest and (store.lineage_dir / f"date={DAY}.json").read_bytes() == lineage
+    day = DailyBarsCompleter(store).load_state()["captures"][DAY]
+    assert day["status"] == "complete" and day["stored_keys_before"] == day["stored_keys_after"] == 3
+    assert day["per_venue"]["TWSE"] == {"recorded_before": True, "run_keys": 2, "already_stored": 2, "added": 0,
+                                        "differs_from_stored": 0}
+
+
+@pytest.mark.parametrize("partial_venue", ["TWSE", "TPEx"])
+def test_a_recorded_venue_whose_capture_is_partial_gets_its_missing_keys(tmp_path, partial_venue):
+    """Review R2 B1: both venues recorded, stored 2330 and 6488, the run file of one venue also holds another key."""
+    store = DailyBarsStore(tmp_path)
+    store.write_records([venue_rec("2330", DAY, 2010.0, "TWSE")], ingest_run_id="ingest-twse", default_market="TW")
+    store.write_records([venue_rec("6488", DAY, 500.0, "TPEx")], ingest_run_id="ingest-tpex", default_market="TW")
+    extra = venue_rec("1101", DAY, 40.0, "TWSE") if partial_venue == "TWSE" else venue_rec("6499", DAY, 60.0, "TPEx")
+    write_run(tmp_path, DAY, "ingest-twse", [run_line(venue_rec("2330", DAY, 2010.0, "TWSE"))] +
+              ([run_line(extra)] if partial_venue == "TWSE" else []))
+    write_run(tmp_path, DAY, "ingest-tpex", [run_line(venue_rec("6488", DAY, 500.0, "TPEx"))] +
+              ([run_line(extra)] if partial_venue == "TPEx" else []))
+    before = all_rows(store, DAY)
+    assert lineage_venues(store, DAY) == {"TWSE", "TPEx"}
+    report = DailyBarsCompleter(store).run(capture_repair=True)
+    assert report["capture_repaired_days"] == [DAY] and report["capture_rows_added"] == 1
+    assert report["capture_complete_days"] == 0 and report["capture_pending_days"] == 0
+    after = all_rows(store, DAY)
+    assert {k: after[k] for k in before} == before and set(after) == set(before) | {extra.metadata["symbol"]}
+    assert after[extra.metadata["symbol"]][3] == f"capture-repair-{DAY}" and store.verify_day(DAY)["verified"]
+    day = DailyBarsCompleter(store).load_state()["captures"][DAY]
+    assert day["per_venue"][partial_venue] == {"recorded_before": True, "run_keys": 2, "already_stored": 1,
+                                               "added": 1, "differs_from_stored": 0}
+    assert day["reasons"] == [] and day["stored_keys_before"] == 2 and day["stored_keys_after"] == 3
+    again = DailyBarsCompleter(store).run(capture_repair=True)  # idempotent
+    assert again["capture_repaired_days"] == [] and all_rows(store, DAY) == after
+    (tmp_path / "daily_bars_completion_state.json").unlink()  # lost state: compares again, writes nothing
+    fresh = DailyBarsCompleter(store).run(capture_repair=True)
+    assert fresh["capture_repaired_days"] == [] and fresh["capture_complete_days"] == 1
+
+
+def test_conflicting_run_copies_are_refused_and_the_day_is_reported_partial_with_the_reason(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([venue_rec("6488", DAY, 500.0, "TPEx")], ingest_run_id="ingest-tpex", default_market="TW")
+    write_run(tmp_path, DAY, "ingest-twse-a", [run_line(venue_rec("2330", DAY, 2010.0, "TWSE")),
+                                                run_line(venue_rec("1101", DAY, 40.0, "TWSE"))])
+    write_run(tmp_path, DAY, "ingest-twse-b", [run_line(venue_rec("1101", DAY, 41.0, "TWSE"))])  # disagrees on close
+    write_run(tmp_path, DAY, "ingest-tpex", [run_line(venue_rec("6488", DAY, 500.0, "TPEx"))])
+    report = DailyBarsCompleter(store).run(capture_repair=True)
+    assert set(all_rows(store, DAY)) == {"6488", "2330"} and report["capture_repaired_days"] == [DAY]
+    assert report["capture_partial_days"] == {DAY: ["1 keys refused as conflicting duplicates in the run files"]}
+    assert report["capture_partial_total"] == 1
+
+
+def test_a_stored_key_whose_run_copy_differs_is_kept_and_noted(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([venue_rec("2330", DAY, 2010.0, "TWSE"), venue_rec("6488", DAY, 500.0, "TPEx")],
+                        ingest_run_id="ingest-a", default_market="TW")
+    write_run(tmp_path, DAY, "ingest-twse", [run_line(venue_rec("2330", DAY, 2020.0, "TWSE"))])
+    write_run(tmp_path, DAY, "ingest-tpex", [run_line(venue_rec("6488", DAY, 500.0, "TPEx"))])
+    manifest = store.read_manifest(DAY)
+    report = DailyBarsCompleter(store).run(capture_repair=True)
+    assert store.read_manifest(DAY) == manifest and report["capture_complete_days"] == 1
+    day = DailyBarsCompleter(store).load_state()["captures"][DAY]
+    assert day["notes"] == ["TWSE: 1 stored keys differ from the run copy (kept)"] and day["reasons"] == []
+
+
+def test_the_hosted_switch_is_a_flag_file_next_to_the_state_and_env_off_wins(tmp_path, monkeypatch):
+    monkeypatch.delenv("SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR", raising=False)
+    store = twse_gap_root(tmp_path)
+    flag = tmp_path / "daily_bars_capture_repair.on"
+    flag.touch()
+    monkeypatch.setenv("SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR", "off")
+    assert DailyBarsCompleter(store).run()["capture_pending_days"] is None
+    assert lineage_venues(store, DAY) == {"TPEx"}
+    monkeypatch.delenv("SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR")
+    assert DailyBarsCompleter(store).run()["capture_repaired_days"] == [DAY]
+    flag.unlink()  # switch off: the pass no longer runs
+    assert DailyBarsCompleter(store).run()["capture_pending_days"] is None
+
+
+def test_an_older_capture_scheme_state_is_compared_again(tmp_path):
     store = DailyBarsStore(tmp_path)
     store.write_records([venue_rec("2330", DAY, 2010.0, "TWSE")], ingest_run_id="ingest-twse", default_market="TW")
     store.write_records([venue_rec("6488", DAY, 500.0, "TPEx")], ingest_run_id="ingest-tpex", default_market="TW")
     write_run(tmp_path, DAY, "ingest-twse", [run_line(venue_rec("2330", DAY, 2010.0, "TWSE")),
                                               run_line(venue_rec("1101", DAY, 40.0, "TWSE"))])
-    manifest, lineage = store.read_manifest(DAY), (store.lineage_dir / f"date={DAY}.json").read_bytes()
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1", "indexed": {}, "files_by_date": {}, "days": {},
+        "captures": {DAY: {"status": "complete"}}}))  # written by the R1 pass that never compared a recorded venue
     report = DailyBarsCompleter(store).run(capture_repair=True)
-    assert report["capture_repaired_days"] == [] and report["capture_complete_days"] == 1
-    assert store.read_manifest(DAY) == manifest and (store.lineage_dir / f"date={DAY}.json").read_bytes() == lineage
+    assert report["capture_repaired_days"] == [DAY] and "1101" in all_rows(store, DAY)
 
 
 def test_a_rerun_of_the_repair_writes_nothing(tmp_path):

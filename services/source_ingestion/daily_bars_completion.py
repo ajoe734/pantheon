@@ -19,15 +19,17 @@ How a tick works
   with ``DailyBarsStore.complete_day_values``: only null values are filled, a non-null value is never overwritten, a
   source that disagrees is refused and counted. A filled day gets a new manifest generation and digest.
 * A day with no retained source row is listed (``unretained``), never guessed.
-* Venue capture repair (SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129, opt in with
-  ``SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on``): a day whose lineage records no all-market capture for a venue
-  (TWSE, TPEx) while its run files hold that venue's page is repaired: the venue's bars the day does not hold are
-  added and the capture is recorded the way ``write_day`` records it, with ``row_source_id``
-  (``DailyBarsStore.repair_venue_captures``). A capture counts as recorded only when the committed generation backs
-  it, so a lineage entry left by an interrupted write is repaired again. A stored value is never changed. Days the
-  store never held (older than its first write) are created the same way. Same bounds (``max_partitions`` included)
-  and the same per-file resume (stage under ``daily_bars_capture_stage/``); a finished day is final in the state
-  file, so growth per day after the repair is zero.
+* Venue capture repair (SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129, opt in: the flag file
+  ``daily_bars_capture_repair.on`` next to the state file, or ``SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on``;
+  ``=off`` forces it off): every day of the store or of the run files is compared, per venue (TWSE, TPEx), key by
+  key with the bars of the venue pages its run files hold, whether or not its lineage already records that venue.
+  The keys the day does not hold are added and their capture is recorded the way ``write_day`` records it, with
+  ``row_source_id`` (``DailyBarsStore.repair_venue_captures``). A capture counts as recorded only when the committed
+  generation backs it, so a lineage entry left by an interrupted write is repaired again. A stored value is never
+  changed. Days the store never held (older than its first write) are created the same way. Same bounds
+  (``max_partitions`` included) and the same per-file resume (stage under ``daily_bars_capture_stage/``); a finished
+  day is final in the state file with its per-venue comparison and, when it stays partial, the reasons, so growth
+  per day after the repair is zero.
 * Bounds per call: ``max_days`` completed days, ``max_seconds`` wall time, ``max_rss_mb`` resident memory, and
   ``max_partitions`` indexed partitions. Hitting a bound stops the call; the state file resumes the next one.
 
@@ -79,8 +81,13 @@ UNRETAINED_LIST_LIMIT = 500
 # SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129: venue capture repair (see ``run``). Off unless the operator sets
 # SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on (hosted: after the 2026-11-30 full-day acceptance).
 CAPTURE_REPAIR_ENV = "SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR"
+# Hosted switch without a compose change (the source-ingest environment block is explicit): the operator creates this
+# file next to the state file (hosted: /data/source-ingest/market_data_store/) and removes it to switch the pass off.
+CAPTURE_REPAIR_FLAG = "daily_bars_capture_repair.on"
 CAPTURE_STAGE_DIRNAME = "daily_bars_capture_stage"
-CAPTURE_STAGE_SCHEMA = "daily_bars_capture_stage.v1"
+CAPTURE_STAGE_SCHEMA = "daily_bars_capture_stage.v2"  # v2: all venues staged (review R2 B1); a v1 stage restarts
+CAPTURE_SCHEME = 2  # state["captures"] entries of an older scheme (a recorded venue was never compared) are redone
+CAPTURE_PARTIAL_LIST_LIMIT = 200
 CAPTURE_VENUES = ("TWSE", "TPEx")
 
 
@@ -177,11 +184,13 @@ class DailyBarsCompleter:
             if state.get("schema_version") == STATE_SCHEMA:
                 for key in ("indexed", "files_by_date", "days", "indexing", "captures"):
                     state.setdefault(key, {})
+                if state.get("captures_scheme") != CAPTURE_SCHEME:
+                    state["captures"], state["captures_scheme"] = {}, CAPTURE_SCHEME
                 return state
         except (OSError, ValueError):
             pass
         return {"schema_version": STATE_SCHEMA, "indexed": {}, "indexing": {}, "files_by_date": {}, "days": {},
-                "captures": {}}
+                "captures": {}, "captures_scheme": CAPTURE_SCHEME}
 
     def _save(self, state: dict[str, Any]) -> None:
         _atomic_write_bytes(self.state_path, json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8"))
@@ -245,7 +254,7 @@ class DailyBarsCompleter:
             max_growth_mb: float = MAX_GROWTH_MB, max_partitions: int = MAX_PARTITIONS,
             capture_repair: bool | None = None) -> dict[str, Any]:
         if capture_repair is None:
-            capture_repair = os.getenv(CAPTURE_REPAIR_ENV, "").strip().lower() == "on"
+            capture_repair = self.capture_repair_enabled()
         started = self._clock()
         baseline_rss = self._rss()
         state = self.load_state()
@@ -254,7 +263,8 @@ class DailyBarsCompleter:
             "completed_days": [], "unchanged_days": [], "indexed_partitions": 0, "indexed_files": 0,
             "staged_files": 0, "examined_days": 0, "progress": 0, "filled_rows": 0,
             "conflicts": 0, "rejected": {}, "stopped": None, "peak_rss_mb": 0.0,
-            "capture_repaired_days": [], "capture_complete_days": 0, "capture_rows_added": 0}
+            "capture_repaired_days": [], "capture_complete_days": 0, "capture_rows_added": 0,
+            "capture_partial_days": {}}
 
         def out_of_budget() -> str | None:
             report["peak_rss_mb"] = max(report["peak_rss_mb"], round(self._rss(), 1))
@@ -345,6 +355,10 @@ class DailyBarsCompleter:
         report["capture_pending_days"] = (
             sum(1 for d in set(stored) | set(state["files_by_date"]) if (state["captures"].get(d) or {}).get("status") is None)
             if capture_repair else None)
+        report["capture_partial_total"] = (
+            sum(1 for v in state["captures"].values() if v.get("status") in ("partial", "unretained") or
+                (v.get("status") == "repaired" and v.get("reasons")))
+            if capture_repair else None)
         report["indexed_total"] = len(state["indexed"])
         report["partitions_total"] = len(root_parts)
         report["elapsed_seconds"] = round(self._clock() - started, 3)
@@ -357,12 +371,19 @@ class DailyBarsCompleter:
             "indexed_partitions", "indexed_files", "staged_files", "progress", "filled_rows", "conflicts",
             "indexed_total", "partitions_total", "capture_rows_added")}
         state["last_run"]["capture_repaired_days"] = len(report["capture_repaired_days"])
+        state["last_run"]["capture_partial_total"] = report["capture_partial_total"]
         state["last_run"]["completed_days"] = len(report["completed_days"])
         state["last_run"]["finished_at"] = time.time()
         self._save(state)
         return report
 
     # -- venue capture repair ------------------------------------------------------------------
+    def capture_repair_enabled(self) -> bool:
+        setting = os.getenv(CAPTURE_REPAIR_ENV, "").strip().lower()
+        if setting in {"off", "0", "false"}:
+            return False
+        return setting == "on" or (self.state_path.parent / CAPTURE_REPAIR_FLAG).is_file()
+
     def _capture_stage_path(self, trade_date: str) -> Path:
         return self.state_path.parent / CAPTURE_STAGE_DIRNAME / f"{trade_date}.json"
 
@@ -468,15 +489,13 @@ class DailyBarsCompleter:
             if reason:
                 report["stopped"] = reason
                 return
-            venues = [v for v in CAPTURE_VENUES if v not in self.store.lineage_venues(trade_date)]
-            if not venues:
-                days[trade_date] = {"status": "complete"}
-                report["capture_complete_days"] += 1
-                report["progress"] += 1
-                continue
+            venues = list(CAPTURE_VENUES)  # every venue, recorded or not: a recorded capture can be partial
             files = sorted(state["files_by_date"].get(trade_date, []))
             if not files:
-                days[trade_date] = {"status": "unretained", "venues": venues}
+                recorded = sorted(self.store.lineage_venues(trade_date))
+                missing = [v for v in venues if v not in recorded]
+                days[trade_date] = {"status": "unretained" if missing else "no_run_files", "venues_recorded": recorded,
+                                    "reasons": [f"{v}: no retained run file" for v in missing]}
                 report["progress"] += 1
                 continue
             stage = self._load_capture_stage(trade_date, venues)
@@ -499,17 +518,48 @@ class DailyBarsCompleter:
                 trade_date, rows, ingest_run_id=f"capture-repair-{trade_date}",
                 connector_id="daily-bars-capture-repair", observed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             self._drop_capture_stage(trade_date)
-            status = "repaired" if result["written"] else ("no_capture_in_run_files" if not result["venues_unrecorded"]
-                                                           else "venue_rows_already_stored")
-            days[trade_date] = {"status": status, "venues": venues, "added_rows": result["added_rows"],
+            recorded_after = self.store.lineage_venues(trade_date) if result["written"] else {
+                v for v, c in result["per_venue"].items() if c["recorded_before"]}
+            reasons, notes = self._capture_reasons(result, recorded_after, len(stage["conflicted"]), stage["rejected"])
+            status = "repaired" if result["written"] else ("complete" if not reasons else "partial")
+            days[trade_date] = {"status": status, "added_rows": result["added_rows"],
                                 "kept_existing": result["kept_existing"], "created_day": result["created_day"],
-                                "venues_recorded": result["venues_recorded"], "venues_unrecorded": result["venues_unrecorded"],
-                                "conflicts": len(stage["conflicted"])}
+                                "stored_keys_before": result["stored_keys_before"],
+                                "stored_keys_after": result["stored_keys_after"], "per_venue": result["per_venue"],
+                                "venues_recorded": sorted(recorded_after), "conflicts": len(stage["conflicted"]),
+                                "reasons": reasons, "notes": notes}
             report["capture_rows_added"] += result["added_rows"]
             if result["written"]:
                 report["capture_repaired_days"].append(trade_date)
+            elif not reasons:
+                report["capture_complete_days"] += 1
+            if reasons and len(report["capture_partial_days"]) < CAPTURE_PARTIAL_LIST_LIMIT:
+                report["capture_partial_days"][trade_date] = reasons
             report["progress"] += 1
             self._save(state)  # resumable after every day
+
+    @staticmethod
+    def _capture_reasons(result: Mapping[str, Any], recorded: set[str], conflicts: int,
+                         rejected: Mapping[str, int]) -> tuple[list[str], list[str]]:
+        """(reasons, notes). Reasons say why a day stays partial after its repair: a venue with no capture, or run
+        keys refused as conflicting duplicates (copies that disagree on prices, so none is added). Notes do not make
+        a day partial: a stored key whose run copy has other prices (the stored row is kept) and run rows
+        ``extract_rows`` does not accept (they are not accepted keys)."""
+        reasons: list[str] = []
+        notes: list[str] = []
+        for venue in CAPTURE_VENUES:
+            count = result["per_venue"].get(venue)
+            if venue not in recorded:
+                if not count or not count["run_keys"]:
+                    reasons.append(f"{venue}: no capture of this venue in the retained run files")
+                else:
+                    reasons.append(f"{venue}: every run key is already stored under another capture, nothing to add")
+            if count and count["differs_from_stored"]:
+                notes.append(f"{venue}: {count['differs_from_stored']} stored keys differ from the run copy (kept)")
+        if conflicts:
+            reasons.append(f"{conflicts} keys refused as conflicting duplicates in the run files")
+        notes.extend(f"{n} run rows refused by extract_rows: {key}" for key, n in sorted(rejected.items()))
+        return reasons, notes
 
     # -- parts ---------------------------------------------------------------------------------
     def _index_partition(self, state: dict[str, Any], partition: Path, report: dict[str, Any], reason_check) -> str | None:
