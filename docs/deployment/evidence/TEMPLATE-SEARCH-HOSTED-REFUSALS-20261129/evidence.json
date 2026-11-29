@@ -50,7 +50,7 @@
     {
       "command": ".venv-pantheon/bin/python3 -m pytest scripts/test_compose_memory_limits.py -q --tb=short",
       "exit_code": 0,
-      "result": "8 passed in 2.20s"
+      "result": "8 passed in 1.37s; also requires the real backend and verifies measured RSS increment fits the existing guard"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest services/research/tests/test_template_demand_search.py -q --tb=short -k \"not (a_new_daily_snapshot or failed_or_partial_runs or closed_demand_attempts or evaluation_memory_guard or hosted_evaluated_template)\"",

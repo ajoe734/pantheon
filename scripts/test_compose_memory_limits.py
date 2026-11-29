@@ -92,10 +92,13 @@ class ComposeMemoryLimits(unittest.TestCase):
         self.assertEqual(measurement["status"], "completed")
         self.assertEqual(measurement["symbols"], 60)
         self.assertEqual(measurement["days"], 485)
+        self.assertEqual(measurement["backend"], "vectorbt_portfolio")
+        self.assertGreater(measurement["evaluation_seconds"], 0)
         self.assertEqual(measurement["source_symbols"], 1950)
         baseline, peak = measurement["post_load_rss_bytes"], measurement["peak_rss_bytes"]
         self.assertGreater(baseline, 0)
         self.assertGreaterEqual(peak, baseline)
+        self.assertGreaterEqual(EVALUATION_MEMORY_INCREMENT_BYTES, peak - baseline)
         cap = _mib(self.root["research-orchestrator-svc"]["mem_limit"]) * 1024**2
         self.assertEqual(cap, budget["limit_mib"] * 1024**2)
         self.assertEqual(cap, DEFAULT_MEMORY_LIMIT_BYTES)
