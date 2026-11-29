@@ -54,7 +54,15 @@
     }
   },
   "hosted_verification": "Not performed; separate operator acceptance task owns hosted verification. No VM, SSH, or operator-key access.",
-  "residual_findings": [],
+  "residual_findings": [
+    {
+      "finding": "PR #8057 shard 8 fails collecting services/control-plane/bff/test_action_catalog.py: sqlite3.OperationalError: database is locked.",
+      "evidence": "https://github.com/ajoe734/pantheon/actions/runs/46203418688/job/141164951902",
+      "observed_at": "2026-11-29T00:28:53.6529243Z",
+      "disposition": "Coordinator must attach to the shared BFF test-data isolation class (ACCEPTANCE-BFF-IMPORT-OWN-DATA-DIR-20261125, chain owner 52a1dacf) and route any remaining repair. No BFF file changed here.",
+      "limit": "The sweep emits only the tail of the failing subprocess output; the database path and precise lock origin are not visible. Class attribution is a candidate based on the matching registered symptom, not a proven root cause."
+    }
+  ],
   "ci_history": {
     "query_command": "gh api --paginate 'repos/ajoe734/pantheon/actions/workflows/branch-ci.yml/runs?branch=dev&created=%3E%3D2026-11-16&per_page=100' --jq '.workflow_runs[] | {id,created_at,conclusion,run_attempt,head_sha}'",
     "test_introduced_by": "3729bf6a30c6328829a16b35d5c2658cbef5024b (2026-11-16T11:40:20Z)",
@@ -333,5 +341,19 @@
     "change": "Condense CI run inventory and stress outputs into summaries, with the complete original evidence referenced by immutable commit, blob and SHA-256. Test bytes and runtime sources unchanged.",
     "validation": "Focused test file passes; exact committed diff-budget check follows before handoff."
   },
-  "updated_at": "2026-11-28T23:48:44.019720+00:00"
+  "ci_return_revision": {
+    "prior_head": "24bb54244fa3ab364969eff2af44e815294cedd9",
+    "reason": "Auto-integrator returned source task for failing Test sweep (shard 8).",
+    "diagnosis": "The failed job identifies BFF test_action_catalog.py collection, not the watchdog test. No watchdog failure or 0.8 s bound failure is reported by this job.",
+    "log_retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/141164951902/logs",
+    "log_sha256": "820a151464642d99e32a2a3109586b155dd80989658f245c0f1da8d02a1af160",
+    "change": "Merge current dev and record the outside-scope CI failure for coordinator disposition; retain the previously reviewed test bytes and all assertions. New exact-head review is required.",
+    "refreshed_base": "42c02d73b",
+    "validation_command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+    "validation_exit_code": 0,
+    "validation_result": "5 passed in 4.96s after governed checkout-scoped Python provisioning; prior 20-run stress evidence still applies to identical test bytes.",
+    "scope_check": "git diff --name-only origin/dev...HEAD lists only the two scoped artifacts; git diff --check exits 0.",
+    "reviewer_load_observation": "Prior Claude2 review reported 39/40 loaded runs passing, with one failure lacking captured details and 32 subsequent captured runs passing. Cause unknown; not claimed as a clean 40-run stress result."
+  },
+  "updated_at": "2026-11-29"
 }
