@@ -3,7 +3,7 @@
   "task_id": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
   "owner": "Codex",
   "reviewer": "Codex2",
-  "updated_at": "2026-11-29T13:05:23.135863+00:00",
+  "updated_at": "2026-11-29T13:32:32.603505+00:00",
   "claims": {
     "source_ready_for_independent_review": true,
     "merged": false,
@@ -13,7 +13,7 @@
     "hosted_price_writes": 0,
     "hosted_bulk_intake_executed": false
   },
-  "base_commit": "35f0e8f8d5bc46d4d82396b9232db752b308fda2",
+  "base_commit": "7055a8c4f4fd05d19c66bb5645e13a467eaaddc1",
   "composition": {
     "owned": "Opt-in status-only historical recollection, normal auxiliary intake and source-owned attestation overlay.",
     "not_changed": "Price rows/run files, daily_bars manifests/lineage, hosted config, schedules and live collection.",
@@ -279,14 +279,19 @@
       "command": "python3 scripts/check_storage_manifest.py --output /tmp/recollection-refresh-storage.json; git diff --check origin/dev; python3 -m compileall -q deploy/collector/collector_stack services/source_ingestion/candidate_pool_market_feed.py services/source_ingestion/survivorship_attestation.py services/source_ingestion/connectors/collector_bundle.py services/source_ingestion/controller_worker.py",
       "exit_code": 0,
       "result": "Each check terminal exit 0; storage passed=true, 382 entries, no failures."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 240 .venv-pantheon/bin/python -m pytest deploy/collector/tests services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py services/source_ingestion/tests/test_collector_paused_recovery.py -q",
+      "exit_code": 0,
+      "result": "745 passed, 7 skipped in 156.71s after composing current dev 7055a8c4f; no code changes during batch. Current-base storage manifest and git diff --check also terminal exit 0."
     }
   ],
   "negative_control": {
-    "base": "35f0e8f8d5bc46d4d82396b9232db752b308fda2",
+    "base": "7055a8c4f4fd05d19c66bb5645e13a467eaaddc1",
     "method": "Independent shared-object clone at current origin/dev, copied only the three test modules; production implementation unchanged. Worker provisioned Python with clone cwd/PYTHONPATH.",
     "command": "PYTHONPATH=deploy/collector:. timeout 60 /tmp/pantheon-worker-worktrees/pantheon/survivorship-no-close-history-recollection-20261129/.venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_survivorship_attestation.py::test_recollected_status_upgrades_preintake_without_touching_price_files services/source_ingestion/tests/test_candidate_pool_market_feed.py::test_two_dated_empty_responses_close_a_past_weekday_only services/source_ingestion/tests/test_controller_worker.py::test_recollection_backlog_yields_to_due_holidays_and_suspension_then_newest_price -q",
     "exit_code": 1,
-    "expected_result": "3 failed in 3.75s: old capture remains suspension-unknown; old closure reader cannot consume dated observations; old selector prioritizes price backlog over holiday. Terminal exit 1 is the expected negative control."
+    "expected_result": "3 failed in 5.92s on current dev 7055a8c4f: old capture remains suspension-unknown; old closure reader cannot consume dated observations; old selector prioritizes price backlog over holiday. Terminal exit 1 is the expected negative control."
   },
   "hosted_acceptance": {
     "status": "external_wait",
@@ -341,6 +346,8 @@
     "reason": "PR #8073 conflicted after paused-source recovery #8017 merged to dev.",
     "resolution": "Retain both README append sections. Automatic state/connector merges preserve both task layers; operator hold unchanged.",
     "preservation": "All 13 task Python change sets compared against the prior frozen-base diff, excluding imports already provided by dev; identical.",
-    "review": "Prior Codex2 source review found no blocking code defect but canonical admission rejected the conflicted head. Fresh exact-head review and current reviewer-family capacity check remain required."
+    "review": "Prior Codex2 source review found no blocking code defect but canonical admission rejected the conflicted head. Fresh exact-head review and current reviewer-family capacity check remain required.",
+    "current_base_anchor": "e7cd9054d2982335967caa1f516c0639dfdad6d5",
+    "current_base_composition": "During CI dev advanced with unrelated Agora/BFF PR #8061. Merge imports its eight files unchanged to satisfy first-handoff current-base admission; all 13 task Python change sets remain identical (imports already on dev excluded). Fresh exact-head CI must finish before reviewer approval."
   }
 }
