@@ -19,6 +19,8 @@ for the Management System domain:
 """
 from __future__ import annotations
 
+from services.control_plane.bff.core.owner_reads import read_model_snapshot
+
 import hashlib
 import inspect
 import json
@@ -4439,6 +4441,7 @@ class ManagementService:
     # 4. Trading Pulse & Rankings
     # -----------------------------------------------------------------------
     @request_read_scope()
+    @read_model_snapshot
     def get_trading_pulse(self, snapshot_at: Optional[str] = None, *, include_outcomes: bool = True) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         store = self._resolve_store()
@@ -4933,6 +4936,7 @@ class ManagementService:
             "meta": meta,
         }
 
+    @read_model_snapshot
     def get_trading_pulse_rankings(self, limit: int = 20, snapshot_at: Optional[str] = None) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         trading_pulse = self.get_trading_pulse(snapshot_at=snap, include_outcomes=False)
@@ -5846,6 +5850,7 @@ class ManagementService:
     # -----------------------------------------------------------------------
     # 7. Cockpit Aggregate
     # -----------------------------------------------------------------------
+    @read_model_snapshot
     def get_management_cockpit(
         self,
         snapshot_at: Optional[str] = None,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -598,6 +599,45 @@ def _payload_confirms_no_data(payload: Mapping[str, Any]) -> bool:
     return not payload.get("data")
 
 
+STATUS_CAPTURE_DATASET = "tw_market_status_capture"
+STATUS_CAPTURE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _status_capture(items, response, payload, *, venue, trade_date, fetched_iso):
+    """One dated full-page status observation, never another set of price rows."""
+    if response.http_status != 200 or len(response.body) > STATUS_CAPTURE_MAX_BYTES:
+        raise CollectorConfigError("status capture requires HTTP 200 and at most 2 MiB")
+    if any(i.extra_fields.get("trade_date") != trade_date for i in items):
+        raise CollectorConfigError("status capture response date differs from requested date")
+    if payload.get("date") and _normalize_iso_date(payload["date"]) != trade_date:
+        raise CollectorConfigError("status capture page date differs from requested date")
+    # Missing tables/failed JSON are not an official empty dated page. Do not
+    # mistake TPEx's legacy aaData rows for an empty response either.
+    stat = str(payload.get("stat") or "").lower()
+    explicit_empty = "沒有符合條件" in stat or stat == "no data"
+    tables = payload.get("tables")
+    table_empty = (stat == "ok" and isinstance(tables, list)
+                   and all(isinstance(t, Mapping) and isinstance(t.get("data"), list)
+                           and not t["data"] for t in tables))
+    no_data = not items and not payload.get("data") and not payload.get("aaData") and (explicit_empty or table_empty)
+    if not items and not no_data:
+        raise CollectorConfigError("status capture page has no parseable rows and no official no-data response")
+    summary = {"dataset": STATUS_CAPTURE_DATASET, "schema_version": "tw_market_status_capture.v1",
+               "trade_date": trade_date, "date": trade_date, "venue": venue, "exchange": venue,
+               "upstream_endpoint": "MI_INDEX" if venue == "TWSE" else "dailyQuotes",
+               "response_sha256": hashlib.sha256(response.body).hexdigest(),
+               "status_known": bool(items), "no_data": no_data, "row_count": len(items),
+               "non_traded": sorted(i.extra_fields["symbol"] for i in items
+                                    if i.extra_fields.get("trading_status") == "not_traded")}
+    if len(items) > 60000 or len(json.dumps(summary).encode()) > 128 * 1024:
+        raise CollectorConfigError("status capture exceeds 60000 rows or 128 KiB summary")
+    return [CollectedItem(item_id=f"status-{venue}-{trade_date}", url=response.requested_url,
+                          fetched_at=fetched_iso, published_at=_price_published_at(trade_date, fetched_iso),
+                          text=f"{venue} all-market status {trade_date}", lang="zh-TW", hashed_author=None,
+                          metrics=summary, extra_fields=summary, raw_bytes=response.body,
+                          raw_extension="json", http_status=200)]
+
+
 def _normalize_iso_date(raw_value: Any) -> str:
     value = str(raw_value or "").strip()
     if not value:
@@ -923,11 +963,14 @@ class TwseDailyPriceHistorySpider:
         urls: Sequence[str] | None = None,
         symbols_filter: Sequence[str] | None = None,
         fetched_at: datetime | str | None = None,
+        status_only: bool = False,
     ) -> list[CollectedItem]:
         fetched_iso = fetched_at if isinstance(fetched_at, str) else utc_iso(fetched_at)
         if dates is None:
             latest = latest_published_trading_date(fetched_iso)
             dates = recent_weekday_dates(latest, count=self.DEFAULT_RECENT_DATES)
+        if status_only and (urls is not None or dates is None or len(dates) != 1 or symbols_filter is not None):
+            raise CollectorConfigError("status capture requires one unfiltered dated all-market page")
         target_urls = list(urls) if urls is not None else [self.build_date_url(d) for d in dates]
         allowed_symbols = (
             {str(s).strip() for s in symbols_filter if str(s).strip()}
@@ -1145,6 +1188,9 @@ class TwseDailyPriceHistorySpider:
                         )
                     )
         self.no_data_confirmed = bool(target_urls) and empty_pages == len(target_urls) and not items
+        if status_only:
+            return _status_capture(items, response, payload, venue="TWSE",
+                                   trade_date=dates[0], fetched_iso=fetched_iso)
         return items
 
 
@@ -1383,11 +1429,14 @@ class TpexDailyPriceHistorySpider:
         urls: Sequence[str] | None = None,
         symbols_filter: Sequence[str] | None = None,
         fetched_at: datetime | str | None = None,
+        status_only: bool = False,
     ) -> list[CollectedItem]:
         fetched_iso = fetched_at if isinstance(fetched_at, str) else utc_iso(fetched_at)
         if dates is None:
             latest = latest_published_trading_date(fetched_iso)
             dates = recent_weekday_dates(latest, count=self.DEFAULT_RECENT_DATES)
+        if status_only and (urls is not None or dates is None or len(dates) != 1 or symbols_filter is not None):
+            raise CollectorConfigError("status capture requires one unfiltered dated all-market page")
         target_urls = list(urls) if urls is not None else [self.build_date_url(d) for d in dates]
         allowed_symbols = (
             {str(s).strip() for s in symbols_filter if str(s).strip()}
@@ -1614,6 +1663,9 @@ class TpexDailyPriceHistorySpider:
                         )
                     )
         self.no_data_confirmed = bool(target_urls) and empty_pages == len(target_urls) and not items
+        if status_only:
+            return _status_capture(items, response, payload, venue="TPEx",
+                                   trade_date=dates[0], fetched_iso=fetched_iso)
         return items
 
 

@@ -54,7 +54,11 @@ BFF_DATA_DIR = os.getenv("BFF_DATA_DIR", "/tmp/pantheon/bff")
 from services.control_plane.cron.persona_cron_registrar import (
     DEFAULT_HTTP_RESPONSE_ALLOWANCE_SECONDS,
 )
-from services.control_plane.bff.core.owner_reads import cached_owner_call, request_read_scope, selected_tenant, shared_persona_directory_list, submit_owner_read
+from services.control_plane.bff.core.owner_reads import (
+    ReadSnapshots, authorization as owner_authorization, cached_owner_call,
+    request_read_scope, selected_tenant, shared_persona_directory_list, submit_owner_read,
+    reusable_read_snapshot, read_model_snapshot, cockpit_read_reuse,
+)
 
 from ..models import (
     ActionCommandStatus,
@@ -2732,11 +2736,6 @@ def _persona_fleet_prefetch_independent_reads(tenant_id: Optional[str] = None) -
             _PERSONA_FLEET_READ_EXECUTOR,
             _fleet_persona_directory,
             warm_key="persona_fleet_persona_directory",
-        ),
-        submit_owner_read(
-            _PERSONA_FLEET_READ_EXECUTOR,
-            lambda: _persona_provisioning_records_shared(_persona_provisioning_store(), clean_tenant),
-            warm_key=f"persona_fleet_provisioning:{clean_tenant}",
         ),
         submit_owner_read(
             _PERSONA_FLEET_READ_EXECUTOR,
@@ -9267,7 +9266,7 @@ def _promotion_review_items(
     quarter_window = _pm12_quarter_window(quarter, snapshot_at)
     caller_tenant_id = str(_bff_me_tenant_payload(identity, requested_tenant=None)["id"])
     rows = _pm12_persona_league_rows(tenant_id=caller_tenant_id, include_route_policy=False, include_health=False, include_allowed_actions=False)
-    ranked_items = _pm12_quarterly_ranking_items(rows, quarter_window=quarter_window)
+    ranked_items = _pm12_quarterly_items_shared(rows, quarter_window=quarter_window)
     (
         public_evidence_refs,
         canonical_evidence_refs,
@@ -9726,23 +9725,22 @@ def _pm12_persona_league_rows(
 # persona-league, persona-league/rankings and quarterly-ranking all recompute.
 # Concurrent identical reads share one computation (single-flight); a finished
 # result is reused for at most _PM12_LEAGUE_ROWS_REUSE_SECONDS, measured from the
-# moment the computation STARTED, so a store change is visible to the first read
-# after that window. Failures are never stored. Every caller gets its own deep
-# copy so one response can never mutate another's rows.
+# moment the computation STARTED. Internal composers borrow read-only rows;
+# compatibility callers retain independent deep copies. Retention is bounded
+# to 16 entries / 16 MiB, including expired scopes removed on the next access.
 _PM12_LEAGUE_ROWS_REUSE_SECONDS = 10.0  # hard ceiling: 30s
 _PM12_LEAGUE_ROWS_WAIT_SECONDS = 30.0
-_pm12_league_rows_lock = threading.Lock()
-_pm12_league_rows_entries: Dict[Any, Any] = {}
-_pm12_league_rows_inflight: Dict[Any, Any] = {}
+_pm12_league_snapshots = ReadSnapshots(entries=16, bytes_limit=16 * 1024 * 1024)
+_pm12_league_rows_inflight = _pm12_league_snapshots.inflight
+_pm12_borrow_rows = ContextVar("pm12_borrow_rows", default=False)
 
 
 def _pm12_league_rows_cache_clear() -> None:
-    with _pm12_league_rows_lock:
-        _pm12_league_rows_entries.clear()
+    _pm12_league_snapshots.clear()
 
 
 def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
-    """Unfiltered, summary-free league rows; same output as _pm12_persona_league_rows."""
+    """Borrow only in internal read composers; public callers get isolated copies."""
     import weakref
 
     def compute() -> List[Dict[str, Any]]:
@@ -9751,53 +9749,53 @@ def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[s
             include_route_policy=False,
             include_health=False,
             include_allowed_actions=False,
+            reuse_request_read=cockpit_read_reuse.get(),
         )
 
     store = _get_active_read_store()
     try:
-        store_ref = weakref.ref(store)
+        key = (weakref.ref(store), id(_persona_provisioning_store()),
+               str(tenant_id or "").strip(), selected_tenant.get(),
+               hashlib.sha256((owner_authorization.get() or "").encode()).digest())
+        hash(key)
     except TypeError:
         return compute()
-    key = (
-        id(store),
-        id(_persona_provisioning_store()),
-        str(tenant_id or "").strip(),
-        selected_tenant.get(),
-    )
-    while True:
-        with _pm12_league_rows_lock:
-            entry = _pm12_league_rows_entries.get(key)
-            if entry is not None:
-                expires, ref, rows = entry
-                if ref() is store and time.monotonic() < expires:
-                    return copy.deepcopy(rows)
-                _pm12_league_rows_entries.pop(key, None)
-            flight = _pm12_league_rows_inflight.get(key)
-            leader = flight is None
-            if leader:
-                flight = {"event": threading.Event(), "rows": None}
-                _pm12_league_rows_inflight[key] = flight
-        if not leader:
-            flight["event"].wait(_PM12_LEAGUE_ROWS_WAIT_SECONDS)
-            if flight["rows"] is not None:
-                return copy.deepcopy(flight["rows"])
-            continue  # leader failed (or timed out): recompute, never reuse a failure
-        started = time.monotonic()
-        try:
-            rows = compute()
-            flight["rows"] = rows
-            with _pm12_league_rows_lock:
-                _pm12_league_rows_entries[key] = (
-                    started + min(_PM12_LEAGUE_ROWS_REUSE_SECONDS, 30.0),
-                    store_ref,
-                    rows,
-                )
-            return copy.deepcopy(rows)
-        finally:
-            with _pm12_league_rows_lock:
-                if _pm12_league_rows_inflight.get(key) is flight:
-                    del _pm12_league_rows_inflight[key]
-            flight["event"].set()
+    _pm12_league_snapshots.ttl = min(_PM12_LEAGUE_ROWS_REUSE_SECONDS, 30.0)
+    rows = _pm12_league_snapshots.read(key, compute)
+    return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
+
+
+def _pm12_borrowed_league_rows(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
+    token = _pm12_borrow_rows.set(cockpit_read_reuse.get())
+    try:
+        return _pm12_persona_league_rows_shared(tenant_id=tenant_id)
+    finally:
+        _pm12_borrow_rows.reset(token)
+
+
+def _pm12_rolling_projection(rows: List[Dict[str, Any]]) -> Any:
+    def compute():
+        items, snapshot_id = _pm12_attach_ranking_snapshot(
+            [_pm12_persona_league_ranking_item(row) for row in rows],
+            surface="rolling", period="short_cycle",
+        )
+        return (rows, items, snapshot_id, {str(item.get("persona_id") or ""): item for item in items})
+    # Retain rows with the basis: their id cannot be recycled while cached.
+    return reusable_read_snapshot(("pm12_rolling_basis", id(rows)), compute)
+
+
+def _pm12_rolling_basis(rows: List[Dict[str, Any]]) -> Any:
+    projection = _pm12_rolling_projection(rows)
+    return projection[1], projection[2]
+
+
+def _pm12_quarterly_items_shared(rows, *, quarter_window, telemetry_cache=None):
+    def compute():
+        return rows, _pm12_quarterly_ranking_items(
+            rows, quarter_window=quarter_window, telemetry_cache=telemetry_cache,
+        )
+    key = ("pm12_quarterly_items", id(rows), tuple(sorted(quarter_window.items())))
+    return reusable_read_snapshot(key, compute)[1]
 
 
 # --- _pm12_persona_league_source_surfaces ---
@@ -11837,18 +11835,15 @@ def _persona_fleet_submit_post_rank_reads(
 # Single-flight + short memo for the whole persona-fleet response (slim list plus
 # per-row persona_cycle_health), same pattern as _pm12_persona_league_rows_shared.
 # Reuse window is measured from computation start (hard ceiling 30s); failures
-# are never stored; every caller receives its own deep copy. A reused payload
+# are never stored; every caller receives its own JSON clone. A reused payload
 # keeps the snapshot_at of when it was actually computed.
 _PERSONA_FLEET_REUSE_SECONDS = 10.0  # hard ceiling: 30s
 _PERSONA_FLEET_WAIT_SECONDS = 30.0
-_persona_fleet_shared_lock = threading.Lock()
-_persona_fleet_shared_entries: Dict[Any, Any] = {}
-_persona_fleet_shared_inflight: Dict[Any, Any] = {}
+_persona_fleet_snapshots = ReadSnapshots(entries=32, bytes_limit=8 * 1024 * 1024)
 
 
 def _persona_fleet_shared_cache_clear() -> None:
-    with _persona_fleet_shared_lock:
-        _persona_fleet_shared_entries.clear()
+    _persona_fleet_snapshots.clear()
 
 
 def _persona_fleet_shared_payload(
@@ -11897,50 +11892,19 @@ def _persona_fleet_shared_payload(
     store = _get_active_read_store()
     try:
         store_ref = weakref.ref(store)
+        hash(store_ref)
     except TypeError:
         return compute()
     key = (
-        id(store),
+        store_ref,
         id(_persona_provisioning_store()),
         str(tenant_id or "").strip(),
-        selected_tenant.get(),
+        selected_tenant.get(), hashlib.sha256((owner_authorization.get() or "").encode()).digest(),
         state, health, deployment_stage, market_scope, q, purpose, data_scope,
         archived, page_token, page_size, viewer_user_id,
     )
-    while True:
-        with _persona_fleet_shared_lock:
-            entry = _persona_fleet_shared_entries.get(key)
-            if entry is not None:
-                expires, ref, payload = entry
-                if ref() is store and time.monotonic() < expires:
-                    return copy.deepcopy(payload)
-                _persona_fleet_shared_entries.pop(key, None)
-            flight = _persona_fleet_shared_inflight.get(key)
-            leader = flight is None
-            if leader:
-                flight = {"event": threading.Event(), "payload": None}
-                _persona_fleet_shared_inflight[key] = flight
-        if not leader:
-            flight["event"].wait(_PERSONA_FLEET_WAIT_SECONDS)
-            if flight["payload"] is not None:
-                return copy.deepcopy(flight["payload"])
-            continue  # leader failed: recompute, never reuse a failure
-        started = time.monotonic()
-        try:
-            payload = compute()
-            flight["payload"] = payload
-            with _persona_fleet_shared_lock:
-                _persona_fleet_shared_entries[key] = (
-                    started + min(_PERSONA_FLEET_REUSE_SECONDS, 30.0),
-                    store_ref,
-                    payload,
-                )
-            return copy.deepcopy(payload)
-        finally:
-            with _persona_fleet_shared_lock:
-                if _persona_fleet_shared_inflight.get(key) is flight:
-                    del _persona_fleet_shared_inflight[key]
-            flight["event"].set()
+    _persona_fleet_snapshots.ttl = min(_PERSONA_FLEET_REUSE_SECONDS, 30.0)
+    return _clone_json_value(_persona_fleet_snapshots.read(key, compute))
 
 
 # --- _persona_fleet_slim_list_payload ---
@@ -11974,19 +11938,8 @@ def _persona_fleet_slim_list_payload(
     # reads); the directory read then overlaps the league's wait on the
     # in-flight Registry count instead of following it.
     try:
-        league_rows = _pm12_persona_league_rows(
-            state=None,
-            archetype=None,
-            q="",
-            tenant_id=tenant_id,
-            include_route_policy=False,
-            include_health=False,
-            include_allowed_actions=False,
-            reuse_request_read=True,
-            on_records_read=lambda: _persona_fleet_submit_post_rank_reads(
-                directory_future, tenant_id, snapshot_at
-            ),
-        )
+        league_rows = _pm12_borrowed_league_rows(tenant_id=tenant_id)
+        _persona_fleet_submit_post_rank_reads(directory_future, tenant_id, snapshot_at)
         directory = directory_future[0].result()
     except Exception:
         if prefetch_futures or directory_future:
@@ -12012,7 +11965,7 @@ def _persona_fleet_slim_list_payload(
         telemetry_cache = {}
     paper_rankings = {
         str(item.get("persona_id") or item.get("id") or "").strip(): item
-        for item in _pm12_quarterly_ranking_items(
+        for item in _pm12_quarterly_items_shared(
             league_rows,
             quarter_window=quarter_window,
             telemetry_cache=telemetry_cache,
@@ -13610,7 +13563,10 @@ def _dataset_surface_status(
 
         resolved_store = _get_active_read_store(read_store)
         if source is None:
-            src = getattr(resolved_store, "dataset_source", lambda d: "missing")(dataset) if resolved_store else "missing"
+            src = reusable_read_snapshot(
+                ("persona_dataset_source", id(resolved_store), dataset),
+                lambda: getattr(resolved_store, "dataset_source", lambda d: "missing")(dataset),
+            ) if resolved_store else "missing"
             if dataset == "incidents":
                 p = (
                     getattr(getattr(resolved_store, "lifecycle_telemetry_governance", None), "incidents", None)
@@ -13638,7 +13594,10 @@ def _dataset_surface_status(
     if source is None:
         if store is not None:
             if hasattr(store, "dataset_source") and callable(store.dataset_source):
-                source = store.dataset_source(dataset)
+                source = reusable_read_snapshot(
+                    ("persona_dataset_source", id(store), dataset),
+                    lambda: store.dataset_source(dataset),
+                )
             else:
                 source = getattr(store, "source", "missing")
         else:
@@ -18680,8 +18639,8 @@ class PersonaService:
     ) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         quarter_window = _pm12_quarter_window(quarter, snap)
-        rows = _pm12_persona_league_rows_shared(tenant_id=caller_tenant_id)
-        ranked_items = _pm12_quarterly_ranking_items(rows, quarter_window=quarter_window)
+        rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+        ranked_items = _pm12_quarterly_items_shared(rows, quarter_window=quarter_window)
         (
             public_evidence_refs,
             canonical_evidence_refs,
@@ -19266,6 +19225,7 @@ class PersonaService:
         finally:
             _current_persona_service.reset(token)
 
+    @read_model_snapshot
     def get_quarterly_ranking(
         self,
         *,
@@ -19591,6 +19551,7 @@ class PersonaService:
             _current_persona_service.reset(token)
 
     @request_read_scope()
+    @read_model_snapshot
     def get_persona_league(
         self,
         *,
@@ -19605,44 +19566,23 @@ class PersonaService:
     ) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         slice_fn = page_slice_fn or _page_slice
-        all_rows = _pm12_persona_league_rows_shared(tenant_id=caller_tenant_id)
-        all_rows = [r for r in all_rows if not _fleet_cls.is_non_trading_persona(r)]
-        ranking_basis, ranking_snapshot_id = _pm12_attach_ranking_snapshot(
-            [_pm12_persona_league_ranking_item(row) for row in all_rows],
-            surface="rolling",
-            period="short_cycle",
-        )
-        ranking_by_persona = {
-            str(item.get("persona_id") or ""): item
-            for item in ranking_basis
-            if str(item.get("persona_id") or "")
-        }
-        rows = _pm12_filter_persona_items(
-            [
-                {
-                    **row,
-                    **{
-                        field: ranking_by_persona.get(str(row.get("persona_id") or ""), {}).get(field)
-                        for field in (
-                            "eligible",
-                            "exclusion_reason",
-                            "exclusion_reasons",
-                            "exclusion_codes",
-                            "evidence_coverage",
-                            "evidence_refs",
-                            "source_confidence",
-                            "ranking_snapshot_id",
-                        )
-                    },
-                }
-                for row in all_rows
-            ],
-            state=state,
-            archetype=archetype,
-            q=q,
+        all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+        _, ranking_basis, ranking_snapshot_id, ranking_by_persona = _pm12_rolling_projection(all_rows)
+        rows = (
+            _pm12_filter_persona_items(all_rows, state=state, archetype=archetype, q=q)
+            if state or archetype or q.strip() else all_rows
         )
         total = len(rows)
         page_items, next_page_token = slice_fn(rows, page_token, page_size)
+        page_items = [
+            {**row, **{
+                field: ranking_by_persona.get(str(row.get("persona_id") or ""), {}).get(field)
+                for field in (
+                    "eligible", "exclusion_reason", "exclusion_reasons", "exclusion_codes",
+                    "evidence_coverage", "evidence_refs", "source_confidence", "ranking_snapshot_id",
+                )
+            }} for row in page_items
+        ]
         import contextvars as _cv
 
         def _allowed_for(pid_: str) -> Any:
@@ -19720,6 +19660,7 @@ class PersonaService:
             },
         }
 
+    @read_model_snapshot
     def get_persona_league_rankings(
         self,
         *,
@@ -19752,14 +19693,10 @@ class PersonaService:
         # Ranking blocks never read the per-persona route-policy / health /
         # allowed-actions summaries; skipping them removes 2-3 store reads per
         # persona from this read path without changing any ranking field.
-        rows = _pm12_persona_league_rows_shared(tenant_id=caller_tenant_id)
+        rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
 
         # Pre-enrich and filter the base league rows represented as ranking items
-        base_items, ranking_snapshot_id = _pm12_attach_ranking_snapshot(
-            [_pm12_persona_league_ranking_item(row) for row in rows],
-            surface="rolling",
-            period="short_cycle",
-        )
+        base_items, ranking_snapshot_id = _pm12_rolling_basis(rows)
         enriched_items = _pm12_filter_persona_items(
             base_items,
             state=state,

@@ -27,11 +27,19 @@ false (with readable reasons) for any window with a gap.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from collections import OrderedDict
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import threading
+import sys
 from typing import Any, Iterable, Mapping, Sequence
 
 SCHEMA_VERSION = "survivorship_attestation.v1"
 SUSPENSION_DATASET = "tw_trading_suspension"
 HOLIDAY_DATASET = "tw_trading_holidays"
+STATUS_CAPTURE_DATASET = "tw_market_status_capture"
 VENUES = ("TWSE", "TPEx")
 # Collector bundles built from dated official per-date all-market pages.
 ALL_MARKET_BUNDLES: Mapping[str, str] = {
@@ -50,6 +58,156 @@ MISSING_CALENDAR = (
 
 # (session, venue) -> evidence mapping
 Captures = Mapping[tuple[str, str], Mapping[str, Any]]
+
+# Evidence summaries only, never prices or Arrow objects. Evict oldest first;
+# a process restart clears all entries. No disk cache or background writer.
+_WINDOW_CACHE_LIMIT = 8
+_WINDOW_CACHE_BYTE_LIMIT = 8 * 1024 * 1024
+_WINDOW_CACHE: OrderedDict[tuple[str, str], tuple[int, dict[str, Any]]] = OrderedDict()
+_WINDOW_CACHE_LOCK = threading.Lock()
+MAX_ATTESTATION_SESSIONS = 800
+MAX_ATTESTATION_SPAN_DAYS = 1600
+
+
+def _memo_size(value: Any) -> int:
+    """Conservative Python-object size (shared strings counted each time)."""
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(_memo_size(k) + _memo_size(v) for k, v in value.items())
+    elif isinstance(value, (tuple, list)):
+        size += sum(_memo_size(v) for v in value)
+    return size
+
+
+def _file_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _window_evidence(root: Path, window: Sequence[str], *, manifest_contents: bool = True):
+    """Small manifests plus exact auxiliary file signatures; never opens Parquet.
+
+    Include stored interior sessions even when omitted by the caller, so an
+    omitted session cannot be concealed by a holiday record or a weekend.
+    Lineage has its own signature because it supplies capture provenance.
+    """
+    from .candidate_pool_market_feed import _partitions
+
+    manifest_dir = root / "daily_bars" / "_manifest"
+    stored = {p.name[5:-5] for p in manifest_dir.glob("date=*.json")
+              if window[0] <= p.name[5:-5] <= window[-1]}
+    manifests = []
+    for session in sorted(stored | set(window)):
+        path = manifest_dir / f"date={session}.json"
+        signature = _file_signature(path)
+        lineage = _file_signature(root / "lineage" / f"date={session}.json")
+        if not manifest_contents:
+            manifests.append((session, signature, lineage))
+            continue
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            if session in stored:
+                raise OSError(f"day manifest disappeared for {session}")
+            manifests.append((session, None, None, None))
+            continue
+        manifest = json.loads(raw)
+        digest = manifest["content_digest"]
+        if not isinstance(digest, str) or not digest:
+            raise ValueError(f"day manifest has no content_digest for {session}")
+        manifests.append((session, digest, hashlib.sha256(raw).hexdigest(), signature, lineage))
+    paths = {dataset: _partitions(root, dataset) for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET, STATUS_CAPTURE_DATASET)}
+    # _partitions constructs paths beneath root. Avoid Path.relative_to's
+    # repeated parent walks over the ~8,000 auxiliary partitions on hosted.
+    prefix = str(root).rstrip("/") + "/"
+    signature = {"today": date.today().isoformat(), "sessions": list(window), "day_manifests": manifests,
+                 "datasets": {d: [(str(p).removeprefix(prefix), _file_signature(p)) for p in ps]
+                              for d, ps in paths.items()}}
+    digest = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return digest, stored, paths
+
+
+def _window_failure(window: Sequence[str], reason: str, *, digest: str | None = None,
+                    gaps: Sequence[Mapping[str, str]] = ()) -> dict[str, Any]:
+    block = _evidence(False, [], list(gaps), [], [reason])
+    return {"schema_version": SCHEMA_VERSION, "store": "daily_bars", "evidence_digest": digest,
+            "includes_delisted": False, "includes_suspended": False,
+            "window": {"first": window[0] if window else None, "last": window[-1] if window else None,
+                       "sessions": len(window)}, "delisted": deepcopy(block), "suspended": deepcopy(block)}
+
+
+def attest_daily_bars_window(root: str | Path, sessions: Sequence[str]) -> dict[str, Any]:
+    """Read-only source-owned attestation of exactly these ISO trading sessions.
+
+    Returns ``survivorship_attestation.v1`` plus ``store='daily_bars'`` and
+    ``evidence_digest``. Empty, invalid, unordered, duplicate or over-limit
+    windows and read errors return both flags false with reasons, never raise.
+    Limits: 800 sessions / 1600 calendar days. A hit checks manifests and
+    suspension/holiday signatures without reading Parquet. Successful reads
+    (including evidence gaps) occupy at most eight / 8 MiB in-process memo entries;
+    failures are never memoised. Returned dictionaries are caller-owned.
+    """
+    window: list[str] = []
+    digest = None
+    try:
+        if isinstance(sessions, (str, bytes)) or not isinstance(sessions, Sequence):
+            raise ValueError("sessions must be an exact list of ISO dates")
+        if not 1 <= len(sessions) <= MAX_ATTESTATION_SESSIONS:
+            raise ValueError(f"sessions must contain 1..{MAX_ATTESTATION_SESSIONS} dates")
+        for session in sessions:
+            if not isinstance(session, str) or date.fromisoformat(session).isoformat() != session:
+                raise ValueError("sessions must contain canonical ISO dates")
+        window = list(sessions)
+        if any(a >= b for a, b in zip(window, window[1:])):
+            raise ValueError("sessions must be sorted ascending without duplicates")
+        if (date.fromisoformat(window[-1]) - date.fromisoformat(window[0])).days > MAX_ATTESTATION_SPAN_DAYS:
+            raise ValueError(f"window exceeds {MAX_ATTESTATION_SPAN_DAYS} calendar days")
+        root = Path(root).resolve()
+        # Large manifests can themselves take >1 s to parse across 486 days.
+        # The fast key checks every individual manifest/lineage file (size,
+        # nanosecond mtime AND ctime) plus every auxiliary partition, without
+        # opening those files. A miss binds the actual manifest content digests.
+        fast_digest, stored, paths = _window_evidence(root, window, manifest_contents=False)
+        key = (str(root), fast_digest)
+        with _WINDOW_CACHE_LOCK:
+            cached = _WINDOW_CACHE.get(key)
+            if cached is not None:
+                return deepcopy(cached[1])
+        digest, stored, paths = _window_evidence(root, window)
+        from .candidate_pool_market_feed import (
+            _read_captures_from_daily_bars, _read_closed_days, _suspension_captures)
+
+        captures = _read_captures_from_daily_bars(root, [s for s in window if s in stored], include_symbols=False)
+        known, unknown = _suspension_captures(paths[SUSPENSION_DATASET], window, captures)
+        result = attest_survivorship(window, captures, known, _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET]),
+                                     suspension_unknown=unknown)
+        omitted = sorted(stored - set(window))
+        if omitted:
+            result["delisted"]["gaps"].extend(
+                {"session": s, "reason": "stored session omitted from requested window"} for s in omitted)
+            for name in ("delisted", "suspended"):
+                result[name]["attested"] = False
+                result[name]["reasons"].append("requested window omits stored sessions")
+            result["includes_delisted"] = result["includes_suspended"] = False
+        result.update(store="daily_bars", evidence_digest=digest)
+        # Do not publish a mixed snapshot if an ingest/retention rewrite raced
+        # the evidence read. The caller can retry against the new signatures.
+        if _window_evidence(root, window, manifest_contents=False)[0] != fast_digest:
+            return _window_failure(window, "evidence changed during attestation; retry the window")
+        size = _memo_size(result) + _memo_size(key)
+        with _WINDOW_CACHE_LOCK:
+            if size <= _WINDOW_CACHE_BYTE_LIMIT:
+                _WINDOW_CACHE[key] = (size, deepcopy(result))
+                while (len(_WINDOW_CACHE) > _WINDOW_CACHE_LIMIT or
+                       sum(item[0] for item in _WINDOW_CACHE.values()) > _WINDOW_CACHE_BYTE_LIMIT):
+                    _WINDOW_CACHE.popitem(last=False)
+        return result
+    except Exception as exc:  # Public diagnostic reads must never escape into discovery.
+        return _window_failure(window, f"daily_bars window attestation refused: {type(exc).__name__}: {exc}",
+                               digest=digest)
 
 
 def _interior_weekdays(first: date, last: date, accounted: set[str]) -> list[str]:
@@ -127,3 +285,74 @@ def attest_survivorship(
     return {"schema_version": SCHEMA_VERSION, "includes_delisted": delisted, "includes_suspended": suspended,
             "window": {"first": window[0], "last": window[-1], "sessions": len(window)},
             "delisted": delisted_block, "suspended": suspended_block}
+
+
+def _measure_main() -> int:
+    """Executable read-only cold/warm acceptance probe, run in a fresh process.
+
+    python -m services.source_ingestion.survivorship_attestation ROOT
+    Run inside the deployed image with a read-only data mount and no network.
+    Prints evidence to stdout only; no API call, job, or persistent writer.
+    """
+    import argparse
+    import resource
+    import time
+
+    parser = argparse.ArgumentParser(description="Measure exact full-store survivorship attestation")
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--recollection-inventory", action="store_true", help="Print read-only planning input; no requests")
+    parser.add_argument("--require-complete", action="store_true", help="Fail unless both survivorship flags are attested")
+    args = parser.parse_args()
+    # Enumerate directly: do not import the builder or Arrow before the cold measurement.
+    sessions = sorted(p.name[5:-5] for p in (args.root / "daily_bars" / "_manifest").glob("date=*.json"))
+    if args.recollection_inventory:
+        from .candidate_pool_market_feed import _partitions, _read_captures_from_daily_bars, _read_closed_days
+
+        captures = _read_captures_from_daily_bars(args.root, sessions, include_symbols=False)
+        # Include days the venue-capture repair has yet to restore. This scans
+        # directory names only, never the 13 GB of price run bodies.
+        sessions = sorted(set(sessions) | {p.name[5:] for p in (args.root / "normalized" / "tw_price_daily").glob("date=*")})
+        closed = _read_closed_days(_partitions(args.root, HOLIDAY_DATASET),
+                                   _partitions(args.root, STATUS_CAPTURE_DATASET))
+        print(json.dumps({"sessions": sessions,
+                          "status_known": {v: sorted(s for (s, venue), cap in captures.items()
+                                                     if venue == v and cap.get("non_traded") is not None) for v in VENUES},
+                          "closed_days": sorted(d for d in closed if sessions and sessions[0] <= d <= sessions[-1])},
+                         sort_keys=True))
+        return 0 if sessions else 1
+    baseline = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    start = time.perf_counter()
+    cold = attest_daily_bars_window(args.root, sessions)
+    cold_seconds = time.perf_counter() - start
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    # Instrument all Parquet entry points, so the warm probe proves zero reads.
+    import pyarrow.parquet as pq
+
+    reads = []
+
+    def refuse(*args, **kwargs):
+        reads.append(True)
+        raise RuntimeError("warm memo opened Parquet")
+
+    pq.ParquetFile = pq.read_table = refuse
+    start = time.perf_counter()
+    warm = attest_daily_bars_window(args.root, sessions)
+    warm_seconds = time.perf_counter() - start
+    passed = bool(sessions and cold.get("evidence_digest") and _WINDOW_CACHE and
+                  cold == warm and not reads and warm_seconds < 1)
+    if args.require_complete:
+        passed = passed and cold["includes_delisted"] is True and cold["includes_suspended"] is True
+    print(json.dumps({"probe": "source_survivorship_window_read.v1", "passed": passed,
+                      "cold_seconds": cold_seconds, "warm_seconds": warm_seconds,
+                      "baseline_rss_mib": baseline, "process_peak_rss_mib": peak,
+                      "function_peak_increment_mib": max(0, peak - baseline),
+                      "function_process_fits_256_mib": peak < 256,
+                      "consumer_dataset_headroom_mib": 256 - peak,
+                      "warm_parquet_reads": len(reads), "memo_entries": len(_WINDOW_CACHE),
+                      "memo_bytes_upper_bound": sum(item[0] for item in _WINDOW_CACHE.values()),
+                      "attestation": cold}, sort_keys=True))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_measure_main())
