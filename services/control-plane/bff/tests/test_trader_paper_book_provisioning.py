@@ -1193,8 +1193,9 @@ def test_get_and_ensure_preserve_deliberately_paused_legacy_binding_with_zero_tr
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regression (PAPER-TRADER-BOOK-EXECUTABLE-INTENT-ONLY-20261127 P1):
-    A deliberately paused legacy RuntimeBinding must never be transitioned or
-    resumed to active by GET /bff/agora/servant/paper-book, read_trader_paper_book,
+    A deliberately paused legacy RuntimeBinding stays readable and must never
+    be transitioned or resumed to active by GET /bff/agora/servant/paper-book,
+    read_trader_paper_book,
     POST /bff/agora/servant/paper-book/ensure, or ensure_trader_paper_book.
     """
     from services.control_plane.bff.agora.servant.router import _stable_servant_persona_id
@@ -1283,6 +1284,7 @@ def test_get_and_ensure_preserve_deliberately_paused_legacy_binding_with_zero_tr
         runtime_client=rm_client,
     )
     assert book["runtime_binding_status"] == "paused"
+    assert book["runtime_binding_id"] == paused_binding_id
     assert transition_calls == []
     assert deploy_calls == []
     assert not any(method != "GET" for method, _url, _payload, _status in capital_calls)
@@ -1298,6 +1300,7 @@ def test_get_and_ensure_preserve_deliberately_paused_legacy_binding_with_zero_tr
     get_res = client.get("/bff/agora/servant/paper-book", headers=headers)
     assert get_res.status_code == 200, get_res.text
     assert get_res.json()["data"]["runtime_binding_status"] == "paused"
+    assert get_res.json()["data"]["runtime_binding_id"] == paused_binding_id
     assert transition_calls == []
     assert deploy_calls == []
     assert not any(method != "GET" for method, _url, _payload, _status in capital_calls)

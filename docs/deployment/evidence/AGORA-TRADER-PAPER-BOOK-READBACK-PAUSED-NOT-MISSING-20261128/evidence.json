@@ -9,7 +9,8 @@
     "accepted": false
   },
   "base": {
-    "commit": "f7dc87c6d3bdaec57eb06e3b512a2c13599d5c7b",
+    "commit": "0ebe37dac5e30567455a9d7e406c83d994b16a46",
+    "original_implementation_base": "f7dc87c6d3bdaec57eb06e3b512a2c13599d5c7b",
     "dependency_pr": 8033,
     "dependency_satisfied": true
   },
@@ -19,7 +20,7 @@
     "Trading Room no longer catches every reader exception. An explicit PaperBookNotFoundError distinguishes absent/foreign records from reader failures, including malformed or failed owner reads.",
     "Typed coordination errors return 409 and a reason_code; expected raw transport/configuration/receipt errors return 503 and a reason_code.",
     "Trading Room reads amount/currency from the production starting_capital object; this blocked 200 responses with the real reader.",
-    "Existing deliberate-pause regression now expects GET/direct read success; its ensure refusal and zero-write assertions remain intact."
+    "Existing deliberate-pause regression expects GET/direct read success for the original binding ID; ensure refusal, zero Runtime-Manager transitions/deploys, and zero Capital non-GETs on direct/HTTP reads remain intact."
   ],
   "validation": [
     {
@@ -30,8 +31,8 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_agora_paper_book_readback.py --tb=short",
       "exit_status": 0,
-      "result": "76 passed, 3 dependency deprecation warnings in 52.62s",
-      "local_log": "/tmp/paused-book-final-tests.log"
+      "result": "76 passed, 3 dependency deprecation warnings in 51.19s after current-dev merge and original-binding assertions",
+      "local_log": "/tmp/paused-book-resume-tests.log"
     },
     {
       "command": "node --check /tmp/paused-book-browser-probe.js (probe_javascript extracted from this manifest)",
@@ -64,7 +65,15 @@
     "path": "docs/operations/problem-register.md",
     "state": "RC4 Agora servant row already names this task and dependency, as requested by the register owner; no register edit in this PR"
   },
-  "scope_note": "The pre-existing test_trader_paper_book_provisioning.py paused regression asserted the old 409; its expectations must change with this behavior. That adjacent test was omitted from the initial scoped-artifact list.",
+  "scope_note": "Human/Ops admitted test_trader_paper_book_provisioning.py into this task's canonical artifact contract on 2026-11-29. The existing PR already changes its paused read expectations to 200. This continuation retains those expectations and adds original-binding identity assertions; provisioning/ensure implementation and authority remain unchanged.",
+  "resumption": {
+    "date": "2026-11-29",
+    "pr": 8061,
+    "previous_head": "8c13a622ca22004ce207438ec1c2574a00be3a63",
+    "base_sync_commit": "8e5b16d2c64898e851d20c0fa1631e791f9c8cbf",
+    "exploratory_validation": "An additional zero-Capital-write assertion on ensure failed (75 passed, 1 failed, exit 1 in 52.26s). It was removed: existing ensure invokes governed risk-policy repair before paused-binding refusal, and this repair explicitly preserves ensure behavior. The original zero-Capital-write assertions on GET and direct reads remain unchanged. This failed exploratory run is not counted as passing validation.",
+    "final_validation": "All foreground batches collected: provisioning exit 0; focused pytest exit 0 (76 passed in 51.19s); JSON/probe syntax validation and git diff --check exit 0."
+  },
   "hosted_acceptance": {
     "status": "pending; local TestClient fixtures are not hosted proof",
     "prerequisites": [
