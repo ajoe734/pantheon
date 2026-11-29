@@ -1351,3 +1351,43 @@ Fail-closed `409` (reason recorded in the publish history, previous envelope kee
 - `AppDependencies.create_default` and `create_read_surface_ports` wire `OodaManagementDomainPort` with `create_ooda_packets_port()` (`OodaPacketsPort`), which binds the existing read-only Persona OODA owner decoder (`resolve_ooda_packet_store_path()` + `read_packets(path)`) when `PANTHEON_BFF_OODA_PACKET_STORE`, `PANTHEON_OODA_DATA_DIR`, or `PANTHEON_CONTROL_PLANE_DATA_DIR` is configured and no explicit `store` or `records_provider` is injected.
 - `personas/cycle_views.py` (`read_cycle_records`), `ports/persona_pool.py` (`PersonaPoolViewsPort.read`), `GET /bff/ooda/packets`, and `GET /bff/ooda/packets/{packet_id}` all resolve through the single shared `read_store.ooda_management.ooda` port, so every paper daily-cycle packet ID surfaced on `GET /bff/personas/{persona_id}` and `GET /api/v1/operator/persona-management/{persona_id}` resolves on `GET /bff/ooda/packets/{packet_id}` with `data.case_file_view` (`project_packet(data)`) and raw `persona_cycle.case_files` stripped.
 - `ReadSurfacePorts.dataset_source("ooda_packets")` reflects `ooda_management.ooda.get_surface_status()["source"]` (`"store"` / `"service"` when readable, `"missing"` when unconfigured or absent, `"unavailable"` when unreadable), preserving `meta.surfaces.ooda_packets` and `meta.surfaces.ooda_packet_detail` degradation on absent/corrupt stores and `404 RESOURCE_NOT_FOUND` on genuine missing or cross-tenant/non-paper packets.
+
+## Agora trader paper book readback while paused or draining
+
+`GET /bff/agora/servant/paper-book` and
+`GET /bff/agora/trading-room/paper-book` read an existing paper book while its
+RuntimeBinding is `active`, `pending_pause`, `paused`, or `draining`. These GETs
+never resume or repair the binding. Provisioning/ensure retains its active-only
+verification and existing governed market-admission repair behavior.
+
+The servant envelope's `data` and the Trading Room's `data.paper_book` include
+`runtime_binding_status` and nullable `runtime_binding_reason_code`. The reason
+comes from the Runtime-Manager receipt already read for the request, preferring
+`metadata.session_admission.reason_code`, then the owner's top-level or metadata
+`exclusion_reason`, `pause_reason`, or `reason_code`. A missing reason remains
+null. The servant's existing `data.runtime_binding` retains the full owner
+receipt, including admission timestamps and snapshot references. The Trading
+Room projects the provisioned starting-capital receipt's `amount` and `currency`
+into its existing scalar fields.
+
+A paused book returns **200**, including when its reason is `market_input_missing`.
+A reader result of `None` indicates no provisioned book; when the Trading Room
+also has no existing owner-scoped execution observations it returns **404**
+`paper_book_not_found`. Servant absence uses the same reason code. Existing
+non-enumerating 404s for another trader's identifiers remain unchanged.
+
+Read failures are never converted into missing books. A
+`PersonaProvisioningCoordinationError` returns **409 PRECONDITION_FAILED** with
+`details.precondition_failed=paper_book_readback`, `details.reason` and
+`details.reason_code` containing its reason code (or `paper_book_readback_failed`
+when absent). Capital and Runtime-Manager transport/receipt failures are wrapped
+with `capital_owner_unavailable` and `runtime_manager_unavailable`, preserving an
+owner-supplied reason code. Other expected reader transport/configuration
+failures return **503 DEPENDENCY_UNAVAILABLE** with a supplied reason code or
+`paper_book_readback_unavailable`. A non-object reader receipt is a typed 409
+`paper_book_readback_invalid`. Tenant, pool, PersonaCapitalBinding, persona and
+paper-only validation still applies to every readable binding.
+
+Runtime budget: no new writer, job, retry, or extra Capital/Runtime-Manager read;
+a provisioned book uses the existing two Capital GETs and one Runtime-Manager
+pool-binding list. State/reason projection uses those in-memory receipts.

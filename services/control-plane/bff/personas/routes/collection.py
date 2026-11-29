@@ -1,6 +1,8 @@
 """Persona collection and fleet routes."""
 from __future__ import annotations
 
+from services.control_plane.bff.core.owner_reads import json_read_response
+
 import asyncio
 import logging
 from typing import Any, Dict, List, Optional
@@ -464,6 +466,7 @@ def build_collection_router(ctx: PersonaRouteContext) -> APIRouter:
 
 
     @router.get("/bff/management/persona-fleet")
+    @json_read_response
     def bff_management_persona_fleet(
         state: Optional[str] = None,
         health: Optional[str] = None,

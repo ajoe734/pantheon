@@ -678,7 +678,7 @@
    "bound_status": "bounded",
    "cap": "16 MiB (DEFAULT_MAX_BEFORE_IMAGE_BYTES = 16 * 1024 * 1024) and 25,000 stage records (DEFAULT_MAX_BEFORE_IMAGE_RECORDS = 25000) under /tmp/pantheon-journey-cause-repair/",
    "cleanup": "automatic 7-day TTL prune on every repair invocation (DEFAULT_TEMP_RETENTION_SECONDS = 7 * 86400 in cleanup_temp_evidence) plus explicit --cleanup-temp removal after post-apply verification",
-   "growth_driver": "one before-image JSONL line per modified order_submission|failed or reconciliation|failed stage row during operator-invoked historical cause repair (0 lines written on dry-run or repeat apply of already-repaired rows)",
+   "growth_driver": "one before-image JSONL line per modified order_submission|failed or reconciliation|failed stage row, or stage whose exact source event carries resized_at_submission=true (TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128: six rows of one recorded hosted journey), during operator-invoked historical cause repair (0 lines written on dry-run or repeat apply of already-repaired rows)",
    "growth_per_day": "0 bytes/day steady-state (operator-invoked one-time/bounded historical repair only; ~5.4 MiB for all 7,276 affected hosted dev stage rows)",
    "kind": "jsonl",
    "name": "paper_journey_cause_repair_before_image.jsonl",
@@ -1224,7 +1224,33 @@
     "services/source_ingestion/market_data_storage.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+   "scoped_budgets": [
+    {
+     "name": "Historical all-market status recollection bundles, resume ledgers and tw_market_status_capture auxiliary evidence",
+     "task": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
+     "owner": "market-data domain cb4f6795 / source_ingestion",
+     "writer": "collector_stack.backfill.run_backfill(status_only=True); existing CollectorBundleAdapter and MarketDataStorageWriter",
+     "register_class": "RC2",
+     "bound_status": "bounded",
+     "cadence": "Explicit operator-approved foreground batches only after 2026-11-30 full-day acceptance; default 10 dates/batch (max 50), serial requests >=5 s apart. Existing hosted 600 s source schedule drains summaries; no new recurring job.",
+     "count_at_hosted_scale": "Observed baseline: 495 dated pages per venue, 990 total. Hard cap 600 completed dates per venue (1200 observations), 2 ledger files, 1 lock file and at most 1 transient ledger replacement per serial batch.",
+     "size": "Per response <=2 MiB, <=60000 parsed rows, <=128 KiB summary. Collector <=2.3 MiB/page (~2.3 GiB/990); hosted raw cache plus raw/normalized summaries <=2.6 MiB/page (~2.6 GiB/990). Local two-row fixture: collector 13512 B; adapter cache 2457 B; raw summary 3685 B; normalized 3583 B; existing prices 0 B.",
+     "growth_per_day": "One-time up to ~2.6 GiB hosted for baseline 990 pages if drained in one day; at most ~3.1 GiB over 1200 capped observations. Then 0 additional bytes/day from this mode. Collector default batch <=23 MiB; no price-run or daily_bars growth.",
+     "cap": "600 distinct dates/venue in status-recollect ledgers; CLI max 50 dates/batch, default 10; response 2 MiB; summary 128 KiB; page 60000 rows. Inventory is bounded to 800 sessions/1600 calendar days and <=600 planned dates/venue.",
+     "cleanup": "Existing collector 90-day bundle prune; finite hosted raw response caches and normalized summaries retained with prices as bounded audit evidence (no automatic raw-cache expiry claimed); retain 2 small resume ledgers, unlink transient ledger temp even on failure; remove transferred inventory after approved-run hashes/counts archived.",
+     "readers": [
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/survivorship_attestation.py"
+     ],
+     "bound_proof": {
+      "file": "deploy/collector/collector_stack/backfill.py",
+      "contains": "STATUS_MAX_DATES = 600"
+     },
+     "kind": "jsonl",
+     "growth_driver": "At most one retained observation per authorized historical date and venue, capped by the separate 600-date ledgers; stable source identity/content hash on resume."
+    }
+   ]
   },
   {
    "bound_status": "unreviewed",
@@ -4867,6 +4893,21 @@
     "temp_evidence_cleanup": "scoped before-image paper_journey_cause_repair_before_image.jsonl capped at 16 MiB / 25,000 records under /tmp/pantheon-journey-cause-repair/, auto-pruned after 7 days (DEFAULT_TEMP_RETENTION_SECONDS = 604800) and explicitly removable via --cleanup-temp"
    },
    "kind": "table",
+   "quantity_adjustment_fields": {
+    "task": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128",
+    "fields": [
+     "contract_fields.resized_at_submission",
+     "contract_fields.resize_reason",
+     "contract_fields.original_quantity",
+     "contract_fields.resized_quantity"
+    ],
+    "cadence": "existing projector stage writes only; no new emitter, job, table or row; one-off existing cause repair updates the exact source-event stages",
+    "count_at_hosted_scale": "one recorded resized journey, six affected existing stage rows; remaining sources gain zero keys",
+    "size": "four scalar keys; 132-140 bytes/stage uncompressed JSONB delta measured in disposable PostgreSQL against all six recorded hosted stages (820 bytes total)",
+    "growth_per_day": "4 scalar values per resized source stage/day; current one-off six stages; planning envelope 50-200 journeys/day * 6 resized stages/journey * 132-140 bytes = about 40-168 KB/day if every journey resizes; actual resized-event rate not measured",
+    "cap": "fixed four keys/stage, zero new rows; whole-table retention remains unreviewed under RC3 WP3.1; existing repair before-image capped at 16 MiB / 25000 records, batches <=2000 and default max_batches=100",
+    "cleanup": "existing before-image 7-day TTL and --cleanup-temp; stage table cleanup unchanged, none verified (RC3 WP3.1)"
+   },
    "name": "trade_journey_projection.journey_stages",
    "owner": "trade_journey",
    "readers": [
@@ -6211,6 +6252,21 @@
   },
   {
    "bound_proof": {
+    "contains": "CAPTURE_REPAIR_ENV",
+    "file": "services/source_ingestion/daily_bars_completion.py"
+   },
+   "cadence": "one-time, opt-in: the operator creates the flag file daily_bars_capture_repair.on next to the state file (hosted /data/source-ingest/market_data_store/; no compose change) or sets SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on, after the 2026-11-30 acceptance; =off or removing the flag switches it off; runs inside the existing completion calls (same days, seconds, memory and caller max_partitions bounds, 5 s apart, at most 400 calls); every stored or run-file day is compared once per venue key by key (review R2 B1), a finished day is final in the state file, so later calls only skip it",
+   "cap": "about 510 days at hosted scale (every stored session plus the 12 sessions 2024-11-11 to 2024-11-26 never stored), each compared once, about 5 s a day (about 45 minutes of work in calls of at most 20 s); state file captures map ~0.4 KB per day with the per-venue stored-vs-run comparison and reasons (about 0.2 MB for 510 days); stage file daily_bars_capture_stage/<trade date>.json holds the bars of both venue pages of the one day in progress (estimate ~350 B per row, about 2.6 MB for a 7,500 row day, at most one); parquet bytes written once per day that lacks keys; lineage: the capture facts write_day records for the added rows (one per distinct row_source_id; hosted rows carry the collector id as source_id, so one per venue per day, about +300 B; upper bound one per added row)",
+   "cleanup": "the stage file is deleted when its day is applied; the repair adds no cleanup of its own: the added bars and lineage follow the daily bars retention (2555 days) and the sweeper; the state file entry is dropped with the state file; the flag file is removed by the operator; nothing is deleted by the repair",
+   "growth": "one-time: about +7.5 MB parquet for the 72 TWSE gaps (measured +103,592 B on 2024-11-27, 1,252 rows), about +5.4 MB for the 12 created days (measured 445,954 B on 2024-11-11, 6,177 rows), plus the missing keys of recorded but partial captures (e.g. 2025-03-20 TWSE 656 keys, 2024-11-27 TPEx 399 keys; bounded by the run-file keys of each day), lineage about +26 KB when source_id is the collector id (upper bound one capture per added row); zero per day after the repair (a compared day is never revisited)",
+   "name": "daily_bars venue capture repair (daily_bars_completion_state.json captures, daily_bars_capture_stage/<trade date>.json)",
+   "owner": "source_ingestion",
+   "size_per_day": "zero after the repair; during it: state ~0.4 KB per day, stage up to ~2.6 MB for the day in progress, new generation of the day (superseded generation deleted after the manifest swap)",
+   "task": "SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129",
+   "writer": "services/source_ingestion/daily_bars_completion.py DailyBarsCompleter._repair_captures (state and stage via _atomic_write_bytes) and DailyBarsStore.repair_venue_captures (one manifest swap per repaired day; never changes a stored row)"
+  },
+  {
+   "bound_proof": {
     "contains": "DAILY_BARS_TOTAL_CEILING_BYTES",
     "file": "services/source_ingestion/daily_bars_store.py"
    },
@@ -6616,6 +6672,31 @@
    }
   },
   {
+   "name": "BFF cockpit read snapshots (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF read path",
+   "task": "BFF-COCKPIT-FANOUT-CPU-20261128",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "cadence": "On-demand GET reads only; no timer, recurring job, emitter, workflow input or persistent writer.",
+   "count_at_hosted_scale": "170 persona ledger rows (165 retired, 4 succeeded, 1 provisioning), 3 active paper runtimes; measured cold seven-read fanout retains 35 cockpit entries, 1 league entry and 1 fleet entry.",
+   "size": "Local hosted-shape fixture: accounted retained bytes 10,548,055 cockpit + 920,534 league + 186,988 fleet = 11,655,577 B; conservative per-entry object/key accounting may count shared objects in multiple entries. This is functional fixture evidence, not a hosted RSS measurement.",
+   "growth_driver": "Caller/tenant, owner source collection, service projection, query/filter/page/viewer scope; bounded independently of request count.",
+   "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed the entry and byte caps.",
+   "cap": "Cockpit 128 entries / 64 MiB, league 16 / 16 MiB, fleet 32 / 8 MiB, each with at most its entry cap in-flight keys; retained value+key bytes <= 88 MiB total, plus bounded map/event metadata. 10 s TTL from computation start (hard ceiling 30 s); auth+tenant+scope partition; failures not retained; oversized values not retained.",
+   "cleanup": "Expired entries are unusable immediately and pruned on the next access; LRU overflow eviction by entries and bytes. Process restart releases all memory. No disk/table/queue/image/temp-directory state.",
+   "readers": [
+    "services/control-plane/bff/core/owner_reads.py",
+    "services/control-plane/bff/personas/service.py",
+    "services/control-plane/bff/management_read_models/service.py",
+    "services/control-plane/bff/capital/router.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/core/owner_reads.py",
+    "contains": "class ReadSnapshots"
+   }
+  },
+  {
    "name": "Taiwan bounded runtime retirement receipt (/tmp/pantheon-bounded-runtime-retired.log)",
    "owner": "market-data domain cb4f6795 / release restore helpers",
    "writer": "scripts/deploy_nonprod_vm.sh bounded_runtime_retire_if_not_in_place; existing writer from #8003, adds restored_in_place reason only",
@@ -6657,6 +6738,21 @@
    "bound_proof": {
     "file": "scripts/deploy_nonprod_vm.sh",
     "contains": "source-ingest memory.stat at sample (not peak)"
+   }
+  },
+  {
+   "name": "Collector transient recovery and availability snapshots",
+   "task": "COLLECTOR-HOST-PAUSED-SOURCES-NEVER-RESUME-20261128",
+   "owner": "collector / source_ingestion",
+   "writer": "existing collector-state.json and status.json atomic replacements; state/collector-state.lock (CollectorStateStore.transaction), state/arxiv-api.lock (ArxivPaperPoller.collect); existing BundleWriter only",
+   "cadence": "existing GDELT hourly timer (24/day, <=48 HTTP requests/day); existing paper six-hour timers (4/day per source while healthy); a continuing 429 retries at most once per rolling 24h per source, or later Retry-After",
+   "size_per_day": "27 nullable retry_at fields: under 2 KB added to each replaced state/status file; two zero-byte lock files. Last complete hosted raw+metadata bytes/run: GDELT 11390, arXiv 47765, OpenAlex 213628, composite 474843. At normal cadence estimated 273360 / 191060 / 854512 / 1899372 bytes/day respectively",
+   "growth": "retry fields overwrite in place, zero net daily growth; no availability event journal. Held states create 0 ingest runs or DLQ entries/day; before scoped scheduled failures ~778/day (dispatch audit)",
+   "cap": "one timestamp per configured source (27), two reasons per block history; one zero-byte file each at state/collector-state.lock and state/arxiv-api.lock, constant inode count 2 per host. Existing bundles age cap 90 days (~2160 GDELT runs / 360 per paper source at scheduled scale); existing bundles have no aggregate byte cap",
+   "cleanup": "state/status replaced atomically; existing daily 90-day bundle pruner; lock inodes stay empty. Existing GDELT ZIP/receipt cache and index retention are RC3 residuals; no new cache/history writer introduced",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/state.py",
+    "contains": "RATE_LIMIT_BACKOFF_SECONDS = 86400"
    }
   }
  ]

@@ -830,6 +830,7 @@ def _validate_runtime_binding_readback(
     capital_pool_id: str,
     persona_capital_binding_id: str,
     require_active: bool = True,
+    read_only: bool = False,
 ) -> Dict[str, Any]:
     binding_id = str(
         binding.get("binding_id")
@@ -863,7 +864,10 @@ def _validate_runtime_binding_readback(
                 reason_code="non_paper_runtime_binding",
             )
     status = str(binding.get("status") or binding.get("state") or "").strip().lower()
-    if status != "active" and (require_active or status != "paused"):
+    readable_statuses = {"active", "pending_pause", "paused", "draining"}
+    if not (read_only and status in readable_statuses) and (
+        status != "active" and (require_active or status != "paused")
+    ):
         raise PersonaProvisioningCoordinationError(
             f"RuntimeBinding {binding_id} status is {status!r}, expected 'active'",
             reason_code="runtime_binding_not_active",
@@ -2063,6 +2067,39 @@ def _ensure_trader_paper_book_generation(
     return book_summary
 
 
+def _paper_book_owner_read(reader: Callable[[], Any], *, reason_code: str) -> Any:
+    """Preserve owner failures as typed read failures, never as absent books."""
+    try:
+        return reader()
+    except PersonaProvisioningCoordinationError:
+        raise
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise PersonaProvisioningCoordinationError(
+            f"Trader paper book owner read failed: {exc}",
+            reason_code=getattr(exc, "reason_code", None)
+            or getattr(exc, "error_code", None)
+            or reason_code,
+        ) from exc
+
+
+def trader_paper_book_binding_state(binding: Mapping[str, Any]) -> Dict[str, Any]:
+    """Project state and the owner's reported reason from the existing receipt."""
+    metadata = binding.get("metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    admission = metadata.get("session_admission")
+    admission = admission if isinstance(admission, Mapping) else {}
+    return {
+        "runtime_binding_status": str(binding.get("status") or binding.get("state") or ""),
+        "runtime_binding_reason_code": admission.get("reason_code")
+        or binding.get("exclusion_reason")
+        or metadata.get("exclusion_reason")
+        or binding.get("pause_reason")
+        or metadata.get("pause_reason")
+        or binding.get("reason_code")
+        or metadata.get("reason_code"),
+    }
+
+
 def read_trader_paper_book(
     tenant_id: str,
     persona_id: str,
@@ -2076,7 +2113,7 @@ def read_trader_paper_book(
 ) -> Optional[Dict[str, Any]]:
     """Read-only lookup of a trader servant persona's paper book from Capital and Runtime-Manager.
 
-    Returns ``None`` if either the CapitalPool, PersonaCapitalBinding, or active
+    Returns ``None`` if either the CapitalPool, PersonaCapitalBinding, or non-terminal
     paper RuntimeBinding has not been provisioned yet.
     """
     clean_tenant = str(tenant_id or "").strip()
@@ -2121,8 +2158,11 @@ def read_trader_paper_book(
         env=env,
     )
 
-    capital_pool = active_coordinator._owner_get(
-        "capital", f"/api/capital-pools/{ids.capital_pool_id}"
+    capital_pool = _paper_book_owner_read(
+        lambda: active_coordinator._owner_get(
+            "capital", f"/api/capital-pools/{ids.capital_pool_id}"
+        ),
+        reason_code="capital_owner_unavailable",
     )
     if not isinstance(capital_pool, Mapping):
         return None
@@ -2143,8 +2183,11 @@ def read_trader_paper_book(
             reason_code="capital_pool_invalid",
         )
 
-    persona_capital_binding = active_coordinator._owner_get(
-        "capital", f"/api/bindings/{ids.persona_capital_binding_id}"
+    persona_capital_binding = _paper_book_owner_read(
+        lambda: active_coordinator._owner_get(
+            "capital", f"/api/bindings/{ids.persona_capital_binding_id}"
+        ),
+        reason_code="capital_owner_unavailable",
     )
     if not isinstance(persona_capital_binding, Mapping):
         return None
@@ -2159,7 +2202,10 @@ def read_trader_paper_book(
 
     pool_bindings = [
         b
-        for b in _list_pool_runtime_bindings(active_runtime_client, ids.capital_pool_id)
+        for b in _paper_book_owner_read(
+            lambda: _list_pool_runtime_bindings(active_runtime_client, ids.capital_pool_id),
+            reason_code="runtime_manager_unavailable",
+        )
         if str(b.get("status") or b.get("state") or "").strip().lower()
         not in TERMINAL_RUNTIME_BINDING_STATUSES
     ]
@@ -2172,6 +2218,7 @@ def read_trader_paper_book(
             persona_id=clean_persona,
             capital_pool_id=ids.capital_pool_id,
             persona_capital_binding_id=ids.persona_capital_binding_id,
+            read_only=True,
         )
     if len(pool_bindings) > 1:
         raise PersonaProvisioningCoordinationError(
@@ -2225,6 +2272,7 @@ def read_trader_paper_book(
         "capital_pool": pool_copy,
         "persona_capital_binding": pcb_copy,
         "runtime_binding": runtime_binding,
+        **trader_paper_book_binding_state(runtime_binding),
         "book_generation": generation,
         "idempotent_replay": True,
         "created_capital_pool": False,

@@ -225,13 +225,14 @@ def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any
     return {s: rows[-MAX_BARS_PER_SYMBOL:] for s, rows in bars.items()}, sessions
 
 
-def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str]) -> dict[tuple[str, str], dict[str, Any]]:
+def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, include_symbols: bool = True) -> dict[tuple[str, str], dict[str, Any]]:
     """The all-market captures of the sessions from daily bars, in the shape ``_read_bars`` returns them.
 
     The capture identity (venue, collector source id, upstream endpoint, bundle sha) is read from the lineage
     entry of each run (once per run), and the listed securities that did not trade from the status only files
     of the day (``trading_status = not_traded``). A capture whose rows carried a status is ``non_traded`` known;
-    one without is unknown (``non_traded`` absent), as the run file read reports an older capture."""
+    one without is unknown (``non_traded`` absent), as the run file read reports an older capture.
+    Evidence-only callers set ``include_symbols=False`` to keep known/unknown and refs without materializing code sets."""
     from .daily_bars_reader import DailyBarsReader
     from .daily_bars_store import DailyBarsError
     from .security_listing import bare_symbol
@@ -247,24 +248,29 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str]) -> dict[
                 return (venue in _ALL_MARKET_UPSTREAM and ALL_MARKET_BUNDLES.get(venue) == f"bundle://{cap.get('collector_source_id')}"
                         and str(cap.get("upstream_endpoint") or "") == _ALL_MARKET_UPSTREAM[venue])
 
+            # Index the row-to-capture join once. Scanning every capture for every
+            # no-close row made a whole-window attestation quadratic per day.
+            row_venues: dict[tuple[str, str], set[str]] = {}
             for run_id in sorted(runs):
                 for cap in runs[run_id].get("captures", ()):
                     if not valid(cap):
                         continue
+                    row_venues.setdefault((run_id, cap.get("row_source_id")), set()).add(cap["venue"])
                     held = captures.setdefault((session, cap["venue"]), {"ref": (
                         f"bundle://{cap['collector_source_id']}/{DAILY_BAR_DATASET}/{session}@{cap['upstream_endpoint']}"
                         f"#{str(cap.get('bundle_sha12') or '')[:12]}")})
                     if cap.get("status_known"):
                         held.setdefault("non_traded", set())
             for row in reader.read_not_traded(session):
-                venues = {cap["venue"] for cap in (runs.get(row["lineage_ref"]) or {}).get("captures", ())
-                          if valid(cap) and cap.get("row_source_id") == row["source_id"]}
+                venues = row_venues.get((row["lineage_ref"], row["source_id"]), set())
                 if len(venues) == 1:  # a row that cannot be tied to one venue's capture is not counted
                     venue = next(iter(venues))
-                    captures.setdefault((session, venue), {"ref": ""}).setdefault("non_traded", set()).add(
-                        f"{bare_symbol(row['symbol'])}.{venue}")
+                    symbols = captures.setdefault((session, venue), {"ref": ""}).setdefault("non_traded", set())
+                    if include_symbols:
+                        symbols.add(f"{bare_symbol(row['symbol'])}.{venue}")
     except DailyBarsError as exc:
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"daily bars read refused: {exc}") from exc
+    _apply_status_captures(captures, _partitions(root, STATUS_CAPTURE_DATASET), include_symbols=include_symbols)
     return captures
 
 
@@ -272,6 +278,38 @@ _HOLIDAY_ENDPOINT = {"TWSE": "https://www.twse.com.tw/rwd/zh/holidaySchedule/hol
                      "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?"}
 _SUSPENSION_ENDPOINT = {"TWSE": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?",
                         "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?"}
+
+STATUS_CAPTURE_DATASET = "tw_market_status_capture"
+
+
+def _status_captures(paths: Sequence[Path]):
+    """Only normalized observations from the raw-verified all-market connectors."""
+    for path in paths:
+        for row in _iter_normalized_rows(path):
+            meta = row.get("metadata") or {}
+            nrow = meta.get("normalized_row") or {}
+            cap = _capture(meta, nrow, dataset=STATUS_CAPTURE_DATASET)
+            sha = str(nrow.get("response_sha256") or "")
+            if (cap and nrow.get("schema_version") == "tw_market_status_capture.v1"
+                    and nrow.get("dataset") == STATUS_CAPTURE_DATASET
+                    and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)
+                    and meta.get("content_hash") == f"sha256:{sha}"
+                    and (meta.get("collector") or {}).get("bundle_status") == "complete"):
+                yield cap[0], {**nrow, "ref": f"{cap[1]['ref']} response-sha256:{sha}",
+                               "fetched_at": meta.get("available_time")}
+
+
+def _apply_status_captures(captures, paths, *, include_symbols: bool = True):
+    # Status proves no prices. A missing price capture remains missing, owned
+    # by the venue-capture repair, even after a successful recollection.
+    for key, summary in _status_captures(paths):
+        if (key in captures and summary.get("status_known") is True and summary.get("no_data") is False
+                and summary.get("row_count", 0) > 0 and isinstance(summary.get("non_traded"), list)):
+            # Evidence-only window reads need known/unknown, not a second
+            # in-memory copy of every non-traded symbol over two years.
+            captures[key]["non_traded"] = ({f"{s}.{key[1]}" for s in summary["non_traded"]}
+                                             if include_symbols else set())
+            captures[key]["ref"] += f" + {summary['ref']}"
 
 
 def _official_rows(paths: Sequence[Path], dataset: str, endpoints: Mapping[str, str]):
@@ -286,8 +324,8 @@ def _official_rows(paths: Sequence[Path], dataset: str, endpoints: Mapping[str, 
                 yield venue, endpoint, nrow
 
 
-def _read_closed_days(paths: Sequence[Path]) -> dict[str, dict[str, Any]]:
-    """Days both venues' official schedule records as closed (dataset ``tw_trading_holidays``).
+def _read_closed_days(paths: Sequence[Path], status_paths: Sequence[Path] = (), *, today: str | None = None) -> dict[str, dict[str, Any]]:
+    """Both-venue schedule closures or both official dated no-data responses.
 
     A day closed for one venue only is not accounted for: the other venue may have held a session.
     """
@@ -296,6 +334,30 @@ def _read_closed_days(paths: Sequence[Path]) -> dict[str, dict[str, Any]]:
         day = str(nrow.get("date") or "")[:10]
         if nrow.get("closed") is True and len(day) == 10:
             per_day.setdefault(day, {}).setdefault(venue, f"{endpoint}#{HOLIDAY_DATASET}/{day}")
+    # Do not combine a one-venue schedule with a one-venue empty page. The
+    # operator's no-session rule requires TWO independent official responses.
+    from datetime import datetime, timezone, timedelta
+
+    today = today or datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    empty: dict[str, dict[str, str]] = {}
+    nonempty: set[str] = set()
+    for (day, venue), summary in _status_captures(status_paths):
+        d = date.fromisoformat(day)
+        if summary.get("status_known") is True:
+            nonempty.add(day)
+        try:
+            stamp = datetime.fromisoformat(str(summary.get("fetched_at") or "").replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                continue
+            observed = stamp.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+        except ValueError:
+            continue
+        if (d.weekday() < 5 and day < today and day < observed
+                and summary.get("no_data") is True and summary.get("row_count") == 0):
+            empty.setdefault(day, {})[venue] = summary["ref"]
+    for day, refs in empty.items():
+        if day not in nonempty and set(refs) == {"TWSE", "TPEx"}:
+            per_day[day] = refs
     return {day: {"ref": " + ".join(refs[v] for v in ("TWSE", "TPEx"))}
             for day, refs in per_day.items() if set(refs) == {"TWSE", "TPEx"}}
 
@@ -435,10 +497,11 @@ def build_candidate_pool_market(
 
     suspension_paths = _partitions(root, SUSPENSION_DATASET)
     holiday_paths = _partitions(root, HOLIDAY_DATASET)
+    status_paths = _partitions(root, STATUS_CAPTURE_DATASET)
     signature = (
         str(root), tuple(declared), decision_day, from_bars,
         _daily_bars_signature(root) if from_bars else None, None if from_bars else _signature(bar_paths),
-        _signature(suspension_paths), _signature(holiday_paths),
+        _signature(suspension_paths), _signature(holiday_paths), _signature(status_paths),
         tuple((d, _signature(p)) for d, p in sorted(paths_by_dataset.items())),
     )
     with _CACHE_LOCK:
@@ -452,6 +515,7 @@ def build_candidate_pool_market(
         price_captures = _read_captures_from_daily_bars(root, sorted(sessions)[-MAX_BARS_PER_SYMBOL:])
     else:
         bars, sessions, price_captures = _read_bars(bar_paths)
+        _apply_status_captures(price_captures, status_paths)
     if not bars:
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"{DAILY_BAR_DATASET} holds no usable daily bars")
     symbols: dict[str, dict[str, Any]] = {s: {"dataset": DAILY_BAR_DATASET, "bars": rows} for s, rows in bars.items()}
@@ -497,7 +561,7 @@ def build_candidate_pool_market(
     window = ordered[-MAX_BARS_PER_SYMBOL:]  # the sessions the carried bars span
     suspension_known, suspension_unknown = _suspension_captures(suspension_paths, window, price_captures)
     attestation = attest_survivorship(window, price_captures, suspension_known,
-                                      _read_closed_days(holiday_paths), suspension_unknown=suspension_unknown)
+                                      _read_closed_days(holiday_paths, status_paths), suspension_unknown=suspension_unknown)
     market = {
         "schema_version": SCHEMA_VERSION,
         "scope": SCOPE,

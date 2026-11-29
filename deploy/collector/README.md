@@ -15,7 +15,7 @@ This directory contains the self-contained configuration, container stack, syste
    - Author handles are replaced on the collector host by `HMAC-SHA256(salt, platform + "+" + handle)` using a host-local salt (`/etc/pantheon-collector/author_hmac.salt`) that never leaves the host.
    - Display names, avatars, follower lists, and profile pages are stripped and never written to disk.
    - Raw bundles older than 90 days are automatically pruned (`pantheon-collector-prune.timer`).
-6. **Automatic Source Pause**: Two consecutive runs encountering HTTP `429`, HTTP `403`, or a login redirect automatically pause that source and emit a `paused` manifest entry (`status: "paused"`). A paused source resumes only when its fetch policy configuration changes.
+6. **Automatic Source Pause**: HTTP `429` pauses immediately for at least 24 hours (or a longer provider `Retry-After`), with `retry_at` in host status; the next timer after that boundary retries automatically. HTTP `403`, login redirects and other repeated blocks still pause after two runs and require a policy change. Legacy pauses caused solely by missing GDELT export files recover automatically; a missing quarter-hour export now emits `partial` with `missing_export_404:<file>` and is skipped without an access-block counter. Independent paper containers serialize arXiv requests and wait three seconds before releasing the shared request lock.
 
 ---
 
@@ -549,3 +549,228 @@ Nothing is re-collected by `COLLECTOR-TW-SUSPENSION-HOLIDAYS-20261115`:
      `3` TPEx `sprcHis`) = `20` seconds.
    - Total bounded re-collection budget: `986` requests (`4,930` seconds ≈ `82.2`
      minutes sequential wall-clock time).
+
+### 5. Historical status-only recollection (2026-11-29; execution held)
+
+`SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129` supplies an opt-in
+`recollect-status` command. A merge/deploy starts no recollection and adds no
+schedule. The operator must first accept the 2026-11-30 full trading day and
+separately authorize the collector run and hosted bulk intake. The existing
+`SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115` records that execution and its proof.
+Do not run the old section 4 price backfill as a substitute: that would emit
+another complete set of price rows.
+
+The 2026-11-29 read-only baseline has 498 run-file sessions
+(2024-11-11..2026-11-27), 489 without status (through 2026-11-16), nine with
+status on both venues, and six unexplained weekdays: 2025-01-23, 2025-01-24,
+2026-02-12, 2026-02-13, 2026-07-10, 2026-10-23. The prior estimate of 976 price
+requests was a planning estimate. This inventory needs **495 requests per venue,
+990 total**, including the six absent weekdays for each venue. Generate the
+actual inventory after the venue-capture repair; do not hard-code these counts.
+
+The new dataset `tw_market_status_capture` contains one record per date/venue:
+page row count, the codes without a close, `status_known` / `no_data`, official
+dated URL, upstream endpoint, response SHA256, collector source and bundle hash.
+The raw file is the original response, stored once per page. The adapter verifies
+its hash and the dated all-market URL before normal intake. No price, volume or
+available-time values in existing price stores are changed. The market feed and
+source window attestation overlay these observations on existing price captures;
+a status observation cannot create missing price coverage. Thus extra bytes in
+`normalized/tw_price_daily`, price Parquet, daily manifests and lineage are **0**.
+Evidence-only full-window and inventory reads keep known/unknown status and
+references without retaining all historical non-traded code sets in memory;
+the regular market feed still reads those codes. Auxiliary normalized/raw
+summary files and the adapter's existing raw bundle cache do grow; the budget below includes them.
+
+A closed weekday needs either both official holiday schedules or both venues'
+HTTP-200 dated no-data observations. One empty venue is insufficient, including
+when the other venue has a schedule row. Weekends, future dates and responses
+fetched on the requested Taiwan date never establish a new closure. Each
+response hash is retained in its closure evidence reference. A nonempty
+observation on either venue prevents contradictory empty observations from
+establishing a closure. The 2025/2026 TPEx holiday rows do not justify a parser
+change: on 2025-01-24 and 2026-02-13 their name is
+`農曆春節前債券處所議價最後交易日` (bond-market last trading day), recorded open;
+on 2025-01-23 and 2026-02-12 there is no row. TWSE explicitly says
+`市場無交易，僅辦理結算交割作業` on all four. Verify these dates with dated quote
+responses rather than interpreting the bond marker as an equities closure.
+
+After the separate approval, from the deployed source image with the data volume
+mounted **read-only**, CPU/memory limited and network disabled, export to stdout:
+
+```bash
+python -m services.source_ingestion.survivorship_attestation \
+  /data/source-ingest/market_data_store --recollection-inventory
+```
+
+Save that JSON outside the volume and transfer it to the collector as
+`/data/status-recollection-inventory.json`. It contains `sessions` (ascending,
+unique), `status_known` (`TWSE` and `TPEx` date lists) and `closed_days` (both
+venues' evidence only). The planner requests weekdays between the first/last
+session minus known statuses and evidenced closures. It does not use the built-in
+holiday skip list, so settlement-only and typhoon weekdays remain in the plan.
+Inspect the plan without creating a runner, salt access, network request or state:
+
+```bash
+python -m collector_stack.cli --root-dir /data recollect-status \
+  --source collector-tw-twse-price-history \
+  --inventory-file /data/status-recollection-inventory.json --dry-run
+```
+
+Repeat for `collector-tw-tpex-price-history`. For the authorized execution, omit
+`--dry-run`. Each foreground invocation fetches at most ten unfinished dates
+(`--max-dates` accepts 1..50). Invoke bounded batches until the plan has zero
+pending dates. A shared nonblocking file lock prevents overlapping recollection
+batches. Requests are serial, at least five seconds apart, including a five-second
+wait before each batch's first request. Run batches outside the existing exchange
+collection/close-capture windows and do not run an ordinary exchange backfill in
+parallel; existing daily timers remain enabled. The separate per-source
+`state/status-recollect/<source>.json` ledger cannot inherit completion from
+`state/backfill/`. Resume skips completed dates and recovers a verified bundle
+published before a crashed ledger acknowledgement. Each ledger caps at 600 dates.
+
+New summaries use `status-recollect-YYYY-MM-DD` run ids. They are excluded from
+newest-price candidate selection even if fetched later than the current market
+session. The ordered sweep ingests them behind the newest market rows. A
+continuation whose `newest_session_pending=false` no longer wins a controller
+slot merely because it is due; daily holidays/suspensions retain their normal
+least-recent-attempt order, and a genuinely pending newest session still wins.
+Do not increase scheduler cadence/concurrency to drain the backlog.
+
+Budget for the observed 990-page plan (one-time, no daily recurring writer):
+
+- Collector: 495 requests × 5 s = 2,475 s / 41.25 min per venue; sequential
+  minimum 82.5 min total, plus response latency, batch restarts and pauses for
+  daily pulls. One connection at a time. Responses cap at 2 MiB, summaries at
+  128 KiB and parsed pages at 60,000 rows; oversize/invalid pages fail closed.
+- Collector bundles: at most about 2.3 MiB/page including duplicated summary
+  fields, raw page and metadata, about 2.3 GiB for 990 pages. Two ledgers
+  (600 entries each maximum) plus one lock, about 0.25 MiB. Default ten-date
+  batch adds at most 23 MiB. Existing 90-day collector prune cleans bundles;
+  keep the two small ledgers as permanent resume receipts.
+- Hosted: plan about 2.6 GiB total ceiling for 990 pages (2 MiB/page raw cache
+  plus at most 0.6 MiB/page combined raw/normalized summaries and metadata).
+  This is a conservative **bound**, not measured hosted growth. At most 1,200
+  observations over both capped ledgers means about 3.1 GiB for the entire
+  mode. If all pages arrive/drain in one day, that is the one-time daily growth;
+  thereafter this command adds 0 bytes/day. No 13 GB price-file duplicate.
+- Ordinary source limits are 1,000 records/pull and 600 s cadence;
+  successful incomplete deliveries remain eligible for continuation. The
+  recorded hosted observation (`tpex_backfill_16_per_pull_20261119.md` in the
+  market-data acceptance directory) measured **16 rows per TPEx pull**, about
+  **480 rows/venue/hour**, with the two sources alternating each tick. At that
+  row throughput 495 summary records/venue would take about **1.03 h**, but
+  each summary now has its own page/metadata reads, so this is a projection,
+  not observed status-bundle throughput. Reserve about **16.5 h** at just one
+  summary per venue per two-minute turn, plus newest-market and holiday/
+  suspension slots. If continuations cannot run, a one-record-per-600-s
+  schedule is slower still (82.5 h/venue). Measure actual throughput after
+  approval; do not change cadence/concurrency to force this estimate. Stop
+  producing further batches if pending intake or disk use exceeds the plan.
+- Hosted raw response caches and the finite normalized summaries are retained
+  with their historical prices as bounded audit evidence. No automatic raw-cache
+  expiry is claimed for this mode; they are not disposable after acceptance.
+  The inventory JSON may be removed after counts/hashes are archived. No new
+  timer, image retention policy, price rewrite, or cleanup daemon is introduced.
+
+A local two-row TWSE recorded fixture measured 13,512 B collector bundle,
+2,457 B adapter cache, 3,685 B raw summary and 3,583 B normalized summary;
+price/run-file and daily_bars growth were both 0 B. These small-fixture bytes are
+not a hosted-size estimate. Record actual total bytes during the approved run.
+
+After all batches and intake, run the read-only acceptance probe in the actually
+deployed source image (read-only volume, no network, one CPU, bounded memory):
+
+```bash
+python -m services.source_ingestion.survivorship_attestation \
+  /data/source-ingest/market_data_store --require-complete
+```
+
+Exit 0 requires both flags true as well as the existing cold/warm read checks.
+Archive stdout with image/release identity, session counts and first/last dates
+in this task's evidence and the Human/Ops deploy task. Require zero pre-intake
+status gaps and zero unexplained weekdays. Source tests or a merge do not satisfy
+this hosted proof; it remains held until the separately approved run.
+
+## Paused-source recovery and hosted acceptance (2026-11-28)
+
+The hosted steady intake selector reads one stable availability snapshot per source.
+An explicitly offered source whose host status is `paused` or `partial` with a
+nonempty `paused_reason` or `reason` is temporarily not offered, with that exact
+state and reason in `collector_offering`. This snapshot changes when the host
+state changes; it creates no per-tick ingest run, DLQ entry, success receipt or
+acknowledgement. A missing/unexplained state retains the existing fail-closed
+pull behavior. Direct/manual pulls still enforce the unchanged empty-outcome
+rule. For GDELT, standalone arXiv/OpenAlex and composite papers, the adapter
+can traverse older empty, reasoned failures only after verifying a later complete
+bundle. Threads/PTT retain their separate empty-attempt recovery rules; other
+sources (including unknown YouTube holds), nonempty partial bundles and all
+unverified evidence retain the existing refusal behavior.
+
+Runtime budget: existing hourly GDELT cadence is unchanged (24 scheduled attempts,
+at most 48 HTTP requests/day). A continuing 429 admits at most one retry per source
+per rolling 24 hours, including across restarts. arXiv and OpenAlex pollers issue
+one request each per run; the composite corpus issues one to each plus its existing
+RSS routes. Thus during continuing rate limits the standalone and composite paths
+can each contribute at most one provider request/day (two aggregate per provider,
+if the composite reaches that provider). Healthy six-hour timers retain their
+existing frequency: at most eight arXiv and eight OpenAlex requests/day across the
+two paths; no new timer is installed. arXiv uses a shared single-connection lock
+and three-second spacing; provider terms checked on 2026-11-28:
+[arXiv](https://info.arxiv.org/help/api/tou.html),
+[OpenAlex](https://help.openalex.org/api/authentication/).
+
+State adds one nullable timestamp per configured source (27 on this host, under
+2 KB per file) in the existing state/status files; these overwrite in place with
+zero net history growth/day. Two empty lock files (`state/collector-state.lock`,
+`state/arxiv-api.lock`) remain constant at zero data bytes and need no periodic
+cleanup. Block history is capped at two reasons. No availability history writer
+is added. Existing bundles retain the daily 90-day pruner: at scheduled scale
+GDELT is at most 2,160 retained runs, each paper source at most 360. The last hosted
+complete examples measured 11,390 bytes/GDELT run, 47,765/arXiv, 213,628/OpenAlex,
+and 474,843/composite (raw plus metadata); at healthy timer frequency these imply
+273,360, 191,060, 854,512 and 1,899,372 bytes/day respectively, estimates rather
+than a hard byte cap. Existing GDELT ZIP cache/receipt cleanup and index pruning
+are residual RC3 obligations, recorded in task evidence. Budget and the two lock
+writers are registered in `docs/operations/storage-manifest.json`.
+
+Before: the dispatch audit counted 4,888 failed scheduled runs for the five scoped
+sources over 2026-11-21 21:08Z to 11-28 03:51Z (~778/day); total historical DLQ was
+about 7,586 across sources. After this change the expected growth for a held,
+reasoned availability state is zero runs and zero DLQ entries/day. The actual
+post-release rate remains unmeasured until hosted acceptance.
+
+The release/hosted-ops owner deploys this change after merge, using the existing
+`RELEASE` procedure: archive the exact merged `deploy/collector/`, retain the old
+`/opt/pantheon-collector.<sha>-<time>` directory and rollback image tag, preserve
+host secrets and documented policy overrides, validate config, rebuild/switch,
+and record the release identity. Do not replace policy or enable YouTube timers
+without first resolving their operational intent. No host deployment was made by
+this task. YouTube is disabled on the inspected host; retained journal/auth records
+did not identify who disabled it or establish intent. Hosted-ops must either
+restore its intended timer or publish an intentional pause and retain the actor
+and decision evidence.
+
+After at least 24 hours, collect read-only snapshots from collector and hosted dev
+and run the standalone probe (no network access or runtime initialization):
+
+```bash
+python3 deploy/collector/probe_paused_recovery.py \
+  --collector-status /tmp/collector-status.json \
+  --ingest-schedule /tmp/ingest_schedule.jsonl \
+  --dlq /tmp/dead_letter_queue.jsonl \
+  --connector-map /tmp/collector-connector-map.json \
+  --since <release-switch-UTC> --observed-at <snapshot-UTC>
+```
+
+The connector map is an object mapping the five source ids in the probe to their
+actual distinct hosted connector ids. Retain unfiltered schedule/DLQ snapshots
+covering the entire observation window. The probe requires fresh complete GDELT
+and arXiv host runs and positive persisted hosted receipts, emits their ids, and
+rejects any scoped failed run or new dead letter in the window. YouTube needs the
+same proof, or a paused host status with disabled timer plus
+`--youtube-pause-evidence <file>` containing `intentional: true`, `actor`, and a
+nonempty `evidence_ref` to the hosted-ops/operator decision. An unexplained disabled
+timer does not pass. Keep exact collector and hosted release identities beside
+the probe output. Broader hosted intake acceptance stays with
+`COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113`.

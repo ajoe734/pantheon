@@ -2798,3 +2798,76 @@ def test_priority_republish_preserves_row_identity_and_handles_revisions_changed
     assert not unverified_adapter._resume_cursor_path().exists()
     assert not unverified_adapter._priority_key_path().exists()
 
+
+
+def _real_status_bundle(tmp_path, monkeypatch, *, day='2026-11-10', fetched='2026-11-29T01:00:00Z'):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'deploy' / 'collector'))
+    from collector_stack.config import DEFAULT_POLICY_PATH, load_collector_config
+    from collector_stack.fetchers import FetchResponse, FixtureTransport
+    from collector_stack.runner import CollectorRunner
+    from collector_stack.privacy import AuthorHasher
+
+    source = 'collector-tw-twse-price-history'
+    body = (Path(__file__).resolve().parents[3] / 'deploy/collector/tests/fixtures/twse_mi_index_20261110.json').read_bytes()
+    transport = FixtureTransport()
+    transport.register('https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX', lambda url: FetchResponse(
+        requested_url=url, final_url=url, http_status=200, body=body, headers={}))
+    salt = tmp_path / 'salt'; salt.write_bytes(b'unit-test-salt-at-least-32-bytes-long')
+    runner = CollectorRunner(load_collector_config(DEFAULT_POLICY_PATH), root_dir=tmp_path / 'collector',
+                             transport=transport, hasher=AuthorHasher.from_file(salt))
+    outcome = runner.run_source(source, run_id=f'status-recollect-{day}', started_at=fetched, finished_at=fetched,
+                                collect_kwargs={'dates': [day], 'status_only': True, 'symbols_filter': None})
+    assert outcome.status == 'complete'
+    root = tmp_path / 'collector'
+    files = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    entries = json.loads(files['bundles/index.json'])['bundles']
+    return files, entries[0]
+
+
+def test_status_only_bundle_uses_normal_intake_without_price_writes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.candidate_pool_market_feed import _status_captures
+
+    files, entry = _real_status_bundle(tmp_path, monkeypatch)
+    a = adapter_for(files, [entry], tmp_path, source_id='collector-tw-twse-price-history', source_type='market',
+                    dataset='tw_price_daily')
+    result = a.pull(max_records=1)
+    assert len(result.records) == 1
+    record = result.records[0]
+    assert record.metadata['dataset'] == 'tw_market_status_capture'
+    assert 'close' not in record.metadata['normalized_row']
+    store = tmp_path / 'market'
+    manifest = MarketDataStorageWriter(store).write_run(
+        result=SimpleNamespace(records=list(result.records), run=SimpleNamespace(ingest_run_id='status-intake')),
+        connector=a.connector())
+    assert manifest.to_dict()['summary']['normalized_row_count'] == 1
+    assert not list((store / 'normalized' / 'tw_price_daily').rglob('*'))
+    assert not list((store / 'daily_bars' / '_manifest').glob('*.json'))
+    [capture] = list(_status_captures(list((store / 'normalized' / 'tw_market_status_capture').rglob('*.jsonl'))))
+    assert capture[0] == ('2026-11-10', 'TWSE') and capture[1]['status_known']
+
+
+def test_newest_price_precedes_recollection_even_with_later_fetch_timestamp(tmp_path, monkeypatch):
+    from services.source_ingestion.tests.test_collector_newest_session_progress import recorded_run
+
+    backlog, old = _real_status_bundle(tmp_path, monkeypatch)
+    newest, new = recorded_run(count=2, day='2026-11-27', fetched='2026-11-27T12:00:00Z')
+    a = adapter_for({**backlog, **newest}, [old, new], tmp_path,
+                    source_id='collector-tw-twse-price-history', source_type='market', dataset='tw_price_daily',
+                    cadence_seconds=600)
+    first = a.pull(max_records=1)
+    assert first.records[0].metadata['normalized_row']['trade_date'] == '2026-11-27'
+    assert first.priority_trade_date == '2026-11-27' and not first.priority_done
+    a.save_resume_cursor(first)
+    second = a.pull(cursor=first.next_cursor, max_records=1)
+    assert second.records[0].metadata['normalized_row']['trade_date'] == '2026-11-27'
+    a.save_resume_cursor(second)
+    third = a.pull(cursor=second.next_cursor, max_records=1)
+    assert third.records[0].metadata['dataset'] == 'tw_market_status_capture'
+
+
+def test_configured_provider_entry_accepts_status_bundle(tmp_path, monkeypatch):
+    files, _ = _real_status_bundle(tmp_path, monkeypatch)
+    _, records = pull_regime_records(files, tmp_path, monkeypatch, 'collector-tw-twse-price-history')
+    assert len(records) == 1 and records[0].metadata['dataset'] == 'tw_market_status_capture'
