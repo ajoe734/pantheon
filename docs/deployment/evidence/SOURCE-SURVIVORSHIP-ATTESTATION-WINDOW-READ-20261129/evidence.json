@@ -1,0 +1,241 @@
+{
+  "task_id": "SOURCE-SURVIVORSHIP-ATTESTATION-WINDOW-READ-20261129",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "register_class": "RC2",
+  "domain_owner": "cb4f6795",
+  "source_base": "d3f2ecad40df357baa4cd91b583b3471cedae993",
+  "scope": "One exact-session, source-owned, read-only daily_bars attestation; no HTTP route, candidate-pool-market response contract, source writer, coverage policy or research consumer change.",
+  "public_contract": {
+    "import": "from services.source_ingestion.survivorship_attestation import attest_daily_bars_window",
+    "call": "attest_daily_bars_window(root, trading_sessions)",
+    "returns": "survivorship_attestation.v1 plus store=daily_bars and evidence_digest; returned dictionaries are caller-owned",
+    "limits": {
+      "sessions": 800,
+      "calendar_span_days": 1600
+    },
+    "digest": "Exact caller session list, each included/stored-interior day manifest content_digest and raw SHA256, individual manifest and lineage size/mtime_ns/ctime_ns, and every holiday/suspension partition path and size/mtime_ns/ctime_ns.",
+    "memo": "First checks exact individual file stat signatures; only a miss parses manifests and reads lineage/status/official datasets. Same-size rewrites with restored mtime still change ctime. Never reads price Parquet. Post-read signature check refuses a mixed snapshot. No memoisation of exceptions.",
+    "fail_closed": "Empty, invalid, unsorted, duplicate or over-limit sessions; unreadable/malformed evidence; evidence rewritten during a cold read: both flags false with readable reasons. Omitted stored sessions inside the window are gaps, including a session a holiday record would otherwise hide.",
+    "reuse": [
+      "_read_captures_from_daily_bars",
+      "_suspension_captures",
+      "_read_closed_days",
+      "attest_survivorship"
+    ]
+  },
+  "runtime_budget": {
+    "cadence": "On demand in the caller process; no recurring job or emitter.",
+    "persistent_writers": 0,
+    "disk_bytes_per_day": 0,
+    "tables": 0,
+    "disk_caches": 0,
+    "memo_count_cap": 8,
+    "memo_python_object_bytes_cap": 8388608,
+    "memo_size_accounting": "sys.getsizeof recursively over result and key, counting shared values repeatedly; dictionary/allocator overhead outside the entries is small and fixed by the eight-entry cap.",
+    "measured_one_full_hosted_window_bytes_upper_bound": 417992,
+    "growth": "At most eight entries / 8 MiB per process, independent of days elapsed; 0 disk growth per day.",
+    "cleanup": "Evict oldest entry on insertion until both caps hold; oversize entries bypass the memo; process exit drops all entries.",
+    "storage_manifest": "No persistent writer added; scripts/check_storage_manifest.py passed unchanged.",
+    "consumer_256_mib": "Standalone function process peaks at 134.60 MiB (increment 95.84 MiB over probe baseline), leaving about 121.40 MiB for a consumer dataset/other memory. It fits alone; this does not prove that the already-loaded consumer dataset and attestation fit together. Consumer must measure its combined process and set timeout from deployed-image proof."
+  },
+  "validation": [
+    {
+      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
+      "exit_code": 0,
+      "result": "76 passed, 1 existing Starlette/httpx deprecation warning in 63.54 s"
+    },
+    {
+      "command": "PYTHONPATH=. timeout 90 /tmp/source-survivorship-window-venv/bin/python /tmp/source-survivorship-baseline-test.py",
+      "exit_code": 1,
+      "expected_failure": true,
+      "method": "Load all three production source modules from origin/dev d3f2ecad4 into a fresh test process; run five candidate regression nodes.",
+      "result": "5 failed (missing public attest_daily_bars_window on origin/dev): builder parity, omitted stored session, unchanged memo, manifest invalidation, read-error refusal."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true; failures=[]; 382 entries unchanged"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
+      "exit_code": 0,
+      "result": "Reviewer-rework verification: 76 passed, 1 existing Starlette/httpx deprecation warning in 67.36 s. Evidence-only summary change; original file/attestation/array SHA256, counts, grouped gap reasons and all scalar measurement fields independently checked against commit 2339d3f9."
+    }
+  ],
+  "candidate_hosted_data_measurement": {
+    "attestation": {
+      "delisted": {
+        "attested": false,
+        "first_session": "2025-03-20",
+        "last_session": "2026-11-27",
+        "reasons": [
+          "72 session(s) lack an all-market capture for a venue",
+          "6 weekday(s) inside the window have no stored session (2025-01-23..): cannot be accounted for without the official TWSE/TPEx holiday schedule (https://www.twse.com.tw/zh/holidaySchedule/holidaySchedule) to account for weekdays without a session"
+        ],
+        "sessions_covered": 414,
+        "gaps_summary": {
+          "count": 78,
+          "sha256": "348b6e49de7802683390dba006ee367203e3e14adbab8478960da2c120488311",
+          "reason_counts": {
+            "no stored capture for TWSE": 72,
+            "weekday without stored session": 6
+          }
+        },
+        "evidence_refs_summary": {
+          "count": 868,
+          "sha256": "244f356baf45c718e95a8c693b822a366c4b682c8c9793397ed6bf42c6abb80c"
+        }
+      },
+      "evidence_digest": "eac1fb28e98ccb9e50ecb93c4ac70dde03d396764452ddd553547655eaa70bd1",
+      "includes_delisted": false,
+      "includes_suspended": false,
+      "schema_version": "survivorship_attestation.v1",
+      "store": "daily_bars",
+      "suspended": {
+        "attested": false,
+        "first_session": "2026-11-17",
+        "last_session": "2026-11-27",
+        "reasons": [
+          "477 session(s) lack a suspension capture for a venue",
+          "suspension evidence is only attested for a window without price-capture gaps"
+        ],
+        "sessions_covered": 9,
+        "gaps_summary": {
+          "count": 477,
+          "sha256": "4ee08d0946f9a92ff38992cb895b2f3bcd9c1d4bbc09019aac4280d53b476015",
+          "reason_counts": {
+            "TWSE all-market page was stored without its no-close rows (pre-intake format); TPEx all-market page was stored without its no-close rows (pre-intake format)": 405,
+            "no stored capture for TWSE; TPEx all-market page was stored without its no-close rows (pre-intake format)": 72
+          }
+        },
+        "evidence_refs_summary": {
+          "count": 18,
+          "sha256": "6d5d4989838adfb154ce7b91b4295ea335d86324779a8c43a211f0d0aa672df8"
+        }
+      },
+      "window": {
+        "first": "2024-11-27",
+        "last": "2026-11-27",
+        "sessions": 486
+      }
+    },
+    "baseline_rss_mib": 38.76171875,
+    "cold_seconds": 42.5833946900093,
+    "consumer_dataset_headroom_mib": 121.3984375,
+    "function_peak_increment_mib": 95.83984375,
+    "function_process_fits_256_mib": true,
+    "memo_bytes_upper_bound": 417992,
+    "memo_entries": 1,
+    "passed": true,
+    "probe": "source_survivorship_window_read.v1",
+    "process_peak_rss_mib": 134.6015625,
+    "warm_parquet_reads": 0,
+    "warm_seconds": 0.2872078249929473,
+    "status": "passed_candidate_source_on_hosted_data",
+    "exit_code": 0,
+    "method": "Fresh isolated container using the currently deployed source-ingest image with ONLY the three candidate modules loaded from stdin through a lazy import hook. This is candidate source on real hosted data; candidate code is not deployed. No product configuration or data was changed.",
+    "host": "pantheon-dev-deploy / pantheon-dev-20260902 / asia-east1-b",
+    "image_id": "sha256:ff89361e87501c90c66f81d95dd2ff5f4bac681f4fce4650d08d8972a774e6fa",
+    "constraints": {
+      "network": "none",
+      "cpus": 1,
+      "memory_bytes": 268435456,
+      "root_filesystem": "read-only",
+      "data_mount": "pantheon_source-ingest-data:/data/source-ingest:ro",
+      "root": "/data/source-ingest/market_data_store",
+      "python_bytecode_writes": false,
+      "container_cleanup": "docker run --rm",
+      "timeout_seconds": 180
+    },
+    "probe_loader_sha256": "0e212f2769f7b7fc4515e2c6faf491c17e50f92f2b1c36793d7a90bb8fa9fdc2",
+    "full_output_reference": {
+      "git_commit": "2339d3f9d260e6482e5ae35ed529baff836b4fb3",
+      "path": "docs/deployment/evidence/SOURCE-SURVIVORSHIP-ATTESTATION-WINDOW-READ-20261129/evidence.json",
+      "file_sha256": "cc1fb57485f60126c7851ad693b9e842d72982b66a72759a71f1f81e9daeebf0",
+      "json_pointer": "/candidate_hosted_data_measurement/attestation",
+      "attestation_sha256": "8b59caae538012f8a2f77b050950fc51e20d2d50a3d4989b907976e331fee330",
+      "digest_encoding": "SHA256 of UTF-8 json.dumps(value, sort_keys=True, separators=(comma, colon), ensure_ascii=True); file_sha256 covers the original file bytes.",
+      "summary": "Per-gap and per-reference arrays are replaced by exact counts and digests; the original committed evidence remains retrievable at this Git commit and path."
+    }
+  },
+  "measurement_history": [
+    {
+      "revision": "first candidate (linear capture join / direct status-file reader)",
+      "cold_seconds": 55.53698805294698,
+      "warm_seconds": 1.6032952770474367,
+      "peak_rss_mib": 134.59375,
+      "exit_code": 1,
+      "result": "Warm time failed <1 s; no Parquet reads. Reparsed manifests on every hit."
+    },
+    {
+      "revision": "stat-first memo, before auxiliary path optimization",
+      "cold_seconds": 67.83931334095541,
+      "warm_seconds": 1.3827081799972802,
+      "peak_rss_mib": 133.1796875,
+      "exit_code": 1,
+      "result": "Warm time failed <1 s. Profile found Path.relative_to parent walks over 7,935 auxiliary files. All file signatures retained in final implementation."
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending_after_merge_and_deploy",
+    "deployed_candidate": false,
+    "required": "Run the committed module in a fresh container from the actually deployed image after release, with the same read-only mount, no network, 1 CPU and 256 MiB limit. Record exact served release/image identity and JSON output as hosted evidence. Candidate overlay measurement is not deployed-image acceptance.",
+    "command_argv": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--read-only",
+      "--cpus=1",
+      "--memory=256m",
+      "-e",
+      "PYTHONDONTWRITEBYTECODE=1",
+      "-v",
+      "pantheon_source-ingest-data:/data/source-ingest:ro",
+      "--entrypoint",
+      "python",
+      "<exact deployed source-ingest image ID>",
+      "-m",
+      "services.source_ingestion.survivorship_attestation",
+      "/data/source-ingest/market_data_store"
+    ],
+    "pass_criteria": [
+      "probe exit 0 / passed=true",
+      "Full stored session window",
+      "warm_seconds < 1 and warm_parquet_reads=0",
+      "Exact deployed image contains the reviewed source",
+      "Report cold time, process RSS peak and consumer dataset headroom; false survivorship flags are expected data state, not a failed API"
+    ]
+  },
+  "residual_findings": [
+    {
+      "owner": "cb4f6795",
+      "class": "RC2",
+      "task": "SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129",
+      "finding": "72 stored sessions lack TWSE capture provenance; observed includes_delisted remains false."
+    },
+    {
+      "owner": "cb4f6795",
+      "class": "RC2",
+      "finding": "477 sessions lack venue suspension evidence; six interior weekdays remain unaccounted for (2025-01-23, 2025-01-24, 2026-02-12, 2026-02-13, 2026-07-10, 2026-10-23). Existing source survivorship recollection task owns evidence repair; this read does not assert missing facts."
+    },
+    {
+      "owner": "2dc972b7",
+      "class": "RC2",
+      "task": "DISCOVERY-GOVERNED-DATASET-SURVIVORSHIP-FROM-SOURCE-OWNER-20261129",
+      "finding": "Consumer integration and combined dataset/attestation memory proof remain outside source-read scope; import only the public function and key consumer memo on exact sessions plus evidence_digest. Deployed-image measurement remains pending."
+    }
+  ],
+  "candidate_source_sha256": {
+    "services/source_ingestion/survivorship_attestation.py": "65e9d4f3f9f2b3598ca14f3714a8c1da424e2c51a2465c0c54b48c4d2ea1fd1c",
+    "services/source_ingestion/candidate_pool_market_feed.py": "53049095125ad0793d22614262beae193b15ff38650639bac4e11375e9d5832a",
+    "services/source_ingestion/daily_bars_reader.py": "ea161101e86ee90979250e713241688ee993f982bac36590ee00e1eeb0973a37"
+  }
+}
