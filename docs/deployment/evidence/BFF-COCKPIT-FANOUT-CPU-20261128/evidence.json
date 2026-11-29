@@ -260,5 +260,57 @@
       "ledger_reads_cumulative": 2
     }
   },
-  "review_revision": {"reason": "Claude2 PR #8058 reopen: compact evidence, preserve unrelated manifest Unicode, hash caller in league/fleet keys.", "validation": "Pending revision validation; prior terminal results retained above."}
+  "review_revision": {
+    "reason": "Claude2 PR #8058 reopen: compact evidence, preserve unrelated manifest Unicode, hash caller in league/fleet keys.",
+    "evidence_format": "Top five named self-CPU functions and every named copy/projection/status/encoder focus counter per route remain above; original raw profile tables are referenced by canonical SHA256 and regeneration commands.",
+    "cache_key_regression": "Both league and fleet HTTP routes retain sha256(caller).digest() in every cache key and never the raw caller string. Existing caller/tenant/command isolation assertions preserved.",
+    "validation": [
+      {
+        "command": "COCKPIT_PROFILE_OUTPUT=/tmp/cockpit-profile-review.json COCKPIT_BASELINE_PAYLOADS=/tmp/cockpit-baseline-ledger.json timeout 180 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_cockpit_fanout_cpu.py -xq",
+        "exit_code": 1,
+        "result": "Initial stale-baseline attempt failed: 2026-11-28 vs 2026-11-29 date-label aliases on fleet; all eight other route bodies identical. Regenerated unchanged archived base on same UTC date; no assertion or volatile exemption changed."
+      },
+      {
+        "command": "COCKPIT_PROFILE_OUTPUT=/tmp/cockpit-baseline-review.json timeout 120 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_cockpit_fanout_cpu.py::test_profile_hosted_shape -xq (archived base cwd)",
+        "exit_code": 0,
+        "result": "1 passed in 12.48 s; terminal output collected. Both checkouts separately provisioned with scripts/dev/provision_python_distribution.py and the supervisor-provided dependency interpreter."
+      },
+      {
+        "command": "COCKPIT_PROFILE_OUTPUT=/tmp/cockpit-profile-review.json COCKPIT_BASELINE_PAYLOADS=/tmp/cockpit-baseline-review.json timeout 180 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_cockpit_fanout_cpu.py -xq",
+        "exit_code": 0,
+        "result": "10 passed in 61.85 s; terminal output collected. All nine same-day archived-base payloads compare equal using original exemptions, including all seven fanout routes."
+      },
+      {
+        "command": "timeout 200 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py services/control-plane/bff/management_read_models/test_persona_fleet_read_failures.py services/control-plane/bff/tests/test_bff_pm12_persona_league.py services/control-plane/bff/tests/test_persona_league_concurrent_read.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py -q",
+        "exit_code": 0,
+        "result": "245 passed, 1 skipped in 92.21 s; terminal output collected."
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "Passed on revision anchor 72cf036d5; compact final evidence remains below 400 added lines."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/cockpit-storage-review.json",
+        "exit_code": 0,
+        "result": "passed=true, failures=[]; only new cache entry differs from the base manifest."
+      },
+      {
+        "command": "python3 -m py_compile services/control-plane/bff/personas/service.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py; git diff --check",
+        "exit_code": 0,
+        "result": "Passed."
+      }
+    ],
+    "same_day_raw_artifacts": {
+      "cockpit-baseline-review.json": {
+        "sha256": "2e6639d373748f9546208550900173f72562d3ed171b314bba71c37a367d1d3b",
+        "bytes": 1594702
+      },
+      "cockpit-profile-review.json": {
+        "sha256": "b57ea0942578ad8ee1695781b46fa2fc41a6c8ee3eee77c2c5e51bc3b09069cf",
+        "bytes": 1604858
+      }
+    },
+    "hosted_state": "Unchanged: pending post-deploy operator acceptance. Local validation is not hosted evidence."
+  }
 }
