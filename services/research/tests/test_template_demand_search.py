@@ -21,7 +21,7 @@ from services.registry.strategy_artifact import validate_strategy_artifact
 from services.research.alpha_replication.shared_stores import SharedBacktestRunStore, SharedReplicationGate
 from services.research.research_demand import ResearchDemandStore
 from services.research.template_demand_search import (
-    TemplateDemandSearch, compile_template, inputs_available, usable_symbols,
+    TemplateDemandSearch, compile_template, inputs_available, usable_symbols, market_from_dataset,
 )
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 
@@ -69,6 +69,14 @@ def governed_view():
     return ds
 
 
+def attested_view():
+    """Test-only owner attestation to exercise checks after dataset preflight."""
+    ds = governed_view()
+    ds['candidate_pool_market'] = market_from_dataset(ds)
+    ds['candidate_pool_market'].update(includes_delisted=True, includes_suspended=True)
+    return ds
+
+
 def entries(*ids):
     result = []
     for t in load_library_templates():
@@ -86,7 +94,7 @@ def setup_search(tmp_path, *, templates=None, family_budget=500, run_budget=50, 
     demand = store.open('tenant-a', BODY)
     gate = gate or SharedReplicationGate(trial_counter_path=tmp_path / 'trials.json',
                                          backtest_run_store=SharedBacktestRunStore(tmp_path / 'runs.json'))
-    context = {'dataset': governed_view(), 'universe': ['2330.TW', '0050.TW'],
+    context = {'dataset': attested_view(), 'universe': ['2330.TW', '0050.TW'],
                'templates': templates if templates is not None else entries('qlib_alpha158:KMID')}
     search = TemplateDemandSearch(store=store, gate=gate, context_loader=lambda d: context,
                                   lock_path=tmp_path / 'search.lock', family_budget=family_budget,
@@ -242,8 +250,8 @@ def test_passing_candidates_are_durable_linked_untested_and_each_family_is_count
     assert ResearchDemandStore(store.path).list('tenant-a')[0]['discovery']['template_search']['attempts'] == receipts
 
 
-def test_real_persona_reconcile_entry_drives_compilation_and_real_backtest_gate(tmp_path, monkeypatch, configured_owners):
-    """Real cycle HTTP port, research route, stores, compiler, interpreter and default gate.
+def test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial(tmp_path, monkeypatch, configured_owners):
+    """Real cycle HTTP port, research route, worker and governed loader refuse before gate I/O.
 
     Only the owner reads and HTTP transport are replaced by recorded responses.
     No gate decisions, metrics, approvals, members or market bars are fabricated.
@@ -313,25 +321,16 @@ def test_real_persona_reconcile_entry_drives_compilation_and_real_backtest_gate(
     worker.join(100)
     assert not worker.is_alive(), 'real gate worker failed to terminate'
     run = module.get_run(run_id)
-    assert run['status'] == 'completed', run
+    assert run['status'] == 'failed', run
     assert run['adapter'] == 'template_demand_gate'
-    assert module.store.get_task(run['task_id'])['status'] == 'completed'
+    assert module.store.get_task(run['task_id'])['status'] == 'failed'
     row = module.research_demand_store.list(TENANT)[0]
     attempts = row['discovery']['template_search']['attempts']
-    assert len(attempts) == 1, row
-    receipt = next(iter(attempts.values()))
-    assert receipt['demand_ref'] == demand['demand_id'] and receipt['paper_only']
-    bt = next(r for r in receipt['gate']['results'] if r['criterion_id'] == 'real_backtest_validation')
-    assert 'Check failed with error' not in bt['evidence'], bt
-    # The template now carries the whole_governed_tw_boundary.v1 screen. The governed dataset supplies no
-    # survivorship attestation, so the real gate refuses before any backtest: a correct, recorded refusal.
-    assert bt['details']['status'] == 'survivorship_limited', bt
-    assert bt['details']['source_dataset_refs'][0].startswith('daily_bars:gmd-')
-    assert receipt['status'] != 'admitted' and receipt['dataset_id'].startswith('gmd-')
-    assert receipt['boundary_symbols'] == 2
-    assert row['discovery']['template_search']['reason'] == 'search_completed'
-    assert receipt['gate']['metadata']['mechanism_status'] == 'mechanism_untested'
-    assert receipt['family_trial_count'] == 1
+    reason = 'template_search_unavailable:survivorship_unattested:includes_delisted,includes_suspended'
+    assert attempts == {} and row['discovery']['template_search']['templates_attempted'] == 0
+    assert row['discovery']['template_search']['reason'] == run['rejection']['detail'] == reason
+    assert not (tmp_path / 'trials.json').exists()
+    assert not (tmp_path / 'alpha' / 'backtest_runs.json').exists()
     # A repeat cycle may record the outcome again, but cannot re-evaluate this candidate.
     ports.reconcile_demands(persona, [])
     for t in threading.enumerate():
@@ -344,7 +343,7 @@ def test_real_persona_reconcile_entry_drives_compilation_and_real_backtest_gate(
     assert {c['service'] for c in owner_calls} == {'persona', 'registry'}
     assert timeouts and set(timeouts) == {15}
     assert len(module.store.list_runs()) == 2
-    assert all(r['status'] == 'completed' for r in module.store.list_runs())
+    assert all(r['status'] == 'failed' for r in module.store.list_runs())
 
 
 def test_template_runs_use_existing_resume_retry_capacity_and_cancel(tmp_path, monkeypatch, configured_owners):
@@ -499,7 +498,7 @@ def test_missing_or_stale_store_fails_closed_with_reason_recorded_on_demand(
     assert not (tmp_path / 'trials.json').exists()
 
 
-def test_search_reaches_the_gate_from_an_empty_authority_directory(tmp_path, monkeypatch, configured_owners):
+def test_search_loads_the_governed_market_from_an_empty_authority_directory(tmp_path, monkeypatch, configured_owners):
     """No persona candidate evaluation output exists: the dataset comes from the stored daily bars alone."""
     from datetime import datetime, timezone
     from services.research import governed_market_dataset as gmd
@@ -526,9 +525,12 @@ def test_search_reaches_the_gate_from_an_empty_authority_directory(tmp_path, mon
         if t.name == 'retrain-executor-' + run_id:
             t.join(150)
             assert not t.is_alive()
-    assert module.get_run(run_id)['status'] == 'completed'
+    run = module.get_run(run_id)
+    assert run['status'] == 'failed'
     ts = module.research_demand_store.list('tenant-a')[0]['discovery']['template_search']
-    assert len(ts['attempts']) == 1, ts
+    assert ts['attempts'] == {} and ts['templates_attempted'] == 0
+    assert ts['reason'] == run['rejection']['detail'] == (
+        'template_search_unavailable:survivorship_unattested:includes_delisted,includes_suspended')
     assert list(authority.iterdir()) == []
 
 
@@ -623,7 +625,7 @@ def test_evaluation_over_the_cost_limit_is_refused_before_any_trial_and_never_tr
     assert symbols == 2 and days > 0
     search.max_symbol_days = symbols * days - 1
     row = search.run(demand)
-    reason = f'market_evaluation_over_limit:{symbols}x{days}:{symbols * days - 1}'
+    reason = f'template_search_unavailable:market_evaluation_over_limit:{symbols}x{days}:{symbols * days - 1}'
     assert row['discovery']['template_search']['reason'] == reason
     assert row['discovery']['template_search']['attempts'] == {}  # no evaluation, no family trial spent
     assert search.gate.get_family_total_trial_count('template:qlib_alpha158:' + 'KMID') == 0
@@ -653,7 +655,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     statm.write_text(f'{rss_192 // page_size} {rss_192 // page_size} 0 0 0 0 0\n', encoding='utf-8')
     cgroup.write_text(f'{DEFAULT_MEMORY_LIMIT_BYTES}\n', encoding='utf-8')
     row = search.run(demand)
-    expected = f'market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{DEFAULT_MEMORY_LIMIT_BYTES}'
+    expected = f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{DEFAULT_MEMORY_LIMIT_BYTES}'
     assert row['discovery']['template_search']['reason'] == expected
     assert row['discovery']['template_search']['attempts'] == {}
     assert search.gate.get_family_total_trial_count('template:qlib_alpha158:kbar') == 0
@@ -667,7 +669,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     cgroup.write_text(f'{refuse_limit}\n', encoding='utf-8')
     row = search.run(demand)
     assert row['discovery']['template_search']['reason'] == (
-        f'market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{refuse_limit}'
+        f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{refuse_limit}'
     )
     assert row['discovery']['template_search']['attempts'] == {}
 
@@ -684,7 +686,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
         cgroup.write_text(bad_cgroup, encoding='utf-8')
         search.memory_limit_bytes = bad_fallback
         row = search.run(demand)
-        assert row['discovery']['template_search']['reason'] == 'market_evaluation_over_memory:' + expected_tail
+        assert row['discovery']['template_search']['reason'] == 'template_search_unavailable:market_evaluation_over_memory:' + expected_tail
         assert row['discovery']['template_search']['attempts'] == {}
         assert row['status'] == 'open'
 
@@ -693,7 +695,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     search.memory_limit_bytes = refuse_limit
     row = search.run(demand)
     assert row['discovery']['template_search']['reason'] == (
-        f'market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{refuse_limit}'
+        f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{refuse_limit}'
     )
     assert row['discovery']['template_search']['attempts'] == {}
 
@@ -702,7 +704,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     search.memory_limit_bytes = exact_allow_limit
     row = search.run(demand)
     assert row['discovery']['template_search']['reason'] == (
-        f'market_evaluation_over_memory:unreadable+{EVALUATION_MEMORY_INCREMENT_BYTES}:{exact_allow_limit}'
+        f'template_search_unavailable:market_evaluation_over_memory:unreadable+{EVALUATION_MEMORY_INCREMENT_BYTES}:{exact_allow_limit}'
     )
     assert row['discovery']['template_search']['attempts'] == {}
 
@@ -715,7 +717,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     cgroup.write_text(f'{allow_live_limit}\n', encoding='utf-8')
     search.max_symbol_days = 1
     row = search.run(demand)
-    assert row['discovery']['template_search']['reason'].startswith('market_evaluation_over_limit:')
+    assert row['discovery']['template_search']['reason'].startswith('template_search_unavailable:market_evaluation_over_limit:')
     assert row['discovery']['template_search']['attempts'] == {}
 
     search.max_symbol_days = 5200
@@ -821,7 +823,7 @@ def test_real_worker_marks_hosted_integrity_failure_on_run_and_task(tmp_path, mo
     def context(demand):
         entered.set()
         assert release.wait(5)
-        return {'templates': rows, 'dataset': governed_view(), 'universe': ['2330.TW', '0050.TW']}
+        return {'templates': rows, 'dataset': attested_view(), 'universe': ['2330.TW', '0050.TW']}
 
     monkeypatch.setattr(module, '_template_search_context', context)
     demand = module.research_demand_store.open('tenant-a', BODY)
@@ -840,3 +842,133 @@ def test_real_worker_marks_hosted_integrity_failure_on_run_and_task(tmp_path, mo
     assert run['rejection']['detail'] == 'template_search_unavailable:template_integrity_mismatch:171'
     assert run['template_search']['templates_attempted'] == 0
     assert run['template_search']['excluded_by_reason'] == {'template_checksum_mismatch': 171}
+
+
+HOSTED_DEMANDS = [
+    ('rd-796e24e24bf2055d3c42', 'persona-6507750312870d03a241'),
+    ('rd-975bb89106f1c696a680', 'persona-ee7112a829d38b9135ac'),
+]
+
+
+@pytest.fixture
+def hosted_shape_context():
+    # Recorded OHLCV, replicated only to reproduce the hosted 60 x 485 allocation/cost shape.
+    # This asserts refusal before evaluation; these copies never claim market coverage or gate success.
+    source = [r for r in governed_view()['records'] if r['instrument'] == '2330.TW'][-485:]
+    assert len(source) == 485
+    ds = {**governed_view(), 'records': [{**r, 'instrument': f'{1000+i}.TW'}
+                                       for i in range(60) for r in source]}
+    return {'dataset': ds, 'universe': sorted({r['instrument'] for r in ds['records']}),
+            'templates': _hosted_evaluated_entries()}
+
+
+@pytest.mark.parametrize('delisted,suspended,missing', [
+    (False, False, 'includes_delisted,includes_suspended'),
+    (True, False, 'includes_suspended'), (False, True, 'includes_delisted'),
+    (1, 'true', 'includes_delisted,includes_suspended'),
+])
+def test_dataset_refusal_precedes_every_template_guard_and_trial(
+    tmp_path, monkeypatch, hosted_shape_context, delisted, suspended, missing,
+):
+    import services.research.template_demand_search as search_module
+    search, store, demand, _ = setup_search(tmp_path)
+    context = hosted_shape_context
+    market = market_from_dataset(context['dataset'])
+    market.update(includes_delisted=delisted, includes_suspended=suspended)
+    context['dataset']['candidate_pool_market'] = market
+    original_market = copy.deepcopy(market)
+    search.context_loader = lambda d: context
+    def forbidden(*a, **kw):
+        raise AssertionError('dataset-level refusal must precede guards, compile and trial access')
+    for name in ('process_rss_bytes', 'container_memory_limit_bytes', 'evaluation_cost', 'compile_template'):
+        monkeypatch.setattr(search_module, name, forbidden)
+    monkeypatch.setattr(search.gate, 'get_family_total_trial_count', forbidden)
+    monkeypatch.setattr(search.gate, 'record_family_trial', forbidden)
+    result = search.run(demand)['discovery']['template_search']
+    assert result['reason'] == 'template_search_unavailable:survivorship_unattested:' + missing
+    assert result['templates_attempted'] == 0 and result['attempts'] == {}
+    assert result['excluded'] == [] and result['excluded_by_reason'] == {}
+    assert context['dataset']['candidate_pool_market'] == original_market
+    assert not (tmp_path / 'trials.json').exists()
+    # Existing historical receipts cannot turn a zero-attempt search into a productive run.
+    store.record_template_search('tenant-a', demand['demand_id'],
+                                 {'attempts': {'prior': {'template_id': 'old', 'status': 'rejected'}}})
+    again = search.run(demand)['discovery']['template_search']
+    assert again['templates_attempted'] == 0 and set(again['attempts']) == {'prior'}
+    assert again['reason'] == result['reason']
+
+
+@pytest.mark.parametrize('demand_id,persona_id', HOSTED_DEMANDS)
+@pytest.mark.parametrize('rss,limit,attested,reason', [
+    (339406848, 402653184, True, 'market_evaluation_over_memory:339406848+257949696:402653184'),
+    (346726400, 402653184, True, 'market_evaluation_over_memory:346726400+257949696:402653184'),
+    (346726400, 1073741824, True, 'market_evaluation_over_limit:60x485:5200'),
+    (339406848, 402653184, False, 'survivorship_unattested:includes_delisted,includes_suspended'),
+])
+def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
+    tmp_path, monkeypatch, configured_owners, hosted_shape_context,
+    demand_id, persona_id, rss, limit, attested, reason,
+):
+    import services.research.template_demand_search as search_module
+    module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
+    monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
+    monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: rss)
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: limit)
+    context = hosted_shape_context
+    if attested:
+        market = market_from_dataset(context['dataset'])
+        market.update(includes_delisted=True, includes_suspended=True)  # test-only to reach guards
+        context['dataset']['candidate_pool_market'] = market
+    monkeypatch.setattr(module, '_template_search_context', lambda d: context)
+    store = module.research_demand_store
+    demand = store.open('tenant-dev', {**BODY, 'persona_id': persona_id})
+    # Persist the two recorded identities in the local test store, using its normal row schema.
+    demand['demand_id'] = demand_id
+    demand.pop('created', None)
+    store._save([demand])
+    module._search_demand_templates([demand])
+    run_id = module.store.list_runs()[0]['run_id']
+    for worker in threading.enumerate():
+        if worker.name == 'retrain-executor-' + run_id:
+            worker.join(15)
+            assert not worker.is_alive(), 'hosted-shape refusal did not terminate'
+    run = module.get_run(run_id)
+    assert run['status'] == module.store.get_task(run['task_id'])['status'] == 'failed', run
+    assert run['rejection']['detail'] == 'template_search_unavailable:' + reason
+    assert run['failed_step'] == 'template_search'
+    assert run['template_search']['templates_attempted'] == 0
+    assert run['template_search']['demand_ref'] == demand_id
+    assert run['template_search']['attempts'] == {} and run['template_search']['excluded_by_reason'] == {}
+    row, = store.list('tenant-dev', persona_id)
+    assert row['status'] == 'open' and row['satisfied_by'] is None
+    assert row['discovery']['template_search']['reason'] == run['rejection']['detail']
+    assert not (tmp_path / 'trials.json').exists()
+
+
+@pytest.mark.parametrize('guard', ['memory', 'cost'])
+def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, monkeypatch, guard):
+    import services.research.template_demand_search as search_module
+    class Gate:
+        def __init__(self):
+            self.counts = {}
+        def get_family_total_trial_count(self, family):
+            return self.counts.get(family, 0)
+        def record_family_trial(self, family):
+            self.counts[family] = self.counts.get(family, 0) + 1
+        def evaluate_candidate(self, request):
+            return SimpleNamespace(passed=False, admission_status=SimpleNamespace(value='rejected'),
+                                   to_dict=lambda: {'candidate_id': request.candidate_id})
+    search, _, demand, _ = setup_search(tmp_path, gate=Gate(),
+                                      templates=entries('qlib_alpha158:KMID', 'qlib_alpha158:ROC5'))
+    readings = iter([1, 2**40] if guard == 'memory' else [1, 1])
+    monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: next(readings))
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: 2**30)
+    costs = iter([(2, 680), (60, 485)])
+    monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: next(costs))
+    result = search.run(demand)['discovery']['template_search']
+    assert result['templates_attempted'] == len(result['attempts']) == 1
+    expected = ('market_evaluation_over_memory:1099511627776+257949696:1073741824' if guard == 'memory'
+                else 'market_evaluation_over_limit:60x485:5200')
+    assert result['reason'] == expected
+    assert sum(search.gate.counts.values()) == 1

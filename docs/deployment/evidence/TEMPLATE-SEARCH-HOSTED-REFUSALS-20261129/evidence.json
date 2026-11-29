@@ -1,0 +1,39 @@
+{
+  "task_id": "TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "delivery_state": "source_in_progress",
+  "hosted_acceptance": {
+    "status": "pending_coordinator_after_release",
+    "transport": "HttpPoolCyclePorts.reconcile_demands -> POST /api/research/persona-demands/reconcile",
+    "no_vm_or_ssh_used": true
+  },
+  "measurement": {
+    "status": "running_not_passed",
+    "shape": {
+      "source_symbols": 1950,
+      "symbols": 60,
+      "days": 485
+    },
+    "method": "Fresh local service module process, governed daily_bars loader, recorded OHLCV copied under synthetic codes for cost measurement only; test-only attested market then one real gate evaluation. Scratch scripts are not committed."
+  },
+  "validation": [
+    {
+      "command": "/tmp/template-refusals-venv/bin/python -m pytest services/research/tests/test_template_demand_search.py services/research/tests/test_candidate_pool_parity.py -q -k 'shared_coverage_predicate or dataset_refusal or hosted_zero_attempt or guard_after'",
+      "exit_code": 0,
+      "result": "20 passed, 39 deselected in 10.81s"
+    }
+  ],
+  "residual_findings": [
+    {
+      "finding": "Search does not consume source-owner attested pool market yet",
+      "owner": "boundary/discovery coordinators, conversations 5724fc3b and 2dc972b7",
+      "disposition": "separate follow-up; fail closed here"
+    },
+    {
+      "finding": "Screen replay is nonincremental; 60x485 exceeds the unchanged 5200 symbol-day guard",
+      "owner": "boundary/discovery coordinators",
+      "disposition": "separate replay follow-up; guard remains"
+    }
+  ]
+}
