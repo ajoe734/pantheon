@@ -23,6 +23,17 @@ CADENCES = ("daily", "weekly", "monthly", "quarterly")
 MARKET_FEATURE_KEY = "candidate_pool_market"
 
 
+def missing_survivorship_attestations(market: Mapping[str, Any]) -> tuple[str, ...]:
+    """Name coverage flags without the source owner's literal True attestation."""
+    return tuple(flag for flag in ("includes_delisted", "includes_suspended")
+                 if market.get(flag) is not True)
+
+
+def market_survivorship_attested(market: Mapping[str, Any]) -> bool:
+    """The pool's existing coverage rule, shared with dataset-level preflight."""
+    return not missing_survivorship_attestations(market)
+
+
 def digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False,
@@ -359,7 +370,7 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
     # absent at a slower stage's anchor.
     for symbol in set(symbols) - members:
         excluded.setdefault(symbol, "not_in_refresh_snapshot")
-    limited = not (raw.get("includes_delisted") is True and raw.get("includes_suspended") is True)
+    limited = not market_survivorship_attested(raw)
     snapshot = {
         "schema_version": "candidate_pool_snapshot.v1", "as_of": day.isoformat(),
         "cutoff": _cutoff(day).isoformat(), "members": sorted(members),

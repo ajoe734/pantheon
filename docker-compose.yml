@@ -994,7 +994,7 @@ services:
 
   research-orchestrator-svc:
     profiles: ["research", "root"]
-    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-384m}
+    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-1024m}
     build:
       context: .
       dockerfile: services/research/Dockerfile
