@@ -920,6 +920,7 @@ class DistillationJobQueue:
         if defect_idx is not None and (
             "no_hypothesis:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_compiler_failed:%" not in str(defect_idx["sql"] or "")
+            or "hypothesis_rejected:%" not in str(defect_idx["sql"] or "")
         ):
             connection.execute("DROP INDEX IF EXISTS distillation_outbox_defect_reattempt_idx")
         # Indexes support the bounded claim, lease recovery, pruning and the
@@ -943,7 +944,8 @@ class DistillationJobQueue:
                WHERE status = 'skipped' AND defect_reattempted = 0
                  AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                       OR skip_reason LIKE 'no_hypothesis:%'
-                      OR skip_reason LIKE 'hypothesis_compiler_failed:%')""",
+                      OR skip_reason LIKE 'hypothesis_compiler_failed:%'
+                      OR skip_reason LIKE 'hypothesis_rejected:%')""",
             # Exact (source_id, source_digest) readbacks (get/claim/due_tenants)
             # would otherwise scan the whole outbox for every lookup.
             """CREATE INDEX IF NOT EXISTS distillation_outbox_source_version_idx
@@ -3025,7 +3027,8 @@ class DistillationJobQueue:
                        AND pruned_at IS NULL
                        AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                             OR skip_reason LIKE 'no_hypothesis:%'
-                            OR skip_reason LIKE 'hypothesis_compiler_failed:%')
+                            OR skip_reason LIKE 'hypothesis_compiler_failed:%'
+                            OR skip_reason LIKE 'hypothesis_rejected:%')
                        {tenant_clause}
                        AND NOT EXISTS (
                            SELECT 1

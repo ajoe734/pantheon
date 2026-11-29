@@ -1,0 +1,201 @@
+{
+  "task": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "class": "RC6 management readability / trade journeys; coordinator fb22ff9f",
+  "recorded_at": "2026-11-29T10:20:26.707324+00:00",
+  "delivery": "PR #8055 refreshed for repeat independent exact-head review. No merge, hosted deploy, repair or acceptance is claimed.",
+  "problem": "Recorded tj_e6eb7d82 requested 46 shares, paper submission resized to 45 under max_single_name_weight. Source events retained the cause; stored stages and BFF list/detail omitted it while accounting and normal outcome were correct.",
+  "change": {
+    "projector": "Preserve resized_at_submission, resize_reason, original_quantity and resized_quantity via the existing stage passthrough. Sources without these keys keep identical contracts.",
+    "repair": "Extend existing bounded candidate selection to exact source events carrying a true resize flag, including successful stages. Copy only four resize keys on those stages; failed rejection/reconciliation repairs and their before-image/revision/fingerprint guards remain in place. Successful resize repairs do not read drift evaluations or alter stage status, journey status, reason_code or reconciliation results.",
+    "bff": "List/detail expose quantity_adjustment from stored original/resized quantities and resize_reason. Completed and completed_with_variance shortfalls with no resize metadata expose reason_not_recorded. Ordinary unresized orders expose null. Existing batch stage reads already preserve these keys, so trade_journey_projection_store.py needs no production edit and the list route adds zero queries.",
+    "probe": "Executable auto-discovered trade-journey-quantity-adjustment logs in with viewer credentials then uses GET only. Checks list and detail for non-probe completed shortfalls; missing adjustment/reason fails; no matching shortfall or missing configuration exits 77. At most 20 pages * 200 journeys plus <=4000 detail GETs; repeated cursors or cap overflow fail closed. The release runner retains its existing 300 s timeout.",
+    "excluded": "No edits to paper_runtime.py, expression_policy.py, settlement/reconciliation business rules or execute-plans frontend."
+  },
+  "recorded_fixture": {
+    "path": "services/control-plane/bff/tests/fixtures/trade_journey_quantity_adjustment_tj_e6eb7d82.json",
+    "copy_contract": "Both parsed JSON objects equal the originals verbatim, including all nine telemetry payloads, nine stored stages, and recorded list/detail/timeline bodies. Only the enclosing fixture keys and JSON formatting are added.",
+    "originals": [
+      {
+        "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/trade-journey-readable-20261120/quantity-adjustment-20261128/hosted_source_and_stages_tj_e6eb7d82_20261128T2330Z.json",
+        "sha256": "86283dc668a9e5f4d0d88e043896aa4be8c85bd56c033d5f8c0b43417eacd04c"
+      },
+      {
+        "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/trade-journey-readable-20261120/quantity-adjustment-20261128/hosted_bff_bodies_tj_e6eb7d82_20261128T2330Z.json",
+        "sha256": "e226e1eea553639e65ef49e65b92abc0defeafeefa433530291e28149ea4b181"
+      }
+    ],
+    "hosted_backend_at_recording": "17eba8d40 (task-scoped supplied evidence; not a new hosted check)",
+    "journey_id": "tj_e6eb7d82-395e-5d0d-95af-6c3b11db53b2",
+    "expected_quantity_adjustment": {
+      "requested_quantity": 46,
+      "adjusted_quantity": 45,
+      "reason_code": "max_single_name_weight"
+    },
+    "unchanged_outcome": {
+      "kind": "normal",
+      "reason_code": null,
+      "reason_detail": null
+    }
+  },
+  "verification": {
+    "interpreter": "PANTHEON_DEPENDENCY_PYTHON supplied by supervisor (Python 3.12 shared worker dependencies)",
+    "final_command": "timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q -rs  services/trade_journey/test_lifecycle_projector.py  services/trade_journey/test_lifecycle_noop_order.py  services/trade_journey/test_quantity_adjustment_projection.py  scripts/test_repair_paper_journey_causes.py  services/control-plane/bff/tests/test_trade_journey_quantity_adjustment.py  services/control-plane/bff/tests/test_trade_journey_readable.py  services/control-plane/bff/tests/test_trade_journey_readable_residuals.py  services/control-plane/bff/tests/test_trade_journey_parked_expired.py  services/control-plane/bff/tests/test_trade_journey_list_identity.py  services/control-plane/bff/test_trade_journey_contract.py  services/control-plane/bff/test_trade_journey_correlation_envelope.py  services/control-plane/bff/tests/test_trade_journey_metrics_scope.py  services/control-plane/bff/tests/test_trade_journey_shared_identity_filter.py  services/control-plane/bff/tests/test_bff_test_architecture.py scripts/test_dev_acceptance_stage.py",
+    "result": "356 passed, 2 skipped, 3 warnings in 104.94s (0:01:44); exit 0",
+    "skips": "Existing shared-identity PostgreSQL filter tests require TEST_DATABASE_URL, which is unset. This task separately passed its real PostgreSQL selection/repair/readback test using the repository disposable postgres:16-alpine fixture.",
+    "postgres": "Dry-run 6 rows needing update and 0 writes; apply 6 updates with 6 before-images in batches of 2; repeat 0 updates. Actual stored-stage selection and BFF relational readback confirm 46 -> 45 / max_single_name_weight with normal outcome. Temporary schema and container cleaned by finally/fixture.",
+    "guards": "New tests cover dry-run immutability, repeated repair, rollback, fingerprint/stage/journey revision conflicts, and wrong journey source scope. Existing tests continue to cover rollback bounds, cleanup and refusal/reconciliation causes.",
+    "new_probe_tests": "Missing explanation on list or detail fails; explained shortfall passes; empty/full-fill/probe/open rows skip; repeated cursor and >20 pages fail; auth errors never print credentials.",
+    "changed_existing_assertions": [
+      {
+        "path": "scripts/test_dev_acceptance_stage.py",
+        "test": "test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+        "acceptance_item": 7,
+        "change": "Add only probe:trade-journey-quantity-adjustment between probe:trade-journey-parked-expired and probe:trade-journey-readable in the exact expected auto-discovered probe list. No other assertion changed."
+      }
+    ],
+    "other_checks": [
+      "git diff --check passed",
+      "scripts/check_storage_manifest.py --output /tmp/quantity-storage-manifest-final.json passed (382 registered writers, no failures)",
+      "scripts.dev_acceptance_stage.discover_probes found the executable with the correct acceptance-owner header",
+      "Fixture original-object equality and original file SHA-256 verified"
+    ],
+    "terminal_logs": [
+      {
+        "path": "/tmp/quantity-all-tests.log",
+        "sha256": "8a9a0f20ab7df5cbf2245e99d584ec22bea844c4ce09663ef17c185c7497b2d0"
+      },
+      {
+        "path": "/tmp/quantity-final-focused.log",
+        "sha256": "a05f5c31c7ab3db3d1778922e3abeed8cd76fb556593120eca055c1fccfb4ea5"
+      },
+      {
+        "path": "/tmp/quantity-bff-contract.log",
+        "sha256": "274572f69ad0869e6910f53a76fad57b5f488bd3158b74abebd33e6415f5ff4d"
+      }
+    ]
+  },
+  "runtime_budget": {
+    "writers": "No new writer/table/job/state. Existing stage JSONB writer and existing repair before-image registration updated in docs/operations/storage-manifest.json.",
+    "cadence": "Only existing per-event projector writes and a one-time coordinator-invoked bounded repair; no extra rows or queries per list row.",
+    "hosted_count": "One recorded resized journey; six source stages carry resize metadata, including reconciliation_completed.",
+    "size": "Four scalar fields per resized stage. Measured uncompressed JSONB deltas in disposable PostgreSQL: [132,136,136,140,136,140] bytes (820 bytes total); physical TOAST/compression may differ.",
+    "growth_per_day": "4 scalar values per resized stage/day; at planning envelope 50-200 journeys/day * 6 resized stages * 132-140 bytes, about 40-168 KB/day if every journey resizes. Actual resize frequency is not measured. Historical repair has zero recurring growth.",
+    "cap_cleanup": "Existing repair 16 MiB/25000 before-image records, batch <=2000 and default max_batches=100; existing 7-day TTL and --cleanup-temp. No new persistence for the probe. Whole-stage-table retention is the existing RC3 WP3.1 unreviewed finding."
+  },
+  "hosted_handoff": {
+    "owner": "coordinator fb22ff9f after deployment",
+    "dry_run": "python3 scripts/repair_paper_journey_causes.py --tenant-id tenant-dev --environment paper --journey-id tj_e6eb7d82-395e-5d0d-95af-6c3b11db53b2 --batch-size 20 --max-batches 2 --work-dir /tmp/pantheon-quantity-adjustment-repair",
+    "apply": "After reviewing the bounded dry-run, repeat with --apply using the same scoped work directory; then repeat without --resume to verify zero changed rows. Preserve before-image evidence until acceptance and use existing cleanup afterwards.",
+    "verify": "Run acceptance/probes/trade-journey-quantity-adjustment against the deployed pair using existing viewer env. Verify both list and detail for tj_e6eb7d82 show the expected adjustment while outcome and reconciliation remain unchanged.",
+    "remaining": "Independent exact-head review, canonical supervisor merge, deployment and coordinator-owned hosted repair/probe are pending; this source handoff does not claim them."
+  },
+  "residual_findings": [
+    {
+      "finding": "No new out-of-scope defect discovered. Existing whole-table journey_stages retention remains unverified; four-key payload growth uses that same writer.",
+      "owner": "RC3 WP3.1 storage lifecycle owner; recorded in existing storage manifest",
+      "disposition": "Preserve existing register ownership; no table retention change in this RC6 task."
+    },
+    {
+      "finding": "A whole-inventory repair may visit many historical stages because source resize evidence was omitted from projections. Hosted execution must use the task-scoped --journey-id bound.",
+      "owner": "trade-journey coordinator fb22ff9f",
+      "disposition": "Use the bounded affected-journey command above; no broad hosted repair is authorized by this handoff."
+    },
+    {
+      "finding": "Adding the required release probe makes the acceptance-stage replay inventory assertion fail because its static expected list lacks the new probe.",
+      "owner": "This existing RC6 task / coordinator fb22ff9f; no separate symptom task needed.",
+      "disposition": "Resolved in the authorized inventory resumption: the single acceptance-item-7 expected-list entry is committed; inventory suite 41 passed and post-merge focused batch 356 passed, 2 skipped. Independent review remains pending."
+    }
+  ],
+  "resumption_20261129": {
+    "artifact_contract": "Human/Ops added docs/operations/storage-manifest.json at 2026-11-29T09:48:00Z; verified through governed show.",
+    "original_handoff": "PR #8055 head 6190af3ee238ed6688d3dfe630d2f9c2bd151d48 rejected because it did not contain current dev d3f2ecad40df357baa4cd91b583b3471cedae993 (117 commits behind). No review transition succeeded.",
+    "base_refresh": "Merged origin/dev d3f2ecad40df357baa4cd91b583b3471cedae993 without conflicts as 0880dda8b; existing published task commits preserved. No force push.",
+    "focused_verification": {
+      "command": "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q -rs  services/trade_journey/test_lifecycle_projector.py  services/trade_journey/test_lifecycle_noop_order.py  services/trade_journey/test_quantity_adjustment_projection.py  scripts/test_repair_paper_journey_causes.py  services/control-plane/bff/tests/test_trade_journey_quantity_adjustment.py  services/control-plane/bff/tests/test_trade_journey_readable.py  services/control-plane/bff/tests/test_trade_journey_readable_residuals.py  services/control-plane/bff/tests/test_trade_journey_parked_expired.py  services/control-plane/bff/tests/test_trade_journey_list_identity.py  services/control-plane/bff/test_trade_journey_contract.py  services/control-plane/bff/test_trade_journey_correlation_envelope.py  services/control-plane/bff/tests/test_trade_journey_metrics_scope.py  services/control-plane/bff/tests/test_trade_journey_shared_identity_filter.py  services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "bound_seconds": 180,
+      "exit_code": 0,
+      "result": "315 passed, 2 skipped, 3 warnings in 106.07s",
+      "skips": "Two existing shared-identity tests: TEST_DATABASE_URL is not set."
+    },
+    "release_inventory_verification": {
+      "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "exit_code": 1,
+      "result": "1 failed, 40 passed in 4.57s",
+      "failed_test": "test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+      "diagnosis": "The exact expected auto-discovered probe list omits probe:trade-journey-quantity-adjustment. This reproduces PR #8055 Test sweep (shard 11), run 46202168830 job 141158840298; it is caused by this task adding the required executable release probe, not an unrelated CI failure.",
+      "required_change": "For acceptance item 7, add probe:trade-journey-quantity-adjustment to the expected list between trade-journey-parked-expired and trade-journey-readable. Keep all other expectations. The file is not in the task artifact contract; no assertion has been modified."
+    },
+    "other_checks": [
+      "Storage manifest: 382 entries, no failures, exit 0.",
+      "git diff --check origin/dev passed, exit 0."
+    ],
+    "terminal_logs": [
+      {
+        "path": "/tmp/quantity-resume-tests.log",
+        "sha256": "ee711cb660a04d4c1b3fcd0d6ca712ab02d480f411e48f45560fc26220cc75cf"
+      },
+      {
+        "path": "/tmp/quantity-resume-acceptance.log",
+        "sha256": "18c410752d06b1c2bcc83f1f6dc2cc5b11faa29089640fd10ce93e6aad22cde0"
+      },
+      {
+        "path": "/tmp/quantity-resume-storage.json",
+        "sha256": "61cfae5b49ddcd653fbc81a961a6f1f0b216a33203b0191d64241f5b1b80850c"
+      },
+      {
+        "path": "/tmp/quantity-shard11-api.log",
+        "sha256": "9692d6d79a6d78889366437c2c57db19fd8e2617d9612086ded0964d8cb02205"
+      }
+    ],
+    "remaining_gate": "Human/Ops must add scripts/test_dev_acceptance_stage.py to this existing task artifact contract using the governed command, then reopen/redispatch Codex. Make the single expected-probe-list assertion update, rerun the inventory suite and relevant checks, commit/push, and repeat exact-head handoff to Claude2.",
+    "changed_existing_assertions": [],
+    "hosted": "No hosted deployment, repair or acceptance performed."
+  },
+  "authorized_inventory_resumption_20261129": {
+    "artifact_contract": "Governed show confirmed Human/Ops added scripts/test_dev_acceptance_stage.py at 2026-11-29T10:14:56Z and reopened at 10:15:17Z.",
+    "base_refresh": "Merged origin/dev 1b49ad7b39773d4ffd35f30655384a8200b218b7 without conflicts as f8945be89bcc0b1db7b46dd4e54d3897dda1d156; published commits preserved.",
+    "anchor_commit": "4b410fe58",
+    "changed_existing_assertions": [
+      {
+        "path": "scripts/test_dev_acceptance_stage.py",
+        "test": "test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+        "acceptance_item": 7,
+        "change": "Add only probe:trade-journey-quantity-adjustment between probe:trade-journey-parked-expired and probe:trade-journey-readable in the exact expected auto-discovered probe list. No other assertion changed."
+      }
+    ],
+    "inventory_verification": {
+      "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "result": "41 passed in 4.39s",
+      "exit_code": 0
+    },
+    "post_merge_focused_verification": {
+      "command": "timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q -rs  services/trade_journey/test_lifecycle_projector.py  services/trade_journey/test_lifecycle_noop_order.py  services/trade_journey/test_quantity_adjustment_projection.py  scripts/test_repair_paper_journey_causes.py  services/control-plane/bff/tests/test_trade_journey_quantity_adjustment.py  services/control-plane/bff/tests/test_trade_journey_readable.py  services/control-plane/bff/tests/test_trade_journey_readable_residuals.py  services/control-plane/bff/tests/test_trade_journey_parked_expired.py  services/control-plane/bff/tests/test_trade_journey_list_identity.py  services/control-plane/bff/test_trade_journey_contract.py  services/control-plane/bff/test_trade_journey_correlation_envelope.py  services/control-plane/bff/tests/test_trade_journey_metrics_scope.py  services/control-plane/bff/tests/test_trade_journey_shared_identity_filter.py  services/control-plane/bff/tests/test_bff_test_architecture.py scripts/test_dev_acceptance_stage.py",
+      "result": "356 passed, 2 skipped, 3 warnings in 104.94s (0:01:44); exit 0",
+      "exit_code": 0,
+      "skips": "Two existing shared-identity tests require unset TEST_DATABASE_URL; the disposable PostgreSQL repair/readback test passed."
+    },
+    "other_checks": [
+      "Storage manifest: 382 entries, no failures, exit 0.",
+      "git diff --check origin/dev passed, exit 0.",
+      "Test diff against origin/dev contains exactly one expected-list entry."
+    ],
+    "terminal_logs": [
+      {
+        "path": "/tmp/quantity-authorized-acceptance.log",
+        "sha256": "e39fa99a35356d400d13b8f97a0832408c69f64c42a4c2220176d3aca67e24bf"
+      },
+      {
+        "path": "/tmp/quantity-authorized-focused.log",
+        "sha256": "ac8f65b88461ee41bc1e9b101cdef0041496ae685ab7a4d61aeb7867a2d9ff12"
+      },
+      {
+        "path": "/tmp/quantity-authorized-storage.json",
+        "sha256": "61cfae5b49ddcd653fbc81a961a6f1f0b216a33203b0191d64241f5b1b80850c"
+      }
+    ],
+    "remaining_gate": "Artifact-contract/inventory blocker resolved. Repeat exact-head handoff of PR #8055 to Claude2; canonical supervisor owns merge after independent approval.",
+    "hosted": "Coordinator fb22ff9f retains the exact-journey bounded repair and hosted probe; no hosted deployment, repair or acceptance performed."
+  }
+}
