@@ -333,5 +333,14 @@
     "ci_retry": "Specific-job rerun request returned HTTP 403 because the enclosing old run was still running; not counted as passed. Publishing this refreshed head starts new CI. No runs cancelled.",
     "hosted_state": "Still pending post-deploy operator acceptance; no merged, deployed or accepted claim.",
     "profile_artifact": {"path": "/tmp/cockpit-profile-ci-refresh.json", "bytes": 1604710, "sha256": "ce484ea30ac83a97ece2f7e0d0eb3f3111d5e6581c918b8a4f4ffe432d2adfcf"}
+  },
+  "register_refresh_20261129": {
+    "reason": "Claude2 source review passed, but PR #8058 was returned for a current-dev conflict; refresh exact-head delivery for independent review.",
+    "base": "ae9c1350338e3175873d3e0b15b13823cea34154",
+    "merge_commit": "035164f9b26e2e269b807a7c7fcf1c1fc5ada81d",
+    "resolution": "Only adjacent problem-register rows conflicted. Retain this task cockpit row and upstream Persona directory hosted observations. Removing the three existing task rows yields a byte-identical current-dev register. Upstream discovery probe source, tests and evidence are byte-identical to dev. No runtime code or existing test/assertion changed.",
+    "validation": [{"command": "COCKPIT_PROFILE_OUTPUT=/tmp/cockpit-profile-register-refresh.json COCKPIT_BASELINE_PAYLOADS=/tmp/cockpit-baseline-review.json timeout 180 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_cockpit_fanout_cpu.py -xq", "exit_code": 0, "result": "10 passed in 60.35 s; terminal output collected. Includes nine-route same-day archived-base payload parity, deterministic fanout/history counts and cache/auth bounds."}, {"command": "timeout 90 .venv-pantheon/bin/python3 -m pytest acceptance/test_discovery_pipeline_day.py -q", "exit_code": 0, "result": "81 passed in 19.91 s; terminal output collected; upstream integration unchanged."}, {"command": "python3 scripts/check_storage_manifest.py --output /tmp/cockpit-storage-register-refresh.json; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD; git diff --check", "exit_code": 0, "result": "Manifest passed=true, failures=[]; diff budget and whitespace checks passed; upstream byte-preservation assertions passed."}],
+    "profile_artifact": {"path": "/tmp/cockpit-profile-register-refresh.json", "bytes": 1604985, "sha256": "97b1405af1f31b1f3e76c7b7d0ad5ad696da83c0b8342d7587f8868b1dcb1126"},
+    "hosted_state": "Still pending post-deploy operator acceptance; existing hosted handoff and residual findings remain unchanged. No merged, deployed or accepted claim."
   }
 }
