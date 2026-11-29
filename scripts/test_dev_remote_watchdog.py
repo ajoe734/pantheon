@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from scripts import dev_remote_guarded_exec as sender
 from scripts import dev_remote_watchdog as watchdog
@@ -33,6 +34,22 @@ def _process_state(pid: int) -> str | None:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
     except FileNotFoundError:
         return None
+
+
+def _wait_for_pid(pid_file: Path) -> int:
+    def read_complete_pid() -> int | None:
+        try:
+            contents = pid_file.read_text()
+        except FileNotFoundError:
+            return None
+        # Shell redirection creates the file before echo writes the PID. Wait
+        # for echo's newline too, so a numeric prefix cannot be read as a PID.
+        pid_text = contents.strip()
+        if contents.endswith("\n") and pid_text.isdecimal():
+            return int(pid_text)
+        return None
+
+    return _wait_until(read_complete_pid)
 
 
 def _envelope_bytes(script: str, seconds: int = 5) -> bytes:
@@ -179,6 +196,20 @@ class TestDevRemoteWatchdog(unittest.TestCase):
             self.assertIn("[artifact-watchdog] guarded execution failed", stderr)
             self.assertFalse(marker.exists())
 
+    def test_wait_for_pid_retries_empty_and_partial_file_until_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            pid_file.touch()
+            updates = iter(("12", "not-a-pid\n", "12345\n"))
+
+            def write_next_contents(_seconds: float) -> None:
+                pid_file.write_text(next(updates))
+
+            # Advance the real file after each failed read without a timing race.
+            with mock.patch.object(time, "sleep", side_effect=write_next_contents) as sleep:
+                self.assertEqual(_wait_for_pid(pid_file), 12345)
+            self.assertEqual(sleep.call_count, 3)
+
     def test_runtime_pause_still_triggers_at_pause_after_launch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "child.pid"
@@ -188,8 +219,7 @@ class TestDevRemoteWatchdog(unittest.TestCase):
 
             process.stdin.write(_envelope_bytes(script, seconds=5) + sender._frame(NONCE, 1))
             process.stdin.flush()
-            _wait_until(pid_file.exists)
-            child_pid = int(pid_file.read_text().strip())
+            child_pid = _wait_for_pid(pid_file)
 
             # Child must pause around pause (0.12s), well before startup_timeout (1.5s).
             started = time.monotonic()
