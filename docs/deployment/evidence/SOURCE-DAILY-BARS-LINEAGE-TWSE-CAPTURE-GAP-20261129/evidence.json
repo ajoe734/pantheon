@@ -11,11 +11,43 @@
   "run_file_partitions": 498,
   "sessions_without_twse_capture_2024-11-27_to_2025-03-19": 72,
   "lineage_2024-11-27": "15 runs, all collector-tw-tpex-price-history / dailyQuotes (ingest-02805e697e39 and 14 more), 1,024,633 B",
-  "daily_bars_2024-11-27": {"rows": 3820, "source_ids": {"collector-tw-tpex-price-history": 3820}, "generation": 16},
-  "daily_bars_2025-03-19": {"rows": 4768, "source_ids": {"collector-tw-tpex-price-history": 4768}, "generation": 6},
-  "daily_bars_2025-03-20": {"rows": 5577, "twse_rows": 619, "runs": ["ingest-bd22840c9cb2 (528)", "ingest-c2b7946335c4 (91)"], "run_file_twse_symbols": 1275},
-  "run_files_2024-11-27": {"twse_rows": 1252, "tpex_rows": 4220, "twse_collector": "collector-tw-twse-price-history", "upstream_endpoint": "MI_INDEX", "bundle_sha12": "21644bdbab8a", "example_file": "normalized/tw_price_daily/date=2024-11-27/ingest-13435748bbba.jsonl", "example_row": "TWSE MI_INDEX 2241 艾姆勒 (2024-11-27): close=30.6, volume_shares=542252"},
-  "extract_rows_on_twse_run_file_rows": {"records": 1252, "rows": 1252, "rejected": {}},
+  "daily_bars_2024-11-27": {
+   "rows": 3820,
+   "source_ids": {
+    "collector-tw-tpex-price-history": 3820
+   },
+   "generation": 16
+  },
+  "daily_bars_2025-03-19": {
+   "rows": 4768,
+   "source_ids": {
+    "collector-tw-tpex-price-history": 4768
+   },
+   "generation": 6
+  },
+  "daily_bars_2025-03-20": {
+   "rows": 5577,
+   "twse_rows": 619,
+   "runs": [
+    "ingest-bd22840c9cb2 (528)",
+    "ingest-c2b7946335c4 (91)"
+   ],
+   "run_file_twse_symbols": 1275
+  },
+  "run_files_2024-11-27": {
+   "twse_rows": 1252,
+   "tpex_rows": 4220,
+   "twse_collector": "collector-tw-twse-price-history",
+   "upstream_endpoint": "MI_INDEX",
+   "bundle_sha12": "21644bdbab8a",
+   "example_file": "normalized/tw_price_daily/date=2024-11-27/ingest-13435748bbba.jsonl",
+   "example_row": "TWSE MI_INDEX 2241 艾姆勒 (2024-11-27): close=30.6, volume_shares=542252"
+  },
+  "extract_rows_on_twse_run_file_rows": {
+   "records": 1252,
+   "rows": 1252,
+   "rejected": {}
+  },
   "sampled_sessions_every_6th_2024-11-27_to_2025-03-24": "stored TPEx only for all 12 sampled pre-2025-03-20 sessions; run files hold 1,252 to 1,275 distinct TWSE symbols each"
  },
  "cause": "The TWSE run files of these sessions were written 2026-11-15, before the daily bars dual write; the stored day was created by the live TPEx re-collection (2026-11-18 to 11-20). Nothing carried the TWSE rows afterwards: write_day merges by key only for incoming rows, backfill_daily_bars.py was not applied to these days, and the completion only fills null volume and traded_value. The lineage lacks the capture because the stored day holds no TWSE bar, not because a capture entry was dropped.",
@@ -25,33 +57,104 @@
   "reason": "daily bars retention is 2555 days and the sweeper reported blocked (pins_unresolved) with 0 deleted on 2026-11-27; the days were never written. Run files hold 1,248 to 1,259 TWSE and 4,309 to 4,929 TPEx rows per session. Included in the repair (created days)."
  },
  "repair": {
-  "code": ["DailyBarsStore.repair_venue_captures", "DailyBarsStore.lineage_venues", "DailyBarsCompleter._repair_captures"],
+  "code": [
+   "DailyBarsStore.repair_venue_captures",
+   "DailyBarsStore.lineage_venues",
+   "DailyBarsCompleter._repair_captures"
+  ],
   "switch": "SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on (default off); run(capture_repair=True) in tests",
-  "rules": ["only venues whose capture the lineage does not record", "only keys the day does not hold are added", "a stored row is never changed (values, source_id, lineage_ref, content_hash)", "capture recorded once per run capture-repair-<date>, without per-row row_source_id", "a venue with no bars to add is not recorded", "a never stored day is created", "rerun and lost state file write nothing"],
+  "rules": [
+   "only venues whose capture the lineage does not record",
+   "only keys the day does not hold are added",
+   "a stored row is never changed (values, source_id, lineage_ref, content_hash)",
+   "capture recorded under run capture-repair-<date> with the facts write_day records for the same rows (row_source_id kept)",
+   "a venue with no bars to add is not recorded",
+   "a never stored day is created",
+   "rerun and lost state file write nothing",
+   "a capture counts as recorded only when a row of the committed manifest generation refers to its run (and carries its row_source_id); lineage written ahead of an interrupted manifest swap does not count",
+   "the repair pass indexes at most the caller's max_partitions"
+  ],
   "manifests_changed": "the 72 stored sessions 2024-11-27 to 2025-03-19 (new generation, TWSE rows added, digest changes) and 12 new manifests 2024-11-11 to 2024-11-26; no other manifest changes",
   "price_and_volume_values_changed": 0
  },
  "measurement_scratch_copy": {
   "method": "read-only mount of the hosted volume, copy of two days into a tmpfs, repair run there with the changed code, network none, 1 CPU",
-  "2024-11-27": {"rows_added": 1252, "parquet_bytes_before": 265039, "parquet_bytes_after": 368631, "lineage_bytes_before": 1024633, "lineage_bytes_after": 1024911, "verify_day": true},
-  "2024-11-11": {"created_day": true, "rows": 6177, "parquet_bytes": 445954, "lineage_bytes": 495, "verify_day": true},
+  "2024-11-27": {
+   "rows_added": 1252,
+   "parquet_bytes_before": 265039,
+   "parquet_bytes_after": 368631,
+   "lineage_bytes_before": 1024633,
+   "lineage_bytes_after": 1024911,
+   "verify_day": true
+  },
+  "2024-11-11": {
+   "created_day": true,
+   "rows": 6177,
+   "parquet_bytes": 445954,
+   "lineage_bytes": 495,
+   "verify_day": true
+  },
   "seconds_two_days": 9.73,
   "peak_rss_mib": 123.6,
   "state_bytes_two_days": 15515,
-  "extrapolation_84_days": {"parquet_bytes": "about 13 MB (72 x 103.6 KB + 12 x 446 KB)", "lineage_bytes": "about 26 KB", "state_bytes": "about 20 KB", "seconds": "about 7 minutes of repair work in bounded calls of at most 20 s"},
+  "extrapolation_84_days": {
+   "parquet_bytes": "about 13 MB (72 x 103.6 KB + 12 x 446 KB)",
+   "lineage_bytes": "about 26 KB",
+   "state_bytes": "about 20 KB",
+   "seconds": "about 7 minutes of repair work in bounded calls of at most 20 s"
+  },
   "growth_per_day_after_repair": 0
  },
  "tests": {
-  "commands": ["python -m pytest services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_store.py -q", "python scripts/check_storage_manifest.py", "python -m pytest scripts/test_check_storage_manifest.py -q"],
-  "new_tests": ["repair of a session whose run file holds a venue capture the lineage lacks", "complete session untouched (manifest and lineage bytes equal)", "rerun and lost state file idempotent", "stored value never replaced", "capture without bars to add not recorded", "never stored day created", "per-file resume across bounded calls", "off unless asked", "store-level repair_venue_captures keeps every stored row and is idempotent"],
+  "commands": [
+   "python -m pytest services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_store.py -q",
+   "python scripts/check_storage_manifest.py",
+   "python -m pytest scripts/test_check_storage_manifest.py -q"
+  ],
+  "new_tests": [
+   "repair of a session whose run file holds a venue capture the lineage lacks",
+   "complete session untouched (manifest and lineage bytes equal)",
+   "rerun and lost state file idempotent",
+   "stored value never replaced",
+   "capture without bars to add not recorded",
+   "never stored day created",
+   "per-file resume across bounded calls",
+   "off unless asked",
+   "store-level repair_venue_captures keeps every stored row and is idempotent"
+  ],
   "fail_on_origin_dev": "the repair methods and the capture_repair parameter do not exist on origin/dev, so each new test errors there"
  },
  "hosted_proof_pending": {
   "gate": "operator: repair runs only after the 2026-11-30 full-day acceptance",
-  "steps": ["set SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on", "watch daily_bars_completion_state.json last_run capture_repaired_days and report capture_pending_days to 0", "read-only: lineage records TWSE and TPEx for every stored session, with counts and first and last dates", "survivorship attestation capture_sessions 498 for both venues"]
+  "steps": [
+   "set SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on",
+   "watch daily_bars_completion_state.json last_run capture_repaired_days and report capture_pending_days to 0",
+   "read-only: lineage records TWSE and TPEx for every stored session, with counts and first and last dates",
+   "survivorship attestation capture_sessions 498 for both venues"
+  ]
  },
  "residuals_for_market_data_owner": [
   "2024-11-27 stores 3,820 TPEx rows while extract_rows yields 4,219 from the run files (399 keys not stored although the TPEx capture is recorded); 2025-03-20 has a partial TWSE capture (619 of 1,275). Not added by this repair, which is per venue capture.",
-  "Hosted lineage days are already 0.5 to 1.5 MB (per-row row_source_id captures), above the 600,000 B alarm; the repair adds none of that."
- ]
+  "Hosted lineage days are already 0.5 to 1.5 MB (per-row row_source_id captures), above the 600,000 B alarm; the repair records the same row_source_id facts write_day would for the added rows (one per distinct source_id), so it does not change that shape."
+ ],
+ "review_r1_fixes": {
+  "rejected_head": "dd4651ac852914fd8f1f8505e2cdc80f63a6d298",
+  "p1_crash_recovery": "DailyBarsStore.lineage_venues binds each lineage capture to the committed manifest: its run must be the lineage_ref of a committed row and, when the capture names row_source_id, that row must carry it; no manifest means no venue. Used by the completion pass and by repair_venue_captures under the lock.",
+  "p1_consumer": "repair_venue_captures records DailyBarsStore._captures_of(added) (the write_day shape with row_source_id); _compact_captures removed. candidate_pool_market_feed._read_captures_from_daily_bars joins repaired not_traded rows to their venue.",
+  "p2_bounds": "run(max_partitions=...) is passed to _repair_captures; MAX_PARTITIONS is no longer read there.",
+  "lineage_bytes_note": "the +278 B scratch measurement was taken with the compact capture; with row_source_id kept the facts equal what write_day records: one per distinct source_id of the added rows (hosted stored rows carry the collector id as source_id, so one per venue), upper bound one per added row. Not re-measured on hosted in this round.",
+  "new_tests": [
+   "interrupted repair of a stored day at after_lineage and before_manifest_rename is retried, not taken as complete",
+   "interrupted creation of a never stored day at after_lineage and before_manifest_rename is retried",
+   "repaired day reads the same captures, refs and not traded sets as an ordinary write for TWSE and TPEx",
+   "a repaired TWSE not_traded row is read by _read_captures_from_daily_bars",
+   "the repair respects the caller's max_partitions (0 indexes nothing and creates nothing)"
+  ],
+  "fail_on_rejected_head": "8 failed, 25 passed on dd4651ac8 production code with the new tests; 33 passed after",
+  "verified": [
+   "pytest test_daily_bars_completion.py test_daily_bars_store.py: 64 passed",
+   "pytest test_candidate_pool_market_feed.py: 19 passed",
+   "python3 scripts/check_storage_manifest.py: ok"
+  ]
+ }
 }

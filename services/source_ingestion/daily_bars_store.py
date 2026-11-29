@@ -755,28 +755,41 @@ class DailyBarsStore:
 
     # -- venue capture repair (SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129) ---------------
     def lineage_venues(self, trade_date: str) -> set[str]:
-        """Venues (TWSE, TPEx) the day's lineage records an all-market capture for; empty when there is no lineage."""
+        """Venues (TWSE, TPEx) whose all-market capture the day's lineage records AND the committed manifest backs.
+
+        The lineage file is written before the manifest swap, so after an interrupted write it can name a run whose
+        rows never became visible. A capture counts only when a row of the committed generation refers to its run
+        (``lineage_ref``) and, when the capture names a ``row_source_id``, carries that ``source_id``. No manifest: empty."""
+        _, pq = _require_pyarrow()
+        manifest = self.read_manifest(trade_date)
+        if manifest is None:
+            return set()
         try:
             doc = json.loads((self.lineage_dir / f"date={trade_date}.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
             return set()
         except ValueError as exc:
             raise DailyBarsCorrupt(f"lineage for {trade_date} is not valid JSON") from exc
-        return {str(c["venue"]) for run in (doc.get("runs") or {}).values() for c in run.get("captures", ()) if c.get("venue")}
-
-    @staticmethod
-    def _compact_captures(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        """One capture fact per (venue, collector, endpoint, bundle) of a repair run: no per-row ``row_source_id``
-        (a venue's capture is identified by the page, and the lineage of a day stays small)."""
-        out: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            cap = row.get("_capture")
-            if not cap:
-                continue
-            held = out.setdefault(_canonical(cap), {**cap, "status_known": False})
-            if row.get("trading_status") in TRADING_STATUSES:
-                held["status_known"] = True
-        return sorted(out.values(), key=_canonical)
+        runs = {rid: run for rid, run in (doc.get("runs") or {}).items() if run.get("captures")}
+        if not runs:
+            return set()
+        committed: set[tuple[str, str]] = set()
+        for entry in manifest.get("files", ()):
+            path = self.bars_dir / entry["path"]
+            if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
+                raise DailyBarsCorrupt(f"daily bars file {entry['path']} is missing or has a different size")
+            for batch in pq.ParquetFile(path).iter_batches(batch_size=SLICE_ROWS, columns=["lineage_ref", "source_id"]):
+                committed.update((str(r["lineage_ref"]), str(r["source_id"] or "")) for r in batch.to_pylist())
+        refs = {ref for ref, _ in committed}
+        out: set[str] = set()
+        for rid, run in runs.items():
+            for cap in run["captures"]:
+                if not cap.get("venue") or rid not in refs:
+                    continue
+                if "row_source_id" in cap and (rid, str(cap["row_source_id"])) not in committed:
+                    continue
+                out.add(str(cap["venue"]))
+        return out
 
     def repair_venue_captures(
         self,
@@ -789,12 +802,15 @@ class DailyBarsStore:
     ) -> dict[str, Any]:
         """Record the venue captures a day's lineage lacks, together with the bars of those captures.
 
-        ``rows`` are ``extract_rows`` output of the retained run files. Only rows of a venue whose capture the lineage
-        does not record are considered, and only keys the day does not hold are added (under ``ingest_run_id``, which
-        carries the capture facts once per run); a stored row is never changed, so prices and volumes of a stored key
-        stay as they are. A day with no manifest (never stored) is created. A venue with nothing to add is reported in
-        ``venues_unrecorded`` and not recorded, because a capture without its bars would claim coverage the store
-        does not have. A second call finds the venue recorded and writes nothing."""
+        ``rows`` are ``extract_rows`` output of the retained run files. Only rows of a venue whose capture the committed
+        day does not back (``lineage_venues``: a lineage entry left by an interrupted write does not count) are
+        considered, and only keys the day does not hold are added (under ``ingest_run_id``). The capture facts are the
+        ones an ordinary ``write_day`` of the same rows records (``_captures_of``: one per distinct ``row_source_id``),
+        so the not traded join of the survivorship attestation reads a repaired day like a written one. A stored row
+        is never changed, so prices and volumes of a stored key stay as they are. A day with no manifest (never stored)
+        is created. A venue with nothing to add is reported in ``venues_unrecorded`` and not recorded, because a
+        capture without its bars would claim coverage the store does not have. A second call finds the venue
+        recorded and writes nothing."""
         pa, pq = _require_pyarrow()
         if validate_trade_date(trade_date) != trade_date:
             raise DailyBarsError(f"trade_date {trade_date!r} is not an ISO date")
@@ -832,7 +848,7 @@ class DailyBarsStore:
                 out["created_day"] = manifest is None
                 out["written"] = self._publish_day(
                     pa, pq, trade_date, manifest, merged, ingest_run_id=ingest_run_id, calendar_evidence=None,
-                    connector_id=connector_id, observed_at=observed_at, captures=self._compact_captures(added))
+                    connector_id=connector_id, observed_at=observed_at, captures=self._captures_of(added))
                 return out
             finally:
                 fcntl.flock(lock_handle, fcntl.LOCK_UN)

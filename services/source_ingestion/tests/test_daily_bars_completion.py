@@ -418,8 +418,9 @@ def test_a_session_whose_run_files_hold_a_venue_capture_the_lineage_lacks_is_rep
     assert store.read_manifest(DAY)["generation"] == generation + 1 and store.verify_day(DAY)["verified"]
     runs = store.read_manifest(DAY) and __import__("json").loads((store.lineage_dir / f"date={DAY}.json").read_text())["runs"]
     caps = runs[f"capture-repair-{DAY}"]["captures"]
-    assert [(c["venue"], c["collector_source_id"], c["upstream_endpoint"]) for c in caps] == [
-        ("TWSE", "collector-tw-twse-price-history", "MI_INDEX")] and all("row_source_id" not in c for c in caps)
+    assert sorted((c["venue"], c["collector_source_id"], c["upstream_endpoint"], c["row_source_id"]) for c in caps) == [
+        ("TWSE", "collector-tw-twse-price-history", "MI_INDEX", "s-1101"),
+        ("TWSE", "collector-tw-twse-price-history", "MI_INDEX", "s-2330")]  # the shape write_day records
 
 
 def test_a_session_that_already_holds_both_captures_is_untouched(tmp_path):
@@ -494,3 +495,99 @@ def test_the_repair_resumes_per_run_file_across_bounded_calls(tmp_path):
             break
     assert lineage_venues(store, DAY) == {"TWSE", "TPEx"} and "seconds" in stopped
     assert set(all_rows(store, DAY)) == {"6488", "2330", "1101", "2603"}
+
+
+class _Killed(BaseException):
+    pass
+
+
+def _kill_at(step: str):
+    def fault(name: str) -> None:
+        if name == step:
+            raise _Killed(name)
+    return fault
+
+
+@pytest.mark.parametrize("step", ["after_lineage", "before_manifest_rename"])
+def test_an_interrupted_repair_of_a_stored_day_is_retried_not_taken_as_complete(tmp_path, step):
+    twse_gap_root(tmp_path)
+    killed = DailyBarsStore(tmp_path, fault=_kill_at(step))
+    with pytest.raises(_Killed):
+        DailyBarsCompleter(killed).run(capture_repair=True)
+    store = DailyBarsStore(tmp_path)
+    raw = __import__("json").loads((store.lineage_dir / f"date={DAY}.json").read_text())["runs"]
+    assert f"capture-repair-{DAY}" in raw  # the lineage was written ahead of the manifest
+    assert store.read_manifest(DAY)["generation"] == 1 and set(all_rows(store, DAY)) == {"6488"}
+    assert lineage_venues(store, DAY) == {"TPEx"}  # a capture the committed generation does not back is not counted
+    report = DailyBarsCompleter(store).run(capture_repair=True)
+    assert report["capture_repaired_days"] == [DAY] and report["capture_complete_days"] == 0
+    assert report["capture_pending_days"] == 0 and report["capture_rows_added"] == 2
+    assert set(all_rows(store, DAY)) == {"6488", "2330", "1101"} and lineage_venues(store, DAY) == {"TWSE", "TPEx"}
+    assert store.read_manifest(DAY)["generation"] == 2 and store.verify_day(DAY)["verified"]
+
+
+@pytest.mark.parametrize("step", ["after_lineage", "before_manifest_rename"])
+def test_an_interrupted_creation_of_a_never_stored_day_is_retried(tmp_path, step):
+    write_run(tmp_path, OLD, "ingest-twse", [run_line(venue_rec("2330", OLD, 2010.0, "TWSE"))])
+    write_run(tmp_path, OLD, "ingest-tpex", [run_line(venue_rec("6488", OLD, 500.0, "TPEx"))])
+    with pytest.raises(_Killed):
+        DailyBarsCompleter(DailyBarsStore(tmp_path, fault=_kill_at(step))).run(capture_repair=True)
+    store = DailyBarsStore(tmp_path)
+    assert store.read_manifest(OLD) is None and (store.lineage_dir / f"date={OLD}.json").is_file()
+    assert lineage_venues(store, OLD) == set()
+    report = DailyBarsCompleter(store).run(capture_repair=True)
+    assert report["capture_repaired_days"] == [OLD] and report["capture_pending_days"] == 0
+    assert set(all_rows(store, OLD)) == {"2330", "6488"} and lineage_venues(store, OLD) == {"TWSE", "TPEx"}
+    assert store.read_manifest(OLD)["generation"] == 1 and store.verify_day(OLD)["verified"]
+
+
+def _not_traded(symbol: str, day: str, venue: str) -> SourceRecord:
+    rec = venue_rec(symbol, day, 0.0, venue, volume=0.0)
+    rec.metadata["trading_status"] = "not_traded"
+    for key in ("open", "high", "low", "close", "volume_shares", "turnover_twd"):
+        rec.metadata.pop(key, None)
+    return rec
+
+
+def test_a_repaired_day_reads_the_same_captures_and_not_traded_sets_as_an_ordinary_write(tmp_path):
+    """Both venues: the survivorship attestation joins not traded rows to their venue by ``row_source_id``."""
+    from services.source_ingestion import candidate_pool_market_feed as feed
+
+    twse = [venue_rec("2330", DAY, 2010.0, "TWSE"), _not_traded("1102", DAY, "TWSE")]
+    tpex = [venue_rec("6488", DAY, 500.0, "TPEx"), _not_traded("6499", DAY, "TPEx")]
+    written = DailyBarsStore(tmp_path / "written")
+    written.write_records(twse, ingest_run_id="ingest-twse", default_market="TW")
+    written.write_records(tpex, ingest_run_id="ingest-tpex", default_market="TW")
+    # repaired: TPEx not stored at all yet, TWSE stored without its capture the hosted way (a TPEx only day)
+    repaired_root = tmp_path / "repaired"
+    write_run(repaired_root, DAY, "ingest-twse", [run_line(r) for r in twse])
+    write_run(repaired_root, DAY, "ingest-tpex", [run_line(r) for r in tpex])
+    repaired = DailyBarsStore(repaired_root)
+    DailyBarsCompleter(repaired).run(capture_repair=True)
+    assert lineage_venues(repaired, DAY) == {"TWSE", "TPEx"}
+    ordinary = feed._read_captures_from_daily_bars(tmp_path / "written", [DAY])
+    fixed = feed._read_captures_from_daily_bars(repaired_root, [DAY])
+    assert set(fixed) == set(ordinary) == {(DAY, "TWSE"), (DAY, "TPEx")}
+    for key in ordinary:
+        assert fixed[key]["ref"] == ordinary[key]["ref"], key
+        assert fixed[key].get("non_traded") == ordinary[key].get("non_traded"), key
+    assert ordinary[(DAY, "TWSE")]["non_traded"] == {"1102.TWSE"} and ordinary[(DAY, "TPEx")]["non_traded"] == {"6499.TPEx"}
+
+
+def test_a_stored_day_missing_twse_reads_its_repaired_not_traded_row(tmp_path):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+
+    store = twse_gap_root(tmp_path)
+    write_run(tmp_path, DAY, "ingest-twse-status", [run_line(_not_traded("1102", DAY, "TWSE"))])
+    DailyBarsCompleter(store).run(capture_repair=True)
+    assert feed._read_captures_from_daily_bars(tmp_path, [DAY])[(DAY, "TWSE")]["non_traded"] == {"1102.TWSE"}
+
+
+def test_the_repair_respects_the_callers_partition_bound(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    write_run(tmp_path, OLD, "ingest-twse", [run_line(venue_rec("2330", OLD, 2010.0, "TWSE"))])
+    report = DailyBarsCompleter(store).run(capture_repair=True, max_partitions=0)
+    assert report["indexed_partitions"] == 0 and report["stopped"] == "partitions"
+    assert store.read_manifest(OLD) is None and report["capture_repaired_days"] == []
+    later = DailyBarsCompleter(store).run(capture_repair=True, max_partitions=1)
+    assert later["indexed_partitions"] == 1 and later["capture_repaired_days"] == [OLD]

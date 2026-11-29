@@ -22,10 +22,12 @@ How a tick works
 * Venue capture repair (SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129, opt in with
   ``SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on``): a day whose lineage records no all-market capture for a venue
   (TWSE, TPEx) while its run files hold that venue's page is repaired: the venue's bars the day does not hold are
-  added and the capture is recorded once per run (``DailyBarsStore.repair_venue_captures``). A stored value is never
-  changed. Days the store never held (older than its first write) are created the same way. Same bounds and the
-  same per-file resume (stage under ``daily_bars_capture_stage/``); a finished day is final in the state file, so
-  growth per day after the repair is zero.
+  added and the capture is recorded the way ``write_day`` records it, with ``row_source_id``
+  (``DailyBarsStore.repair_venue_captures``). A capture counts as recorded only when the committed generation backs
+  it, so a lineage entry left by an interrupted write is repaired again. A stored value is never changed. Days the
+  store never held (older than its first write) are created the same way. Same bounds (``max_partitions`` included)
+  and the same per-file resume (stage under ``daily_bars_capture_stage/``); a finished day is final in the state
+  file, so growth per day after the repair is zero.
 * Bounds per call: ``max_days`` completed days, ``max_seconds`` wall time, ``max_rss_mb`` resident memory, and
   ``max_partitions`` indexed partitions. Hitting a bound stops the call; the state file resumes the next one.
 
@@ -332,7 +334,7 @@ class DailyBarsCompleter:
             self._save(state)  # resumable after every day
         self._save(state)
         if capture_repair and not report["stopped"]:
-            self._repair_captures(state, root_parts, set(stored), report, out_of_budget, max_days)
+            self._repair_captures(state, root_parts, set(stored), report, out_of_budget, max_days, max_partitions)
             self._save(state)
         self._drop_stale_stages(set(stored))
         days = state["days"]
@@ -444,11 +446,11 @@ class DailyBarsCompleter:
             stage["rejected"][key] = stage["rejected"].get(key, 0) + n
 
     def _repair_captures(self, state: dict[str, Any], root_parts: list[Path], stored: set[str], report: dict[str, Any],
-                         out_of_budget, max_days: int) -> None:
+                         out_of_budget, max_days: int, max_partitions: int) -> None:
         """Bounded, resumable repair pass; newest day first. Sets ``report["stopped"]`` when a bound is hit."""
         for part in reversed(root_parts):  # run files older than any stored day: index them so their days are known
             if part.name not in state["indexed"]:
-                if report["indexed_partitions"] >= MAX_PARTITIONS:
+                if report["indexed_partitions"] >= max_partitions:
                     report["stopped"] = "partitions"
                     return
                 reason = self._index_partition(state, part, report, out_of_budget)
