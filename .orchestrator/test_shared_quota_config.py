@@ -80,10 +80,23 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.assertTrue(a.provider_id != b.provider_id)
         self.assertTrue(a.endpoint_id != b.endpoint_id)
         self.assertNotEqual(left.assignment_identity, right.assignment_identity)
-        # Shared quota does not disqualify independent review after health returns.
+        # Shared-account lanes keep distinct identities, but their same model
+        # family requires terminal unavailability of every other family.
+        state = self.healthy(tuple(self.config["agents"]))
+        task = {"owner": "Antigravity", "reviewer": "Antigravity2", "status": "todo"}
+        self.assertIsNone(supervisor.plan_task_assignment_pair(
+            self.config, task, state=state, fixed_owner="Antigravity",
+            allowed_reviewers=["Antigravity2"]))
+        for agent in self.config["agents"]:
+            if supervisor.agent_family(agent) != "antigravity":
+                lane = supervisor.delivery_lane_for_agent(self.config, agent)
+                if lane.endpoints:
+                    self.fail_quota(state, lane)
+        # Terminal exceptions preserve both logical identities even though
+        # their physical account capacity is shared.
         self.assertEqual(supervisor.plan_task_assignment_pair(
-            self.config, {"owner": "Antigravity", "reviewer": "Antigravity2", "status": "todo"},
-            state=self.healthy(), fixed_owner="Antigravity", allowed_reviewers=["Antigravity2"]),
+            self.config, task, state=state, fixed_owner="Antigravity",
+            allowed_reviewers=["Antigravity2"]),
             ("Antigravity", "Antigravity2"))
 
     def test_active_counts_and_capacity_are_shared(self):
