@@ -1714,6 +1714,8 @@ class TradingRoomService:
         """Owner-scoped readback of the caller's paper fills, positions, and intent progress."""
         from .paper_book_readback import (
             BindingTelemetryReadClient,
+            PersonaProvisioningCoordinationError,
+            PaperBookNotFoundError,
             build_trader_paper_book_readback,
         )
 
@@ -1742,7 +1744,20 @@ class TradingRoomService:
                 requested_runtime_id=requested_runtime_id,
                 utc_now=self.utc_now,
             )
-        except LookupError as exc:
+        except PersonaProvisioningCoordinationError as exc:
+            reason = exc.reason_code or "paper_book_readback_failed"
+            raise self.bff_error(
+                409, "PRECONDITION_FAILED", "Trader paper book readback failed", reason,
+                precondition_failed="paper_book_readback",
+                details_extra={"reason_code": reason, "error": str(exc)[:300]},
+            ) from exc
+        except (RuntimeError, OSError, ValueError) as exc:
+            reason = getattr(exc, "reason_code", None) or getattr(exc, "error_code", None) or "paper_book_readback_unavailable"
+            raise self.bff_error(
+                503, "DEPENDENCY_UNAVAILABLE", "Trader paper book readback unavailable", reason,
+                details_extra={"reason_code": reason},
+            ) from exc
+        except PaperBookNotFoundError as exc:
             reason = str(exc) or "paper_book_not_found"
             msg = (
                 f"TradingIntent {intent_id!r} not found in caller paper book"
