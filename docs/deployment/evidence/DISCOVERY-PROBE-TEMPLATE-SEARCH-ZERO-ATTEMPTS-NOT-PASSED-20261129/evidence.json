@@ -1,0 +1,57 @@
+{
+  "task_id": "DISCOVERY-PROBE-TEMPLATE-SEARCH-ZERO-ATTEMPTS-NOT-PASSED-20261129",
+  "root_cause_class": "RC2 / discovery",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "source_status": "local_validation_passed; pending_exact_head_independent_review; not_merged",
+  "hosted_status": "pending_post_deploy_next_Root_acceptance_artifact; not_accepted",
+  "scope": [
+    "acceptance/discovery_pipeline_day.py",
+    "acceptance/test_discovery_pipeline_day.py",
+    "docs/deployment/evidence/DISCOVERY-PROBE-TEMPLATE-SEARCH-ZERO-ATTEMPTS-NOT-PASSED-20261129/evidence.json"
+  ],
+  "behavior": {
+    "zero_attempts": "Fail with last_search_attempted_nothing:<owner reason_code, leading reason code, or reason_not_recorded>. Preserve owner values.",
+    "integrity": "Checksum and tenant exclusions retain last_search_attempted_nothing, including typed unavailable owner responses.",
+    "exception": "Only explicit owner reason_code search_completed with a strictly earlier, same nonempty demand_id, positive-attempt working search inside the inclusive seven-day gate window. Uses the same working-result predicate as gate_attempts.",
+    "refusals": "Zero-attempt memory, limit and unavailable refusals fail even with earlier working attempts.",
+    "unchanged": "Shared NOW and dated-world subprocess test; research execution and problem register."
+  },
+  "validation": [
+    {
+      "command": "timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest acceptance/test_discovery_pipeline_day.py -q",
+      "exit_code": 0,
+      "result": "81 passed, 2 existing jsonschema.RefResolver deprecation warnings in 34.36s"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "method": "Local reconstruction of the task-provided 2026-11-28 23:13Z owner fields on a synthetic board, judged at 23:14Z; not a hosted read.",
+      "line": "FAILED template_search reason=last_search_attempted_nothing:market_evaluation_over_memory values={\"attempts\": 2, \"demand_id\": \"rd-1\", \"excluded_by_reason\": {}, \"latest_at\": \"2026-11-28T23:13:00Z\", \"outcome\": \"completed\", \"owner_reason\": \"market_evaluation_over_memory:346726400+257949696:402653184\", \"reason_code\": \"market_evaluation_over_memory\", \"templates_attempted\": 0}"
+    }
+  ],
+  "hosted_proof": {
+    "actual_line": null,
+    "reason": "This background worker has no ACCEPTANCE_BFF_URL or viewer credentials. No hosted run or deployment is claimed.",
+    "required_next_step": "After independent review, supervisor merge and dev deploy, run acceptance/probes/discovery-pipeline read-only with the existing viewer identity, or capture the next Root release acceptance artifact. Record the actual template_search line and exact release identity.",
+    "expected_if_memory_refusal_remains": "FAILED template_search reason=last_search_attempted_nothing:market_evaluation_over_memory"
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_runtime_writers": 0,
+    "cadence": "Existing release probe invocation only; no new cadence.",
+    "size_count_growth_cap_cleanup": "No added runtime storage, daily growth, persistent count or cleanup requirement. Existing bounded owner reads unchanged. This manifest is a single task-scoped git artifact."
+  },
+  "residual_findings": [
+    {
+      "finding": "Post-deploy hosted proof is still outstanding.",
+      "disposition": "Coordinator / next Root acceptance must attach the actual template_search line; source tests do not establish accepted delivery."
+    },
+    {
+      "finding": "The research-side market_evaluation_over_memory incident itself is outside this acceptance-only repair.",
+      "disposition": "Retained with the existing RC2 discovery research owner; this PR only prevents a false passing probe."
+    }
+  ]
+}
