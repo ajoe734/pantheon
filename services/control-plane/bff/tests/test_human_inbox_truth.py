@@ -8,6 +8,7 @@ fed with the hosted decision shape.
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import socket
@@ -138,12 +139,12 @@ class IncidentOwner:
         self.server.server_close()
 
 
-def _closed_port_url() -> str:
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return f"http://127.0.0.1:{port}"
+@pytest.fixture
+def closed_port_url() -> Iterator[str]:
+    """Reserve a refusing address until teardown so no listener can reuse it."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
 
 
 class StalledSocket:
@@ -225,6 +226,27 @@ def _hosted_inbox(tmp_path, owner: IncidentOwner, **kwargs: Any):
         evolution=lambda: [_evolution_decision(i) for i in range(40)],
         **kwargs,
     )
+
+
+def test_closed_port_still_refuses_connections_after_another_owner_starts(closed_port_url) -> None:
+    address = ("127.0.0.1", urllib.parse.urlparse(closed_port_url).port)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(address, timeout=2)
+
+    rows = _hosted_incidents()
+    with IncidentOwner(rows) as owner:
+        assert owner.url != closed_port_url
+        with urllib.request.urlopen(owner.url + "/api/incidents", timeout=2) as response:
+            assert json.load(response) == rows
+        with socket.socket() as competing:
+            with pytest.raises(OSError) as error:
+                competing.bind(address)
+            assert error.value.errno == errno.EADDRINUSE
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(address, timeout=2)
+
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(address, timeout=2)
 
 
 def test_open_incidents_and_proposed_approvals_are_listed_with_one_filtered_owner_read(tmp_path) -> None:
@@ -356,9 +378,9 @@ def test_zero_rows_with_a_successful_read_is_a_healthy_empty_inbox(tmp_path) -> 
 
 
 @pytest.mark.parametrize("failing", ["incidents", "approval_queue", "governance_review_queue", "persona_readiness"])
-def test_a_failed_owner_read_is_never_a_healthy_empty_queue(tmp_path, failing) -> None:
+def test_a_failed_owner_read_is_never_a_healthy_empty_queue(tmp_path, failing, closed_port_url) -> None:
     """Acceptance 9: a real connection failure through the real port."""
-    dead = _closed_port_url()
+    dead = closed_port_url
 
     def dead_http() -> List[Dict[str, Any]]:
         urllib.request.urlopen(dead + "/api/decisions", timeout=2)
@@ -387,8 +409,8 @@ def test_a_failed_owner_read_is_never_a_healthy_empty_queue(tmp_path, failing) -
     assert body["meta"]["partial"] is True
 
 
-def test_other_incident_port_callers_keep_swallowing_failures() -> None:
-    port = DomainIncidentPort(incidents_api_url=_closed_port_url())
+def test_other_incident_port_callers_keep_swallowing_failures(closed_port_url) -> None:
+    port = DomainIncidentPort(incidents_api_url=closed_port_url)
     assert port.list_incidents() == []
     assert port.list_incidents(status="open") == []
     with pytest.raises(Exception):
@@ -558,8 +580,8 @@ def test_ai_inbox_total_is_the_page_info_total_not_one_page(tmp_path, monkeypatc
     assert context["snippets"]["cockpit"]["human_inbox_summary"]["total"] == 7
 
 
-def test_ai_inbox_failed_owner_read_is_not_reported_ok(tmp_path, monkeypatch) -> None:
-    with _inbox_app(tmp_path, incidents_url=_closed_port_url()) as (_client, store):
+def test_ai_inbox_failed_owner_read_is_not_reported_ok(tmp_path, monkeypatch, closed_port_url) -> None:
+    with _inbox_app(tmp_path, incidents_url=closed_port_url) as (_client, store):
         context = _ai_cockpit_context(monkeypatch, store)
     ai = _ai_inbox_observations(context)
     assert ai["incidents"]["status"] != "ok"
@@ -598,10 +620,10 @@ def test_context_incidents_successful_empty_open_list_is_ok_through_the_port() -
     assert not observation.get("degradation_reason")
 
 
-def test_context_incidents_failed_owner_read_is_unavailable_through_the_port() -> None:
+def test_context_incidents_failed_owner_read_is_unavailable_through_the_port(closed_port_url) -> None:
     store = create_read_surface_ports(
         lifecycle_telemetry_governance=create_lifecycle_telemetry_governance_port(
-            incident_port=DomainIncidentPort(incidents_api_url=_closed_port_url()),
+            incident_port=DomainIncidentPort(incidents_api_url=closed_port_url),
         ),
     )
     records, observation = ManagementService(read_store=store).get_context_incidents()
@@ -804,7 +826,7 @@ def test_human_inbox_derives_summary_at_read_time_for_legacy_appended_incident_w
 # ---------------------------------------------------------------------------
 
 
-def test_readiness_blocker_detail_returns_404_when_meetings_or_incidents_timeout(tmp_path) -> None:
+def test_readiness_blocker_detail_returns_404_when_meetings_or_incidents_timeout(tmp_path, closed_port_url) -> None:
     """Acceptance 1, 3, 4: readiness_blocker:persona:persona-tw-equity queries only
     persona_readiness (1 contributor instead of 5) and returns HTTP 404 when
     persona_readiness succeeds with no matching readiness blocker, even while
@@ -841,7 +863,7 @@ def test_readiness_blocker_detail_returns_404_when_meetings_or_incidents_timeout
 
     with _inbox_app(
         tmp_path,
-        incidents_url=_closed_port_url(),
+        incidents_url=closed_port_url,
         approvals=timeout_approvals,
         plans=timeout_plans,
         evolution=timeout_evolution,
@@ -902,7 +924,7 @@ def test_readiness_blocker_detail_returns_503_when_persona_readiness_itself_degr
 
 
 def test_all_prefix_typed_detail_reads_scope_to_matching_contributors_and_untyped_preserves_503(
-    tmp_path,
+    tmp_path, closed_port_url,
 ) -> None:
     """Acceptance 1, 2, 3, 4:
     - Prefix-typed IDs (readiness_blocker:*, incident:*, meeting:*, approval:*,
@@ -1005,7 +1027,7 @@ def test_all_prefix_typed_detail_reads_scope_to_matching_contributors_and_untype
     # 2b. meeting:mtg-nonexistent -> 404 while incidents, approvals, plans, personas fail
     with _inbox_app(
         tmp_path,
-        incidents_url=_closed_port_url(),
+        incidents_url=closed_port_url,
         approvals=raise_timeout,
         plans=raise_timeout,
         evolution=raise_timeout,
@@ -1026,7 +1048,7 @@ def test_all_prefix_typed_detail_reads_scope_to_matching_contributors_and_untype
     # 2c. approval:apv-nonexistent and governance_review:review-nonexistent -> 404 while incidents, personas, meetings fail
     with _inbox_app(
         tmp_path,
-        incidents_url=_closed_port_url(),
+        incidents_url=closed_port_url,
         approvals=lambda: [],
         plans=lambda: [],
         evolution=lambda: [],

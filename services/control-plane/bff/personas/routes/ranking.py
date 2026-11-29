@@ -11,6 +11,8 @@ and role checks, caller tenant resolution, input validation, and DTO/status mapp
 """
 from __future__ import annotations
 
+from services.control_plane.bff.core.owner_reads import json_read_response
+
 import logging
 from typing import Any, Dict, List, Optional
 import uuid
@@ -163,6 +165,7 @@ def build_ranking_router(ctx: PersonaRouteContext) -> APIRouter:
 
 
     @router.get("/bff/management/persona-league")
+    @json_read_response
     def bff_management_persona_league(
         state: Optional[str] = None,
         archetype: Optional[str] = None,
@@ -196,6 +199,7 @@ def build_ranking_router(ctx: PersonaRouteContext) -> APIRouter:
 
 
     @router.get("/bff/management/persona-league/rankings")
+    @json_read_response
     def bff_management_persona_league_rankings(
         state: Optional[str] = None,
         archetype: Optional[str] = None,
@@ -353,6 +357,7 @@ def build_ranking_router(ctx: PersonaRouteContext) -> APIRouter:
 
 
     @router.get("/bff/management/quarterly-ranking/formula")
+    @json_read_response
     def bff_management_quarterly_ranking_formula(
         authorization: Optional[str] = Header(default=None),
     ):
@@ -404,6 +409,7 @@ def build_ranking_router(ctx: PersonaRouteContext) -> APIRouter:
 
 
     @router.get("/bff/management/quarterly-ranking")
+    @json_read_response
     def bff_management_quarterly_ranking(
         quarter: Optional[str] = Query(default=None),
         state: Optional[str] = None,

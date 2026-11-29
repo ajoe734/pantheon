@@ -6616,6 +6616,31 @@
    }
   },
   {
+   "name": "BFF cockpit read snapshots (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF read path",
+   "task": "BFF-COCKPIT-FANOUT-CPU-20261128",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "cadence": "On-demand GET reads only; no timer, recurring job, emitter, workflow input or persistent writer.",
+   "count_at_hosted_scale": "170 persona ledger rows (165 retired, 4 succeeded, 1 provisioning), 3 active paper runtimes; measured cold seven-read fanout retains 35 cockpit entries, 1 league entry and 1 fleet entry.",
+   "size": "Local hosted-shape fixture: accounted retained bytes 10,548,055 cockpit + 920,534 league + 186,988 fleet = 11,655,577 B; conservative per-entry object/key accounting may count shared objects in multiple entries. This is functional fixture evidence, not a hosted RSS measurement.",
+   "growth_driver": "Caller/tenant, owner source collection, service projection, query/filter/page/viewer scope; bounded independently of request count.",
+   "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed the entry and byte caps.",
+   "cap": "Cockpit 128 entries / 64 MiB, league 16 / 16 MiB, fleet 32 / 8 MiB, each with at most its entry cap in-flight keys; retained value+key bytes <= 88 MiB total, plus bounded map/event metadata. 10 s TTL from computation start (hard ceiling 30 s); auth+tenant+scope partition; failures not retained; oversized values not retained.",
+   "cleanup": "Expired entries are unusable immediately and pruned on the next access; LRU overflow eviction by entries and bytes. Process restart releases all memory. No disk/table/queue/image/temp-directory state.",
+   "readers": [
+    "services/control-plane/bff/core/owner_reads.py",
+    "services/control-plane/bff/personas/service.py",
+    "services/control-plane/bff/management_read_models/service.py",
+    "services/control-plane/bff/capital/router.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/core/owner_reads.py",
+    "contains": "class ReadSnapshots"
+   }
+  },
+  {
    "name": "Taiwan bounded runtime retirement receipt (/tmp/pantheon-bounded-runtime-retired.log)",
    "owner": "market-data domain cb4f6795 / release restore helpers",
    "writer": "scripts/deploy_nonprod_vm.sh bounded_runtime_retire_if_not_in_place; existing writer from #8003, adds restored_in_place reason only",
