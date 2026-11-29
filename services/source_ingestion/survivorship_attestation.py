@@ -39,6 +39,7 @@ from typing import Any, Iterable, Mapping, Sequence
 SCHEMA_VERSION = "survivorship_attestation.v1"
 SUSPENSION_DATASET = "tw_trading_suspension"
 HOLIDAY_DATASET = "tw_trading_holidays"
+STATUS_CAPTURE_DATASET = "tw_market_status_capture"
 VENUES = ("TWSE", "TPEx")
 # Collector bundles built from dated official per-date all-market pages.
 ALL_MARKET_BUNDLES: Mapping[str, str] = {
@@ -118,11 +119,11 @@ def _window_evidence(root: Path, window: Sequence[str], *, manifest_contents: bo
         if not isinstance(digest, str) or not digest:
             raise ValueError(f"day manifest has no content_digest for {session}")
         manifests.append((session, digest, hashlib.sha256(raw).hexdigest(), signature, lineage))
-    paths = {dataset: _partitions(root, dataset) for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET)}
+    paths = {dataset: _partitions(root, dataset) for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET, STATUS_CAPTURE_DATASET)}
     # _partitions constructs paths beneath root. Avoid Path.relative_to's
     # repeated parent walks over the ~8,000 auxiliary partitions on hosted.
     prefix = str(root).rstrip("/") + "/"
-    signature = {"sessions": list(window), "day_manifests": manifests,
+    signature = {"today": date.today().isoformat(), "sessions": list(window), "day_manifests": manifests,
                  "datasets": {d: [(str(p).removeprefix(prefix), _file_signature(p)) for p in ps]
                               for d, ps in paths.items()}}
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -181,7 +182,7 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str]) -> dict[
 
         captures = _read_captures_from_daily_bars(root, [s for s in window if s in stored])
         known, unknown = _suspension_captures(paths[SUSPENSION_DATASET], window, captures)
-        result = attest_survivorship(window, captures, known, _read_closed_days(paths[HOLIDAY_DATASET]),
+        result = attest_survivorship(window, captures, known, _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET]),
                                      suspension_unknown=unknown)
         omitted = sorted(stored - set(window))
         if omitted:

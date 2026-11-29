@@ -26,6 +26,27 @@ BACKFILL_SOURCES = frozenset(
 )
 TWO_YEARS_DAYS = 731
 MONTHLY_SOURCE = "collector-tw-twse-taiex-history"
+STATUS_SOURCES = {"collector-tw-twse-price-history": "TWSE", "collector-tw-tpex-price-history": "TPEx"}
+
+
+def recollection_dates(inventory: dict[str, Any], source_id: str) -> list[str]:
+    """Plan from a read-only hosted inventory, including every unexplained weekday.
+
+    ``closed_days`` contains ONLY both-venue schedule evidence; never the
+    collector's built-in holiday guesses. No fetch or writer during planning.
+    """
+    venue = STATUS_SOURCES[source_id]
+    sessions = inventory["sessions"]
+    if not isinstance(sessions, list) or not 1 <= len(sessions) <= 800 or sessions != sorted(set(sessions)):
+        raise ValueError("inventory sessions must be sorted unique, 1..800")
+    first, last = (date.fromisoformat(sessions[i]) for i in (0, -1))
+    if (last - first).days > 1600 or last >= datetime.now(timezone(timedelta(hours=8))).date():
+        raise ValueError("recollection requires a past window of at most 1600 days")
+    known = set(inventory["status_known"][venue])
+    closed = set(inventory["closed_days"])
+    if not known <= set(sessions) or closed & set(sessions):
+        raise ValueError("inventory status-known/closed dates contradict sessions")
+    return trading_dates(first.isoformat(), last.isoformat(), holidays=known | closed)
 
 
 def resolve_months(start_month: str, end_month: str) -> list[str]:
@@ -174,13 +195,16 @@ def run_backfill(
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], datetime] | None = None,
     ledger_path: Path | str | None = None,
+    status_only: bool = False,
 ) -> BackfillResult:
     """Fetch each date once (one request, one bundle), oldest first, resuming from the ledger."""
     if source_id not in BACKFILL_SOURCES:
         raise ValueError(f"{source_id!r} does not support backfill; use one of {sorted(BACKFILL_SOURCES)}")
+    if status_only and source_id not in STATUS_SOURCES:
+        raise ValueError("status recollection requires a TWSE/TPEx all-market price source")
     policy = runner.config.get_source(source_id)
-    interval = float(policy.min_interval_seconds)
-    ledger = BackfillLedger(ledger_path or runner.root_dir / "state" / "backfill" / f"{source_id}.json")
+    interval = max(5.0, float(policy.min_interval_seconds)) if status_only else float(policy.min_interval_seconds)
+    ledger = BackfillLedger(ledger_path or runner.root_dir / "state" / ("status-recollect" if status_only else "backfill") / f"{source_id}.json")
     if source_id == MONTHLY_SOURCE:
         dates = sorted(set(d[:7] for d in dates))
         for month in dates:
@@ -191,15 +215,15 @@ def run_backfill(
         if ledger.is_done(trade_date):
             result.skipped_already_done.append(trade_date)
             continue
-        if requested_any and interval > 0:
+        if (requested_any or status_only) and interval > 0:
             sleep_fn(interval)  # one connection, >= min_interval between requests across per-date runs
         requested_any = True
-        run_id = f"backfill-{trade_date}"
+        run_id = f"{'status-recollect' if status_only else 'backfill'}-{trade_date}"
         stamp = now_fn() if now_fn else None
         try:
             outcome = runner.run_source(
                 source_id, run_id=run_id, started_at=stamp, finished_at=stamp,
-                collect_kwargs={"dates": [trade_date]},
+                collect_kwargs={"dates": [trade_date], **({"status_only": True, "symbols_filter": None} if status_only else {})},
             )
         except (SourcePausedError, FetchAccessBlockedError, FetchBackendUnavailableError) as exc:
             result.stopped_reason, result.stopped_at = f"{type(exc).__name__}: {exc}", trade_date

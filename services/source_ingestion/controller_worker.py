@@ -1761,7 +1761,7 @@ def limit_collector_pull_batch(actual: Mapping[str, Any], selected: Sequence[str
             continuing = _collector_continuation_pending(item, freshness) and not last_attempt_failed
             if (collector.get("dataset") == "tw_price_daily"
                     and not last_attempt_failed
-                    and (freshness.get("is_due") is True
+                    and ((freshness.get("is_due") is True and observed.get("newest_session_pending") is not False)
                          or (continuing and observed.get("newest_session_pending") is not False))):
                 newest_pending.add(cid)
                 if continuing and observed.get("newest_session_pending") is True:

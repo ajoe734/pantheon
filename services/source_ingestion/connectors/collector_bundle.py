@@ -1242,6 +1242,7 @@ class CollectorBundleAdapter:
             e for e in entries
             if isinstance(e, dict) and str(e.get("source_id") or "") == self.source_id
             and str(e.get("status") or "complete") == "complete"
+            and not str(e.get("run_id") or "").startswith("status-recollect-")
         ]
         if not mine:
             return None
@@ -1936,10 +1937,11 @@ class CollectorBundleAdapter:
 
     def _calendar_lists_session(self, trade_day: str) -> bool:
         """The governed holiday calendar covers the year and does not close ``trade_day`` on both venues."""
-        from ..candidate_pool_market_feed import _partitions, _read_closed_days
+        from ..candidate_pool_market_feed import _partitions, _read_closed_days, STATUS_CAPTURE_DATASET
         from ..survivorship_attestation import HOLIDAY_DATASET
 
-        closed = _read_closed_days(_partitions(self._raw_root(), HOLIDAY_DATASET))
+        closed = _read_closed_days(_partitions(self._raw_root(), HOLIDAY_DATASET),
+                                   _partitions(self._raw_root(), STATUS_CAPTURE_DATASET))
         year = trade_day[:4]
         return trade_day not in closed and any(d.startswith(year) for d in closed)
 
@@ -2169,6 +2171,9 @@ class CollectorBundleAdapter:
             if market_row.get("dataset") in REGIME_INDEX_BREADTH_DATASETS:
                 market_row = self._regime_market_row(item_id, market_row, metadata)
                 metadata["dataset"] = market_row["dataset"]
+            if str(row.get("dataset") or "") == "tw_market_status_capture" or bundle.run_id.startswith("status-recollect-"):
+                market_row = self._status_capture_row(row, manifest_item)
+                metadata["dataset"] = "tw_market_status_capture"
             if market_row:
                 metadata.setdefault("normalized_row", market_row)
             if self.dataset in PRIORITY_LATEST_DATASETS:
@@ -2197,6 +2202,42 @@ class CollectorBundleAdapter:
             trace_id=trace_id,
         )
         return validate_external_source_record(record, connector=self.connector(), force=True)
+
+    def _status_capture_row(self, row: Mapping[str, Any], manifest_item: Mapping[str, Any]) -> dict[str, Any]:
+        from urllib.parse import parse_qs, urlparse
+
+        sources = {"collector-tw-twse-price-history": ("TWSE", "www.twse.com.tw", "/rwd/zh/afterTrading/MI_INDEX", "MI_INDEX"),
+                   "collector-tw-tpex-price-history": ("TPEx", "www.tpex.org.tw", "/www/zh-tw/afterTrading/dailyQuotes", "dailyQuotes")}
+        if self.source_id not in sources or self.dataset != "tw_price_daily":
+            raise SourceEvidenceError("status capture requires the governed all-market connector")
+        venue, host, path, upstream = sources[self.source_id]
+        url = urlparse(str(row.get("url") or ""))
+        query = parse_qs(url.query, keep_blank_values=True)
+        day = str(row.get("trade_date") or "")
+        expected_date = day.replace("-", "") if venue == "TWSE" else day.replace("-", "/")
+        valid_url = (url.scheme == "https" and url.netloc == host and url.path == path
+                     and query.get("date") == [expected_date]
+                     and not any(query.get(k) for k in ("stockNo", "stkNo", "code"))
+                     and not any(query.get("id") or [])
+                     and (venue != "TWSE" or query.get("type") in (["ALLBUT0999"], ["ALL"])))
+        symbols = row.get("non_traded")
+        count = row.get("row_count")
+        known, empty = row.get("status_known"), row.get("no_data")
+        if not (row.get("schema_version") == "tw_market_status_capture.v1"
+                and row.get("dataset") == "tw_market_status_capture"
+                and row.get("venue") == venue and row.get("upstream_endpoint") == upstream
+                and valid_url and date.fromisoformat(day).isoformat() == day
+                and row.get("response_sha256") == manifest_item.get("content_sha256")
+                and manifest_item.get("http_status") == 200
+                and isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 60000
+                and isinstance(symbols, list) and len(symbols) <= count
+                and all(isinstance(s, str) and re.fullmatch(r"[0-9A-Za-z]{4,6}", s) for s in symbols)
+                and len(symbols) == len(set(symbols))
+                and ((known is True and empty is False and count > 0)
+                     or (known is False and empty is True and count == 0))):
+            raise SourceEvidenceError("invalid dated all-market status capture")
+        return {k: row[k] for k in ("dataset", "schema_version", "trade_date", "date", "venue", "exchange",
+                                   "upstream_endpoint", "response_sha256", "status_known", "no_data", "row_count", "non_traded")}
 
     @staticmethod
     def _survivorship_evidence_row(item_id: str, row: Mapping[str, Any], metadata: Mapping[str, Any]) -> dict[str, Any]:
