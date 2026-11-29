@@ -119,8 +119,11 @@ def _window_evidence(root: Path, window: Sequence[str], *, manifest_contents: bo
             raise ValueError(f"day manifest has no content_digest for {session}")
         manifests.append((session, digest, hashlib.sha256(raw).hexdigest(), signature, lineage))
     paths = {dataset: _partitions(root, dataset) for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET)}
+    # _partitions constructs paths beneath root. Avoid Path.relative_to's
+    # repeated parent walks over the ~8,000 auxiliary partitions on hosted.
+    prefix = str(root).rstrip("/") + "/"
     signature = {"sessions": list(window), "day_manifests": manifests,
-                 "datasets": {d: [(p.relative_to(root).as_posix(), _file_signature(p)) for p in ps]
+                 "datasets": {d: [(str(p).removeprefix(prefix), _file_signature(p)) for p in ps]
                               for d, ps in paths.items()}}
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return digest, stored, paths
