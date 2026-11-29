@@ -6101,8 +6101,8 @@ def order_reviewers_cross_family_first(
 ) -> list[str]:
     """Stable-partition reviewers: other model families before the owner's own.
 
-    Same-family reviewers stay available as a last resort so a task is never
-    stranded, but only after every other-family reviewer has been tried.
+    Same-family reviewers remain last in the search; the planner separately
+    requires terminal unavailability of every other family's configured lanes.
     """
 
     owner_family = agent_family(candidate_owner)
@@ -6134,8 +6134,8 @@ def plan_task_assignment_pair(
 
     The search considers a candidate owner together with its reviewer options;
     it never rejects an otherwise viable owner merely because that agent is the
-    incumbent reviewer. This is deliberately identity-only independence: it
-    does not merge account/quota groups or prohibit Codex/Codex2 mutual review.
+    incumbent reviewer. Same-family review requires durable terminal evidence,
+    without merging distinct agent identities or account/quota groups.
     """
 
     owner = canonical_agent_name(config, str(task.get("owner") or ""))
@@ -6229,6 +6229,12 @@ def plan_task_assignment_pair(
             ):
                 continue
             seen_reviewers.add(reviewer_key)
+            if (
+                agent_family(candidate_owner) is not None
+                and agent_family(candidate_owner) == agent_family(candidate_reviewer)
+                and not other_review_families_terminal(config, state, candidate_owner)
+            ):
+                continue
             incumbent_reviewer = reviewer_key == reviewer.casefold()
             reviewer_state = (
                 None
@@ -10342,15 +10348,16 @@ def _review_exception_capacity_evidence(
     owner: str,
     reviewer: str,
     task: dict[str, Any] | None = None,
+    *,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Per-family concrete reason for a same-family reviewer pick.
 
     Only computed when owner and reviewer share a family; best effort and
     bounded (one health lookup per configured agent, once per reassignment).
-    Every other family gets a concrete reason: the first agent's terminal
-    unavailability, "cannot_take_task" when a task-level gate refused it, or
-    "available:<agent>" when an agent could take the task but the pair was
-    pinned (e.g. incumbent-only recovery).
+    Every other family gets concrete diagnostic reasons. Assignment admission
+    separately requires terminal reasons, so cannot_take_task and available
+    remain diagnostic values rather than grounds for a same-family exception.
     """
 
     owner_family = agent_family(owner)
@@ -10359,7 +10366,8 @@ def _review_exception_capacity_evidence(
     try:
         # Lock-free snapshot: the caller holds the task_state lock, and taking
         # runtime_admission (lower rank) here would violate the lock order.
-        state = load_runtime_state_snapshot(config)
+        if state is None:
+            state = load_runtime_state_snapshot(config)
     except Exception as exc:  # noqa: BLE001 - evidence is advisory, never blocks assignment
         error_class = type(exc).__name__
         print(
@@ -10396,6 +10404,39 @@ def _review_exception_capacity_evidence(
     for family in set(AGENT_FAMILIES.values()) - {owner_family}:
         evidence.setdefault(family, "no_agent_configured")
     return evidence
+
+
+def other_review_families_terminal(
+    config: dict[str, Any],
+    state: dict[str, Any] | None,
+    owner: str,
+) -> bool:
+    """Busy, retryable, stale or unreadable lanes must wait for a later cycle.
+
+    Inspect every configured other-family lane, including lanes outside the
+    current fallback list. Zero-capacity or absent delivery configuration has
+    no review capacity; otherwise only durable quota/auth exhaustion qualifies.
+    Never decide from truncated exception prose or agent_can_take_task(False).
+    """
+
+    try:
+        if state is None:
+            state = load_runtime_state_snapshot(config)
+        owner_family = agent_family(owner)
+        for agent_id in config.get("agents", {}) or {}:
+            family = agent_family(agent_id)
+            if family is None or family == owner_family:
+                continue
+            reason = assignment_terminal_unavailability(config, state, agent_id)
+            if reason not in {
+                "configured_zero_capacity", "configured_no_delivery_endpoint"
+            } and not (
+                reason and reason.startswith(("terminal_quota:", "terminal_auth:"))
+            ):
+                return False
+    except Exception:  # noqa: BLE001 - unknown capacity cannot justify an exception
+        return False
+    return True
 
 
 def _persist_task_reassignment_locked(
@@ -10471,6 +10512,31 @@ def _persist_task_reassignment_locked(
         # cannot silently weaken an explicit human review gate. An intentional
         # operator reassignment remains available through governed ai-status.
         return False
+    exception = None
+    if (
+        agent_family(new_owner) is not None
+        and agent_family(new_owner) == agent_family(new_reviewer)
+    ):
+        # Recheck the live snapshot at the canonical mutation boundary. The
+        # planner's snapshot may have aged, or a caller may have pinned a pair.
+        # This read is lock-free: task_state must not acquire runtime_admission.
+        try:
+            review_state = load_runtime_state_snapshot(config)
+        except Exception:  # noqa: BLE001
+            return False
+        if not other_review_families_terminal(config, review_state, new_owner):
+            return False
+        exception = build_review_independence_exception(
+            owner=new_owner,
+            reviewer=new_reviewer,
+            capacity_evidence=_review_exception_capacity_evidence(
+                config, new_owner, new_reviewer, task, state=review_state
+            ),
+        )
+        reasons = "; ".join(
+            f"{entry['family']}={entry['reason']}" for entry in exception["considered"]
+        )
+        message = f"{message} review_independence_exception: {reasons}"
     try:
         assignment = rewrite_task_machine.assignment_transition(
             old_owner,
@@ -10569,12 +10635,8 @@ def _persist_task_reassignment_locked(
         old_generation=old_generation,
         new_generation=old_generation + 1,
     )
-    attach_review_independence_exception(
-        event,
-        _review_exception_capacity_evidence(
-            config, assignment.new_owner, assignment.new_reviewer, task
-        ),
-    )
+    if exception is not None:
+        event["review_independence_exception"] = exception
     if recovery_receipt is not None:
         event["recovery_receipt_id"] = recovery_receipt["receipt_id"]
         event["worker_recovery_receipt"] = deepcopy(recovery_receipt)
