@@ -3,7 +3,7 @@
   "task_id": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
   "owner": "Codex",
   "reviewer": "Codex2",
-  "updated_at": "2026-11-29T12:02:44.516164+00:00",
+  "updated_at": "2026-11-29T12:11:24.428316+00:00",
   "claims": {
     "source_ready_for_independent_review": true,
     "merged": false,
@@ -47,100 +47,26 @@
         "includes_suspended": false,
         "delisted": {
           "sessions_covered": 498,
-          "reasons": [
-            "6 weekday(s) inside the window have no stored session (2025-01-23..): cannot be accounted for without the official TWSE/TPEx holiday schedule (https://www.twse.com.tw/zh/holidaySchedule/holidaySchedule) to account for weekdays without a session"
-          ],
-          "gaps": {
-            "weekday without stored session": {
-              "count": 6,
-              "first": "2025-01-23",
-              "last": "2026-10-23"
-            }
+          "weekday_gaps": {
+            "count": 6,
+            "first": "2025-01-23",
+            "last": "2026-10-23"
           }
         },
         "suspended": {
           "sessions_covered": 9,
-          "reasons": [
-            "489 session(s) lack a suspension capture for a venue",
-            "suspension evidence is only attested for a window without price-capture gaps"
-          ],
-          "missing_dataset": null,
-          "gaps": {
-            "TWSE all-market page was stored without its no-close rows (pre-intake format); TPEx all-market page was stored without its no-close rows (pre-intake format)": {
-              "count": 489,
-              "first": "2024-11-11",
-              "last": "2026-11-16"
-            }
-          }
+          "pre_intake_sessions": {
+            "count": 489,
+            "first": "2024-11-11",
+            "last": "2026-11-16"
+          },
+          "qualification": "Both venues lack no-close rows on these sessions; suspension attestation also requires no price-capture gaps."
         },
         "capture_status_by_venue": {
           "TPEx:status_known": 9,
           "TPEx:status_unknown": 489,
           "TWSE:status_known": 9,
           "TWSE:status_unknown": 489
-        },
-        "capture_sessions_in_window_by_venue": {
-          "TWSE": 498,
-          "TPEx": 498
-        },
-        "status_known_in_window_by_venue": {
-          "TWSE": 9,
-          "TPEx": 9
-        },
-        "suspension_fetch_windows": {
-          "TPEx": [
-            [
-              "2024-01-01",
-              "2024-12-31"
-            ],
-            [
-              "2025-01-01",
-              "2025-12-31"
-            ],
-            [
-              "2026-01-01",
-              "2026-12-31"
-            ],
-            [
-              "2024-01-01",
-              "2024-12-31"
-            ],
-            [
-              "2025-01-01",
-              "2025-12-31"
-            ],
-            [
-              "2026-01-01",
-              "2026-12-31"
-            ]
-          ],
-          "TWSE": [
-            [
-              "2024-01-01",
-              "2026-11-17"
-            ],
-            [
-              "2024-01-01",
-              "2026-11-18"
-            ],
-            [
-              "2024-01-01",
-              "2026-11-19"
-            ],
-            "...",
-            [
-              "2024-01-01",
-              "2026-11-25"
-            ],
-            [
-              "2024-01-01",
-              "2026-11-26"
-            ],
-            [
-              "2024-01-01",
-              "2026-11-27"
-            ]
-          ]
         },
         "suspension_window_count": {
           "TPEx": 3,
@@ -173,111 +99,36 @@
       "method": "Direct SSH to current documented dev VM; ephemeral docker run --rm -i --network none --cpus 1 --memory 256m with pantheon_source-ingest-data read-only. Read only existing holiday partitions; no exchange requests.",
       "image_id": "sha256:4e705146465a16ce81a17724cad7876e91c8382d5851cbb8f1823c8c0a7c2180",
       "response_sha256": "a7660c49cc63bdd43c678f1fd6baf79577d434dc67e7f6fec3db37aff380ebbe",
-      "rows": [
-        {
-          "venue": "TWSE",
-          "endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20250101&response=json",
-          "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20250101&response=json",
+      "interpretation": "TPEx has no row on 2025-01-23 or 2026-02-12; 2025-01-24 and 2026-02-13 explicitly name the bond market last trading day and are open_session_marker. TWSE explicitly records no trading/settlement only on all four. No official TPEx statement of no trading was observed; parser unchanged.",
+      "stored_rows_summary": {
+        "TWSE": {
+          "dates": [
+            "2025-01-23",
+            "2025-01-24",
+            "2026-02-12",
+            "2026-02-13"
+          ],
           "closed": true,
-          "dataset": "tw_trading_holidays",
-          "date": "2025-01-23",
-          "exchange": "TWSE",
-          "holiday_name": "市場無交易，僅辦理結算交割作業",
-          "is_closed": true,
-          "market": "TW",
-          "market_status": "closed",
-          "official_publication_ref": "https://www.twse.com.tw/zh/trading/holiday.html",
-          "source_dataset": "holidaySchedule",
-          "trade_date": "2025-01-23",
-          "year": 2025
+          "holiday_name": "市場無交易，僅辦理結算交割作業"
         },
-        {
-          "venue": "TWSE",
-          "endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20250101&response=json",
-          "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20250101&response=json",
-          "closed": true,
-          "dataset": "tw_trading_holidays",
-          "date": "2025-01-24",
-          "exchange": "TWSE",
-          "holiday_name": "市場無交易，僅辦理結算交割作業",
-          "is_closed": true,
-          "market": "TW",
-          "market_status": "closed",
-          "official_publication_ref": "https://www.twse.com.tw/zh/trading/holiday.html",
-          "source_dataset": "holidaySchedule",
-          "trade_date": "2025-01-24",
-          "year": 2025
-        },
-        {
-          "venue": "TPEx",
-          "endpoint": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2025&response=json",
-          "api_endpoint": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2025&response=json",
+        "TPEx": {
+          "absent_dates": [
+            "2025-01-23",
+            "2026-02-12"
+          ],
+          "open_marker_dates": [
+            "2025-01-24",
+            "2026-02-13"
+          ],
           "closed": false,
-          "dataset": "tw_trading_holidays",
-          "date": "2025-01-24",
-          "exchange": "TPEX",
-          "holiday_name": "農曆春節前債券處所議價最後交易日",
-          "is_closed": false,
-          "market": "TW",
-          "market_status": "open_session_marker",
-          "official_publication_ref": "https://www.tpex.org.tw/zh-tw/announce/market/holiday.html",
-          "source_dataset": "tradingDate",
-          "trade_date": "2025-01-24",
-          "year": 2025
+          "holiday_name": "農曆春節前債券處所議價最後交易日"
         },
-        {
-          "venue": "TWSE",
-          "endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json",
-          "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json",
-          "closed": true,
-          "dataset": "tw_trading_holidays",
-          "date": "2026-02-12",
-          "exchange": "TWSE",
-          "holiday_name": "市場無交易，僅辦理結算交割作業",
-          "is_closed": true,
-          "market": "TW",
-          "market_status": "closed",
-          "official_publication_ref": "https://www.twse.com.tw/zh/trading/holiday.html",
-          "source_dataset": "holidaySchedule",
-          "trade_date": "2026-02-12",
-          "year": 2026
+        "official_endpoint_templates": {
+          "TWSE": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=YYYY0101&response=json",
+          "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=YYYY&response=json"
         },
-        {
-          "venue": "TPEx",
-          "endpoint": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2026&response=json",
-          "api_endpoint": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2026&response=json",
-          "closed": false,
-          "dataset": "tw_trading_holidays",
-          "date": "2026-02-13",
-          "exchange": "TPEX",
-          "holiday_name": "農曆春節前債券處所議價最後交易日",
-          "is_closed": false,
-          "market": "TW",
-          "market_status": "open_session_marker",
-          "official_publication_ref": "https://www.tpex.org.tw/zh-tw/announce/market/holiday.html",
-          "source_dataset": "tradingDate",
-          "trade_date": "2026-02-13",
-          "year": 2026
-        },
-        {
-          "venue": "TWSE",
-          "endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json",
-          "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json",
-          "closed": true,
-          "dataset": "tw_trading_holidays",
-          "date": "2026-02-13",
-          "exchange": "TWSE",
-          "holiday_name": "市場無交易，僅辦理結算交割作業",
-          "is_closed": true,
-          "market": "TW",
-          "market_status": "closed",
-          "official_publication_ref": "https://www.twse.com.tw/zh/trading/holiday.html",
-          "source_dataset": "holidaySchedule",
-          "trade_date": "2026-02-13",
-          "year": 2026
-        }
-      ],
-      "interpretation": "TPEx has no row on 2025-01-23 or 2026-02-12; 2025-01-24 and 2026-02-13 explicitly name the bond market last trading day and are open_session_marker. TWSE explicitly records no trading/settlement only on all four. No official TPEx statement of no trading was observed; parser unchanged."
+        "detail_reference": "prior_detail_reference: reproduction.holiday_readback.rows"
+      }
     },
     "fresh_read_only_inventory": {
       "method": "Same isolated current source image, no network, 1 CPU, 256 MiB, read-only source volume. Directory names plus lineage status_known facts and existing holiday rows only; no price file body or exchange request.",
@@ -290,28 +141,16 @@
         "weekday_count": 535,
         "closed_weekdays": 31,
         "known": {
-          "TWSE": [
-            "2026-11-17",
-            "2026-11-18",
-            "2026-11-19",
-            "2026-11-20",
-            "2026-11-23",
-            "2026-11-24",
-            "2026-11-25",
-            "2026-11-26",
-            "2026-11-27"
-          ],
-          "TPEx": [
-            "2026-11-17",
-            "2026-11-18",
-            "2026-11-19",
-            "2026-11-20",
-            "2026-11-23",
-            "2026-11-24",
-            "2026-11-25",
-            "2026-11-26",
-            "2026-11-27"
-          ]
+          "TWSE": {
+            "count": 9,
+            "first": "2026-11-17",
+            "last": "2026-11-27"
+          },
+          "TPEx": {
+            "count": 9,
+            "first": "2026-11-17",
+            "last": "2026-11-27"
+          }
         },
         "requests": {
           "TWSE": 495,
@@ -401,26 +240,7 @@
     {
       "command": "python3 scripts/check_storage_manifest.py --output /tmp/recollection-storage-check.json",
       "exit_code": 0,
-      "result": {
-        "bound_status": {
-          "bounded": 28,
-          "unbounded": 19,
-          "unreviewed": 335
-        },
-        "discovered": {
-          "compose_path": 83,
-          "jsonl": 89,
-          "schema_table": 62,
-          "sqlite": 14,
-          "sqlite_connect": 15,
-          "table": 123
-        },
-        "entries": 382,
-        "failures": [],
-        "passed": true,
-        "schema_version": "storage_manifest_check.v1",
-        "waivers": 4
-      }
+      "result": "passed=true; failures=[]; 382 entries; 4 waivers; bounded=28, unbounded=19, unreviewed=335. Detailed counts in prior_detail_reference."
     },
     {
       "command": "python3 -m compileall -q deploy/collector/collector_stack services/source_ingestion/candidate_pool_market_feed.py services/source_ingestion/survivorship_attestation.py services/source_ingestion/connectors/collector_bundle.py services/source_ingestion/controller_worker.py",
@@ -444,6 +264,11 @@
       "command": "PYTHONPATH=deploy/collector:. timeout 90 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py -q",
       "exit_code": 0,
       "result": "56 passed in 16.59s on the final evidence-only memory refinement, including exact attestation parity with 6000 codes/venue/session, cache invalidation, read-race rejection and inventory export."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 120 .venv-pantheon/bin/python -m pytest deploy/collector/tests/test_backfill.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py -k \"status or recollect or two_dated_empty or newest_price_precedes\" -q",
+      "exit_code": 0,
+      "result": "39 passed, 395 deselected in 8.53s on evidence-only review revision. Storage-manifest check and git diff --check also exit 0. Prior detail Git blob, byte count and SHA256 verified; claims, implementation, runtime bounds, negative controls, hosted hold and residuals unchanged."
     }
   ],
   "negative_control": {
@@ -491,5 +316,13 @@
       "finding": "General MarketDataStorageWriter run-file retention is already unreviewed; this task bounds only its finite historical observations.",
       "disposition": "Keep the existing unreviewed manifest entry and record this task as a scoped budget rather than claiming all generic writes are bounded."
     }
-  ]
+  ],
+  "prior_detail_reference": {
+    "git_commit": "338f12f148dffaceb50c173ea2f24edd2c8c5687",
+    "path": "docs/deployment/evidence/SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129/evidence.json",
+    "git_blob": "93a7256813956adbd5bb44a78922eeecf86ff920",
+    "bytes": 25673,
+    "sha256": "1edbf544325444ce0c6245881ae7d4f6a0b9bdeeecd49133044872204c9d97a3",
+    "scope": "Prior full measurement summaries, stored holiday rows and validation output; preserved in PR ancestry. This manifest condenses duplicated detail only."
+  }
 }
