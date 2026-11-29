@@ -2383,6 +2383,8 @@ def test_citation_hosted_probe_reads_real_stores_without_writes(tmp_path, monkey
     queue = DistillationJobQueue(queue_path)
     now = datetime.now(timezone.utc)
     # A paid accepted card and an actual done draft; claim projection reads cards.
+    assert ledger.reserve_attempt('src-1') == hypothesis_card.RESERVED
+    assert ledger.reserve_attempt('src-1', step='compile') == hypothesis_card.RESERVED
     ledger.record('src-1', 'card', 'testable; reanchored_spans=2')
     ledger.record('src-1', 'compiled', 'fingerprint')
     ledger.put_card('src-1', 'digest', _card(testability='testable'))
