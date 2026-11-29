@@ -8,12 +8,14 @@
   ],
   "incident": {
     "job": 141185699114,
-    "url": "https://github.com/ajoe734/pantheon/actions/jobs/141185699114",
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/46210679303/job/141185699114",
     "timestamp": "2026-11-29T01:53:56.6756801Z",
     "retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/141185699114/logs",
     "result": "1 failed, 28 passed, 3 warnings in 16.79s",
     "failure": "test_a_failed_owner_read_is_never_a_healthy_empty_queue[governance_review_queue] at line 384: AssertionError: assert 'ok' in ('degraded', 'unavailable')",
-    "parallel_jobs": 3
+    "parallel_jobs": 3,
+    "run": 46210679303,
+    "job_name": "Test sweep (shard 5)"
   },
   "pre_change_reproduction": {
     "base_commit": "ae9c1350338e3175873d3e0b15b13823cea34154",
@@ -57,7 +59,48 @@
       "served_hosted_shape_rows": 2592
     },
     "script": "import importlib.util\nimport json\nimport tempfile\nfrom pathlib import Path\nfrom http.server import HTTPServer\nfrom urllib.parse import urlparse\n\nsource = Path('services/control-plane/bff/tests/test_human_inbox_truth.py')\nspec = importlib.util.spec_from_file_location('inbox_truth_repro', source)\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\noriginal_closed = module._closed_port_url\noriginal_get = module._get\nlisteners = []\nobserved = {}\n\ndef take_freed_port():\n    url = original_closed()\n    # Use the same real hosted incident row shapes and HTTP handler as the suite.\n    listener = module.IncidentOwner(module._hosted_incidents())\n    listener.server.server_close()\n    listener.server = HTTPServer(('127.0.0.1', urlparse(url).port), listener.server.RequestHandlerClass)\n    import threading\n    listener._thread = threading.Thread(target=listener.server.serve_forever, daemon=True)\n    listener.__enter__()\n    listeners.append(listener)\n    observed['reused_url'] = url\n    return url\n\ndef record_get(*args, **kwargs):\n    body = original_get(*args, **kwargs)\n    observed['surfaces'] = body['meta']['surfaces']\n    observed['items'] = body['data']['items']\n    return body\n\nmodule._closed_port_url = take_freed_port\nmodule._get = record_get\ntry:\n    with tempfile.TemporaryDirectory() as temporary:\n        try:\n            module.test_a_failed_owner_read_is_never_a_healthy_empty_queue(Path(temporary), 'governance_review_queue')\n        except AssertionError:\n            observed['original_assertion_failed'] = True\n        else:\n            raise AssertionError('Original test unexpectedly passed')\n    observed['listener_paths'] = listeners[0].paths\n    observed['served_hosted_shape_rows'] = len(listeners[0].rows)\n    assert '/api/decisions' in observed['listener_paths']\n    assert observed['surfaces']['governance_review_queue']['status'] == 'ok'\n    assert observed['items'] == []\n    print(json.dumps(observed, indent=2))\nfinally:\n    for listener in listeners:\n        listener.__exit__()\n",
-    "stderr_note": "The listener can log ConnectionResetError after the original dead_http reader closes without consuming the body; HTTP 200 was received, the original assertion failed, and the driver exited 0."
+    "stderr_note": "The listener can log ConnectionResetError after the original dead_http reader closes without consuming the body; HTTP 200 was received, the original assertion failed, and the driver exited 0.",
+    "replay_script": "import importlib.util\nimport json\nimport tempfile\nimport subprocess\nfrom pathlib import Path\nfrom http.server import HTTPServer\nfrom urllib.parse import urlparse\n\nsource = Path('services/control-plane/bff/tests/test_human_inbox_truth.py')\nspec = importlib.util.spec_from_file_location('inbox_truth_repro', source)\nmodule = importlib.util.module_from_spec(spec)\nbase = 'ae9c13503'\nbase_source = subprocess.check_output(['git', 'show', base + ':' + str(source)], text=True)\nexec(compile(base_source, str(source), 'exec'), module.__dict__)\noriginal_closed = module._closed_port_url\noriginal_get = module._get\nlisteners = []\nobserved = {}\n\ndef take_freed_port():\n    url = original_closed()\n    # Use the same real hosted incident row shapes and HTTP handler as the suite.\n    listener = module.IncidentOwner(module._hosted_incidents())\n    listener.server.server_close()\n    listener.server = HTTPServer(('127.0.0.1', urlparse(url).port), listener.server.RequestHandlerClass)\n    import threading\n    listener._thread = threading.Thread(target=listener.server.serve_forever, daemon=True)\n    listener.__enter__()\n    listeners.append(listener)\n    observed['reused_url'] = url\n    return url\n\ndef record_get(*args, **kwargs):\n    body = original_get(*args, **kwargs)\n    observed['surfaces'] = body['meta']['surfaces']\n    observed['items'] = body['data']['items']\n    return body\n\nmodule._closed_port_url = take_freed_port\nmodule._get = record_get\ntry:\n    with tempfile.TemporaryDirectory() as temporary:\n        try:\n            module.test_a_failed_owner_read_is_never_a_healthy_empty_queue(Path(temporary), 'governance_review_queue')\n        except AssertionError:\n            observed['original_assertion_failed'] = True\n        else:\n            raise AssertionError('Original test unexpectedly passed')\n    observed['listener_paths'] = listeners[0].paths\n    observed['served_hosted_shape_rows'] = len(listeners[0].rows)\n    assert '/api/decisions' in observed['listener_paths']\n    assert observed['surfaces']['governance_review_queue']['status'] == 'ok'\n    assert observed['items'] == []\n    print(json.dumps(observed, indent=2))\nfinally:\n    for listener in listeners:\n        listener.__exit__()\n",
+    "replay_instructions": "Write replay_script to /tmp/ci-inbox-port-repro.py and run the recorded command from this worktree. It loads the unchanged test source using git show ae9c13503:<test-path>, so replay does not alter source or require checkout.",
+    "replay_after_fix": {
+      "exit_code": 0,
+      "observed": {
+        "reused_url": "http://127.0.0.1:37031",
+        "surfaces": {
+          "approval_queue": {
+            "status": "ok",
+            "source": "service",
+            "snapshot_at": "2026-11-29T02:42:54Z"
+          },
+          "governance_review_queue": {
+            "status": "ok",
+            "source": "read_store",
+            "snapshot_at": "2026-11-29T02:42:54Z"
+          },
+          "incidents": {
+            "status": "ok",
+            "source": "read_store",
+            "snapshot_at": "2026-11-29T02:42:54Z"
+          },
+          "persona_readiness": {
+            "status": "ok",
+            "source": "bff_composed",
+            "snapshot_at": "2026-11-29T02:42:54Z"
+          },
+          "human_inbox": {
+            "status": "ok",
+            "source": "bff_composed",
+            "snapshot_at": "2026-11-29T02:42:54Z"
+          }
+        },
+        "items": [],
+        "original_assertion_failed": true,
+        "listener_paths": [
+          "/api/decisions"
+        ],
+        "served_hosted_shape_rows": 2592
+      }
+    }
   },
   "fix": {
     "mechanism": "Function-scoped yield fixture binds a loopback TCP socket without listen or SO_REUSEADDR, holding it through each entire test and closing it via context exit including failed tests.",
@@ -76,9 +119,210 @@
       "persona_readiness"
     ]
   },
-  "validation": [],
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped distribution provisioned; imports verified from foreign cwd without PYTHONPATH."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_human_inbox_truth.py",
+      "exit_code": 0,
+      "result": "30 passed, 3 warnings in 18.77s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 /tmp/ci-inbox-regression-control.py",
+      "exit_code": 0,
+      "result": "Negative control detected old bind-and-close behavior: Failed DID NOT RAISE OSError; current fixture passes regression and releases reservation on teardown.",
+      "script": "import importlib.util\nimport socket\nfrom urllib.parse import urlparse\nimport pytest\n\nspec = importlib.util.spec_from_file_location(\"inbox_regression_control\", \"services/control-plane/bff/tests/test_human_inbox_truth.py\")\nm = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nwith socket.socket() as released:\n    released.bind((\"127.0.0.1\", 0))\n    old_url = f\"http://127.0.0.1:{released.getsockname()[1]}\"\ntry:\n    m.test_closed_port_still_refuses_connections_after_another_owner_starts(old_url)\nexcept (AssertionError, pytest.fail.Exception) as exc:\n    print(\"Negative control detected old bind-and-close behavior:\", type(exc).__name__, str(exc))\nelse:\n    raise AssertionError(\"Regression accepted released port\")\nfixture = m.closed_port_url.__wrapped__()\nurl = next(fixture)\naddress = (\"127.0.0.1\", urlparse(url).port)\nm.test_closed_port_still_refuses_connections_after_another_owner_starts(url)\nfixture.close()\nwith socket.socket() as reusable:\n    reusable.bind(address)\nprint(\"Current fixture passes regression and releases reservation on teardown\")\n"
+    },
+    {
+      "command": "Compare existing test function names and every ast.Assert with git show ae9c13503:<test-path>; verify fixture consumers and absence of old helper",
+      "exit_code": 0,
+      "result": "All 25 existing test functions and assertion ASTs unchanged; one regression added; six existing consumer functions migrated, covering all seven original callsites."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  ],
   "stress_validation": {
-    "status": "pending"
+    "status": "passed",
+    "driver_command": ".venv-pantheon/bin/python3 /tmp/ci-inbox-port-stress.py",
+    "exit_code": 0,
+    "description": "Twenty consecutive whole-file invocations dispatched through ThreadPoolExecutor(max_workers=3), matching the CI per-file subprocess topology and pytest arguments; two CPU-heavy PBKDF2 processes run concurrently throughout and both exit normally after stop Event. Every pytest subprocess output and terminal status collected before success; 60s timeout per invocation; no retries or discarded failures.",
+    "test_cases_passed": 600,
+    "script": "import hashlib\nimport json\nimport multiprocessing\nimport os\nimport subprocess\nimport sys\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\nfrom pathlib import Path\n\nROOT = Path.cwd()\nTARGET = 'services/control-plane/bff/tests/test_human_inbox_truth.py'\nCOMMAND = [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-rfE', '--tb=short', TARGET]\n\ndef cpu_load(stop, results):\n    started = time.process_time()\n    deadline = time.monotonic() + 240\n    rounds = 0\n    while not stop.is_set() and time.monotonic() < deadline:\n        hashlib.pbkdf2_hmac('sha256', b'inbox-port-load', b'local-only', 10000)\n        rounds += 1\n    results.put({'pid': os.getpid(), 'cpu_seconds': round(time.process_time() - started, 3), 'rounds': rounds})\n\ndef run_one(index):\n    env = dict(os.environ)\n    env['PYTHONPATH'] = os.pathsep.join(filter(None, ['.orchestrator', env.get('PYTHONPATH', '')]))\n    start = time.monotonic()\n    try:\n        result = subprocess.run(COMMAND, cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)\n        record = {'run': index, 'exit_code': result.returncode, 'seconds': round(time.monotonic() - start, 2), 'stdout': result.stdout, 'stderr': result.stderr}\n    except subprocess.TimeoutExpired as exc:\n        record = {'run': index, 'exit_code': 'timeout', 'seconds': round(time.monotonic() - start, 2), 'stdout': str(exc.stdout), 'stderr': str(exc.stderr)}\n    summary = record['stdout'].strip().splitlines()[-1] if record['stdout'] else ''\n    record['summary'] = summary\n    print(json.dumps({key: record[key] for key in ('run', 'exit_code', 'seconds', 'summary')}), flush=True)\n    return record\n\nif __name__ == '__main__':\n    stop = multiprocessing.Event()\n    cpu_results = multiprocessing.Queue()\n    workers = [multiprocessing.Process(target=cpu_load, args=(stop, cpu_results)) for _ in range(2)]\n    started = time.monotonic()\n    for worker in workers:\n        worker.start()\n    try:\n        with ThreadPoolExecutor(max_workers=3) as executor:\n            records = list(executor.map(run_one, range(1, 21)))\n    finally:\n        stop.set()\n        for worker in workers:\n            worker.join(timeout=10)\n            if worker.is_alive():\n                worker.terminate()\n                worker.join(timeout=5)\n        workloads = [cpu_results.get(timeout=5) for _ in workers]\n        for workload, worker in zip(sorted(workloads, key=lambda x: x['pid']), sorted(workers, key=lambda x: x.pid)):\n            workload['exit_code'] = worker.exitcode\n    report = {'jobs': 3, 'invocations': len(records), 'command': COMMAND, 'wall_seconds': round(time.monotonic() - started, 2), 'cpu_workloads': workloads, 'runs': records}\n    Path('/tmp/ci-inbox-port-stress-results.json').write_text(json.dumps(report, indent=2) + '\\n')\n    assert len(records) == 20 and all(r['exit_code'] == 0 and '30 passed' in r['summary'] for r in records)\n    assert all(w['exit_code'] == 0 and w['rounds'] > 0 for w in workloads)\n    print(json.dumps({'result': '20/20 passed', 'wall_seconds': report['wall_seconds'], 'cpu_workloads': workloads}), flush=True)\n",
+    "jobs": 3,
+    "invocations": 20,
+    "command": [
+      "/tmp/pantheon-worker-worktrees/pantheon/ci-inbox-truth-closed-port-reuse-20261129/.venv-pantheon/bin/python3",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "-rfE",
+      "--tb=short",
+      "services/control-plane/bff/tests/test_human_inbox_truth.py"
+    ],
+    "wall_seconds": 162.95,
+    "cpu_workloads": [
+      {
+        "pid": 749,
+        "cpu_seconds": 162.918,
+        "rounds": 53331,
+        "exit_code": 0
+      },
+      {
+        "pid": 750,
+        "cpu_seconds": 162.902,
+        "rounds": 53426,
+        "exit_code": 0
+      }
+    ],
+    "runs": [
+      {
+        "run": 1,
+        "exit_code": 0,
+        "seconds": 22.74,
+        "summary": "30 passed, 3 warnings in 17.89s",
+        "terminal_output_sha256": "facb92af5d58850cf9bf4c1905f36aed7c95db845da18bdbea10a16341d61f69"
+      },
+      {
+        "run": 2,
+        "exit_code": 0,
+        "seconds": 22.48,
+        "summary": "30 passed, 3 warnings in 17.44s",
+        "terminal_output_sha256": "2602498705e4ee6e4c6de7d1b724e12f9f9cd9906cffb536b19f907c77f24e9c"
+      },
+      {
+        "run": 3,
+        "exit_code": 0,
+        "seconds": 23.03,
+        "summary": "30 passed, 3 warnings in 18.00s",
+        "terminal_output_sha256": "b2beb2186a879b15193df41e4bbd356b3441d3857c826451088ae80e26c0aab4"
+      },
+      {
+        "run": 4,
+        "exit_code": 0,
+        "seconds": 23.28,
+        "summary": "30 passed, 3 warnings in 18.34s",
+        "terminal_output_sha256": "53cf7c9c5cc741f305c3b507aef951f347c6341f41d21ea0266c95cc753615d0"
+      },
+      {
+        "run": 5,
+        "exit_code": 0,
+        "seconds": 23.28,
+        "summary": "30 passed, 3 warnings in 18.39s",
+        "terminal_output_sha256": "fb95d6348815dc665b068b7fbc868310461c935ab0927c02e0ce8172ea4c8a4d"
+      },
+      {
+        "run": 6,
+        "exit_code": 0,
+        "seconds": 23.97,
+        "summary": "30 passed, 3 warnings in 18.98s",
+        "terminal_output_sha256": "6af9def7453d66f290d4292dafbf9f50c548ce717979a6286ceb2e83b6b30a92"
+      },
+      {
+        "run": 7,
+        "exit_code": 0,
+        "seconds": 24.68,
+        "summary": "30 passed, 3 warnings in 19.43s",
+        "terminal_output_sha256": "9b4ad05cf9dbe3f46b94047f579eda1483f50042487176913bd7f458dc6fd2b7"
+      },
+      {
+        "run": 8,
+        "exit_code": 0,
+        "seconds": 24.58,
+        "summary": "30 passed, 3 warnings in 19.49s",
+        "terminal_output_sha256": "bffbb0d520688723d6e0ca13927d3cbb6cf29c28c64ae8d83d3329f40a85027e"
+      },
+      {
+        "run": 9,
+        "exit_code": 0,
+        "seconds": 23.33,
+        "summary": "30 passed, 3 warnings in 18.42s",
+        "terminal_output_sha256": "ff5de6ea972282c1201aad95edeaa5bbdf7bb5661b676e8bf922b5795269ef38"
+      },
+      {
+        "run": 10,
+        "exit_code": 0,
+        "seconds": 22.87,
+        "summary": "30 passed, 3 warnings in 17.99s",
+        "terminal_output_sha256": "63db7c86c35842113943c549c66b0bb56cbf66176d68dbf8d7d709764f67a98f"
+      },
+      {
+        "run": 11,
+        "exit_code": 0,
+        "seconds": 22.44,
+        "summary": "30 passed, 3 warnings in 17.49s",
+        "terminal_output_sha256": "e7b1843f9bd6e8c557d2235e88af5db108b5a5afda74471721e36b20178a0597"
+      },
+      {
+        "run": 12,
+        "exit_code": 0,
+        "seconds": 22.42,
+        "summary": "30 passed, 3 warnings in 17.47s",
+        "terminal_output_sha256": "20e27727fa887921859cbb5b2b6c06b2de20faae237253bb05aefb37da7ce1b7"
+      },
+      {
+        "run": 13,
+        "exit_code": 0,
+        "seconds": 24.46,
+        "summary": "30 passed, 3 warnings in 19.12s",
+        "terminal_output_sha256": "ab5fda612ed423b6f2b43abab770a7d1984cea0bc41f1404c2eed5c4b303a994"
+      },
+      {
+        "run": 14,
+        "exit_code": 0,
+        "seconds": 23.13,
+        "summary": "30 passed, 3 warnings in 17.95s",
+        "terminal_output_sha256": "dea290d34736cb22a359d1245d7ff10153efc8b4ecbd5759d83fa1200d075f4a"
+      },
+      {
+        "run": 15,
+        "exit_code": 0,
+        "seconds": 22.69,
+        "summary": "30 passed, 3 warnings in 17.55s",
+        "terminal_output_sha256": "d6e8ed594cb0d46db7287e723a2a516b8a2f80f55b4ab7e6aea72e02206a2891"
+      },
+      {
+        "run": 16,
+        "exit_code": 0,
+        "seconds": 23.03,
+        "summary": "30 passed, 3 warnings in 17.93s",
+        "terminal_output_sha256": "5187a6ee2e12b65efe8d9fa91265e9403ffebafb80e20439a151d770cc01f1b5"
+      },
+      {
+        "run": 17,
+        "exit_code": 0,
+        "seconds": 23.56,
+        "summary": "30 passed, 3 warnings in 18.55s",
+        "terminal_output_sha256": "c62363ec9904730cfffd5b99b24c8f9adf90573fab964e44d6666e7829353e8a"
+      },
+      {
+        "run": 18,
+        "exit_code": 0,
+        "seconds": 24.04,
+        "summary": "30 passed, 3 warnings in 19.02s",
+        "terminal_output_sha256": "4c1bc81b4478da21d4026fc8ba740b7bd8a72a9b203291f82f2099504c6a0f21"
+      },
+      {
+        "run": 19,
+        "exit_code": 0,
+        "seconds": 23.62,
+        "summary": "30 passed, 3 warnings in 18.45s",
+        "terminal_output_sha256": "ff953fa40fac4c7b1d6c5d6e2b86f2c52e0340d1c7b01f4e153686d667b1db7b"
+      },
+      {
+        "run": 20,
+        "exit_code": 0,
+        "seconds": 23.22,
+        "summary": "30 passed, 3 warnings in 17.92s",
+        "terminal_output_sha256": "5f074bb1d29e1bbce2ad120aadf2c985c1330bc5921ee31fea11fdf3b6c6f42b"
+      }
+    ]
   },
   "runtime_budget": {
     "new_hosted_file_writer_job_or_workflow_input": false,
@@ -91,5 +335,15 @@
   },
   "hosted_verification": "Not performed; separate operator acceptance task owns hosted verification. No VM, SSH, or operator-key access.",
   "residual_findings": [],
-  "functional_validation": "in progress; independent review pending"
+  "functional_validation": "passed; independent review pending; source-only evidence, no hosted acceptance claim",
+  "acceptance_results": {
+    "AC1": "Deterministically reproduced original governance surface ok and AssertionError before fix; original job logs retrieved.",
+    "AC2": "All seven uses now use the reserved socket fixture; regression verifies refusal before/during/after another real HTTP owner plus exclusive bind.",
+    "AC3": "Every existing assertion AST unchanged, including all four parametrized failure cases.",
+    "AC4": "Only the declared test file and evidence manifest changed.",
+    "AC5": "Original job 141185699114 recorded; 20/20 whole-file runs at jobs=3 with two CPU-heavy processes, 600 passed test cases.",
+    "AC6": "No new hosted file/writer/job/workflow input; socket lifecycle and zero hosted growth documented.",
+    "AC7": "No existing test deleted, weakened or assertion changed; negative control detects old behavior."
+  },
+  "recorded_at": "2026-11-29T02:44:24.802878+00:00"
 }
