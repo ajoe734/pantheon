@@ -217,5 +217,10 @@
       "class": "RC2 / hosted acceptance",
       "finding": "Source review and merge cannot prove hosted cards or compiled drafts. Coordinator must retain exact switch and first <=24h proof; report all compiler refusals and never claim stage passed with no compiled draft and claim_status=ok."
     }
-  ]
+  ],
+  "base_refresh": {
+    "base": "b677b2fbe",
+    "incoming": "PR #8057 watchdog PID race test and its evidence only; merged cleanly before handoff",
+    "validation": "Citation runtime, extraction tests and probe unchanged by refresh; retain 516 + 1 terminal passing results. git diff origin/dev --check passed."
+  }
 }
