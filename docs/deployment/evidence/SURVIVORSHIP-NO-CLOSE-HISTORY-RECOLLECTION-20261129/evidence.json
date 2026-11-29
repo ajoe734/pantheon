@@ -3,7 +3,7 @@
   "task_id": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
   "owner": "Codex",
   "reviewer": "Codex2",
-  "updated_at": "2026-11-29T12:11:24.428316+00:00",
+  "updated_at": "2026-11-29T13:05:23.135863+00:00",
   "claims": {
     "source_ready_for_independent_review": true,
     "merged": false,
@@ -13,7 +13,7 @@
     "hosted_price_writes": 0,
     "hosted_bulk_intake_executed": false
   },
-  "base_commit": "0ebe37dac5e30567455a9d7e406c83d994b16a46",
+  "base_commit": "35f0e8f8d5bc46d4d82396b9232db752b308fda2",
   "composition": {
     "owned": "Opt-in status-only historical recollection, normal auxiliary intake and source-owned attestation overlay.",
     "not_changed": "Price rows/run files, daily_bars manifests/lineage, hosted config, schedules and live collection.",
@@ -269,14 +269,24 @@
       "command": "PYTHONPATH=deploy/collector:. timeout 120 .venv-pantheon/bin/python -m pytest deploy/collector/tests/test_backfill.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py -k \"status or recollect or two_dated_empty or newest_price_precedes\" -q",
       "exit_code": 0,
       "result": "39 passed, 395 deselected in 8.53s on evidence-only review revision. Storage-manifest check and git diff --check also exit 0. Prior detail Git blob, byte count and SHA256 verified; claims, implementation, runtime bounds, negative controls, hosted hold and residuals unchanged."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 240 .venv-pantheon/bin/python -m pytest deploy/collector/tests services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py services/source_ingestion/tests/test_collector_paused_recovery.py -q",
+      "exit_code": 0,
+      "result": "745 passed, 7 skipped in 159.11s on merged dev refresh. Includes incoming paused-source recovery integration; no code changes during batch."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/recollection-refresh-storage.json; git diff --check origin/dev; python3 -m compileall -q deploy/collector/collector_stack services/source_ingestion/candidate_pool_market_feed.py services/source_ingestion/survivorship_attestation.py services/source_ingestion/connectors/collector_bundle.py services/source_ingestion/controller_worker.py",
+      "exit_code": 0,
+      "result": "Each check terminal exit 0; storage passed=true, 382 entries, no failures."
     }
   ],
   "negative_control": {
-    "base": "0ebe37dac5e30567455a9d7e406c83d994b16a46",
-    "method": "Independent shared-object clone, detached exact base, copied only new test modules. No baseline implementation changes.",
-    "command": "PYTHONPATH=deploy/collector:. timeout 60 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_survivorship_attestation.py::test_recollected_status_upgrades_preintake_without_touching_price_files services/source_ingestion/tests/test_candidate_pool_market_feed.py::test_two_dated_empty_responses_close_a_past_weekday_only services/source_ingestion/tests/test_controller_worker.py::test_recollection_backlog_yields_to_due_holidays_and_suspension_then_newest_price -q",
+    "base": "35f0e8f8d5bc46d4d82396b9232db752b308fda2",
+    "method": "Independent shared-object clone at current origin/dev, copied only the three test modules; production implementation unchanged. Worker provisioned Python with clone cwd/PYTHONPATH.",
+    "command": "PYTHONPATH=deploy/collector:. timeout 60 /tmp/pantheon-worker-worktrees/pantheon/survivorship-no-close-history-recollection-20261129/.venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_survivorship_attestation.py::test_recollected_status_upgrades_preintake_without_touching_price_files services/source_ingestion/tests/test_candidate_pool_market_feed.py::test_two_dated_empty_responses_close_a_past_weekday_only services/source_ingestion/tests/test_controller_worker.py::test_recollection_backlog_yields_to_due_holidays_and_suspension_then_newest_price -q",
     "exit_code": 1,
-    "expected_result": "3 failed in 3.33s: old capture remains suspension-unknown; old closure reader cannot consume dated observations; old selector prioritizes price backlog over holiday."
+    "expected_result": "3 failed in 3.75s: old capture remains suspension-unknown; old closure reader cannot consume dated observations; old selector prioritizes price backlog over holiday. Terminal exit 1 is the expected negative control."
   },
   "hosted_acceptance": {
     "status": "external_wait",
@@ -324,5 +334,13 @@
     "bytes": 25673,
     "sha256": "1edbf544325444ce0c6245881ae7d4f6a0b9bdeeecd49133044872204c9d97a3",
     "scope": "Prior full measurement summaries, stored holiday rows and validation output; preserved in PR ancestry. This manifest condenses duplicated detail only."
+  },
+  "refresh": {
+    "prior_frozen_head": "441baccda6a4c9cdfa9bd388453e8f1b3f30237a",
+    "merge_anchor": "106dc296469f97de001b1ecea72071cb54e9bec8",
+    "reason": "PR #8073 conflicted after paused-source recovery #8017 merged to dev.",
+    "resolution": "Retain both README append sections. Automatic state/connector merges preserve both task layers; operator hold unchanged.",
+    "preservation": "All 13 task Python change sets compared against the prior frozen-base diff, excluding imports already provided by dev; identical.",
+    "review": "Prior Codex2 source review found no blocking code defect but canonical admission rejected the conflicted head. Fresh exact-head review and current reviewer-family capacity check remain required."
   }
 }
