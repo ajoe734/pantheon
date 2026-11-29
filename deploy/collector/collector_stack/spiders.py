@@ -609,12 +609,14 @@ def _status_capture(items, response, payload, *, venue, trade_date, fetched_iso)
         raise CollectorConfigError("status capture requires HTTP 200 and at most 2 MiB")
     if any(i.extra_fields.get("trade_date") != trade_date for i in items):
         raise CollectorConfigError("status capture response date differs from requested date")
+    if payload.get("date") and _normalize_iso_date(payload["date"]) != trade_date:
+        raise CollectorConfigError("status capture page date differs from requested date")
     # Missing tables/failed JSON are not an official empty dated page. Do not
     # mistake TPEx's legacy aaData rows for an empty response either.
     stat = str(payload.get("stat") or "").lower()
     explicit_empty = "沒有符合條件" in stat or stat == "no data"
     tables = payload.get("tables")
-    table_empty = (stat == "ok" and isinstance(tables, list) and bool(tables)
+    table_empty = (stat == "ok" and isinstance(tables, list)
                    and all(isinstance(t, Mapping) and isinstance(t.get("data"), list)
                            and not t["data"] for t in tables))
     no_data = not items and not payload.get("data") and not payload.get("aaData") and (explicit_empty or table_empty)
@@ -627,6 +629,8 @@ def _status_capture(items, response, payload, *, venue, trade_date, fetched_iso)
                "status_known": bool(items), "no_data": no_data, "row_count": len(items),
                "non_traded": sorted(i.extra_fields["symbol"] for i in items
                                     if i.extra_fields.get("trading_status") == "not_traded")}
+    if len(items) > 60000 or len(json.dumps(summary).encode()) > 128 * 1024:
+        raise CollectorConfigError("status capture exceeds 60000 rows or 128 KiB summary")
     return [CollectedItem(item_id=f"status-{venue}-{trade_date}", url=response.requested_url,
                           fetched_at=fetched_iso, published_at=_price_published_at(trade_date, fetched_iso),
                           text=f"{venue} all-market status {trade_date}", lang="zh-TW", hashed_author=None,

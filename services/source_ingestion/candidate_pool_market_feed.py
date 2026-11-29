@@ -320,7 +320,7 @@ def _official_rows(paths: Sequence[Path], dataset: str, endpoints: Mapping[str, 
 
 
 def _read_closed_days(paths: Sequence[Path], status_paths: Sequence[Path] = (), *, today: str | None = None) -> dict[str, dict[str, Any]]:
-    """Days both venues' official schedule records as closed (dataset ``tw_trading_holidays``).
+    """Both-venue schedule closures or both official dated no-data responses.
 
     A day closed for one venue only is not accounted for: the other venue may have held a session.
     """
@@ -340,7 +340,13 @@ def _read_closed_days(paths: Sequence[Path], status_paths: Sequence[Path] = (), 
         d = date.fromisoformat(day)
         if summary.get("status_known") is True:
             nonempty.add(day)
-        observed = str(summary.get("fetched_at") or "")[:10]
+        try:
+            stamp = datetime.fromisoformat(str(summary.get("fetched_at") or "").replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                continue
+            observed = stamp.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+        except ValueError:
+            continue
         if (d.weekday() < 5 and day < today and day < observed
                 and summary.get("no_data") is True and summary.get("row_count") == 0):
             empty.setdefault(day, {})[venue] = summary["ref"]

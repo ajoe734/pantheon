@@ -300,9 +300,26 @@ def _measure_main() -> int:
 
     parser = argparse.ArgumentParser(description="Measure exact full-store survivorship attestation")
     parser.add_argument("root", type=Path)
+    parser.add_argument("--recollection-inventory", action="store_true", help="Print read-only planning input; no requests")
+    parser.add_argument("--require-complete", action="store_true", help="Fail unless both survivorship flags are attested")
     args = parser.parse_args()
     # Enumerate directly: do not import the builder or Arrow before the cold measurement.
     sessions = sorted(p.name[5:-5] for p in (args.root / "daily_bars" / "_manifest").glob("date=*.json"))
+    if args.recollection_inventory:
+        from .candidate_pool_market_feed import _partitions, _read_captures_from_daily_bars, _read_closed_days
+
+        captures = _read_captures_from_daily_bars(args.root, sessions)
+        # Include days the venue-capture repair has yet to restore. This scans
+        # directory names only, never the 13 GB of price run bodies.
+        sessions = sorted(set(sessions) | {p.name[5:] for p in (args.root / "normalized" / "tw_price_daily").glob("date=*")})
+        closed = _read_closed_days(_partitions(args.root, HOLIDAY_DATASET),
+                                   _partitions(args.root, STATUS_CAPTURE_DATASET))
+        print(json.dumps({"sessions": sessions,
+                          "status_known": {v: sorted(s for (s, venue), cap in captures.items()
+                                                     if venue == v and cap.get("non_traded") is not None) for v in VENUES},
+                          "closed_days": sorted(d for d in closed if sessions and sessions[0] <= d <= sessions[-1])},
+                         sort_keys=True))
+        return 0 if sessions else 1
     baseline = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     start = time.perf_counter()
     cold = attest_daily_bars_window(args.root, sessions)
@@ -323,6 +340,8 @@ def _measure_main() -> int:
     warm_seconds = time.perf_counter() - start
     passed = bool(sessions and cold.get("evidence_digest") and _WINDOW_CACHE and
                   cold == warm and not reads and warm_seconds < 1)
+    if args.require_complete:
+        passed = passed and cold["includes_delisted"] is True and cold["includes_suspended"] is True
     print(json.dumps({"probe": "source_survivorship_window_read.v1", "passed": passed,
                       "cold_seconds": cold_seconds, "warm_seconds": warm_seconds,
                       "baseline_rss_mib": baseline, "process_peak_rss_mib": peak,

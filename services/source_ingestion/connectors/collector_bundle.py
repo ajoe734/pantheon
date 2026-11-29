@@ -2233,6 +2233,7 @@ class CollectorBundleAdapter:
                 and isinstance(symbols, list) and len(symbols) <= count
                 and all(isinstance(s, str) and re.fullmatch(r"[0-9A-Za-z]{4,6}", s) for s in symbols)
                 and len(symbols) == len(set(symbols))
+                and len(json.dumps(dict(row)).encode()) <= 270 * 1024
                 and ((known is True and empty is False and count > 0)
                      or (known is False and empty is True and count == 0))):
             raise SourceEvidenceError("invalid dated all-market status capture")

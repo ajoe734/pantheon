@@ -549,3 +549,137 @@ Nothing is re-collected by `COLLECTOR-TW-SUSPENSION-HOLIDAYS-20261115`:
      `3` TPEx `sprcHis`) = `20` seconds.
    - Total bounded re-collection budget: `986` requests (`4,930` seconds ≈ `82.2`
      minutes sequential wall-clock time).
+
+### 5. Historical status-only recollection (2026-11-29; execution held)
+
+`SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129` supplies an opt-in
+`recollect-status` command. A merge/deploy starts no recollection and adds no
+schedule. The operator must first accept the 2026-11-30 full trading day and
+separately authorize the collector run and hosted bulk intake. The existing
+`SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115` records that execution and its proof.
+Do not run the old section 4 price backfill as a substitute: that would emit
+another complete set of price rows.
+
+The 2026-11-29 read-only baseline has 498 run-file sessions
+(2024-11-11..2026-11-27), 489 without status (through 2026-11-16), nine with
+status on both venues, and six unexplained weekdays: 2025-01-23, 2025-01-24,
+2026-02-12, 2026-02-13, 2026-07-10, 2026-10-23. The prior estimate of 976 price
+requests was a planning estimate. This inventory needs **495 requests per venue,
+990 total**, including the six absent weekdays for each venue. Generate the
+actual inventory after the venue-capture repair; do not hard-code these counts.
+
+The new dataset `tw_market_status_capture` contains one record per date/venue:
+page row count, the codes without a close, `status_known` / `no_data`, official
+dated URL, upstream endpoint, response SHA256, collector source and bundle hash.
+The raw file is the original response, stored once per page. The adapter verifies
+its hash and the dated all-market URL before normal intake. No price, volume or
+available-time values in existing price stores are changed. The market feed and
+source window attestation overlay these observations on existing price captures;
+a status observation cannot create missing price coverage. Thus extra bytes in
+`normalized/tw_price_daily`, price Parquet, daily manifests and lineage are **0**.
+Auxiliary normalized/raw summary files and the adapter's existing raw bundle
+cache do grow; the budget below includes them.
+
+A closed weekday needs either both official holiday schedules or both venues'
+HTTP-200 dated no-data observations. One empty venue is insufficient, including
+when the other venue has a schedule row. Weekends, future dates and responses
+fetched on the requested Taiwan date never establish a new closure. Each
+response hash is retained in its closure evidence reference. A nonempty
+observation on either venue prevents contradictory empty observations from
+establishing a closure. The 2025/2026 TPEx holiday rows do not justify a parser
+change: on 2025-01-24 and 2026-02-13 their name is
+`農曆春節前債券處所議價最後交易日` (bond-market last trading day), recorded open;
+on 2025-01-23 and 2026-02-12 there is no row. TWSE explicitly says
+`市場無交易，僅辦理結算交割作業` on all four. Verify these dates with dated quote
+responses rather than interpreting the bond marker as an equities closure.
+
+After the separate approval, from the deployed source image with the data volume
+mounted **read-only**, CPU/memory limited and network disabled, export to stdout:
+
+```bash
+python -m services.source_ingestion.survivorship_attestation \
+  /data/source-ingest/market_data_store --recollection-inventory
+```
+
+Save that JSON outside the volume and transfer it to the collector as
+`/data/status-recollection-inventory.json`. It contains `sessions` (ascending,
+unique), `status_known` (`TWSE` and `TPEx` date lists) and `closed_days` (both
+venues' evidence only). The planner requests weekdays between the first/last
+session minus known statuses and evidenced closures. It does not use the built-in
+holiday skip list, so settlement-only and typhoon weekdays remain in the plan.
+Inspect the plan without creating a runner, salt access, network request or state:
+
+```bash
+python -m collector_stack.cli --root-dir /data recollect-status \
+  --source collector-tw-twse-price-history \
+  --inventory-file /data/status-recollection-inventory.json --dry-run
+```
+
+Repeat for `collector-tw-tpex-price-history`. For the authorized execution, omit
+`--dry-run`. Each foreground invocation fetches at most ten unfinished dates
+(`--max-dates` accepts 1..50). Invoke bounded batches until the plan has zero
+pending dates. A shared nonblocking file lock prevents overlapping recollection
+batches. Requests are serial, at least five seconds apart, including a five-second
+wait before each batch's first request. Run batches outside the existing exchange
+collection/close-capture windows and do not run an ordinary exchange backfill in
+parallel; existing daily timers remain enabled. The separate per-source
+`state/status-recollect/<source>.json` ledger cannot inherit completion from
+`state/backfill/`. Resume skips completed dates and recovers a verified bundle
+published before a crashed ledger acknowledgement. Each ledger caps at 600 dates.
+
+New summaries use `status-recollect-YYYY-MM-DD` run ids. They are excluded from
+newest-price candidate selection even if fetched later than the current market
+session. The ordered sweep ingests them behind the newest market rows. A
+continuation whose `newest_session_pending=false` no longer wins a controller
+slot merely because it is due; daily holidays/suspensions retain their normal
+least-recent-attempt order, and a genuinely pending newest session still wins.
+Do not increase scheduler cadence/concurrency to drain the backlog.
+
+Budget for the observed 990-page plan (one-time, no daily recurring writer):
+
+- Collector: 495 requests × 5 s = 2,475 s / 41.25 min per venue; sequential
+  minimum 82.5 min total, plus response latency, batch restarts and pauses for
+  daily pulls. One connection at a time. Responses cap at 2 MiB, summaries at
+  128 KiB and parsed pages at 60,000 rows; oversize/invalid pages fail closed.
+- Collector bundles: at most about 2.3 MiB/page including duplicated summary
+  fields, raw page and metadata, about 2.3 GiB for 990 pages. Two ledgers
+  (600 entries each maximum) plus one lock, about 0.25 MiB. Default ten-date
+  batch adds at most 23 MiB. Existing 90-day collector prune cleans bundles;
+  keep the two small ledgers as permanent resume receipts.
+- Hosted: plan about 2.6 GiB total ceiling for 990 pages (2 MiB/page raw cache
+  plus at most 0.6 MiB/page combined raw/normalized summaries and metadata).
+  This is a conservative **bound**, not measured hosted growth. At most 1,200
+  observations over both capped ledgers means about 3.1 GiB for the entire
+  mode. If all pages arrive/drain in one day, that is the one-time daily growth;
+  thereafter this command adds 0 bytes/day. No 13 GB price-file duplicate.
+- Ordinary source limits are 1,000 records/pull and 600 s cadence. The current
+  hosted path has previously drained roughly 16 old bundles/pull; at that
+  conservative rate 990 summaries take 62 successful source pulls, about
+  10.3 h at one pull/10 min, plus newest-market and holiday/suspension slots.
+  This is a planning estimate: backlog barriers, deadline/raw-byte budgets and
+  service availability can extend it. Stop producing further batches if
+  pending intake or disk use exceeds the planned bound.
+- Hosted raw response caches and the finite normalized summaries are retained
+  with their historical prices as bounded audit evidence. No automatic raw-cache
+  expiry is claimed for this mode; they are not disposable after acceptance.
+  The inventory JSON may be removed after counts/hashes are archived. No new
+  timer, image retention policy, price rewrite, or cleanup daemon is introduced.
+
+A local two-row TWSE recorded fixture measured 13,512 B collector bundle,
+2,457 B adapter cache, 3,685 B raw summary and 3,583 B normalized summary;
+price/run-file and daily_bars growth were both 0 B. These small-fixture bytes are
+not a hosted-size estimate. Record actual total bytes during the approved run.
+
+After all batches and intake, run the read-only acceptance probe in the actually
+deployed source image (read-only volume, no network, one CPU, bounded memory):
+
+```bash
+python -m services.source_ingestion.survivorship_attestation \
+  /data/source-ingest/market_data_store --require-complete
+```
+
+Exit 0 requires both flags true as well as the existing cold/warm read checks.
+Archive stdout with image/release identity, session counts and first/last dates
+in this task's evidence and the Human/Ops deploy task. Require zero pre-intake
+status gaps and zero unexplained weekdays. Source tests or a merge do not satisfy
+this hosted proof; it remains held until the separately approved run.
