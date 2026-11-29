@@ -15,13 +15,23 @@
       "symbols": 60,
       "days": 485
     },
-    "method": "Fresh local service module process, governed daily_bars loader, recorded OHLCV copied under synthetic codes for cost measurement only; test-only attested market then one real gate evaluation. Scratch scripts are not committed."
+    "method": "Fresh local service module process, governed daily_bars loader, recorded OHLCV copied under synthetic codes for cost measurement only; test-only attested market and one real VectorbtBackend numerical backtest. Full gate multi-window/control/evidence replay is outside this single-evaluation measurement. Scratch scripts are not committed."
   },
   "validation": [
     {
       "command": "/tmp/template-refusals-venv/bin/python -m pytest services/research/tests/test_template_demand_search.py services/research/tests/test_candidate_pool_parity.py -q -k 'shared_coverage_predicate or dataset_refusal or hosted_zero_attempt or guard_after'",
       "exit_code": 0,
       "result": "20 passed, 39 deselected in 10.81s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest services/research/tests/test_template_demand_search.py services/research/tests/test_candidate_pool_parity.py -q -k \"shared_coverage_predicate or dataset_refusal or hosted_zero_attempt or guard_after\"",
+      "exit_code": 0,
+      "result": "20 passed, 39 deselected in 10.74s; repository-provisioned interpreter"
+    },
+    {
+      "command": "/tmp/template-refusals-venv/bin/python -m pytest services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_screen_survivorship_gate_integration.py services/registry/test_candidate_pool.py -q",
+      "exit_code": 0,
+      "result": "48 passed in 224.82s; exact Research runtime pins installed"
     }
   ],
   "residual_findings": [
@@ -34,6 +44,28 @@
       "finding": "Screen replay is nonincremental; 60x485 exceeds the unchanged 5200 symbol-day guard",
       "owner": "boundary/discovery coordinators",
       "disposition": "separate replay follow-up; guard remains"
+    }
+  ],
+  "implementation": {
+    "coverage_rule": "candidate_pool.market_survivorship_attested uses missing_survivorship_attestations as the sole literal-True rule; pool snapshot uses the same predicate. Gate and backtest adapter untouched.",
+    "run_failure": "Search prefixes zero-attempt memory/cost refusals with template_search_unavailable. Existing main._execute_template_search already raises _RetrainFailure for this prefix, so main.py needs no code change. Partial searches retain bare resource reasons and remain completed, covered through the actual executor.",
+    "no_probe_change": true
+  },
+  "incomplete_attempts_not_passed": [
+    {
+      "batch": "initial 300-second search suite",
+      "exit_code": 124,
+      "disposition": "Rerun in a bounded 2700-second batch; timeout is not a passed suite."
+    },
+    {
+      "batch": "full gate memory measurement",
+      "exit_code": 143,
+      "disposition": "Stopped because full gate repeats numerical evaluations. Replaced by the requested single 60x485 real numerical backtest; interrupted measurement is not a passed result."
+    },
+    {
+      "batch": "first single-backend measurement invocation",
+      "exit_code": 1,
+      "disposition": "Backend required explicit PANTHEON_VECTORBT_BACKEND=real; rerun with the real backend enabled."
     }
   ]
 }

@@ -638,7 +638,6 @@ def test_evaluation_over_the_cost_limit_is_refused_before_any_trial_and_never_tr
 def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable_limit(tmp_path, monkeypatch):
     import os
     from services.research.template_demand_search import (
-        DEFAULT_MEMORY_LIMIT_BYTES,
         EVALUATION_MEMORY_INCREMENT_BYTES,
         process_rss_bytes,
     )
@@ -653,9 +652,10 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     #    dataset (192 MiB) plus the measured 246 MiB evaluation increment (438 MiB) exceeds 90% of 384 MiB (345.6 MiB).
     rss_192 = (192 * 1024 * 1024 // page_size) * page_size
     statm.write_text(f'{rss_192 // page_size} {rss_192 // page_size} 0 0 0 0 0\n', encoding='utf-8')
-    cgroup.write_text(f'{DEFAULT_MEMORY_LIMIT_BYTES}\n', encoding='utf-8')
+    old_hosted_limit = 384 * 1024**2
+    cgroup.write_text(f'{old_hosted_limit}\n', encoding='utf-8')
     row = search.run(demand)
-    expected = f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{DEFAULT_MEMORY_LIMIT_BYTES}'
+    expected = f'template_search_unavailable:market_evaluation_over_memory:{rss_192}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{old_hosted_limit}'
     assert row['discovery']['template_search']['reason'] == expected
     assert row['discovery']['template_search']['attempts'] == {}
     assert search.gate.get_family_total_trial_count('template:qlib_alpha158:kbar') == 0
@@ -947,7 +947,7 @@ def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
 
 
 @pytest.mark.parametrize('guard', ['memory', 'cost'])
-def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, monkeypatch, guard):
+def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, monkeypatch, configured_owners, guard):
     import services.research.template_demand_search as search_module
     class Gate:
         def __init__(self):
@@ -972,3 +972,19 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
                 else 'market_evaluation_over_limit:60x485:5200')
     assert result['reason'] == expected
     assert sum(search.gate.counts.values()) == 1
+    # The Research executor keeps partial searches completed with their existing bare reason.
+    module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
+    monkeypatch.setattr(search_module.TemplateDemandSearch, 'run',
+                        lambda self, demand: {'discovery': {'template_search': result}})
+    demand = module.research_demand_store.open('tenant-a', BODY)
+    module._search_demand_templates([demand])
+    run_id = module.store.list_runs()[0]['run_id']
+    for worker in threading.enumerate():
+        if worker.name == 'retrain-executor-' + run_id:
+            worker.join(10)
+            assert not worker.is_alive()
+    run = module.get_run(run_id)
+    assert run['status'] == module.store.get_task(run['task_id'])['status'] == 'completed'
+    assert run['outcome_reason'] == expected
+    assert run['template_search']['templates_attempted'] == 1
