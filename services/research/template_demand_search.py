@@ -25,6 +25,7 @@ from typing import Any, Mapping
 
 from services.execution.shioaji_adapter import normalize_taiwan_symbol
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
+from services.registry.candidate_pool import market_survivorship_attested, missing_survivorship_attestations
 from services.registry.strategy_artifact import validate_strategy_artifact
 from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
 
@@ -330,9 +331,14 @@ class TemplateDemandSearch:
             if dataset.get("data_frequency") not in ("daily", "1d"):
                 raise ValueError("template_search_requires_daily_bars")
             # A market the dataset owner supplies with its own attestation is used as supplied; otherwise the
-            # unattested market of the same bars is built (survivorship_limited at the gate, never bypassed).
+            # unattested market of the same bars is built. Refuse once at dataset level, before any trial.
             gate_dataset = {**dataset, "candidate_pool_market": dataset.get("candidate_pool_market")
                             or market_from_dataset(dataset)}
+            market = gate_dataset["candidate_pool_market"]
+            if not market_survivorship_attested(market):
+                record["reason"] = ("template_search_unavailable:survivorship_unattested:"
+                                    + ",".join(missing_survivorship_attestations(market)))
+                return persist()
             entries = context["templates"]
             if self.registrar is not None:
                 for prev_aid, prev_receipt in previous.items():
@@ -442,7 +448,11 @@ class TemplateDemandSearch:
             integrity_excluded = sum(item["reason"] in (
                 "template_checksum_mismatch", "template_tenant_mismatch"
             ) for item in record["excluded"])
-            if not new_attempts and integrity_excluded:
+            if not new_attempts and record.get("reason", "").startswith((
+                "market_evaluation_over_memory:", "market_evaluation_over_limit:",
+            )):
+                record["reason"] = "template_search_unavailable:" + record["reason"]
+            elif not new_attempts and integrity_excluded:
                 record["reason"] = (
                     "template_search_unavailable:template_integrity_mismatch:"
                     + str(integrity_excluded)
