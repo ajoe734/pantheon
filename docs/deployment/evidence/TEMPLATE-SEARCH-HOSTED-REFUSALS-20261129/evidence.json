@@ -1,7 +1,7 @@
 {
   "task_id": "TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129",
   "owner": "Codex",
-  "reviewer": "Antigravity",
+  "reviewer": "Codex2",
   "hosted_acceptance": {
     "status": "pending_coordinator_after_release",
     "transport": "HttpPoolCyclePorts.reconcile_demands -> POST /api/research/persona-demands/reconcile",
@@ -58,6 +58,11 @@
       "command": "git diff --check origin/dev...HEAD",
       "exit_code": 0,
       "result": "No whitespace errors before final evidence commit."
+    },
+    {
+      "command": "timeout 100 .venv-pantheon/bin/python3 -m pytest services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease -q --tb=short",
+      "exit_code": 0,
+      "result": "1 passed, 1 warning in 39.56s; unchanged test, isolated SQLite lease reproduction, no PostgreSQL or hosted acceptance claim"
     }
   ],
   "residual_findings": [
@@ -75,6 +80,11 @@
       "finding": "Pool-cycle admit_trial refusals are not written onto the research demand",
       "owner": "boundary coordinator 5724fc3b; operator disposition pending",
       "disposition": "Already registered by the coordinator in current dev (#8059), no task yet; retained unchanged during register conflict resolution and not repaired in this search task."
+    },
+    {
+      "finding": "Consultation real-time lease test assumes at least 34 renewals within 35 seconds and observed 33 on CI despite successful fencing and completion. Unchanged isolated rerun passed.",
+      "owner": "RC1 required-check timing class / persona-loop owner (77b586b6); original source MEETING-WORKFLOW-TIMEOUT-AND-MEMORY-20261122",
+      "disposition": "Attached to existing required-check-under-CI-load class in problem-register.md; no unrelated test weakening or runtime repair in this search task."
     }
   ],
   "implementation": {
@@ -198,7 +208,7 @@
   "source_validation": {
     "status": "passed",
     "unique_tests": 105,
-    "independent_review": "pending Antigravity",
+    "independent_review": "pending Codex2 on new head; prior-head approval does not carry",
     "recorded_at": "2026-11-29T01:45:48.691139+00:00"
   },
   "source_acceptance": {
@@ -208,5 +218,13 @@
     "4_budget": "No new runtime writer/job/file; one current reason per search receipt, unchanged cadence and retention; +640 MiB ceiling vs conservative 14781 MiB reported hosted headroom.",
     "5_hosted": "Pending coordinator after release, as assigned in the brief; no hosted or SSH access by worker.",
     "6_tests": "All final 105 tests passed; original exact deduplication trial total and quarter-size compaction assertion retained; changed status assertions and test-authority history documented under changed_test_assertions."
+  },
+  "ci_return": {
+    "failed_head": "3519e271041cce76b9e52b82f42dd37d44b4fe21",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46212759957",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/46212759957/job/141190677023",
+    "failure": "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease: 33 obtain-phase renewals versus >=34 required; completed outcome and no rival claim assertions passed before failure. Consultation batch: 326 passed, 1 failed.",
+    "disposition": "Outside search scope: no Consultation code or test changes. Existing loop waits lease_seconds/3 between renewals plus scheduling and write time; fixed renewal count depends on runner timing. Unchanged isolated test passed; new-head CI must still pass.",
+    "base_refresh": "Merged dev ae9c1350338e3175873d3e0b15b13823cea34154, including the separately owned discovery probe; no edits to that probe."
   }
 }
