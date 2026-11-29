@@ -1,4 +1,104 @@
-# MGMT-GATE-FULL-PASS-HOSTED-ACCEPTANCE-20261114 — Hosted Management Per-Request Timing Crawl & Acceptance Evidence
+# MGMT-GATE-FULL-PASS-HOSTED-ACCEPTANCE-20261114 — Hosted Acceptance Evidence
+
+## Current result: Root `46231017180` (2026-11-29)
+
+**AC1 passed. AC2 remains pending. This task is not ready for acceptance or independent closeout review.**
+Whole release state: **deployed, not accepted**. The official verdict failed
+`probe:discovery-pipeline`; a green workflow, controller `outcome=accepted`, or
+frontend `deploymentState=accepted` does not override that verdict. Skipped
+probes remain skipped.
+
+| Criterion | Evidence and disposition |
+|---|---|
+| AC1: a Root containing the fixes passes the management step | Passed: [Root 46231017180](https://github.com/ajoe734/pantheon/actions/runs/46231017180), official artifact `15301042675`, `check:management-crawl` passed, exit 0, **111/111 routes**, `failedRoutes=[]`, all route `dataPass=true`. All eight declared prerequisite merge commits are ancestors of their respective served commits (local `git merge-base --is-ancestor`, exit 0 for each). |
+| AC2: hosted per-request timing rerun | **Pending**: official post-switch route entries contain only `path`, `kind`, `status`, `dataPass`; no route timing or successful-request timing survives. `seconds=334.97` is the total crawl process duration. |
+| AC3: attribute remaining management failures | No failing management routes in this Root. No new tasks opened. Any failure from the pending timing rerun still requires named route/request attribution before new work. |
+
+The post-switch crawl ran read-only as **viewer** against
+`https://app.dev.mvl-cap.tw` and `https://api.dev.mvl-cap.tw`;
+`nonGetRequests=[]`, `crawlOverall=warn`, no crawl failures, pinned transport
+errors `[]` (seven requests terminated before send). The warning is retained.
+
+Exact pair (official release controller and acceptance artifacts agree):
+
+- Backend: `787c4b1cc33a4758ea4d9ca96ebe897d19c55377`.
+- Frontend: `4152839957ff782fe095fe9e10d307129bbf122b`.
+- Pair ID: `616f35a35d650baf1d255c9e86b67931f02ccc4580ab5fa714a4dfefabd22e5c`.
+- Candidate: `a169197f48644fe43fcce16702ee190cac8865a81520a4f4983fbce6a0516632`.
+- FE controller `switch.commit`: **07:38:58.160Z**; served-pair verification:
+  **07:39:24.255530Z**; crawl artifact `generatedAt`: **07:48:45Z**;
+  acceptance verdict: **07:54:21Z**, all on 2026-11-29. The crawl timestamp is
+  artifact initialization, not an invented request timestamp.
+
+### Retained artifact investigation for AC2
+
+| Artifact | Inspected evidence | Why it cannot supply the hosted timing rerun |
+|---|---|---|
+| [Root verdict 15301042675](https://github.com/ajoe734/pantheon/actions/runs/46231017180/artifacts/15301042675) | `acceptance-crawl.json`, `acceptance-verdict.json` | Post-switch 111-route pass, route status summary only. Fresh download byte-matches coordinator backup. |
+| [Root release 15301366904](https://github.com/ajoe734/pantheon/actions/runs/46231017180/artifacts/15301366904) | `release-controller-accepted.json`, release directory inventory | Exact pair and links to FE gate/deploy; no full post-switch request-timing crawl. |
+| [FE gate 46234938906 / artifact 15300551914](https://github.com/ajoe734/execute-plans/actions/runs/46234938906/artifacts/15300551914) | `current-run/management-hosted-acceptance-2026-11-29.json`, `route-timing-2026-11-29.json`, `request-waterfall-2026-11-29.json`, `release-identity.json` | Detailed 115-route crawl has `timing` and `bffRequests`, but FE is **http://127.0.0.1:4173**, window **07:04:45.412Z–07:10:29.323Z**, before switch. The separate timing/waterfall covers only `/management/evidence` on the same preview. |
+| [FE deploy 46236890044 / artifact 15300833722](https://github.com/ajoe734/execute-plans/actions/runs/46236890044/artifacts/15300833722) | `controller/evidence.json`, `browser-probe-post_switch.json`, `accepted-deployment.json`, deployment directory inventory | Contains the switch and hosted release-policy browser probe, not a full management timing crawl. |
+
+File sizes, SHA-256 digests, archive digests and exact paths are recorded in
+`evidence.json.current_acceptance_root_46231017180.retained_artifacts_inspected`.
+Downloaded artifacts are bounded local evidence; no product writer or recurring
+job is added.
+
+### Exact missing timing transport and next action
+
+At deployed backend commit `787c4b1cc33a4758ea4d9ca96ebe897d19c55377`,
+[`scripts/dev_acceptance_stage.py`](https://github.com/ajoe734/pantheon/blob/787c4b1cc33a4758ea4d9ca96ebe897d19c55377/scripts/dev_acceptance_stage.py#L368)
+`summarize_crawl` (lines 368–413) keeps status fields and bounded failed-read
+details only; it drops successful `bffRequests` and route `timing`.
+`_run_crawl` (lines 576–600) uses `TemporaryDirectory(prefix="acceptance-crawl-")`,
+so the full `crawl-output/management-hosted-acceptance-*.json` is removed when
+the context exits. `Upload acceptance verdict` retains only the two summary
+files. This is an evidence transport gap, not a new failing product route.
+
+Per the existing task brief, the coordinator must run the **existing read-only
+per-request crawl** on the bookended hosted pair, preserving its full JSON,
+SHA-256, identity/role, start/end timestamps and each route's slowest completed
+attributed data read (method, path, HTTP status, start/finish/duration). Retain
+routes without a qualifying read honestly. Verify FE/BFF identities before and
+after; if the pair changes, record the new pair and never transplant timings.
+Use `PANTHEON_ACCEPT_CLICK_WRITE_CTAS=0` and bounded foreground execution.
+No viewer client credentials or bearer were provided in this dispatch; this
+worker attempted no login and claims no new crawl. No deployment workflow,
+crawler, product API or task contract is changed by this evidence update.
+
+### Residual findings and delivery hold
+
+- Discovery: official verdict `probe:discovery-pipeline` failed on
+  `hypothesis_cards`, `template_search`, `gate_attempts`; retained by the existing
+  `DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110` chain. The template-search detail cites
+  a historical **00:55:28Z** attempt, not a new post-switch regression.
+- Steady health: coordinator backup at **09:53:26Z** observed 58 services on the
+  expected images with no restart deltas, but `paper-fleet-reconciler` unhealthy
+  (SPY market-input timeout). Already carried in
+  `PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112` to paper/market-data/release
+  owners; not re-probed here. No current all-service-health claim.
+- Original **PR #7892** remains the delivery vehicle; owner **Codex**, assigned
+  reviewer **Codex2** remain as dispatched. No approval or reviewer-family
+  capacity exception is asserted. Independent review and merge await AC2.
+
+### Verification performed
+
+Downloaded the four named evidence artifacts with `gh run download`, inspected
+their complete file inventories and parsed the cited JSON. Verified all 111
+official route entries are `ok`/`dataPass=true`, none has request timing, and
+the preview crawl finished before the FE switch event. Verified the exact pair
+agrees across official crawl/verdict/controller records and all eight declared
+fixes are included via `git merge-base --is-ancestor`. Recomputed file SHA-256
+digests; `cmp` confirmed both official verdict files match the coordinator
+backup. Focused local validation: JSON parsing, evidence assertions and
+`git diff --check`. No product code changed or product test suite rerun.
+
+## Historical evidence: Roots 45684275970 and 45740904149 (2026-11-26)
+
+Everything below, and `historical_routes_root_45740904149` in JSON, is retained
+for traceability. Its timings and then-open blockers apply to those older
+releases only and **do not satisfy AC2 for Root 46231017180**.
+
 
 ## 1. Executive Summary: Root `45740904149` Verdict Truth vs. Post-Switch Operator Full-Pass Crawl (Acceptance 1 & 2)
 

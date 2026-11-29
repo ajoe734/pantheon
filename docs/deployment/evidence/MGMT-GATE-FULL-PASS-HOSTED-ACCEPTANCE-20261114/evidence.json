@@ -1,9 +1,427 @@
 {
   "schema_version": "pantheon.management-hosted-acceptance-evidence.v1",
   "task_id": "MGMT-GATE-FULL-PASS-HOSTED-ACCEPTANCE-20261114",
-  "owner": "Antigravity",
-  "reviewer": "Claude",
-  "recorded_at": "2026-11-26T05:29:00Z",
+  "owner": "Codex",
+  "reviewer": "Codex2",
+  "recorded_at": "2026-11-29T10:02:12Z",
+  "current_acceptance_root_46231017180": {
+    "recorded_at": "2026-11-29T10:02:12Z",
+    "task_acceptance": "blocked_on_AC2_hosted_per_request_timings",
+    "delivery_state": "deployed",
+    "whole_release_acceptance": "not accepted",
+    "root_run_id": "46231017180",
+    "root_run_url": "https://github.com/ajoe734/pantheon/actions/runs/46231017180",
+    "backend_sha": "787c4b1cc33a4758ea4d9ca96ebe897d19c55377",
+    "frontend_sha": "4152839957ff782fe095fe9e10d307129bbf122b",
+    "pair_id": "616f35a35d650baf1d255c9e86b67931f02ccc4580ab5fa714a4dfefabd22e5c",
+    "release_candidate_id": "a169197f48644fe43fcce16702ee190cac8865a81520a4f4983fbce6a0516632",
+    "fe_url": "https://app.dev.mvl-cap.tw",
+    "bff_url": "https://api.dev.mvl-cap.tw",
+    "fe_switch_at": "2026-11-29T07:38:58.160Z",
+    "controller_served_verification_at": "2026-11-29T07:39:24.255530Z",
+    "acceptance_criteria": {
+      "AC1": {
+        "status": "passed",
+        "evidence": "official post-switch check:management-crawl; all 8 declared prerequisite merges included"
+      },
+      "AC2": {
+        "status": "pending",
+        "evidence": "post-switch per-request timings absent from retained artifacts; pre-switch preview timings do not satisfy hosted-pair rerun"
+      },
+      "AC3": {
+        "status": "satisfied_for_observed_management_crawl",
+        "failed_routes": [],
+        "new_tasks_opened": 0,
+        "note": "No management failure remains in this Root; any failure in the pending AC2 rerun must still be attributed before new work is opened."
+      }
+    },
+    "official_post_switch_crawl": {
+      "backendSha": "787c4b1cc33a4758ea4d9ca96ebe897d19c55377",
+      "bffUrl": "https://api.dev.mvl-cap.tw",
+      "crawlFailures": [],
+      "crawlOverall": "warn",
+      "deadlineSeconds": 720,
+      "exitCode": 0,
+      "failedRoutes": [],
+      "feUrl": "https://app.dev.mvl-cap.tw",
+      "frontendSha": "4152839957ff782fe095fe9e10d307129bbf122b",
+      "generatedAt": "2026-11-29T07:48:45Z",
+      "identity": "viewer",
+      "nonGetRequests": [],
+      "pinnedTransport": {
+        "errors": [],
+        "terminatedBeforeSendCount": 7
+      },
+      "readOnly": true,
+      "routeCount": 111,
+      "schemaVersion": "pantheon.dev-acceptance-crawl.v1",
+      "script": "scripts/accept-management-hosted-production.mjs",
+      "seconds": 334.97,
+      "status": "passed",
+      "route_entry_keys": [
+        "dataPass",
+        "kind",
+        "path",
+        "status"
+      ],
+      "passing_routes": 111,
+      "routes_with_request_timing": 0,
+      "slowest_reads": null,
+      "seconds_scope": "whole crawl process only; never a per-route or per-request measurement"
+    },
+    "official_verdict": {
+      "generated_at": "2026-11-29T07:54:21Z",
+      "acceptance": "failed",
+      "checks": [
+        {
+          "exit_code": null,
+          "id": "check:deployed-pair-identity",
+          "kind": "check",
+          "owner": "DEV-DEPLOY-ACCEPTANCE-STAGE-20261117",
+          "seconds": 1.05,
+          "status": "passed"
+        },
+        {
+          "exit_code": 77,
+          "id": "probe:daily-bars-volume",
+          "kind": "probe",
+          "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125",
+          "seconds": 0.05,
+          "status": "skipped"
+        },
+        {
+          "exit_code": 1,
+          "id": "probe:discovery-pipeline",
+          "kind": "probe",
+          "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125",
+          "seconds": 9.66,
+          "status": "failed"
+        },
+        {
+          "exit_code": 77,
+          "id": "probe:meeting-action-followthrough",
+          "kind": "probe",
+          "owner": "MEETING-ACTION-TWO-MEETING-PROOF-20261123",
+          "seconds": 0.05,
+          "status": "skipped"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:meeting-review-disposition",
+          "kind": "probe",
+          "owner": "MEETING-REVIEW-DISPOSITION-20261121",
+          "seconds": 3.46,
+          "status": "passed"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:mgmt-evolution-pages-readable",
+          "kind": "probe",
+          "owner": "BFF-EVO-JOURNAL-POOL-VERSIONS-20261125",
+          "seconds": 8.17,
+          "status": "passed"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:mgmt-registry-pages-readable",
+          "kind": "probe",
+          "owner": "REGISTRY-PAGES-ACCEPTANCE-PROBE-20261125",
+          "seconds": 27.78,
+          "status": "passed"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:mgmt-strategy-meeting-research-readable",
+          "kind": "probe",
+          "owner": "BFF-STRATEGY-SYNTHETIC-STUBS-20261120",
+          "seconds": 5.2,
+          "status": "passed"
+        },
+        {
+          "exit_code": 77,
+          "id": "probe:paper-risk-journey",
+          "kind": "probe",
+          "owner": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
+          "seconds": 26.78,
+          "status": "skipped"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:paper-risk-policy-binding",
+          "kind": "probe",
+          "owner": "PAPER-RISK-POLICY-PROVENANCE-20261121",
+          "seconds": 16.5,
+          "status": "passed"
+        },
+        {
+          "exit_code": 77,
+          "id": "probe:persona-member-book-admission",
+          "kind": "probe",
+          "owner": "POOL-MEMBER-JOINED-AT-CARRY-20261126",
+          "seconds": 24.63,
+          "status": "skipped"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:persona-pool-member-rules",
+          "kind": "probe",
+          "owner": "BFF-PERSONA-STRATEGY-VISIBILITY-20261119",
+          "seconds": 22.99,
+          "status": "passed"
+        },
+        {
+          "exit_code": 77,
+          "id": "probe:persona-risk-profile-change",
+          "kind": "probe",
+          "owner": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123",
+          "seconds": 0.07,
+          "status": "skipped"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:trade-journey-parked-expired",
+          "kind": "probe",
+          "owner": "TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127",
+          "seconds": 4.65,
+          "status": "passed"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:trade-journey-readable",
+          "kind": "probe",
+          "owner": "BFF-TRADE-JOURNEY-READABLE-20261120",
+          "seconds": 15.24,
+          "status": "passed"
+        },
+        {
+          "exit_code": 0,
+          "id": "probe:trading-pulse-operator",
+          "kind": "probe",
+          "owner": "BFF-TRADING-PULSE-OPERATOR-FACTS-20261122",
+          "seconds": 23.31,
+          "status": "passed"
+        },
+        {
+          "exit_code": 0,
+          "failedRoutes": [],
+          "id": "check:management-crawl",
+          "kind": "check",
+          "owner": "ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126",
+          "required": true,
+          "seconds": 334.97,
+          "status": "passed"
+        }
+      ],
+      "failed_check_owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125",
+      "failed_reasons": [
+        "hypothesis_cards",
+        "template_search",
+        "gate_attempts"
+      ],
+      "skipped_are_passed": false,
+      "manifest_accepted_label_is_whole_release_acceptance": false
+    },
+    "retained_artifacts_inspected": [
+      {
+        "repository": "ajoe734/pantheon",
+        "run_id": "46231017180",
+        "artifact_id": "15301042675",
+        "name": "dev-acceptance-verdict-46231017180-1",
+        "archive_digest": "sha256:8637319b2478d7ae05a66297cb3f1779d2d3459a322626767539bc5d0ece0e29",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/46231017180/artifacts/15301042675",
+        "files": [
+          {
+            "path_in_artifact": "acceptance-crawl.json",
+            "bytes": 15589,
+            "sha256": "c91b2941091315efb8b8bd95203e7466ab0fad9f4a2002c08e6e360c196d26f1"
+          },
+          {
+            "path_in_artifact": "acceptance-verdict.json",
+            "bytes": 17812,
+            "sha256": "6f6510d198b5a13d90ba6b6b9c90fa7e57b1fe6d9d17ea2a411b3c3206159a49"
+          }
+        ],
+        "finding": "Official 111-route post-switch pass; no request timings in route entries."
+      },
+      {
+        "repository": "ajoe734/pantheon",
+        "run_id": "46231017180",
+        "artifact_id": "15301366904",
+        "name": "pantheon-cross-repo-release-46231017180-1",
+        "archive_digest": "sha256:1e90a3c6cc328cac9773613c045d468256d6239fc07ad6a16aebd290a22ac5ca",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/46231017180/artifacts/15301366904",
+        "files": [
+          {
+            "path_in_artifact": "release-controller-accepted.json",
+            "bytes": 15876,
+            "sha256": "9b465783a78d97b3ad69e10478ab307afc6877e3c08b2a59269d75e7ea215b84"
+          }
+        ],
+        "finding": "Exact served pair, FE gate and FE deploy run links; no full post-switch timing crawl."
+      },
+      {
+        "repository": "ajoe734/execute-plans",
+        "run_id": "46234938906",
+        "artifact_id": "15300551914",
+        "name": "pantheon-integration-evidence-attempt-1",
+        "archive_digest": "sha256:da68094fd8115eb909b3aa9555f315eaabfac3d84d319884fd1f681011cdcf3c",
+        "url": "https://github.com/ajoe734/execute-plans/actions/runs/46234938906/artifacts/15300551914",
+        "files": [
+          {
+            "path_in_artifact": "current-run/management-hosted-acceptance-2026-11-29.json",
+            "bytes": 824602,
+            "sha256": "9cdce89f75ab0c411b953348ec47ef507903a389a5f30c3de32e2a7b42b018fb"
+          },
+          {
+            "path_in_artifact": "current-run/route-timing-2026-11-29.json",
+            "bytes": 787,
+            "sha256": "061d803223a4d8afee13e45a21cafa8bdcd9051711a7c34336ce17f31f3c1a47"
+          },
+          {
+            "path_in_artifact": "current-run/request-waterfall-2026-11-29.json",
+            "bytes": 18781,
+            "sha256": "4bb90d1bb30c7bd9d4487d9583a022565739f7306fd373cb1896f1d91e37d1a1"
+          },
+          {
+            "path_in_artifact": "current-run/release-identity.json",
+            "bytes": 589,
+            "sha256": "3f4ee5d74037c78d84129db95626f2e7b939214cdb168e076933eb4dd5ab7fc2"
+          }
+        ],
+        "finding": "115-route detailed crawl has timing/bffRequests but targets localhost preview before switch. route-timing/request-waterfall cover only /management/evidence on the same preview."
+      },
+      {
+        "repository": "ajoe734/execute-plans",
+        "run_id": "46236890044",
+        "artifact_id": "15300833722",
+        "name": "pantheon-dev-fe-deploy-evidence-attempt-1",
+        "archive_digest": "sha256:7f6754fe5f5a8575ef7000b0113d1f23b8f6ebcc9d719191d2366df484223747",
+        "url": "https://github.com/ajoe734/execute-plans/actions/runs/46236890044/artifacts/15300833722",
+        "files": [
+          {
+            "path_in_artifact": "controller/evidence.json",
+            "bytes": 13941,
+            "sha256": "78790b1e8781691dd1d1fff7111f0152f264232dbdafa86b691d5d42020a6a9d"
+          },
+          {
+            "path_in_artifact": "controller/browser-probe-post_switch.json",
+            "bytes": 14086,
+            "sha256": "e3d22344b0bbe270791f672c9b5bcf26e85e6733ee69f71141d2108a1d199b5e"
+          },
+          {
+            "path_in_artifact": "controller/accepted-deployment.json",
+            "bytes": 6041,
+            "sha256": "243bcc244d9a6ba11bb77310fe6dc5f170b9eccd475753a764ab25a8ee6bc652"
+          }
+        ],
+        "finding": "Switch event and hosted browser release-policy probe, not the full management per-request crawl."
+      }
+    ],
+    "excluded_timing_crawl": {
+      "run_id": "46234938906",
+      "started_at": "2026-11-29T07:04:45.412Z",
+      "generated_at": "2026-11-29T07:10:29.323Z",
+      "fe_base": "http://127.0.0.1:4173",
+      "bff_base": "https://api.dev.mvl-cap.tw",
+      "routes": 115,
+      "route_entry_has_timing": true,
+      "satisfies_AC2": false,
+      "reason": "Preview origin and before switch.commit at 07:38:58.160Z, not a rerun against the deployed hosted pair."
+    },
+    "missing_timing_transport": {
+      "source_commit": "787c4b1cc33a4758ea4d9ca96ebe897d19c55377",
+      "source_path": "scripts/dev_acceptance_stage.py",
+      "summary": "summarize_crawl at lines 368-413 emits path/kind/status/dataPass; failed routes alone may carry bounded failedReads elapsedMs. It does not retain successful bffRequests/timing.",
+      "lifetime": "_run_crawl at lines 576-600 uses TemporaryDirectory(prefix=acceptance-crawl-); the raw crawl-output report is deleted on leaving the context.",
+      "upload": ".github/workflows/nonprod-deploy.yml Upload acceptance verdict retains only acceptance-verdict.json and acceptance-crawl.json.",
+      "required_next_action": "Coordinator runs the existing read-only crawler against the bookended hosted FE/BFF pair and retains the full raw JSON with route timing/bffRequests, digest, auth role, window, and per-route slowest completed attributed data read. If the pair moved, record the new exact pair; do not relabel old measurements.",
+      "worker_viewer_credentials_present": false,
+      "note": "No ACCEPTANCE_VIEWER_CLIENT_ID/SECRET or bearer provided in this dispatch. No login attempted, credential fabricated, fresh crawl claimed, or workflow changed."
+    },
+    "prerequisite_inclusion": [
+      {
+        "task_id": "BFF-QUARTERLY-RANKING-READ-LATENCY-20261114",
+        "repository": "ajoe734/pantheon",
+        "merge_commit": "d7141eb45a600739255d8910fd0aab531a08a4c0",
+        "candidate_sha": "787c4b1cc33a4758ea4d9ca96ebe897d19c55377",
+        "included": true,
+        "exit_code": 0
+      },
+      {
+        "task_id": "BFF-PERSONA-HEALTH-AND-LEAGUE-READS-20261114",
+        "repository": "ajoe734/pantheon",
+        "merge_commit": "a9284b68c1150ab11efe5ae6d3d7039d960b2b9f",
+        "candidate_sha": "787c4b1cc33a4758ea4d9ca96ebe897d19c55377",
+        "included": true,
+        "exit_code": 0
+      },
+      {
+        "task_id": "BFF-DEPLOYMENTS-LIST-STAGE-TRUTH-20261114",
+        "repository": "ajoe734/pantheon",
+        "merge_commit": "0f4b0bed66c181bc91f01bfabc3208419d66b8b8",
+        "candidate_sha": "787c4b1cc33a4758ea4d9ca96ebe897d19c55377",
+        "included": true,
+        "exit_code": 0
+      },
+      {
+        "task_id": "SOURCE-EVIDENCE-READ-COST-20261114",
+        "repository": "ajoe734/pantheon",
+        "merge_commit": "98b87aae226ab797fdce316fd5a6aed2565b44cc",
+        "candidate_sha": "787c4b1cc33a4758ea4d9ca96ebe897d19c55377",
+        "included": true,
+        "exit_code": 0
+      },
+      {
+        "task_id": "FE-MGMT-DETAIL-NOT-FOUND-AND-AUTH-PROBE-20261114",
+        "repository": "ajoe734/execute-plans",
+        "merge_commit": "a47e6eecff4d6e02725084278efae8a599694035",
+        "candidate_sha": "4152839957ff782fe095fe9e10d307129bbf122b",
+        "included": true,
+        "exit_code": 0
+      },
+      {
+        "task_id": "FE-GATE-CRAWLER-ROUTE-ATTRIBUTION-20261114",
+        "repository": "ajoe734/execute-plans",
+        "merge_commit": "7a2f02e0bfdef2610f960ffb1fae87fe7ee98df5",
+        "candidate_sha": "4152839957ff782fe095fe9e10d307129bbf122b",
+        "included": true,
+        "exit_code": 0
+      },
+      {
+        "task_id": "FE-CRAWL-CANONICAL-READ-ATTRIBUTION-20261114",
+        "repository": "ajoe734/execute-plans",
+        "merge_commit": "452d5494b01a076b309529ee3404cdf4295bf2d8",
+        "candidate_sha": "4152839957ff782fe095fe9e10d307129bbf122b",
+        "included": true,
+        "exit_code": 0
+      },
+      {
+        "task_id": "FE-CRAWL-OPAQUE-DETAIL-ID-20261114",
+        "repository": "ajoe734/execute-plans",
+        "merge_commit": "25eb22021027e18bbf0b32fb3acc16357e37b986",
+        "candidate_sha": "4152839957ff782fe095fe9e10d307129bbf122b",
+        "included": true,
+        "exit_code": 0
+      }
+    ],
+    "historical_data_notice": "All other crawl/timing sections, including historical_routes_root_45740904149, describe Nov 26 releases only. They are not timing evidence for Root 46231017180.",
+    "residual_findings_outside_scope": [
+      {
+        "id": "RESIDUAL-DISCOVERY-PIPELINE-ROOT-46231017180",
+        "register_class": "RC2 / discovery existing chain",
+        "owning_task": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110 / DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125",
+        "observed_on": "official artifact 15301042675, verdict generated 2026-11-29T07:54:21Z",
+        "summary": "Whole release remains deployed, not accepted: only executed failed check is discovery-pipeline (hypothesis_cards/template_search/gate_attempts). The template search cites a historical 00:55:28Z attempt; not a new post-switch regression. No new task or runtime fix opened."
+      },
+      {
+        "id": "RESIDUAL-PAPER-FLEET-READINESS-20261129",
+        "register_class": "RC2 paper/market-input / RC1 steady-health",
+        "owning_task": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 (coordinator already notified)",
+        "observed_on": "coordinator backup hosted-stack-comparison.json at 2026-11-29T09:53:26.983596+00:00; HANDOFF.md",
+        "summary": "Coordinator observed all 58 expected services running at exact Root sample images with no restart deltas, but paper-fleet-reconciler unhealthy (SPY market-input TimeoutError). This worker did not re-probe or repair that domain; no claim of current all-service health. Carry the existing residual through the original release/persona/market-data owners."
+      }
+    ]
+  },
   "problem_register_binding": {
     "root_cause_classes": [
       "RC1 WP1.2",
@@ -211,7 +629,7 @@
     {"id": "RESIDUAL-ACCEPTANCE-STAGE-NON-IDENTITY-503-AND-SETTLE-20261126", "register_class": "RC1 WP1.2 / RC6 WP6.3", "owning_task": "BFF-PERSONA-HEALTH-AND-LEAGUE-READS-20261114 / BFF-STRATEGIES-DEFAULT-PAGE-BOUNDED-READ-20261125 / FE-MGMT-DETAIL-NOT-FOUND-AND-AUTH-PROBE-20261114 / FE-CRAWL-FAILED-READ-DETAIL-20261126", "observed_on": "Root 45740904149 Post-deploy acceptance verdict job 139687776343 (artifact dev-acceptance-verdict-45740904149-1, id 15086869630)", "summary": "3 of the 14 failedRoutes in Root 45740904149 check:management-crawl are non-identity BFF/settle failures during the 04:17Z-04:28Z crawl window: (1) /management/runtimes api_data_failure on secondary GET /bff/management/persona-fleet HTTP 503; (2) /management/risk loading_unresolved, data_reads_incomplete on GET /bff/strategies exceeding SETTLE_TIMEOUT_MS=20000 under 10-slice concurrent fanout; (3) /management/human-inbox/readiness_blocker%3Apersona%3Apersona-tw-equity rendered_data_error, no_completed_route_data, api_data_failure when full-inbox not-found scan get_human_inbox(page_size=2000) returned HTTP 503 human_inbox_partial_read instead of HTTP 404. In addition, GET /bff/deployments live-id discovery did not resolve an ID in that crawl (110 vs 111 routes), and pre-switch FE gate 45747260884 step mgmt_hosted_accept exited 1 with 'BFF_AUTH_TOKEN is required'."},
     {"id": "RESIDUAL-TRADING-PULSE-OPERATOR-PROBE-MISMATCH-20261126", "register_class": "RC2 WP2.1 / RC6 WP6.5", "owning_task": "TRADING-PULSE-PROBE-CURRENCY-SOURCE-20261126 (follow-up to BFF-TRADING-PULSE-OPERATOR-FACTS-20261122)", "observed_on": "Root 45740904149 Post-deploy acceptance verdict job 139687776343 (artifact dev-acceptance-verdict-45740904149-1, id 15086869630)", "summary": "In Root 45740904149 acceptance-verdict.json, probe:trading-pulse-operator (owner BFF-TRADING-PULSE-OPERATOR-FACTS-20261122) exited 1 (status=failed, 19.66s) reporting failed=['pnl_group_denominator_mismatch', 'pnl_group_scope_mismatch', 'pnl_group_value_mismatch', 'ranking_denominator_mismatch:pnl', 'ranking_observation_coverage_mismatch:pnl'] across persona_count=3, runtime_count=3. Coordinator 6b39a12c opened TRADING-PULSE-PROBE-CURRENCY-SOURCE-20261126 at 2026-11-26T05:19Z."}
   ],
-  "routes": [
+  "historical_routes_root_45740904149": [
     {"idx": 1, "path": "/management/performance", "kind": "nav", "status": "ok", "dataPass": true, "elapsedMs": 3149, "reads": 6, "slowestRead": "GET /bff/management/portfolio-book/holdings", "httpStatus": 200, "startMs": 1690, "finishMs": 3098, "durationMs": 1408, "preSwitch_8e67d240e034_durationMs": 3128, "crawlA_b3f93d448f44_status": "ok", "crawlA_b3f93d448f44_slowestRead": "GET /bff/management/portfolio-book/holdings", "crawlA_b3f93d448f44_httpStatus": 200, "crawlA_b3f93d448f44_durationMs": 4681},
     {"idx": 2, "path": "/management/performance?tab=attribution", "kind": "detail-or-alias", "status": "ok", "dataPass": true, "elapsedMs": 5622, "reads": 9, "slowestRead": "GET /bff/management/persona-fleet", "httpStatus": 200, "startMs": 577, "finishMs": 5569, "durationMs": 4992, "preSwitch_8e67d240e034_durationMs": 3614, "crawlA_b3f93d448f44_status": "ok", "crawlA_b3f93d448f44_slowestRead": "GET /bff/management/performance-attribution", "crawlA_b3f93d448f44_httpStatus": 200, "crawlA_b3f93d448f44_durationMs": 4979},
     {"idx": 3, "path": "/management/performance?tab=shadow", "kind": "detail-or-alias", "status": "ok", "dataPass": true, "elapsedMs": 636, "reads": 5, "slowestRead": "GET /bff/me", "httpStatus": 200, "startMs": 67, "finishMs": 472, "durationMs": 405, "preSwitch_8e67d240e034_durationMs": 279, "crawlA_b3f93d448f44_status": "ok", "crawlA_b3f93d448f44_slowestRead": "GET /bff/me", "crawlA_b3f93d448f44_httpStatus": 200, "crawlA_b3f93d448f44_durationMs": 548},
