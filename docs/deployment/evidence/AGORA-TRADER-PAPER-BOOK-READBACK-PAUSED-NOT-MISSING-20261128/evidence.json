@@ -1,0 +1,136 @@
+{
+  "task_id": "AGORA-TRADER-PAPER-BOOK-READBACK-PAUSED-NOT-MISSING-20261128",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC4 Agora servant row; repair of merged T7/T12",
+  "delivery": {
+    "source": "implemented; independent review and merge pending",
+    "hosted": "pending deployment and read-only browser proof",
+    "accepted": false
+  },
+  "base": {
+    "commit": "0ebe37dac5e30567455a9d7e406c83d994b16a46",
+    "original_implementation_base": "f7dc87c6d3bdaec57eb06e3b512a2c13599d5c7b",
+    "dependency_pr": 8033,
+    "dependency_satisfied": true
+  },
+  "changes": [
+    "Only the read path opts into active/pending_pause/paused/draining validation; ensure keeps existing active-only and market-admission repair semantics.",
+    "Both routes project Runtime-Manager status and its admission/exclusion/pause reason from the receipt already read.",
+    "Trading Room no longer catches every reader exception. An explicit PaperBookNotFoundError distinguishes absent/foreign records from reader failures, including malformed or failed owner reads.",
+    "Typed coordination errors return 409 and a reason_code; expected raw transport/configuration/receipt errors return 503 and a reason_code.",
+    "Trading Room reads amount/currency from the production starting_capital object; this blocked 200 responses with the real reader.",
+    "Existing deliberate-pause regression expects GET/direct read success for the original binding ID; ensure refusal, zero Runtime-Manager transitions/deploys, and zero Capital non-GETs on direct/HTTP reads remain intact."
+  ],
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_status": 0,
+      "result": "checkout-scoped interpreter provisioned with inherited worker dependencies"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_agora_paper_book_readback.py --tb=short",
+      "exit_status": 0,
+      "result": "76 passed, 3 dependency deprecation warnings in 51.19s after current-dev merge and original-binding assertions",
+      "local_log": "/tmp/paused-book-resume-tests.log"
+    },
+    {
+      "command": "node --check /tmp/paused-book-browser-probe.js (probe_javascript extracted from this manifest)",
+      "exit_status": 0,
+      "result": "syntax valid; not hosted execution"
+    },
+    {
+      "command": "git diff --check",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "on caller GET only; no new recurring work",
+    "remote_reads_per_provisioned_request": {
+      "capital_get": 2,
+      "runtime_manager_list_by_pool": 1,
+      "extra": 0,
+      "retries_added": 0
+    },
+    "new_writers": 0,
+    "new_persistent_objects": 0,
+    "new_bytes_per_day": 0,
+    "size_and_count_at_hosted_scale": "two scalar state/reason fields per response; uses the one existing owner binding receipt, independent of fleet size",
+    "cap": "existing one non-terminal RuntimeBinding invariant; multiple bindings remain a typed failure",
+    "cleanup": "response objects are request-local; no new retained data or cleanup job",
+    "unchanged_existing_behavior": "The pre-existing Trading Room fill/decision-lock reconciliation is untouched; this change introduces no writer."
+  },
+  "register": {
+    "path": "docs/operations/problem-register.md",
+    "state": "RC4 Agora servant row already names this task and dependency, as requested by the register owner; no register edit in this PR"
+  },
+  "scope_note": "Human/Ops admitted test_trader_paper_book_provisioning.py into this task's canonical artifact contract on 2026-11-29. The existing PR already changes its paused read expectations to 200. This continuation retains those expectations and adds original-binding identity assertions; provisioning/ensure implementation and authority remain unchanged.",
+  "resumption": {
+    "date": "2026-11-29",
+    "pr": 8061,
+    "previous_head": "8c13a622ca22004ce207438ec1c2574a00be3a63",
+    "base_sync_commit": "8e5b16d2c64898e851d20c0fa1631e791f9c8cbf",
+    "exploratory_validation": "An additional zero-Capital-write assertion on ensure failed (75 passed, 1 failed, exit 1 in 52.26s). It was removed: existing ensure invokes governed risk-policy repair before paused-binding refusal, and this repair explicitly preserves ensure behavior. The original zero-Capital-write assertions on GET and direct reads remain unchanged. This failed exploratory run is not counted as passing validation.",
+    "final_validation": "All foreground batches collected: provisioning exit 0; focused pytest exit 0 (76 passed in 51.19s); JSON/probe syntax validation and git diff --check exit 0."
+  },
+  "ci_return_diagnosis": {
+    "date": "2026-11-29",
+    "tested_head": "4c0fac8ea4598d0fa21318829015dccdb952ec36",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46260550776/job/141339370556",
+    "observed_failure": "Run openclaw-gateway-adapter service tests timed out after 10 minutes without pytest output. The later plugin, telemetry (615 passed, 3 skipped, 54 subtests) and Capital (489 passed, 15 skipped) steps passed. This CI timeout is a failure, not passing evidence.",
+    "register_class": "RC1 existing step-timeout instance in docs/operations/problem-register.md (dev run 45977723080 and PR7965 run 46000529330); same symptom, root cause not established",
+    "local_validation": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py",
+        "exit_status": 0,
+        "result": "checkout-scoped imports verified from a foreign working directory"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_agora_paper_book_readback.py --tb=short",
+        "exit_status": 0,
+        "result": "76 passed, 3 warnings in 52.80s",
+        "local_log": "/tmp/agora-paused-focused-resume.log"
+      },
+      {
+        "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -vv services/openclaw-gateway-adapter -o faulthandler_timeout=45",
+        "exit_status": 0,
+        "result": "765 passed, 9 skipped, 35 subtests passed, 3 warnings in 85.19s; no timeout reproduced",
+        "local_log": "/tmp/agora-paused-adapter-local.log"
+      }
+    ],
+    "disposition": "No readback source defect was established. Preserve product code, test assertions and CI timeout limits. Publish this task-scoped evidence update for fresh required CI and independent Claude2 review; local passes do not waive CI or prove hosted acceptance.",
+    "retry_attempt": "gh run rerun --job 141339370556 exited 1: job cannot be rerun while the original run still has running work. No retry completion is claimed."
+  },
+  "hosted_acceptance": {
+    "status": "pending; local TestClient fixtures are not hosted proof",
+    "prerequisites": [
+      "Independent Claude2 review and supervisor merge",
+      "Deployment manifest serves a BFF commit containing this task",
+      "Authenticated admintest browser session; perform no ensure or binding transitions"
+    ],
+    "probe_kind": "read-only JavaScript function for Playwright page.evaluate or an authenticated browser execution context",
+    "probe_javascript": "async ({ bffOrigin, authorization, expectedStatus = \"paused\", expectedReason = \"market_input_missing\", expectAbsent = false }) => {\n  const paths = [\"/bff/agora/servant/paper-book\", \"/bff/agora/trading-room/paper-book\"];\n  const results = [];\n  for (const path of paths) {\n    const response = await fetch(new URL(path, bffOrigin), {\n      method: \"GET\", credentials: \"include\", cache: \"no-store\",\n      headers: authorization ? {Authorization: authorization} : {}\n    });\n    const payload = await response.json();\n    if (expectAbsent) {\n      const reason = (payload.detail?.error ?? payload.error)?.details?.reason;\n      if (response.status !== 404 || reason !== \"paper_book_not_found\") throw new Error(`${path}: expected typed absence`);\n      results.push({path, status: response.status, reason});\n    } else {\n      const data = payload.data ?? payload;\n      const book = data.paper_book ?? data;\n      if (response.status !== 200 || book.runtime_binding_status !== expectedStatus || book.runtime_binding_reason_code !== expectedReason) {\n        throw new Error(`${path}: state or reason mismatch (${response.status})`);\n      }\n      results.push({path, status: response.status, binding_status: book.runtime_binding_status, reason_code: book.runtime_binding_reason_code});\n    }\n  }\n  return results;\n}",
+    "execution": "Read this JSON, evaluate probe_javascript as a function in a real browser, supply the current BFF origin and current session authorization via harness memory (or cookies), and record only the returned result. Repeat with expectAbsent=true for a verified bookless trader session. Do not record authorization or cookies.",
+    "required_evidence": [
+      "hosted manifest exact FE/BFF identities and deploy run",
+      "admintest both GET routes return 200/status paused/reported reason",
+      "bookless dev trader both GET routes return 404 paper_book_not_found, or owner evidence that no such bookless trader exists"
+    ],
+    "safety": "The probe issues two GETs per run; it never provisions, pauses, resumes, trades or changes a book. It fails if the natural binding state differs; do not mutate state to manufacture proof."
+  },
+  "residual_findings": [
+    {
+      "finding": "PR8061 run 46260550776 repeats the registered RC1 OpenClaw adapter step timeout without pytest output; the unchanged suite passes locally in 85.19s, so its CI-only cause remains unresolved.",
+      "disposition": "Attach this instance to the existing RC1 step-timeout row through the remediation mechanisms/register owner. No adapter or CI source repair is included in this RC4 readback task. Fresh required CI must pass before supervisor integration."
+    },
+    {
+      "finding": "Current Runtime-Manager canonical RuntimeBindingStatus enum has no draining member; the read path supports a draining owner receipt without changing the owner status machine.",
+      "disposition": "No runtime-manager/reconciler change in this repair; draining read semantics verified using a recorded-owner-shaped receipt."
+    },
+    {
+      "finding": "Hosted paused and bookless proof requires a post-merge deployment; no hosted acceptance is claimed here.",
+      "disposition": "Owner/coordinator must record real browser proof after deployment before acceptance/terminal closeout."
+    }
+  ]
+}
