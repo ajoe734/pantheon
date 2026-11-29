@@ -577,8 +577,10 @@ available-time values in existing price stores are changed. The market feed and
 source window attestation overlay these observations on existing price captures;
 a status observation cannot create missing price coverage. Thus extra bytes in
 `normalized/tw_price_daily`, price Parquet, daily manifests and lineage are **0**.
-Auxiliary normalized/raw summary files and the adapter's existing raw bundle
-cache do grow; the budget below includes them.
+Evidence-only full-window and inventory reads keep known/unknown status and
+references without retaining all historical non-traded code sets in memory;
+the regular market feed still reads those codes. Auxiliary normalized/raw
+summary files and the adapter's existing raw bundle cache do grow; the budget below includes them.
 
 A closed weekday needs either both official holiday schedules or both venues'
 HTTP-200 dated no-data observations. One empty venue is insufficient, including
@@ -652,13 +654,19 @@ Budget for the observed 990-page plan (one-time, no daily recurring writer):
   observations over both capped ledgers means about 3.1 GiB for the entire
   mode. If all pages arrive/drain in one day, that is the one-time daily growth;
   thereafter this command adds 0 bytes/day. No 13 GB price-file duplicate.
-- Ordinary source limits are 1,000 records/pull and 600 s cadence. The current
-  hosted path has previously drained roughly 16 old bundles/pull; at that
-  conservative rate 990 summaries take 62 successful source pulls, about
-  10.3 h at one pull/10 min, plus newest-market and holiday/suspension slots.
-  This is a planning estimate: backlog barriers, deadline/raw-byte budgets and
-  service availability can extend it. Stop producing further batches if
-  pending intake or disk use exceeds the planned bound.
+- Ordinary source limits are 1,000 records/pull and 600 s cadence;
+  successful incomplete deliveries remain eligible for continuation. The
+  recorded hosted observation (`tpex_backfill_16_per_pull_20261119.md` in the
+  market-data acceptance directory) measured **16 rows per TPEx pull**, about
+  **480 rows/venue/hour**, with the two sources alternating each tick. At that
+  row throughput 495 summary records/venue would take about **1.03 h**, but
+  each summary now has its own page/metadata reads, so this is a projection,
+  not observed status-bundle throughput. Reserve about **16.5 h** at just one
+  summary per venue per two-minute turn, plus newest-market and holiday/
+  suspension slots. If continuations cannot run, a one-record-per-600-s
+  schedule is slower still (82.5 h/venue). Measure actual throughput after
+  approval; do not change cadence/concurrency to force this estimate. Stop
+  producing further batches if pending intake or disk use exceeds the plan.
 - Hosted raw response caches and the finite normalized summaries are retained
   with their historical prices as bounded audit evidence. No automatic raw-cache
   expiry is claimed for this mode; they are not disposable after acceptance.

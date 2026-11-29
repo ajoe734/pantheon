@@ -1224,7 +1224,33 @@
     "services/source_ingestion/market_data_storage.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+   "scoped_budgets": [
+    {
+     "name": "Historical all-market status recollection bundles, resume ledgers and tw_market_status_capture auxiliary evidence",
+     "task": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
+     "owner": "market-data domain cb4f6795 / source_ingestion",
+     "writer": "collector_stack.backfill.run_backfill(status_only=True); existing CollectorBundleAdapter and MarketDataStorageWriter",
+     "register_class": "RC2",
+     "bound_status": "bounded",
+     "cadence": "Explicit operator-approved foreground batches only after 2026-11-30 full-day acceptance; default 10 dates/batch (max 50), serial requests >=5 s apart. Existing hosted 600 s source schedule drains summaries; no new recurring job.",
+     "count_at_hosted_scale": "Observed baseline: 495 dated pages per venue, 990 total. Hard cap 600 completed dates per venue (1200 observations), 2 ledger files, 1 lock file and at most 1 transient ledger replacement per serial batch.",
+     "size": "Per response <=2 MiB, <=60000 parsed rows, <=128 KiB summary. Collector <=2.3 MiB/page (~2.3 GiB/990); hosted raw cache plus raw/normalized summaries <=2.6 MiB/page (~2.6 GiB/990). Local two-row fixture: collector 13512 B; adapter cache 2457 B; raw summary 3685 B; normalized 3583 B; existing prices 0 B.",
+     "growth_per_day": "One-time up to ~2.6 GiB hosted for baseline 990 pages if drained in one day; at most ~3.1 GiB over 1200 capped observations. Then 0 additional bytes/day from this mode. Collector default batch <=23 MiB; no price-run or daily_bars growth.",
+     "cap": "600 distinct dates/venue in status-recollect ledgers; CLI max 50 dates/batch, default 10; response 2 MiB; summary 128 KiB; page 60000 rows. Inventory is bounded to 800 sessions/1600 calendar days and <=600 planned dates/venue.",
+     "cleanup": "Existing collector 90-day bundle prune; finite hosted raw response caches and normalized summaries retained with prices as bounded audit evidence (no automatic raw-cache expiry claimed); retain 2 small resume ledgers, unlink transient ledger temp even on failure; remove transferred inventory after approved-run hashes/counts archived.",
+     "readers": [
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/survivorship_attestation.py"
+     ],
+     "bound_proof": {
+      "file": "deploy/collector/collector_stack/backfill.py",
+      "contains": "STATUS_MAX_DATES = 600"
+     },
+     "kind": "jsonl",
+     "growth_driver": "At most one retained observation per authorized historical date and venue, capped by the separate 600-date ledgers; stable source identity/content hash on resume."
+    }
+   ]
   },
   {
    "bound_status": "unreviewed",
@@ -6181,30 +6207,6 @@
     "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-SLIM-DIRECTORY-20261128/evidence.json"
    },
    "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-READ-REUSE-20261127/evidence.json"
-  },
-  {
-   "name": "Historical all-market status recollection bundles, resume ledgers and tw_market_status_capture auxiliary evidence",
-   "task": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
-   "owner": "market-data domain cb4f6795 / source_ingestion",
-   "writer": "collector_stack.backfill.run_backfill(status_only=True); existing CollectorBundleAdapter and MarketDataStorageWriter",
-   "register_class": "RC2",
-   "bound_status": "bounded",
-   "cadence": "Explicit operator-approved foreground batches only after 2026-11-30 full-day acceptance; default 10 dates/batch (max 50), serial requests >=5 s apart. Existing hosted 600 s source schedule drains summaries; no new recurring job.",
-   "count_at_hosted_scale": "Observed baseline: 495 dated pages per venue, 990 total. Hard cap 600 completed dates per venue (1200 observations), 2 ledger files, 1 lock file and at most 1 transient ledger replacement per serial batch.",
-   "size": "Per response <=2 MiB, <=60000 parsed rows, <=128 KiB summary. Collector <=2.3 MiB/page (~2.3 GiB/990); hosted raw cache plus raw/normalized summaries <=2.6 MiB/page (~2.6 GiB/990). Local two-row fixture: collector 13512 B; adapter cache 2457 B; raw summary 3685 B; normalized 3583 B; existing prices 0 B.",
-   "growth_per_day": "One-time up to ~2.6 GiB hosted for baseline 990 pages if drained in one day; at most ~3.1 GiB over 1200 capped observations. Then 0 additional bytes/day from this mode. Collector default batch <=23 MiB; no price-run or daily_bars growth.",
-   "cap": "600 distinct dates/venue in status-recollect ledgers; CLI max 50 dates/batch, default 10; response 2 MiB; summary 128 KiB; page 60000 rows. Inventory is bounded to 800 sessions/1600 calendar days and <=600 planned dates/venue.",
-   "cleanup": "Existing collector 90-day bundle prune; finite hosted raw response caches and normalized summaries retained with prices as bounded audit evidence (no automatic raw-cache expiry claimed); retain 2 small resume ledgers, unlink transient ledger temp even on failure; remove transferred inventory after approved-run hashes/counts archived.",
-   "readers": [
-    "services/source_ingestion/candidate_pool_market_feed.py",
-    "services/source_ingestion/survivorship_attestation.py"
-   ],
-   "bound_proof": {
-    "file": "deploy/collector/collector_stack/backfill.py",
-    "contains": "STATUS_MAX_DATES = 600"
-   },
-   "kind": "jsonl",
-   "growth_driver": "At most one retained observation per authorized historical date and venue, capped by the separate 600-date ledgers; stable source identity/content hash on resume."
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",

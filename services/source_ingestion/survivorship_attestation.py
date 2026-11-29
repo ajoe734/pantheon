@@ -180,7 +180,7 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str]) -> dict[
         from .candidate_pool_market_feed import (
             _read_captures_from_daily_bars, _read_closed_days, _suspension_captures)
 
-        captures = _read_captures_from_daily_bars(root, [s for s in window if s in stored])
+        captures = _read_captures_from_daily_bars(root, [s for s in window if s in stored], include_symbols=False)
         known, unknown = _suspension_captures(paths[SUSPENSION_DATASET], window, captures)
         result = attest_survivorship(window, captures, known, _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET]),
                                      suspension_unknown=unknown)
@@ -308,7 +308,7 @@ def _measure_main() -> int:
     if args.recollection_inventory:
         from .candidate_pool_market_feed import _partitions, _read_captures_from_daily_bars, _read_closed_days
 
-        captures = _read_captures_from_daily_bars(args.root, sessions)
+        captures = _read_captures_from_daily_bars(args.root, sessions, include_symbols=False)
         # Include days the venue-capture repair has yet to restore. This scans
         # directory names only, never the 13 GB of price run bodies.
         sessions = sorted(set(sessions) | {p.name[5:] for p in (args.root / "normalized" / "tw_price_daily").glob("date=*")})

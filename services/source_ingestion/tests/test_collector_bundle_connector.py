@@ -2865,3 +2865,9 @@ def test_newest_price_precedes_recollection_even_with_later_fetch_timestamp(tmp_
     a.save_resume_cursor(second)
     third = a.pull(cursor=second.next_cursor, max_records=1)
     assert third.records[0].metadata['dataset'] == 'tw_market_status_capture'
+
+
+def test_configured_provider_entry_accepts_status_bundle(tmp_path, monkeypatch):
+    files, _ = _real_status_bundle(tmp_path, monkeypatch)
+    _, records = pull_regime_records(files, tmp_path, monkeypatch, 'collector-tw-twse-price-history')
+    assert len(records) == 1 and records[0].metadata['dataset'] == 'tw_market_status_capture'

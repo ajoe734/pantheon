@@ -164,9 +164,9 @@ def test_evidence_change_misses_memo(window_store, monkeypatch, changed):
     calls = []
     original = feed._read_captures_from_daily_bars
 
-    def read(*args):
+    def read(*args, **kwargs):
         calls.append(True)
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(feed, "_read_captures_from_daily_bars", read)
     second = att.attest_daily_bars_window(window_store, S)
@@ -207,8 +207,8 @@ def test_changed_evidence_during_read_fails_closed(window_store, monkeypatch):
 
     original = feed._read_captures_from_daily_bars
 
-    def raced(*args):
-        captures = original(*args)
+    def raced(*args, **kwargs):
+        captures = original(*args, **kwargs)
         path = window_store / "lineage" / f"date={S[0]}.json"
         path.write_text('{"runs":{}}')
         return captures
@@ -309,3 +309,24 @@ def test_read_only_inventory_exports_existing_sessions_and_status_known(window_s
     assert inventory['sessions'] == S
     assert inventory['status_known'] == {'TWSE': S, 'TPEx': S}
     assert {str(p): p.stat().st_mtime_ns for p in window_store.rglob('*') if p.is_file()} == before
+
+
+def test_full_window_evidence_keeps_status_known_without_retaining_symbol_sets(window_store, monkeypatch):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation
+
+    for day in S:
+        for venue in ('TWSE', 'TPEx'):
+            path = _status_observation(window_store, day, venue, non_traded=[str(i) for i in range(10000, 16000)])
+            doc = json.loads(path.read_text())
+            doc['metadata']['normalized_row']['row_count'] = 6000
+            path.write_text(json.dumps(doc))
+    full = feed._read_captures_from_daily_bars(window_store, S)
+    evidence = feed._read_captures_from_daily_bars(window_store, S, include_symbols=False)
+    assert all(len(c['non_traded']) == 6000 for c in full.values())
+    assert all(c['non_traded'] == set() for c in evidence.values())
+    known, unknown = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, full)
+    expected = att.attest_survivorship(S, full, known, suspension_unknown=unknown)
+    result = att.attest_daily_bars_window(window_store, S)
+    assert result['includes_suspended'] == expected['includes_suspended'] is True
+    assert result['suspended'] == expected['suspended']
