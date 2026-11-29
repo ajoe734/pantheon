@@ -1449,13 +1449,21 @@ def create_servant_router(
                 persona_write_owner=write_owner,
             )
         except PersonaProvisioningCoordinationError as exc:
+            owner_status = getattr(exc, "owner_status", None)
+            owner_down = isinstance(owner_status, int) and owner_status >= 500
+            owner_extra: Dict[str, Any] = {"error": str(exc)[:300]}
+            if getattr(exc, "reason_code", None):
+                owner_extra["reason_code"] = exc.reason_code
+            if owner_status is not None:
+                owner_extra["owner_status"] = owner_status
+                owner_extra["owner_message"] = str(getattr(exc, "owner_message", "") or "")[:300]
             raise bff_error(
-                409,
-                ErrorCode.PRECONDITION_FAILED,
+                503 if owner_down else 409,
+                ErrorCode.UPSTREAM_ERROR if owner_down else ErrorCode.PRECONDITION_FAILED,
                 "Trader servant paper book provisioning failed",
                 str(exc)[:300],
                 precondition_failed="paper_book_provisioning",
-                details_extra={"error": str(exc)[:300]},
+                details_extra=owner_extra,
             ) from exc
 
         envelope = AgoraEnvelope(

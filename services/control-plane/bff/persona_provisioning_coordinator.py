@@ -173,9 +173,16 @@ class PersonaProvisioningCoordinationError(RuntimeError):
         absence_source: str | None = None,
         resolution_status: str | None = None,
         owner_decision_request: Mapping[str, Any] | None = None,
+        owner_status: int | None = None,
+        owner_message: str | None = None,
+        owner: str | None = None,
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code
+        # An owner HTTP refusal keeps the owner's own status and explanation.
+        self.owner_status = owner_status
+        self.owner_message = owner_message
+        self.owner = owner
         self.absence_source = absence_source
         self.resolution_status = resolution_status
         self.owner_decision_request = (

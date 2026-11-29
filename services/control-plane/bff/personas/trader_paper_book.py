@@ -14,11 +14,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import math
 import os
 import re
+import urllib.error
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
@@ -1575,6 +1577,74 @@ def _finalize_trader_paper_book_ledger_record(
     return leased.state
 
 
+def _owner_refusal_error(exc: BaseException) -> Optional[PersonaProvisioningCoordinationError]:
+    """Type an owner HTTP refusal or an unreachable owner; ``None`` for anything else."""
+    if isinstance(exc, urllib.error.HTTPError):
+        status = int(exc.code)
+        message = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - the body is best-effort evidence only
+            raw = ""
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            detail = parsed.get("detail", parsed.get("message")) if isinstance(parsed, Mapping) else None
+            if isinstance(detail, Mapping):
+                detail = detail.get("message") or json.dumps(dict(detail), sort_keys=True)
+            message = str(detail if detail not in (None, "") else raw)
+        message = (message or str(exc.reason or exc.msg or "")).strip()[:500]
+        url = str(getattr(exc, "url", "") or getattr(exc, "filename", "") or "")
+        if status >= 500:
+            code = "paper_book_owner_unavailable"
+        elif status in (401, 403):
+            code = "paper_book_owner_refused"
+        elif status == 409:
+            code = "paper_book_owner_conflict"
+        else:
+            code = "paper_book_owner_rejected"
+        return PersonaProvisioningCoordinationError(
+            f"Owner refused the trader paper book step with HTTP {status}"
+            f"{' at ' + url if url else ''}: {message or exc}",
+            reason_code=code,
+            owner_status=status,
+            owner_message=message,
+        )
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return PersonaProvisioningCoordinationError(
+            f"Owner unreachable during trader paper book provisioning: {exc}",
+            reason_code="paper_book_owner_unavailable",
+            owner_status=503,
+            owner_message=str(exc)[:500],
+        )
+    return None
+
+
+def _typed_owner_refusals(fn: Callable[..., Dict[str, Any]]) -> Callable[..., Dict[str, Any]]:
+    """Raise an owner HTTP refusal from ``fn`` as a typed PersonaProvisioningCoordinationError.
+
+    The ledger row keeps its in-flight generation, so a replay continues from
+    the existing owner ids.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except PersonaProvisioningCoordinationError:
+            raise
+        except Exception as exc:
+            typed = _owner_refusal_error(exc)
+            if typed is None:
+                raise
+            raise typed from exc
+
+    return wrapper
+
+
+@_typed_owner_refusals
 def ensure_trader_paper_book(
     tenant_id: str,
     persona_id: str,
