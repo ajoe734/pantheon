@@ -27,6 +27,8 @@ And preserves create_management_read_models_router for the 5 composed Management
 
 from __future__ import annotations
 
+from services.control_plane.bff.core.owner_reads import json_read_response
+
 import asyncio
 import inspect
 import json
@@ -1689,6 +1691,7 @@ def create_management_router(
     # 3. Management Cockpit Aggregate
     # -----------------------------------------------------------------------
     @router.get("/bff/management/cockpit")
+    @json_read_response
     async def bff_management_cockpit(
         authorization: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
@@ -1749,6 +1752,7 @@ def create_management_router(
     # 4. Trading Pulse
     # -----------------------------------------------------------------------
     @router.get("/bff/management/trading-pulse")
+    @json_read_response
     def bff_management_trading_pulse(
         authorization: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
@@ -1762,6 +1766,7 @@ def create_management_router(
     # 5. Trading Pulse Rankings
     # -----------------------------------------------------------------------
     @router.get("/bff/management/trading-pulse/rankings")
+    @json_read_response
     def bff_management_trading_pulse_rankings(
         limit: int = Query(default=20, ge=1, le=200),
         authorization: Optional[str] = Header(default=None),
