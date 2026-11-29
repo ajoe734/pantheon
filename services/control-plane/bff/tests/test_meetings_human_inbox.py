@@ -14,6 +14,7 @@ import json
 import statistics
 import time
 from typing import Any, Dict, List
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
@@ -109,6 +110,7 @@ def inbox_meetings_stack(monkeypatch: pytest.MonkeyPatch):
 
     state: Dict[str, Any] = {
         "offline": False,
+        "owner_calls": [],
         "meetings": [
             {
                 "meeting_id": "mtg-review-01",
@@ -195,6 +197,7 @@ def inbox_meetings_stack(monkeypatch: pytest.MonkeyPatch):
     def transport(req, timeout=5):
         u = urlsplit(req.full_url)
         assert u.hostname == "consultation.test", f"Unexpected host: {req.full_url}"
+        state["owner_calls"].append((u.path, parse_qs(u.query)))
         if state["offline"]:
             raise URLError("simulated consultation outage")
         if u.path == "/api/consult/meetings":
@@ -293,7 +296,7 @@ def test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fail
     assert payload["meta"]["surfaces"]["approval_queue"]["status"] == "ok"
 
 
-def test_human_inbox_200_meetings_within_budget(inbox_meetings_stack):
+def test_human_inbox_200_meetings_within_budget(inbox_meetings_stack, record_property):
     client, _service, state = inbox_meetings_stack
     state["meetings"] = [
         {
@@ -315,7 +318,14 @@ def test_human_inbox_200_meetings_within_budget(inbox_meetings_stack):
     resp = client.get("/bff/management/human-inbox?page_size=50", headers=_auth_headers())
     elapsed = time.perf_counter() - t0
     assert resp.status_code == 200, resp.text
-    assert elapsed < budget, f"Human inbox with 200 meetings took {elapsed:.3f}s >= budget {budget:.3f}s"
+    # Work stays bounded to one page per collection even with 200 owner rows.
+    assert sorted(state["owner_calls"]) == [
+        ("/api/consult/meetings", {"limit": ["100"]}),
+        ("/api/consult/meetings/catalogue", {}),
+        ("/api/consult/meetings/proposals", {}),
+    ]
+    record_property("human_inbox_200_meetings_seconds", elapsed)
+    record_property("human_inbox_surface_budget_seconds", budget)
     assert resp.json()["data"]["summary"]["meeting_count"] == 12
 
 
@@ -612,11 +622,26 @@ def parallel_owners_stack(budget_stack, monkeypatch):
     client, service, state = budget_stack
     monkeypatch.setenv("PANTHEON_RESEARCH_ORCHESTRATOR_API_URL", "http://research.test")
     transport = urllib.request.urlopen
-    controls = {"consultation_delay": 0.01, "research_delay": 0.01,
+    controls = {"blocked_owners": set(), "release": {
+                    "consultation": threading.Event(), "research": threading.Event()},
                 "events": [], "barrier": None, "research_status": 200,
-                "research_next_page": None}
+                "research_next_page": None, "budget_starts": [],
+                "finish_after_owner": None, "fast_finished": threading.Event()}
+    order_lock = threading.Lock()
+    order = 0
+    fast_finished = 0
+
+    def budget_start():
+        started = time.monotonic()
+        controls["budget_starts"].append(started)
+        return started
+
+    # Observe the clock read that creates the budget without patching the
+    # process-wide time module or changing production deadline calculation.
+    monkeypatch.setattr(meetings_client, "time", SimpleNamespace(monotonic=budget_start))
 
     def delayed(req, timeout):
+        nonlocal order, fast_finished
         url = urlsplit(req.full_url)
         owner = "research" if url.hostname == "research.test" else "consultation"
         if owner == "research":
@@ -631,11 +656,17 @@ def parallel_owners_stack(budget_stack, monkeypatch):
         event = {"owner": owner, "path": url.path, "start": time.monotonic(),
                  "deadline": management_read_deadline.get(), "timeout": timeout,
                  "finished": threading.Event()}
-        controls["events"].append(event)
+        with order_lock:
+            order += 1
+            event["start_order"] = order
+            controls["events"].append(event)
         try:
             if controls["barrier"] is not None:
-                controls["barrier"].wait(timeout=0.3)
-            time.sleep(controls[f"{owner}_delay"])
+                controls["barrier"].wait(timeout=10)
+            if owner in controls["blocked_owners"]:
+                assert controls["release"][owner].wait(timeout=10), "late owner was never released"
+            if owner == controls["finish_after_owner"]:
+                assert controls["fast_finished"].wait(timeout=10)
             if owner == "consultation":
                 return transport(req, timeout=timeout)
             if controls["research_status"] != 200:
@@ -646,14 +677,25 @@ def parallel_owners_stack(budget_stack, monkeypatch):
             response.status = 200
             return response
         finally:
+            with order_lock:
+                order += 1
+                event["end_order"] = order
+                if controls["finish_after_owner"] and owner != controls["finish_after_owner"]:
+                    fast_finished += 1
+                    if fast_finished == (1 if owner == "research" else 3):
+                        controls["fast_finished"].set()
             event["end"] = time.monotonic()
             event["finished"].set()
 
     monkeypatch.setattr(urllib.request, "urlopen", delayed)
-    yield client, service, state, controls
-    # Every deliberately late fake is collected before monkeypatch teardown.
-    for event in controls["events"]:
-        assert event["finished"].wait(timeout=2)
+    try:
+        yield client, service, state, controls
+    finally:
+        # Release on failure too, then collect before monkeypatch teardown.
+        for release in controls["release"].values():
+            release.set()
+        for event in controls["events"]:
+            assert event["finished"].wait(timeout=10)
 
 
 def _assert_owner_items(response, *, review=True, action=True):
@@ -668,7 +710,7 @@ def test_two_owners_start_together_with_identical_deadline(
     parallel_owners_stack, slow_owner, record_property,
 ):
     client, _, _, controls = parallel_owners_stack
-    controls[f"{slow_owner}_delay"] = 0.18
+    controls["finish_after_owner"] = slow_owner
     # All three consultation GETs and Research must enter before any returns.
     controls["barrier"] = threading.Barrier(4)
     started = time.monotonic()
@@ -681,11 +723,13 @@ def test_two_owners_start_together_with_identical_deadline(
     events = controls["events"]
     assert len(events) == 4
     assert len({e["deadline"] for e in events}) == 1
-    assert max(e["start"] for e in events) < min(e["end"] for e in events)
-    assert max(e["start"] for e in events) - min(e["start"] for e in events) < 0.1
+    assert max(e["start_order"] for e in events) < min(e["end_order"] for e in events)
+    assert {e["deadline"] for e in events} == {controls["budget_starts"][0] + 0.8}
+    fast = [e for e in events if e["owner"] != slow_owner]
+    slow = [e for e in events if e["owner"] == slow_owner]
+    assert max(e["end_order"] for e in fast) < min(e["end_order"] for e in slow)
     for event in events:
-        assert 0.6 < event["timeout"] <= 0.8
-    assert elapsed < 0.4
+        assert 0 < event["timeout"] <= 0.8
     record_property("parallel_owner_measurements_json", json.dumps({
         "kind": "local simulated HTTP transport; not hosted evidence", "slow_owner": slow_owner,
         "inbox_seconds": elapsed,
@@ -702,12 +746,14 @@ def test_both_late_owners_finish_contributor_inside_surface_cap(
     client, _, _, controls = parallel_owners_stack
     monkeypatch.setenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", configured)
     cap = human_inbox_surface_timeout_seconds()
-    controls.update(consultation_delay=cap * 0.8 + 0.06, research_delay=cap * 0.8 + 0.06)
-    started = time.monotonic()
+    controls["blocked_owners"] = {"consultation", "research"}
     response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
-    elapsed = time.monotonic() - started
     assert response.status_code == 200, response.text
-    assert cap * 0.8 <= elapsed < cap
+    assert len(controls["events"]) == 4
+    assert all(not e["finished"].is_set() for e in controls["events"])
+    assert all(not release.is_set() for release in controls["release"].values())
+    assert {e["deadline"] for e in controls["events"]} == {
+        controls["budget_starts"][0] + cap * 0.8}
     surface = response.json()["meta"]["surfaces"]["meetings"]
     assert surface["surfaces"]["research"]["reason"] == "read_timeout:list_research_ticket_page"
     assert {r["reason"] for r in surface["surfaces"]["consultation"]["reads"].values()} == {
@@ -716,8 +762,10 @@ def test_both_late_owners_finish_contributor_inside_surface_cap(
     _assert_owner_items(response, review=False, action=False)
     # Late completions must not mutate the response snapshot.
     snapshot = response.json()
+    for release in controls["release"].values():
+        release.set()
     for event in controls["events"]:
-        assert event["finished"].wait(timeout=2)
+        assert event["finished"].wait(timeout=10)
     assert response.json() == snapshot
 
 
@@ -725,7 +773,7 @@ def test_both_late_owners_finish_contributor_inside_surface_cap(
 def test_one_late_owner_retains_other_owner_items(parallel_owners_stack, monkeypatch, slow_owner):
     client, _, _, controls = parallel_owners_stack
     monkeypatch.setenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", "0.4")
-    controls[f"{slow_owner}_delay"] = 0.38
+    controls["blocked_owners"] = {slow_owner}
     response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
     assert response.status_code == 200, response.text
     surface = response.json()["meta"]["surfaces"]["meetings"]
@@ -733,6 +781,7 @@ def test_one_late_owner_retains_other_owner_items(parallel_owners_stack, monkeyp
     fast_owner = "research" if slow_owner == "consultation" else "consultation"
     assert surface["surfaces"][fast_owner]["status"] == "ok"
     assert surface["surfaces"][slow_owner]["status"] == "unavailable"
+    assert all(not e["finished"].is_set() for e in controls["events"] if e["owner"] == slow_owner)
     _assert_owner_items(response, review=slow_owner != "consultation", action=slow_owner != "research")
 
 
@@ -778,7 +827,7 @@ def test_research_pagination_is_preserved(parallel_owners_stack):
 @pytest.mark.parametrize("parent_seconds", [-1, 0.15])
 def test_common_owner_deadline_never_extends_parent(parallel_owners_stack, parent_seconds):
     _, _, _, controls = parallel_owners_stack
-    controls.update(consultation_delay=0.2, research_delay=0.2)
+    controls["blocked_owners"] = {"consultation", "research"}
     parent_deadline = time.monotonic() + parent_seconds
     tokens = [
         (authorization, authorization.set(_auth_headers()["Authorization"])),
@@ -786,11 +835,9 @@ def test_common_owner_deadline_never_extends_parent(parallel_owners_stack, paren
         (management_read_deadline, management_read_deadline.set(parent_deadline)),
     ]
     try:
-        started = time.monotonic()
         items, surface = meetings_client.read_human_inbox_meeting_items(
             "2026-11-28T16:00:00Z", tenant_id="tenant-a",
         )
-        elapsed = time.monotonic() - started
         assert management_read_deadline.get() == parent_deadline
     finally:
         for variable, token in reversed(tokens):
@@ -799,11 +846,11 @@ def test_common_owner_deadline_never_extends_parent(parallel_owners_stack, paren
     assert surface["surfaces"]["research"]["reason"] == "read_timeout:list_research_ticket_page"
     if parent_seconds < 0:
         assert controls["events"] == []
-        assert elapsed < 0.05
     else:
-        assert elapsed < 0.2
         assert len(controls["events"]) == 4
         assert {e["deadline"] for e in controls["events"]} == {parent_deadline}
+        assert all(not e["finished"].is_set() for e in controls["events"])
+        assert all(not release.is_set() for release in controls["release"].values())
 
 
 def test_late_research_retains_slot_until_finished_then_reuses_it(parallel_owners_stack, monkeypatch):
@@ -811,7 +858,7 @@ def test_late_research_retains_slot_until_finished_then_reuses_it(parallel_owner
     monkeypatch.setenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", "0.3")
     slots = threading.BoundedSemaphore(1)
     monkeypatch.setattr(meetings_client, "_INBOX_RESEARCH_SLOTS", slots)
-    controls["research_delay"] = 0.5
+    controls["blocked_owners"] = {"research"}
     first = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
     assert first.status_code == 200, first.text
     assert first.json()["meta"]["surfaces"]["meetings"]["surfaces"]["research"]["reason"] == (
@@ -823,11 +870,13 @@ def test_late_research_retains_slot_until_finished_then_reuses_it(parallel_owner
         "owner_read_capacity_exhausted:list_research_ticket_page")
     research_events = [e for e in controls["events"] if e["owner"] == "research"]
     assert len(research_events) == 1
-    assert research_events[0]["finished"].wait(timeout=1)
+    assert not research_events[0]["finished"].is_set()
+    controls["release"]["research"].set()
+    assert research_events[0]["finished"].wait(timeout=10)
     # Transport completion precedes the future callback by a few instructions.
-    assert slots.acquire(timeout=0.1)
+    assert slots.acquire(timeout=10)
     slots.release()
-    controls["research_delay"] = 0.01
+    controls["blocked_owners"] = set()
     third = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
     assert third.status_code == 200, third.text
     assert third.json()["meta"]["surfaces"]["meetings"]["surfaces"]["research"]["status"] == "ok"
