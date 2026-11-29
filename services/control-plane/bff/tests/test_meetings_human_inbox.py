@@ -411,8 +411,9 @@ def test_three_owner_reads_share_one_allowance_concurrently(budget_stack, monkey
         assert 0 < remaining_management_read_budget() <= 0.8
         calls.append(req.full_url)
         started = time.monotonic()
-        barrier.wait(timeout=0.2)
-        time.sleep(0.18)  # Barrier proves concurrency with the larger allowance too.
+        # All three transports must enter before any can return. The timeout
+        # only prevents a broken concurrency implementation from hanging pytest.
+        barrier.wait(timeout=10)
         response = transport(req, timeout=timeout)
         latencies[urlsplit(req.full_url).path].append(time.monotonic() - started)
         return response
@@ -424,7 +425,6 @@ def test_three_owner_reads_share_one_allowance_concurrently(budget_stack, monkey
         response = client.get("/bff/management/human-inbox?source_type=meeting&page_size=200", headers=_auth_headers())
         elapsed_reads.append(time.monotonic() - started)
         assert response.status_code == 200, response.text
-        assert elapsed_reads[-1] < 0.4
         surface = _consultation_surface(response.json())
         assert surface["status"] == "ok", surface
         items = response.json()["data"]["items"]
@@ -457,30 +457,41 @@ def test_each_timeout_names_read_and_retains_successful_items(
 
     client, _service, _state = budget_stack
     transport = urllib.request.urlopen
+    entered = threading.Event()
+    release = threading.Event()
     completed = threading.Event()
 
     def failing(req, timeout):
         if urlsplit(req.full_url).path == READ_PATHS[read_name]:
             try:
+                entered.set()
                 if failure == "socket_timeout":
                     raise TimeoutError("timed out")
                 if failure == "url_timeout":
                     raise URLError(TimeoutError("timed out"))
                 # Deliberately ignore the socket timeout to prove collection is
                 # bounded independently, even if a transport returns too late.
-                time.sleep(0.9)  # Exceeds the new shared 0.8 s owner deadline.
+                assert release.wait(timeout=10), "late read was never released"
+                return transport(req, timeout=timeout)
             finally:
                 completed.set()
         return transport(req, timeout=timeout)
 
     monkeypatch.setattr(urllib.request, "urlopen", failing)
-    started = time.monotonic()
-    response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
-    elapsed = time.monotonic() - started
-    # Collect the deliberately late mock before monkeypatch teardown.
-    assert completed.wait(timeout=1)
+    try:
+        response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+        if failure == "deadline":
+            # The response must arrive while the transport is still blocked;
+            # elapsed wall time under CI load cannot establish this ordering.
+            assert entered.is_set()
+            assert not release.is_set()
+            assert not completed.is_set()
+    finally:
+        # Collect the deliberately late mock even when a request/assertion fails,
+        # before monkeypatch teardown can restore its transport and environment.
+        release.set()
+        assert completed.wait(timeout=10)
     assert response.status_code == 200, response.text
-    assert elapsed < 0.88
     surface = _consultation_surface(response.json())
     assert surface["status"] == "degraded", surface
     assert surface["reason"] == f"read_timeout:{read_name}"
