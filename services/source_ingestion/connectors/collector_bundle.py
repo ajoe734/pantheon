@@ -1868,7 +1868,29 @@ class CollectorBundleAdapter:
         Price-history partials need a later complete run for the same trade date
         or an unscheduled closure confirmed by both venues. Other bundles wait.
         """
+        if (self.source_type == "social"
+                and self.source_id in {"collector-tw-threads", "collector-tw-ptt-stock"}
+                and bundle.status == "partial" and not bundle.items
+                and bundle.manifest.get("reason") in {"parse_zero", "fetch_failed"}):
+            # Failed polls are attempts, not historical sessions. Keep this narrow:
+            # nonempty partials may contain unique rows and must remain a barrier.
+            # Index status only narrows candidates; the complete status, identity,
+            # item coverage and digest are proved by the actual bundle metadata.
+            for key, entry in sorted(source_entries, key=lambda pair: pair[0]):
+                if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                    continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
+                if later.status == "complete" and later.items:
+                    return f"recovered_empty_attempt:{later.run_id}", None
+            return None
         if self.source_type != "market":
+            # Recovery of other pollers keeps its own narrower contract. Unknown
+            # timer/operator holds, including YouTube, are not auto-resolved here.
+            if self.source_id not in {"collector-gdelt", "collector-paper-arxiv",
+                                      "collector-paper-openalex", "collector-papers"}:
+                return None
             # Empty producer failures carry no records. Traverse them only after
             # verifying a later complete run of this source; never acknowledge
             # the current incomplete boundary or discard a partial payload.

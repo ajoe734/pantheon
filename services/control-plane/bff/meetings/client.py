@@ -9,6 +9,8 @@ import re
 import json
 import os
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import urllib.error
 import urllib.parse
@@ -23,9 +25,23 @@ from services.control_plane.bff.core.owner_reads import (
     remaining_management_read_budget,
     management_read_deadline,
     selected_tenant,
+    submit_owner_read,
 )
 
 MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000
+
+# Four concurrent inbox reads, each with three independent consultation GETs.
+# Slots bound outstanding work as well as threads; there is no growing queue.
+_INBOX_CONSULTATION_SLOTS = threading.BoundedSemaphore(12)
+_INBOX_CONSULTATION_EXECUTOR = ThreadPoolExecutor(
+    max_workers=12, thread_name_prefix="inbox-consultation",
+)
+# One Research GET per admitted inbox read, separate from consultation workers
+# so a stalled consultation pool cannot queue the other owner's read.
+_INBOX_RESEARCH_SLOTS = threading.BoundedSemaphore(4)
+_INBOX_RESEARCH_EXECUTOR = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="inbox-research",
+)
 
 _PRIVATE_SCOPES = frozenset({
     "persona_private",
@@ -2108,17 +2124,99 @@ def _human_input_ticket_items(page: Mapping[str, Any], *, tenant_id: str, snapsh
 
 @contextmanager
 def _inbox_owner_budget():
-    # Each independent owner gets part of the existing contributor deadline;
-    # one slow source cannot consume the other source's entire read allowance.
+    # Both owners inherit this one absolute deadline. Parallel reads can use
+    # the former two 40% phases together, leaving 20% for inbox projection.
     from services.control_plane.bff.governance.service import human_inbox_surface_timeout_seconds
-    allowance = human_inbox_surface_timeout_seconds() * 0.4
-    remaining = remaining_management_read_budget(allowance)
-    budget = min(allowance, remaining) if remaining is not None else allowance
-    token = management_read_deadline.set(time.monotonic() + max(0, budget))
+    allowance = human_inbox_surface_timeout_seconds() * 0.8
+    deadline = time.monotonic() + allowance
+    parent_deadline = management_read_deadline.get()
+    if parent_deadline is not None:
+        deadline = min(deadline, parent_deadline)
+    token = management_read_deadline.set(deadline)
     try:
         yield
     finally:
         management_read_deadline.reset(token)
+
+
+def _read_inbox_consultation(tenant_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Read independent collections concurrently under one owner deadline.
+
+    Each worker has its own client (whose socket timeout is mutable) and a
+    copied request context. Late results cannot mutate the returned snapshot.
+    """
+    def read(name: str) -> Any:
+        client = MeetingsOwnerClient(tenant_id=tenant_id, actor_id="human-inbox")
+        result = (client.list_meetings(limit=100) if name == "list_meetings"
+                  else getattr(client, name)())
+        if remaining_management_read_budget() <= 0:
+            raise TimeoutError("consultation read deadline exceeded")
+        return result
+
+    results: Dict[str, Any] = {}
+    reads: Dict[str, Any] = {}
+    futures: Dict[str, Any] = {}
+    for name in ("list_meetings", "list_proposals", "get_catalogue"):
+        if remaining_management_read_budget() <= 0:
+            reads[name] = {"status": "unavailable", "reason": f"read_timeout:{name}"}
+            continue
+        if not _INBOX_CONSULTATION_SLOTS.acquire(blocking=False):
+            reads[name] = {"status": "unavailable", "reason": f"owner_read_capacity_exhausted:{name}"}
+            continue
+        try:
+            future = submit_owner_read(_INBOX_CONSULTATION_EXECUTOR, lambda name=name: read(name))
+        except BaseException:
+            _INBOX_CONSULTATION_SLOTS.release()
+            raise
+        future.add_done_callback(lambda _future, slots=_INBOX_CONSULTATION_SLOTS: slots.release())
+        futures[name] = future
+    if futures:
+        done, _ = wait(futures.values(), timeout=remaining_management_read_budget())
+    else:
+        done = set()
+    for name, future in futures.items():
+        reason = None
+        status = "unavailable"
+        if future not in done:
+            future.cancel()
+            reason = f"read_timeout:{name}"
+        else:
+            try:
+                results[name] = future.result()
+            except (TimeoutError, MeetingsOwnerUnavailableError, MeetingsOwnerValidationError,
+                    MeetingsOwnerNotFoundError) as exc:
+                # The shared HTTP client wraps socket/URL timeouts twice. Keep
+                # that transport distinction local to the inbox read surface.
+                cause: Optional[BaseException] = exc
+                timed_out = False
+                while cause is not None:
+                    if isinstance(cause, TimeoutError) or getattr(cause, "reason", None) == "read_timeout":
+                        timed_out = True
+                        break
+                    if isinstance(cause, urllib.error.URLError) and isinstance(cause.reason, TimeoutError):
+                        timed_out = True
+                        break
+                    cause = cause.__cause__
+                reason = (f"read_timeout:{name}" if timed_out else
+                          f"{exc.reason}:{name}")
+                if getattr(exc, "status_code", None) in (401, 403):
+                    status = "denied"
+        reads[name] = {"status": status if reason else "ok", "reason": reason}
+
+    failures = [row["reason"] for row in reads.values() if row["reason"]]
+    denied = any(row["status"] == "denied" for row in reads.values())
+    if denied:
+        results.clear()
+    next_cursor = (results.get("list_meetings") or {}).get("next_cursor")
+    if next_cursor:
+        failures.append("owner_page_has_more")
+    return results, {
+        "status": ("denied" if denied else "degraded" if failures and results else
+                   "unavailable" if failures else "ok"),
+        "reason": ";".join(failures) or None,
+        "next_cursor": next_cursor,
+        "reads": reads,
+    }
 
 
 def read_human_inbox_meeting_items(
@@ -2153,32 +2251,48 @@ def read_human_inbox_meeting_items(
     from services.control_plane.bff.research.client import ResearchServiceClient, ResearchCommandError, resolve_orchestrator_base_url
 
     # Resolve from the authenticated caller, never the contributor service actor.
-    if resolve_orchestrator_base_url():
+    research_configured = bool(resolve_orchestrator_base_url())
+    if research_configured:
         eff_tenant = verified_caller_tenant(tenant_id=tenant_id)
-    client = MeetingsOwnerClient(tenant_id=eff_tenant, actor_id="human-inbox")
     surfaces: Dict[str, Any] = {}
     items: List[Dict[str, Any]] = []
     # A partial owner failure must not hide work from a different owner.
     with _inbox_owner_budget():
-        try:
-            meetings_res = client.list_meetings(limit=100)
-            proposals_res = client.list_proposals()
-            catalogue_res = client.get_catalogue()
-            items.extend(project_human_inbox_meeting_items(
-                snapshot_at=snapshot_at, meetings=meetings_res.get("items") or [],
-                proposals=proposals_res.get("items") or [], catalogue=catalogue_res))
-            surfaces["consultation"] = {
-                "status": "degraded" if meetings_res.get("next_cursor") else "ok",
-                "reason": "owner_page_has_more" if meetings_res.get("next_cursor") else None,
-                "next_cursor": meetings_res.get("next_cursor"),
-            }
-        except (MeetingsOwnerUnavailableError, MeetingsOwnerValidationError, MeetingsOwnerNotFoundError) as exc:
-            surfaces["consultation"] = {"status": "denied" if exc.status_code in (401, 403) else "unavailable",
-                                        "reason": exc.reason}
-    if resolve_orchestrator_base_url():
-        with _inbox_owner_budget():
+        def read_research() -> Dict[str, Any]:
+            page = ResearchServiceClient().list_research_ticket_page(human_actionable=True, page_size=100)
+            if remaining_management_read_budget() <= 0:
+                raise TimeoutError("Research owner read deadline exceeded")
+            return page
+
+        research_future = None
+        if not research_configured:
+            surfaces["research"] = {"status": "unavailable", "reason": "research_owner_unconfigured"}
+        elif remaining_management_read_budget() <= 0:
+            surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
+        elif not _INBOX_RESEARCH_SLOTS.acquire(blocking=False):
+            surfaces["research"] = {"status": "unavailable", "reason": "owner_read_capacity_exhausted:list_research_ticket_page"}
+        else:
             try:
-                page = ResearchServiceClient().list_research_ticket_page(human_actionable=True, page_size=100)
+                research_future = submit_owner_read(_INBOX_RESEARCH_EXECUTOR, read_research)
+            except BaseException:
+                _INBOX_RESEARCH_SLOTS.release()
+                raise
+            research_future.add_done_callback(lambda _future, slots=_INBOX_RESEARCH_SLOTS: slots.release())
+
+        results, surfaces["consultation"] = _read_inbox_consultation(eff_tenant)
+        items.extend(project_human_inbox_meeting_items(
+            snapshot_at=snapshot_at,
+            meetings=(results.get("list_meetings") or {}).get("items") or [],
+            proposals=(results.get("list_proposals") or {}).get("items") or [],
+            catalogue=results.get("get_catalogue") or {},
+        ))
+        if research_future is not None:
+            try:
+                done, _ = wait((research_future,), timeout=remaining_management_read_budget())
+                if research_future not in done:
+                    research_future.cancel()
+                    raise TimeoutError("Research owner read deadline exceeded")
+                page = research_future.result()
                 items.extend(_human_input_ticket_items(page, tenant_id=eff_tenant, snapshot_at=snapshot_at,
                                                       identity=identity))
                 surfaces["research"] = {
@@ -2189,8 +2303,8 @@ def read_human_inbox_meeting_items(
             except ResearchCommandError as exc:
                 surfaces["research"] = {"status": "denied" if exc.status_code in (401, 403) else "unavailable",
                                         "reason": str(exc), "status_code": exc.status_code}
-    else:
-        surfaces["research"] = {"status": "unavailable", "reason": "research_owner_unconfigured"}
+            except TimeoutError:
+                surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
     states = [s["status"] for s in surfaces.values()]
     return items, {"status": "ok" if all(s == "ok" for s in states) else "degraded" if any(s in {"ok", "degraded"} for s in states) else "unavailable",
                    "source": "bff_composed", "snapshot_at": snapshot_at, "surfaces": surfaces}

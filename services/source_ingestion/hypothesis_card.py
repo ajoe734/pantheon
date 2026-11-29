@@ -11,11 +11,14 @@ and every cited span must be an exact substring of the stored record text.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -29,6 +32,7 @@ ENABLED_ENV = "PANTHEON_L2_EXTRACTION_ENABLED"
 BUDGET_PATH_ENV = "PANTHEON_L2_EXTRACTION_LEDGER_PATH"
 # Roughly 8 000 input tokens (existing client limit) with headroom for the prompt.
 MAX_PROMPT_TEXT_CHARS = 20_000
+MAX_UNSENT_EVENTS = 10_080  # ~7 days at the existing 60-second controller tick
 
 # The model's abstention reason is stored as-is, so an over-long answer stays a
 # refusal (adapter + client schema), never a silent truncation. The limit is
@@ -185,6 +189,11 @@ def hypothesis_card_model_schema() -> dict[str, Any]:
 
 
 def build_hypothesis_prompt(text: str, *, source_record_id: str, origin: str) -> str:
+    from services.source_ingestion.hypothesis_compiler import catalogue_summary
+
+    catalogue = catalogue_summary()
+    compact = json.dumps({k: catalogue[k] for k in ("datasets", "builtin_fields")},
+                         separators=(",", ":"), ensure_ascii=False)
     return "\n".join(
         [
             "You extract at most one testable market hypothesis from the document below.",
@@ -196,7 +205,10 @@ def build_hypothesis_prompt(text: str, *, source_record_id: str, origin: str) ->
             "a longer answer is refused, so keep it brief.",
             f"cited_spans entries use source_record_id={source_record_id!r}; `start`/`end` are",
             "character offsets into the document and `exact_text` must equal document[start:end] exactly.",
-            "signal_inputs name governed datasets/features; rule_sketch uses plain factor vocabulary only.",
+            "Top-level signal_inputs must be catalogue dataset.field names; rule_sketch uses plain factor vocabulary only.",
+            "Use the governed names below, including for idea inputs and prediction observables.",
+            "Use needs_data:<name> only when no catalogue dataset provides the required data; never invent aliases.",
+            "CATALOGUE: " + compact,
             "Separately include screen_idea (which stocks, in ordered steps) and entry_idea (when to buy).",
             "Each idea has statement, signal_inputs [{dataset, field}], and exact cited_spans.",
             "Omit an idea when absent from the document; never invent a missing screen or entry.",
@@ -253,21 +265,61 @@ class CardRejected(ValueError):
         self.detail = detail
 
 
-def verify_cited_spans(card: Mapping[str, Any], *, text: str, source_record_id: str) -> None:
-    """Every cited span must be an exact substring of the stored text at its offsets."""
+# Sixteen Unicode characters require more context than a ticker, number or
+# isolated word, while retaining the short Chinese clauses in hosted news.
+# This floor applies only to repairing offsets; correctly located quotes keep
+# their existing contract. Normalization is diagnostic and never acceptance.
+MIN_REANCHOR_QUOTE_CHARS = 16
+
+
+def verify_cited_spans(card: Mapping[str, Any], *, text: str, source_record_id: str) -> int:
+    """Verify verbatim quotes, repairing offsets in place; return repair count.
+
+    Repeated occurrences use the start nearest the model's start (earlier on
+    ties). The search includes overlapping occurrences.
+    """
+    reanchored = 0
     for i, span in enumerate(card.get("cited_spans") or ()):
         if span.get("source_record_id") != source_record_id:
             raise CardRejected("citation_unverifiable", f"span {i} cites a different record")
         start, end, exact = span.get("start"), span.get("end"), span.get("exact_text")
-        if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start or end > len(text):
-            raise CardRejected("citation_unverifiable", f"span {i} offsets out of range")
-        if not exact or text[start:end] != exact:
-            raise CardRejected("citation_unverifiable", f"span {i} is not an exact substring of the stored text")
+        valid_offsets = (type(start) is int and type(end) is int
+                         and 0 <= start < end <= len(text))
+        if exact and valid_offsets and text[start:end] == exact:
+            continue
+        occurrence = text.find(exact) if isinstance(exact, str) and exact else -1
+        if occurrence >= 0 and len(exact) >= MIN_REANCHOR_QUOTE_CHARS:
+            nearest = occurrence
+            model_start = start if type(start) is int else 0
+            while occurrence >= 0:
+                if abs(occurrence - model_start) < abs(nearest - model_start):
+                    nearest = occurrence
+                occurrence = text.find(exact, occurrence + 1)
+            span["start"], span["end"] = nearest, nearest + len(exact)
+            reanchored += 1
+            continue
+
+        def normalize(value: str) -> str:
+            return " ".join(unicodedata.normalize("NFKC", value).split())
+
+        normalized_exact = normalize(exact or "")
+        matched = bool(normalized_exact and normalized_exact in normalize(text))
+        if occurrence >= 0:
+            reason = "too_short"
+            detail = f"quote is shorter than {MIN_REANCHOR_QUOTE_CHARS} characters for offset repair"
+        else:
+            reason = "normalized_only" if matched else "absent"
+            detail = "quote is absent verbatim from the stored text"
+        # Preserve the bounded diagnostic, also for out-of-range offsets.
+        trace = f"normalized_match={str(matched).lower()}; exact_text={(exact or '')[:80]}"
+        raise CardRejected("citation_unverifiable", f"span {i} {detail}; citation_reason={reason}; {trace}")
+    return reanchored
 
 
 def finalize_card(
     structured: Mapping[str, Any], *, text: str, source_record_id: str, origin: str,
     prediction_rejections: list[dict[str, Any]] | None = None,
+    citation_verification: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Return a contract-valid card or raise :class:`CardRejected`."""
     import jsonschema
@@ -275,31 +327,59 @@ def finalize_card(
     raw = structured.get("hypothesis_card")
     if not isinstance(raw, Mapping):
         raise CardRejected("no_card", "model returned no card")
-    card = {k: raw[k] for k in _card_properties(with_origin=False)[0] if k in raw}
+    card = copy.deepcopy({k: raw[k] for k in _card_properties(with_origin=False)[0] if k in raw})
     card["origin"] = origin
     errors = list(jsonschema.Draft7Validator(hypothesis_card_contract_schema()).iter_errors(card))
     if errors:
         raise CardRejected("schema_invalid", errors[0].message)
-    verify_cited_spans(card, text=text, source_record_id=source_record_id)
+    reanchored = verify_cited_spans(card, text=text, source_record_id=source_record_id)
     for name in ("screen_idea", "entry_idea"):
         if name in card:
-            verify_cited_spans(card[name], text=text, source_record_id=source_record_id)
-    missing = idea_missing_datasets(card)
-    if missing and card["testability"] != "not_testable":
-        card["testability"] = f"needs_data:{missing[0]}"
+            reanchored += verify_cited_spans(card[name], text=text, source_record_id=source_record_id)
+    card["testability"] = stamped_card_testability(card)
     if "predictions" in card:
         predictions = []
         for i, prediction in enumerate(card["predictions"]):
             try:
-                verify_cited_spans(prediction, text=text, source_record_id=source_record_id)
+                prediction_reanchored = verify_cited_spans(prediction, text=text, source_record_id=source_record_id)
             except CardRejected as exc:
                 if prediction_rejections is not None:
                     prediction_rejections.append({"index": i, "code": exc.code, "detail": exc.detail})
                 continue
+            reanchored += prediction_reanchored
             missing = prediction_missing_dataset(prediction)
             predictions.append({**prediction, "testability": f"needs_data:{missing}" if missing else "testable"})
         card["predictions"] = predictions
+    if citation_verification is not None:
+        citation_verification["reanchored_spans"] = reanchored
     return card
+
+
+UNPARSABLE_SIGNAL_INPUT = "unparsable_signal_input"
+
+
+def signal_input_missing_datasets(card: Mapping[str, Any]) -> list[str]:
+    """Read legacy top-level strings as dataset.field, failing closed on bad names."""
+    from services.registry.factor_rule import get_feature_definition
+
+    missing = set()
+    for item in card.get("signal_inputs", ()):
+        if not isinstance(item, str) or "." not in item:
+            missing.add(UNPARSABLE_SIGNAL_INPUT)
+            continue
+        dataset, feature = item.rsplit(".", 1)
+        if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", dataset) or not feature or feature != feature.strip():
+            missing.add(UNPARSABLE_SIGNAL_INPUT)
+        elif get_feature_definition(dataset, feature) is None:
+            missing.add(dataset)
+    return sorted(missing)
+
+
+def stamped_card_testability(card: Mapping[str, Any]) -> str:
+    """Retain abstention/declared unmet requirements; never trust model testable alone."""
+    declared = str(card.get("testability") or "")
+    missing = sorted(set(idea_missing_datasets(card) + signal_input_missing_datasets(card)))
+    return f"needs_data:{missing[0]}" if missing and declared != "not_testable" else declared
 
 
 def idea_missing_datasets(card: Mapping[str, Any]) -> list[str]:
@@ -500,12 +580,23 @@ def sync_release_switch_row(
     return {"deployment_sha": new_sha, "switched_at": new_switched}
 
 
+def ledger_call_split(calls: int, compile_calls: Optional[int], sources: Optional[int]) -> dict[str, Any]:
+    """Split the daily point read without changing the total-call contract."""
+    if compile_calls is None:
+        return {"extraction_calls": None, "compile_calls": None, "extraction_calls_per_source": None,
+                "calls_split_reason": "ledger_compile_calls_column_missing"}
+    extraction = calls - compile_calls
+    return {"extraction_calls": extraction, "compile_calls": compile_calls,
+            "extraction_calls_per_source": round(extraction / sources, 3) if sources else None}
+
+
 class ExtractionLedger:
     """SQLite-backed daily call counter, per-record attempts and outcome record.
 
     Every model call is counted against the daily cap, including a retry of the
     same record on the same day (a failing provider must not spend past the
-    cap). A source is called at most 3 times a UTC day and 6 times in total,
+    cap). Proven unsent calls refund the reservation and keep a separate daily
+    counter and bounded reason events. A source is called at most 3 times a UTC day and 6 times in total,
     summed over all its versions; the ledger also counts calls that ended in a
     timeout or a billing-only provider failure. ``input_answers`` keeps the
     terminal answer of each (source, extraction input digest) so an unchanged
@@ -531,7 +622,7 @@ class ExtractionLedger:
         with self._conn() as c:
             c.execute("CREATE TABLE IF NOT EXISTS calls (day TEXT PRIMARY KEY, n INTEGER NOT NULL)")
             cols = {row[1] for row in c.execute("PRAGMA table_info(calls)")}
-            for name in ("timeouts", "billing", "unavailable"):
+            for name in ("timeouts", "billing", "unavailable", "unsent", "compile_calls"):
                 if name not in cols:
                     c.execute(f"ALTER TABLE calls ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
             if "cap" not in cols:
@@ -546,6 +637,7 @@ class ExtractionLedger:
                 "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,"
                 " source_id TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL)"
             )
+            c.execute("CREATE INDEX IF NOT EXISTS events_unsent_id ON events(id) WHERE outcome='unsent'")
             if "usage" not in {row[1] for row in c.execute("PRAGMA table_info(events)")}:
                 # Provider token usage of the call behind this outcome (JSON);
                 # NULL when no call was made, null fields when not reported.
@@ -618,7 +710,13 @@ class ExtractionLedger:
         finally:
             conn.close()
 
-    def reserve_attempt(self, source_id: str = "", digest: str = "") -> str:
+    @staticmethod
+    def utc_day() -> str:
+        return _today()
+
+    def reserve_attempt(
+        self, source_id: str = "", digest: str = "", *, day: str | None = None, step: str = "extraction",
+    ) -> str:
         """Atomically reserve one model call; returns ``RESERVED`` or why not.
 
         Refusals: ``daily_cap`` (all records), ``record_daily_limit`` (this
@@ -628,11 +726,13 @@ class ExtractionLedger:
         limits no longer depend on it.
         """
         del digest
+        if step not in ("extraction", "compile"):
+            raise ValueError(f"Unknown model call step: {step}")
         with self._lock, self._conn() as c:
             # Serialize the read/check/increment across processes sharing the
             # production ledger, not only threads in this extractor instance.
             c.execute("BEGIN IMMEDIATE")
-            day = _today()
+            day = day or _today()
             today_n = 0
             if source_id:
                 total, today_n = self._source_attempts(c, source_id, day)
@@ -645,10 +745,10 @@ class ExtractionLedger:
                 return DAILY_CAP_REACHED
             first_today = 1 if source_id and today_n == 0 else 0
             c.execute(
-                "INSERT INTO calls(day, n, cap, sources) VALUES(?, 1, ?, ?)"
+                "INSERT INTO calls(day, n, cap, sources, compile_calls) VALUES(?, 1, ?, ?, ?)"
                 " ON CONFLICT(day) DO UPDATE SET n = n + 1, cap = excluded.cap,"
-                " sources = sources + excluded.sources",
-                (day, self._daily_cap, first_today),
+                " sources = sources + excluded.sources, compile_calls = compile_calls + excluded.compile_calls",
+                (day, self._daily_cap, first_today, int(step == "compile")),
             )
             if source_id:
                 c.execute(
@@ -694,6 +794,47 @@ class ExtractionLedger:
     def remaining_daily_calls(self) -> int:
         """Remaining calls under today's daily cap (0 when exhausted)."""
         return max(0, self._daily_cap - self.calls_today())
+
+    def note_unsent(
+        self, source_id: str, *, day: str, reason: str, detail: str, step: str = "extraction",
+    ) -> None:
+        """Refund exactly one caller-owned reservation and record no-provider evidence.
+
+        Reservations remain spent after ambiguous failure or process crash. The
+        original UTC day is retained even when dispatch crosses midnight.
+        """
+        from services.source_ingestion.semantic_extraction_client import UNSENT_CALL_REASONS
+
+        if reason not in UNSENT_CALL_REASONS:
+            raise ValueError(f"Unknown unsent reason: {reason}")
+        if step not in ("extraction", "compile"):
+            raise ValueError(f"Unknown model call step: {step}")
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            _, before = self._source_attempts(c, source_id, day)
+            c.execute(
+                "UPDATE record_attempts SET total = total - 1,"
+                " day_n = CASE WHEN day = ? THEN MAX(0, day_n - 1) ELSE day_n END"
+                " WHERE source_id=? AND digest='' AND total > 0", (day, source_id),
+            )
+            _, after = self._source_attempts(c, source_id, day)
+            c.execute(
+                "UPDATE calls SET n = MAX(0, n - 1), unsent = unsent + 1,"
+                " compile_calls = MAX(0, compile_calls - ?),"
+                " sources = MAX(0, sources - ?) WHERE day=?",
+                (int(step == "compile"), int(before > 0 and after == 0), day),
+            )
+            c.execute(
+                "INSERT INTO events(ts, source_id, outcome, detail) VALUES(?,?,'unsent',?)",
+                (datetime.now(timezone.utc).isoformat(), source_id[:256], f"{reason}: {detail}"[:500]),
+            )
+            # Existing events lack retention. Bound this new event kind separately
+            # to 10,080 entries (~7 days at one unavailable tick/minute).
+            c.execute(
+                "DELETE FROM events WHERE outcome='unsent' AND id < COALESCE("
+                "(SELECT id FROM events WHERE outcome='unsent' ORDER BY id DESC LIMIT 1 OFFSET ?), 0)",
+                (MAX_UNSENT_EVENTS - 1,),
+            )
 
     def note_call_failure(self, source_id: str, digest: str, failure_code: str, reason: str) -> None:
         """Count a spent call that yielded nothing, and keep the record's reason."""
@@ -801,19 +942,24 @@ class ExtractionLedger:
     def summary(self) -> dict[str, Any]:
         """Today's spend: calls, cap, and calls that ended in timeout/billing/unavailable."""
         with self._conn() as c:
+            split_recorded = "compile_calls" in {r[1] for r in c.execute("PRAGMA table_info(calls)")}
             row = c.execute(
-                "SELECT n, timeouts, billing, unavailable, sources FROM calls WHERE day=?", (_today(),)
+                "SELECT n, timeouts, billing, unavailable, sources, unsent,"
+                f" {'compile_calls' if split_recorded else 'NULL'} FROM calls WHERE day=?", (_today(),)
             ).fetchone()
-        n, timeouts, billing, unavailable, sources = (int(v or 0) for v in (row or (0, 0, 0, 0, 0)))
+        n, timeouts, billing, unavailable, sources, unsent = (int(v or 0) for v in (row[:6] if row else (0,) * 6))
+        compile_calls = int(row[6] or 0) if split_recorded and row else (0 if split_recorded else None)
         return {
             "day": _today(),
             "calls": n,
+            "unsent_calls": unsent,
             "daily_cap": self._daily_cap,
             "timeout_calls": timeouts,
             "billing_failed_calls": billing,
             "unavailable_calls": unavailable,
             "distinct_sources": sources,
             "calls_per_source": round(n / sources, 3) if sources else None,
+            **ledger_call_split(n, compile_calls, sources),
         }
 
     def get_card(self, source_id: str, digest: str) -> Optional[dict[str, Any]]:
@@ -1023,6 +1169,17 @@ HOSTED_DEFECT_REATTEMPT_EXPECTED_DAYS = 1
 
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
     FixedDefectOutcome(
+        code="citation_verbatim_offsets_untrusted",
+        fix="L2-CITATION-OFFSETS-ANCHORED-BY-EXACT-QUOTE-20261129",
+        description="Traced historical citation rejection before verbatim offset anchoring",
+        prefix="hypothesis_rejected:",
+        required_substrings=(
+            "citation_unverifiable:",
+            "is not an exact substring of the stored text; normalized_match=true; exact_text=",
+        ),
+        excluded_substrings=("citation_reason=",),
+    ),
+    FixedDefectOutcome(
         code="adapter_anyof_schema_mismatch",
         fix="L2-HYPOTHESIS-CARD-ADAPTER-SCHEMA-CONTRACT-20261126 (#7896)",
         description=(
@@ -1090,8 +1247,7 @@ def fixed_defect_for_skip_reason(skip_reason: str | None) -> Optional[FixedDefec
 
     Irrelevant (``l2_irrelevant``), admission-denied (``l2_admission_denied``),
     genuine model-abstained (``no_hypothesis`` without first-run ritual markers),
-    citation-rejected (``hypothesis_rejected``) and unfixed schema/JSON failures
-    never match.
+    untraced citation-rejected and unfixed schema/JSON failures never match.
     """
     for outcome in FIXED_DEFECT_REATTEMPT_OUTCOMES:
         if outcome.matches(skip_reason):
@@ -1238,7 +1394,9 @@ class HypothesisExtractor:
         *, usage: Optional[Mapping[str, Any]] = None, card: Optional[Mapping[str, Any]] = None,
     ) -> ExtractionOutcome:
         """Record the answer of a paid call and keep it for an unchanged later version."""
-        event_id = self._ledger.record(sid, status, card["testability"] if card is not None else detail, usage=usage)
+        event_detail = (f"{card['testability']}; reanchored_spans={int((extra or {}).get('reanchored_spans', 0))}"
+                        if card is not None else detail)
+        event_id = self._ledger.record(sid, status, event_detail, usage=usage)
         self._ledger.put_input_answer(
             sid, input_digest, outcome=status, detail=detail, event_id=event_id, card=card,
         )
@@ -1308,7 +1466,8 @@ class HypothesisExtractor:
             prior = self._ledger.input_answer(sid, input_digest)
             if prior is not None and is_fixed_defect_input_answer(prior["outcome"], prior["detail"]):
                 self._ledger.retire_input_answer(sid, input_digest)
-        reservation = self._ledger.reserve_attempt(sid, digest)
+        reservation_day = self._ledger.utc_day()
+        reservation = self._ledger.reserve_attempt(sid, digest, day=reservation_day)
         if reservation == DAILY_CAP_REACHED:
             return self._done(sid, "budget_exhausted", f"daily cap {self._ledger.daily_cap} reached")
         if reservation in (RECORD_DAILY_LIMIT, RECORD_TOTAL_LIMIT):
@@ -1326,9 +1485,19 @@ class HypothesisExtractor:
             result = self._client.extract(request)
         except Exception as exc:  # noqa: BLE001 - an unreachable adapter is not "no hypothesis"
             detail = f"{type(exc).__name__}: {exc}"
+            from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+            if isinstance(exc, SemanticExtractionClientError) and exc.unsent_reason:
+                self._ledger.note_unsent(sid, day=reservation_day, reason=exc.unsent_reason, detail=detail)
+                return ExtractionOutcome("extraction_unavailable", detail=detail, extra={"unsent_reason": exc.unsent_reason})
             self._ledger.note_call_failure(sid, digest, "transport_error", detail)
             return self._done(sid, "unavailable", detail)
         usage = call_usage(result)
+        if getattr(result, "unsent_reason", None):
+            self._ledger.note_unsent(
+                sid, day=reservation_day, reason=result.unsent_reason, detail=result.failure_message or "",
+            )
+            status = "failed" if result.unsent_reason in {"admission_denied", "input_budget_exceeded"} else "extraction_unavailable"
+            return ExtractionOutcome(status, detail=result.failure_message or "", extra={"unsent_reason": result.unsent_reason})
         if result.status == "failed" or (result.is_abstained and result.hypothesis_card is None and result.failure_code):
             detail = f"{result.failure_code}: {result.failure_message}"
             if result.failure_code in UNAVAILABLE_FAILURE_CODES:
@@ -1349,12 +1518,14 @@ class HypothesisExtractor:
             )
         try:
             prediction_rejections: list[dict[str, Any]] = []
+            citation_verification: dict[str, int] = {}
             card = finalize_card(
                 {"hypothesis_card": result.hypothesis_card},
                 text=text,
                 source_record_id=sid,
                 origin=origin,
                 prediction_rejections=prediction_rejections,
+                citation_verification=citation_verification,
             )
         except CardRejected as exc:
             return self._answered(sid, input_digest, "rejected", str(exc), {"code": exc.code}, usage=usage)
@@ -1363,7 +1534,8 @@ class HypothesisExtractor:
         if card["testability"] == "not_testable":
             return self._answered(sid, input_digest, "no_hypothesis", "not_testable", usage=usage)
         return self._answered(
-            sid, input_digest, "card", "", {"prediction_rejections": prediction_rejections}, usage=usage, card=card,
+            sid, input_digest, "card", "", {"prediction_rejections": prediction_rejections, **citation_verification},
+            usage=usage, card=card,
         )
 
     def _done(

@@ -91,14 +91,8 @@ class DatasetKeyDeclaration:
     retention_days: int | None = None  # None = no expiry; read by SOURCE-RETENTION-SWEEPER
     day_budget_bytes: int | None = None  # section 6A growth budget per trading day (stored bytes)
     readers: tuple[str, ...] = ()
-    retention_sessions: int | None = None  # newest stored date partitions, including pinned dates in the window
 
     def __post_init__(self) -> None:
-        if self.retention_sessions is not None:
-            if self.retention_sessions <= 0 or self.retention_days is not None:
-                raise ValueError("retention_sessions must be positive and cannot coexist with retention_days")
-            if self.partition_field != "trade_date":
-                raise ValueError("session retention requires trade_date partitions")
         if self.partition_field not in self.key_fields:
             raise ValueError("partition_field must be part of key_fields")
         if self.key_aliases and len(self.key_aliases) != len(self.key_fields):
@@ -759,6 +753,124 @@ class DailyBarsStore:
                 held["status_known"] = True
         return sorted(out.values(), key=_canonical)
 
+    # -- venue capture repair (SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129) ---------------
+    def lineage_venues(self, trade_date: str) -> set[str]:
+        """Venues (TWSE, TPEx) whose all-market capture the day's lineage records AND the committed manifest backs.
+
+        The lineage file is written before the manifest swap, so after an interrupted write it can name a run whose
+        rows never became visible. A capture counts only when a row of the committed generation refers to its run
+        (``lineage_ref``) and, when the capture names a ``row_source_id``, carries that ``source_id``. No manifest: empty."""
+        _, pq = _require_pyarrow()
+        manifest = self.read_manifest(trade_date)
+        if manifest is None:
+            return set()
+        try:
+            doc = json.loads((self.lineage_dir / f"date={trade_date}.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return set()
+        except ValueError as exc:
+            raise DailyBarsCorrupt(f"lineage for {trade_date} is not valid JSON") from exc
+        runs = {rid: run for rid, run in (doc.get("runs") or {}).items() if run.get("captures")}
+        if not runs:
+            return set()
+        committed: set[tuple[str, str]] = set()
+        for entry in manifest.get("files", ()):
+            path = self.bars_dir / entry["path"]
+            if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
+                raise DailyBarsCorrupt(f"daily bars file {entry['path']} is missing or has a different size")
+            for batch in pq.ParquetFile(path).iter_batches(batch_size=SLICE_ROWS, columns=["lineage_ref", "source_id"]):
+                committed.update((str(r["lineage_ref"]), str(r["source_id"] or "")) for r in batch.to_pylist())
+        refs = {ref for ref, _ in committed}
+        out: set[str] = set()
+        for rid, run in runs.items():
+            for cap in run["captures"]:
+                if not cap.get("venue") or rid not in refs:
+                    continue
+                if "row_source_id" in cap and (rid, str(cap["row_source_id"])) not in committed:
+                    continue
+                out.add(str(cap["venue"]))
+        return out
+
+    def repair_venue_captures(
+        self,
+        trade_date: str,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        ingest_run_id: str,
+        connector_id: str | None = None,
+        observed_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Add the bars of the retained venue captures that a day does not hold, and record their captures.
+
+        ``rows`` are ``extract_rows`` output of the retained run files (conflicting duplicates already refused there).
+        Every row that carries a venue capture (TWSE, TPEx) is compared with the committed day by key, over all its
+        manifest files (price and ``status_only``), whether or not the day's lineage already records that venue: a
+        recorded venue whose capture is partial gets its missing keys too (review R2 B1). Only keys the day does not
+        hold are added (under ``ingest_run_id``); a stored row is never changed, so prices and volumes of a stored key
+        stay as they are, and a stored key whose run file copy has other prices is counted (``differs_from_stored``),
+        never replaced. The capture facts recorded are the ones an ordinary ``write_day`` of the added rows records
+        (``_captures_of``: one per distinct ``row_source_id``), so the not traded join of the survivorship attestation
+        reads a repaired day like a written one. A day with no manifest (never stored) is created. A venue that is not
+        recorded and has nothing to add stays unrecorded (``venues_unrecorded``), because a capture without its bars
+        would claim coverage the store does not have. ``per_venue`` is the stored-vs-run key comparison per venue. A
+        second call finds every key stored and writes nothing."""
+        pa, pq = _require_pyarrow()
+        if validate_trade_date(trade_date) != trade_date:
+            raise DailyBarsError(f"trade_date {trade_date!r} is not an ISO date")
+        for row in rows:
+            if row.get("trade_date") != trade_date:
+                raise DailyBarsError("row trade_date does not match the partition being written")
+        out: dict[str, Any] = {"trade_date": trade_date, "added_rows": 0, "kept_existing": 0, "venues_recorded": [],
+                               "venues_unrecorded": [], "written": False, "created_day": False, "per_venue": {},
+                               "stored_keys_before": 0, "stored_keys_after": 0}
+        self.bars_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock, open(self.manifest_dir / ".lock", "a+") as lock_handle:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX)
+            try:
+                recorded = self.lineage_venues(trade_date)
+                manifest = self.read_manifest(trade_date)
+                current = self._read_day_rows(manifest) if manifest else {}
+                out["stored_keys_before"] = out["stored_keys_after"] = len(current)
+                wanted = [r for r in rows if (r.get("_capture") or {}).get("venue")]
+                per_venue = out["per_venue"]
+                for venue in sorted({r["_capture"]["venue"] for r in wanted} | recorded):
+                    per_venue[venue] = {"recorded_before": venue in recorded, "run_keys": 0, "already_stored": 0,
+                                        "added": 0, "differs_from_stored": 0}
+                if not wanted:
+                    return out
+                merged = {key: {k: old.get(k) for k in _RAW_ROW_FIELDS} for key, old in current.items()}
+                added: list[dict[str, Any]] = []
+                for row in wanted:
+                    key = (row["market"], row["symbol"], row["trade_date"])
+                    count = per_venue[row["_capture"]["venue"]]
+                    count["run_keys"] += 1
+                    if key in merged:
+                        out["kept_existing"] += 1
+                        count["already_stored"] += 1
+                        old = current.get(key) or merged[key]
+                        if any(old.get(f) != row.get(f) for f in ("open", "high", "low", "close")):
+                            count["differs_from_stored"] += 1
+                        continue
+                    fixed = {**row, "ingest_run_id": ingest_run_id, "lineage_ref": ingest_run_id}
+                    merged[key] = {k: fixed.get(k) for k in _RAW_ROW_FIELDS}
+                    added.append(fixed)
+                    count["added"] += 1
+                added_venues = {r["_capture"]["venue"] for r in added}
+                out["venues_unrecorded"] = sorted(v for v in per_venue if v not in recorded and v not in added_venues)
+                if not added:
+                    return out
+                out["added_rows"] = len(added)
+                out["venues_recorded"] = sorted(added_venues)
+                out["created_day"] = manifest is None
+                out["written"] = self._publish_day(
+                    pa, pq, trade_date, manifest, merged, ingest_run_id=ingest_run_id, calendar_evidence=None,
+                    connector_id=connector_id, observed_at=observed_at, captures=self._captures_of(added))
+                out["stored_keys_after"] = len(merged)
+                return out
+            finally:
+                fcntl.flock(lock_handle, fcntl.LOCK_UN)
+
     # -- retention support (SOURCE-RETENTION-SWEEPER-20261118-R2) -----------------------------
     def dates(self) -> list[str]:
         if not self.manifest_dir.is_dir():
@@ -1077,11 +1189,10 @@ _DATE_ALIASES = ("date", "trade_date", "as_of_date", "event_time")
 _SYMBOL_ALIASES = ("symbol_canonical", "symbol", "stock_id", "code")
 
 
-def _decl(dataset, key, aliases, *, partition="trade_date", optional=(), retention=2555, sessions=None, budget, readers=()):
+def _decl(dataset, key, aliases, *, partition="trade_date", optional=(), retention=2555, budget, readers=()):
     return DatasetKeyDeclaration(
         dataset=dataset, key_fields=tuple(key), partition_field=partition, key_aliases=tuple(tuple(a) for a in aliases),
-        optional_key_fields=tuple(optional), retention_days=retention, day_budget_bytes=budget, readers=tuple(readers),
-        retention_sessions=sessions)
+        optional_key_fields=tuple(optional), retention_days=retention, day_budget_bytes=budget, readers=tuple(readers))
 
 
 _MB = 1_000_000
@@ -1103,7 +1214,7 @@ KEYED_DATASETS: dict[str, DatasetKeyDeclaration] = {d.dataset: d for d in (
           (_SYMBOL_ALIASES, _DATE_ALIASES, ("side", "direction"), ("rank", "broker_rank", "broker_id")),
           # SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127: whole market (about 2,000-2,600 symbols x 20 buy + 20 sell), compact
           # rows: measured 2.15 MB gzip for 2,000 symbols (80,000 rows); 6 MB leaves room for 2,600 symbols and real names.
-          retention=None, sessions=750, budget=6 * _MB, readers=("services/data-plane/taiwan_reference.py",)),
+          retention=750, budget=6 * _MB, readers=("services/data-plane/taiwan_reference.py",)),
     _decl("tw_broker_branch_detail", ("symbol", "trade_date", "broker_id", "branch_id"),
           (_SYMBOL_ALIASES, _DATE_ALIASES, ("broker_id", "securities_trader_id"), ("branch_id", "branch", "securities_trader")),
           retention=250, budget=5 * _MB),
@@ -1404,7 +1515,6 @@ class KeyedDatasetStore:
         return {"dataset": self.declaration.dataset, "partitions": len(sizes), "total_bytes": sum(sizes),
                 "max_day_bytes": max(sizes, default=0), "day_budget_bytes": limit,
                 "retention_days": self.declaration.retention_days,
-                "retention_sessions": self.declaration.retention_sessions,
                 "alarms": [] if limit is None or max(sizes, default=0) <= limit else [f"{self.declaration.dataset}_day_over_budget"]}
 
 

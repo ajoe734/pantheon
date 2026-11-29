@@ -213,7 +213,11 @@ class WorkerRecoveryModuleTests(unittest.TestCase):
 
 
 class RecoveryContinuationTests(unittest.TestCase):
-    """Exercise real canonical receipt writes and replay through request building."""
+    """Exercise real canonical receipt writes and replay through request building.
+
+    Use a cross-family pair so continuation recovery does not require a
+    same-family exception or depend on the runtime capacity snapshot.
+    """
 
     def setUp(self) -> None:
         import supervisor
@@ -232,12 +236,12 @@ class RecoveryContinuationTests(unittest.TestCase):
             "task_state_store": {"mode": "authoritative", "event_log": str(event_log)},
             "agents": {
                 agent: {"id": agent, "display_name": name, "provider": agent, "adapter": "codex"}
-                for agent, name in (("codex", "Codex"), ("codex2", "Codex2"))
+                for agent, name in (("codex", "Codex"), ("claude2", "Claude2"))
             },
             "providers": {},
         }
         task = {
-            "id": "TASK-1", "generation": 1, "owner": "Codex", "reviewer": "Codex2",
+            "id": "TASK-1", "generation": 1, "owner": "Codex", "reviewer": "Claude2",
             "status": "in_progress", "depends_on": [], "last_update": "2026-09-09T00:00:00Z",
         }
         task.update({
@@ -246,13 +250,13 @@ class RecoveryContinuationTests(unittest.TestCase):
                 "pr": 5637, "head_sha": "1" * 40,
                 "head_branch": "task/TASK-1", "base": "dev",
                 "repository": "ajoe734/pantheon",
-                "decision": "reopen", "actor": "Codex2",
+                "decision": "reopen", "actor": "Claude2",
                 "review_proof_ref": "DO-NOT-COPY-APPROVAL",
                 "intent_nonce": "DO-NOT-COPY-NONCE",
             },
             "review_requeue_intent": {
                 "task_id": "TASK-1", "task_generation": 1,
-                "reopened_by": "Codex2", "reopened_at": "2026-09-09T00:00:00Z",
+                "reopened_by": "Claude2", "reopened_at": "2026-09-09T00:00:00Z",
                 "reason": "Preserve the original committed implementation and repair the manifest.",
             },
             "execution_authorization": {"grant": "DO-NOT-COPY-GRANT"},
@@ -367,7 +371,7 @@ class RecoveryContinuationTests(unittest.TestCase):
         continuation = first["previous"]["continuation"]
         self.assertEqual(continuation["source"]["head_sha"], "1" * 40)
         self.assertEqual(continuation["source"]["repository_slug"], "ajoe734/pantheon")
-        self.assertEqual(continuation["rejection"]["actor"], "Codex2")
+        self.assertEqual(continuation["rejection"]["actor"], "Claude2")
         self.assertNotIn("DO-NOT-COPY", json.dumps(continuation))
         self.assertTrue(self.sup.persist_worker_recovery_receipt(self.config, receipt, **expected))
         self.assertEqual(worker_recovery._canonical_worker_recovery_receipt(

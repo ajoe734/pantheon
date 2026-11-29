@@ -82,6 +82,7 @@ RELATIONAL_WRITER_DEFAULT_SCHEMA = "trade_journey_projection"
 RELATIONAL_CONTROLLER_ID = "canonical-lifecycle-projector"
 RELATIONAL_CONTROLLER_TENANT_SCOPE = "*"
 RELATIONAL_CONTROLLER_ENVIRONMENT_SCOPE = "*"
+CONTROLLER_HEARTBEAT_SECONDS = 30.0
 
 LIFECYCLE_EVENT_TYPES = frozenset(
     {
@@ -217,6 +218,10 @@ _PASSTHROUGH_FIELDS = (
     "price",
     "reason_detail",
     "expression_reason_code",
+    "resized_at_submission",
+    "resize_reason",
+    "original_quantity",
+    "resized_quantity",
 )
 
 
@@ -354,10 +359,13 @@ class RelationalLifecycleProjector:
         tenant_scope: str = RELATIONAL_CONTROLLER_TENANT_SCOPE,
         environment_scope: str = RELATIONAL_CONTROLLER_ENVIRONMENT_SCOPE,
         persist_non_lifecycle_receipts: bool = False,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.store = store
         self.deployment_sha = str(deployment_sha or "unknown")
         self.clock = clock
+        self._monotonic_clock = monotonic_clock
+        self._last_controller_write: float | None = None
         self.controller_id = str(controller_id)
         self.tenant_scope = str(tenant_scope)
         self.environment_scope = str(environment_scope)
@@ -1592,6 +1600,7 @@ class RelationalLifecycleProjector:
             mutation,
         )
         self._materializer = materializer
+        self._last_controller_write = self._monotonic_clock()
         current = self._controller()
         return ProjectionResult(
             checkpoint=int(current.checkpoint_seq),
@@ -1622,12 +1631,33 @@ class RelationalLifecycleProjector:
             backlog=backlog,
         )
         mutation.source_frontier_seq = int(source_frontier_seq)
+        previous = self._controller()
+        unchanged = (
+            0 <= int(source_frontier_seq) <= mutation.source_high_watermark
+            and int(source_frontier_seq) <= int(previous.checkpoint_seq)
+            and max(mutation.source_high_watermark, int(previous.checkpoint_seq))
+            == int(previous.source_high_watermark)
+            and mutation.backlog_count == int(previous.backlog_count)
+            and mutation.mode == previous.mode
+            and mutation.status == previous.status
+            and mutation.accepted_live == previous.accepted_live
+            and mutation.deployment_sha == previous.deployment_sha
+            and mutation.error_message == previous.last_error_message
+        )
+        now = self._monotonic_clock()
+        if (
+            unchanged
+            and self._last_controller_write is not None
+            and now - self._last_controller_write < CONTROLLER_HEARTBEAT_SECONDS
+        ):
+            return
         self._controller_state = self.store.execute_batch_transaction(
             self.controller_id,
             self.tenant_scope,
             self.environment_scope,
             mutation,
         )
+        self._last_controller_write = self._monotonic_clock()
 
     def record_source_failure(self, error: str, *, backlog: int | None = None) -> None:
         previous = self._controller()
@@ -1644,6 +1674,7 @@ class RelationalLifecycleProjector:
             self.environment_scope,
             mutation,
         )
+        self._last_controller_write = self._monotonic_clock()
 
 
 LifecycleProjector = RelationalLifecycleProjector
@@ -1691,6 +1722,7 @@ class PostgresLifecycleSource:
         timeout_seconds: float | None = None,
         startup_timeout_seconds: float | None = None,
         table: str = "telemetry_events",
+        reuse_connections: bool = False,
     ) -> None:
         table_parts = table.split(".")
         if not table_parts or any(
@@ -1713,13 +1745,22 @@ class PostgresLifecycleSource:
             name="startup_timeout_seconds",
             default=DEFAULT_SOURCE_STARTUP_TIMEOUT_SECONDS,
         )
+        self._reuse_connections = reuse_connections
+        self._reader: Any = None
         self._listener: Any = None
         self._wake = asyncio.Event()
         self.last_frontier_seq = 0
 
-    async def verify_read_contract(self) -> None:
+    async def _read_connection(self, timeout: float) -> Any:
         import asyncpg  # type: ignore[import]
 
+        conn = self._reader
+        self._reader = None
+        if conn is not None and not conn.is_closed():
+            return conn
+        return await asyncio.wait_for(asyncpg.connect(self.dsn), timeout=timeout)
+
+    async def verify_read_contract(self) -> None:
         loop = asyncio.get_running_loop()
         timeout = self.startup_timeout_seconds
         deadline = loop.time() + timeout
@@ -1732,7 +1773,7 @@ class PostgresLifecycleSource:
             connect_timeout = remaining()
             if connect_timeout <= 0:
                 raise TimeoutError("telemetry startup read-contract connect deadline exhausted")
-            conn = await asyncio.wait_for(asyncpg.connect(self.dsn), timeout=connect_timeout)
+            conn = await self._read_connection(connect_timeout)
             query_timeout = remaining()
             if query_timeout <= 0:
                 raise TimeoutError("telemetry startup read-contract query deadline exhausted")
@@ -1743,6 +1784,12 @@ class PostgresLifecycleSource:
                 timeout=query_timeout,
             )
         finally:
+            if (
+                self._reuse_connections and conn is not None and self._reader is None
+                and sys.exc_info()[0] is None and remaining() > 0
+            ):
+                self._reader = conn
+                conn = None
             if conn is not None:
                 close_timeout = remaining()
                 if close_timeout <= 0:
@@ -1766,8 +1813,6 @@ class PostgresLifecycleSource:
                 pass
 
     async def high_watermark(self) -> int:
-        import asyncpg  # type: ignore[import]
-
         loop = asyncio.get_running_loop()
         timeout = self.timeout_seconds
         deadline = loop.time() + timeout
@@ -1780,7 +1825,7 @@ class PostgresLifecycleSource:
             connect_timeout = remaining()
             if connect_timeout <= 0:
                 raise TimeoutError(f"lifecycle source high_watermark connect deadline exhausted ({timeout}s)")
-            conn = await asyncio.wait_for(asyncpg.connect(self.dsn), timeout=connect_timeout)
+            conn = await self._read_connection(connect_timeout)
             query_timeout = remaining()
             if query_timeout <= 0:
                 raise TimeoutError(f"lifecycle source high_watermark query deadline exhausted ({timeout}s)")
@@ -1803,6 +1848,12 @@ class PostgresLifecycleSource:
                     )
             return int(val or 0)
         finally:
+            if (
+                self._reuse_connections and conn is not None and self._reader is None
+                and sys.exc_info()[0] is None and remaining() > 0
+            ):
+                self._reader = conn
+                conn = None
             if conn is not None:
                 close_timeout = remaining()
                 if close_timeout <= 0:
@@ -1817,8 +1868,6 @@ class PostgresLifecycleSource:
                         raise
 
     async def fetch_after(self, checkpoint: int, *, limit: int) -> list[dict[str, Any]]:
-        import asyncpg  # type: ignore[import]
-
         loop = asyncio.get_running_loop()
         timeout = self.timeout_seconds
         deadline = loop.time() + timeout
@@ -1831,7 +1880,7 @@ class PostgresLifecycleSource:
             connect_timeout = remaining()
             if connect_timeout <= 0:
                 raise TimeoutError(f"lifecycle source fetch_after connect deadline exhausted ({timeout}s)")
-            conn = await asyncio.wait_for(asyncpg.connect(self.dsn), timeout=connect_timeout)
+            conn = await self._read_connection(connect_timeout)
             query_timeout = remaining()
             if query_timeout <= 0:
                 raise TimeoutError(f"lifecycle source fetch_after query deadline exhausted ({timeout}s)")
@@ -1870,6 +1919,12 @@ class PostgresLifecycleSource:
                 else:
                     self.last_frontier_seq = row_frontier
         finally:
+            if (
+                self._reuse_connections and conn is not None and self._reader is None
+                and sys.exc_info()[0] is None and remaining() > 0
+            ):
+                self._reader = conn
+                conn = None
             if conn is not None:
                 close_timeout = remaining()
                 if close_timeout <= 0:
@@ -1947,9 +2002,11 @@ class PostgresLifecycleSource:
         self._wake.clear()
 
     async def close(self) -> None:
-        if self._listener is not None:
-            listener = self._listener
-            self._listener = None
+        connections = (self._reader, self._listener)
+        self._reader = self._listener = None
+        for listener in connections:
+            if listener is None:
+                continue
             timeout = self.timeout_seconds
             try:
                 await asyncio.wait_for(listener.close(), timeout=timeout)
@@ -2049,6 +2106,7 @@ def _configured_relational_projector() -> RelationalLifecycleProjector:
         connect_timeout_seconds=connect_timeout,
         statement_timeout_seconds=statement_timeout,
         lock_timeout_seconds=lock_timeout,
+        reuse_connections=True,
     )
     return RelationalLifecycleProjector(
         store,
@@ -2198,6 +2256,7 @@ async def run_worker(*, include_non_lifecycle: bool | None = None) -> int:
         include_non_lifecycle=effective_include_non_lifecycle,
         timeout_seconds=source_timeout,
         startup_timeout_seconds=startup_timeout,
+        reuse_connections=True,
     )
     interval = max(0.1, float(os.getenv("LIFECYCLE_PROJECTOR_POLL_SECONDS", "1")))
     batch_size = max(1, int(os.getenv("LIFECYCLE_PROJECTOR_BATCH_SIZE", "500")))
@@ -2278,6 +2337,10 @@ async def run_worker(*, include_non_lifecycle: bool | None = None) -> int:
             await source.wait(interval)
     finally:
         await source.close()
+        if receipt_pruner is not None:
+            await receipt_pruner.stop()
+        if projector is not None and hasattr(getattr(projector, "store", None), "close"):
+            projector.store.close()
 
 
 def healthcheck() -> int:

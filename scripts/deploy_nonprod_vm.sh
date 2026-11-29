@@ -3120,10 +3120,6 @@ if missing:
     emit("proceed", reason="closed_session_missing", session_date=str(session_date), symbols=missing)
 if admission_failure:
     emit("error", reason="existing_snapshot_admission_failed", detail=admission_failure)
-if now_t.weekday() >= 5:
-    emit("skipped", reason="weekend", checked_at=now_u.isoformat())
-if d_str in holidays:
-    emit("skipped", reason="holiday", checked_at=now_u.isoformat())
 # TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117: a session covered only by provisional collector
 # closes still lacks its official OpenAPI rows. Once the official next-morning publication time has
 # passed, proceed so the existing bounded official refresh ingests them and the snapshot store
@@ -3154,6 +3150,12 @@ if pending_official:
         symbols=sorted({sym for syms in pending_official.values() for sym in syms}),
         checked_at=now_u.isoformat(),
     )
+# Reconcile earlier sessions on nontrading days too, once their official publication is due.
+# With no pending official rows, preserve the normal weekend/holiday skip.
+if now_t.weekday() >= 5:
+    emit("skipped", reason="weekend", checked_at=now_u.isoformat())
+if d_str in holidays:
+    emit("skipped", reason="holiday", checked_at=now_u.isoformat())
 if now_t.time() < time(13, 30):
     emit("skipped", reason="session_not_closed", checked_at=now_u.isoformat())
 emit("noop", reason="already_fresh", session_date=str(session_date), snapshot_id=snaps[0][1].get("snapshot_id"), checked_at=now_u.isoformat())
@@ -3161,6 +3163,31 @@ PREFLIGHT_PY
   local preflight_rc=$?
   [[ -z "${finmind_records_file}" ]] || rm -f "${finmind_records_file}"
   return "${preflight_rc}"
+}
+
+# Monotonic clock is a function so deadline tests advance a deterministic clock without sleeping.
+source_ingest_restore_clock() {
+  python3 -c 'import time; print(int(time.monotonic()))'
+}
+
+# Run 46114700528: restore start 06:21:15Z, first ready 06:24:27Z (193s rounded up).
+# 300s leaves about 107s margin. Curl time counts against the deadline; each call is capped at 5s.
+# Status 75 distinguishes readiness exhaustion from image/env/recreate failures.
+wait_for_source_ingest_restore_readiness() {
+  local deadline now remaining call_bound pause
+  deadline=$(( $(source_ingest_restore_clock) + 300 ))
+  while :; do
+    now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
+    (( remaining > 0 )) || return 75
+    call_bound=5; (( remaining >= call_bound )) || call_bound="${remaining}"
+    if curl -fsS --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
+      return 0
+    fi
+    now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
+    (( remaining > 0 )) || return 75
+    pause=5; (( remaining >= pause )) || pause="${remaining}"
+    sleep "${pause}"
+  done
 }
 
 manage_source_ingest_refresh_runtime() {
@@ -3273,9 +3300,9 @@ if action == "restore":
 PY
   local runtime_rc=$?
   (( runtime_rc == 0 )) || return "${runtime_rc}"
-  if [[ "${action}" == "bounded" || "${action}" == "restore" ]]; then
-    # A recreated process is not ready for dataset preparation or the next connector's preflight yet.
-    # Wait up to 180s (36 * 5s, matching docker-compose start_period 120s plus retries) with a 5s curl limit.
+  if [[ "${action}" == "restore" ]]; then
+    wait_for_source_ingest_restore_readiness
+  elif [[ "${action}" == "bounded" ]]; then
     curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5
   fi
 }
@@ -3937,12 +3964,15 @@ execute_taiwan_refresh_preflight_only() {
 
 # SOURCE-BROKER-TWO-YEAR-BACKFILL-HOSTED-20261127: resumable two-year FinMind broker-branch backfill
 # into governed keyed/tw_broker_top (compact top-20 buy/sell rows per symbol, no side directory).
-# Runs inside the running source-ingest container against its market_data_store; the token is passed
-# by name only (docker exec -e FINMIND_API_TOKEN) and is never printed. Also supports read-only
+# Runs inside the bounded runtime the refresh uses (--bounded-runtime-run with cgroup memory.peak
+# capture and one steady restore, guarded before start and before each session by
+# bounded_runtime_market_open_guard); the token is passed by name only (docker exec -e FINMIND_API_TOKEN)
+# and is never printed while redacted Python stderr reaches the step log. Also supports read-only
 # two-year coverage verification (BROKER_BACKFILL_VERIFY_ONLY=true, egress=deny, no token).
 run_finmind_broker_backfill() {
   local output_path="${1:-}" cid="" out="" rc=0 verify_only="${BROKER_BACKFILL_VERIFY_ONLY:-false}"
   local allowed_hosts="${PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS:-api.finmindtrade.com,storage.googleapis.com}"
+  local br_dir=""
   BROKER_BACKFILL_JSON=""
   if [[ "${verify_only}" != "true" ]]; then
     if [[ "${allowed_hosts}" != "api.finmindtrade.com,storage.googleapis.com" && "${allowed_hosts}" != "storage.googleapis.com,api.finmindtrade.com" ]]; then
@@ -3955,12 +3985,156 @@ run_finmind_broker_backfill() {
       if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
       return 1
     fi
+    export PANTHEON_BOUNDED_RUNTIME_RUN=true
+    export PANTHEON_BOUNDED_RUNTIME_HOSTS="${PANTHEON_BOUNDED_RUNTIME_HOSTS:-${allowed_hosts}}"
+    export PANTHEON_BOUNDED_RUNTIME_FINMIND="${PANTHEON_BOUNDED_RUNTIME_FINMIND:-true}"
+    export SOURCE_INGEST_BOUNDED_CONNECTOR_ID="tw-finmind-broker-daily-report"
+    export SOURCE_INGEST_BOUNDED_DATASET="tw_broker_top"
+    if [[ -z "${PANTHEON_REFRESH_RUN_ID:-}" || ! "${PANTHEON_REFRESH_RUN_ID}" =~ ^[0-9]+$ ]]; then
+      export PANTHEON_REFRESH_RUN_ID="${GITHUB_RUN_ID:-$$}${GITHUB_RUN_ATTEMPT:-}"
+      [[ "${PANTHEON_REFRESH_RUN_ID}" =~ ^[0-9]+$ ]] || export PANTHEON_REFRESH_RUN_ID="$$"
+    fi
+    steady_check_settle_refresh_orphans
+    local guard_reason=""
+    if guard_reason="$(bounded_runtime_market_open_guard)"; then
+      info "FinMind two-year broker backfill not run: ${guard_reason}"
+      local guard_restore_rc=0
+      if [[ -n "$(bounded_runtime_list_state_dirs)" ]]; then bounded_runtime_restore_all_states || guard_restore_rc=$?; fi
+      BROKER_BACKFILL_JSON="$(python3 -c 'import json,sys
+reason, restore_rc = sys.argv[1], int(sys.argv[2])
+status = "failed" if restore_rc != 0 else "not_run"
+out_reason = f"steady_restore_failed_at_market_open: {reason}" if restore_rc != 0 else reason
+print(json.dumps({"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "mode": "two_year_backfill", "reason": out_reason, "requests_made": 0, "status": status, "stopped_reason": "market_open_0055z"}, sort_keys=True))' "${guard_reason}" "${guard_restore_rc}")"
+      if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
+      return 1
+    fi
+    local validate_err=""
+    if ! validate_err="$(bounded_runtime_validate_profile 2>&1)"; then
+      BROKER_BACKFILL_JSON="$(python3 -c 'import json,sys; print(json.dumps({"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "mode": "two_year_backfill", "reason": "bounded_runtime_profile_rejected:" + sys.argv[1], "requests_made": 0, "status": "failed"}, sort_keys=True))' "${validate_err##*$'\n'}")"
+      if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
+      return 1
+    fi
   fi
   cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
   if [[ -z "${cid}" ]]; then
     BROKER_BACKFILL_JSON='{"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "mode": "two_year_backfill", "reason": "source_ingest_container_missing", "requests_made": 0, "status": "failed"}'
     if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
     return 1
+  fi
+  if [[ "${verify_only}" != "true" ]]; then
+    local running_image_id="" compose_image_id="" steady_env="" steady_id="" bounded_service="" steady_scheduler_env="" deploy_key="" deploy_value="" steady_lease_seconds=0 steady_controller_mode="reconcile_only" br_entered="false"
+    local -a steady_ids=()
+    br_dir="$(bounded_runtime_state_dir)"
+    if [[ -s "${br_dir}/state.env" ]]; then
+      local BR_IMAGE_ID="" BR_STEADY_IDS="" BR_CONTROLLER_MODE="" BR_LEASE_SECONDS=0 BR_PHASE="" BR_HOSTS=""
+      # shellcheck disable=SC1091
+      source "${br_dir}/state.env"
+      running_image_id="${BR_IMAGE_ID}"
+      # shellcheck disable=SC2206
+      steady_ids=(${BR_STEADY_IDS})
+      steady_controller_mode="${BR_CONTROLLER_MODE:-reconcile_only}"
+      steady_lease_seconds="${BR_LEASE_SECONDS:-0}"
+      steady_env="${br_dir}/pre_env.json"
+      [[ "${BR_PHASE}" != "entered" ]] || br_entered="true"
+    else
+      if [[ -n "$(bounded_runtime_list_state_dirs)" ]]; then
+        if ! bounded_runtime_restore_all_states; then
+          BROKER_BACKFILL_JSON='{"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "mode": "two_year_backfill", "reason": "bounded_runtime_stale_restore_failed", "requests_made": 0, "status": "failed"}'
+          if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
+          return 1
+        fi
+      fi
+      running_image_id="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)"
+      compose_image_id="$(docker compose -p pantheon -f docker-compose.yml images -q source-ingest 2>/dev/null || true)"
+      [[ "$compose_image_id" =~ ^[0-9a-f]{64}$ ]] && compose_image_id="sha256:${compose_image_id}"
+      if [[ ! "$running_image_id" =~ ^sha256:[0-9a-f]{64}$ || "$running_image_id" != "$compose_image_id" ]]; then
+        BROKER_BACKFILL_JSON='{"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "mode": "two_year_backfill", "reason": "source_ingest_image_mismatch", "requests_made": 0, "status": "failed"}'
+        if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
+        return 1
+      fi
+      ( umask 077; mkdir -p "${br_dir}" && docker inspect --format '{{json .Config.Env}}' "$cid" > "${br_dir}/pre_env.json" && : > "${br_dir}/state.env" )
+      steady_env="${br_dir}/pre_env.json"
+      for bounded_service in source-ingest-scheduler source-ingest-agora-projector; do
+        steady_id="$(docker compose -p pantheon -f docker-compose.yml ps --status running -q "${bounded_service}" 2>/dev/null || true)"
+        [[ -n "${steady_id}" ]] && steady_ids+=("${steady_id}")
+      done
+      steady_scheduler_env="$(docker inspect --format '{{json .Config.Env}}' "${steady_ids[0]:-$cid}" 2>/dev/null || true)"
+      for deploy_key in PANTHEON_TENANT_ID PANTHEON_ENV GIT_SHA IMAGE_DIGEST BUILD_TIME; do
+        deploy_value="$(python3 -c 'import json,sys
+for item in json.loads(sys.argv[1] or "[]"):
+    key, _, value = item.partition("=")
+    if key == sys.argv[2]:
+        print(value)' "${steady_scheduler_env}" "${deploy_key}")"
+        [[ -z "${deploy_value}" ]] || export "${deploy_key}=${deploy_value}"
+      done
+      if (( ${#steady_ids[@]} )); then
+        steady_lease_seconds="$(python3 -c 'import json,sys
+env = dict(item.partition("=")[::2] for item in json.loads(sys.argv[1] or "[]"))
+lease = (env.get("SOURCE_INGEST_CONTROLLER_LEASE_SECONDS") or "").strip()
+print(int(lease) if lease else 2 * int(env.get("SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS") or "60"))' "${steady_scheduler_env}")"
+      fi
+      steady_controller_mode="$(python3 -c 'import json,sys
+env = dict(item.partition("=")[::2] for item in json.loads(sys.argv[1] or "[]"))
+print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_scheduler_env}")"
+      if [[ "${steady_controller_mode}" != "collector_steady_pull" || -z "${PANTHEON_COLLECTOR_HOST:-}" ]]; then
+        steady_controller_mode="reconcile_only"
+      fi
+      export SOURCE_INGEST_RESTORE_CONTROLLER_MODE="${steady_controller_mode}"
+      bounded_runtime_state_set "${br_dir}" BR_PHASE captured
+      bounded_runtime_state_set "${br_dir}" BR_IMAGE_ID "${running_image_id}"
+      bounded_runtime_state_set "${br_dir}" BR_STEADY_IDS "${steady_ids[*]:-}"
+      bounded_runtime_state_set "${br_dir}" BR_CONTROLLER_MODE "${steady_controller_mode}"
+      bounded_runtime_state_set "${br_dir}" BR_LEASE_SECONDS "${steady_lease_seconds}"
+      bounded_runtime_state_set "${br_dir}" BR_HOSTS "${PANTHEON_BOUNDED_RUNTIME_HOSTS}"
+      bounded_runtime_state_set "${br_dir}" BR_FINMIND "${PANTHEON_BOUNDED_RUNTIME_FINMIND:-true}"
+      bounded_runtime_state_set "${br_dir}" BR_ENTER_COUNT 0
+      bounded_runtime_state_set "${br_dir}" BR_TENANT "${PANTHEON_TENANT_ID:-}"
+      bounded_runtime_state_set "${br_dir}" BR_ENV "${PANTHEON_ENV:-}"
+      bounded_runtime_state_set "${br_dir}" BR_GIT_SHA "${GIT_SHA:-}"
+      bounded_runtime_state_set "${br_dir}" BR_IMAGE_DIGEST "${IMAGE_DIGEST:-}"
+      bounded_runtime_state_set "${br_dir}" BR_BUILD_TIME "${BUILD_TIME:-}"
+    fi
+    handle_broker_backfill_signal() {
+      local sig_rc="$1"
+      trap - INT TERM HUP PIPE
+      trap '' HUP PIPE
+      local cur_cid
+      cur_cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
+      bounded_runtime_record_memory "${br_dir}" "${cur_cid}" || true
+      bounded_runtime_restore_all_states || true
+      exit "${sig_rc}"
+    }
+    trap 'handle_broker_backfill_signal 130' INT
+    trap 'handle_broker_backfill_signal 143' TERM
+    trap 'handle_broker_backfill_signal 129' HUP
+    trap 'handle_broker_backfill_signal 141' PIPE
+    if [[ "${br_entered}" != "true" ]]; then
+      (( ${#steady_ids[@]} )) && docker stop "${steady_ids[@]}" >/dev/null
+      PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS="${PANTHEON_BOUNDED_RUNTIME_HOSTS}" \
+      PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN="${PANTHEON_BOUNDED_RUNTIME_FINMIND:-true}" \
+      SOURCE_INGEST_MAX_RECORDS="${PANTHEON_BOUNDED_RUNTIME_MAX_RECORDS:-${SOURCE_INGEST_MAX_RECORDS:-100}}" \
+        manage_source_ingest_refresh_runtime "${steady_env}" "bounded" "${running_image_id}" ""
+      cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
+      if [[ -z "${cid}" ]]; then
+        bounded_runtime_restore_all_states || true
+        trap - INT TERM HUP PIPE
+        BROKER_BACKFILL_JSON='{"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "mode": "two_year_backfill", "reason": "bounded_runtime_container_missing", "requests_made": 0, "status": "failed"}'
+        if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
+        return 1
+      fi
+      local enter_count
+      enter_count="$(sed -n 's/^BR_ENTER_COUNT=//p' "${br_dir}/state.env" | tail -n1 | tr -dc '0-9')"
+      bounded_runtime_state_set "${br_dir}" BR_ENTER_COUNT "$(( ${enter_count:-0} + 1 ))"
+      bounded_runtime_state_set "${br_dir}" BR_PHASE entered
+      info "bounded runtime of run ${PANTHEON_REFRESH_RUN_ID} entered once for broker backfill: hosts=${PANTHEON_BOUNDED_RUNTIME_HOSTS} finmind_token=true"
+    fi
+    if ! curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5; then
+      bounded_runtime_restore_all_states || true
+      trap - INT TERM HUP PIPE
+      BROKER_BACKFILL_JSON='{"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "mode": "two_year_backfill", "reason": "bounded_runtime_not_ready", "requests_made": 0, "status": "failed"}'
+      if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
+      return 1
+    fi
   fi
   local -a exec_env=(
     -e "BROKER_BACKFILL_VERIFY_ONLY=${verify_only}"
@@ -3972,6 +4146,10 @@ run_finmind_broker_backfill() {
     -e "BROKER_BACKFILL_MAX_TOTAL_BYTES=${BROKER_BACKFILL_MAX_TOTAL_BYTES:-}"
     -e "BROKER_BACKFILL_MAX_TOTAL_ROWS=${BROKER_BACKFILL_MAX_TOTAL_ROWS:-}"
     -e "PANTHEON_REFRESH_RUN_ID=${PANTHEON_REFRESH_RUN_ID:-}"
+    -e "PANTHEON_REFRESH_NOW=${PANTHEON_REFRESH_NOW:-}"
+    -e "PANTHEON_REFRESH_PROFILE_BUDGET_SECONDS=${PANTHEON_REFRESH_PROFILE_BUDGET_SECONDS:-}"
+    -e "PANTHEON_REFRESH_RESTORE_BUDGET_SECONDS=${PANTHEON_REFRESH_RESTORE_BUDGET_SECONDS:-}"
+    -e "PANTHEON_MARKET_OPEN_GUARD_FUNC=$(declare -f bounded_runtime_market_open_guard)"
   )
   if [[ "${verify_only}" == "true" ]]; then
     exec_env+=(-e PANTHEON_EXTERNAL_EGRESS=deny -e PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=)
@@ -3982,8 +4160,8 @@ run_finmind_broker_backfill() {
       -e PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=api.finmindtrade.com,storage.googleapis.com
     )
   fi
-  out="$(docker exec -i "${exec_env[@]}" "${cid}" python3 - 2>/dev/null <<'BROKER_BACKFILL_PY'
-import json, os
+  out="$(docker exec -i "${exec_env[@]}" "${cid}" python3 - <<'BROKER_BACKFILL_PY'
+import json, os, sys, traceback
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -4001,95 +4179,127 @@ from services.source_ingestion.finmind_broker_backfill import (
 )
 
 
+def _redact(text):
+    tok = os.environ.get("FINMIND_API_TOKEN") or ""
+    return text.replace(tok, "***") if tok else text
+
+
 def session_day(day):
     evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
     return not evidence or day.isoformat() not in (evidence.get("holidays") or {})
 
 
-now = datetime.now(timezone.utc)
-latest_session = latest_published_broker_session(now, is_session_day=session_day)
-data_dir = Path(os.environ.get("SOURCE_INGEST_DATA_DIR") or "/data/source-ingest")
-root = Path(os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT") or (data_dir / "market_data_store"))
-verify_only = os.environ.get("BROKER_BACKFILL_VERIFY_ONLY", "false").strip().lower() == "true"
+try:
+    now = datetime.now(timezone.utc)
+    latest_session = latest_published_broker_session(now, is_session_day=session_day)
+    data_dir = Path(os.environ.get("SOURCE_INGEST_DATA_DIR") or "/data/source-ingest")
+    root = Path(os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT") or (data_dir / "market_data_store"))
+    verify_only = os.environ.get("BROKER_BACKFILL_VERIFY_ONLY", "false").strip().lower() == "true"
 
-if verify_only:
-    coverage = verify_two_year_backfill_coverage(root)
-    print(json.dumps({
-        "connector_id": "tw-finmind-broker-daily-report",
-        "dataset": "tw_broker_top",
-        "mode": "two_year_backfill_verify",
-        "status": "ok" if coverage.get("passed") else "failed",
-        "reason": coverage.get("reason"),
-        "requests_made": 0,
-        "coverage": coverage,
-    }, ensure_ascii=False, sort_keys=True))
-    raise SystemExit(0 if coverage.get("passed") else 1)
+    if verify_only:
+        coverage = verify_two_year_backfill_coverage(root)
+        print(json.dumps({
+            "connector_id": "tw-finmind-broker-daily-report",
+            "dataset": "tw_broker_top",
+            "mode": "two_year_backfill_verify",
+            "status": "ok" if coverage.get("passed") else "failed",
+            "reason": coverage.get("reason"),
+            "requests_made": 0,
+            "coverage": coverage,
+        }, ensure_ascii=False, sort_keys=True))
+        raise SystemExit(0 if coverage.get("passed") else 1)
 
-raw_end = os.environ.get("BROKER_BACKFILL_END_DATE", "").strip()
-end_date = date.fromisoformat(raw_end) if raw_end else latest_session
-if end_date > latest_session:
-    print(json.dumps({
+    raw_end = os.environ.get("BROKER_BACKFILL_END_DATE", "").strip()
+    end_date = date.fromisoformat(raw_end) if raw_end else latest_session
+    if end_date > latest_session:
+        print(json.dumps({
+            "connector_id": "tw-finmind-broker-daily-report",
+            "dataset": "tw_broker_top",
+            "mode": "two_year_backfill",
+            "status": "failed",
+            "reason": f"requested end_date {end_date.isoformat()} not yet published (latest {latest_session.isoformat()})",
+            "requests_made": 0,
+        }, ensure_ascii=False, sort_keys=True))
+        raise SystemExit(1)
+
+    raw_start = os.environ.get("BROKER_BACKFILL_START_DATE", "").strip()
+    start_date = date.fromisoformat(raw_start) if raw_start else (end_date - timedelta(days=365 * BACKFILL_YEARS))
+    if start_date > end_date:
+        print(json.dumps({
+            "connector_id": "tw-finmind-broker-daily-report",
+            "dataset": "tw_broker_top",
+            "mode": "two_year_backfill",
+            "status": "failed",
+            "reason": f"start_date {start_date.isoformat()} is after end_date {end_date.isoformat()}",
+            "requests_made": 0,
+        }, ensure_ascii=False, sort_keys=True))
+        raise SystemExit(1)
+
+    raw_max_req = os.environ.get("BROKER_BACKFILL_MAX_REQUESTS", "").strip()
+    max_requests = int(raw_max_req) if raw_max_req else BACKFILL_DEFAULT_MAX_REQUESTS
+    raw_max_wall = os.environ.get("BROKER_BACKFILL_MAX_WALL_SECONDS", "").strip()
+    max_wall_seconds = float(raw_max_wall) if raw_max_wall else BACKFILL_DEFAULT_MAX_WALL_SECONDS
+    raw_interval = os.environ.get("BROKER_BACKFILL_MIN_INTERVAL_SECONDS", "").strip()
+    min_interval_seconds = float(raw_interval) if raw_interval else DEFAULT_MIN_INTERVAL_SECONDS
+    raw_max_bytes = os.environ.get("BROKER_BACKFILL_MAX_TOTAL_BYTES", "").strip()
+    max_total_bytes = int(raw_max_bytes) if raw_max_bytes else BACKFILL_MAX_TOTAL_BYTES
+    raw_max_rows = os.environ.get("BROKER_BACKFILL_MAX_TOTAL_ROWS", "").strip()
+    max_total_rows = int(raw_max_rows) if raw_max_rows else BACKFILL_MAX_TOTAL_ROWS
+    run_id = "broker-backfill-" + (os.environ.get("PANTHEON_REFRESH_RUN_ID") or now.strftime("%Y%m%dT%H%M%SZ"))
+
+    result = run_backfill(
+        output_dir=root,
+        start=start_date,
+        end=end_date,
+        min_interval_seconds=min_interval_seconds,
+        max_requests=max_requests,
+        max_wall_seconds=max_wall_seconds,
+        max_total_bytes=max_total_bytes,
+        max_total_rows=max_total_rows,
+        run_id=run_id,
+    )
+    payload = {
         "connector_id": "tw-finmind-broker-daily-report",
         "dataset": "tw_broker_top",
         "mode": "two_year_backfill",
-        "status": "failed",
-        "reason": f"requested end_date {end_date.isoformat()} not yet published (latest {latest_session.isoformat()})",
-        "requests_made": 0,
-    }, ensure_ascii=False, sort_keys=True))
+        **result.to_dict(),
+        "coverage": verify_two_year_backfill_coverage(root),
+    }
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    raise SystemExit(0 if result.status == "ok" else 1)
+except SystemExit:
+    raise
+except BaseException:
+    print(_redact(traceback.format_exc()), file=sys.stderr, flush=True)
     raise SystemExit(1)
-
-raw_start = os.environ.get("BROKER_BACKFILL_START_DATE", "").strip()
-start_date = date.fromisoformat(raw_start) if raw_start else (end_date - timedelta(days=365 * BACKFILL_YEARS))
-if start_date > end_date:
-    print(json.dumps({
-        "connector_id": "tw-finmind-broker-daily-report",
-        "dataset": "tw_broker_top",
-        "mode": "two_year_backfill",
-        "status": "failed",
-        "reason": f"start_date {start_date.isoformat()} is after end_date {end_date.isoformat()}",
-        "requests_made": 0,
-    }, ensure_ascii=False, sort_keys=True))
-    raise SystemExit(1)
-
-raw_max_req = os.environ.get("BROKER_BACKFILL_MAX_REQUESTS", "").strip()
-max_requests = int(raw_max_req) if raw_max_req else BACKFILL_DEFAULT_MAX_REQUESTS
-raw_max_wall = os.environ.get("BROKER_BACKFILL_MAX_WALL_SECONDS", "").strip()
-max_wall_seconds = float(raw_max_wall) if raw_max_wall else BACKFILL_DEFAULT_MAX_WALL_SECONDS
-raw_interval = os.environ.get("BROKER_BACKFILL_MIN_INTERVAL_SECONDS", "").strip()
-min_interval_seconds = float(raw_interval) if raw_interval else DEFAULT_MIN_INTERVAL_SECONDS
-raw_max_bytes = os.environ.get("BROKER_BACKFILL_MAX_TOTAL_BYTES", "").strip()
-max_total_bytes = int(raw_max_bytes) if raw_max_bytes else BACKFILL_MAX_TOTAL_BYTES
-raw_max_rows = os.environ.get("BROKER_BACKFILL_MAX_TOTAL_ROWS", "").strip()
-max_total_rows = int(raw_max_rows) if raw_max_rows else BACKFILL_MAX_TOTAL_ROWS
-run_id = "broker-backfill-" + (os.environ.get("PANTHEON_REFRESH_RUN_ID") or now.strftime("%Y%m%dT%H%M%SZ"))
-
-result = run_backfill(
-    output_dir=root,
-    start=start_date,
-    end=end_date,
-    min_interval_seconds=min_interval_seconds,
-    max_requests=max_requests,
-    max_wall_seconds=max_wall_seconds,
-    max_total_bytes=max_total_bytes,
-    max_total_rows=max_total_rows,
-    run_id=run_id,
-)
-payload = {
-    "connector_id": "tw-finmind-broker-daily-report",
-    "dataset": "tw_broker_top",
-    "mode": "two_year_backfill",
-    **result.to_dict(),
-    "coverage": verify_two_year_backfill_coverage(root),
-}
-print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-raise SystemExit(0 if result.status == "ok" else 1)
 BROKER_BACKFILL_PY
   )" || rc=$?
+  local br_restore_rc=0 br_summary_json=""
+  if [[ "${verify_only}" != "true" ]]; then
+    bounded_runtime_record_memory "${br_dir}" "${cid}"
+    BOUNDED_RUNTIME_SUMMARY_JSON=""
+    bounded_runtime_restore_all_states || br_restore_rc=$?
+    br_summary_json="${BOUNDED_RUNTIME_SUMMARY_JSON:-}"
+    trap - INT TERM HUP PIPE
+  fi
   out="$(printf '%s\n' "${out}" | tail -n1)"
   if [[ -z "${out}" ]] || ! python3 -c 'import json,sys; json.loads(sys.argv[1])' "${out}" >/dev/null 2>&1; then
-    BROKER_BACKFILL_JSON="{\"connector_id\": \"tw-finmind-broker-daily-report\", \"dataset\": \"tw_broker_top\", \"mode\": \"two_year_backfill\", \"reason\": \"broker_backfill_no_receipt_rc_${rc}\", \"requests_made\": 0, \"status\": \"failed\"}"
-    if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
-    return 1
+    out="{\"connector_id\": \"tw-finmind-broker-daily-report\", \"dataset\": \"tw_broker_top\", \"mode\": \"two_year_backfill\", \"reason\": \"broker_backfill_no_receipt_rc_${rc}\", \"requests_made\": 0, \"status\": \"failed\"}"
+  fi
+  if [[ "${verify_only}" != "true" ]]; then
+    out="$(python3 -c 'import json,sys
+payload = json.loads(sys.argv[1])
+br_raw, restore_rc = sys.argv[2], int(sys.argv[3])
+if br_raw:
+    br = json.loads(br_raw)
+    payload["bounded_runtime"] = br
+    if br.get("oom_killed"):
+        payload["status"] = "failed"
+        payload["reason"] = "source_ingest_killed_for_memory"
+if restore_rc != 0:
+    payload["status"] = "failed"
+    payload["reason"] = "steady_restore_failed:bounded_runtime"
+print(json.dumps(payload, ensure_ascii=False, sort_keys=True))' "${out}" "${br_summary_json}" "${br_restore_rc}")"
   fi
   BROKER_BACKFILL_JSON="${out}"
   if [[ -n "${output_path}" ]]; then printf '%s\n' "${BROKER_BACKFILL_JSON}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
@@ -4243,7 +4453,7 @@ bounded_runtime_state_set() {
 # Reads memory.peak of the running source-ingest container and keeps the maximum in the state.
 # The limit is the container's own memory limit; a container killed for memory sets BR_OOM=true.
 bounded_runtime_record_memory() {
-  local dir="$1" cid="$2" peak limit oom old_peak
+  local dir="$1" cid="$2" peak limit oom old_peak breakdown
   [[ -n "${cid}" && -s "${dir}/state.env" ]] || return 0
   peak="$(docker exec "${cid}" cat /sys/fs/cgroup/memory.peak 2>/dev/null | tr -dc '0-9' || true)"
   limit="$(docker inspect --format '{{.HostConfig.Memory}}' "${cid}" 2>/dev/null | tr -dc '0-9' || true)"
@@ -4254,6 +4464,10 @@ bounded_runtime_record_memory() {
   [[ "${limit}" =~ ^[0-9]+$ ]] && (( limit > 0 )) && bounded_runtime_state_set "${dir}" BR_LIMIT_BYTES "${limit}"
   [[ "${oom}" == "true" ]] && bounded_runtime_state_set "${dir}" BR_OOM true
   info "source-ingest memory.peak=${peak:-unknown} bytes limit=${limit:-unknown} bytes oom_killed=${oom:-unknown}"
+  # Sample before the bounded container is removed. memory.stat is current usage, not a
+  # breakdown of the historical peak; keep that distinction explicit in the run log.
+  breakdown="$(docker exec "${cid}" cat /sys/fs/cgroup/memory.stat 2>/dev/null | awk '$1 == "anon" || $1 == "file" {printf "%s=%s ", $1, $2}' || true)"
+  info "source-ingest memory.stat at sample (not peak): ${breakdown:-unavailable}"
   return 0
 }
 
@@ -4266,7 +4480,7 @@ raw = os.environ.get("PANTHEON_REFRESH_NOW", "").strip()
 now = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")) if raw else datetime.datetime.now(datetime.timezone.utc)
 now = now.astimezone(datetime.timezone.utc)
 profile = int(os.environ.get("PANTHEON_REFRESH_PROFILE_BUDGET_SECONDS") or "900")
-restore = int(os.environ.get("PANTHEON_REFRESH_RESTORE_BUDGET_SECONDS") or "300")
+restore = int(os.environ.get("PANTHEON_REFRESH_RESTORE_BUDGET_SECONDS") or "600")
 open_minute = 55  # market open 09:00 Taipei = 01:00Z; steady posture must be back by 00:55Z
 close_minute = 5 * 60 + 30  # 13:30 Taipei close
 start_minute = open_minute - (profile + restore + 59) // 60
@@ -4295,18 +4509,40 @@ if connector.startswith("tw-finmind-") and not finmind:
 VALIDATE_PY
 }
 
+# Exact pre-environment comparison never prints values (including credentials). Every recorded
+# steady container must still be running; a healthy replacement does not satisfy this check.
+bounded_runtime_matches_steady_record() {
+  local dir="$1" cid="$2" current_image="$3" steady_id
+  [[ -n "${cid}" && -n "${current_image}" && "${current_image}" == "${BR_IMAGE_ID:-}" ]] || return 1
+  [[ "$(docker inspect --format '{{.State.Status}}' "${cid}" 2>/dev/null)" == running ]] || return 1
+  for steady_id in ${BR_STEADY_IDS:-}; do
+    [[ "$(docker inspect --format '{{.State.Status}}' "${steady_id}" 2>/dev/null)" == running ]] || return 1
+  done
+  docker inspect --format '{{json .Config.Env}}' "${cid}" 2>/dev/null | python3 -c 'import json,sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        before = json.load(f)
+    after = json.load(sys.stdin)
+    assert isinstance(before, list) and isinstance(after, list)
+    assert all(isinstance(x, str) and "=" in x for x in before + after)
+    sys.exit(0 if sorted(before) == sorted(after) else 1)
+except Exception:
+    sys.exit(1)' "${dir}/pre_env.json"
+}
+
 # A record only describes the stack while the bounded runtime it recorded is still in place. Retires (without
 # restoring anything) a record that (a) was never entered (BR_PHASE=captured, BR_ENTER_COUNT=0) or (b) was
 # superseded by a later release (the running source-ingest image differs from BR_IMAGE_ID, or none of the
 # recorded steady containers exists any more), and only when no pantheon-bounded-refresh-* container exists
-# and the steady posture verifies healthy (steady_posture_problem). Retiring = one receipt line in the log and
+# and the steady posture verifies healthy (steady_posture_problem). An entered same-image record whose
+# exact pre-environment and all recorded running containers match is retired as restored_in_place. Retiring = one receipt line in the log and
 # in BOUNDED_RUNTIME_RETIRED_LOG (capped to its last BOUNDED_RUNTIME_RETIRED_LOG_LINES lines; its name does not
 # match the record glob), then the record directory is deleted, so a dead run leaves at most one receipt.
 # Returns 0 when retired; 1 when the record must be restored as recorded (TW-REFRESH-STALE-BOUNDED-RUNTIME-
 # RECORD-BLOCKS-REFRESH-20261127: run 45985422058 left a captured, never entered record whose image no longer
 # existed, and every later refresh failed trying to restore it).
 bounded_runtime_retire_if_not_in_place() {
-  local dir="$1" current_image="$2" retire_reason="" steady_id steady_left=0 reason="" waited_cids=" " receipt log cap
+  local dir="$1" current_image="$2" cid="${3:-}" retire_reason="" steady_id steady_left=0 reason="" waited_cids=" " receipt log cap
   [[ -z "$(docker ps -a -q --filter 'name=^pantheon-bounded-refresh-' 2>/dev/null || true)" ]] || return 1
   if [[ "${BR_PHASE:-}" != "entered" && "${BR_ENTER_COUNT:-0}" == "0" ]]; then
     retire_reason="never_entered"
@@ -4319,6 +4555,9 @@ bounded_runtime_retire_if_not_in_place() {
     elif [[ -n "${BR_STEADY_IDS:-}" ]] && (( steady_left == 0 )); then
       retire_reason="superseded_by_release"
     fi
+  fi
+  if [[ -z "${retire_reason}" ]] && bounded_runtime_matches_steady_record "${dir}" "${cid}" "${current_image}"; then
+    retire_reason="restored_in_place"
   fi
   [[ -n "${retire_reason}" ]] || return 1
   steady_posture_problem
@@ -4351,7 +4590,7 @@ print(json.dumps({"retired": {"current_image": a[3], "phase": a[1], "reason": a[
 # recorded_image_missing, source_ingest_restore, steady_container_start, container_counts, controller_mode) on
 # failure. Removes the state directory only when everything succeeded; a failed restore keeps the record.
 bounded_runtime_restore_from_state() {
-  local dir="$1" restore_rc=0 cid current_image="" parts=() sched_cid sched_mode
+  local dir="$1" restore_rc=0 cid current_image="" parts=() sched_cid sched_mode readiness_rc=0 reason="" waited_cids=" "
   BOUNDED_RUNTIME_SUMMARY_JSON=""; BOUNDED_RUNTIME_RETIRE_REASON=""; BOUNDED_RUNTIME_RESTORE_FAILED_PART=""
   [[ -s "${dir}/state.env" && -s "${dir}/pre_env.json" ]] || { info "bounded runtime state ${dir} is incomplete; refusing unverified restore" >&2; BOUNDED_RUNTIME_RESTORE_FAILED_PART="record_incomplete"; return 1; }
   cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
@@ -4359,7 +4598,7 @@ bounded_runtime_restore_from_state() {
   local BR_IMAGE_ID="" BR_STEADY_IDS="" BR_CONTROLLER_MODE="" BR_ENTER_COUNT=0 BR_PEAK_BYTES="" BR_LIMIT_BYTES="" BR_OOM="false" BR_HOSTS="" BR_FINMIND="false" BR_PHASE=""
   # shellcheck disable=SC1091
   source "${dir}/state.env" || { BOUNDED_RUNTIME_RESTORE_FAILED_PART="record_incomplete"; return 1; }
-  bounded_runtime_retire_if_not_in_place "${dir}" "${current_image}" && return 0
+  bounded_runtime_retire_if_not_in_place "${dir}" "${current_image}" "${cid}" && return 0
   bounded_runtime_record_memory "${dir}" "${cid}"
   # shellcheck disable=SC1091
   source "${dir}/state.env" || true
@@ -4375,7 +4614,9 @@ bounded_runtime_restore_from_state() {
     restore_rc=1; parts+=("recorded_image_missing")
   else
     SOURCE_INGEST_RESTORE_CONTROLLER_MODE="${BR_CONTROLLER_MODE:-reconcile_only}" \
-      manage_source_ingest_refresh_runtime "${dir}/pre_env.json" restore "${BR_IMAGE_ID}" || { restore_rc=1; parts+=("source_ingest_restore"); }
+      manage_source_ingest_refresh_runtime "${dir}/pre_env.json" restore "${BR_IMAGE_ID}" || readiness_rc=$?
+    # Only readiness exhaustion may be reconsidered after starting the steady containers.
+    if (( readiness_rc != 0 && readiness_rc != 75 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
   fi
   # shellcheck disable=SC2086
   if [[ -n "${BR_STEADY_IDS}" ]]; then docker start ${BR_STEADY_IDS} >/dev/null 2>&1 || { restore_rc=1; parts+=("steady_container_start"); }; fi
@@ -4390,6 +4631,19 @@ except Exception:
     env={}
 print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' 2>/dev/null || true)"
     [[ "${sched_mode}" == "${BR_CONTROLLER_MODE}" ]] || { restore_rc=1; parts+=("controller_mode"); }
+  fi
+  if (( readiness_rc == 75 )); then
+    cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
+    reason="source_ingest_readiness_timeout"
+    if [[ -n "${cid}" && "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "${cid}" 2>/dev/null)" == starting ]]; then
+      info "restore readiness deadline ended during startup; rechecking steady posture once"
+      steady_posture_problem
+      # A healthy Docker liveness check alone does not establish application readiness.
+      if [[ -z "${reason}" ]] && ! curl -fsS --max-time 5 --connect-timeout 5 "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
+        reason="source_ingest_readiness_timeout"
+      fi
+    fi
+    if [[ -n "${reason}" ]]; then restore_rc=1; parts+=("source_ingest_restore"); fi
   fi
   BOUNDED_RUNTIME_SUMMARY_JSON="$(python3 -c 'import json,sys
 a=sys.argv[1:]
