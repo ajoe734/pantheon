@@ -1612,6 +1612,24 @@ def _owner_refusal_error(exc: BaseException) -> Optional[PersonaProvisioningCoor
             owner_status=status,
             owner_message=message,
         )
+    if type(exc).__name__ == "RuntimeManagerClientError":
+        # The Runtime-Manager client already turned the owner's HTTPError or
+        # URLError into its own error; keep that owner status and message.
+        status = getattr(exc, "status_code", None)
+        unavailable = str(getattr(exc, "error_code", "") or "") == "RUNTIME_MANAGER_UNAVAILABLE"
+        if not isinstance(status, int) and not unavailable:
+            return None
+        status = status if isinstance(status, int) else 503
+        code = {401: "paper_book_owner_refused", 403: "paper_book_owner_refused", 409: "paper_book_owner_conflict"}.get(
+            status, "paper_book_owner_unavailable" if status >= 500 else "paper_book_owner_rejected"
+        )
+        return PersonaProvisioningCoordinationError(
+            f"Runtime-Manager refused the trader paper book step with HTTP {status}: {exc}",
+            reason_code=code,
+            owner_status=status,
+            owner_message=str(exc)[:500],
+            owner="runtime-manager",
+        )
     if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
         return PersonaProvisioningCoordinationError(
             f"Owner unreachable during trader paper book provisioning: {exc}",
@@ -1846,6 +1864,9 @@ def _ensure_trader_paper_book_generation(
     except PersonaProvisioningCoordinationError:
         raise
     except Exception as exc:
+        typed = _owner_refusal_error(exc)
+        if typed is not None:
+            raise typed from exc
         raise PersonaProvisioningCoordinationError(
             f"Runtime-Manager owner read failed for pool {ids.capital_pool_id}: {exc}",
             reason_code="runtime_manager_unavailable",
@@ -1998,6 +2019,9 @@ def _ensure_trader_paper_book_generation(
                 deployed = after_bindings[0]
                 runtime_binding_existed = True
             else:
+                typed = _owner_refusal_error(exc)
+                if typed is not None:
+                    raise typed from exc
                 raise PersonaProvisioningCoordinationError(
                     f"Runtime-Manager failed to deploy paper RuntimeBinding for pool "
                     f"{ids.capital_pool_id}: {exc}",

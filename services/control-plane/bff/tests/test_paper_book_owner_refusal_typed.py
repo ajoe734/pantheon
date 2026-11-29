@@ -168,3 +168,96 @@ def test_ensure_route_answers_typed_error_never_500(
     assert body["details"]["owner_status"] == owner_status
     assert body["details"]["owner_message"] == "Risk policy rejected: owner detail"
     assert body["details"]["reason_code"].startswith("paper_book_owner_")
+
+
+# --- Runtime-Manager refusals arrive through the real RuntimeManagerClient ---
+# The real client turns HTTPError/URLError into RuntimeManagerClientError; the
+# read, deploy and deploy-reconciliation paths must keep the owner's status and
+# message instead of collapsing them into a generic conflict.
+
+import urllib.request
+
+RUNTIME_OWNER_URL = "http://runtime-manager.test"
+
+
+def _route_runtime_owner(monkeypatch: pytest.MonkeyPatch, owner_status: Any) -> None:
+    """Answer the real RuntimeManagerClient's HTTP calls with an owner refusal.
+
+    Other owners keep the owner_stack routing; the client's own HTTPError /
+    URLError conversion runs unchanged.
+    """
+    delegate = urllib.request.urlopen
+
+    def _urlopen(request: Any, timeout: Any = None) -> Any:
+        url = getattr(request, "full_url", str(request))
+        if not url.startswith(RUNTIME_OWNER_URL):
+            return delegate(request, timeout=timeout)
+        if owner_status is None:
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        body = json.dumps({"error": {"code": "OWNER_REFUSAL", "message": "runtime owner detail"}})
+        raise urllib.error.HTTPError(url, owner_status, "refused", email.message.Message(), io.BytesIO(body.encode()))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+
+def _http_runtime_client(owner_stack: Dict[str, Any]) -> Any:
+    return type(owner_stack["rm_client"])(base_url=RUNTIME_OWNER_URL, bearer_token="rm-test-token", timeout_seconds=5)
+
+
+def _post_ensure(owner_stack: Dict[str, Any], key: str) -> Any:
+    headers = {
+        "Authorization": _mint_bearer(sub="trader-alice", tenant_id="tenant-alpha"),
+        "Idempotency-Key": key,
+        "X-Request-Id": key,
+        "X-Tenant-Id": "tenant-alpha",
+    }
+    return owner_stack["client"].post("/bff/agora/servant/paper-book/ensure", headers=headers, json={})
+
+
+@pytest.mark.parametrize("path", ["read", "deploy", "reconcile_read"])
+@pytest.mark.parametrize(
+    ("owner_status", "expected_http", "reason_code"),
+    [
+        (403, 409, "paper_book_owner_refused"),
+        (409, 409, "paper_book_owner_conflict"),
+        (503, 503, "paper_book_owner_unavailable"),
+        (None, 503, "paper_book_owner_unavailable"),  # transport unavailable
+    ],
+)
+def test_runtime_manager_client_refusal_keeps_owner_status_through_route(
+    owner_stack: Dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    owner_status: Any,
+    expected_http: int,
+    reason_code: str,
+) -> None:
+    rm_client = owner_stack["rm_client"]
+    local_list = rm_client.list_by_pool
+    _route_runtime_owner(monkeypatch, owner_status)
+    refusing = _http_runtime_client(owner_stack)
+    if path == "read":
+        monkeypatch.setattr(rm_client, "list_by_pool", refusing.list_by_pool)
+    else:
+        monkeypatch.setattr(rm_client, "deploy", refusing.deploy)
+        if path == "reconcile_read":
+            calls: List[int] = []
+
+            def _list_then_refuse(pool_id: str) -> Any:
+                calls.append(1)
+                return local_list(pool_id) if len(calls) == 1 else refusing.list_by_pool(pool_id)
+
+            monkeypatch.setattr(rm_client, "list_by_pool", _list_then_refuse)
+    resp = _post_ensure(owner_stack, f"idem-rm-{path}-{owner_status}")
+
+    assert resp.status_code == expected_http, resp.text
+    body = resp.json()["detail"]["error"]
+    assert body["code"] != "INTERNAL_ERROR"
+    details = body["details"]
+    assert details["reason_code"] == reason_code
+    assert details["owner_status"] == (owner_status or 503)
+    if owner_status:
+        assert details["owner_message"] == "runtime owner detail"
+    else:
+        assert "runtime-manager unavailable" in details["owner_message"]
+
