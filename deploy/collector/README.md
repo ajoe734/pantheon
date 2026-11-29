@@ -560,9 +560,11 @@ state and reason in `collector_offering`. This snapshot changes when the host
 state changes; it creates no per-tick ingest run, DLQ entry, success receipt or
 acknowledgement. A missing/unexplained state retains the existing fail-closed
 pull behavior. Direct/manual pulls still enforce the unchanged empty-outcome
-rule. Once a complete run is available, the adapter can traverse older empty,
-reasoned failures only after verifying a later complete bundle; nonempty partial
-bundles and all unverified evidence retain the existing refusal behavior.
+rule. For GDELT, standalone arXiv/OpenAlex and composite papers, the adapter
+can traverse older empty, reasoned failures only after verifying a later complete
+bundle. Threads/PTT retain their separate empty-attempt recovery rules; other
+sources (including unknown YouTube holds), nonempty partial bundles and all
+unverified evidence retain the existing refusal behavior.
 
 Runtime budget: existing hourly GDELT cadence is unchanged (24 scheduled attempts,
 at most 48 HTTP requests/day). A continuing 429 admits at most one retry per source
