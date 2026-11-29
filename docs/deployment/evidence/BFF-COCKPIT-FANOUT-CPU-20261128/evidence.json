@@ -313,5 +313,14 @@
       }
     },
     "hosted_state": "Unchanged: pending post-deploy operator acceptance. Local validation is not hosted evidence."
+  },
+  "merge_refresh_20261129": {
+    "reason": "Auto-integrator returned PR #8058 as DIRTY; previous approval invalidated, fresh independent exact-head review required.",
+    "base": "f7dc87c6d3bdaec57eb06e3b512a2c13599d5c7b",
+    "merge_commit": "4e4d37693",
+    "resolution": "Only storage-manifest append conflict: retain cockpit cache budget plus both upstream Taiwan refresh records. All upstream manifest fields/records compare equal; only cockpit runtime_budgets entry is added. Product code merged automatically; no assertion changed.",
+    "validation": [{"command": "COCKPIT_PROFILE_OUTPUT=/tmp/cockpit-profile-remerge.json COCKPIT_BASELINE_PAYLOADS=/tmp/cockpit-baseline-review.json timeout 180 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_cockpit_fanout_cpu.py -xq", "exit_code": 0, "result": "10 passed in 61.04 s; nine-route same-day archived-base payload parity, deterministic fanout/history counts and cache/auth bounds; terminal output collected."}, {"command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_bff_b3_persona_fleet.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py services/control-plane/bff/management_read_models/test_persona_fleet_read_failures.py services/control-plane/bff/tests/test_bff_pm12_persona_league.py services/control-plane/bff/tests/test_persona_league_concurrent_read.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py -q", "exit_code": 0, "result": "271 passed, 1 skipped in 120.16 s; includes upstream trader book ledger filtering interaction; terminal output collected."}, {"command": "python3 scripts/check_storage_manifest.py --output /tmp/cockpit-storage-remerge.json", "exit_code": 0, "result": "passed=true, failures=[]; upstream manifest records preserved."}],
+    "profile_artifact": {"path": "/tmp/cockpit-profile-remerge.json", "bytes": 1604338, "sha256": "c4ee9d41430dc36ae06bb04d7d1065781312ccad2eb7be10712b45bf715a308a"},
+    "hosted_state": "Still pending post-deploy operator acceptance; existing residual findings and hosted acceptance handoff above remain unchanged."
   }
 }
