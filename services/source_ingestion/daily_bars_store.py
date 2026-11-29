@@ -753,6 +753,90 @@ class DailyBarsStore:
                 held["status_known"] = True
         return sorted(out.values(), key=_canonical)
 
+    # -- venue capture repair (SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129) ---------------
+    def lineage_venues(self, trade_date: str) -> set[str]:
+        """Venues (TWSE, TPEx) the day's lineage records an all-market capture for; empty when there is no lineage."""
+        try:
+            doc = json.loads((self.lineage_dir / f"date={trade_date}.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return set()
+        except ValueError as exc:
+            raise DailyBarsCorrupt(f"lineage for {trade_date} is not valid JSON") from exc
+        return {str(c["venue"]) for run in (doc.get("runs") or {}).values() for c in run.get("captures", ()) if c.get("venue")}
+
+    @staticmethod
+    def _compact_captures(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        """One capture fact per (venue, collector, endpoint, bundle) of a repair run: no per-row ``row_source_id``
+        (a venue's capture is identified by the page, and the lineage of a day stays small)."""
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            cap = row.get("_capture")
+            if not cap:
+                continue
+            held = out.setdefault(_canonical(cap), {**cap, "status_known": False})
+            if row.get("trading_status") in TRADING_STATUSES:
+                held["status_known"] = True
+        return sorted(out.values(), key=_canonical)
+
+    def repair_venue_captures(
+        self,
+        trade_date: str,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        ingest_run_id: str,
+        connector_id: str | None = None,
+        observed_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Record the venue captures a day's lineage lacks, together with the bars of those captures.
+
+        ``rows`` are ``extract_rows`` output of the retained run files. Only rows of a venue whose capture the lineage
+        does not record are considered, and only keys the day does not hold are added (under ``ingest_run_id``, which
+        carries the capture facts once per run); a stored row is never changed, so prices and volumes of a stored key
+        stay as they are. A day with no manifest (never stored) is created. A venue with nothing to add is reported in
+        ``venues_unrecorded`` and not recorded, because a capture without its bars would claim coverage the store
+        does not have. A second call finds the venue recorded and writes nothing."""
+        pa, pq = _require_pyarrow()
+        if validate_trade_date(trade_date) != trade_date:
+            raise DailyBarsError(f"trade_date {trade_date!r} is not an ISO date")
+        for row in rows:
+            if row.get("trade_date") != trade_date:
+                raise DailyBarsError("row trade_date does not match the partition being written")
+        out: dict[str, Any] = {"trade_date": trade_date, "added_rows": 0, "kept_existing": 0, "venues_recorded": [],
+                               "venues_unrecorded": [], "written": False, "created_day": False}
+        self.bars_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock, open(self.manifest_dir / ".lock", "a+") as lock_handle:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX)
+            try:
+                recorded = self.lineage_venues(trade_date)
+                wanted = [r for r in rows if (r.get("_capture") or {}).get("venue") not in recorded and r.get("_capture")]
+                if not wanted:
+                    return out
+                manifest = self.read_manifest(trade_date)
+                current = self._read_day_rows(manifest) if manifest else {}
+                merged = {key: {k: old.get(k) for k in _RAW_ROW_FIELDS} for key, old in current.items()}
+                added: list[dict[str, Any]] = []
+                for row in wanted:
+                    key = (row["market"], row["symbol"], row["trade_date"])
+                    if key in merged:
+                        out["kept_existing"] += 1
+                        continue
+                    fixed = {**row, "ingest_run_id": ingest_run_id, "lineage_ref": ingest_run_id}
+                    merged[key] = {k: fixed.get(k) for k in _RAW_ROW_FIELDS}
+                    added.append(fixed)
+                out["venues_unrecorded"] = sorted({r["_capture"]["venue"] for r in wanted} - {r["_capture"]["venue"] for r in added})
+                if not added:
+                    return out
+                out["added_rows"] = len(added)
+                out["venues_recorded"] = sorted({r["_capture"]["venue"] for r in added})
+                out["created_day"] = manifest is None
+                out["written"] = self._publish_day(
+                    pa, pq, trade_date, manifest, merged, ingest_run_id=ingest_run_id, calendar_evidence=None,
+                    connector_id=connector_id, observed_at=observed_at, captures=self._compact_captures(added))
+                return out
+            finally:
+                fcntl.flock(lock_handle, fcntl.LOCK_UN)
+
     # -- retention support (SOURCE-RETENTION-SWEEPER-20261118-R2) -----------------------------
     def dates(self) -> list[str]:
         if not self.manifest_dir.is_dir():
