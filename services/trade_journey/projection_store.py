@@ -17,6 +17,7 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +46,7 @@ DEFAULT_RECEIPT_PRUNE_BATCH_SIZE = 5000
 DEFAULT_RECEIPT_PRUNE_MAX_BATCHES_PER_RUN = 20
 DEFAULT_RECEIPT_PRUNE_INTERVAL_SECONDS = 10.0
 DEFAULT_RECEIPT_PRUNE_STATEMENT_TIMEOUT_MS = 15000
+RECEIPT_PRUNE_FULL_SCAN_SECONDS = 24 * 60 * 60
 
 RECEIPT_PRUNE_ENABLED_ENV = "LIFECYCLE_PROJECTOR_RECEIPT_PRUNE_ENABLED"
 RECEIPT_PRUNE_BATCH_SIZE_ENV = "LIFECYCLE_PROJECTOR_RECEIPT_PRUNE_BATCH_SIZE"
@@ -361,6 +363,7 @@ class ProjectionStore:
         lock_timeout_seconds: float | None = None,
         migration_statement_timeout_seconds: float | None = None,
         migration_lock_timeout_seconds: float | None = None,
+        reuse_connections: bool = False,
     ) -> None:
         if not dsn:
             raise ValueError("Postgres DSN is required for ProjectionStore")
@@ -409,12 +412,71 @@ class ProjectionStore:
                 raise RuntimeError("psycopg is required for ProjectionStore") from exc
             connect = psycopg.connect
         self._connect = connect
+        self._reuse_connections = reuse_connections
+        self._connection_lock = threading.Lock()
+        self._connection = None
+        self._connection_settings = None
         if bootstrap:
             self.bootstrap_schema()
 
     def _connect_db(
         self,
         *,
+        statement_timeout_seconds: float | None = None,
+        lock_timeout_seconds: float | None = None,
+        autocommit: bool = False,
+    ) -> Any:
+        settings = (
+            statement_timeout_seconds or self.statement_timeout_seconds,
+            lock_timeout_seconds or self.lock_timeout_seconds,
+            autocommit,
+        )
+        if self._reuse_connections:
+            return self._reused_connection(settings)
+        return self._open_connection(*settings)
+
+    @contextmanager
+    def _reused_connection(self, settings: tuple[float, float, bool]):
+        # psycopg connections may cross threads, but a transaction must have
+        # exclusive use. The worker and its to_thread maintenance share one slot.
+        with self._connection_lock:
+            conn = self._connection
+            try:
+                if conn is not None and (
+                    conn.closed or self._connection_settings[2] != settings[2]
+                ):
+                    _safe_close_conn(conn)
+                    conn = self._connection = None
+                if conn is None:
+                    conn = self._connection = self._open_connection(*settings)
+                elif self._connection_settings != settings:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"SET statement_timeout = {math.ceil(settings[0] * 1000)}; "
+                            f"SET lock_timeout = {math.ceil(settings[1] * 1000)};"
+                        )
+                    conn.commit()
+                self._connection_settings = settings
+                yield conn
+                conn.commit()
+            except BaseException:
+                # Never replay a possibly committed write. Discard the failed
+                # session; the next tick reconnects through the bounded opener.
+                if conn is not None:
+                    _safe_close_conn(conn)
+                self._connection = None
+                self._connection_settings = None
+                raise
+
+    def close(self) -> None:
+        with self._connection_lock:
+            if self._connection is not None:
+                _safe_close_conn(self._connection)
+            self._connection = None
+            self._connection_settings = None
+
+    def _open_connection(
+        self,
         statement_timeout_seconds: float | None = None,
         lock_timeout_seconds: float | None = None,
         autocommit: bool = False,
@@ -1775,6 +1837,7 @@ class ProjectionStore:
     def prune_non_lifecycle_receipts(
         self,
         *,
+        after_ingested_seq: int = 0,
         batch_size: int = DEFAULT_RECEIPT_PRUNE_BATCH_SIZE,
         max_batches: int | None = DEFAULT_RECEIPT_PRUNE_MAX_BATCHES_PER_RUN,
         statement_timeout_ms: int = DEFAULT_RECEIPT_PRUNE_STATEMENT_TIMEOUT_MS,
@@ -1786,7 +1849,12 @@ class ProjectionStore:
         Runs in bounded batches, each inside its own transaction with a
         transaction-local ``statement_timeout``. Lifecycle-type receipts
         (applied, quarantined, and superseded-retry ignored) are never deleted.
+        ``after_ingested_seq`` is a process-local scan cursor, not a consumer
+        checkpoint. Exhausting candidates proves the entire safe range was
+        examined, including gaps and rows skipped because they were locked.
+        The periodic job revisits those skipped rows in its daily full pass.
         """
+        after_seq = max(0, int(after_ingested_seq))
         t0 = time.monotonic()
         effective_batch_size = max(1, int(batch_size))
         effective_timeout_ms = max(100, int(statement_timeout_ms))
@@ -1809,7 +1877,7 @@ class ProjectionStore:
 
             safe_seq = int(ceiling_info["safe_ingested_seq"])
             checkpoints = dict(ceiling_info["consumer_checkpoints"])
-            if safe_seq <= 0:
+            if safe_seq <= after_seq:
                 return ReceiptPruneRunResult(
                     status="ok",
                     safe_ingested_seq=safe_seq,
@@ -1819,11 +1887,11 @@ class ProjectionStore:
                     batch_size=effective_batch_size,
                     duration_ms=(time.monotonic() - t0) * 1000.0,
                     consumer_checkpoints=checkpoints,
+                    examined_ingested_seq=after_seq,
                 )
 
             total_deleted = 0
             batches_run = 0
-            after_seq = 0
 
             while max_batches is None or batches_run < max_batches:
                 with conn.cursor() as cur:
@@ -1861,12 +1929,14 @@ class ProjectionStore:
                     deleted_rows = cur.fetchall()
                 conn.commit()
                 if not deleted_rows:
+                    after_seq = safe_seq
                     break
                 deleted_in_batch = len(deleted_rows)
                 after_seq = max(int(row[0]) for row in deleted_rows)
                 batches_run += 1
                 total_deleted += deleted_in_batch
                 if deleted_in_batch < effective_batch_size:
+                    after_seq = safe_seq
                     break
 
         return ReceiptPruneRunResult(
@@ -1878,6 +1948,7 @@ class ProjectionStore:
             batch_size=effective_batch_size,
             duration_ms=(time.monotonic() - t0) * 1000.0,
             consumer_checkpoints=checkpoints,
+            examined_ingested_seq=after_seq,
         )
 
     prune_ignored_receipts = prune_non_lifecycle_receipts
@@ -1896,11 +1967,13 @@ class ReceiptPruneRunResult:
     duration_ms: float
     consumer_checkpoints: dict[str, int] = field(default_factory=dict)
     error: str | None = None
+    examined_ingested_seq: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "safe_ingested_seq": self.safe_ingested_seq,
+            "examined_ingested_seq": self.examined_ingested_seq,
             "batches_executed": self.batches_executed,
             "rows_deleted": self.rows_deleted,
             "statement_timeout_ms": self.statement_timeout_ms,
@@ -1991,6 +2064,7 @@ def _resolve_safe_ceiling_sync(
 async def prune_non_lifecycle_receipts_on_connection(
     conn: Any,
     *,
+    after_ingested_seq: int = 0,
     batch_size: int = DEFAULT_RECEIPT_PRUNE_BATCH_SIZE,
     max_batches: int | None = DEFAULT_RECEIPT_PRUNE_MAX_BATCHES_PER_RUN,
     statement_timeout_ms: int = DEFAULT_RECEIPT_PRUNE_STATEMENT_TIMEOUT_MS,
@@ -2004,6 +2078,7 @@ async def prune_non_lifecycle_receipts_on_connection(
     if not projection_schema.isidentifier():
         raise ValueError(f"Invalid projection schema identifier: {projection_schema!r}")
 
+    after_seq = max(0, int(after_ingested_seq))
     t0 = time.monotonic()
     effective_batch_size = max(1, int(batch_size))
     effective_timeout_ms = max(100, int(statement_timeout_ms))
@@ -2022,7 +2097,7 @@ async def prune_non_lifecycle_receipts_on_connection(
     safe_seq = int(ceiling_info["safe_ingested_seq"])
     checkpoints = dict(ceiling_info["consumer_checkpoints"])
 
-    if safe_seq <= 0:
+    if safe_seq <= after_seq:
         return ReceiptPruneRunResult(
             status="ok",
             safe_ingested_seq=safe_seq,
@@ -2032,11 +2107,11 @@ async def prune_non_lifecycle_receipts_on_connection(
             batch_size=effective_batch_size,
             duration_ms=(time.monotonic() - t0) * 1000.0,
             consumer_checkpoints=checkpoints,
+            examined_ingested_seq=after_seq,
         )
 
     total_deleted = 0
     batches_run = 0
-    after_seq = 0
 
     while max_batches is None or batches_run < max_batches:
         query_timeout = (effective_timeout_ms / 1000.0) + 5.0
@@ -2075,11 +2150,13 @@ async def prune_non_lifecycle_receipts_on_connection(
             deleted_in_batch = len(deleted_rows)
 
         if not deleted_rows:
+            after_seq = safe_seq
             break
         after_seq = max(int(row["ingested_seq"]) for row in deleted_rows)
         batches_run += 1
         total_deleted += deleted_in_batch
         if deleted_in_batch < effective_batch_size:
+            after_seq = safe_seq
             break
 
     return ReceiptPruneRunResult(
@@ -2091,6 +2168,7 @@ async def prune_non_lifecycle_receipts_on_connection(
         batch_size=effective_batch_size,
         duration_ms=(time.monotonic() - t0) * 1000.0,
         consumer_checkpoints=checkpoints,
+        examined_ingested_seq=after_seq,
     )
 
 
@@ -2123,7 +2201,11 @@ async def run_non_lifecycle_receipt_prune(
 
 
 class NonLifecycleReceiptPruneJob:
-    """Periodic bounded job that deletes ignored non-lifecycle receipts at or below min controller checkpoint."""
+    """Bounded incremental prune, with a full retry of the safe range daily.
+
+    The cursor and daily deadline live only in this process. One-shot helpers
+    still default to a full pass; no database cursor or new writer is added.
+    """
 
     def __init__(
         self,
@@ -2145,6 +2227,7 @@ class NonLifecycleReceiptPruneJob:
             self._store = None
             self._dsn = str(store_or_dsn or "").strip()
             self._schema = str(projection_schema or DEFAULT_PROJECTION_SCHEMA)
+        self._owns_store = False
         self._batch_size = max(
             1,
             int(
@@ -2197,6 +2280,9 @@ class NonLifecycleReceiptPruneJob:
         self._last_run_at: str | None = None
         self._last_result: dict[str, Any] | None = None
         self._last_error: str | None = None
+        self._after_seq = 0
+        self._next_full_scan = 0.0
+        self._async_connection = None
 
     @property
     def enabled(self) -> bool:
@@ -2210,12 +2296,29 @@ class NonLifecycleReceiptPruneJob:
         return bool(self._running and self._task is not None and not self._task.done())
 
     def run_once_sync(self) -> ReceiptPruneRunResult:
-        store = self._store or ProjectionStore(self._dsn, schema=self._schema, bootstrap=False)
-        return store.prune_non_lifecycle_receipts(
+        store = self._store
+        if store is None:
+            self._store = store = ProjectionStore(
+                self._dsn, schema=self._schema, reuse_connections=True
+            )
+            self._owns_store = True
+        result = store.prune_non_lifecycle_receipts(
+            after_ingested_seq=self._pass_after_seq(),
             batch_size=self._batch_size,
             max_batches=self._max_batches_per_run,
             statement_timeout_ms=self._statement_timeout_ms,
         )
+        self._record_cursor(result)
+        return result
+
+    def _pass_after_seq(self) -> int:
+        return 0 if self._clock() >= self._next_full_scan else self._after_seq
+
+    def _record_cursor(self, result: ReceiptPruneRunResult) -> None:
+        now = self._clock()
+        if now >= self._next_full_scan:
+            self._next_full_scan = now + RECEIPT_PRUNE_FULL_SCAN_SECONDS
+        self._after_seq = result.examined_ingested_seq
 
     async def run_once(self) -> ReceiptPruneRunResult:
         if not self._enabled:
@@ -2234,13 +2337,19 @@ class NonLifecycleReceiptPruneJob:
             if self._store is not None:
                 result = await asyncio.to_thread(self.run_once_sync)
             else:
-                result = await run_non_lifecycle_receipt_prune(
-                    self._dsn,
+                import asyncpg  # type: ignore[import]
+
+                if self._async_connection is None or self._async_connection.is_closed():
+                    self._async_connection = await asyncpg.connect(self._dsn)
+                result = await prune_non_lifecycle_receipts_on_connection(
+                    self._async_connection,
+                    after_ingested_seq=self._pass_after_seq(),
                     batch_size=self._batch_size,
                     max_batches=self._max_batches_per_run,
                     statement_timeout_ms=self._statement_timeout_ms,
                     projection_schema=self._schema,
                 )
+                self._record_cursor(result)
             self._runs_completed += 1
             self._total_rows_deleted += result.rows_deleted
             self._last_run_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -2248,6 +2357,9 @@ class NonLifecycleReceiptPruneJob:
             self._last_error = None
             return result
         except Exception as exc:
+            if self._async_connection is not None:
+                await self._async_connection.close()
+                self._async_connection = None
             self._runs_failed += 1
             self._last_run_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             self._last_error = str(exc)
@@ -2287,6 +2399,11 @@ class NonLifecycleReceiptPruneJob:
                 pass
             except Exception as exc:  # noqa: BLE001
                 logger.warning("NonLifecycleReceiptPruneJob stop observed error: %s", exc)
+        if self._async_connection is not None:
+            await self._async_connection.close()
+            self._async_connection = None
+        if self._owns_store:
+            self._store.close()
 
     async def _loop(self) -> None:
         while self._running:
