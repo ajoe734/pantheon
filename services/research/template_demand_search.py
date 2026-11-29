@@ -37,14 +37,16 @@ RUN_BUDGET = 50
 #    evaluation is 118 MiB (123,731,968 B), 2x680 peaked at 364 MiB (381,681,664 B, +246 MiB) and 10x520 peaked at
 #    316 MiB (+198 MiB). One evaluation therefore adds up to 246 MiB (257,949,696 B) over the process baseline.
 #    Before evaluating, we read process RSS (/proc/self/statm) and the container memory limit (/sys/fs/cgroup/memory.max,
-#    falling back to RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the 384 MiB compose limit of research-orchestrator-svc)
+#    falling back to RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the 1024 MiB compose limit of research-orchestrator-svc)
 #    and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 246 MiB exceeds 90% of the limit
 #    (or when RSS or the limit is unreadable).
 # 2. Symbol-day guard (second bound): the registry replays the screen once per trading day over the whole market
 #    (43.6 s for 2x520, 161.6 s for 5x520, 286.6 s for 10x520 at ~90 MiB). 10x520 = 5200 symbol-days remains the second
 #    bound; a boundary above either guard is refused before compiling or spending a family trial, never truncated.
+# Service cap measured with the governed dataset loaded and one 60x485 real backtest; see task evidence.
+# The source-attestation preflight runs before either resource guard.
 EVALUATION_MEMORY_INCREMENT_BYTES = 246 * 1024 * 1024
-DEFAULT_MEMORY_LIMIT_BYTES = 384 * 1024 * 1024
+DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")

@@ -2,20 +2,34 @@
   "task_id": "TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129",
   "owner": "Codex",
   "reviewer": "Antigravity",
-  "delivery_state": "source_in_progress",
+  "delivery_state": "source_validation_in_progress",
   "hosted_acceptance": {
     "status": "pending_coordinator_after_release",
     "transport": "HttpPoolCyclePorts.reconcile_demands -> POST /api/research/persona-demands/reconcile",
     "no_vm_or_ssh_used": true
   },
   "measurement": {
-    "status": "running_not_passed",
-    "shape": {
-      "source_symbols": 1950,
-      "symbols": 60,
-      "days": 485
-    },
-    "method": "Fresh local service module process, governed daily_bars loader, recorded OHLCV copied under synthetic codes for cost measurement only; test-only attested market and one real VectorbtBackend numerical backtest. Full gate multi-window/control/evidence replay is outside this single-evaluation measurement. Scratch scripts are not committed."
+    "post_load_rss_bytes": 241176576,
+    "post_load_peak_rss_bytes": 240291840,
+    "symbols": 60,
+    "days": 485,
+    "load_seconds": 5.618174777948298,
+    "evaluation_seconds": 836.5253127230098,
+    "peak_rss_bytes": 497668096,
+    "end_rss_bytes": 497668096,
+    "backend": "vectorbt_portfolio",
+    "ru_maxrss_peak_bytes": 496619520,
+    "peak_method": "Conservative maximum of getrusage(RUSAGE_SELF).ru_maxrss * 1024 and end-of-evaluation /proc/self/statm RSS. Baseline uses /proc/self/statm.",
+    "status": "completed",
+    "exit_code": 0,
+    "source_symbols": 1950,
+    "source_rows": 945750,
+    "python": "3.12.3",
+    "method": "Fresh local Research service module process (_load_service_module), _template_search_context -> _load_template_search_governed_dataset -> build_market_boundary + dataset_for over scratch daily_bars. Then compile_template(KMID), GovernedVectorbtInputAdapter.prepare and one VectorbtBackend.run with real backend and Taiwan fill costs. No screen algorithm, sampling, truncation or safety rule changed. This measures one numerical backtest; full gate IS/OOS/WF/control and evidence assembly are not measured.",
+    "data": "Cost measurement only: recorded 2330 OHLCV last 485 sessions (2024-10-30..2026-10-30, 730 calendar days) copied under 1950 synthetic TW codes with price scales. The real governed loader chooses its 60-symbol cap (29100 rows). Only the scratch market sets both coverage flags true. Not hosted results, source coverage evidence, admission or investment evidence.",
+    "limitations": "Local fresh process does not reproduce all resident caches of the hosted service. The cap projects the measured RSS increment onto the larger coordinator-reported hosted baseline before adding the existing guard increment. Cgroup memory.peak including cache/kernel/children remains a coordinator acceptance check after deploy.",
+    "script_sha256": "cdcc20aef2ad6fb0e8fa9dfa6905779ff8e331446816ee5ddb38f6e46136f551",
+    "source_fixture_sha256": "5e06f3b9ebacea8e0a7852bee281401b7b56d987bf7ea89625a00c6bbc05d9a9"
   },
   "validation": [
     {
@@ -32,6 +46,16 @@
       "command": "/tmp/template-refusals-venv/bin/python -m pytest services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_screen_survivorship_gate_integration.py services/registry/test_candidate_pool.py -q",
       "exit_code": 0,
       "result": "48 passed in 224.82s; exact Research runtime pins installed"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest scripts/test_compose_memory_limits.py -q --tb=short",
+      "exit_code": 0,
+      "result": "8 passed in 2.20s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest services/research/tests/test_template_demand_search.py -q --tb=short -k \"not (a_new_daily_snapshot or failed_or_partial_runs or closed_demand_attempts or evaluation_memory_guard or hosted_evaluated_template)\"",
+      "exit_code": 0,
+      "result": "44 passed, 5 deselected in 55.81s"
     }
   ],
   "residual_findings": [
@@ -66,6 +90,83 @@
       "batch": "first single-backend measurement invocation",
       "exit_code": 1,
       "disposition": "Backend required explicit PANTHEON_VECTORBT_BACKEND=real; rerun with the real backend enabled."
+    },
+    {
+      "batch": "initial full 2700-second search suite",
+      "exit_code": 143,
+      "disposition": "Stopped after observing the attested gate counter 4 (the original two-trial assertion covered only early survivorship refusals). Updated the exact count to preserve screen/control accounting and reran all 49 cases as three bounded, disjoint shards. This stopped batch is not a passed suite."
     }
-  ]
+  ],
+  "limit": {
+    "service": "research-orchestrator-svc",
+    "limit_mib": 1024,
+    "old_limit_mib": 384,
+    "added_mib": 640,
+    "guard_increment_bytes": 257949696,
+    "hosted_post_load_rss_bytes": 346726400,
+    "projected_hosted_peak_bytes": 603217920,
+    "required_cap_bytes": 956852907,
+    "formula": "Round up to 256 MiB: max(1.5 * measured peak, (max(measured peak, hosted baseline + measured peak - measured post-load baseline) + existing 246 MiB guard increment) / 0.9).",
+    "hosted_available_mib": 14781,
+    "hosted_headroom_source": "Task brief: about 15.5 GB available on 32 GB hosted dev, 2026-11-29 00:54Z; conservatively converted as decimal GB (14781 MiB). This worker did not access hosted."
+  },
+  "runtime_budget": {
+    "new_job": false,
+    "new_runtime_writer": false,
+    "new_runtime_file": false,
+    "cadence": "Unchanged persona daily cycle or on-demand reconcile. No new polling or schedule.",
+    "count_size_growth_cap_cleanup": "One reason string replaces the current search reason per run, not one exclusion per template. The new dataset reason has at most the two fixed flag names; no new retained record or object and no accumulating list. Existing run/demand writers, cadence, retention and cleanup are unchanged (demand TTL 30 days, closed attempt compaction 60 days after expiry).",
+    "memory_added_mib": 640,
+    "hosted_available_mib_conservative": 14781
+  },
+  "changed_test_assertions": [
+    {
+      "change": "setup_search and the integrity worker fixture carry a test-only attested market made from the same recorded bars.",
+      "why": "Those tests exercise behavior after the new dataset preflight. Production market_from_dataset still leaves both flags false; independent gate and adapter refusal tests are retained."
+    },
+    {
+      "change": "The real persona reconcile and empty-authority worker tests now require failed runs, the exact dataset reason, zero attempts and no trial/backtest file, replacing completed runs with one gate refusal.",
+      "why": "This is the required new behavior: dataset-wide refusal precedes any template or trial. Original recorded market bars and owner HTTP shapes remain unchanged."
+    },
+    {
+      "change": "Zero-attempt memory/cost expectations gain template_search_unavailable; partial-run reasons remain unchanged. The old 384 MiB memory boundary is pinned explicitly instead of using the newly resized default.",
+      "why": "Verify required failed-vs-completed semantics while preserving the historic 90-percent threshold boundary, unreadable cgroup/RSS and configured-fallback checks."
+    },
+    {
+      "change": "Daily snapshot deduplication expects exactly 4 trials for 2 templates after test-only attestation, instead of 2 from pre-backtest survivorship refusals.",
+      "why": "The unchanged real gate counts both the screen and entry-control variants (2 per template). Exact total and unchanged counters on the next snapshot remain asserted. Counter 4 observed in the real shared store; the final shard result is recorded separately."
+    }
+  ],
+  "reported_hosted_incident": {
+    "source": "Coordinator facts in task-scoped brief, not independently probed by this worker",
+    "tenant_id": "tenant-dev",
+    "demands": [
+      {
+        "demand_id": "rd-796e24e24bf2055d3c42",
+        "persona_id": "persona-6507750312870d03a241"
+      },
+      {
+        "demand_id": "rd-975bb89106f1c696a680",
+        "persona_id": "persona-ee7112a829d38b9135ac"
+      }
+    ],
+    "runs_at_384m": [
+      "rrun-20261128-034",
+      "rrun-20261128-035"
+    ],
+    "rss_bytes": [
+      339406848,
+      346726400
+    ],
+    "runs_at_temporary_1g": [
+      "rrun-20261129-036",
+      "rrun-20261129-037"
+    ],
+    "cost_reason": "market_evaluation_over_limit:60x485:5200",
+    "templates_attempted": 0,
+    "original_run_status": "completed",
+    "cgroup_peak_without_evaluation_bytes": 522199040,
+    "original_limit_restored": true
+  },
+  "hosted_shape_test_scope": "The local normal demand-store schema retains the two exact recorded tenant/persona/demand identities. Refusal fixtures reproduce 60 symbols x 485 sessions using recorded OHLCV copied under synthetic codes; no backtest is run on those fixtures and they claim no source attestation. Whole-market cost measurement is recorded separately."
 }
