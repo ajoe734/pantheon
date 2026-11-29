@@ -570,6 +570,13 @@ def _search_unavailable(item: Dict[str, Any]) -> bool:
     return "unavailable" in raw or item.get("reason_code") in UNAVAILABLE_CODES
 
 
+def _search_has_working_result(item: Dict[str, Any]) -> bool:
+    return (_int(item.get("templates_attempted")) or 0) > 0 and (
+        item.get("reason_code") in GATE_REFUSALS
+        or (str(item.get("outcome") or "").lower() == "completed" and not _search_unavailable(item))
+    )
+
+
 def stage_template_search(board: Dict[str, Any], now: datetime) -> Dict[str, Any]:
     name = "template_search"
     for key in ("alpha_factory_demands", "alpha_factory_runs"):
@@ -593,11 +600,23 @@ def stage_template_search(board: Dict[str, Any], now: datetime) -> Dict[str, Any
               "demand_id": latest.get("demand_id"),
               "templates_attempted": _int(latest.get("templates_attempted")) or 0,
               "excluded_by_reason": _dict(latest.get("excluded_by_reason"))}
-    if not values["templates_attempted"] and any(
-        (_int(values["excluded_by_reason"].get(code)) or 0) > 0
-        for code in ("template_checksum_mismatch", "template_tenant_mismatch")
-    ):
-        return _failed(name, "last_search_attempted_nothing", **values)
+    if values["templates_attempted"] <= 0:
+        if any((_int(values["excluded_by_reason"].get(code)) or 0) > 0
+               for code in ("template_checksum_mismatch", "template_tenant_mismatch")):
+            return _failed(name, "last_search_attempted_nothing", **values)
+        # An exhausted repeat search can inherit only a working attempt for
+        # this demand that gate_attempts still counts in its window.
+        earlier_result = latest.get("reason_code") == "search_completed" and values["demand_id"] and any(
+            s.get("demand_id") == values["demand_id"]
+            and _search_has_working_result(s)
+            and _within(_parse_time(s.get("latest_at")), now, GATE_WINDOW)
+            and at is not None and _parse_time(s.get("latest_at")) < at
+            for s in searches[:-1]
+        )
+        if not earlier_result:
+            code = (latest.get("reason_code") or str(latest.get("reason") or "").split(":", 1)[0].strip()
+                    or "reason_not_recorded")
+            return _failed(name, "last_search_attempted_nothing:" + str(code), **values)
     if _search_unavailable(latest):
         return _failed(name, "last_search_unavailable:" + str(latest.get("reason_code") or "reason_not_recorded"),
                        **values)
@@ -671,7 +690,7 @@ def stage_gate_attempts(board: Dict[str, Any], now: datetime) -> Dict[str, Any]:
                 add("last_search_attempted_nothing", False)
             elif code in GATE_REFUSALS:
                 add(code, True)
-            elif str(item.get("outcome") or "").lower() == "completed" and not _search_unavailable(item):
+            elif _search_has_working_result(item):
                 add("search_completed", True)
             else:
                 add(code or str(item.get("outcome") or "reason_not_recorded"), False)

@@ -1,0 +1,359 @@
+{
+  "task_id": "CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": [
+    "scripts/test_dev_remote_watchdog.py",
+    "docs/deployment/evidence/CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128/evidence.json"
+  ],
+  "incident": {
+    "run": 46190195437,
+    "job": 141125645209,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/46190195437/job/141125645209",
+    "original_failure_log_timestamp": "2026-11-28T21:36:34.5306968Z",
+    "exception": "ValueError: invalid literal for int() with base 10: ''",
+    "line": "child_pid = int(pid_file.read_text().strip())",
+    "retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/141125645209/logs",
+    "note": "The job endpoint returns the original failure; gh run view --job --log instead returned the successful 22:38Z rerun.",
+    "rerun": {
+      "log_timestamp": "2026-11-28T22:39:35.7528645Z",
+      "result": "scripts/test_dev_remote_watchdog.py: 4 passed in 5.45s",
+      "attempt": 2
+    }
+  },
+  "fix": "Wait for newline-terminated decimal PID contents using the existing bounded polling helper. Keep the real shell writer and pause/resume/exit assertions.",
+  "regression": "A real temporary file starts empty; mocked polling sleep publishes a numeric prefix without newline, invalid content, then a complete PID. The helper must return the final PID after all three retries.",
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+      "exit_code": 0,
+      "result": "5 passed in 5.51s"
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only && .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+      "exit_code": 0,
+      "result": "Provision verified; 5 passed in 5.49s (evidence-only revision)."
+    }
+  ],
+  "runtime_budget": {
+    "new_hosted_file_writer_job_or_workflow_input": false,
+    "hosted_cadence": "none",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap": 0,
+    "cleanup": "No hosted writer. Test-only TemporaryDirectory fixtures are removed at context exit.",
+    "new_test_fixture": {
+      "cadence": "once per test-file invocation; local/CI only",
+      "size_bytes_max": 32,
+      "file_count": 1,
+      "directory_count": 1,
+      "retained_growth_bytes_per_day": 0,
+      "cap": "one temporary directory/file per active regression invocation",
+      "cleanup": "TemporaryDirectory context exit, including assertion failures; no hosted registration needed."
+    }
+  },
+  "hosted_verification": "Not performed; separate operator acceptance task owns hosted verification. No VM, SSH, or operator-key access.",
+  "residual_findings": [
+    {
+      "finding": "PR #8057 shard 8 fails collecting services/control-plane/bff/test_action_catalog.py: sqlite3.OperationalError: database is locked.",
+      "evidence": "https://github.com/ajoe734/pantheon/actions/runs/46203418688/job/141164951902",
+      "observed_at": "2026-11-29T00:28:53.6529243Z",
+      "disposition": "Coordinator must attach to the shared BFF test-data isolation class (ACCEPTANCE-BFF-IMPORT-OWN-DATA-DIR-20261125, chain owner 52a1dacf) and route any remaining repair. No BFF file changed here.",
+      "limit": "The sweep emits only the tail of the failing subprocess output; the database path and precise lock origin are not visible. Class attribution is a candidate based on the matching registered symptom, not a proven root cause."
+    }
+  ],
+  "ci_history": {
+    "query_command": "gh api --paginate 'repos/ajoe734/pantheon/actions/workflows/branch-ci.yml/runs?branch=dev&created=%3E%3D2026-11-16&per_page=100' --jq '.workflow_runs[] | {id,created_at,conclusion,run_attempt,head_sha}'",
+    "test_introduced_by": "3729bf6a30c6328829a16b35d5c2658cbef5024b (2026-11-16T11:40:20Z)",
+    "window": "2026-11-16T00:00:00Z through 2026-11-28 query snapshot; latest run 46190195437",
+    "dev_runs_enumerated": 570,
+    "selection": "All final failure/timed_out runs plus every run_attempt > 1, including retries whose final conclusion is success.",
+    "selected_runs": 30,
+    "failed_attempt_jobs_inspected": 42,
+    "job_command": "gh api --paginate repos/ajoe734/pantheon/actions/runs/<run>/jobs?filter=all&per_page=100 --jq .jobs[]",
+    "log_command": "gh api repos/ajoe734/pantheon/actions/jobs/<job>/logs",
+    "retrieval_errors": [],
+    "existing_0_8_second_bound_failure_observed": false,
+    "decision": "Keep the 0.8 s pause wait and assertLess unchanged: no failure of that bound was found in the inspected dev CI failed-attempt logs.",
+    "limitations": "279 cancelled runs were excluded; successful jobs were not searched for swallowed failures. This is an observation of available failed-attempt history, not proof that a timing bound can never fail under arbitrary load.",
+    "watchdog_failures_found": [
+      {
+        "run": 45181350800,
+        "job": 137715902179,
+        "test": "test_large_envelope_exceeding_pause_succeeds_within_startup_timeout",
+        "failure": "exit 75 instead of 0; distinct failure fixed by CI-REQUIRED-CHECK-TIMING-FLAKES-20261123 (558f1777f)"
+      },
+      {
+        "run": 46190195437,
+        "job": 141125645209,
+        "test": "test_runtime_pause_still_triggers_at_pause_after_launch",
+        "failure": "ValueError from empty PID contents, before the pause assertion"
+      }
+    ]
+  },
+  "assertions": {
+    "removed_or_weakened": [],
+    "unchanged": [
+      "startup_timeout=1.5, pause=0.12, silence_kill=2.0, poll=0.01",
+      "real shell echo $$ > child.pid followed by sleep 0.45",
+      "child reaches /proc state T within existing 0.8 s timeout and assertLess(elapsed, 0.8)",
+      "heartbeat resumes child within existing 1.0 s timeout",
+      "watchdog exits 0 within existing 4 s process wait",
+      "large envelope, fail-closed startup, and default timing tests"
+    ],
+    "new": [
+      "wait returns the complete 12345 PID, never the partial 12 prefix",
+      "exactly three retries cover initially empty, numeric partial, and invalid contents"
+    ],
+    "new_wall_clock_bounds": false
+  },
+  "regression_negative_control": {
+    "description": "Run the new regression with _wait_for_pid replaced in memory by the previous exists-then-int sequence.",
+    "exit_code": 0,
+    "observed": "Regression fails with the original ValueError: invalid literal for int() with base 10: ''. The driver asserts this exact error, so exit 0 confirms detection of the old defect.",
+    "production_or_source_mutation": false
+  },
+  "functional_validation": "passed; independent review pending",
+  "recorded_at": "2026-11-28T23:41:57.504002+00:00",
+  "stress_validation": {
+    "whole_file_command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+    "driver_commands": [
+      "python3 /tmp/ci-watchdog-stress.py --start 1 --count 5",
+      "python3 /tmp/ci-watchdog-stress.py --start 6 --count 5",
+      "python3 /tmp/ci-watchdog-stress.py --start 11 --count 5",
+      "python3 /tmp/ci-watchdog-stress.py --start 16 --count 5"
+    ],
+    "driver_exit_codes": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "consecutive_runs": 20,
+    "tests_per_run": 5,
+    "total_passes": 100,
+    "failed_runs": 0,
+    "collection": "Four bounded foreground batches. Every test subprocess was collected synchronously with its terminal output and exit code before proceeding; every CPU-load worker was waited after cleanup.",
+    "load_cleanup": "Only the two load generators are intentionally terminated at batch end (exit -15); all test commands and batch drivers exit 0. No timeout, killed test, or incomplete collection is counted as passed.",
+    "batches": [
+      {
+        "start": 1,
+        "count": 5,
+        "cpu_load": {
+          "workers": 2,
+          "algorithm": "continuous SHA-256 of a 1 MiB buffer",
+          "own_deadline_seconds": 60,
+          "workers_stats": [
+            {
+              "pid": 623,
+              "cpu_seconds": 27.69
+            },
+            {
+              "pid": 624,
+              "cpu_seconds": 27.71
+            }
+          ],
+          "cleanup_exit_codes": [
+            -15,
+            -15
+          ]
+        },
+        "iterations": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "test_exit_codes": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "whole_file_passes": 5,
+        "elapsed_seconds_range": [
+          5.457,
+          5.634
+        ]
+      },
+      {
+        "start": 6,
+        "count": 5,
+        "cpu_load": {
+          "workers": 2,
+          "algorithm": "continuous SHA-256 of a 1 MiB buffer",
+          "own_deadline_seconds": 60,
+          "workers_stats": [
+            {
+              "pid": 1590,
+              "cpu_seconds": 27.54
+            },
+            {
+              "pid": 1591,
+              "cpu_seconds": 27.54
+            }
+          ],
+          "cleanup_exit_codes": [
+            -15,
+            -15
+          ]
+        },
+        "iterations": [
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "test_exit_codes": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "whole_file_passes": 5,
+        "elapsed_seconds_range": [
+          5.416,
+          5.646
+        ]
+      },
+      {
+        "start": 11,
+        "count": 5,
+        "cpu_load": {
+          "workers": 2,
+          "algorithm": "continuous SHA-256 of a 1 MiB buffer",
+          "own_deadline_seconds": 60,
+          "workers_stats": [
+            {
+              "pid": 1773,
+              "cpu_seconds": 27.49
+            },
+            {
+              "pid": 1774,
+              "cpu_seconds": 27.49
+            }
+          ],
+          "cleanup_exit_codes": [
+            -15,
+            -15
+          ]
+        },
+        "iterations": [
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "test_exit_codes": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "whole_file_passes": 5,
+        "elapsed_seconds_range": [
+          5.411,
+          5.54
+        ]
+      },
+      {
+        "start": 16,
+        "count": 5,
+        "cpu_load": {
+          "workers": 2,
+          "algorithm": "continuous SHA-256 of a 1 MiB buffer",
+          "own_deadline_seconds": 60,
+          "workers_stats": [
+            {
+              "pid": 1911,
+              "cpu_seconds": 27.81
+            },
+            {
+              "pid": 1912,
+              "cpu_seconds": 27.87
+            }
+          ],
+          "cleanup_exit_codes": [
+            -15,
+            -15
+          ]
+        },
+        "iterations": [
+          16,
+          17,
+          18,
+          19,
+          20
+        ],
+        "test_exit_codes": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "whole_file_passes": 5,
+        "elapsed_seconds_range": [
+          5.476,
+          5.704
+        ]
+      }
+    ],
+    "temporary_validation_artifacts": "Original driver and every terminal result are preserved in raw_evidence by commit/blob/SHA-256; only the compact summary remains at this head."
+  },
+  "scope_verification": {
+    "base_commit": "f0da1946e06512d0704d3a1839c05ffd40a850ce",
+    "changed_paths": [
+      "docs/deployment/evidence/CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128/evidence.json",
+      "scripts/test_dev_remote_watchdog.py"
+    ],
+    "other_test_files_changed": false,
+    "protected_files_unchanged": {
+      "scripts/dev_remote_watchdog.py": "f76c84c1800971cdd0f0738878271cd4aa4f582e",
+      "scripts/dev_remote_guarded_exec.py": "e8f3a029e8ebaee9a2718f001f2c7d736b6a36a9"
+    },
+    "validated_test_sha256": "83c3cb723d751f7b30e87d99742f1bf48e8eae57d4d3e667bdd4b617bd686282",
+    "git_diff_check_exit_code": 0
+  },
+  "review": {
+    "assigned_reviewer": "Claude2",
+    "status": "pending independent exact-head review",
+    "handoff_note": "No new outside-scope defect found; historical large-envelope failure already belongs to CI-REQUIRED-CHECK-TIMING-FLAKES-20261123."
+  },
+  "raw_evidence": {
+    "git_commit": "fd6b9d6b1c81ffe09263c2976b748ef57997807a",
+    "path": "docs/deployment/evidence/CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128/evidence.json",
+    "git_blob": "7b4cd8bee4a722fd5d47b745e5b78e38fe312db3",
+    "sha256": "265f11f61966537762107f256e6e64ced7c142ee1219a3b573952024616276f7",
+    "size_bytes": 42929,
+    "retrieve_command": "git show fd6b9d6b1c81ffe09263c2976b748ef57997807a:docs/deployment/evidence/CI-WATCHDOG-PAUSE-TEST-PID-RACE-20261128/evidence.json",
+    "contents": "Original full CI survey (30 inspected run records), stress driver source, and all 20 collected test outputs. Retained in the published PR branch history; no duplicate raw artifact added."
+  },
+  "review_revision": {
+    "request": "Claude2 reopened PR #8057 at fd6b9d6b1: evidence added 1049 lines, exceeding the 400-line cap.",
+    "change": "Condense CI run inventory and stress outputs into summaries, with the complete original evidence referenced by immutable commit, blob and SHA-256. Test bytes and runtime sources unchanged.",
+    "validation": "Focused test file passes; exact committed diff-budget check follows before handoff."
+  },
+  "ci_return_revision": {
+    "prior_head": "24bb54244fa3ab364969eff2af44e815294cedd9",
+    "reason": "Auto-integrator returned source task for failing Test sweep (shard 8).",
+    "diagnosis": "The failed job identifies BFF test_action_catalog.py collection, not the watchdog test. No watchdog failure or 0.8 s bound failure is reported by this job.",
+    "log_retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/141164951902/logs",
+    "log_sha256": "820a151464642d99e32a2a3109586b155dd80989658f245c0f1da8d02a1af160",
+    "change": "Merge current dev and record the outside-scope CI failure for coordinator disposition; retain the previously reviewed test bytes and all assertions. New exact-head review is required.",
+    "refreshed_base": "42c02d73b",
+    "validation_command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+    "validation_exit_code": 0,
+    "validation_result": "5 passed in 4.96s after governed checkout-scoped Python provisioning; prior 20-run stress evidence still applies to identical test bytes.",
+    "scope_check": "git diff --name-only origin/dev...HEAD lists only the two scoped artifacts; git diff --check exits 0.",
+    "reviewer_load_observation": "Prior Claude2 review reported 39/40 loaded runs passing, with one failure lacking captured details and 32 subsequent captured runs passing. Cause unknown; not claimed as a clean 40-run stress result."
+  },
+  "updated_at": "2026-11-29"
+}
