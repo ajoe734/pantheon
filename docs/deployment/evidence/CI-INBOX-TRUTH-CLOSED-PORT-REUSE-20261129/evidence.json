@@ -1,0 +1,95 @@
+{
+  "task_id": "CI-INBOX-TRUTH-CLOSED-PORT-REUSE-20261129",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": [
+    "services/control-plane/bff/tests/test_human_inbox_truth.py",
+    "docs/deployment/evidence/CI-INBOX-TRUTH-CLOSED-PORT-REUSE-20261129/evidence.json"
+  ],
+  "incident": {
+    "job": 141185699114,
+    "url": "https://github.com/ajoe734/pantheon/actions/jobs/141185699114",
+    "timestamp": "2026-11-29T01:53:56.6756801Z",
+    "retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/141185699114/logs",
+    "result": "1 failed, 28 passed, 3 warnings in 16.79s",
+    "failure": "test_a_failed_owner_read_is_never_a_healthy_empty_queue[governance_review_queue] at line 384: AssertionError: assert 'ok' in ('degraded', 'unavailable')",
+    "parallel_jobs": 3
+  },
+  "pre_change_reproduction": {
+    "base_commit": "ae9c1350338e3175873d3e0b15b13823cea34154",
+    "command": ".venv-pantheon/bin/python3 /tmp/ci-inbox-port-repro.py",
+    "exit_code": 0,
+    "method": "Run the unchanged original governance_review_queue test; wrap only its closed-port helper in memory to bind an HTTPServer explicitly to the freed port before returning its URL. Capture the real router response and catch the expected original AssertionError. The listener serves 2592 rows from the existing _hosted_incidents() builder, with the real hosted row shape; dead_http discards that response and returns [].",
+    "observed": {
+      "reused_url": "http://127.0.0.1:41103",
+      "surfaces": {
+        "approval_queue": {
+          "status": "ok",
+          "source": "service",
+          "snapshot_at": "2026-11-29T02:39:14Z"
+        },
+        "governance_review_queue": {
+          "status": "ok",
+          "source": "read_store",
+          "snapshot_at": "2026-11-29T02:39:14Z"
+        },
+        "incidents": {
+          "status": "ok",
+          "source": "read_store",
+          "snapshot_at": "2026-11-29T02:39:14Z"
+        },
+        "persona_readiness": {
+          "status": "ok",
+          "source": "bff_composed",
+          "snapshot_at": "2026-11-29T02:39:14Z"
+        },
+        "human_inbox": {
+          "status": "ok",
+          "source": "bff_composed",
+          "snapshot_at": "2026-11-29T02:39:14Z"
+        }
+      },
+      "items": [],
+      "original_assertion_failed": true,
+      "listener_paths": [
+        "/api/decisions"
+      ],
+      "served_hosted_shape_rows": 2592
+    },
+    "script": "import importlib.util\nimport json\nimport tempfile\nfrom pathlib import Path\nfrom http.server import HTTPServer\nfrom urllib.parse import urlparse\n\nsource = Path('services/control-plane/bff/tests/test_human_inbox_truth.py')\nspec = importlib.util.spec_from_file_location('inbox_truth_repro', source)\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\noriginal_closed = module._closed_port_url\noriginal_get = module._get\nlisteners = []\nobserved = {}\n\ndef take_freed_port():\n    url = original_closed()\n    # Use the same real hosted incident row shapes and HTTP handler as the suite.\n    listener = module.IncidentOwner(module._hosted_incidents())\n    listener.server.server_close()\n    listener.server = HTTPServer(('127.0.0.1', urlparse(url).port), listener.server.RequestHandlerClass)\n    import threading\n    listener._thread = threading.Thread(target=listener.server.serve_forever, daemon=True)\n    listener.__enter__()\n    listeners.append(listener)\n    observed['reused_url'] = url\n    return url\n\ndef record_get(*args, **kwargs):\n    body = original_get(*args, **kwargs)\n    observed['surfaces'] = body['meta']['surfaces']\n    observed['items'] = body['data']['items']\n    return body\n\nmodule._closed_port_url = take_freed_port\nmodule._get = record_get\ntry:\n    with tempfile.TemporaryDirectory() as temporary:\n        try:\n            module.test_a_failed_owner_read_is_never_a_healthy_empty_queue(Path(temporary), 'governance_review_queue')\n        except AssertionError:\n            observed['original_assertion_failed'] = True\n        else:\n            raise AssertionError('Original test unexpectedly passed')\n    observed['listener_paths'] = listeners[0].paths\n    observed['served_hosted_shape_rows'] = len(listeners[0].rows)\n    assert '/api/decisions' in observed['listener_paths']\n    assert observed['surfaces']['governance_review_queue']['status'] == 'ok'\n    assert observed['items'] == []\n    print(json.dumps(observed, indent=2))\nfinally:\n    for listener in listeners:\n        listener.__exit__()\n",
+    "stderr_note": "The listener can log ConnectionResetError after the original dead_http reader closes without consuming the body; HTTP 200 was received, the original assertion failed, and the driver exited 0."
+  },
+  "fix": {
+    "mechanism": "Function-scoped yield fixture binds a loopback TCP socket without listen or SO_REUSEADDR, holding it through each entire test and closing it via context exit including failed tests.",
+    "updated_callsites": 7,
+    "consumer_test_functions": 6,
+    "regression": "Before, during, and after another IncidentOwner serves all 2592 hosted-shape rows, the reserved address raises ConnectionRefusedError; a competing bind raises EADDRINUSE."
+  },
+  "assertions": {
+    "existing_test_functions": 25,
+    "all_existing_assert_asts_unchanged": true,
+    "removed_or_weakened": [],
+    "four_failed_owner_cases": [
+      "incidents",
+      "approval_queue",
+      "governance_review_queue",
+      "persona_readiness"
+    ]
+  },
+  "validation": [],
+  "stress_validation": {
+    "status": "pending"
+  },
+  "runtime_budget": {
+    "new_hosted_file_writer_job_or_workflow_input": false,
+    "hosted_cadence": "none",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap": 0,
+    "cleanup": "No new runtime writer/job. Evidence is a static task artifact. Each consuming local/CI test holds one loopback socket (zero application payload bytes, no listening backlog), closed at fixture teardown on pass or failure. At three parallel file jobs at most three reserved sockets are active. No retained growth or hosted registration."
+  },
+  "hosted_verification": "Not performed; separate operator acceptance task owns hosted verification. No VM, SSH, or operator-key access.",
+  "residual_findings": [],
+  "functional_validation": "in progress; independent review pending"
+}
