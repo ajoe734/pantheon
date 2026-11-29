@@ -1,0 +1,110 @@
+{
+  "schema_version": "pantheon.task-review-evidence.v1",
+  "task_id": "TRADE-JOURNEY-PROJECTOR-IDLE-COST-20261128",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC3 / WP3.4 (trade-journey coordinator fb22ff9f)",
+  "base_commit": "f0da1946e06512d0704d3a1839c05ffd40a850ce",
+  "delivery": {
+    "source": "prepared for independent exact-head review",
+    "hosted": "pending coordinator deployment and read-only measurement; no deployed or accepted claim"
+  },
+  "implementation": {
+    "receipt_prune": "Each periodic job keeps examined_ingested_seq in process memory. The default one-shot API still starts at zero. Empty or short candidate batches advance to the safe ceiling; full batches advance only through returned sequences. A pass with no eligible new safe range executes no event_receipts statement. The first successful pass and one pass per 86400 monotonic seconds start at zero to revisit SKIP LOCKED rows, late historical receipts and changed dispositions. Daily passes remain bounded and continue over subsequent ticks.",
+    "safety": "The existing safe-ceiling resolver, all consumer checkpoints, candidate predicates, ordering, SKIP LOCKED, batch/statement limits and delete SQL are unchanged. No cursor is persisted or used as a consumer checkpoint. Failed runs retain the last successful cursor.",
+    "controller": "Skip unchanged poll mutations for less than 30 monotonic seconds since the last successful controller write. Checkpoint/frontier, high watermark, backlog, mode, readiness, deployment and error changes bypass throttling. Projection and failure writes reset the heartbeat timer. Invalid frontiers still reach the existing transaction validator. A retained source window below the durable checkpoint does not force writes every tick.",
+    "connections": "The worker enables one serialized psycopg session per ProjectionStore, shared with maintenance threads; timeout changes reapply and commit the existing statement and lock settings. Successful leases commit without closing; exceptions discard the session without replaying writes, and the next operation reconnects through the existing bounded opener. The source reuses one asyncpg read session in addition to its existing LISTEN session, retaining its deadlines and writer fence. Async DSN prune jobs retain their own connection. Shutdown closes owned sessions. One-shot store/source callers retain the previous default lifetime.",
+    "unchanged_layers": [
+      "projection identities/results",
+      "source writer fence",
+      "consumer checkpoint safety",
+      "healthcheck readiness rules",
+      "compose healthcheck",
+      "BFF readiness policy"
+    ],
+    "existing_test_assertion_changes": []
+  },
+  "acceptance_evidence": {
+    "1": [
+      "test_idle_ticks_count_writes_connections_and_receipt_statements",
+      "test_incremental_prune_daily_retry_locks_and_slow_ceiling",
+      "test_async_job_idle_cursor_connection_retry_and_shutdown"
+    ],
+    "2": [
+      "test_postgres_legacy_deletion_parity_and_daily_skip_locked_retry (sync and async) compares deleted event IDs against the frozen pre-change SQL on the same ten-row recorded regression fixture, including lifecycle/retry/quarantine/link exclusions and a sequence gap; it is a test fixture, not a hosted export",
+      "Existing projection-store prune tests retain safe-ceiling and extra-consumer coverage"
+    ],
+    "3": [
+      "61 fake-clock idle ticks: exactly 3 controller writes at 0,30,60 seconds",
+      "Parameterized immediate checkpoint/backlog/mode/high/error transitions; successful batch heartbeat reset; retained-window and invalid-frontier coverage"
+    ],
+    "4": [
+      "61 fake-clock maintenance ticks: exactly 1 psycopg connect shared across controller, prune and sweeps; statement timeout switches 10s/15s with lock timeout retained",
+      "61 actual run_worker idle ticks with fake asyncpg connections: exactly 2 source connects total (read and LISTEN), both closed on exit",
+      "Real PostgreSQL: same backend PID across timeout profiles, no idle transaction, error discard and backend termination followed by reconnect"
+    ],
+    "5": "All new budget assertions count operations or use fake clocks. No new assertion measures elapsed wall-clock time.",
+    "6": "Focused runtime and readiness suites passed; migration validation and pre-existing startup fixture defects are itemized below. No existing assertion was changed.",
+    "7": "Pending hosted coordinator measurement; this source PR does not satisfy hosted acceptance.",
+    "8": "Runtime budget below; existing writers are already registered in storage-manifest.json."
+  },
+  "validation": [
+    {
+      "command": "TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32820/postgres RANKING_STORE_DSN=postgresql://postgres:postgres@127.0.0.1:32820/postgres timeout 90 /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_projection_store.py services/trade_journey/test_stale_open_terminal.py services/trade_journey/test_lifecycle_projector_compose.py services/control-plane/bff/test_lifecycle_projector_readiness.py",
+      "exit_status": 0,
+      "result": "257 passed; 95 dependency deprecation warnings; includes healthcheck/readiness and 17 new deterministic/Postgres cases"
+    },
+    {
+      "command": "TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32820/postgres TEST_DATABASE_ADMIN_URL=postgresql://postgres:postgres@127.0.0.1:32820/postgres timeout 90 /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q -rs services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_projection_migration.py",
+      "exit_status": 0,
+      "result": "68 passed (17 idle + 51 migration), 21 startup-shell cases skipped without TEST_PROJECTION_CONTAINER; all 21 were separately exercised with failure results below, not claimed passed"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_status": 0,
+      "result": "passed, 382 entries, no failures"
+    },
+    {
+      "command": "git diff --check",
+      "exit_status": 0,
+      "result": "passed"
+    },
+    {
+      "command": "PATH=/tmp/tj-idle-compose-profiles:$PATH TEST_DATABASE_ADMIN_URL=postgresql://postgres:postgres@127.0.0.1:32820/postgres TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32820/postgres TEST_PROJECTION_CONTAINER=tj-idle-cost-20261128 timeout 180 /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q -rs services/trade_journey/test_projection_migration.py",
+      "exit_status": 1,
+      "result": "51 passed, 21 failed with existing bootstrap stdin JSONDecodeError; test-local docker wrapper forwards to /usr/bin/docker compose --profile * and otherwise execs real Docker unchanged; no repo test assertions changed"
+    },
+    {
+      "command": "PATH=/tmp/tj-idle-compose-profiles:$PATH TEST_DATABASE_ADMIN_URL=postgresql://postgres:postgres@127.0.0.1:32820/postgres TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32820/postgres TEST_PROJECTION_CONTAINER=tj-idle-cost-20261128 timeout 45 /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q 'services/trade_journey/test_projection_migration.py::test_sealed_bootstrap_upgrades_source_default_runtime[empty]'",
+      "working_directory": "/tmp/tj-idle-baseline-20261128 (untouched git archive of origin/dev f0da1946e)",
+      "exit_status": 1,
+      "result": "1 failed with the same bootstrap stdin JSONDecodeError, proving the residual predates this task"
+    }
+  ],
+  "runtime_budget": {
+    "new_writers_tables_jobs_emitters": 0,
+    "cadence": "Existing source poll defaults to 1s; prune and stale-open sweep remain 10s. Unchanged controller heartbeat is 30s; required state transitions still write immediately.",
+    "hosted_scale": "Coordinator baseline: about 1.08 million receipts, approximately 350 MB, and 158123 journeys. A daily full pass examines the safe receipt range; incremental passes examine only the new range. Batches remain 5000 rows x 20 per pass by default.",
+    "count_size_growth_cap_cleanup": "One existing controller row per controller/scope, overwritten in place: at most 2880 unchanged-state heartbeat updates per steady 24h, down from about 86400; zero new logical rows/day. State changes add required updates. Receipt growth/deletion eligibility and table retention are unchanged; daily full-scan input grows by daily receipt count (baseline 3-24 projected lifecycle events/day). Cursor and daily deadline are two process-local scalars; worker DB sessions are bounded to 1 store session plus 1 source reader and the existing 1 LISTEN connection. An alternate standalone async prune job owns at most 1 session. Memory is constant and sessions close on shutdown/discard; no new persisted state to clean. Whole-table historical retention remains the existing RC3 debt, not newly claimed bounded here.",
+    "manifest_registration": [
+      "docs/operations/storage-manifest.json: trade_journey_projection.controller",
+      "docs/operations/storage-manifest.json: trade_journey_projection.event_receipts"
+    ]
+  },
+  "hosted_acceptance": {
+    "owner": "trade-journey coordinator fb22ff9f",
+    "existing_read_only_probe": "~/claude-evidence/trade-journey-readable-20261120/projector-cost-20261128/projector_idle_writes.py (named in dispatch brief)",
+    "procedure": "After exact-version dev deployment and startup prune, run the existing read-only 60-second measurement with no newly ingested source events. Record before/after pg_stat_user_tables counters plus served manifest identities and source watermark. Require event_receipts seq_scan delta=0 and controller n_tup_upd delta<=3. A scheduled daily sweep or newly ingested event invalidates the idle window; record that fact and choose a representative idle window.",
+    "status": "pending; no hosted commands or deploy performed by this worker"
+  },
+  "residual_findings": [
+    {
+      "class": "RC3 trade-journey migration/bootstrap validation; coordinator must attach to its owning register package",
+      "artifact": "services/trade_journey/test_projection_migration.py:source_default_bootstrap",
+      "finding": "When TEST_PROJECTION_CONTAINER is provided, the fixture renders docker compose without profiles and loses loop-run-projector-scheduler (21 setup KeyErrors). Explicitly enabling all profiles with the real Docker CLI reaches a second existing failure: lifecycle_projector_migrate.py --compose-config-stdin receives empty stdin from the fixture shell transport (JSONDecodeError; 21 failures).",
+      "baseline_proof": "The empty-layout representative also fails with JSONDecodeError on an untouched git archive of origin/dev f0da1946e, using the same isolated PG and explicit-profile Docker transport. Neither the fixture, Compose nor the CLI/parser was modified in this task.",
+      "disposition": "Preserved for coordinator ownership; not repaired by this projector cost task. Runtime/store/prune/readiness suites pass. Startup-shell migration validation is not claimed passed."
+    }
+  ],
+  "handoff": "Claude2 should review the scoped diff and the frozen manifest at the PR head. The supervisor integrator owns merge after independent approval; the coordinator owns hosted deployment/measurement. Do not mark done before required delivery and review gates."
+}
