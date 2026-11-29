@@ -250,3 +250,70 @@ def test_invalid_month_options_fail_before_fetch(options):
     from collector_stack.backfill import MONTHLY_SOURCE
     with pytest.raises(SystemExit):
         cli_main(['backfill', '--source', MONTHLY_SOURCE, '--dry-run', *options])
+
+
+def test_status_recollection_has_separate_resume_and_no_price_items(tmp_path, fixtures_dir, test_hasher):
+    from collector_stack.backfill import recollection_dates
+    from datetime import datetime, timezone
+
+    transport = _transport(fixtures_dir, 'twse_mi_index_20261110.json',
+                           'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX', compact=True,
+                           closed={'2026-11-03'})
+    runner = _runner(tmp_path, test_hasher, transport)
+    run_backfill(runner, TWSE, ['2026-11-02'], sleep_fn=lambda _: None)  # old ledger is not reuse authority
+    sleeps = []
+    result = run_backfill(runner, TWSE, ['2026-11-02', '2026-11-03'], status_only=True,
+                          now_fn=lambda: datetime(2026, 11, 29, tzinfo=timezone.utc), sleep_fn=sleeps.append)
+    assert result.complete and len(sleeps) == 2 and min(sleeps) >= 5
+    for day in result.fetched:
+        path = next((tmp_path / 'bundles' / TWSE).glob(f'*/status-recollect-{day}/items.jsonl'))
+        [row] = [json.loads(line) for line in path.read_text().splitlines()]
+        assert row['dataset'] == 'tw_market_status_capture' and 'close' not in row
+        assert row['no_data'] is (day == '2026-11-03')
+        assert len(row['response_sha256']) == 64
+    again = run_backfill(runner, TWSE, result.fetched, status_only=True, sleep_fn=sleeps.append)
+    assert again.skipped_already_done == result.fetched and len(transport.calls) == 3
+    inventory = {'sessions': ['2026-02-11', '2026-02-23'],
+                 'status_known': {'TWSE': ['2026-02-23'], 'TPEx': []},
+                 'closed_days': ['2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20']}
+    assert recollection_dates(inventory, TWSE) == ['2026-02-11', '2026-02-12', '2026-02-13']
+
+
+@pytest.mark.parametrize('source,fixture,prefix,compact', [
+    (TWSE, 'twse_mi_index_20261110.json', 'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX', True),
+    (TPEX, 'tpex_daily_quotes_20261110.json', 'https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes', False)])
+def test_status_recollection_preserves_no_close_symbol(tmp_path, fixtures_dir, test_hasher, source, fixture, prefix, compact):
+    base = json.loads((fixtures_dir / fixture).read_text())
+    table = next(t for t in base['tables'] if t.get('data') and any('收盤' in f for f in t['fields']))
+    index = next(i for i, f in enumerate(table['fields']) if '收盤' in f)
+    table['data'][0][index] = '--'
+    transport = FixtureTransport()
+    transport.register(prefix, lambda url: FetchResponse(requested_url=url, final_url=url, http_status=200,
+                                                         body=json.dumps(base).encode(), headers={}))
+    runner = _runner(tmp_path, test_hasher, transport)
+    result = run_backfill(runner, source, ['2026-11-10'], status_only=True, sleep_fn=lambda _: None)
+    assert result.complete
+    path = next((tmp_path / 'bundles' / source).glob('*/status-recollect-*/items.jsonl'))
+    [row] = [json.loads(line) for line in path.read_text().splitlines()]
+    assert row['non_traded'] == [table['data'][0][0]]
+
+
+def test_recollection_recovers_bundle_written_before_ledger_ack(tmp_path, fixtures_dir, test_hasher):
+    transport = _transport(fixtures_dir, 'twse_mi_index_20261110.json',
+                           'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX', compact=True)
+    runner = _runner(tmp_path, test_hasher, transport)
+    runner.run_source(TWSE, run_id='status-recollect-2026-11-10',
+                      collect_kwargs={'dates': ['2026-11-10'], 'status_only': True})
+    result = run_backfill(runner, TWSE, ['2026-11-10'], status_only=True, sleep_fn=lambda _: None)
+    assert result.skipped_already_done == ['2026-11-10'] and len(transport.calls) == 1
+
+
+@pytest.mark.parametrize('payload', [{'stat': 'ok'}, {'stat': 'maintenance'}, {'stat': 'ok', 'tables': [{}]}])
+def test_recollection_refuses_ambiguous_empty_pages(tmp_path, test_hasher, payload):
+    transport = FixtureTransport()
+    transport.register('https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX', lambda url: FetchResponse(
+        requested_url=url, final_url=url, http_status=200, body=json.dumps(payload).encode(), headers={}))
+    result = run_backfill(_runner(tmp_path, test_hasher, transport), TWSE, ['2026-07-10'],
+                          status_only=True, sleep_fn=lambda _: None)
+    assert not result.complete and result.stopped_reason == 'partial:parse_failed'
+    assert not (tmp_path / 'state/status-recollect' / f'{TWSE}.json').exists()

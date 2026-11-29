@@ -18,6 +18,8 @@ from .backfill import (
     resolve_dates,
     resolve_months,
     run_backfill,
+    recollection_dates,
+    STATUS_SOURCES,
     two_year_range,
 )
 from .bundle import prune_expired_bundles, utc_iso
@@ -73,6 +75,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     _add_range_args(bf)
     bf.add_argument("--holidays-file", default=None, help="JSON list of extra closure dates (YYYY-MM-DD)")
     bf.add_argument("--dry-run", action="store_true", help="Print request count and wall-clock only")
+
+    rc = sub.add_parser("recollect-status", help="Opt-in bounded historical status-only recollection")
+    rc.add_argument("--source", required=True, choices=sorted(STATUS_SOURCES))
+    rc.add_argument("--inventory-file", required=True, type=Path)
+    rc.add_argument("--max-dates", type=int, default=10, help="At most 10 dates per foreground batch (cap 50)")
+    rc.add_argument("--dry-run", action="store_true")
 
     cc_p = sub.add_parser(
         "capture-close",
@@ -142,6 +150,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(json.dumps({"updated_at": utc_iso(), "sources": {}}, indent=2))
         return 0
+
+    if args.command == "recollect-status":
+        try:
+            dates = recollection_dates(json.loads(args.inventory_file.read_text()), args.source)
+            if not 1 <= args.max_dates <= 50:
+                raise ValueError("max-dates must be 1..50")
+        except (ValueError, KeyError, TypeError) as exc:
+            parser.error(str(exc))
+        from .backfill import BackfillLedger
+        from .state import recollection_lock
+
+        ledger_path = Path(args.root_dir) / "state" / "status-recollect" / f"{args.source}.json"
+        ledger = BackfillLedger(ledger_path)
+        pending = [d for d in dates if not ledger.is_done(d)]
+        plan = {"source_id": args.source, "dates": pending, "batch_dates": pending[:args.max_dates],
+                **estimate(pending, min_interval_seconds=max(5, config.get_source(args.source).min_interval_seconds))}
+        if args.dry_run:
+            print(json.dumps(plan, indent=2, sort_keys=True))
+            return 0
+        # No timer, startup hook or deployment invokes this command. Operator
+        # authorization for the hosted run remains a separate release step.
+        with recollection_lock(ledger_path.parent):
+            ledger = BackfillLedger(ledger_path)
+            batch = [d for d in dates if not ledger.is_done(d)][:args.max_dates]
+            runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
+            result = run_backfill(runner, args.source, batch, status_only=True, ledger_path=ledger_path)
+        print(json.dumps({"plan": plan, "result": result.to_dict()}, indent=2, sort_keys=True))
+        return 0 if result.complete else 2
 
     if args.command == "refresh-listing":
         from datetime import timedelta

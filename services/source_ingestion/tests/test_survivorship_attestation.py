@@ -111,7 +111,7 @@ def test_window_public_read_equals_builder_without_price_reads(window_store, mon
 def test_omitted_stored_session_is_a_gap_even_if_calendar_says_closed(window_store, monkeypatch):
     from services.source_ingestion import candidate_pool_market_feed as feed
 
-    monkeypatch.setattr(feed, "_read_closed_days", lambda _: {S[1]: {"ref": "holiday"}})
+    monkeypatch.setattr(feed, "_read_closed_days", lambda *args: {S[1]: {"ref": "holiday"}})
     result = att.attest_daily_bars_window(window_store, [S[0], S[2]])
     assert not result["includes_delisted"] and not result["includes_suspended"]
     assert {"session": S[1], "reason": "stored session omitted from requested window"} in result["delisted"]["gaps"]
@@ -164,9 +164,9 @@ def test_evidence_change_misses_memo(window_store, monkeypatch, changed):
     calls = []
     original = feed._read_captures_from_daily_bars
 
-    def read(*args):
+    def read(*args, **kwargs):
         calls.append(True)
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(feed, "_read_captures_from_daily_bars", read)
     second = att.attest_daily_bars_window(window_store, S)
@@ -207,8 +207,8 @@ def test_changed_evidence_during_read_fails_closed(window_store, monkeypatch):
 
     original = feed._read_captures_from_daily_bars
 
-    def raced(*args):
-        captures = original(*args)
+    def raced(*args, **kwargs):
+        captures = original(*args, **kwargs)
         path = window_store / "lineage" / f"date={S[0]}.json"
         path.write_text('{"runs":{}}')
         return captures
@@ -269,3 +269,64 @@ def test_corrupt_storage_fails_closed(window_store, corrupt):
     result = att.attest_daily_bars_window(window_store, S)
     assert not result["includes_delisted"] and not result["includes_suspended"]
     assert "refused" in result["delisted"]["reasons"][0]
+
+
+def test_recollected_status_upgrades_preintake_without_touching_price_files(window_store):
+    from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation
+
+    # Simulate old-format day lineage: no status_known facts and no-close rows unknown.
+    for path in (window_store / 'lineage').glob('*.json'):
+        doc = json.loads(path.read_text())
+        for run in doc['runs'].values():
+            for cap in run.get('captures', []):
+                cap['status_known'] = False
+        path.write_text(json.dumps(doc))
+    # Remove status-only files through their manifest for a genuine pre-intake store.
+    for path in (window_store / 'daily_bars' / '_manifest').glob('*.json'):
+        doc = json.loads(path.read_text())
+        doc['files'] = [f for f in doc['files'] if f.get('kind') != 'status_only']
+        path.write_text(json.dumps(doc))
+    before = {str(p): p.read_bytes() for d in ('daily_bars', 'lineage') for p in (window_store / d).rglob('*') if p.is_file()}
+    assert att.attest_daily_bars_window(window_store, S)['includes_suspended'] is False
+    for day in S:
+        for venue in ('TWSE', 'TPEx'):
+            _status_observation(window_store, day, venue, non_traded=['9999'])
+    result = att.attest_daily_bars_window(window_store, S)
+    assert result['includes_suspended'] and result['includes_delisted']
+    assert all(Path(p).read_bytes() == data for p, data in before.items())
+    assert result['suspended']['sessions_covered'] == len(S)
+
+
+def test_read_only_inventory_exports_existing_sessions_and_status_known(window_store):
+    import subprocess
+    import sys
+
+    before = {str(p): p.stat().st_mtime_ns for p in window_store.rglob('*') if p.is_file()}
+    process = subprocess.run([sys.executable, '-m', 'services.source_ingestion.survivorship_attestation',
+                              str(window_store), '--recollection-inventory'], capture_output=True, text=True, timeout=30)
+    assert process.returncode == 0, process.stderr
+    inventory = json.loads(process.stdout)
+    assert inventory['sessions'] == S
+    assert inventory['status_known'] == {'TWSE': S, 'TPEx': S}
+    assert {str(p): p.stat().st_mtime_ns for p in window_store.rglob('*') if p.is_file()} == before
+
+
+def test_full_window_evidence_keeps_status_known_without_retaining_symbol_sets(window_store, monkeypatch):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation
+
+    for day in S:
+        for venue in ('TWSE', 'TPEx'):
+            path = _status_observation(window_store, day, venue, non_traded=[str(i) for i in range(10000, 16000)])
+            doc = json.loads(path.read_text())
+            doc['metadata']['normalized_row']['row_count'] = 6000
+            path.write_text(json.dumps(doc))
+    full = feed._read_captures_from_daily_bars(window_store, S)
+    evidence = feed._read_captures_from_daily_bars(window_store, S, include_symbols=False)
+    assert all(len(c['non_traded']) == 6000 for c in full.values())
+    assert all(c['non_traded'] == set() for c in evidence.values())
+    known, unknown = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, full)
+    expected = att.attest_survivorship(S, full, known, suspension_unknown=unknown)
+    result = att.attest_daily_bars_window(window_store, S)
+    assert result['includes_suspended'] == expected['includes_suspended'] is True
+    assert result['suspended'] == expected['suspended']

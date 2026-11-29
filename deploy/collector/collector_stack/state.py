@@ -16,6 +16,18 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+
+@contextmanager
+def recollection_lock(directory: Path):
+    """One foreground recollection batch at a time across both venues."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "recollection.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
 LOGIN_URL_INDICATORS = (
     "/accounts/login",
     "/login",
