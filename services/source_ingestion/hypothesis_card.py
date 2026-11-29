@@ -11,6 +11,7 @@ and every cited span must be an exact substring of the stored record text.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -264,29 +265,61 @@ class CardRejected(ValueError):
         self.detail = detail
 
 
-def verify_cited_spans(card: Mapping[str, Any], *, text: str, source_record_id: str) -> None:
-    """Every cited span must be an exact substring of the stored text at its offsets."""
+# Sixteen Unicode characters require more context than a ticker, number or
+# isolated word, while retaining the short Chinese clauses in hosted news.
+# This floor applies only to repairing offsets; correctly located quotes keep
+# their existing contract. Normalization is diagnostic and never acceptance.
+MIN_REANCHOR_QUOTE_CHARS = 16
+
+
+def verify_cited_spans(card: Mapping[str, Any], *, text: str, source_record_id: str) -> int:
+    """Verify verbatim quotes, repairing offsets in place; return repair count.
+
+    Repeated occurrences use the start nearest the model's start (earlier on
+    ties). The search includes overlapping occurrences.
+    """
+    reanchored = 0
     for i, span in enumerate(card.get("cited_spans") or ()):
         if span.get("source_record_id") != source_record_id:
             raise CardRejected("citation_unverifiable", f"span {i} cites a different record")
         start, end, exact = span.get("start"), span.get("end"), span.get("exact_text")
-        if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start or end > len(text):
-            raise CardRejected("citation_unverifiable", f"span {i} offsets out of range")
-        if not exact or text[start:end] != exact:
-            def normalize(value: str) -> str:
-                return " ".join(unicodedata.normalize("NFKC", value).split())
+        valid_offsets = (type(start) is int and type(end) is int
+                         and 0 <= start < end <= len(text))
+        if exact and valid_offsets and text[start:end] == exact:
+            continue
+        occurrence = text.find(exact) if isinstance(exact, str) and exact else -1
+        if occurrence >= 0 and len(exact) >= MIN_REANCHOR_QUOTE_CHARS:
+            nearest = occurrence
+            model_start = start if type(start) is int else 0
+            while occurrence >= 0:
+                if abs(occurrence - model_start) < abs(nearest - model_start):
+                    nearest = occurrence
+                occurrence = text.find(exact, occurrence + 1)
+            span["start"], span["end"] = nearest, nearest + len(exact)
+            reanchored += 1
+            continue
 
-            normalized_exact = normalize(exact or "")
-            matched = bool(normalized_exact and normalized_exact in normalize(text))
-            # Raw preview keeps exactly 80 characters even for control-heavy
-            # quotes; JSON escaping could exceed the existing 500-char ledger cap.
-            trace = f"normalized_match={str(matched).lower()}; exact_text={(exact or '')[:80]}"
-            raise CardRejected("citation_unverifiable", f"span {i} is not an exact substring of the stored text; {trace}")
+        def normalize(value: str) -> str:
+            return " ".join(unicodedata.normalize("NFKC", value).split())
+
+        normalized_exact = normalize(exact or "")
+        matched = bool(normalized_exact and normalized_exact in normalize(text))
+        if occurrence >= 0:
+            reason = "too_short"
+            detail = f"quote is shorter than {MIN_REANCHOR_QUOTE_CHARS} characters for offset repair"
+        else:
+            reason = "normalized_only" if matched else "absent"
+            detail = "quote is absent verbatim from the stored text"
+        # Preserve the bounded diagnostic, also for out-of-range offsets.
+        trace = f"normalized_match={str(matched).lower()}; exact_text={(exact or '')[:80]}"
+        raise CardRejected("citation_unverifiable", f"span {i} {detail}; citation_reason={reason}; {trace}")
+    return reanchored
 
 
 def finalize_card(
     structured: Mapping[str, Any], *, text: str, source_record_id: str, origin: str,
     prediction_rejections: list[dict[str, Any]] | None = None,
+    citation_verification: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Return a contract-valid card or raise :class:`CardRejected`."""
     import jsonschema
@@ -294,28 +327,31 @@ def finalize_card(
     raw = structured.get("hypothesis_card")
     if not isinstance(raw, Mapping):
         raise CardRejected("no_card", "model returned no card")
-    card = {k: raw[k] for k in _card_properties(with_origin=False)[0] if k in raw}
+    card = copy.deepcopy({k: raw[k] for k in _card_properties(with_origin=False)[0] if k in raw})
     card["origin"] = origin
     errors = list(jsonschema.Draft7Validator(hypothesis_card_contract_schema()).iter_errors(card))
     if errors:
         raise CardRejected("schema_invalid", errors[0].message)
-    verify_cited_spans(card, text=text, source_record_id=source_record_id)
+    reanchored = verify_cited_spans(card, text=text, source_record_id=source_record_id)
     for name in ("screen_idea", "entry_idea"):
         if name in card:
-            verify_cited_spans(card[name], text=text, source_record_id=source_record_id)
+            reanchored += verify_cited_spans(card[name], text=text, source_record_id=source_record_id)
     card["testability"] = stamped_card_testability(card)
     if "predictions" in card:
         predictions = []
         for i, prediction in enumerate(card["predictions"]):
             try:
-                verify_cited_spans(prediction, text=text, source_record_id=source_record_id)
+                prediction_reanchored = verify_cited_spans(prediction, text=text, source_record_id=source_record_id)
             except CardRejected as exc:
                 if prediction_rejections is not None:
                     prediction_rejections.append({"index": i, "code": exc.code, "detail": exc.detail})
                 continue
+            reanchored += prediction_reanchored
             missing = prediction_missing_dataset(prediction)
             predictions.append({**prediction, "testability": f"needs_data:{missing}" if missing else "testable"})
         card["predictions"] = predictions
+    if citation_verification is not None:
+        citation_verification["reanchored_spans"] = reanchored
     return card
 
 
@@ -1133,6 +1169,17 @@ HOSTED_DEFECT_REATTEMPT_EXPECTED_DAYS = 1
 
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
     FixedDefectOutcome(
+        code="citation_verbatim_offsets_untrusted",
+        fix="L2-CITATION-OFFSETS-ANCHORED-BY-EXACT-QUOTE-20261129",
+        description="Traced historical citation rejection before verbatim offset anchoring",
+        prefix="hypothesis_rejected:",
+        required_substrings=(
+            "citation_unverifiable:",
+            "is not an exact substring of the stored text; normalized_match=true; exact_text=",
+        ),
+        excluded_substrings=("citation_reason=",),
+    ),
+    FixedDefectOutcome(
         code="adapter_anyof_schema_mismatch",
         fix="L2-HYPOTHESIS-CARD-ADAPTER-SCHEMA-CONTRACT-20261126 (#7896)",
         description=(
@@ -1200,8 +1247,7 @@ def fixed_defect_for_skip_reason(skip_reason: str | None) -> Optional[FixedDefec
 
     Irrelevant (``l2_irrelevant``), admission-denied (``l2_admission_denied``),
     genuine model-abstained (``no_hypothesis`` without first-run ritual markers),
-    citation-rejected (``hypothesis_rejected``) and unfixed schema/JSON failures
-    never match.
+    untraced citation-rejected and unfixed schema/JSON failures never match.
     """
     for outcome in FIXED_DEFECT_REATTEMPT_OUTCOMES:
         if outcome.matches(skip_reason):
@@ -1348,7 +1394,9 @@ class HypothesisExtractor:
         *, usage: Optional[Mapping[str, Any]] = None, card: Optional[Mapping[str, Any]] = None,
     ) -> ExtractionOutcome:
         """Record the answer of a paid call and keep it for an unchanged later version."""
-        event_id = self._ledger.record(sid, status, card["testability"] if card is not None else detail, usage=usage)
+        event_detail = (f"{card['testability']}; reanchored_spans={int((extra or {}).get('reanchored_spans', 0))}"
+                        if card is not None else detail)
+        event_id = self._ledger.record(sid, status, event_detail, usage=usage)
         self._ledger.put_input_answer(
             sid, input_digest, outcome=status, detail=detail, event_id=event_id, card=card,
         )
@@ -1470,12 +1518,14 @@ class HypothesisExtractor:
             )
         try:
             prediction_rejections: list[dict[str, Any]] = []
+            citation_verification: dict[str, int] = {}
             card = finalize_card(
                 {"hypothesis_card": result.hypothesis_card},
                 text=text,
                 source_record_id=sid,
                 origin=origin,
                 prediction_rejections=prediction_rejections,
+                citation_verification=citation_verification,
             )
         except CardRejected as exc:
             return self._answered(sid, input_digest, "rejected", str(exc), {"code": exc.code}, usage=usage)
@@ -1484,7 +1534,8 @@ class HypothesisExtractor:
         if card["testability"] == "not_testable":
             return self._answered(sid, input_digest, "no_hypothesis", "not_testable", usage=usage)
         return self._answered(
-            sid, input_digest, "card", "", {"prediction_rejections": prediction_rejections}, usage=usage, card=card,
+            sid, input_digest, "card", "", {"prediction_rejections": prediction_rejections, **citation_verification},
+            usage=usage, card=card,
         )
 
     def _done(
