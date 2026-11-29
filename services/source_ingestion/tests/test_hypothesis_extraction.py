@@ -2215,6 +2215,208 @@ def test_citation_diagnostic_quote_is_bounded():
     assert exc.value.detail.endswith("exact_text=" + quoted[:80])
 
 
+CITATION_EVIDENCE = (Path(__file__).resolve().parents[3] /
+    "docs/deployment/evidence/L2-CITATION-OFFSETS-ANCHORED-BY-EXACT-QUOTE-20261129/evidence.json")
+
+
+@pytest.mark.parametrize("case_index", range(10))
+def test_hosted_citation_trace_prefix_reanchors_in_recorded_document(case_index):
+    # Historical traces retain only 80 quote chars and no model offsets. Replay
+    # those recorded prefixes with deliberately wrong offsets, not invented cards.
+    cases = json.loads(CITATION_EVIDENCE.read_text())["baseline_recording"]["cases"]
+    case = [c for c in cases if c["quote_trace"] is not None][case_index]
+    span = {"source_record_id": case["source_id"], "start": len(case["stored_text"]) + 10,
+            "end": len(case["stored_text"]) + 90, "exact_text": case["quote_trace"]}
+    assert hypothesis_card.verify_cited_spans({"cited_spans": [span]}, text=case["stored_text"],
+                                              source_record_id=case["source_id"]) == 1
+    assert span["start"] == case["verbatim_start"]
+    assert case["stored_text"][span["start"]:span["end"]] == span["exact_text"]
+
+
+@pytest.mark.parametrize("start,end,expected", [(2, 3, 0), (28, 29, 25), (13, 14, 25),
+                                                (-5, -1, 0), (999, 1000, 25)])
+def test_reanchor_repeated_quote_uses_nearest_start(start, end, expected):
+    quote = "a sufficiently long quote"
+    assert len(quote) == 25
+    span = {"source_record_id": "s", "start": start, "end": end, "exact_text": quote}
+    assert hypothesis_card.verify_cited_spans({"cited_spans": [span]}, text=quote * 2,
+                                             source_record_id="s") == 1
+    assert (span["start"], span["end"]) == (expected, expected + len(quote))
+
+
+def test_reanchor_ties_and_overlapping_occurrences_choose_earlier():
+    span = {"source_record_id": "s", "start": 1, "end": 2, "exact_text": "a" * 16}
+    hypothesis_card.verify_cited_spans({"cited_spans": [span]}, text="a" * 19, source_record_id="s")
+    assert span["start"] == 1  # overlapping occurrence, not just str.count matches
+    span.update(start=1, end=2, exact_text="ab" * 8)
+    hypothesis_card.verify_cited_spans({"cited_spans": [span]}, text="ab" * 9, source_record_id="s")
+    assert span["start"] == 0  # equidistant occurrences at 0 and 2
+
+
+@pytest.mark.parametrize("length", [1, 15, 16])
+def test_reanchor_minimum_and_correct_short_offsets(length):
+    assert hypothesis_card.MIN_REANCHOR_QUOTE_CHARS == 16
+    quote = "引" * length
+    span = {"source_record_id": "s", "start": 0, "end": length, "exact_text": quote}
+    assert hypothesis_card.verify_cited_spans({"cited_spans": [span]}, text=quote + ".", source_record_id="s") == 0
+    span.update(start=1, end=length + 1)
+    if length < 16:
+        with pytest.raises(hypothesis_card.CardRejected, match="citation_reason=too_short"):
+            hypothesis_card.verify_cited_spans({"cited_spans": [span]}, text=quote + ".", source_record_id="s")
+        assert span["start"] == 1
+    else:
+        assert hypothesis_card.verify_cited_spans({"cited_spans": [span]}, text=quote + ".", source_record_id="s") == 1
+
+
+@pytest.mark.parametrize("quote,reason,matched", [
+    ("Ａ " + "long enough quote", "normalized_only", True),
+    ("A   long enough quote", "normalized_only", True),
+    ("a genuinely absent long quote", "absent", False),
+])
+@pytest.mark.parametrize("start,end", [(0, 10), (900, 999)])
+def test_reanchor_never_accepts_normalized_only_or_absent(quote, reason, matched, start, end):
+    span = {"source_record_id": "s", "start": start, "end": end, "exact_text": quote}
+    with pytest.raises(hypothesis_card.CardRejected) as exc:
+        hypothesis_card.verify_cited_spans({"cited_spans": [span]}, text="A long enough quote", source_record_id="s")
+    assert "quote is absent verbatim" in exc.value.detail
+    assert f"citation_reason={reason}; normalized_match={str(matched).lower()}" in exc.value.detail
+    assert span["start"] == start
+
+
+@pytest.mark.parametrize("part", ["card", "screen_idea", "entry_idea", "predictions"])
+def test_reanchor_all_card_layers_persist_offsets_and_ledger_count(tmp_path, part):
+    recording = _prediction_recording() if part == "predictions" else _screen_entry_recording()
+    raw = recording["response"]["output"]["structured_data"]["hypothesis_card"]
+    target = raw if part == "card" else (raw[part][0] if part == "predictions" else raw[part])
+    for span in target["cited_spans"]:
+        span.update(start=99999, end=100000)
+    original = copy.deepcopy(raw)
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    t = _RecordedTransport(recording)
+    extractor = HypothesisExtractor(SemanticExtractionClient(transport_fn=t), ledger)
+    result = extractor.extract(_source(body=recording["stored_text"]), digest="v1")
+    assert result.status == "card"
+    assert raw == original  # counting/verifying never mutates the model answer
+    assert result.extra["reanchored_spans"] == len(target["cited_spans"])
+    repaired = result.card if part == "card" else (result.card[part][0] if part == "predictions" else result.card[part])
+    for span in repaired["cited_spans"]:
+        assert recording["stored_text"][span["start"]:span["end"]] == span["exact_text"]
+    (event,) = ledger.events()
+    assert event["detail"] == f"{result.card['testability']}; reanchored_spans={len(target['cited_spans'])}"
+    assert ledger.get_card("src-1", "v1") == result.card
+    assert extractor.extract(_source(body=recording["stored_text"]), digest="v2").card == result.card
+    assert len(t.calls) == 1 and len(ledger.events()) == 1  # cache replay adds no repairs/calls
+
+
+def test_verification_change_preserves_extraction_digest_and_schemas():
+    import hashlib
+    assert hypothesis_card.extraction_input_digest(BODY, source_record_id="src-1", origin="news_article") == (
+        "sha256:8b970f569505890bd989c9e624aa86bab3c111c2435cda274871d730868e6bcc")
+    for schema, expected in [
+        (hypothesis_card.hypothesis_card_model_schema(), "a5dc90bf290de276bbfa32d03ea8d2d03da7fbad37069e81609c1c406e4d5c44"),
+        (hypothesis_card_contract_schema(), "f0f7e4418a9bbcaa54d422fae49d9ccd0d69d064c75ca29494c975d933060963"),
+    ]:
+        assert hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest() == expected
+
+
+def test_traced_citation_fixed_defect_reopens_once_without_repaying_other_answers(tmp_path):
+    traced = ("hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; "
+              "normalized_match=true; exact_text=" + CLAIM_SPAN)
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        # A genuine normalized-only refusal on the repair call must stay closed.
+        return {"output": {"structured_data": {"is_abstained": False,
+            "hypothesis_card": _card(text=BODY, span="Ａ long enough quote", sid="traced")}}}
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport)
+    reasons = {
+        "traced": traced,
+        "untraced": "hypothesis_rejected: citation_unverifiable: span 0 offsets out of range",
+        "absent": traced.replace("normalized_match=true", "normalized_match=false"),
+        "new-normalized": "hypothesis_rejected: citation_unverifiable: span 0 quote is absent verbatim; citation_reason=normalized_only; normalized_match=true; exact_text=Ａ long enough quote",
+    }
+    for sid, reason in reasons.items():
+        src = _source(sid, body="A long enough quote; stock revenue rises")
+        j = queue.enqueue_source_record(src, enqueued_at=100)
+        claim = queue.claim_due(worker_id="seed", now=100, job_ids=[j.job_id])[0]
+        claim = queue.begin_job(claim, lease_seconds=30, now=100)
+        queue.mark_skipped(j.job_id, reason=reason, processed_at=100, claim_token=claim.lease_token)
+        digest = hypothesis_card.extraction_input_digest(hypothesis_card.stored_text(src.metadata),
+                                                        source_record_id=sid, origin="news")
+        eid = ledger.record(sid, "rejected", reason.split(": ", 1)[1])
+        ledger.put_input_answer(sid, digest, outcome="rejected", detail=reason.split(": ", 1)[1], event_id=eid)
+    result = worker.run_pending()
+    assert result.defect_reattempted == 1 and len(calls) == 1
+    assert queue.get("traced").defect_reattempted
+    assert "citation_reason=normalized_only" in queue.get("traced").skip_reason
+    assert worker.run_pending().processed == 0 and len(calls) == 1
+    for sid in ("untraced", "absent", "new-normalized"):
+        assert queue.get(sid).skip_reason == reasons[sid]
+    defect = hypothesis_card.fixed_defect_for_skip_reason(traced)
+    assert defect.fix == "L2-CITATION-OFFSETS-ANCHORED-BY-EXACT-QUOTE-20261129"
+
+
+def test_citation_retry_migrates_existing_partial_index(tmp_path):
+    import sqlite3
+    path = tmp_path / "q.sqlite"
+    DistillationJobQueue(path)
+    with sqlite3.connect(path) as c:
+        c.execute("DROP INDEX distillation_outbox_defect_reattempt_idx")
+        c.execute("""CREATE INDEX distillation_outbox_defect_reattempt_idx
+            ON distillation_outbox(enqueued_at) WHERE status='skipped' AND defect_reattempted=0
+            AND (skip_reason LIKE 'hypothesis_extraction_failed:%' OR skip_reason LIKE 'no_hypothesis:%'
+                 OR skip_reason LIKE 'hypothesis_compiler_failed:%')""")
+    DistillationJobQueue(path)
+    with sqlite3.connect(path) as c:
+        sql = c.execute("SELECT sql FROM sqlite_master WHERE name='distillation_outbox_defect_reattempt_idx'").fetchone()[0]
+    assert "hypothesis_rejected:%" in sql
+
+
+def test_citation_hosted_probe_reads_real_stores_without_writes(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from services.source_ingestion.hypothesis_compiler import CompilerStore
+    ledger_path, compiler_path, queue_path = (tmp_path / n for n in ('l.sqlite','c.sqlite','q.sqlite'))
+    ledger = ExtractionLedger(ledger_path)
+    store = CompilerStore(compiler_path)
+    queue = DistillationJobQueue(queue_path)
+    now = datetime.now(timezone.utc)
+    # A paid accepted card and an actual done draft; claim projection reads cards.
+    ledger.record('src-1', 'card', 'testable; reanchored_spans=2')
+    ledger.record('src-1', 'compiled', 'fingerprint')
+    ledger.put_card('src-1', 'digest', _card(testability='testable'))
+    with sqlite3.connect(queue_path) as c:
+        src = _source(tenant_id="default")
+        j = queue.enqueue_source_record(src)
+        c.execute("UPDATE distillation_outbox SET status='done',source_digest='digest',processed_at=?,seed_id='seed' WHERE job_id=?", (now.timestamp(),j.job_id))
+    for reason in ('absent','normalized_only','too_short'):
+        ledger.record('rejected-'+reason, 'rejected', 'citation_unverifiable: citation_reason='+reason+'; normalized_match=false; exact_text=absent')
+    for key,value in {'L2_LEDGER':str(ledger_path),'COMPILER_DB':str(compiler_path),
+                      'QUEUE_DB':str(queue_path),'TENANT_ID':'default',
+                      'SWITCH_AT':(now-timedelta(minutes=1)).isoformat(),
+                      'END_AT':(now+timedelta(minutes=1)).isoformat()}.items():
+        monkeypatch.setenv(key,value)
+    # Close WAL read handles/checkpoint before checking byte preservation.
+    paths = (ledger_path,compiler_path,queue_path)
+    before = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
+    script = json.loads(CITATION_EVIDENCE.read_text())["hosted_acceptance"]["read_only_python"]
+    exec(compile(script,str(CITATION_EVIDENCE),'exec'), {})
+    result = json.loads(capsys.readouterr().out)
+    assert result['card_step_answers'] == 4 and result['accepted_cards'] == 1
+    assert result['reanchored_spans'] == 2
+    assert result['accepted_cards_by_stamped_testability'] == {'testable':1}
+    assert result['remaining_rejections_by_reason'] == {'absent':1,'normalized_only':1,'too_short':1,'other_or_untraced':0}
+    assert result['compile_step_outcomes'] == {'compiled':1}
+    assert result['drafts_claim_status_ok'] == 1 and result['stage_passed'], result
+    assert len(result['baseline_source_reattempts']) == 11
+    assert before == [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
+    ledger.record('src-2', 'card', 'testable')
+    exec(compile(script,str(CITATION_EVIDENCE),'exec'), {})
+    result = json.loads(capsys.readouterr().out)
+    assert result['missing_reanchor_count_event_ids'] and not result['stage_passed']
+
+
 @pytest.fixture
 def l2_http_adapter(monkeypatch):
     """Real client HTTP -> real adapter route; only the upstream boundary is fake."""
