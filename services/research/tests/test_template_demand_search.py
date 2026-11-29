@@ -69,9 +69,14 @@ def governed_view():
     return ds
 
 
-def attested_view():
+def attested_view(*, history_days=None):
     """Test-only owner attestation to exercise checks after dataset preflight."""
     ds = governed_view()
+    if history_days is not None:
+        # Lifecycle tests exercise real gate refusal/receipts with observed short history.
+        # The full recording remains in compiler, input parity and numerical integration tests.
+        days = sorted({r['date'] for r in ds['records']})[-history_days:]
+        ds['records'] = [r for r in ds['records'] if r['date'] in days]
     ds['candidate_pool_market'] = market_from_dataset(ds)
     ds['candidate_pool_market'].update(includes_delisted=True, includes_suspended=True)
     return ds
@@ -94,7 +99,7 @@ def setup_search(tmp_path, *, templates=None, family_budget=500, run_budget=50, 
     demand = store.open('tenant-a', BODY)
     gate = gate or SharedReplicationGate(trial_counter_path=tmp_path / 'trials.json',
                                          backtest_run_store=SharedBacktestRunStore(tmp_path / 'runs.json'))
-    context = {'dataset': attested_view(), 'universe': ['2330.TW', '0050.TW'],
+    context = {'dataset': attested_view(history_days=120), 'universe': ['2330.TW', '0050.TW'],
                'templates': templates if templates is not None else entries('qlib_alpha158:KMID')}
     search = TemplateDemandSearch(store=store, gate=gate, context_loader=lambda d: context,
                                   lock_path=tmp_path / 'search.lock', family_budget=family_budget,
@@ -580,8 +585,11 @@ def test_a_new_daily_snapshot_never_reevaluates_a_template_and_the_trial_count_r
     first = search.run(demand)['discovery']['template_search']
     assert len(first['attempts']) == 2
     counts = {fam: search.gate.get_family_total_trial_count(fam) for fam in {a['family_id'] for a in first['attempts'].values()}}
-    # With attested coverage the real gate evaluates both screen and entry-control variants.
-    assert sum(counts.values()) == 4  # two trials per unique template; no daily re-spend
+    assert sum(counts.values()) == 2  # one compiled-template trial per short-history refusal
+    for receipt in first['attempts'].values():
+        check = next(r for r in receipt['gate']['results'] if r['criterion_id'] == 'real_backtest_validation')
+        assert check['details']['status'] == 'insufficient_history'
+        assert receipt['family_trial_count'] in (1, 2)
     # the next trading day: another snapshot id (so another artifact id) over the same boundary
     context['dataset'] = {**context['dataset'], 'dataset_id': 'gmd-2026-10-31-' + '0' * 40,
                           'source_dataset_refs': ['daily_bars:gmd-2026-10-31-' + '0' * 40]}
@@ -604,13 +612,19 @@ def test_failed_or_partial_runs_record_a_reason_and_never_satisfy_the_demand(tmp
     assert len(row['discovery']['template_search']['attempts']) == 1  # the earlier receipt is kept
 
 
-def test_closed_demand_attempts_are_compacted_after_the_retention_and_keep_their_receipts(tmp_path):
+def test_closed_demand_attempts_are_compacted_after_the_retention_and_keep_their_receipts(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     search, store, demand, context = setup_search(tmp_path)
+    # A passing gate double makes retention exercise the real compiled artifact body as well.
+    monkeypatch.setattr(search.gate, 'evaluate_candidate', lambda request: SimpleNamespace(
+        passed=True, admission_status=SimpleNamespace(value='admitted'),
+        to_dict=lambda: {'candidate_id': request.candidate_id}))
     receipts = search.run(demand)['discovery']['template_search']['attempts']
     aid = next(iter(receipts))
     full = len(json.dumps(store.list('tenant-a')))
-    assert 'gate' in store.list('tenant-a')[0]['discovery']['template_search']['attempts'][aid]
+    before = store.list('tenant-a')[0]['discovery']['template_search']['attempts'][aid]
+    assert 'gate' in before and 'artifact' in before
+    validate_strategy_artifact(before['artifact'])
     later = ResearchDemandStore(store.path, now=lambda: datetime.now(timezone.utc) + timedelta(days=30 + 61))
     row = later.list('tenant-a')[0]
     attempt = row['discovery']['template_search']['attempts'][aid]
@@ -762,6 +776,9 @@ def test_hosted_evaluated_template_reaches_real_gate_and_digest_survives_reevalu
         assert result['reason'] == 'search_completed'
         receipt, = result['attempts'].values()
         assert 'gate' in receipt
+        backtest = next(r for r in receipt['gate']['results'] if r['criterion_id'] == 'real_backtest_validation')
+        assert backtest['details']['status'] == 'insufficient_history'
+        assert receipt['family_trial_count'] == 1
         checksums.append(receipt['template_checksum'])
         # Historical receipts must not make this subsequent zero-attempt run look productive.
         again = search.run(demand)['discovery']['template_search']

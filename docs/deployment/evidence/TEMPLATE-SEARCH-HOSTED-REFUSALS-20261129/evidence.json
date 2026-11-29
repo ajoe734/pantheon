@@ -56,6 +56,11 @@
       "command": ".venv-pantheon/bin/python3 -m pytest services/research/tests/test_template_demand_search.py -q --tb=short -k \"not (a_new_daily_snapshot or failed_or_partial_runs or closed_demand_attempts or evaluation_memory_guard or hosted_evaluated_template)\"",
       "exit_code": 0,
       "result": "44 passed, 5 deselected in 55.81s"
+    },
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/research/tests/test_template_demand_search.py scripts/test_compose_memory_limits.py -q --tb=short",
+      "exit_code": 0,
+      "result": "57 passed in 58.63s (49 search tests + 8 memory contracts); final fixtures, final 1024 MiB default and current dev base"
     }
   ],
   "residual_findings": [
@@ -68,6 +73,11 @@
       "finding": "Screen replay is nonincremental; 60x485 exceeds the unchanged 5200 symbol-day guard",
       "owner": "boundary/discovery coordinators",
       "disposition": "separate replay follow-up; guard remains"
+    },
+    {
+      "finding": "Pool-cycle admit_trial refusals are not written onto the research demand",
+      "owner": "boundary coordinator 5724fc3b; operator disposition pending",
+      "disposition": "Already registered by the coordinator in current dev (#8059), no task yet; retained unchanged during register conflict resolution and not repaired in this search task."
     }
   ],
   "implementation": {
@@ -95,6 +105,16 @@
       "batch": "initial full 2700-second search suite",
       "exit_code": 143,
       "disposition": "Stopped after observing the attested gate counter 4 (the original two-trial assertion covered only early survivorship refusals). Updated the exact count to preserve screen/control accounting and reran all 49 cases as three bounded, disjoint shards. This stopped batch is not a passed suite."
+    },
+    {
+      "batch": "two full-history lifecycle shards (3 cases and 2 cases)",
+      "exit_code": 143,
+      "disposition": "Both stopped and collected after discovering the existing 300-second CI per-file limit. Neither is counted as passed. All 49 search cases rerun successfully in the final 57-test batch using recorded short-history lifecycle fixtures."
+    },
+    {
+      "batch": "first short-history full search suite",
+      "exit_code": 1,
+      "disposition": "48 passed, retention ratio failed with the smaller refusal body. Preserved the original quarter-size threshold and added a real compiled artifact to the retention fixture using an explicit passing gate double; final 57-test batch passed."
     }
   ],
   "limit": {
@@ -117,12 +137,17 @@
     "cadence": "Unchanged persona daily cycle or on-demand reconcile. No new polling or schedule.",
     "count_size_growth_cap_cleanup": "One reason string replaces the current search reason per run, not one exclusion per template. The new dataset reason has at most the two fixed flag names; no new retained record or object and no accumulating list. Existing run/demand writers, cadence, retention and cleanup are unchanged (demand TTL 30 days, closed attempt compaction 60 days after expiry).",
     "memory_added_mib": 640,
-    "hosted_available_mib_conservative": 14781
+    "hosted_available_mib_conservative": 14781,
+    "reason_bytes_utf8": 88,
+    "hosted_personas": 3,
+    "reported_open_demands": 2,
+    "search_reason_count_per_current_receipt": 1,
+    "reason_growth_per_day": "Zero accumulated reasons in the current demand receipt: one value is replaced each search. Existing per-run Research records retain their existing cadence/count/retention; this task adds no per-template refusal entries or runtime writer."
   },
   "changed_test_assertions": [
     {
-      "change": "setup_search and the integrity worker fixture carry a test-only attested market made from the same recorded bars.",
-      "why": "Those tests exercise behavior after the new dataset preflight. Production market_from_dataset still leaves both flags false; independent gate and adapter refusal tests are retained."
+      "change": "setup_search supplies a test-only attested 120-session snapshot from the unchanged recorded bars; the integrity worker uses the full attested view.",
+      "why": "Lifecycle/receipt tests originally reached the real gate only to be refused for coverage. Their real gate path now explicitly refuses insufficient_history, preserving the original one compiled-template trial, deduplication and persistence checks within the existing CI 300-second per-file limit. Full recorded-bar compiler/input tests, 60x485 hosted-shaped refusal tests, numerical integration and the measured 60x485 backend evaluation are retained. Production never truncates the boundary or fabricates coverage."
     },
     {
       "change": "The real persona reconcile and empty-authority worker tests now require failed runs, the exact dataset reason, zero attempts and no trial/backtest file, replacing completed runs with one gate refusal.",
@@ -133,8 +158,12 @@
       "why": "Verify required failed-vs-completed semantics while preserving the historic 90-percent threshold boundary, unreadable cgroup/RSS and configured-fallback checks."
     },
     {
-      "change": "Daily snapshot deduplication expects exactly 4 trials for 2 templates after test-only attestation, instead of 2 from pre-backtest survivorship refusals.",
-      "why": "The unchanged real gate counts both the screen and entry-control variants (2 per template). Exact total and unchanged counters on the next snapshot remain asserted. Counter 4 observed in the real shared store; the final shard result is recorded separately."
+      "change": "Daily snapshot deduplication retains its original exact two-trial total for two templates, adds the real gate insufficient_history status and verifies no daily re-spend. Hosted checksum lifecycle cases add the same real gate status and exact one-trial assertion.",
+      "why": "The 120-session test authority exercises a legitimate gate refusal before numerical screen/control trials. The intermediate full-history fixture observed four screen/control trials, but it made lifecycle tests exceed the existing CI per-file bound and is not the final fixture. No gate or trial rule changes."
+    },
+    {
+      "change": "The retention case uses an explicit passing gate double to retain the real compiled artifact and validates that artifact before expiry. Existing expired/status/trial/body-removal checks and the original size < full/4 assertion are unchanged.",
+      "why": "A short-history refusal has a smaller gate body and exposes the old artifact-removal assertion as vacuous (no artifact was present). The final fixture exercises both artifact and gate compaction, rather than weakening the quarter-size threshold. No numerical admission, approval or pool membership is claimed by this unit-test gate double."
     }
   ],
   "reported_hosted_incident": {
