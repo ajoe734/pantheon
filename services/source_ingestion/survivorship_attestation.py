@@ -33,6 +33,7 @@ import hashlib
 import json
 from pathlib import Path
 import threading
+import sys
 from typing import Any, Iterable, Mapping, Sequence
 
 SCHEMA_VERSION = "survivorship_attestation.v1"
@@ -60,10 +61,21 @@ Captures = Mapping[tuple[str, str], Mapping[str, Any]]
 # Evidence summaries only, never prices or Arrow objects. Evict oldest first;
 # a process restart clears all entries. No disk cache or background writer.
 _WINDOW_CACHE_LIMIT = 8
-_WINDOW_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_WINDOW_CACHE_BYTE_LIMIT = 8 * 1024 * 1024
+_WINDOW_CACHE: OrderedDict[tuple[str, str], tuple[int, dict[str, Any]]] = OrderedDict()
 _WINDOW_CACHE_LOCK = threading.Lock()
 MAX_ATTESTATION_SESSIONS = 800
 MAX_ATTESTATION_SPAN_DAYS = 1600
+
+
+def _memo_size(value: Any) -> int:
+    """Conservative Python-object size (shared strings counted each time)."""
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(_memo_size(k) + _memo_size(v) for k, v in value.items())
+    elif isinstance(value, (tuple, list)):
+        size += sum(_memo_size(v) for v in value)
+    return size
 
 
 def _file_signature(path: Path) -> tuple[int, int, int] | None:
@@ -74,7 +86,7 @@ def _file_signature(path: Path) -> tuple[int, int, int] | None:
     return st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def _window_evidence(root: Path, window: Sequence[str]):
+def _window_evidence(root: Path, window: Sequence[str], *, manifest_contents: bool = True):
     """Small manifests plus exact auxiliary file signatures; never opens Parquet.
 
     Include stored interior sessions even when omitted by the caller, so an
@@ -89,6 +101,11 @@ def _window_evidence(root: Path, window: Sequence[str]):
     manifests = []
     for session in sorted(stored | set(window)):
         path = manifest_dir / f"date={session}.json"
+        signature = _file_signature(path)
+        lineage = _file_signature(root / "lineage" / f"date={session}.json")
+        if not manifest_contents:
+            manifests.append((session, signature, lineage))
+            continue
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
@@ -100,8 +117,7 @@ def _window_evidence(root: Path, window: Sequence[str]):
         digest = manifest["content_digest"]
         if not isinstance(digest, str) or not digest:
             raise ValueError(f"day manifest has no content_digest for {session}")
-        manifests.append((session, digest, hashlib.sha256(raw).hexdigest(),
-                          _file_signature(root / "lineage" / f"date={session}.json")))
+        manifests.append((session, digest, hashlib.sha256(raw).hexdigest(), signature, lineage))
     paths = {dataset: _partitions(root, dataset) for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET)}
     signature = {"sessions": list(window), "day_manifests": manifests,
                  "datasets": {d: [(p.relative_to(root).as_posix(), _file_signature(p)) for p in ps]
@@ -127,7 +143,7 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str]) -> dict[
     windows and read errors return both flags false with reasons, never raise.
     Limits: 800 sessions / 1600 calendar days. A hit checks manifests and
     suspension/holiday signatures without reading Parquet. Successful reads
-    (including evidence gaps) occupy at most eight in-process memo entries;
+    (including evidence gaps) occupy at most eight / 8 MiB in-process memo entries;
     failures are never memoised. Returned dictionaries are caller-owned.
     """
     window: list[str] = []
@@ -146,12 +162,17 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str]) -> dict[
         if (date.fromisoformat(window[-1]) - date.fromisoformat(window[0])).days > MAX_ATTESTATION_SPAN_DAYS:
             raise ValueError(f"window exceeds {MAX_ATTESTATION_SPAN_DAYS} calendar days")
         root = Path(root).resolve()
-        digest, stored, paths = _window_evidence(root, window)
-        key = (str(root), digest)
+        # Large manifests can themselves take >1 s to parse across 486 days.
+        # The fast key checks every individual manifest/lineage file (size,
+        # nanosecond mtime AND ctime) plus every auxiliary partition, without
+        # opening those files. A miss binds the actual manifest content digests.
+        fast_digest, stored, paths = _window_evidence(root, window, manifest_contents=False)
+        key = (str(root), fast_digest)
         with _WINDOW_CACHE_LOCK:
             cached = _WINDOW_CACHE.get(key)
             if cached is not None:
-                return deepcopy(cached)
+                return deepcopy(cached[1])
+        digest, stored, paths = _window_evidence(root, window)
         from .candidate_pool_market_feed import (
             _read_captures_from_daily_bars, _read_closed_days, _suspension_captures)
 
@@ -170,12 +191,15 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str]) -> dict[
         result.update(store="daily_bars", evidence_digest=digest)
         # Do not publish a mixed snapshot if an ingest/retention rewrite raced
         # the evidence read. The caller can retry against the new signatures.
-        if _window_evidence(root, window)[0] != digest:
+        if _window_evidence(root, window, manifest_contents=False)[0] != fast_digest:
             return _window_failure(window, "evidence changed during attestation; retry the window")
+        size = _memo_size(result) + _memo_size(key)
         with _WINDOW_CACHE_LOCK:
-            _WINDOW_CACHE[key] = deepcopy(result)
-            while len(_WINDOW_CACHE) > _WINDOW_CACHE_LIMIT:
-                _WINDOW_CACHE.popitem(last=False)
+            if size <= _WINDOW_CACHE_BYTE_LIMIT:
+                _WINDOW_CACHE[key] = (size, deepcopy(result))
+                while (len(_WINDOW_CACHE) > _WINDOW_CACHE_LIMIT or
+                       sum(item[0] for item in _WINDOW_CACHE.values()) > _WINDOW_CACHE_BYTE_LIMIT):
+                    _WINDOW_CACHE.popitem(last=False)
         return result
     except Exception as exc:  # Public diagnostic reads must never escape into discovery.
         return _window_failure(window, f"daily_bars window attestation refused: {type(exc).__name__}: {exc}",
@@ -257,3 +281,55 @@ def attest_survivorship(
     return {"schema_version": SCHEMA_VERSION, "includes_delisted": delisted, "includes_suspended": suspended,
             "window": {"first": window[0], "last": window[-1], "sessions": len(window)},
             "delisted": delisted_block, "suspended": suspended_block}
+
+
+def _measure_main() -> int:
+    """Executable read-only cold/warm acceptance probe, run in a fresh process.
+
+    python -m services.source_ingestion.survivorship_attestation ROOT
+    Run inside the deployed image with a read-only data mount and no network.
+    Prints evidence to stdout only; no API call, job, or persistent writer.
+    """
+    import argparse
+    import resource
+    import time
+
+    parser = argparse.ArgumentParser(description="Measure exact full-store survivorship attestation")
+    parser.add_argument("root", type=Path)
+    args = parser.parse_args()
+    # Enumerate directly: do not import the builder or Arrow before the cold measurement.
+    sessions = sorted(p.name[5:-5] for p in (args.root / "daily_bars" / "_manifest").glob("date=*.json"))
+    baseline = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    start = time.perf_counter()
+    cold = attest_daily_bars_window(args.root, sessions)
+    cold_seconds = time.perf_counter() - start
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    # Instrument all Parquet entry points, so the warm probe proves zero reads.
+    import pyarrow.parquet as pq
+
+    reads = []
+
+    def refuse(*args, **kwargs):
+        reads.append(True)
+        raise RuntimeError("warm memo opened Parquet")
+
+    pq.ParquetFile = pq.read_table = refuse
+    start = time.perf_counter()
+    warm = attest_daily_bars_window(args.root, sessions)
+    warm_seconds = time.perf_counter() - start
+    passed = bool(sessions and cold.get("evidence_digest") and _WINDOW_CACHE and
+                  cold == warm and not reads and warm_seconds < 1)
+    print(json.dumps({"probe": "source_survivorship_window_read.v1", "passed": passed,
+                      "cold_seconds": cold_seconds, "warm_seconds": warm_seconds,
+                      "baseline_rss_mib": baseline, "process_peak_rss_mib": peak,
+                      "function_peak_increment_mib": max(0, peak - baseline),
+                      "function_process_fits_256_mib": peak < 256,
+                      "consumer_dataset_headroom_mib": 256 - peak,
+                      "warm_parquet_reads": len(reads), "memo_entries": len(_WINDOW_CACHE),
+                      "memo_bytes_upper_bound": sum(item[0] for item in _WINDOW_CACHE.values()),
+                      "attestation": cold}, sort_keys=True))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_measure_main())
