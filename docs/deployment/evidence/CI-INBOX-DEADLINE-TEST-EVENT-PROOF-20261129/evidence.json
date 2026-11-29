@@ -1,0 +1,314 @@
+{
+  "task_id": "CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "recorded_at": "2026-11-29T02:40:18.312531+00:00",
+  "evidence_kind": "local functional evidence only; no hosted acceptance claim",
+  "implementation_base": "ae9c1350338e3175873d3e0b15b13823cea34154",
+  "implementation_anchor": "67e3dd2305a3969e641ed53ba33ab522e5a74132",
+  "status": "blocked: acceptance 5 not satisfied",
+  "scope": [
+    "services/control-plane/bff/tests/test_meetings_human_inbox.py",
+    "docs/deployment/evidence/CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129/evidence.json"
+  ],
+  "incident_reports": [
+    {
+      "source": "supervisor task brief; not independently re-measured",
+      "pr": 8058,
+      "run_id": 46210175916,
+      "elapsed_seconds": 0.9107,
+      "asserted_upper_seconds": 0.88
+    },
+    {
+      "source": "supervisor task brief; not independently re-measured",
+      "pr": 8058,
+      "job_id": 141194786130,
+      "elapsed_seconds": 0.9271,
+      "asserted_upper_seconds": 0.88,
+      "shard": "10/12; --jobs 3"
+    }
+  ],
+  "assertion_changes": [
+    {
+      "test": "test_three_owner_reads_share_one_allowance_concurrently",
+      "change": "Remove 0.18 s artificial sleep and elapsed_reads[-1] < 0.4. Barrier(3) must release all three transports before any can return; barrier timeout is now 10 s solely to guard against a hang. Keep local timings as measurements only.",
+      "preserved": "30 requests; 90 calls; exact URL set; all tenant/service headers; 0 < timeout <= 0.8; 0 < remaining budget <= 0.8; HTTP 200; consultation status ok; retained incident meeting; privacy assertion; full 100 incident-shaped rows."
+    },
+    {
+      "test": "test_each_timeout_names_read_and_retains_successful_items",
+      "change": "Replace 0.9 s sleep and elapsed < 0.88 with entered/release/completed events. In deadline cases response arrival must precede release and completion. Release is set only after response arrival or in error cleanup; completed is collected in finally with a 10 s hang guard. Completion occurs after the original mock transport returns.",
+      "preserved": "All nine failure/read-name combinations; HTTP 200; consultation degraded status and both exact read_timeout reasons; retained and dropped item ids; privacy; original full incident meeting and proposal/refusal shapes."
+    }
+  ],
+  "scope_verification": {
+    "meetings_client_unchanged": true,
+    "meetings_client_sha256": "313ab2d2b82b6be1b86cb842cb68928a9dac7248f8741ab9ed229edbd1c6f894",
+    "test_file_sha256": "b88247b747484750f933ac5d133166ec6d99c9b0dc533e4e3f735ef5218cdf09",
+    "other_tests_changed": false,
+    "product_files_changed": false,
+    "register_changed": false
+  },
+  "validation": {
+    "provision": {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_status": 0
+    },
+    "targeted": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py -k 'three_owner_reads or each_timeout'",
+      "exit_status": 0,
+      "passed": 10,
+      "deselected": 28
+    },
+    "cpu_load_full_file": {
+      "command": ".venv-pantheon/bin/python3 /tmp/ci-inbox-event-load.py 1 5",
+      "runner_source": "import hashlib\nimport json\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport time\nimport xml.etree.ElementTree as ET\n\nfirst, last = map(int, sys.argv[1:])\ncpus = sorted(os.sched_getaffinity(0))[:2]\nos.sched_setaffinity(0, cpus)\nroot = Path('/tmp/ci-inbox-event-load')\nroot.mkdir(exist_ok=True)\nworkers = []\nresults = []\nload_code = \"import hashlib\\nwhile True: hashlib.pbkdf2_hmac('sha256', b'inbox-ci-load', b'event-proof', 10000)\"\ntry:\n    workers = [subprocess.Popen([sys.executable, '-c', load_code]) for _ in range(2)]\n    for index in range(first, last + 1):\n        xml_path = root / f'run-{index:02d}.xml'\n        cmd = [sys.executable, '-m', 'pytest', '-q', 'services/control-plane/bff/tests/test_meetings_human_inbox.py', f'--junitxml={xml_path}']\n        started = time.monotonic()\n        run = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)\n        (root / f'run-{index:02d}.log').write_text(run.stdout)\n        cases = ET.parse(xml_path).getroot().findall('.//testcase')\n        passed = [case.attrib['name'] for case in cases if not any(case.find(tag) is not None for tag in ('failure', 'error', 'skipped'))]\n        row = {'iteration': index, 'exit_status': run.returncode, 'seconds': round(time.monotonic() - started, 3), 'cases': len(cases), 'passed': len(passed), 'case_names': passed, 'output_sha256': hashlib.sha256(run.stdout.encode()).hexdigest()}\n        results.append(row)\n        print(json.dumps({k: v for k, v in row.items() if k != 'case_names'}), flush=True)\n        if run.returncode or len(cases) != 38 or len(passed) != 38:\n            print(run.stdout, flush=True)\n            raise RuntimeError('full file did not pass')\n    ticks = os.sysconf('SC_CLK_TCK')\n    cpu_seconds = []\n    for worker in workers:\n        assert worker.poll() is None, 'CPU load exited before tests finished'\n        stat = Path(f'/proc/{worker.pid}/stat').read_text().split()\n        cpu_seconds.append(round((int(stat[13]) + int(stat[14])) / ticks, 2))\nfinally:\n    for worker in workers:\n        worker.terminate()\n    exits = [worker.wait(timeout=10) for worker in workers]\n    result = {'affinity_cpus': cpus, 'load_workers': len(workers), 'load_code': load_code, 'load_cpu_seconds': locals().get('cpu_seconds'), 'load_cleanup_exit_statuses': exits, 'runs': results}\n    (root / f'batch-{first:02d}-{last:02d}.json').write_text(json.dumps(result, indent=2) + '\\n')\n    print('CPU load collected: ' + json.dumps(exits), flush=True)\n",
+      "runner_exit_status": 1,
+      "requested_acceptance": "Every parametrized case of the full file passes 20 consecutive times while CPU-heavy work runs.",
+      "achieved_consecutive_full_file_passes": 0,
+      "completed_iterations": 1,
+      "load": {
+        "affinity_cpus": [
+          0,
+          1
+        ],
+        "load_workers": 2,
+        "load_code": "import hashlib\nwhile True: hashlib.pbkdf2_hmac('sha256', b'inbox-ci-load', b'event-proof', 10000)",
+        "load_cpu_seconds": null,
+        "load_cleanup_exit_statuses": [
+          -15,
+          -15
+        ],
+        "runs": [
+          {
+            "iteration": 1,
+            "exit_status": 1,
+            "seconds": 25.036,
+            "cases": 38,
+            "passed": 37,
+            "case_names": [
+              "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+              "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+              "test_human_inbox_200_meetings_within_budget",
+              "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+              "test_three_owner_reads_share_one_allowance_concurrently",
+              "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+              "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+              "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+              "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+              "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+              "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+              "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+              "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+              "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+              "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+              "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+              "test_exhausted_parent_budget_names_all_three_reads",
+              "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+              "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+              "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+              "test_consultation_capacity_is_bounded_and_reported",
+              "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+              "test_owner_pagination_remains_degraded_and_preserves_available_items",
+              "test_two_owners_start_together_with_identical_deadline[consultation]",
+              "test_two_owners_start_together_with_identical_deadline[research]",
+              "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+              "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+              "test_one_late_owner_retains_other_owner_items[consultation]",
+              "test_one_late_owner_retains_other_owner_items[research]",
+              "test_research_error_keeps_consultation_review[401]",
+              "test_research_error_keeps_consultation_review[403]",
+              "test_research_error_keeps_consultation_review[503]",
+              "test_research_capacity_is_bounded_without_hiding_consultation",
+              "test_research_pagination_is_preserved",
+              "test_common_owner_deadline_never_extends_parent[-1]",
+              "test_common_owner_deadline_never_extends_parent[0.15]",
+              "test_late_research_retains_slot_until_finished_then_reuses_it"
+            ],
+            "output_sha256": "fb1cf442da23b03b263f1dc7e6cfd3eef55750ea61f1de5c7ed7695ab4ff8e29"
+          }
+        ]
+      },
+      "test_cases": [
+        {
+          "name": "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals",
+          "status": "passed"
+        },
+        {
+          "name": "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails",
+          "status": "passed"
+        },
+        {
+          "name": "test_human_inbox_200_meetings_within_budget",
+          "status": "passed"
+        },
+        {
+          "name": "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed",
+          "status": "passed"
+        },
+        {
+          "name": "test_three_owner_reads_share_one_allowance_concurrently",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]",
+          "status": "passed"
+        },
+        {
+          "name": "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+          "status": "passed"
+        },
+        {
+          "name": "test_secondary_owner_outage_keeps_incident_review[list_proposals]",
+          "status": "passed"
+        },
+        {
+          "name": "test_secondary_owner_outage_keeps_incident_review[get_catalogue]",
+          "status": "passed"
+        },
+        {
+          "name": "test_exhausted_parent_budget_names_all_three_reads",
+          "status": "passed"
+        },
+        {
+          "name": "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]",
+          "status": "passed"
+        },
+        {
+          "name": "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]",
+          "status": "passed"
+        },
+        {
+          "name": "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]",
+          "status": "passed"
+        },
+        {
+          "name": "test_consultation_capacity_is_bounded_and_reported",
+          "status": "passed"
+        },
+        {
+          "name": "test_secondary_auth_denial_does_not_publish_partial_consultation_data",
+          "status": "passed"
+        },
+        {
+          "name": "test_owner_pagination_remains_degraded_and_preserves_available_items",
+          "status": "passed"
+        },
+        {
+          "name": "test_two_owners_start_together_with_identical_deadline[consultation]",
+          "status": "passed"
+        },
+        {
+          "name": "test_two_owners_start_together_with_identical_deadline[research]",
+          "status": "passed"
+        },
+        {
+          "name": "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]",
+          "status": "passed"
+        },
+        {
+          "name": "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+          "status": "failed",
+          "failure": "parallel_owners_stack = (<starlette.testclient.TestClient object at 0x7382a3c1fc80>, <services.control_plane.bff.management_read_models.servic...api/consult/meetings/catalogue', 'start': 574149.118544031, 'deadline': 574149.597544041, ...}], 'barrier': None, ...})\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7382a323fe00>\nconfigured = '0.6'\n\n    @pytest.mark.parametrize(\"configured\", [\"0.3\", \"0.6\", \"10\"])\n    def test_both_late_owners_finish_contributor_inside_surface_cap(\n        parallel_owners_stack, monkeypatch, configured,\n    ):\n        client, _, _, controls = parallel_owners_stack\n        monkeypatch.setenv(\"PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS\", configured)\n        cap = human_inbox_surface_timeout_seconds()\n        controls.update(consultation_delay=cap * 0.8 + 0.06, research_delay=cap * 0.8 + 0.06)\n        started = time.monotonic()\n        response = client.get(\"/bff/management/human-inbox?source_type=meeting\", headers=_auth_headers())\n        elapsed = time.monotonic() - started\n        assert response.status_code == 200, response.text\n>       assert cap * 0.8 <= elapsed < cap\nE       assert 0.7755485619418323 < 0.6\n\nservices/control-plane/bff/tests/test_meetings_human_inbox.py:710: AssertionError"
+        },
+        {
+          "name": "test_both_late_owners_finish_contributor_inside_surface_cap[10]",
+          "status": "passed"
+        },
+        {
+          "name": "test_one_late_owner_retains_other_owner_items[consultation]",
+          "status": "passed"
+        },
+        {
+          "name": "test_one_late_owner_retains_other_owner_items[research]",
+          "status": "passed"
+        },
+        {
+          "name": "test_research_error_keeps_consultation_review[401]",
+          "status": "passed"
+        },
+        {
+          "name": "test_research_error_keeps_consultation_review[403]",
+          "status": "passed"
+        },
+        {
+          "name": "test_research_error_keeps_consultation_review[503]",
+          "status": "passed"
+        },
+        {
+          "name": "test_research_capacity_is_bounded_without_hiding_consultation",
+          "status": "passed"
+        },
+        {
+          "name": "test_research_pagination_is_preserved",
+          "status": "passed"
+        },
+        {
+          "name": "test_common_owner_deadline_never_extends_parent[-1]",
+          "status": "passed"
+        },
+        {
+          "name": "test_common_owner_deadline_never_extends_parent[0.15]",
+          "status": "passed"
+        },
+        {
+          "name": "test_late_research_retains_slot_until_finished_then_reuses_it",
+          "status": "passed"
+        }
+      ],
+      "terminal_output": "..........................F...........                                   [100%]\n=================================== FAILURES ===================================\n_______ test_both_late_owners_finish_contributor_inside_surface_cap[0.6] _______\n\nparallel_owners_stack = (<starlette.testclient.TestClient object at 0x7382a3c1fc80>, <services.control_plane.bff.management_read_models.servic...api/consult/meetings/catalogue', 'start': 574149.118544031, 'deadline': 574149.597544041, ...}], 'barrier': None, ...})\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7382a323fe00>\nconfigured = '0.6'\n\n    @pytest.mark.parametrize(\"configured\", [\"0.3\", \"0.6\", \"10\"])\n    def test_both_late_owners_finish_contributor_inside_surface_cap(\n        parallel_owners_stack, monkeypatch, configured,\n    ):\n        client, _, _, controls = parallel_owners_stack\n        monkeypatch.setenv(\"PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS\", configured)\n        cap = human_inbox_surface_timeout_seconds()\n        controls.update(consultation_delay=cap * 0.8 + 0.06, research_delay=cap * 0.8 + 0.06)\n        started = time.monotonic()\n        response = client.get(\"/bff/management/human-inbox?source_type=meeting\", headers=_auth_headers())\n        elapsed = time.monotonic() - started\n        assert response.status_code == 200, response.text\n>       assert cap * 0.8 <= elapsed < cap\nE       assert 0.7755485619418323 < 0.6\n\nservices/control-plane/bff/tests/test_meetings_human_inbox.py:710: AssertionError\n=============================== warnings summary ===============================\nservices/research/strategy_spec/normalizer.py:21\nservices/research/strategy_spec/normalizer.py:21\n  /tmp/pantheon-worker-worktrees/pantheon/ci-inbox-deadline-test-event-proof-20261129/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.\n    from jsonschema import Draft7Validator, RefResolver\n\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\nservices/control-plane/bff/tests/test_meetings_human_inbox.py::test_three_owner_reads_share_one_allowance_concurrently\n  services/control-plane/bff/tests/test_meetings_human_inbox.py:392: PytestWarning: record_property is incompatible with junit_family 'xunit2' (use 'legacy' or 'xunit1')\n    def test_three_owner_reads_share_one_allowance_concurrently(budget_stack, monkeypatch, record_property):\n\nservices/control-plane/bff/tests/test_meetings_human_inbox.py::test_two_owners_start_together_with_identical_deadline[consultation]\nservices/control-plane/bff/tests/test_meetings_human_inbox.py::test_two_owners_start_together_with_identical_deadline[research]\n  services/control-plane/bff/tests/test_meetings_human_inbox.py:666: PytestWarning: record_property is incompatible with junit_family 'xunit2' (use 'legacy' or 'xunit1')\n    @pytest.mark.parametrize(\"slow_owner\", [\"consultation\", \"research\"])\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED services/control-plane/bff/tests/test_meetings_human_inbox.py::test_both_late_owners_finish_contributor_inside_surface_cap[0.6]\n1 failed, 37 passed, 6 warnings in 16.80s\n",
+      "disposition": "Stopped at first failure. No retry with lighter load, no assertion weakening and no additional out-of-scope edits. Both CPU workers terminated and collected with exit status -15; pytest exited 1 and the runner exited 1. No required command remains running."
+    },
+    "diff_check": {
+      "command": "git diff --check",
+      "exit_status": 0
+    }
+  },
+  "residual_findings": [
+    {
+      "test": "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+      "location": "services/control-plane/bff/tests/test_meetings_human_inbox.py:710",
+      "finding": "Unchanged wall-clock assertion cap * 0.8 <= elapsed < cap failed at elapsed 0.7755485619418323 s with cap 0.6 s in the first loaded full-file run. All 10 changed-test cases passed in that same run.",
+      "root_cause_class": "Required check that fails under CI load (market-data owner)",
+      "disposition": "Blocking acceptance 5. Coordinator must attach this residual to the existing register class and authorize a scoped repair or provide the owning task before this chain closes. This worker did not change the register or the out-of-scope assertion."
+    }
+  ],
+  "runtime_budget": {
+    "new_runtime_file_or_writer_or_job_or_workflow_input": false,
+    "hosted_cadence": "none added",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "No new runtime resource. Required static evidence is the sole added repository artifact. One bounded local validation attempt used two CPU subprocesses, both terminated and waited; temporary logs are local evidence collection only."
+  },
+  "hosted_verification": "Not performed. No VM/SSH/key access. Hosted verification remains with the later operator acceptance task.",
+  "next_action": "Publish the scoped branch/PR as blocked implementation evidence; record canonical blocker. Do not hand off as acceptance-passing or mark done."
+}
