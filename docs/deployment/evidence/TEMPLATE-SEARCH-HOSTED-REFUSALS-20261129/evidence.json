@@ -63,6 +63,21 @@
       "command": "timeout 100 .venv-pantheon/bin/python3 -m pytest services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease -q --tb=short",
       "exit_code": 0,
       "result": "1 passed, 1 warning in 39.56s; unchanged test, isolated SQLite lease reproduction, no PostgreSQL or hosted acceptance claim"
+    },
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/research/tests/test_template_demand_search.py scripts/test_compose_memory_limits.py -q --tb=short",
+      "exit_code": 0,
+      "result": "57 passed, 327 warnings in 55.89s after dev ae9c13503 composition"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest acceptance/test_discovery_pipeline_day.py -q --tb=short",
+      "exit_code": 0,
+      "result": "81 passed, 2 warnings in 19.83s; existing separately owned probe composed unchanged from dev"
+    },
+    {
+      "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_screen_survivorship_gate_integration.py services/registry/test_candidate_pool.py -q --tb=short",
+      "exit_code": 0,
+      "result": "48 passed, 390 warnings in 217.76s after dev ae9c13503 composition"
     }
   ],
   "residual_findings": [
@@ -209,7 +224,7 @@
     "status": "passed",
     "unique_tests": 105,
     "independent_review": "pending Codex2 on new head; prior-head approval does not carry",
-    "recorded_at": "2026-11-29T01:45:48.691139+00:00"
+    "recorded_at": "2026-11-29T02:13:09.322731+00:00"
   },
   "source_acceptance": {
     "1_shared_preflight": "Shared literal-True rule in candidate_pool.py; dataset refusal before memory/cost, compile, trial and registration; no gate or adapter change. Covered by hosted-shaped refusal and pool parity tests.",
@@ -225,6 +240,8 @@
     "job": "https://github.com/ajoe734/pantheon/actions/runs/46212759957/job/141190677023",
     "failure": "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease: 33 obtain-phase renewals versus >=34 required; completed outcome and no rival claim assertions passed before failure. Consultation batch: 326 passed, 1 failed.",
     "disposition": "Outside search scope: no Consultation code or test changes. Existing loop waits lease_seconds/3 between renewals plus scheduling and write time; fixed renewal count depends on runner timing. Unchanged isolated test passed; new-head CI must still pass.",
-    "base_refresh": "Merged dev ae9c1350338e3175873d3e0b15b13823cea34154, including the separately owned discovery probe; no edits to that probe."
+    "base_refresh": "Merged dev ae9c1350338e3175873d3e0b15b13823cea34154, including the separately owned discovery probe; no edits to that probe.",
+    "local_revalidation": "105 task-scoped tests + 81 composed discovery-probe tests + 1 unchanged Consultation test passed; all bounded batches collected with exit code 0.",
+    "new_head_ci": "Pending new-head GitHub checks; the failed prior-head check is not counted as passed."
   }
 }
