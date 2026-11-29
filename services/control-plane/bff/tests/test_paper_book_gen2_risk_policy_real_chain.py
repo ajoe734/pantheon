@@ -16,7 +16,7 @@ from .test_paper_risk_policy_gate_real_chain import (  # noqa: F401
 )
 
 
-def _make_gen2_pool(world, generation=2):
+def _make_gen2_pool(world, generation=2, currency="USD", budget=100000.0):
     coordinator = service._chain_paper_capital_coordinator(TENANT)
     ids = trader_paper_book_generation_ids(TENANT, PERSONA, generation)
     receipt = coordinator.ensure_chain_paper_capital(
@@ -25,9 +25,9 @@ def _make_gen2_pool(world, generation=2):
         capital_pool_id=ids.capital_pool_id,
         binding_id=ids.persona_capital_binding_id,
         requested_by="operator-1",
-        currency="USD",
+        currency=currency,
         name="trader paper pool",
-        budget=100000.0,
+        budget=budget,
         mandate="user_private_agora_servant_paper_book",
         labels={"task_id": "PAPER-TRADER-BOOK-PROVISION-20261127", "paper_only": True},
     )
@@ -67,4 +67,10 @@ def test_gen2_after_gen1_retired(world):
         binding_id=ids1.persona_capital_binding_id)
     c2, ids2, r2 = _make_gen2_pool(world, 2)
     pool, resolution = _apply(c2, ids2, r2)
+    assert resolution["resolved"] is True
+
+
+def test_gen2_twd_hosted_shape(world):
+    c, ids, r = _make_gen2_pool(world, 2, "TWD", 10_000_000.0)
+    pool, resolution = _apply(c, ids, r)
     assert resolution["resolved"] is True
