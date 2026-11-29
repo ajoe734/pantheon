@@ -1275,15 +1275,14 @@ def test_get_and_ensure_preserve_deliberately_paused_legacy_binding_with_zero_tr
     monkeypatch.setattr(rm_client, "deploy", _spy_deploy)
 
     capital_calls.clear()
-    with pytest.raises(PersonaProvisioningCoordinationError) as read_exc:
-        read_trader_paper_book(
-            TENANT_ID,
-            persona_id,
-            agora_user_id=user_id,
-            coordinator=coordinator,
-            runtime_client=rm_client,
-        )
-    assert read_exc.value.reason_code == "runtime_binding_not_active"
+    book = read_trader_paper_book(
+        TENANT_ID,
+        persona_id,
+        agora_user_id=user_id,
+        coordinator=coordinator,
+        runtime_client=rm_client,
+    )
+    assert book["runtime_binding_status"] == "paused"
     assert transition_calls == []
     assert deploy_calls == []
     assert not any(method != "GET" for method, _url, _payload, _status in capital_calls)
@@ -1297,7 +1296,8 @@ def test_get_and_ensure_preserve_deliberately_paused_legacy_binding_with_zero_tr
     }
     capital_calls.clear()
     get_res = client.get("/bff/agora/servant/paper-book", headers=headers)
-    assert get_res.status_code == 409, get_res.text
+    assert get_res.status_code == 200, get_res.text
+    assert get_res.json()["data"]["runtime_binding_status"] == "paused"
     assert transition_calls == []
     assert deploy_calls == []
     assert not any(method != "GET" for method, _url, _payload, _status in capital_calls)

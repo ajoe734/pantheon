@@ -1,0 +1,95 @@
+{
+  "task_id": "AGORA-TRADER-PAPER-BOOK-READBACK-PAUSED-NOT-MISSING-20261128",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC4 Agora servant row; repair of merged T7/T12",
+  "delivery": {
+    "source": "implemented; independent review and merge pending",
+    "hosted": "pending deployment and read-only browser proof",
+    "accepted": false
+  },
+  "base": {
+    "commit": "f7dc87c6d3bdaec57eb06e3b512a2c13599d5c7b",
+    "dependency_pr": 8033,
+    "dependency_satisfied": true
+  },
+  "changes": [
+    "Only the read path opts into active/pending_pause/paused/draining validation; ensure keeps existing active-only and market-admission repair semantics.",
+    "Both routes project Runtime-Manager status and its admission/exclusion/pause reason from the receipt already read.",
+    "Trading Room no longer catches every reader exception. An explicit PaperBookNotFoundError distinguishes absent/foreign records from reader failures, including malformed or failed owner reads.",
+    "Typed coordination errors return 409 and a reason_code; expected raw transport/configuration/receipt errors return 503 and a reason_code.",
+    "Trading Room reads amount/currency from the production starting_capital object; this blocked 200 responses with the real reader.",
+    "Existing deliberate-pause regression now expects GET/direct read success; its ensure refusal and zero-write assertions remain intact."
+  ],
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_status": 0,
+      "result": "checkout-scoped interpreter provisioned with inherited worker dependencies"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_agora_paper_book_readback.py --tb=short",
+      "exit_status": 0,
+      "result": "76 passed, 3 dependency deprecation warnings in 52.62s",
+      "local_log": "/tmp/paused-book-final-tests.log"
+    },
+    {
+      "command": "node --check /tmp/paused-book-browser-probe.js (probe_javascript extracted from this manifest)",
+      "exit_status": 0,
+      "result": "syntax valid; not hosted execution"
+    },
+    {
+      "command": "git diff --check",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "on caller GET only; no new recurring work",
+    "remote_reads_per_provisioned_request": {
+      "capital_get": 2,
+      "runtime_manager_list_by_pool": 1,
+      "extra": 0,
+      "retries_added": 0
+    },
+    "new_writers": 0,
+    "new_persistent_objects": 0,
+    "new_bytes_per_day": 0,
+    "size_and_count_at_hosted_scale": "two scalar state/reason fields per response; uses the one existing owner binding receipt, independent of fleet size",
+    "cap": "existing one non-terminal RuntimeBinding invariant; multiple bindings remain a typed failure",
+    "cleanup": "response objects are request-local; no new retained data or cleanup job",
+    "unchanged_existing_behavior": "The pre-existing Trading Room fill/decision-lock reconciliation is untouched; this change introduces no writer."
+  },
+  "register": {
+    "path": "docs/operations/problem-register.md",
+    "state": "RC4 Agora servant row already names this task and dependency, as requested by the register owner; no register edit in this PR"
+  },
+  "scope_note": "The pre-existing test_trader_paper_book_provisioning.py paused regression asserted the old 409; its expectations must change with this behavior. That adjacent test was omitted from the initial scoped-artifact list.",
+  "hosted_acceptance": {
+    "status": "pending; local TestClient fixtures are not hosted proof",
+    "prerequisites": [
+      "Independent Claude2 review and supervisor merge",
+      "Deployment manifest serves a BFF commit containing this task",
+      "Authenticated admintest browser session; perform no ensure or binding transitions"
+    ],
+    "probe_kind": "read-only JavaScript function for Playwright page.evaluate or an authenticated browser execution context",
+    "probe_javascript": "async ({ bffOrigin, authorization, expectedStatus = \"paused\", expectedReason = \"market_input_missing\", expectAbsent = false }) => {\n  const paths = [\"/bff/agora/servant/paper-book\", \"/bff/agora/trading-room/paper-book\"];\n  const results = [];\n  for (const path of paths) {\n    const response = await fetch(new URL(path, bffOrigin), {\n      method: \"GET\", credentials: \"include\", cache: \"no-store\",\n      headers: authorization ? {Authorization: authorization} : {}\n    });\n    const payload = await response.json();\n    if (expectAbsent) {\n      const reason = (payload.detail?.error ?? payload.error)?.details?.reason;\n      if (response.status !== 404 || reason !== \"paper_book_not_found\") throw new Error(`${path}: expected typed absence`);\n      results.push({path, status: response.status, reason});\n    } else {\n      const data = payload.data ?? payload;\n      const book = data.paper_book ?? data;\n      if (response.status !== 200 || book.runtime_binding_status !== expectedStatus || book.runtime_binding_reason_code !== expectedReason) {\n        throw new Error(`${path}: state or reason mismatch (${response.status})`);\n      }\n      results.push({path, status: response.status, binding_status: book.runtime_binding_status, reason_code: book.runtime_binding_reason_code});\n    }\n  }\n  return results;\n}",
+    "execution": "Read this JSON, evaluate probe_javascript as a function in a real browser, supply the current BFF origin and current session authorization via harness memory (or cookies), and record only the returned result. Repeat with expectAbsent=true for a verified bookless trader session. Do not record authorization or cookies.",
+    "required_evidence": [
+      "hosted manifest exact FE/BFF identities and deploy run",
+      "admintest both GET routes return 200/status paused/reported reason",
+      "bookless dev trader both GET routes return 404 paper_book_not_found, or owner evidence that no such bookless trader exists"
+    ],
+    "safety": "The probe issues two GETs per run; it never provisions, pauses, resumes, trades or changes a book. It fails if the natural binding state differs; do not mutate state to manufacture proof."
+  },
+  "residual_findings": [
+    {
+      "finding": "Current Runtime-Manager canonical RuntimeBindingStatus enum has no draining member; the read path supports a draining owner receipt without changing the owner status machine.",
+      "disposition": "No runtime-manager/reconciler change in this repair; draining read semantics verified using a recorded-owner-shaped receipt."
+    },
+    {
+      "finding": "Hosted paused and bookless proof requires a post-merge deployment; no hosted acceptance is claimed here.",
+      "disposition": "Owner/coordinator must record real browser proof after deployment before acceptance/terminal closeout."
+    }
+  ]
+}

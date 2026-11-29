@@ -1751,8 +1751,12 @@ class TradingRoomService:
                 precondition_failed="paper_book_readback",
                 details_extra={"reason_code": reason, "error": str(exc)[:300]},
             ) from exc
-        except (RuntimeError, OSError, ValueError) as exc:
-            reason = getattr(exc, "reason_code", None) or getattr(exc, "error_code", None) or "paper_book_readback_unavailable"
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+            reason = (
+                getattr(exc, "reason_code", None)
+                or getattr(exc, "error_code", None)
+                or "paper_book_readback_unavailable"
+            )
             raise self.bff_error(
                 503, "DEPENDENCY_UNAVAILABLE", "Trader paper book readback unavailable", reason,
                 details_extra={"reason_code": reason},
