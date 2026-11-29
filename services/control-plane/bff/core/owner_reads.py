@@ -1,12 +1,17 @@
-"""Request-scoped owner reads; no cross-request cache or BFF copy of domain records."""
+"""Request owner reads and bounded, read-only cockpit snapshot reuse."""
+from collections import OrderedDict
+import asyncio
 from contextvars import ContextVar, copy_context
 from functools import wraps
 from http.cookies import SimpleCookie
 import inspect
+import hashlib
 import json
 import os
 import threading
 import time
+import sys
+import weakref
 from typing import Any, Optional
 import urllib.error
 import urllib.request
@@ -15,6 +20,195 @@ authorization: ContextVar[Optional[str]] = ContextVar("owner_read_authorization"
 selected_tenant: ContextVar[Optional[str]] = ContextVar("owner_read_selected_tenant", default=None)
 request_read_cache: ContextVar[Optional[dict[Any, Any]]] = ContextVar("owner_read_request_cache", default=None)
 management_read_deadline: ContextVar[Optional[float]] = ContextVar("management_read_deadline", default=None)
+cockpit_read_reuse: ContextVar[bool] = ContextVar("cockpit_read_reuse", default=False)
+
+_COCKPIT_READ_PATHS = frozenset(
+    "/bff/management/" + suffix for suffix in (
+        "cockpit", "portfolio-book", "persona-league", "persona-league/rankings",
+        "quarterly-ranking", "quarterly-ranking/formula", "persona-fleet",
+        "trading-pulse", "trading-pulse/rankings",
+    )
+)
+
+
+def _snapshot_size(value: Any) -> int:
+    """Account retained JSON containers and keys once, without recursive calls."""
+    size, seen, pending = 0, set(), [value]
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        size += sys.getsizeof(item)
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif item is not None and not isinstance(item, (str, int, float, bool, bytes, weakref.ReferenceType)):
+            raise TypeError("Only read snapshot values can be reused")
+    return size
+
+
+class ReadSnapshots:
+    """Bounded single-flight snapshots. Consumers borrow read-only values.
+
+    TTL starts before computation, never extends on a hit. No failures are
+    retained. In-flight slots are bounded as well as retained entries/bytes.
+    Oversized or saturated reads compute normally without retention.
+    """
+    def __init__(self, *, entries=128, bytes_limit=64 * 1024 * 1024, ttl=10.0, clock=None):
+        self.limit, self.bytes_limit, self.ttl = entries, bytes_limit, min(ttl, 30.0)
+        self.clock = clock or (lambda: time.monotonic())
+        self.lock = threading.Lock()
+        self.entries = OrderedDict()
+        self.inflight = {}
+        self.bytes = 0
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+            self.bytes = 0
+
+    def read(self, key, compute):
+        now = self.clock()
+        with self.lock:
+            for old_key, (expires, _, size) in list(self.entries.items()):
+                if now >= expires:
+                    del self.entries[old_key]
+                    self.bytes -= size
+            entry = self.entries.get(key)
+            if entry is not None:
+                self.entries.move_to_end(key)
+                return entry[1]
+            flight = self.inflight.get(key)
+            leader = flight is None
+            if leader and len(self.inflight) < self.limit:
+                flight = {"event": threading.Event()}
+                self.inflight[key] = flight
+        if flight is None:
+            return compute()
+        if not leader:
+            remaining = remaining_management_read_budget(30.0)
+            if not flight["event"].wait(max(0.0, remaining)):
+                raise TimeoutError("snapshot read timed out waiting for in-flight read")
+            if "value" in flight:
+                return flight["value"]
+            # A failed read is shared only with its current waiters, never
+            # retained for the next request or turned into healthy empty data.
+            raise flight["error"]
+        try:
+            value = compute()
+            flight["value"] = value
+            try:
+                size = _snapshot_size((key, value))
+                if value == "unavailable" or (isinstance(value, tuple) and value and value[0] == "unavailable"):
+                    size = self.bytes_limit + 1
+            except TypeError:
+                size = self.bytes_limit + 1
+            with self.lock:
+                if size <= self.bytes_limit and self.clock() < now + self.ttl:
+                    while self.entries and (len(self.entries) >= self.limit or self.bytes + size > self.bytes_limit):
+                        _, (_, _, old_size) = self.entries.popitem(last=False)
+                        self.bytes -= old_size
+                    self.entries[key] = (now + self.ttl, value, size)
+                    self.bytes += size
+            return value
+        except BaseException as exc:
+            flight["error"] = exc
+            raise
+        finally:
+            with self.lock:
+                self.inflight.pop(key, None)
+            flight["event"].set()
+
+
+cockpit_snapshots = ReadSnapshots()
+
+
+def _seed_request_sources(caller: bytes) -> None:
+    """Hydrate request keys used by ports' batch-aware detail lookups.
+
+    A projection hit can skip the collection read that originally primed
+    these keys. Replaying only completed source tuples prevents a page's
+    allowed-actions enrichment from falling back to N single-persona reads.
+    """
+    cache = request_read_cache.get()
+    if cache is None:
+        return
+    tenant = selected_tenant.get()
+    now = cockpit_snapshots.clock()
+    with cockpit_snapshots.lock:
+        for key, (expires, value, _) in cockpit_snapshots.entries.items():
+            if (expires > now and key[:2] == (caller, tenant)
+                    and isinstance(key[2], tuple) and key[2]
+                    and key[2][0] in {"pcr_personas", "pcr_bindings", "pcr_runtime_bindings", "pcr_pools", "pcr_plans"}):
+                cache.setdefault(key[2], (True, value))
+
+
+def reusable_read_snapshot(key: Any, compute: Any) -> Any:
+    """Explicit opt-in borrowed snapshot, partitioned by caller and tenant.
+
+    Only the listed GET routes enable reuse. Command, background, and direct
+    service callers retain the ordinary request-scoped semantics.
+    """
+    if not cockpit_read_reuse.get() or not authorization.get():
+        return compute()
+    caller = hashlib.sha256(authorization.get().encode()).digest()
+    value = cockpit_snapshots.read((caller, selected_tenant.get(), key), compute)
+    _seed_request_sources(caller)
+    return value
+
+
+def read_model_snapshot(fn):
+    """Reuse a read-only service DTO after its HTTP route authenticated the caller.
+
+    Snapshot time is the time of computation, preserved on hits. Identity is
+    partitioned by the authenticated caller, not by a freshly-created identity
+    object's address. Request progress dictionaries are never retained.
+    """
+    def freeze(value):
+        if isinstance(value, dict):
+            return tuple(sorted((k, freeze(v)) for k, v in value.items()))
+        if isinstance(value, (tuple, list)):
+            return tuple(freeze(v) for v in value)
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        return weakref.ref(value)
+
+    @wraps(fn)
+    def shared(*args, **kwargs):
+        if not cockpit_read_reuse.get() or not authorization.get():
+            return fn(*args, **kwargs)
+        try:
+            key = ("read_model", weakref.ref(fn), freeze(args), freeze({
+                k: v for k, v in kwargs.items()
+                if k not in {"snapshot_at", "identity", "completed_sections"}
+            }))
+            hash(key)
+        except TypeError:
+            return fn(*args, **kwargs)
+        return reusable_read_snapshot(key, lambda: fn(*args, **kwargs))
+    return shared
+
+
+def json_read_response(fn):
+    """Encode already-JSON read DTOs once, skipping recursive DTO conversion."""
+    from starlette.responses import JSONResponse, Response
+
+    def encode(value):
+        return value if isinstance(value, Response) else JSONResponse(value)
+
+    if inspect.iscoroutinefunction(fn):
+        @wraps(fn)
+        async def async_response(*args, **kwargs):
+            value = await fn(*args, **kwargs)
+            return await asyncio.to_thread(encode, value)
+        return async_response
+    @wraps(fn)
+    def sync_response(*args, **kwargs):
+        return encode(fn(*args, **kwargs))
+    return sync_response
 
 
 def remaining_management_read_budget(
@@ -102,7 +296,16 @@ def cached_owner_call(key: Any, fn: Any) -> Any:
                 if rem_inner is not None and rem_inner <= 0.0:
                     raise TimeoutError("owner read budget exhausted")
                 try:
-                    cache[key] = (True, fn())
+                    # These are source collections whose ports copy or only
+                    # inspect borrowed rows. Do not extend reuse to arbitrary
+                    # request keys (which may hold mutable command state).
+                    reusable = isinstance(key, tuple) and key and key[0] in {
+                        "http_records", "pcr_personas", "pcr_bindings", "pcr_runtime_bindings",
+                        "pcr_pools", "pcr_plans", "persona_directory_list_shared",
+                        "rsp_sessions", "rsp_cap_snaps", "rsp_paper_monitoring",
+                        "rsp_strategy_persona_binding_counts", "persona_records_merged",
+                    }
+                    cache[key] = (True, reusable_read_snapshot(key, fn) if reusable else fn())
                 except Exception as exc:
                     cache[key] = (False, exc)
         finally:
@@ -204,9 +407,13 @@ class OwnerReadContextMiddleware:
         token = authorization.set(caller_auth or None)
         tenant_token = selected_tenant.set(headers.get(b"x-tenant-id", b"").decode().strip() or None)
         cache_token = request_read_cache.set(_RequestReadCache())
+        reuse_token = cockpit_read_reuse.set(
+            scope.get("method") == "GET" and scope.get("path") in _COCKPIT_READ_PATHS
+        )
         try:
             await self.app(scope, receive, send)
         finally:
+            cockpit_read_reuse.reset(reuse_token)
             request_read_cache.reset(cache_token)
             selected_tenant.reset(tenant_token)
             authorization.reset(token)

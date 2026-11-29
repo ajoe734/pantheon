@@ -1,0 +1,349 @@
+{
+  "task_id": "CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "recorded_at": "2026-11-29T02:56:14.837955+00:00",
+  "evidence_kind": "local functional evidence only; no hosted acceptance claim",
+  "implementation_base": "ae9c1350338e3175873d3e0b15b13823cea34154",
+  "implementation_anchor": "fd2ff5f57e422387ea74ae369f4a4f987f7ee586",
+  "status": "ready for independent review; local acceptance satisfied",
+  "scope": [
+    "services/control-plane/bff/tests/test_meetings_human_inbox.py",
+    "docs/deployment/evidence/CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129/evidence.json"
+  ],
+  "incident_reports": [
+    {
+      "source": "supervisor task brief; not independently re-measured",
+      "pr": 8058,
+      "run_id": 46210175916,
+      "elapsed_seconds": 0.9107,
+      "asserted_upper_seconds": 0.88
+    },
+    {
+      "source": "supervisor task brief; not independently re-measured",
+      "pr": 8058,
+      "job_id": 141194786130,
+      "elapsed_seconds": 0.9271,
+      "asserted_upper_seconds": 0.88,
+      "shard": "10/12; --jobs 3"
+    }
+  ],
+  "assertion_changes": [
+    {
+      "test": "test_human_inbox_200_meetings_within_budget",
+      "old": "elapsed < budget",
+      "new": "Exact owner call multiset: meetings?limit=100 once, proposals once, catalogue once; no additional pages. elapsed and configured budget are record_property measurements only.",
+      "meaning": "Deterministic bounded owner work for the 200-row fixture, as authorized by the coordinator. HTTP 200 and meeting_count == 12 remain."
+    },
+    {
+      "test": "test_three_owner_reads_share_one_allowance_concurrently",
+      "old": "barrier.wait(timeout=0.2), sleep(0.18), elapsed_reads[-1] < 0.4",
+      "new": "Barrier(3).wait(timeout=10) requires all three transports to enter before any returns; no sleep or elapsed assertion.",
+      "meaning": "Concurrency proven by synchronization; 10 s only detects a hang. Keeps 30 requests, 90 calls, exact URL set, headers, 0 < timeout <= 0.8, 0 < remaining budget <= 0.8, status, retained ids and privacy. Timing properties retained."
+    },
+    {
+      "test": "test_each_timeout_names_read_and_retains_successful_items",
+      "old": "sleep(0.9), elapsed < 0.88, completed.wait(timeout=1)",
+      "new": "entered/release/completed Events: deadline response must arrive after transport entry and before release/completion; test releases in finally after the request, then collects completed with a 10 s hang guard.",
+      "meaning": "Bounded collection while an uncooperative transport remains blocked, with the late mock collected before teardown. All nine combinations, exact reasons, status, retained/dropped ids and privacy unchanged."
+    },
+    {
+      "test": "parallel_owners_stack",
+      "old": "barrier.wait(timeout=0.3); delay-based transport ordering; finished.wait(timeout=2)",
+      "new": "Barrier(4) uses a 10 s hang guard; per-owner release Events hold designated late transports; locked integer sequence records transport entry/exit order; fixture finally releases and collects every finished Event with 10 s guards.",
+      "meaning": "All deliberate slow/late ordering now uses events, with cleanup even on assertion failure. No owner payload, auth or request assertion changed. A module-local clock proxy observes the real monotonic call in _inbox_owner_budget without freezing or changing its value or the global clock."
+    },
+    {
+      "test": "test_two_owners_start_together_with_identical_deadline",
+      "old": "max(start) < min(end); max(start)-min(start) < 0.1; elapsed < 0.4; slow-owner sleep(0.18)",
+      "new": "Barrier(4), max(start_order) < min(end_order), and Events require the selected slow owner to finish only after every fast-owner transport finishes.",
+      "meaning": "All four transports enter before any finishes and owner work overlaps without scheduling/time-resolution bounds. Both slow_owner parametrizations, exact event count, single deadline, status/items/privacy and timing properties remain."
+    },
+    {
+      "test": "test_two_owners_start_together_with_identical_deadline",
+      "old": "0.6 < timeout <= 0.8",
+      "new": "0 < timeout <= 0.8 plus exact deadline set == {observed_budget_start + 0.8}",
+      "meaning": "The discarded lower bound measured scheduler start delay. Exact full shared allowance replaces it; positive socket budget and original upper bound remain."
+    },
+    {
+      "test": "test_both_late_owners_finish_contributor_inside_surface_cap",
+      "old": "cap * 0.8 <= elapsed < cap; each owner sleeps cap * 0.8 + 0.06; finished.wait(timeout=2)",
+      "new": "All four owner transports entered and remain blocked when response arrives; release Events unset. Exact common deadline is observed_budget_start + cap * 0.8 (therefore no later than surface cap). Release only after response snapshot; collect all finished Events with 10 s hang guards.",
+      "meaning": "Full owner allowance and bounded contributor proven without elapsed gates for caps 0.3, 0.6 and clamped 1.0. Exact read timeout reasons, no items, shared deadline and response-snapshot immutability remain."
+    },
+    {
+      "test": "test_one_late_owner_retains_other_owner_items",
+      "old": "slow_owner sleep(0.38) with cap 0.4",
+      "new": "The slow owner waits on its release Event until fixture cleanup; all slow-owner transports remain unfinished at response arrival.",
+      "meaning": "Preserves both parametrizations, degraded/ok/unavailable surfaces and exact retained items/privacy while preventing a scheduler-delayed test from accidentally allowing the slow owner to finish first."
+    },
+    {
+      "test": "test_common_owner_deadline_never_extends_parent",
+      "old": "owner sleeps 0.2; elapsed < 0.05 for expired parent and elapsed < 0.2 for positive parent",
+      "new": "Expired parent: zero transport calls. Positive parent: four transports inherit exactly parent_deadline and remain blocked with release Events unset when response arrives.",
+      "meaning": "No work when budget expired, and no extension of parent deadline with return preceding late owner completion. Parent context restoration, empty items, exact research timeout reason, event count and deadline equality remain."
+    },
+    {
+      "test": "test_late_research_retains_slot_until_finished_then_reuses_it",
+      "old": "research sleep(0.5); finished.wait(timeout=1); slots.acquire(timeout=0.1)",
+      "new": "Research release Event remains unset across first timeout and second capacity refusal; confirm unfinished, then release, collect finished and acquire returned slot with 10 s hang guards.",
+      "meaning": "Slot must stay occupied until explicit transport release and its future callback must release it before reuse. Exact timeout/capacity reasons, one research event and final success/items/privacy remain."
+    }
+  ],
+  "scope_verification": {
+    "meetings_client_unchanged": true,
+    "meetings_client_sha256": "313ab2d2b82b6be1b86cb842cb68928a9dac7248f8741ab9ed229edbd1c6f894",
+    "test_file_sha256": "683eba02b1232b4aff4c693c993db884bc8db25fe22a70f8d872f616b5a46a5b",
+    "other_tests_changed": false,
+    "product_files_changed": false,
+    "register_changed": false,
+    "changed_paths": [
+      "docs/deployment/evidence/CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129/evidence.json",
+      "services/control-plane/bff/tests/test_meetings_human_inbox.py"
+    ]
+  },
+  "validation": {
+    "provision": {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_status": 0
+    },
+    "targeted": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py -k 'three_owner_reads or each_timeout'",
+      "exit_status": 0,
+      "passed": 10,
+      "deselected": 28
+    },
+    "diff_check": {
+      "command": "git diff --check",
+      "exit_status": 0
+    },
+    "prior_failed_attempt": {
+      "exit_status": 1,
+      "summary": "37 passed, 1 failed before authorized same-file scope expansion; not counted toward acceptance.",
+      "output_sha256": "fb1cf442da23b03b263f1dc7e6cfd3eef55750ea61f1de5c7ed7695ab4ff8e29",
+      "details_reference": "full_evidence_reference: validation.pre_scope_expansion_cpu_load_full_file"
+    },
+    "initial_expanded_scope": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py -o junit_family=xunit1 --junitxml=/tmp/ci-inbox-event-expanded-initial.xml",
+      "exit_status": 0,
+      "passed": 38,
+      "terminal_summary": "38 passed, 3 warnings in 11.90s"
+    },
+    "cpu_load_full_file": {
+      "commands": [
+        ".venv-pantheon/bin/python3 /tmp/ci-inbox-event-expanded-load.py 1 5",
+        ".venv-pantheon/bin/python3 /tmp/ci-inbox-event-expanded-load.py 6 10",
+        ".venv-pantheon/bin/python3 /tmp/ci-inbox-event-expanded-load.py 11 15",
+        ".venv-pantheon/bin/python3 /tmp/ci-inbox-event-expanded-load.py 16 20"
+      ],
+      "runner_exit_statuses": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "runner_source_sha256": "846ea782498cc5014e735dabd01f27ab88a49daf4679266c1075f9eea441d128",
+      "runner_reference": "full_evidence_reference: validation.cpu_load_full_file.runner_source",
+      "achieved_consecutive_full_file_passes": 20,
+      "total_case_executions": 760,
+      "load": "Same contention as original blocked attempt: tests and two CPU-heavy PBKDF2 subprocesses share affinity CPUs [0,1]. Each bounded batch has five whole-file subprocesses (60 s timeout each); first failure stops the batch. CPU workers stay alive throughout each batch and are terminated and waited in finally. Process CPU seconds, each test case, properties, exact terminal output and exit statuses are below.",
+      "case_pass_counts": {
+        "test_both_late_owners_finish_contributor_inside_surface_cap[0.3]": 20,
+        "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]": 20,
+        "test_both_late_owners_finish_contributor_inside_surface_cap[10]": 20,
+        "test_common_owner_deadline_never_extends_parent[-1]": 20,
+        "test_common_owner_deadline_never_extends_parent[0.15]": 20,
+        "test_consultation_capacity_is_bounded_and_reported": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[deadline-list_meetings]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[deadline-list_proposals]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-get_catalogue]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_meetings]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[socket_timeout-list_proposals]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[url_timeout-get_catalogue]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_meetings]": 20,
+        "test_each_timeout_names_read_and_retains_successful_items[url_timeout-list_proposals]": 20,
+        "test_exhausted_parent_budget_names_all_three_reads": 20,
+        "test_human_inbox_200_meetings_within_budget": 20,
+        "test_human_inbox_degrades_only_meetings_surface_when_consultation_owner_fails": 20,
+        "test_human_inbox_includes_review_meetings_refused_due_meetings_and_operator_proposals": 20,
+        "test_human_inbox_review_meeting_exposes_cause_and_evidence_and_leaves_pending_when_reviewed": 20,
+        "test_late_research_retains_slot_until_finished_then_reuses_it": 20,
+        "test_one_late_owner_retains_other_owner_items[consultation]": 20,
+        "test_one_late_owner_retains_other_owner_items[research]": 20,
+        "test_owner_pagination_remains_degraded_and_preserves_available_items": 20,
+        "test_research_capacity_is_bounded_without_hiding_consultation": 20,
+        "test_research_error_keeps_consultation_review[401]": 20,
+        "test_research_error_keeps_consultation_review[403]": 20,
+        "test_research_error_keeps_consultation_review[503]": 20,
+        "test_research_pagination_is_preserved": 20,
+        "test_secondary_auth_denial_does_not_publish_partial_consultation_data": 20,
+        "test_secondary_owner_outage_keeps_incident_review[get_catalogue]": 20,
+        "test_secondary_owner_outage_keeps_incident_review[list_proposals]": 20,
+        "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[0.5-0.5]": 20,
+        "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[1.1-1.0]": 20,
+        "test_surface_cap_unchanged_and_parallel_owners_share_former_phases[10-1.0]": 20,
+        "test_three_owner_reads_share_one_allowance_concurrently": 20,
+        "test_two_owners_start_together_with_identical_deadline[consultation]": 20,
+        "test_two_owners_start_together_with_identical_deadline[research]": 20
+      },
+      "run_summary": "Iterations 1-20 each exited 0 with 38/38 passing; every run contains exactly the case_pass_counts keys. Output digests independently checked during evidence compaction.",
+      "terminal_output_sha256_by_iteration": {
+        "1": "b168b013b4048e7de7f0d9ff7a492c3dedf72ff8967fa9b72457d2178fdd9ca3",
+        "2": "704efe347c7be8910be37c7aebf303e71d2259e732bed68315d4f6f08c73acb6",
+        "3": "aeb890ca005e158cae2dd19ea6b547454cb007dedd9d68732861b0d82a60fb9a",
+        "4": "83ad1af3752482915868b5ac8425ae6a3faab19f30700663a9521d92e6f63226",
+        "5": "3d40e6f6d53437c3942c1f51cd8558dcdef9ccd4e0e3b6d6db40adcbb5b26358",
+        "6": "a7fdab84df287fd17ebd2ca7e1c8d382cee02f39981e6a44f9e69998cfc6ec62",
+        "7": "5c63a8a67b47e149ec118b591e17a810e00898a2ae78cc4e10a4256083ef6a14",
+        "8": "b148723d7ddc12cae48a79df2f26390f8794935d1a11f2f9a006ad31efa025d3",
+        "9": "ca2cfb7fcef2159a92278d0ead5f83d4945f700d509c97f8b5c7f3f9ce54ae3d",
+        "10": "df13eb60d80aa27c1957dd7d54f3c01bba829334567e031fe84d80c4075103b7",
+        "11": "2c2f9de0fb45a56f4e2d93a23e8578cb276470cfec91082ac62fd56f153b4001",
+        "12": "40c8d3dd2f5d2082bf1de371eb7628803a744da536c646919a401e6d9342ed68",
+        "13": "d71d996ee6d45a16e564c81032e104230a6cbb3aac964d05b0dea6d8eae35a96",
+        "14": "0bba5763c1c850fec0315844af1d53effd8d1fd65edab984b6f4a6f9ae628094",
+        "15": "4c478b086dcbf3954fc5d3d88de1a09b51eca8e8d3e99ff486e818f62fa94ded",
+        "16": "b0db84dfe391c544860876ebedb57d7e0f455b0908ec7e0a740e4257321417a2",
+        "17": "715be01dd864e8a2612225c0cb1045a48b69e14045e480630a49fba12a75064c",
+        "18": "e79f763927661ba34e10a84c2f986cc808a56f86d70513e294a15965fed2cac5",
+        "19": "58301ef1c64477b341f3b32bed3d8ccacb9ce23fbd8ebf2dd7ae8f4c210fe44e",
+        "20": "690d096ea2a3b22086c39be1efdb77a6bd9e1f1049298ccf8e8148a5aec342e7"
+      },
+      "batch_summary": "Four foreground batches of five runs each; two PBKDF2 CPU workers alive through tests and terminated/waited in finally. Cleanup exit -15 is expected SIGTERM.",
+      "load_cpu_seconds_by_batch": [
+        [
+          92.43,
+          92.79
+        ],
+        [
+          95.72,
+          89.82
+        ],
+        [
+          85.66,
+          86.05
+        ],
+        [
+          88.25,
+          83.72
+        ]
+      ],
+      "load_cleanup_exit_statuses_by_batch": [
+        [
+          -15,
+          -15
+        ],
+        [
+          -15,
+          -15
+        ],
+        [
+          -15,
+          -15
+        ],
+        [
+          -15,
+          -15
+        ]
+      ]
+    }
+  },
+  "residual_findings": [
+    {
+      "test": "test_both_late_owners_finish_contributor_inside_surface_cap[0.6]",
+      "location": "services/control-plane/bff/tests/test_meetings_human_inbox.py:710",
+      "finding": "Unchanged wall-clock assertion cap * 0.8 <= elapsed < cap failed at elapsed 0.7755485619418323 s with cap 0.6 s in the first loaded full-file run. All 10 changed-test cases passed in that same run.",
+      "root_cause_class": "Required check that fails under CI load (market-data owner)",
+      "disposition": "Coordinator explicitly widened same-file scope in the canonical task and reopened this existing task; repaired by event/deadline proof in this delivery. Original failed run preserved in validation.pre_scope_expansion_cpu_load_full_file.",
+      "previous_disposition": "Blocking acceptance 5. Coordinator must attach this residual to the existing register class and authorize a scoped repair or provide the owning task before this chain closes. This worker did not change the register or the out-of-scope assertion.",
+      "status": "resolved in source; independent review pending"
+    }
+  ],
+  "runtime_budget": {
+    "new_runtime_file_or_writer_or_job_or_workflow_input": false,
+    "hosted_cadence": "none added",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "No new hosted resource. Existing static repository evidence updated. Bounded local validation batches use two CPU subprocesses; all load workers terminated and waited before any handoff. Temporary XML/logs are local validation artifacts under /tmp; no recurring writer or cleanup job added."
+  },
+  "hosted_verification": "Not performed. No VM/SSH/key access. Hosted verification remains with the later operator acceptance task.",
+  "next_action": "Publish exact source/evidence head to PR #8064 and hand off to assigned reviewer Claude2; no owner approval, merge or done before canonical gates.",
+  "scope_authorization": {
+    "source": "canonical task next and generated task-scoped brief on resumed owned_in_progress_dispatch",
+    "scope": "All wall-clock pass/fail conditions in this one test file; every other assertion remains. No product, other test file or register edits.",
+    "acceptance": "20 consecutive whole-file passes under the same two-worker/two-CPU load; list every replaced condition."
+  },
+  "assertion_inventory": {
+    "method": "AST-normalized assert expressions compared with implementation_base; all removed expressions are explained in assertion_changes. All other expressions retained.",
+    "old_count": 137,
+    "new_count": 146,
+    "retained_count": 122,
+    "removed_or_replaced": [
+      "elapsed < budget",
+      "completed.wait(timeout=1)",
+      "elapsed < 0.88",
+      "max((e['start'] for e in events)) < min((e['end'] for e in events))",
+      "max((e['start'] for e in events)) - min((e['start'] for e in events)) < 0.1",
+      "elapsed < 0.4",
+      "cap * 0.8 <= elapsed < cap",
+      "research_events[0]['finished'].wait(timeout=1)",
+      "slots.acquire(timeout=0.1)",
+      "elapsed_reads[-1] < 0.4",
+      "event['finished'].wait(timeout=2)",
+      "event['finished'].wait(timeout=2)",
+      "0.6 < event['timeout'] <= 0.8",
+      "elapsed < 0.05",
+      "elapsed < 0.2"
+    ],
+    "added": [
+      "sorted(state['owner_calls']) == [('/api/consult/meetings', {'limit': ['100']}), ('/api/consult/meetings/catalogue', {}), ('/api/consult/meetings/proposals', {})]",
+      "max((e['start_order'] for e in events)) < min((e['end_order'] for e in events))",
+      "{e['deadline'] for e in events} == {controls['budget_starts'][0] + 0.8}",
+      "max((e['end_order'] for e in fast)) < min((e['end_order'] for e in slow))",
+      "len(controls['events']) == 4",
+      "all((not e['finished'].is_set() for e in controls['events']))",
+      "all((not e['finished'].is_set() for e in controls['events']))",
+      "all((not release.is_set() for release in controls['release'].values()))",
+      "all((not release.is_set() for release in controls['release'].values()))",
+      "{e['deadline'] for e in controls['events']} == {controls['budget_starts'][0] + cap * 0.8}",
+      "all((not e['finished'].is_set() for e in controls['events'] if e['owner'] == slow_owner))",
+      "not research_events[0]['finished'].is_set()",
+      "research_events[0]['finished'].wait(timeout=10)",
+      "slots.acquire(timeout=10)",
+      "completed.wait(timeout=10)",
+      "0 < event['timeout'] <= 0.8",
+      "event['finished'].wait(timeout=10)",
+      "event['finished'].wait(timeout=10)",
+      "entered.is_set()",
+      "not release.is_set()",
+      "not completed.is_set()",
+      "release.wait(timeout=10)",
+      "controls['release'][owner].wait(timeout=10)",
+      "controls['fast_finished'].wait(timeout=10)"
+    ]
+  },
+  "full_evidence_reference": {
+    "repository": "ajoe734/pantheon",
+    "commit": "b6b2013367b6d50198fcbc12e2be535578e58975",
+    "path": "docs/deployment/evidence/CI-INBOX-DEADLINE-TEST-EVENT-PROOF-20261129/evidence.json",
+    "git_blob": "9cb99e4054552b04714235c0a213d5f8ce22b19d",
+    "sha256": "d9ac435d675ddff0222bf38d5acb16c5a464a50d601a0abb3a896ff75af528b1",
+    "contents": "Original runners, per-run terminal output and properties remain in this ancestor Git blob. SHA-256 values below hash UTF-8 terminal_output strings. No extra evidence file added."
+  },
+  "revision_response": {
+    "focused_verification": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py",
+      "exit_status": 0,
+      "terminal_summary": "38 passed, 3 warnings in 11.65s"
+    },
+    "reviewer_request": "Claude2 reopen at b6b2013367b6: reduce evidence below 400 added lines; test change sound.",
+    "change": "Evidence summary only; no test or product edit. Full prior evidence stays addressable by Git blob and SHA-256.",
+    "ci_failure_run": 46218085739,
+    "runtime_mirror_guard_job": 141206653899,
+    "service_suites_job": 141206765408,
+    "service_suites_reason": "Aggregator saw skipped skipped skipped skipped success skipped after the upstream diff-budget failure; no service test failure in that run."
+  }
+}

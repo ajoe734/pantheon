@@ -7,6 +7,8 @@ Manager client, auth guards, and response helpers when it mounts the router.
 """
 from __future__ import annotations
 
+from services.control_plane.bff.core.owner_reads import json_read_response, read_model_snapshot
+
 import hashlib
 import http.client
 import json
@@ -52,6 +54,9 @@ except (ImportError, ValueError):
         _pm12_portfolio_book_pools_response,
         _pm12_portfolio_book_response,
     )
+
+
+_pm12_portfolio_book_response = read_model_snapshot(_pm12_portfolio_book_response)
 
 
 def _pm12_params(request: Request) -> Tuple[Dict[str, Any], Optional[str], int]:
@@ -591,6 +596,7 @@ def create_capital_router(
     # in its worker pool while preserving request ContextVars for authorization.
     # 18. Portfolio book root.
     @router.get("/bff/management/portfolio-book")
+    @json_read_response
     def bff_management_portfolio_book(
         request: Request,
         authorization: Optional[str] = Header(default=None),

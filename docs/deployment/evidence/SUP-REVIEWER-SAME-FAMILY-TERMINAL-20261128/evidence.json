@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-REVIEWER-SAME-FAMILY-TERMINAL-20261128",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC4 WP4.3 / SUP-RECOVERY-CROSS-FAMILY-REVIEWER-20261120",
+  "scope": [
+    ".orchestrator/supervisor.py",
+    ".orchestrator/test_supervisor.py",
+    ".orchestrator/rewrite/test_worker_recovery.py",
+    ".orchestrator/test_shared_quota_config.py"
+  ],
+  "source_base": "87e8e8b80",
+  "delivery": {
+    "state": "pending independent review; not merged, deployed or accepted",
+    "runtime_promoted": false
+  },
+  "owner_readmission": {
+    "reason": "Human/Ops added both CI-return tests to the artifact contract and reopened this existing task. Refresh the current base before a new Claude2 exact-head handoff.",
+    "base_sha": "f0da1946e06512d0704d3a1839c05ffd40a850ce",
+    "base_refresh_commit": "276914817eca1177ba532af8e89ee4f610409467",
+    "method": "Merge current origin/dev without conflict or rewriting published task commits. Task diff remains the five declared artifacts.",
+    "previous_head_ci": "a72088050006673462504be839f4f6708d6089d5 passed Branch CI Gate and Pantheon Stage 0 CI; refreshed head needs its own independent review and CI."
+  },
+  "event_reconstruction": {
+    "source": "live supervisor runtime/task-state/task-state-events-v2.jsonl",
+    "method": "Read-only reverse 1 MiB chunks from the end; select TaskStore sequences 84734 and 87886, then the committed status_activity_outbox assignment events. No whole activity-log or current-work scan.",
+    "brief_corrections_verified": "Both events carried review_independence_exception. The 11/28 event committed at 13:38:40Z, not 13:44Z. The 11/27 case is valid per the corrected task next, not a missing-exception defect.",
+    "incidents": [
+      {
+        "sequence": 84734,
+        "committed_at": "2026-11-27T00:21:37Z",
+        "task_state_event_id": "task-state-4ba91cc14a5015482007090899832c66c05b8c3b857ff62d023c45646a161c8f",
+        "event_sha256": "4ba91cc14a5015482007090899832c66c05b8c3b857ff62d023c45646a161c8f",
+        "event": {
+          "agent": "Orchestrator",
+          "event_id": "supervisor-task-reassigned-78332636d8d847cf6019fd612bf1f88a7feb7842902cf1549e08ffb6c76dcdc4",
+          "generation": 2,
+          "new_owner": "Antigravity",
+          "new_reviewer": "Antigravity2",
+          "old_generation": 1,
+          "old_owner": "Claude",
+          "old_reviewer": "Claude2",
+          "review_independence_exception": {
+            "considered": [
+              {
+                "family": "claude",
+                "reason": "claude:terminal_quota:claude; claude2:terminal_quota:claude2"
+              },
+              {
+                "family": "codex",
+                "reason": "codex:terminal_quota:codex1-1; codex1_1:configured_zero_capacity; codex1_2:configured_zero_capacity; codex1_3:configured"
+              },
+              {
+                "family": "copilot",
+                "reason": "copilot:configured_zero_capacity"
+              },
+              {
+                "family": "piastra",
+                "reason": "piastra:configured_zero_capacity"
+              }
+            ],
+            "owner_family": "antigravity",
+            "reviewer_family": "antigravity"
+          },
+          "task_id": "PERSONA-CYCLE-RECALL-OWN-MEMORY-BEFORE-PROPOSAL-20261127",
+          "ts": "2026-11-27T00:21:36Z",
+          "type": "task_reassigned",
+          "message_recovery_suffix": "Recovery reassigned owner from Claude after durable terminal_quota:claude; planner will redispatch normally."
+        },
+        "assessment": "Valid exception per corrected brief: other families have durable quota exhaustion or configured zero capacity. Preserve this case. The recorded codex reason is truncated at 120 characters; do not invent the missing suffix."
+      },
+      {
+        "sequence": 87886,
+        "committed_at": "2026-11-28T13:38:40Z",
+        "task_state_event_id": "task-state-cc991b57c46d9b56ed681fdd94c1735fa779be2c854df441ce7547d184ac799a",
+        "event_sha256": "cc991b57c46d9b56ed681fdd94c1735fa779be2c854df441ce7547d184ac799a",
+        "event": {
+          "agent": "Orchestrator",
+          "event_id": "supervisor-task-reassigned-555e4fa7fdb5f4f66869001da85ac2c8f6c462e12c734cbaf483e4ce684e689e",
+          "generation": 2,
+          "new_owner": "Codex",
+          "new_reviewer": "Codex2",
+          "old_generation": 1,
+          "old_owner": "Codex",
+          "old_reviewer": "Antigravity",
+          "review_independence_exception": {
+            "considered": [
+              {
+                "family": "antigravity",
+                "reason": "antigravity:terminal_quota:antigravity; antigravity2:terminal_quota:antigravity2"
+              },
+              {
+                "family": "claude",
+                "reason": "claude:terminal_quota:claude; claude2:cannot_take_task"
+              },
+              {
+                "family": "copilot",
+                "reason": "copilot:configured_zero_capacity"
+              },
+              {
+                "family": "piastra",
+                "reason": "piastra:configured_zero_capacity"
+              }
+            ],
+            "owner_family": "codex",
+            "reviewer_family": "codex"
+          },
+          "task_id": "BFF-PERSONA-LEDGER-SLIM-DIRECTORY-20261128",
+          "ts": "2026-11-28T13:38:40Z",
+          "type": "task_reassigned",
+          "message_recovery_suffix": "Recovery reassigned reviewer from Antigravity after durable terminal_quota:antigravity; planner will redispatch normally."
+        },
+        "assessment": "Defect: claude2:cannot_take_task is transient, so terminal quota in the other lanes cannot justify same-family review."
+      }
+    ]
+  },
+  "implementation": [
+    "Keep stable cross-family ordering and the configured owner/reviewer fallback graph unchanged.",
+    "At every same-family candidate in plan_task_assignment_pair, require every configured lane in every other known family to be durably unavailable. Healthy/busy, transient refusal, stale/unknown health and retryable limits never qualify. This remains enforced for pinned allowed_reviewers and readiness-skipping calls.",
+    "Configured zero capacity, no configured delivery endpoint, and a family with no configured lanes have no review capacity. Otherwise only terminal_quota or terminal_auth qualifies; agent names do not imply shared quota or identity.",
+    "Before canonical persistence, recheck a fresh lock-free runtime snapshot and reject same-family mutation when evidence is missing or no longer terminal. Reuse that snapshot for exception evidence; never acquire runtime_admission under task_state.",
+    "Persist the same bounded exception reasons in the assignment event and its message, ordinary recovery task next, and reviewer handoff. Reviewers can quote the recorded reasons."
+  ],
+  "acceptance_mapping": {
+    "AC1": "event_reconstruction contains both committed events, exception payloads and per-family reasons verbatim, with source event hashes.",
+    "AC2": "Pair-planner transient/terminal tests and reconcile_unavailable_assignments wait/retry and all-terminal persistence tests; healthy Claude2 recovery wins over Codex2.",
+    "AC3": "Real-lock persistence and all-terminal recovery assert every other family is represented with concrete reasons, no evidence_unavailable when snapshot loads; unreadable snapshot rejects mutation.",
+    "AC4": "All-terminal recovery asserts each exact bounded family=reason appears in task next, assignment event message and pending reviewer handoff.",
+    "AC5": "Existing cross-family owner fallback and reviewer-role recovery tests retained; full-suite outcome recorded under validation with any base failures explicitly distinguished.",
+    "AC6": "runtime_budget preserves the existing exception bound and adds no recurring writer/file/job.",
+    "AC7": "No tests deleted or weakened. Four documented fixture/assertion adjustments retain original coverage while enforcing healthy-other-family rejection and valid terminal exceptions; includes CI-return continuation and real-source shared-account tests."
+  },
+  "changed_existing_assertions": [
+    {
+      "test": "test_same_family_pair_only_when_every_other_family_unavailable",
+      "justification": "An unavailable endpoint lacking reason_kind=auth is not terminal. Add assertIsNone first, then assert the original same-family pair after authentic terminal evidence; correct the snapshot mock to the loader actually used."
+    },
+    {
+      "test": "test_real_lock_same_family_reassignment_records_concrete_reasons",
+      "justification": "Healthy Antigravity must forbid a same-family reassignment. Assert rejection, unchanged generation and no event; then save terminal_auth health and retain the original successful real-lock evidence assertions. Replace available:antigravity with the exact terminal reason and add message/bound assertions."
+    },
+    {
+      "test": "RecoveryContinuationTests (all existing continuation tests retained)",
+      "justification": "Use Codex/Claude2 instead of Codex/Codex2 as the synthetic pair and update the expected rejection actor accordingly. Recovery swaps remain independent across repeated losses. Every generation, source continuity, rejection, replay, forged pointer, workspace and no-authority-copy assertion is preserved; the same-family gate is neither mocked nor bypassed."
+    },
+    {
+      "test": "SharedQuotaConfigTests.test_real_schema_shared_account_and_independent_identity",
+      "justification": "Retain all account/provider/endpoint/logical-identity assertions. Replace the now-forbidden unconditional same-family assignment with two assertions using real source config: healthy other families reject the pinned pair, then terminal quota of each other configured lane permits the original Antigravity/Antigravity2 pair. This strengthens policy coverage while retaining the original shared-account identity proof."
+    }
+  ],
+  "validation": [
+    {
+      "command": "task_suite_tmp=$(mktemp -d /tmp/sup-reviewer-rehandoff-XXXXXX); TMPDIR=\"$task_suite_tmp\" timeout 240 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py --tb=short",
+      "exit_status": 0,
+      "result": "After merging current dev: 461 passed, 290 subtests passed in 78.65s. Foreground batch collected to terminal exit 0; no test exclusions or source changes.",
+      "terminal_output": "/tmp/sup-reviewer-rehandoff-suite.log"
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD && python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py",
+      "exit_status": 0,
+      "result": "Refreshed branch: all four Python files compile and task diff whitespace checks pass."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_status": 0,
+      "result": "Checkout-local .venv-pantheon provisioned and foreign-cwd imports verified."
+    },
+    {
+      "command": "TMPDIR=$(mktemp -d /tmp/sup-reviewer-suite-XXXXXX) timeout 180 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py --tb=short",
+      "exit_status": 0,
+      "result": "435 passed, 174 subtests passed in 72.22s. Entire suite, no tests excluded or weakened.",
+      "terminal_output": "/tmp/sup-reviewer-full-suite.log"
+    },
+    {
+      "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py; git diff --check",
+      "exit_status": 0,
+      "result": "Syntax and whitespace checks passed."
+    },
+    {
+      "command": "TMPDIR=$(mktemp -d /tmp/sup-return-fixed-XXXXXX) timeout 60 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py --tb=short",
+      "exit_status": 0,
+      "result": "26 passed, 116 subtests passed in 3.23s."
+    },
+    {
+      "command": "TMPDIR=$(mktemp -d /tmp/sup-return-suite-XXXXXX) timeout 240 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py --tb=short",
+      "exit_status": 0,
+      "result": "461 passed, 290 subtests passed in 73.61s. Full supervisor suite plus both CI-return files; no exclusion, skip or production guard changes.",
+      "terminal_output": "/tmp/sup-same-family-return-suite.log"
+    },
+    {
+      "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_shared_quota_config.py; git diff --check",
+      "exit_status": 0,
+      "result": "All four Python files compile; whitespace check passed."
+    }
+  ],
+  "runtime_budget": {
+    "new_runtime_writer_file_job": false,
+    "cadence": "Existing planning/recovery cycles; no new polling, job or emitter. New read-only checks only when evaluating or committing a same-family pair.",
+    "hosted_scale": "One bounded scan of the configured agent roster per same-family candidate; a fresh snapshot at canonical persistence. No hosted product activity.",
+    "exception_count_cap": "One entry per other known family (currently four).",
+    "reason_size_cap_characters": 120,
+    "growth_per_day": "No new standalone file/table/cache or recurring storage growth. Existing assignment events gain bounded reason prose (at most four 120-character reasons plus family names/delimiters), once per actual reassignment; no failed-attempt event is emitted.",
+    "cap_and_cleanup": "Existing TaskStore/outbox/activity lifecycle and retention; no new cleanup process. Temporary test fixtures use existing test cleanup; static task evidence is committed once.",
+    "configured_normal_recovery_limit": "4 reassignment actions per existing cycle; config poll_interval_seconds=30 (at most 2880 polls/day, 11520 normal-recovery actions/day as a configured upper envelope, not an expected load). Lost-lease recovery retains its existing cadence and admission.",
+    "incremental_prose_bound": "The current four-family record contributes fewer than 600 ASCII characters of reason prose per message destination (task next, assignment event, reviewer handoff). For N actual assignments/day, at most 1800*N additional message characters across these three destinations; zero new event/file/job count. Existing TaskStore commits/projections/retention remain the storage owners."
+  },
+  "residual_findings": [
+    {
+      "finding": "The 11/27 codex-family reason is truncated after codex1_3:configured at the existing 120-character bound; not every lane reason is readable.",
+      "disposition": "Keep the bound per AC6. Coordinator owns attachment to RC4 WP4.3; explicitly retain in handoff. No register edit in this task."
+    }
+  ],
+  "nonpassing_diagnostic_runs": [
+    "Initial focused run before adapting old policy assertions: 2 failed, 42 passed, 13 subtests passed; failures expected the newly forbidden transient/healthy same-family pairs. Both tests strengthened and retained.",
+    "Next focused run: 1 failed, 47 passed, 21 subtests passed; new fixture needed a version-2 runtime state before saving. Corrected fixture to runtime_state.default_state().",
+    "First full run using shared worker TMPDIR overlapped a baseline diagnostic: 5 failed, 431 passed, 173 subtests passed. Missing temporary files and cleanup killed the overlapping baseline process (exit 137). Not counted as passed.",
+    "A separate baseline recent-unmerged-worktree test also failed under shared worker TMPDIR (exit 1). No repository policy test changed. Single-suite rerun with a fresh isolated TMPDIR passed all 435 tests and 174 subtests; no test exclusion or product fix was needed."
+  ],
+  "test_environment_note": "Use a fresh TMPDIR for the full suite and do not overlap another suite using the same temporary root; cleanup tests can remove or kill fixtures/processes from the overlapping run. Final complete run was isolated and passed.",
+  "ci_source_owned_return": {
+    "pr": 8052,
+    "returned_head": "6898c5f46c0a2ba0179f8ca872ba9a656d4d6993",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46187632711",
+    "shard_5": "Seven RecoveryContinuationTests failures: the same-family fixture now fails closed at persist_task_reassignment without a runtime snapshot.",
+    "shard_8": "SharedQuotaConfigTests.test_real_schema_shared_account_and_independent_identity expected a same-family pair with other-family capacity unknown/healthy.",
+    "reproduction": "Fresh-TMPDIR focused run: exit 1, 8 failed, 18 passed, 97 subtests passed. Both failures caused by this task policy change; repaired in this source PR without changing production admission.",
+    "log_collection": "Completed job logs fetched through GitHub actions/jobs/<id>/logs (141111710883 and 141111710999); gh run view --log could not collect while the aggregate run was still in progress."
+  }
+}
