@@ -364,7 +364,10 @@ class DailyBarsReader:
                     path = self.bars_dir / entry["path"]
                     if os.path.getsize(path) != int(entry["bytes"]):
                         raise DailyBarsCorrupt(f"daily bars file {entry['path']} has a different size than its manifest")
-                    table = pq.read_table(path, columns=["symbol", "source_id", "lineage_ref", "trading_status"])
+                    # The manifest names one file; dataset discovery and its
+                    # pandas import are unnecessary for this evidence-only read.
+                    table = pq.ParquetFile(path).read(
+                        columns=["symbol", "source_id", "lineage_ref", "trading_status"], use_threads=False)
                     out.extend(r for r in table.to_pylist() if r["trading_status"] == "not_traded")
                 return out
             except FileNotFoundError:

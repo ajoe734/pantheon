@@ -122,3 +122,23 @@ def test_fixture_ohlcv_is_parsed_from_recorded_official_rows():
         for bar in payload["bars"]:
             assert [bar[k] for k in ("open", "high", "low", "close", "volume", "traded_value")] == official[
                 symbol, bar["event_time"][:10]]
+
+
+@pytest.mark.parametrize('delisted,suspended,missing', [
+    (True, True, ()), (False, True, ('includes_delisted',)),
+    (True, False, ('includes_suspended',)),
+    (False, False, ('includes_delisted', 'includes_suspended')),
+    (1, 'true', ('includes_delisted', 'includes_suspended')),
+    (None, True, ('includes_delisted',)),
+])
+def test_shared_coverage_predicate_preserves_the_pool_snapshot_rule(delisted, suspended, missing):
+    from services.registry.candidate_pool import (
+        build_candidate_pool_snapshot, market_survivorship_attested, missing_survivorship_attestations,
+    )
+    market = recorded_market()
+    market.update(includes_delisted=delisted, includes_suspended=suspended)
+    assert missing_survivorship_attestations(market) == missing
+    assert market_survivorship_attested(market) is (not missing)
+    artifact = screen_artifact()
+    snapshot = build_candidate_pool_snapshot(artifact, market, '2026-10-22')
+    assert snapshot['survivorship_limited'] is bool(missing)

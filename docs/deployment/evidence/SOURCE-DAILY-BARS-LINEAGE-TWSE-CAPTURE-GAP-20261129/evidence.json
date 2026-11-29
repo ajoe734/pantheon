@@ -1,0 +1,186 @@
+{
+ "task_id": "SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129",
+ "owner": "Claude2",
+ "reviewer": "Codex",
+ "register_class": "RC2",
+ "status": "source_ready_for_review_hosted_repair_held",
+ "hosted_read_only_reproduction": {
+  "date": "2026-11-29",
+  "method": "ssh to the dev host; read-only docker run of the source-ingest image (network none, 1 CPU, 1 GB, volume mounted ro); no hosted write",
+  "stored_sessions": 486,
+  "run_file_partitions": 498,
+  "sessions_without_twse_capture_2024-11-27_to_2025-03-19": 72,
+  "lineage_2024-11-27": "15 runs, all collector-tw-tpex-price-history / dailyQuotes (ingest-02805e697e39 and 14 more), 1,024,633 B",
+  "daily_bars_2024-11-27": {
+   "rows": 3820,
+   "source_ids": {
+    "collector-tw-tpex-price-history": 3820
+   },
+   "generation": 16
+  },
+  "daily_bars_2025-03-19": {
+   "rows": 4768,
+   "source_ids": {
+    "collector-tw-tpex-price-history": 4768
+   },
+   "generation": 6
+  },
+  "daily_bars_2025-03-20": {
+   "rows": 5577,
+   "twse_rows": 619,
+   "runs": [
+    "ingest-bd22840c9cb2 (528)",
+    "ingest-c2b7946335c4 (91)"
+   ],
+   "run_file_twse_symbols": 1275
+  },
+  "run_files_2024-11-27": {
+   "twse_rows": 1252,
+   "tpex_rows": 4220,
+   "twse_collector": "collector-tw-twse-price-history",
+   "upstream_endpoint": "MI_INDEX",
+   "bundle_sha12": "21644bdbab8a",
+   "example_file": "normalized/tw_price_daily/date=2024-11-27/ingest-13435748bbba.jsonl",
+   "example_row": "TWSE MI_INDEX 2241 艾姆勒 (2024-11-27): close=30.6, volume_shares=542252"
+  },
+  "extract_rows_on_twse_run_file_rows": {
+   "records": 1252,
+   "rows": 1252,
+   "rejected": {}
+  },
+  "sampled_sessions_every_6th_2024-11-27_to_2025-03-24": "stored TPEx only for all 12 sampled pre-2025-03-20 sessions; run files hold 1,252 to 1,275 distinct TWSE symbols each"
+ },
+ "cause": "The TWSE run files of these sessions were written 2026-11-15, before the daily bars dual write; the stored day was created by the live TPEx re-collection (2026-11-18 to 11-20). Nothing carried the TWSE rows afterwards: write_day merges by key only for incoming rows, backfill_daily_bars.py was not applied to these days, and the completion only fills null volume and traded_value. The lineage lacks the capture because the stored day holds no TWSE bar, not because a capture entry was dropped.",
+ "early_twelve_sessions": {
+  "sessions": "2024-11-11 to 2024-11-26",
+  "retention_bound": false,
+  "reason": "daily bars retention is 2555 days and the sweeper reported blocked (pins_unresolved) with 0 deleted on 2026-11-27; the days were never written. Run files hold 1,248 to 1,259 TWSE and 4,309 to 4,929 TPEx rows per session. Included in the repair (created days)."
+ },
+ "repair": {
+  "code": [
+   "DailyBarsStore.repair_venue_captures",
+   "DailyBarsStore.lineage_venues",
+   "DailyBarsCompleter._repair_captures"
+  ],
+  "switch": "flag file daily_bars_capture_repair.on next to daily_bars_completion_state.json (hosted /data/source-ingest/market_data_store/daily_bars_capture_repair.on) or SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on; SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=off or removing the flag file switches it off; default off; run(capture_repair=True) in tests",
+  "rules": [
+   "every stored or run-file day is compared per venue (TWSE, TPEx) key by key with the retained venue pages, whether or not its lineage already records the venue (review R2 B1)",
+   "stored keys are read from every manifest file of the day (price and status_only); run keys are the extract_rows-accepted rows of the venue pages, merged across files, conflicting copies refused",
+   "only keys the day does not hold are added",
+   "a stored row is never changed (values, source_id, lineage_ref, content_hash)",
+   "capture recorded under run capture-repair-<date> with the facts write_day records for the same rows (row_source_id kept)",
+   "a venue that is not recorded and has no bars to add stays unrecorded (reported as the reason)",
+   "a never stored day is created",
+   "rerun and lost state file write nothing",
+   "a capture counts as recorded only when a row of the committed manifest generation refers to its run (and carries its row_source_id); lineage written ahead of an interrupted manifest swap does not count",
+   "the repair pass indexes at most the caller's max_partitions",
+   "each finished day keeps its per-venue comparison (run_keys, already_stored, added, differs_from_stored, recorded_before), stored_keys_before/after, reasons for staying partial and notes in daily_bars_completion_state.json captures; the report lists capture_partial_days with reasons and capture_partial_total"
+  ],
+  "manifests_changed": "the 72 stored sessions 2024-11-27 to 2025-03-19 (TWSE rows added), every stored session whose recorded capture is partial against its run files (e.g. 2025-03-20 TWSE, 2024-11-27 TPEx; missing keys added), and 12 new manifests 2024-11-11 to 2024-11-26; each changed day gets a new generation and digest; a day whose stored keys already cover its run keys is not rewritten",
+  "price_and_volume_values_changed": 0
+ },
+ "measurement_scratch_copy": {
+  "method": "read-only mount of the hosted volume, copy of two days into a tmpfs, repair run there with the changed code, network none, 1 CPU",
+  "2024-11-27": {
+   "rows_added": 1252,
+   "parquet_bytes_before": 265039,
+   "parquet_bytes_after": 368631,
+   "lineage_bytes_before": 1024633,
+   "lineage_bytes_after": 1024911,
+   "verify_day": true
+  },
+  "2024-11-11": {
+   "created_day": true,
+   "rows": 6177,
+   "parquet_bytes": 445954,
+   "lineage_bytes": 495,
+   "verify_day": true
+  },
+  "seconds_two_days": 9.73,
+  "peak_rss_mib": 123.6,
+  "state_bytes_two_days": 15515,
+  "extrapolation_84_days": {
+   "parquet_bytes": "about 13 MB (72 x 103.6 KB + 12 x 446 KB)",
+   "lineage_bytes": "about 26 KB",
+   "state_bytes": "about 20 KB",
+   "seconds": "about 7 minutes of repair work in bounded calls of at most 20 s"
+  },
+  "growth_per_day_after_repair": 0
+ },
+ "tests": {
+  "commands": [
+   "python -m pytest services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_store.py -q",
+   "python scripts/check_storage_manifest.py",
+   "python -m pytest scripts/test_check_storage_manifest.py -q"
+  ],
+  "new_tests": [
+   "repair of a session whose run file holds a venue capture the lineage lacks",
+   "complete session untouched (manifest and lineage bytes equal)",
+   "rerun and lost state file idempotent",
+   "stored value never replaced",
+   "capture without bars to add not recorded",
+   "never stored day created",
+   "per-file resume across bounded calls",
+   "off unless asked",
+   "store-level repair_venue_captures keeps every stored row and is idempotent"
+  ],
+  "fail_on_origin_dev": "the repair methods and the capture_repair parameter do not exist on origin/dev, so each new test errors there"
+ },
+ "hosted_proof_pending": {
+  "gate": "operator: repair runs only after the 2026-11-30 full-day acceptance",
+  "steps": [
+   "activate (operator, after the 2026-11-30 full-day acceptance): docker compose exec source-ingest touch /data/source-ingest/market_data_store/daily_bars_capture_repair.on (no compose or env change; the pass runs inside the next completion calls after a daily bars batch)",
+   "watch /data/source-ingest/market_data_store/daily_bars_completion_state.json last_run capture_repaired_days, capture_partial_total and the report capture_pending_days to 0",
+   "switch off when capture_pending_days is 0 (or at any time to stop): docker compose exec source-ingest rm /data/source-ingest/market_data_store/daily_bars_capture_repair.on; finished days stay final in the state file, the stage file of an unfinished day resumes if switched on again",
+   "read-only: per day and per venue, state captures[<date>].per_venue run_keys vs already_stored+added, stored_keys_before/after; list every day with reasons",
+   "read-only: lineage records TWSE and TPEx for every stored session, with counts and first and last dates",
+   "survivorship attestation capture_sessions 498 for both venues"
+  ]
+ },
+ "residuals_for_market_data_owner": [
+  "Resolved by review R2: the partial recorded captures (2024-11-27 TPEx 3,820 stored of 4,219 extractable; 2025-03-20 TWSE 619 of 1,275) are now completed by the repair; the per-day per-venue stored-vs-run comparison and the reasons for any remaining partial day come from the hosted state file after the repair (pending, operator hold).",
+  "Hosted lineage days are already 0.5 to 1.5 MB (per-row row_source_id captures), above the 600,000 B alarm; the repair records the same row_source_id facts write_day would for the added rows (one per distinct source_id), so it does not change that shape."
+ ],
+ "review_r1_fixes": {
+  "rejected_head": "dd4651ac852914fd8f1f8505e2cdc80f63a6d298",
+  "p1_crash_recovery": "DailyBarsStore.lineage_venues binds each lineage capture to the committed manifest: its run must be the lineage_ref of a committed row and, when the capture names row_source_id, that row must carry it; no manifest means no venue. Used by the completion pass and by repair_venue_captures under the lock.",
+  "p1_consumer": "repair_venue_captures records DailyBarsStore._captures_of(added) (the write_day shape with row_source_id); _compact_captures removed. candidate_pool_market_feed._read_captures_from_daily_bars joins repaired not_traded rows to their venue.",
+  "p2_bounds": "run(max_partitions=...) is passed to _repair_captures; MAX_PARTITIONS is no longer read there.",
+  "lineage_bytes_note": "the +278 B scratch measurement was taken with the compact capture; with row_source_id kept the facts equal what write_day records: one per distinct source_id of the added rows (hosted stored rows carry the collector id as source_id, so one per venue), upper bound one per added row. Not re-measured on hosted in this round.",
+  "new_tests": [
+   "interrupted repair of a stored day at after_lineage and before_manifest_rename is retried, not taken as complete",
+   "interrupted creation of a never stored day at after_lineage and before_manifest_rename is retried",
+   "repaired day reads the same captures, refs and not traded sets as an ordinary write for TWSE and TPEx",
+   "a repaired TWSE not_traded row is read by _read_captures_from_daily_bars",
+   "the repair respects the caller's max_partitions (0 indexes nothing and creates nothing)"
+  ],
+  "fail_on_rejected_head": "8 failed, 25 passed on dd4651ac8 production code with the new tests; 33 passed after",
+  "verified": [
+   "pytest test_daily_bars_completion.py test_daily_bars_store.py: 64 passed",
+   "pytest test_candidate_pool_market_feed.py: 19 passed",
+   "python3 scripts/check_storage_manifest.py: ok"
+  ]
+ },
+ "review_r2_fixes": {
+  "rejected_head": "8cf440a33633d9988398a9d20f33d51e25904271",
+  "b1_partial_recorded_venue": "_repair_captures no longer declares a day complete because both venues have a capture, and repair_venue_captures no longer drops rows of a recorded venue: every day is staged for both venues and every run key the day does not hold is added (existing rows kept, conflicting run copies refused). Reviewer reproduction (stored 2330, 6488; TWSE run file also 1101; both captures recorded) now adds 1101 and reports the day repaired.",
+  "comparison_evidence": "state captures[<date>] keeps per_venue {recorded_before, run_keys, already_stored, added, differs_from_stored}, stored_keys_before/after, reasons (venue with no capture; conflicting duplicates) and notes (stored key whose run copy differs, kept; extract_rows rejections); report capture_partial_days and capture_partial_total",
+  "state_migration": "captures_scheme 2: entries written by the R1 pass (which never compared a recorded venue) are dropped on load and compared again; capture stage schema v2",
+  "n1_activation": "the source-ingest compose environment block is explicit, so SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR is not passed through and no compose/deploy contract change is made here; the hosted switch is the flag file daily_bars_capture_repair.on in the market data storage root (on the mounted data volume), created and removed by the operator with docker compose exec; env =off still forces it off where the env is set",
+  "new_tests": [
+   "a session holding every run key of both captures (price and status_only) is untouched and reported complete with its comparison",
+   "a recorded but partial TWSE capture and a recorded but partial TPEx capture get their missing key; rerun and lost state write nothing",
+   "conflicting run copies are refused and the day is reported partial with the reason",
+   "a stored key whose run copy differs is kept and noted",
+   "flag-file switch on/off and env off wins",
+   "an R1-scheme state entry is compared again"
+  ],
+  "revised_test": "test_a_session_that_already_holds_both_captures_is_untouched (it treated a partial recorded venue as untouched) is replaced by the complete-session test and the partial recorded venue test",
+  "fail_on_rejected_head": "7 failed, 63 passed with 8cf440a33 production code and the new tests; 70 passed after",
+  "verified": [
+   "pytest test_daily_bars_completion.py test_daily_bars_store.py test_candidate_pool_market_feed.py scripts/test_check_storage_manifest.py: 100 passed, 1 warning",
+   "python3 scripts/check_storage_manifest.py: ok",
+   "git diff --check: clean"
+  ]
+ }
+}

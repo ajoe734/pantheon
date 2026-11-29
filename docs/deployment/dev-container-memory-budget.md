@@ -24,7 +24,7 @@ A peak recorded at the limit (limit reached many times) is a lower bound only; t
 - `hindsight` 10g: peak 5784 MiB; 1.5x is 8676 MiB, 10g gives 1.77x (the incident floor was 8g).
 - `search-svc` 13g: kept above the earlier 11.5 GiB peak so a leak restarts search-svc only (1.5x of the current 4578 MiB peak would be lower, 13g is not reduced).
 - `loop-run-projector-scheduler`: keeps its pre-existing 16g limit (`LIFECYCLE_PROJECTOR_MEMORY_LIMIT`).
-- `research-orchestrator-svc` 384m (steady peak 99): raised from 256m by DISCOVERY-GOVERNED-MARKET-DATASET-20261125 because template search builds the governed market boundary in this service (measured on a 1,950 symbol x 483 day store: about +50 MiB pyarrow import, +75 MiB boundary, +45 MiB for a 60 symbol dataset, 237 MiB peak for the process alone); 99 MiB steady + that exceeds 256m.
+- `research-orchestrator-svc` 1024m: TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129 supersedes the old 384m sizing. The fresh service process loaded the governed boundary from a scratch 1,950-symbol x 485-session store through `_template_search_context`, then ran one real 60-symbol x 485-session numerical backtest (KMID, Taiwan fill costs). Post-load RSS 230.00 MiB; measured peak RSS 474.61 MiB. These are process measurements, not hosted cgroup peaks. The coordinator recorded hosted post-load RSS 330.66 MiB; projecting the measured increment onto it gives 575.27 MiB. The cap rounds max(1.5 x measured peak, (projected peak + existing 246 MiB guard increment) / 0.9) up to a 256 MiB boundary. This adds 640 MiB against about 15.5 GB hosted headroom (about 14,781 MiB, conservatively using decimal GB). Synthetic codes and attestation exist only in the scratch cost measurement; they grant no source coverage or admission. Full gate multi-window/control replay and retained caches are outside this single numerical evaluation; hosted acceptance must still check cgroup `memory.peak` after on-demand reconcile. Evidence: `evidence/TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json`. The 5200 symbol-day cost guard remains, so this cap alone does not enable whole-market searches.
 - `registry` 768m (steady peak 129): raised from 256m by REGISTRY-MEMORY-LIMIT-PEAK-SIZED-20261125. Eight concurrent `strategy_summary_page` reads (page_size 200, owner hide) peak at 294 MiB process RSS at hosted row count (9148 strategy_spec + 4000 other rows), so 1.5x is 441 MiB; 768m (2.6x) also holds one unpaged full-catalog `GET /api/registry/strategy-specs` (667 MiB, pool autonomy) while that read is fixed by its owner. Evidence: `evidence/REGISTRY-MEMORY-LIMIT-PEAK-SIZED-20261125/evidence.json`; `scripts/test_compose_memory_limits.py` fails if the limit drops below 1.5x the recorded peak.
 - `persona` 512m (peak 230) and `postmortems` 512m (peak 280) are not exceptions: they follow the 1.5x rule and were raised from 256m and 384m.
 
@@ -60,7 +60,7 @@ A peak recorded at the limit (limit reached many times) is a lower bound only; t
 | training-session-preview-worker | 32 | 256 | 256m | `DEV_MEM_LIMIT_TRAINING_SESSION_PREVIEW_WORKER` | 8.0x |
 | policy-learning-svc | 85 | 256 | 256m | `DEV_MEM_LIMIT_POLICY_LEARNING_SVC` | 3.0x |
 | policy-learning-shadow-eval-scheduler | 49 | 256 | 256m | `DEV_MEM_LIMIT_POLICY_LEARNING_SHADOW_EVAL_SCHEDULER` | 5.2x |
-| research-orchestrator-svc | 99 | 384 | 384m | `DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC` | 3.9x |
+| research-orchestrator-svc | 474.61 (local process; hosted cgroup pending) | 384 | 1024m | `DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC` | 2.2x |
 | runtime-manager | 85 | 256 | 256m | `DEV_MEM_LIMIT_RUNTIME_MANAGER` | 3.0x |
 | governance | 87 | 256 | 256m | `DEV_MEM_LIMIT_GOVERNANCE` | 2.9x |
 | agora-interaction-worker | 80 | 256 | 256m | `DEV_MEM_LIMIT_AGORA_INTERACTION_WORKER` | 3.2x |
@@ -93,8 +93,8 @@ A peak recorded at the limit (limit reached many times) is a lower bound only; t
 
 ## Overcommit vs the 32 GiB host
 
-- Sum of all limits: 85120 MiB (83.1 GiB) = 2.65x host RAM. Deliberately overcommitted: limits are ceilings, not reservations.
-- Sum of recorded peaks: 24740 MiB (24.2 GiB), of which search-svc is 4578 MiB.
+- Sum of all limits: 85760 MiB (83.8 GiB) = 2.67x host RAM. Deliberately overcommitted: limits are ceilings, not reservations.
+- Sum of recorded cgroup peaks (historical 2026-11-17; the local Research process peak above is not a replacement cgroup sample): 24740 MiB (24.2 GiB), of which search-svc is 4578 MiB.
 - Limits that mostly bound reclaimable page cache rather than process memory: postgres (8g; anon 22 MiB), paper-fleet-reconciler (file 382 of 640 MiB), hindsight and search-svc (large cached data). A page cache ceiling is reclaimed under pressure and does not OOM-kill, but a ceiling that is too low causes IO thrash, which is what happened to postgres.
 - Limits that bound process memory: openclaw-gateway-adapter (3g, six concurrent node pairs), operator-bff, source-ingest, telemetry, loop-run-projector-scheduler (16g).
 - The ceilings cannot all be reached at once at the recorded load; only runaway services or the adapter under many concurrent CLI calls approach theirs.

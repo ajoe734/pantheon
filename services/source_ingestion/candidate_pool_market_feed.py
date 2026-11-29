@@ -247,18 +247,21 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str]) -> dict[
                 return (venue in _ALL_MARKET_UPSTREAM and ALL_MARKET_BUNDLES.get(venue) == f"bundle://{cap.get('collector_source_id')}"
                         and str(cap.get("upstream_endpoint") or "") == _ALL_MARKET_UPSTREAM[venue])
 
+            # Index the row-to-capture join once. Scanning every capture for every
+            # no-close row made a whole-window attestation quadratic per day.
+            row_venues: dict[tuple[str, str], set[str]] = {}
             for run_id in sorted(runs):
                 for cap in runs[run_id].get("captures", ()):
                     if not valid(cap):
                         continue
+                    row_venues.setdefault((run_id, cap.get("row_source_id")), set()).add(cap["venue"])
                     held = captures.setdefault((session, cap["venue"]), {"ref": (
                         f"bundle://{cap['collector_source_id']}/{DAILY_BAR_DATASET}/{session}@{cap['upstream_endpoint']}"
                         f"#{str(cap.get('bundle_sha12') or '')[:12]}")})
                     if cap.get("status_known"):
                         held.setdefault("non_traded", set())
             for row in reader.read_not_traded(session):
-                venues = {cap["venue"] for cap in (runs.get(row["lineage_ref"]) or {}).get("captures", ())
-                          if valid(cap) and cap.get("row_source_id") == row["source_id"]}
+                venues = row_venues.get((row["lineage_ref"], row["source_id"]), set())
                 if len(venues) == 1:  # a row that cannot be tied to one venue's capture is not counted
                     venue = next(iter(venues))
                     captures.setdefault((session, venue), {"ref": ""}).setdefault("non_traded", set()).add(
