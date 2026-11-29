@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "source_base": "f0da1946e",
-  "source_state": "functional evidence ready for independent review; not merged, deployed or accepted",
+  "source_state": "blocked on recurring required-check human-inbox timing failure outside the artifact contract; functional evidence preserved; not merged, deployed or accepted",
   "hosted_state": "pending operator acceptance after deployment; no VM/SSH or hosted mutation performed",
   "owned_layer": ["BFF scoped GET owner-source and DTO snapshot reuse", "shared league/rolling/quarterly read projections", "page-only league enrichment", "JSON DTO response encoding", "functional profiling, budget and incident records"],
   "unchanged_layers": ["Persona provisioning/coordinator functions", "capital command and eligibility authority", "execute-plans frontend", "uvicorn process model and worker count", "deployment workflows and acceptance gates"],
@@ -243,6 +243,7 @@
     "crawl": "First Root after deployment has no failed read for /management/control-room, /management/cockpit or /management/trading-pulse; attach verdict and exact release identities to RC1 WP1.2 instance."
   },
   "residual_findings": [
+    {"finding": "Required shard 10 fails the unchanged human-inbox deadline-get_catalogue elapsed assertion on two successive PR heads: 0.9107 s and 0.9271 s against 0.88 s. Both runs passed the other 68 files. Human-inbox is outside cockpit reuse opt-in; the consultation client, inbox contributor, route offloader and test have no diff from current dev.", "owner": "RC1 required-check timing class / remediation mechanisms coordinator f4c32790 (Human/Ops routing); historical class task TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC-20261119 is archived done, owned by Claude2", "disposition": "Existing register instance updated, not a new symptom task. Canonical blocker requests class-owner repair or explicit artifact-contract expansion for services/control-plane/bff/tests/test_meetings_human_inbox.py. Do not resume solely for another head refresh. Preserve timeout naming, partial-result retention, privacy and independently bounded collection; no existing test modified or weakened. Fresh exact-head review remains required after any repair."},
     {"finding": "execute-plans cockpit asks league rankings limit=200 for a short visible list; fixture body remains 575,402 B after CPU repair. Profile confirms encoding is material.", "owner": "execute-plans cockpit owner via RC1/RC3 coordinator", "disposition": "Recorded in RC3 WP3.4 register instance; frontend modification outside artifact contract; no separate task opened here."},
     {"finding": "Six existing PM12/capital ranking contract failures reproduce on unchanged source base: eligibility assertions, snapshot lineage matching and binding-weight snapshot visibility.", "node_ids": ["services/control-plane/bff/tests/test_ppl_alloc_012_ranking_projection.py::test_ppl_alloc_009_governed_paper_chain_applies_without_two_man", "services/control-plane/bff/tests/test_ppl_alloc_012_ranking_projection.py::test_ranking_tuple_and_snapshot_round_trip_into_rebalance_proposal", "services/control-plane/bff/tests/test_ppl_alloc_012_ranking_projection.py::test_durable_lineage_integrity_fails_closed_after_same_id_store_tamper", "services/control-plane/bff/tests/test_ppl_alloc_012_ranking_projection.py::test_binding_weight_mutation_changes_snapshot_and_quarterly_surfaces_converge", "services/control-plane/bff/tests/test_ppl_alloc_012_ranking_projection.py::test_runtime_binding_mode_is_actual_stage_not_binding_ceiling", "services/control-plane/bff/tests/test_ppl_alloc_012_ranking_projection.py::test_paper_ledger_without_persona_binding_remains_ranking_eligible"], "owner": "RC3 WP3.4 / PM12 coordinator", "disposition": "Recorded in problem register and handoff; preserves all tests and capital/eligibility semantics. Not reported as passed."}
   ],
@@ -333,6 +334,21 @@
     "ci_retry": "Specific-job rerun request returned HTTP 403 because the enclosing old run was still running; not counted as passed. Publishing this refreshed head starts new CI. No runs cancelled.",
     "hosted_state": "Still pending post-deploy operator acceptance; no merged, deployed or accepted claim.",
     "profile_artifact": {"path": "/tmp/cockpit-profile-ci-refresh.json", "bytes": 1604710, "sha256": "ce484ea30ac83a97ece2f7e0d0eb3f3111d5e6581c918b8a4f4ffe432d2adfcf"}
+  },
+  "ci_recurrence_20261129": {
+    "head": "e287f0f2793ba192f60cd29d9fe6885b1b6a7a8a",
+    "base": "ae9c1350338e3175873d3e0b15b13823cea34154",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46213957328",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46213957328/job/141194786130",
+    "node": "services/control-plane/bff/tests/test_meetings_human_inbox.py::test_each_timeout_names_read_and_retains_successful_items[deadline-get_catalogue]",
+    "failure": "assert 0.927111487000019 < 0.88; file: 1 failed, 37 passed; shard: 68 files passed, 1 failed; Service suites aggregator failed. Failed job terminal logs retrieved via GitHub job-log API while enclosing run still in progress; unfinished smoke/stage-0 jobs not counted as passed.",
+    "job_log": {"path": "/tmp/cockpit-ci-shard10-current.log", "bytes": 1424896, "sha256": "5372950000bc0b52678be8e1f7869964558b61a8e01c0eb46ca965bda9ffadeb"},
+    "scope_check": "No diff from origin/dev for meetings/client.py, tests/test_meetings_human_inbox.py, governance/human_inbox.py or personas/routes/common.py. Baseline archive client and test are byte-identical to task files. Human-inbox route is absent from _COCKPIT_READ_PATHS and has no new response/snapshot decorator. Timing sensitivity is consistent with existing RC1 class; precise CI scheduling cause not established by local passes.",
+    "validation": [
+      {"command": "timeout 60 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_meetings_human_inbox.py -q", "cwd": "task worktree", "exit_code": 0, "result": "38 passed, 3 warnings in 17.13 s; terminal output collected."},
+      {"command": "timeout 60 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_meetings_human_inbox.py -q", "cwd": "/tmp/pantheon-cockpit-profile-baseline-20261128 (existing archived f0da1946e source)", "exit_code": 0, "result": "38 passed, 3 warnings in 16.99 s; terminal output collected. Local-only result; does not repair or waive required CI."}
+    ],
+    "handoff": "Preserve source work and record genuine external CI blocker for Human/Ops RC1 coordinator f4c32790. The needed test path is absent from this task's canonical artifacts. Coordinator must attach repair to existing timing class or explicitly extend scope before implementation; no test relaxation, workflow bypass, new dependency or recurring writer added. Prior approval is invalid after source-owned return; new delivery needs Claude2 exact-head review. Hosted acceptance handoff remains pending deployment."
   },
   "register_refresh_20261129": {
     "reason": "Claude2 source review passed, but PR #8058 was returned for a current-dev conflict; refresh exact-head delivery for independent review.",
