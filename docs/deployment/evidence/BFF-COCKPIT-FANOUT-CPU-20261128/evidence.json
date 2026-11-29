@@ -301,6 +301,7 @@
         "result": "Passed."
       }
     ],
+    "integrated_validation": {"base": "87e4e5b1c5a89f8d96676184621e19daea02ad7c", "merge_commit": "915ee5927", "command": "COCKPIT_BASELINE_PAYLOADS=/tmp/cockpit-baseline-review.json timeout 180 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_cockpit_fanout_cpu.py -xq", "exit_code": 0, "result": "10 passed in 60.22 s after clean current-dev merge; terminal output collected; same-day nine-route archived-base payload comparison retained."} ,
     "same_day_raw_artifacts": {
       "cockpit-baseline-review.json": {
         "sha256": "2e6639d373748f9546208550900173f72562d3ed171b314bba71c37a367d1d3b",
