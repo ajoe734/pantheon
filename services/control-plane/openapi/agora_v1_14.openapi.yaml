@@ -41,7 +41,7 @@
           }
         },
         "x-business-owner": "consultation",
-        "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope."
+        "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope. Trader scope (AGORA-COMMITTEE-TRADER-MEETINGS-20261126): returns only deliberative meetings convened by the caller (convened_by kind agora_user, id = caller) plus MT-4 reviews whose subject is the caller, newest first by created_at, each with created_at, closed_at and persona display names (chair_display_name, participants[].display_name; the caller's private servant is labelled as the caller's servant). Persona gate panels and institutional persona meetings are served by GET /bff/management/meetings. An empty list carries reason no_trader_meetings."
       }
     },
     "/bff/agora/committee/sessions/{session_id}": {
@@ -100,7 +100,7 @@
           }
         },
         "x-business-owner": "consultation",
-        "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope."
+        "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope. Trader scope (AGORA-COMMITTEE-TRADER-MEETINGS-20261126): a session outside the caller's meetings answers the same non-enumerating 404 (reason meeting_not_found) as a missing one."
       }
     },
     "/bff/agora/committee/sessions/{session_id}/memos": {
@@ -159,7 +159,7 @@
           }
         },
         "x-business-owner": "consultation",
-        "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope."
+        "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope. Trader scope (AGORA-COMMITTEE-TRADER-MEETINGS-20261126): a session outside the caller's meetings answers the same non-enumerating 404 (reason meeting_not_found) before any memo read."
       }
     },
     "/bff/agora/committee/sessions/{session_id}/memos/{memo_id}/publish": {
@@ -227,7 +227,7 @@
           }
         },
         "x-business-owner": "consultation",
-        "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope."
+        "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope. Trader scope (AGORA-COMMITTEE-TRADER-MEETINGS-20261126): keeps its write-role authorization and also refuses, with the same non-enumerating 404, a session outside the caller's meetings."
       }
     },
     "/bff/agora/memory": {
@@ -401,10 +401,1230 @@
         "x-business-owner": "memory",
         "description": "Forwards to the existing owner. Authenticated read roles may request reads; operator/write roles are required for mutations. Memory preserves the verified caller credential and Governance authorizes retrieval/decisions. Consultation uses its already configured service credential after BFF role/tenant admission. Empty lists carry status=unavailable and a reason. Owner failures preserve unavailable/reason/fallback_used=false in the BFF error envelope. Only paper lesson candidates support quarantine; persona/institutional entry quarantine returns unavailable without a write."
       }
+    },
+    "/bff/agora/servant/paper-book": {
+      "get": {
+        "tags": [
+          "agora-servant"
+        ],
+        "summary": "Get caller servant paper book",
+        "operationId": "get_agora_servant_paper_book_bff_agora_servant_paper_book_get",
+        "responses": {
+          "200": {
+            "description": "Caller's provisioned paper capital pool and paper RuntimeBinding with operator starting capital source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServantPaperBookEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "404": {
+            "description": "Trader servant paper book is not yet provisioned."
+          },
+          "409": {
+            "description": "Paper-only invariant conflict or owner readback failure."
+          }
+        },
+        "x-business-owner": "capital+runtime_manager",
+        "description": "PAPER-TRADER-BOOK-PROVISION-20261127: Reads the caller's single paper CapitalPool, active paper PersonaCapitalBinding, and active paper RuntimeBinding from the existing Capital and Runtime-Manager owners, including operator-configured starting capital and its source."
+      }
+    },
+    "/bff/agora/servant/paper-book/ensure": {
+      "post": {
+        "tags": [
+          "agora-servant"
+        ],
+        "summary": "Provision or verify caller servant paper book on first paper use",
+        "operationId": "ensure_agora_servant_paper_book_bff_agora_servant_paper_book_ensure_post",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServantPaperBookEnsureRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Idempotent paper book provisioning receipt with single paper capital pool, paper RuntimeBinding, and operator starting capital source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServantPaperBookEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "409": {
+            "description": "Non-paper stage rejected (canary/live forbidden) or owner provisioning conflict."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-business-owner": "capital+runtime_manager",
+        "description": "PAPER-TRADER-BOOK-PROVISION-20261127: On first paper use, ensures the caller's servant persona gets exactly one paper CapitalPool, one active paper PersonaCapitalBinding, and one active paper RuntimeBinding through the existing Capital and Runtime-Manager owners. Repeated calls are GET-first and idempotent. Rejects any canary or live stage before any owner write."
+      }
+    },
+    "/bff/agora/trading-room/decision-events/{decision_event_id}/shadow-comparison": {
+      "get": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "Owner-scoped shadow comparison",
+        "operationId": "get_shadow_comparison_bff_agora_trading_room_decision_events__decision_event_id__shadow_comparison_get",
+        "parameters": [
+          {
+            "name": "decision_event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Decision Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Four-party comparison (human_actual, private_servant, base_strategy, committee_variant), each with locked decision detail and settlement state. status ok|degraded for a decided event; status empty with comparison_state no_decision_recorded for the caller's own undecided event.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown decision or a decision the caller does not own; identical non-enumerating answer (reason decision_not_found). Operator roles are not widened here; the Management route keeps that audience."
+          },
+          "503": {
+            "description": "The composed Agora decision-lock owner is unavailable; no substitute is created (reason decision_lock_owner_unavailable)."
+          }
+        },
+        "x-business-owner": "agora-decision-lock+attribution",
+        "description": "Reads only. Uses the one composed Agora decision-lock owner (the same instance the Management shadow route and the Trading Room decision write use) and requires the lock to belong to the caller. Settlement is forwarded from the attribution owner keyed by the lock's human_decision_id; an unsettled decision answers comparison_state pending_settlement and an attribution outage answers unavailable, never fabricated values. AGORA-SHADOW-HANDOFF-TO-DECISION-LOCK-20261127: 送 Shadow writes an immutable AgoraDecisionLock with execution_observation_kind=declared_no_trade and arms.human_actual.execution_observation_kind=declared_no_trade (no shadow stage handoff queue is created), which services/evaluation settles across all four arms and serves here. IMITATION-TRADER-SHADOW-COMPARISON-20261127: also settles and returns the optional trader_imitation arm when present. Trader audience: no trader_identity block. Management GET /bff/management/attribution/shadow/{decision_id} keeps its contract and audience."
+      }
+    },
+    "/bff/agora/trading-room/imitation-comparison": {
+      "get": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "Owner-scoped trader imitation comparison",
+        "operationId": "get_trader_imitation_comparison_bff_agora_trading_room_imitation_comparison_get",
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Strategy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Owner-scoped comparison of how close the trader's behaviour candidate (trader_imitation) is to human_actual: action agreement rate, outcome gap, 1,000-resample bootstrap intervals (labelled luck / 可能是運氣 when containing 0), and differences. Returns comparison_state=not_enough_decisions when the trader has fewer than 30 decisions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerView"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The composed Agora decision-lock owner is unavailable; no substitute is created (reason decision_lock_owner_unavailable)."
+          }
+        },
+        "x-business-owner": "agora-decision-lock+policy-learning+attribution",
+        "description": "IMITATION-TRADER-SHADOW-COMPARISON-20261127: Reads only. Compares the caller's trained behaviour candidate (at most 3 kept per trader and strategy, trained only after training approval and at least 30 decisions) against human_actual across the caller's decision locks and shadow settlements. Agreement and outcome gap carry 1,000-resample bootstrap intervals and any interval containing 0 is labelled luck (可能是運氣)."
+      }
+    },
+    "/bff/agora/servant/sessions/{session_id}/messages": {
+      "post": {
+        "tags": [
+          "agora-servant"
+        ],
+        "summary": "Queue one servant turn (command bar and conversation share this route)",
+        "operationId": "post_servant_session_message_bff_agora_servant_sessions__session_id__messages_post",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServantMessageRequestV114"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Turn durably queued (AD-AG-05); the answer arrives on /stream."
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied or cross-user session."
+          },
+          "409": {
+            "description": "Session closed, full, or Idempotency-Key reused with a different message."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-business-owner": "agora+source-ingest",
+        "description": "AGORA-SERVANT-DATA-TOOLS-20261127 & AGORA-SERVANT-CLARIFY-20261127: agora-interaction-worker runs the turn with the fixed read-only tool set (market_bars, candidate_pool, candidate_ranking, broker_branch_flow, disclosures, news, my_decisions, my_journal, my_shadow, institutional_facts, propose_research), at most 4 tool rounds. Every number in the answer is a cited fact; numbers the model wrote are removed. When the trader's choice changes the data selected or the result, a turn may return at most one typed clarification card (WorkshopNextDecisionV114 shape) and at most two in a row before answering with stated assumptions. Trader choices are recorded as servant.clarification.answered session events, and style choices (horizon, universe, risk_tolerance) emit habit facts for AGORA-TRADER-HABIT-PROFILE-20261127. Uncovered requests list the missing data. No persona or meeting is called."
+      }
+    },
+    "/bff/agora/servant/sessions/{session_id}/stream": {
+      "get": {
+        "tags": [
+          "agora-servant"
+        ],
+        "summary": "Replayable servant session events",
+        "operationId": "stream_servant_session_bff_agora_servant_sessions__session_id__stream_get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/event-stream; servant.message.completed and servant.message.degraded carry ServantMessageCompletedEventData (citations, missing_data, tool_rounds, answer_mode, clarification, cards, stated_assumptions) and servant.clarification.answered carries ServantClarificationAnsweredEventData.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServantMessageCompletedEventData"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied or cross-user session."
+          }
+        },
+        "x-business-owner": "agora"
+      }
+    },
+    "/bff/agora/trading-intents/{intent_id}/handoffs": {
+      "post": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "Submit a governed handoff for a trader-confirmed intent (paper stage executes in the trader's paper book)",
+        "operationId": "submit_trading_intent_handoff_bff_agora_trading_intents__intent_id__handoffs_post",
+        "parameters": [
+          {
+            "name": "intent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Intent ETag or *"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Write idempotency key"
+          },
+          {
+            "name": "X-Request-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Request id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GovernedIntentHandoffV114"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Request-only handoff recorded (status queued). For requested_stage paper the record targets paper_execution and the paper execution lane writes its state back (accepted, rejected with a typed reason, filled, partially_filled). Agora routes no order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GovernedIntentHandoffReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "404": {
+            "description": "Intent not found for the caller."
+          },
+          "409": {
+            "description": "Stage/type/queue mismatch, intent not draft, or the paper request is not executable (paper_intent_not_confirmed, paper_order_missing, paper_action_not_executable, paper_short_not_supported, paper_symbol_missing, paper_symbol_mismatch, paper_quantity_invalid, paper_limit_price_invalid)."
+          },
+          "422": {
+            "description": "Validation Error (including the removed paper_validation_request handoff type and management_governance queue)."
+          }
+        },
+        "x-business-owner": "paper_execution",
+        "description": "AGORA-PAPER-INTENT-EXECUTION-20261127: stage table paper -> paper_execution_request/paper_execution (shadow writes a declared_no_trade decision lock instead of a handoff queue, AGORA-SHADOW-HANDOFF-TO-DECISION-LOCK-20261127), canary and live -> promotion_review_request/promotion_review. A paper request carries the confirmed order (symbol, side from action, quantity in shares, optional limit) and the decision lock reference; the paper-signal-producer consumer validates owner, paper binding, risk and idempotency and executes it in the trader's own paper book through DecisionSignalProducer, at most 50 per trader per Taipei day. Canary and live stay request-only behind promotion review. Schema: specs/agora/v15/governed_intent_handoff.schema.json."
+      }
+    },
+    "/bff/agora/trading-room/paper-book": {
+      "get": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "Owner-scoped readback of the trader's paper fills, positions, and intent progress",
+        "operationId": "get_trading_room_paper_book_bff_agora_trading_room_paper_book_get",
+        "parameters": [
+          {
+            "name": "intent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "decision_event_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handoff_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Caller's paper fills (labelled pantheon_paper_proxy and populating the linked decision lock's human_actual arm as a paper proxy), paper positions from binding telemetry and paper fills, and each intent's execution progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TradingRoomPaperBookReadbackEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "404": {
+            "description": "Caller has no paper book or queried another trader's book/intent (non-enumerating 404)."
+          }
+        },
+        "x-business-owner": "paper_execution+telemetry+agora-decision-lock",
+        "description": "AGORA-PAPER-BOOK-READBACK-20261127: Reads the authenticated trader's paper orders and fills from the paper broker read surface and runtime binding telemetry from the telemetry read surface. Every fill is labelled pantheon_paper_proxy (never a real fill: actual_fill_claimed=false, execution_verified=false, is_real_fill=false) and populates the linked decision lock's human_actual arm as a paper proxy. Another trader gets a non-enumerating 404."
+      }
+    },
+    "/bff/agora/trading-room/paper-book/intents/{intent_id}": {
+      "get": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "Owner-scoped readback of one intent's paper execution progress and pantheon_paper_proxy fills",
+        "operationId": "get_trading_room_paper_book_intent_bff_agora_trading_room_paper_book_intents__intent_id__get",
+        "parameters": [
+          {
+            "name": "intent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Single intent's paper execution progress, pantheon_paper_proxy fill(s), and caller's paper positions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TradingRoomPaperBookIntentReadbackEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "404": {
+            "description": "Intent not found or owned by another trader (non-enumerating 404)."
+          }
+        },
+        "x-business-owner": "paper_execution+telemetry+agora-decision-lock",
+        "description": "AGORA-PAPER-BOOK-READBACK-20261127: Owner-scoped readback for one intent's paper execution progress and pantheon_paper_proxy fills. Another trader gets 404."
+      }
+    },
+    "/bff/agora/workshops/{workshop_id}/completeness": {
+      "get": {
+        "tags": [
+          "agora-workshop"
+        ],
+        "summary": "Get latest workshop completeness snapshot with V10 twelve blocks and next decision",
+        "operationId": "get_workshop_completeness_bff_agora_workshops__workshop_id__completeness_get",
+        "parameters": [
+          {
+            "name": "workshop_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest workshop completeness snapshot enriched with twelve V10 strategy blocks (5 states, one-line note, source citations, branch vs generic naming), 7 readiness dimensions, and next high-value decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkshopCompletenessTwelveBlockEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Cross-user or cross-tenant workshop forbidden."
+          },
+          "404": {
+            "description": "Workshop not found."
+          }
+        },
+        "x-business-owner": "agora",
+        "description": "AGORA-WORKSHOP-TWELVE-BLOCK-COMPLETENESS-20261127: Returns the latest workshop completeness snapshot enriched with the 12 V10 blocks in V10 order, 5 V10 states (confirmed, inferred, missing, weak, conflict), one-line notes, source citations, backward-compatible 7 readiness dimensions, and the next high-value decision."
+      },
+      "post": {
+        "tags": [
+          "agora-workshop"
+        ],
+        "summary": "Persist workshop completeness snapshot and project twelve V10 strategy blocks",
+        "operationId": "create_workshop_completeness_bff_agora_workshops__workshop_id__completeness_post",
+        "parameters": [
+          {
+            "name": "workshop_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Persisted completeness snapshot with twelve V10 blocks, next decision, and readiness assessment.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkshopCompletenessTwelveBlockEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing Idempotency-Key."
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Cross-user or cross-tenant workshop forbidden."
+          },
+          "404": {
+            "description": "Workshop not found."
+          },
+          "409": {
+            "description": "ETag mismatch or Idempotency-Key conflict."
+          },
+          "428": {
+            "description": "Missing If-Match precondition."
+          }
+        },
+        "x-business-owner": "agora"
+      }
+    },
+    "/bff/agora/workshops/{workshop_id}/decisions": {
+      "post": {
+        "tags": [
+          "agora-workshop"
+        ],
+        "summary": "Record the trader decision for the next high-value workshop question",
+        "operationId": "post_workshop_decision_bff_agora_workshops__workshop_id__decisions_post",
+        "parameters": [
+          {
+            "name": "workshop_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkshopDecisionRequestV114"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Decision recorded as a workshop event for the next reconstruction.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkshopDecisionReceiptEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing Idempotency-Key."
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Cross-user or cross-tenant workshop forbidden."
+          },
+          "404": {
+            "description": "Workshop not found."
+          },
+          "409": {
+            "description": "ETag mismatch or duplicate Idempotency-Key."
+          },
+          "422": {
+            "description": "Invalid option selection."
+          },
+          "428": {
+            "description": "Missing If-Match header."
+          }
+        },
+        "x-business-owner": "agora",
+        "description": "AGORA-WORKSHOP-TWELVE-BLOCK-COMPLETENESS-20261127: Records the trader choice (or servant default) for the next high-value decision as a workshop event under existing write admission and idempotency so the next reconstruction folds it into the strategy map and advances the decision rail."
+      }
+    },
+    "/bff/agora/servant/habits": {
+      "get": {
+        "tags": [
+          "agora-servant-habits"
+        ],
+        "summary": "The caller's habit profile and the servant's private interpretations",
+        "operationId": "get_servant_habits_bff_agora_servant_habits_get",
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 120
+            }
+          },
+          {
+            "name": "trader_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "description": "Must equal the caller; any other trader reads as 404."
+          },
+          {
+            "name": "profile_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 80
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Owner-scoped habit facts (each with its sample size) and interpretations.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServantHabitsEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "404": {
+            "description": "Another trader's profile or interpretation reads as not found."
+          },
+          "503": {
+            "description": "Agora owner or servant private memory unavailable (fail closed; interpretations are never guessed)."
+          }
+        },
+        "x-business-owner": "agora"
+      },
+      "patch": {
+        "tags": [
+          "agora-servant-habits"
+        ],
+        "summary": "Correct the servant's reading of a habit",
+        "operationId": "patch_servant_habits_bff_agora_servant_habits_patch",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServantHabitCorrectionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The correction was stored as training_example evidence; the interpretation is superseded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServantHabitCorrectionEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "404": {
+            "description": "Another trader's profile or interpretation reads as not found."
+          },
+          "422": {
+            "description": "Unsupported action or missing statement or feature."
+          },
+          "503": {
+            "description": "Agora owner or servant private memory unavailable (fail closed; interpretations are never guessed)."
+          }
+        },
+        "x-business-owner": "agora"
+      }
+    },
+    "/bff/agora/servant/reports": {
+      "get": {
+        "tags": [
+          "agora-servant-reports"
+        ],
+        "summary": "List the caller's weekly and on-demand trader reports",
+        "operationId": "list_servant_trader_reports_bff_agora_servant_reports_get",
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 120
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "trader_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "description": "Must equal the caller; any other trader reads as 404."
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "description": "Must equal the caller; any other user reads as 404."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 26
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Owner-scoped list of weekly and on-demand trader reports.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServantTraderReportsListEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "404": {
+            "description": "Another trader's reports read as not found."
+          },
+          "503": {
+            "description": "Agora owner unavailable."
+          }
+        },
+        "x-business-owner": "agora"
+      },
+      "post": {
+        "tags": [
+          "agora-servant-reports"
+        ],
+        "summary": "Generate an on-demand or post-attribution weekly trader report (capped at 3 on-demand per day)",
+        "operationId": "create_servant_trader_report_bff_agora_servant_reports_post",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServantTraderReportCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Owner-scoped trader report with every number attributed to its owner, source, and as_of.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServantTraderReportEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "422": {
+            "description": "Payload validation or size cap failed."
+          },
+          "429": {
+            "description": "On-demand trader report daily cap (3/day) exceeded."
+          },
+          "503": {
+            "description": "Agora owner unavailable."
+          }
+        },
+        "x-business-owner": "agora"
+      }
+    },
+    "/bff/agora/servant/reports/{report_id}": {
+      "get": {
+        "tags": [
+          "agora-servant-reports"
+        ],
+        "summary": "Read a single weekly or on-demand trader report owned by the caller",
+        "operationId": "get_servant_trader_report_bff_agora_servant_reports__report_id__get",
+        "parameters": [
+          {
+            "name": "report_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "trader_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Owner-scoped trader report.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServantTraderReportEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Admission denied."
+          },
+          "403": {
+            "description": "Admission denied."
+          },
+          "404": {
+            "description": "Report not found or belongs to another trader."
+          },
+          "503": {
+            "description": "Agora owner unavailable."
+          }
+        },
+        "x-business-owner": "agora"
+      }
+    },
+    "/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/reject": {
+      "post": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "Reject a preview TradingRoomWorkspaceProposal and record the decision in changeLog",
+        "operationId": "reject_workspace_proposal_bff_agora_strategies__strategy_id__trading_room_proposals__proposal_id__reject_post",
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "proposal_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Proposal rejected and recorded in changeLog; workspace unchanged."
+          },
+          "404": {
+            "description": "Proposal not found."
+          },
+          "409": {
+            "description": "Proposal is not in preview state."
+          }
+        },
+        "x-business-owner": "agora"
+      }
+    },
+    "/bff/agora/trading-room/widget-revision-proposals/{proposal_id}/reject": {
+      "post": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "Reject a preview WidgetRevisionProposal and record the decision in changeLog",
+        "operationId": "reject_widget_revision_proposal_bff_agora_trading_room_widget_revision_proposals__proposal_id__reject_post",
+        "parameters": [
+          {
+            "name": "proposal_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Widget revision proposal rejected and recorded in changeLog; workspace unchanged."
+          },
+          "404": {
+            "description": "Proposal not found."
+          },
+          "409": {
+            "description": "Proposal is not in preview state."
+          }
+        },
+        "x-business-owner": "agora"
+      }
+    },
+    "/bff/agora/trading-room/workspaces/{workspace_id}/revision-proposals": {
+      "get": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "List workspace and widget revision proposals and changeLog decisions for a workspace",
+        "operationId": "list_workspace_revision_proposals_bff_agora_trading_room_workspaces__workspace_id__revision_proposals_get",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Workspace revision proposals (at most one pending per workspace) and changeLog."
+          },
+          "404": {
+            "description": "Workspace not found."
+          }
+        },
+        "x-business-owner": "agora"
+      }
+    },
+    "/bff/agora/trading-room/workspaces/{workspace_id}/revision-proposals/triggers": {
+      "post": {
+        "tags": [
+          "agora-trading"
+        ],
+        "summary": "Evaluate SD 9.2 servant workspace revision triggers (new strategy version, repeated trader edits, data or regime change)",
+        "operationId": "evaluate_workspace_revision_triggers_bff_agora_trading_room_workspaces__workspace_id__revision_proposals_triggers_post",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Trigger evaluation result with at most one pending proposal per workspace; workspace never edited directly."
+          },
+          "400": {
+            "description": "Unsupported trigger or missing parameters."
+          },
+          "404": {
+            "description": "Workspace not found."
+          }
+        },
+        "x-business-owner": "agora"
+      }
     }
   },
   "components": {
     "schemas": {
+      "ServantPaperBookEnsureRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "target_stage": {
+            "type": "string",
+            "default": "paper"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "allowed_deployment_scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "environment_ceiling": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "execution_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runtime_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "strategy_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "strategy_artifact_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "capital_pool_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_gross_notional": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ServantPaperBookEnsureRequest"
+      },
+      "ServantPaperBookEnvelope": {
+        "type": "object",
+        "required": [
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "meta": {
+            "type": "object"
+          }
+        },
+        "title": "ServantPaperBookEnvelope"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -551,6 +1771,2313 @@
           }
         },
         "description": "data contains the owner record/list. Memory review data contains entries (typed hits), lesson_candidates and owner authz. No locally generated records."
+      },
+      "ServantCommandContext": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Command-bar context (V6 §2.3). quick_task '分析分點' or 'analyze_broker_branches' with selected_symbols runs broker_branch_flow on those symbols in the first tool round.",
+        "properties": {
+          "page": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
+          },
+          "strategy_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 120
+          },
+          "widget_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 120
+          },
+          "selected_symbols": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string"
+            }
+          },
+          "quick_task": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          }
+        }
+      },
+      "ServantMessageRequestV114": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "v1.2 ServantMessageRequest plus the optional command-bar context (AGORA-SERVANT-DATA-TOOLS-20261127) and optional clarification_choice (AGORA-SERVANT-CLARIFY-20261127).",
+        "properties": {
+          "content": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "attachment_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServantCommandContext"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clarification_choice": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkshopDecisionRequestV114"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ServantCitedFact": {
+        "type": "object",
+        "required": [
+          "id",
+          "tool",
+          "label",
+          "value",
+          "unit",
+          "source_id",
+          "as_of",
+          "freshness",
+          "query_hash",
+          "cited"
+        ],
+        "description": "One fact returned by a servant read-only tool. Every number in a servant answer is one of these, rendered by the BFF.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string",
+            "enum": [
+              "market_bars",
+              "candidate_pool",
+              "candidate_ranking",
+              "broker_branch_flow",
+              "disclosures",
+              "news",
+              "my_decisions",
+              "my_journal",
+              "my_shadow",
+              "institutional_facts",
+              "propose_research"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "value": {},
+          "unit": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connector_id": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "as_of": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "freshness": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale",
+              "empty_fresh",
+              "unavailable",
+              "degraded",
+              "not_configured"
+            ]
+          },
+          "query_hash": {
+            "type": "string"
+          },
+          "cited": {
+            "type": "boolean"
+          },
+          "habit_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A proposal fact names the habit facts (ServantHabitFact ids) it was made against."
+          }
+        }
+      },
+      "ServantMessageCompletedEventData": {
+        "type": "object",
+        "description": "data of the servant.message.completed / servant.message.degraded SSE event.",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "turn_id": {
+            "type": "string"
+          },
+          "reply_to": {
+            "type": "string"
+          },
+          "provider_status": {
+            "type": "string"
+          },
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {},
+          "truncated": {
+            "type": "boolean"
+          },
+          "citations": {
+            "type": "array",
+            "maxItems": 42,
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ServantCitedFact"
+                },
+                {
+                  "$ref": "#/components/schemas/ServantHabitFact"
+                }
+              ]
+            }
+          },
+          "missing_data": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tool_rounds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4
+          },
+          "answer_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "model",
+              "facts_only",
+              "clarification",
+              "none",
+              null
+            ]
+          },
+          "habit_profile": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServantTurnHabitRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clarification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkshopNextDecisionV114"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cards": {
+            "type": "array",
+            "maxItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/WorkshopNextDecisionV114"
+            }
+          },
+          "stated_assumptions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ServantStyleHabitFactV114": {
+        "type": "object",
+        "required": [
+          "fact_id",
+          "id",
+          "kind",
+          "style_dimension",
+          "feature_key",
+          "target_block",
+          "decision_id",
+          "option_id",
+          "option_label",
+          "value",
+          "unit",
+          "source_id",
+          "owner",
+          "as_of",
+          "freshness"
+        ],
+        "properties": {
+          "fact_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "const": "trader_style_choice"
+          },
+          "style_dimension": {
+            "type": "string",
+            "enum": [
+              "horizon",
+              "universe",
+              "risk_tolerance"
+            ]
+          },
+          "feature_key": {
+            "type": "string",
+            "enum": [
+              "holding_period",
+              "rejected_candidates",
+              "position_size"
+            ]
+          },
+          "target_block": {
+            "type": "string",
+            "enum": [
+              "entry_holding",
+              "market_scope",
+              "sizing_leverage"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "decision_id": {
+            "type": "string"
+          },
+          "option_id": {
+            "type": "string"
+          },
+          "option_label": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "used_servant_default": {
+            "type": "boolean"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string",
+            "const": "agora"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "as_of": {
+            "type": "string"
+          },
+          "freshness": {
+            "type": "string",
+            "const": "fresh"
+          },
+          "query_hash": {
+            "type": "string"
+          },
+          "cited": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ServantClarificationAnsweredEventData": {
+        "type": "object",
+        "required": [
+          "session_id",
+          "message_id",
+          "event_type",
+          "decision_id",
+          "question_id",
+          "question",
+          "option_id",
+          "option_label",
+          "used_servant_default",
+          "resolves",
+          "target_blocks"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "event_type": {
+            "type": "string",
+            "const": "servant.clarification.answered"
+          },
+          "decision_id": {
+            "type": "string"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "response_kind": {
+            "type": "string",
+            "enum": [
+              "option",
+              "freeform"
+            ]
+          },
+          "option_id": {
+            "type": "string"
+          },
+          "option_label": {
+            "type": "string"
+          },
+          "used_servant_default": {
+            "type": "boolean"
+          },
+          "resolves": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target_blocks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "style_dimension": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "horizon",
+              "universe",
+              "risk_tolerance",
+              null
+            ]
+          },
+          "habit_fact": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServantStyleHabitFactV114"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "GovernedIntentHandoffV114": {
+        "type": "object",
+        "description": "Request body; full record schema: services/control-plane/specs/agora/v15/governed_intent_handoff.schema.json",
+        "required": [
+          "handoff_id",
+          "intent_id",
+          "requested_stage",
+          "handoff_type",
+          "state",
+          "strategy_id",
+          "strategy_spec_registry_id",
+          "requested_by",
+          "created_at",
+          "no_order_route_proof"
+        ],
+        "properties": {
+          "spec_version": {
+            "type": "string",
+            "enum": [
+              "1.0"
+            ]
+          },
+          "handoff_id": {
+            "type": "string"
+          },
+          "intent_id": {
+            "type": "string"
+          },
+          "requested_stage": {
+            "type": "string",
+            "enum": [
+              "shadow",
+              "paper",
+              "canary",
+              "live"
+            ]
+          },
+          "handoff_type": {
+            "type": "string",
+            "enum": [
+              "shadow_start",
+              "paper_execution_request",
+              "promotion_review_request"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "submitted"
+            ]
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "strategy_spec_registry_id": {
+            "type": "string"
+          },
+          "requested_by": {
+            "type": "object"
+          },
+          "target_queue": {
+            "type": "string",
+            "enum": [
+              "paper_execution",
+              "promotion_review"
+            ]
+          },
+          "action_proposal": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "enter",
+                  "add",
+                  "reduce",
+                  "exit",
+                  "review"
+                ]
+              },
+              "symbol": {
+                "type": "string"
+              },
+              "direction": {
+                "type": "string"
+              },
+              "size_hint": {
+                "type": "string"
+              },
+              "portfolio_pct": {
+                "type": "number"
+              },
+              "quantity": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "limit_price": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "non_binding": {
+                "type": "boolean",
+                "const": true
+              }
+            }
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "no_order_route_proof": {
+            "type": "string",
+            "enum": [
+              "agora_request_only_no_order_route"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "GovernedIntentHandoffReceipt": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued"
+            ]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "handoff_id": {
+                "type": "string"
+              },
+              "intent_id": {
+                "type": "string"
+              },
+              "requested_stage": {
+                "type": "string"
+              },
+              "handoff_type": {
+                "type": "string"
+              },
+              "target_queue": {
+                "type": "string",
+                "enum": [
+                  "paper_execution",
+                  "promotion_review"
+                ]
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "submitted"
+                ]
+              },
+              "no_order_route_proof": {
+                "type": "string",
+                "enum": [
+                  "agora_request_only_no_order_route"
+                ]
+              }
+            }
+          },
+          "meta": {
+            "type": "object"
+          }
+        }
+      },
+      "WorkshopBlockCitationV114": {
+        "type": "object",
+        "required": [
+          "ref_type",
+          "ref_id"
+        ],
+        "properties": {
+          "ref_type": {
+            "type": "string"
+          },
+          "ref_id": {
+            "type": "string"
+          },
+          "message_number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "sequence_no": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "decision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "option_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkshopStrategyBlockV114": {
+        "type": "object",
+        "required": [
+          "order",
+          "block_id",
+          "block_key",
+          "v10_block_id",
+          "strategy_map_key",
+          "mapped_dimension",
+          "name",
+          "title",
+          "label_en",
+          "state",
+          "state_label_zh",
+          "note",
+          "summary",
+          "source_citations"
+        ],
+        "properties": {
+          "order": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 12
+          },
+          "block_id": {
+            "type": "string"
+          },
+          "block_key": {
+            "type": "string"
+          },
+          "block_name": {
+            "type": "string"
+          },
+          "v10_block_id": {
+            "type": "string",
+            "enum": [
+              "market_scope",
+              "insider_branch_mapping",
+              "winner_branch_scoring",
+              "migration_reverse_flow",
+              "event_lead",
+              "signal_formation",
+              "entry_holding",
+              "add_reduce_exit",
+              "sizing_leverage",
+              "cost_liquidity_capacity",
+              "validation_backtest_refutation",
+              "monitoring_update"
+            ]
+          },
+          "strategy_map_key": {
+            "type": "string"
+          },
+          "mapped_dimension": {
+            "type": "string",
+            "enum": [
+              "market_scope",
+              "data_dependencies",
+              "hypothesis",
+              "evaluation_plan",
+              "risk_constraints",
+              "execution_profile",
+              "governance"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "label_en": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "inferred",
+              "missing",
+              "weak",
+              "conflict"
+            ]
+          },
+          "state_label_zh": {
+            "type": "string",
+            "enum": [
+              "已確認",
+              "助理推定",
+              "尚缺",
+              "薄弱",
+              "衝突"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "missing_definitions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkshopBlockCitationV114"
+            }
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkshopBlockCitationV114"
+            }
+          }
+        }
+      },
+      "WorkshopDecisionOptionV114": {
+        "type": "object",
+        "required": [
+          "option_id",
+          "id",
+          "label",
+          "text",
+          "is_default"
+        ],
+        "properties": {
+          "option_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_default": {
+            "type": "boolean"
+          }
+        }
+      },
+      "WorkshopServantDefaultV114": {
+        "type": "object",
+        "required": [
+          "option_id",
+          "label",
+          "summary"
+        ],
+        "properties": {
+          "option_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provisional_assumption": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkshopNextDecisionV114": {
+        "type": "object",
+        "required": [
+          "decision_id",
+          "question_id",
+          "question",
+          "text",
+          "why_now",
+          "resolves",
+          "target_blocks",
+          "options"
+        ],
+        "properties": {
+          "decision_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "question_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "why_now": {
+            "type": "string",
+            "minLength": 1
+          },
+          "why_it_matters": {
+            "type": "string"
+          },
+          "resolves": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target_blocks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "options": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 4,
+            "items": {
+              "$ref": "#/components/schemas/WorkshopDecisionOptionV114"
+            }
+          },
+          "answer_options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default_option_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "servant_default": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkshopServantDefaultV114"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "score_total": {
+            "type": "number"
+          },
+          "freeform_allowed": {
+            "type": "boolean"
+          },
+          "defer_allowed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "WorkshopDecisionRequestV114": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "decision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "question_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "option_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selected_option_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "option_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "custom_response": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "use_servant_default": {
+            "type": "boolean",
+            "default": false
+          },
+          "resolves": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WorkshopDecisionReceiptEnvelope": {
+        "type": "object",
+        "required": [
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "event_id",
+              "sequence_no",
+              "decision_id",
+              "question_id",
+              "question",
+              "option_id",
+              "option_label",
+              "used_servant_default",
+              "resolves",
+              "target_blocks"
+            ],
+            "properties": {
+              "event_id": {
+                "type": "string"
+              },
+              "sequence_no": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "decision_id": {
+                "type": "string"
+              },
+              "question_id": {
+                "type": "string"
+              },
+              "question": {
+                "type": "string"
+              },
+              "response_kind": {
+                "type": "string",
+                "enum": [
+                  "option",
+                  "freeform"
+                ]
+              },
+              "option_id": {
+                "type": "string"
+              },
+              "option_label": {
+                "type": "string"
+              },
+              "used_servant_default": {
+                "type": "boolean"
+              },
+              "resolves": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "target_blocks": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "meta": {
+            "type": "object"
+          }
+        }
+      },
+      "WorkshopCompletenessTwelveBlockEnvelope": {
+        "type": "object",
+        "required": [
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "snapshot_id": {
+                    "type": "string"
+                  },
+                  "workshop_id": {
+                    "type": "string"
+                  },
+                  "strategy_version_id": {
+                    "type": "string"
+                  },
+                  "strategy_family": {
+                    "type": "string",
+                    "enum": [
+                      "winner_branch",
+                      "generic"
+                    ]
+                  },
+                  "is_branch_strategy": {
+                    "type": "boolean"
+                  },
+                  "overall_grade": {
+                    "type": "string"
+                  },
+                  "research_ready": {
+                    "type": "boolean"
+                  },
+                  "blocks": {
+                    "type": "array",
+                    "minItems": 12,
+                    "maxItems": 12,
+                    "items": {
+                      "$ref": "#/components/schemas/WorkshopStrategyBlockV114"
+                    }
+                  },
+                  "twelve_blocks": {
+                    "type": "array",
+                    "minItems": 12,
+                    "maxItems": 12,
+                    "items": {
+                      "$ref": "#/components/schemas/WorkshopStrategyBlockV114"
+                    }
+                  },
+                  "next_decision": {
+                    "$ref": "#/components/schemas/WorkshopNextDecisionV114"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "type": "object"
+          }
+        }
+      },
+      "ServantTurnHabitRef": {
+        "type": "object",
+        "description": "The habit profile one servant turn carried and the habit facts the answer cited.",
+        "properties": {
+          "profile_key": {
+            "type": "string"
+          },
+          "profile_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "input_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision_count": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "interpretations_status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "unavailable"
+            ]
+          },
+          "carried_fact_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cited_fact_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cited_features": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ServantHabitFact": {
+        "type": "object",
+        "required": [
+          "id",
+          "tool",
+          "label",
+          "value",
+          "unit",
+          "source_id",
+          "as_of",
+          "freshness",
+          "habit_kind",
+          "feature_key",
+          "cited"
+        ],
+        "description": "A habit fact (h1, h2…) or the servant's private interpretation of one, cited by a servant answer. Fact values carry their sample size; interpretations never carry a number.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^h[0-9]+$"
+          },
+          "tool": {
+            "type": "string",
+            "enum": [
+              "habit_profile"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "value": {},
+          "unit": {
+            "type": "string"
+          },
+          "sample_size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "feature_key": {
+            "type": "string",
+            "enum": [
+              "holding_period",
+              "entry_timing",
+              "rule_discipline",
+              "position_size",
+              "rejected_candidates",
+              "data_order",
+              "intervention"
+            ]
+          },
+          "habit_kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "interpretation"
+            ]
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "servant",
+              "trader_correction"
+            ]
+          },
+          "source_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "type": "string",
+            "enum": [
+              "agora.habit_profiles",
+              "agora.servant_private_memory"
+            ]
+          },
+          "as_of": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "freshness": {
+            "type": "string",
+            "enum": [
+              "fresh"
+            ]
+          },
+          "cited": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ServantHabitFeature": {
+        "type": "object",
+        "required": [
+          "key",
+          "label",
+          "sample_size",
+          "min_sample",
+          "shown",
+          "value",
+          "headline",
+          "inputs",
+          "source_refs"
+        ],
+        "description": "One deterministic habit feature (SD §6). It is shown only from min_sample (10) samples; otherwise value is null and unavailable_reason says why.",
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": [
+              "holding_period",
+              "entry_timing",
+              "rule_discipline",
+              "position_size",
+              "rejected_candidates",
+              "data_order",
+              "intervention"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "sample_size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "min_sample": {
+            "type": "integer",
+            "const": 10
+          },
+          "shown": {
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          },
+          "headline": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "metric": {
+                "type": "string"
+              },
+              "value": {},
+              "unit": {
+                "type": "string"
+              }
+            }
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_refs": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ServantHabitProfile": {
+        "type": "object",
+        "required": [
+          "schema",
+          "profile_key",
+          "tenant_id",
+          "user_id",
+          "strategy_id",
+          "computed_at",
+          "input_digest",
+          "version",
+          "decision_count",
+          "min_sample",
+          "derivation",
+          "features"
+        ],
+        "description": "The trader's habit facts, derived deterministically from the trader's own decision locks, journal entries and servant widget context. No language model computes a feature.",
+        "properties": {
+          "schema": {
+            "type": "string",
+            "enum": [
+              "AgoraTraderHabitProfile.v1"
+            ]
+          },
+          "profile_key": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string",
+            "description": "Strategy id, or * for all strategies."
+          },
+          "computed_at": {
+            "type": "string"
+          },
+          "input_digest": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "decision_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "journal_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "min_sample": {
+            "type": "integer",
+            "const": 10
+          },
+          "derivation": {
+            "type": "object",
+            "properties": {
+              "method": {
+                "type": "string",
+                "enum": [
+                  "deterministic_rules.v1"
+                ]
+              },
+              "language_model": {
+                "type": "string",
+                "enum": [
+                  "none"
+                ]
+              }
+            }
+          },
+          "features": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServantHabitFeature"
+            }
+          }
+        }
+      },
+      "ServantHabitInterpretation": {
+        "type": "object",
+        "required": [
+          "interpretation_id",
+          "memory_id",
+          "feature_key",
+          "statement",
+          "origin",
+          "status"
+        ],
+        "description": "The servant's reading of a habit fact. It lives only in the servant persona's private memory and is shown to its own trader; it crosses to a meeting only through minutes.",
+        "properties": {
+          "interpretation_id": {
+            "type": "string"
+          },
+          "memory_id": {
+            "type": "string"
+          },
+          "feature_key": {
+            "type": "string"
+          },
+          "feature_label": {
+            "type": "string"
+          },
+          "statement": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "servant",
+              "trader_correction"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "rejected"
+            ]
+          },
+          "fact_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "profile_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "written_at": {
+            "type": "string"
+          }
+        }
+      },
+      "ServantHabitsData": {
+        "type": "object",
+        "required": [
+          "profile",
+          "interpretations",
+          "interpretations_status",
+          "servant_persona_id"
+        ],
+        "properties": {
+          "profile": {
+            "$ref": "#/components/schemas/ServantHabitProfile"
+          },
+          "interpretations": {
+            "type": "array",
+            "maxItems": 24,
+            "items": {
+              "$ref": "#/components/schemas/ServantHabitInterpretation"
+            }
+          },
+          "interpretations_status": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "unavailable"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "servant_persona_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ServantHabitCorrectionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action"
+        ],
+        "description": "Correct the servant's reading: reject it, replace it with the trader's own statement, or add a statement under a feature. The correction is stored as training_example evidence and the interpretation is superseded, not deleted.",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "reject",
+              "replace",
+              "add"
+            ]
+          },
+          "interpretation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80,
+            "description": "Required for reject and replace."
+          },
+          "feature_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 40,
+            "description": "Required for add."
+          },
+          "statement": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 300,
+            "description": "Required for replace and add."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 300
+          },
+          "strategy_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 120
+          }
+        }
+      },
+      "ServantHabitCorrectionData": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ServantHabitsData"
+          },
+          {
+            "type": "object",
+            "required": [
+              "correction"
+            ],
+            "properties": {
+              "correction": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string"
+                  },
+                  "interpretation": {
+                    "$ref": "#/components/schemas/ServantHabitInterpretation"
+                  },
+                  "superseded_interpretation_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "training_example": {
+                    "type": "object",
+                    "properties": {
+                      "evidence_id": {
+                        "type": "string"
+                      },
+                      "interaction_kind": {
+                        "type": "string",
+                        "enum": [
+                          "training_example"
+                        ]
+                      },
+                      "status": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "ServantHabitsEnvelope": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ServantHabitsData"
+          },
+          "meta": {
+            "type": "object",
+            "properties": {
+              "capability": {
+                "type": "string",
+                "enum": [
+                  "agora.servant.habits.v1"
+                ]
+              },
+              "audience": {
+                "type": "string"
+              },
+              "advice_only": {
+                "type": "boolean"
+              },
+              "execution_authority": {
+                "type": "string",
+                "enum": [
+                  "none"
+                ]
+              },
+              "environment_ceiling": {
+                "type": "string",
+                "enum": [
+                  "paper"
+                ]
+              },
+              "min_sample": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      "ServantHabitCorrectionEnvelope": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ServantHabitCorrectionData"
+          },
+          "meta": {
+            "type": "object",
+            "properties": {
+              "capability": {
+                "type": "string",
+                "enum": [
+                  "agora.servant.habits.v1"
+                ]
+              },
+              "audience": {
+                "type": "string"
+              },
+              "advice_only": {
+                "type": "boolean"
+              },
+              "execution_authority": {
+                "type": "string",
+                "enum": [
+                  "none"
+                ]
+              },
+              "environment_ceiling": {
+                "type": "string",
+                "enum": [
+                  "paper"
+                ]
+              },
+              "min_sample": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      "TradingRoomPaperBookFillV114": {
+        "type": "object",
+        "required": [
+          "fill_id",
+          "environment",
+          "execution_observation_kind",
+          "execution_display_label",
+          "execution_verified",
+          "actual_fill_claimed",
+          "is_real_fill",
+          "no_order_route_proof"
+        ],
+        "properties": {
+          "fill_id": {
+            "type": "string"
+          },
+          "broker_order_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signal_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handoff_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "intent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision_event_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "human_decision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "capital_pool_id": {
+            "type": "string"
+          },
+          "runtime_binding_id": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "side": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fill_qty": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fill_price": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "filled_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fill_status": {
+            "type": "string",
+            "enum": [
+              "filled",
+              "partially_filled"
+            ]
+          },
+          "environment": {
+            "type": "string",
+            "const": "paper"
+          },
+          "execution_observation_kind": {
+            "type": "string",
+            "const": "pantheon_paper_proxy"
+          },
+          "execution_display_label": {
+            "type": "string"
+          },
+          "execution_confidence": {
+            "type": "number"
+          },
+          "execution_verified": {
+            "type": "boolean",
+            "const": false
+          },
+          "actual_fill_claimed": {
+            "type": "boolean",
+            "const": false
+          },
+          "is_real_fill": {
+            "type": "boolean",
+            "const": false
+          },
+          "human_actual_arm_populated": {
+            "type": "boolean"
+          },
+          "no_order_route_proof": {
+            "type": "string",
+            "const": "agora_paper_book_readback_only"
+          }
+        }
+      },
+      "TradingRoomPaperBookPositionV114": {
+        "type": "object",
+        "required": [
+          "symbol",
+          "quantity",
+          "direction",
+          "environment",
+          "execution_observation_kind",
+          "actual_fill_claimed",
+          "is_real_position"
+        ],
+        "properties": {
+          "symbol": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "number"
+          },
+          "net_quantity": {
+            "type": "number"
+          },
+          "direction": {
+            "type": "string"
+          },
+          "avg_entry_price": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mark_price": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "capital_pool_id": {
+            "type": "string"
+          },
+          "runtime_binding_id": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "const": "paper"
+          },
+          "execution_observation_kind": {
+            "type": "string",
+            "const": "pantheon_paper_proxy"
+          },
+          "actual_fill_claimed": {
+            "type": "boolean",
+            "const": false
+          },
+          "is_real_position": {
+            "type": "boolean",
+            "const": false
+          }
+        }
+      },
+      "TradingRoomPaperBookIntentProgressV114": {
+        "type": "object",
+        "required": [
+          "lifecycle_state",
+          "progress_stage",
+          "environment",
+          "execution_observation_kind",
+          "actual_fill_claimed",
+          "no_order_route_proof"
+        ],
+        "properties": {
+          "intent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision_event_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "human_decision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "symbol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "side": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_quantity": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lifecycle_state": {
+            "type": "string"
+          },
+          "handoff_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handoff_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "progress_stage": {
+            "type": "string"
+          },
+          "signal_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "broker_order_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "broker_order_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fill_qty": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fill_price": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "filled_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environment": {
+            "type": "string",
+            "const": "paper"
+          },
+          "execution_observation_kind": {
+            "type": "string",
+            "const": "pantheon_paper_proxy"
+          },
+          "actual_fill_claimed": {
+            "type": "boolean",
+            "const": false
+          },
+          "human_actual_arm_populated": {
+            "type": "boolean"
+          },
+          "fills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TradingRoomPaperBookFillV114"
+            }
+          },
+          "no_order_route_proof": {
+            "type": "string",
+            "const": "agora_paper_book_readback_only"
+          }
+        }
+      },
+      "TradingRoomPaperBookReadbackEnvelope": {
+        "type": "object",
+        "required": [
+          "status",
+          "environment",
+          "execution_observation_kind",
+          "actual_fill_claimed",
+          "fills",
+          "positions",
+          "intents",
+          "no_order_route_proof"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "const": "paper"
+          },
+          "execution_observation_kind": {
+            "type": "string",
+            "const": "pantheon_paper_proxy"
+          },
+          "execution_display_label": {
+            "type": "string"
+          },
+          "actual_fill_claimed": {
+            "type": "boolean",
+            "const": false
+          },
+          "execution_verified": {
+            "type": "boolean",
+            "const": false
+          },
+          "is_real_fill": {
+            "type": "boolean",
+            "const": false
+          },
+          "fills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TradingRoomPaperBookFillV114"
+            }
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TradingRoomPaperBookPositionV114"
+            }
+          },
+          "intents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TradingRoomPaperBookIntentProgressV114"
+            }
+          },
+          "no_order_route_proof": {
+            "type": "string",
+            "const": "agora_paper_book_readback_only"
+          }
+        }
+      },
+      "TradingRoomPaperBookIntentReadbackEnvelope": {
+        "type": "object",
+        "required": [
+          "status",
+          "environment",
+          "execution_observation_kind",
+          "actual_fill_claimed",
+          "intent",
+          "fills",
+          "positions",
+          "no_order_route_proof"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "const": "paper"
+          },
+          "execution_observation_kind": {
+            "type": "string",
+            "const": "pantheon_paper_proxy"
+          },
+          "actual_fill_claimed": {
+            "type": "boolean",
+            "const": false
+          },
+          "intent": {
+            "$ref": "#/components/schemas/TradingRoomPaperBookIntentProgressV114"
+          },
+          "fills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TradingRoomPaperBookFillV114"
+            }
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TradingRoomPaperBookPositionV114"
+            }
+          },
+          "no_order_route_proof": {
+            "type": "string",
+            "const": "agora_paper_book_readback_only"
+          }
+        }
+      },
+      "ServantTraderReportCreateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "strategy_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 120
+          },
+          "trigger": {
+            "type": "string",
+            "default": "on_demand"
+          },
+          "window_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 90,
+            "default": 7
+          },
+          "window_start": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "window_end": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attribution_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "defer_to_worker": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "ServantTraderReportEnvelope": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "data": {
+            "type": "object"
+          },
+          "meta": {
+            "type": "object"
+          }
+        }
+      },
+      "ServantTraderReportsListEnvelope": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "data": {
+            "type": "object"
+          },
+          "meta": {
+            "type": "object"
+          }
+        }
       }
     },
     "securitySchemes": {

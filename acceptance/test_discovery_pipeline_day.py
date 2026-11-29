@@ -12,7 +12,7 @@ import stat
 import subprocess
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -41,6 +41,7 @@ def good_board():
             ],
             "scaffolded": [
                 {"kind": "template_search", "demand_id": "rd-1", "attempt_count": 2,
+                 "templates_attempted": 1, "excluded_by_reason": {},
                  "latest_at": "2026-11-28T10:03:00Z", "outcome": "completed",
                  "reason_code": "survivorship_limited", "reason": "survivorship_limited: no attestation"},
             ],
@@ -49,14 +50,35 @@ def good_board():
             "counts": {
                 "collected_text_records": {"value": 120, "status": "ok"},
                 "hypothesis_cards_today": {"value": 3, "status": "ok"},
-                "llm_calls_today": {"value": 40, "status": "ok", "cap": 400},
+                "llm_calls_today": {"value": 40, "status": "ok", "cap": 400, "distinct_sources": 36},
                 "templates_registered": {"value": 182, "status": "ok"},
                 "templates_evaluated": {"value": 171, "status": "ok"},
                 "passes": {"value": 0, "status": "ok"},
             },
             "templates": [{"template_id": "t1", "evaluation": {"evaluation_context": {
                 "governed_snapshot_id": "gmd-abc123", "window_end": "2026-11-27"}}}],
-            "discovery_summary": {"collected_by_source_family": {"news": 120}, "closed_last_24h": {"by_reason": {}}},
+            "discovery_summary": {
+                "collected_by_source_family": {"news": 120},
+                "closed_last_24h": {"by_reason": {}},
+                "llm_calls": {
+                    "status": "ok",
+                    "source": "source_ingestion.l2_extraction_ledger",
+                    "scope": "service",
+                    "utc_day": "2026-11-28",
+                    "calls": 40,
+                    "daily_cap": 400,
+                    "cap_source": "ledger",
+                    "release_switched_at": "2026-11-28T06:00:00Z",
+                    "ritual_events_status": "ok",
+                    "ritual_events_since_switch": 0,
+                    "events_examined_since_switch": 3,
+                    "ritual_events_truncated": False,
+                    "ritual_events_scan_hit_cap": False,
+                    "ritual_events_oldest_scanned_at": "2026-11-28T05:00:00Z",
+                    "ritual_event_timestamps": [],
+                    "ritual_events_sample_truncated": False,
+                },
+            },
         },
         "meta": {"surfaces": {k: ok() for k in (
             "alpha_factory", "alpha_factory_templates", "alpha_factory_demands", "alpha_factory_runs",
@@ -98,6 +120,8 @@ def test_working_pipeline_passes_and_says_no_strategy_passed():
     assert gate["status"] == "passed" and gate["values"]["by_reason"] == {"survivorship_limited": 1}
     assert stage(report, "governed_market_dataset")["values"] == {"snapshot_id": "gmd-abc123", "day": "2026-11-27"}
     assert stage(report, "hypothesis_cards")["values"]["cap"] == 400
+    assert stage(report, "hypothesis_cards")["values"]["ritual_events_since_switch"] == 0
+    assert report["ritual_events_since_switch"] == 0
 
 
 def test_hosted_2026_11_25_fixture_fails_naming_every_broken_stage():
@@ -106,7 +130,7 @@ def test_hosted_2026_11_25_fixture_fails_naming_every_broken_stage():
     assert report["verdict"] == "failed"
     assert report["failed_stages"] == list(dpd.STAGES)
     reasons = {s["stage"]: s["reason"] for s in report["stages"]}
-    assert reasons["template_search"] == "last_search_unavailable:mandate_universe_missing"
+    assert reasons["template_search"] == "last_search_attempted_nothing:mandate_universe_missing"
     assert reasons["templates_evaluated"] == "no_template_evaluated"
     assert reasons["governed_market_dataset"] == "no_governed_snapshot_recorded"
     assert reasons["gate_attempts"] == "gate_attempts_without_result"  # the one search attempt was unavailable
@@ -137,6 +161,27 @@ def test_cards_over_cap_fails():
     assert stage(run(board), "hypothesis_cards")["reason"] == "llm_calls_over_cap"
 
 
+def test_calls_per_distinct_source_is_reported_and_fails_above_1_5():
+    board = good_board()
+    values = stage(run(board), "hypothesis_cards")["values"]
+    assert values["distinct_sources"] == 36 and values["calls_per_source"] == round(40 / 36, 3)
+    # Hosted 2026-11-27: 211 answered calls for 78 distinct news sources.
+    board["data"]["counts"]["llm_calls_today"].update(value=211, distinct_sources=78)
+    over = stage(run(board), "hypothesis_cards")
+    assert over["status"] == "failed" and over["reason"] == "llm_calls_per_source_over_limit"
+    assert over["values"]["calls_per_source"] == round(211 / 78, 3) and over["values"]["limit"] == 1.5
+    board["data"]["counts"]["llm_calls_today"].update(value=60, distinct_sources=40)
+    assert stage(run(board), "hypothesis_cards")["status"] == "passed"
+
+
+def test_calls_without_a_distinct_source_count_are_reported_as_not_measurable():
+    board = good_board()
+    del board["data"]["counts"]["llm_calls_today"]["distinct_sources"]
+    values = stage(run(board), "hypothesis_cards")["values"]
+    assert values["calls_per_source"] is None
+    assert values["calls_per_source_status"] == "distinct_sources_not_reported"
+
+
 def test_no_verified_card_names_disabled_extraction():
     board = good_board()
     board["data"]["discovered"] = []
@@ -150,6 +195,413 @@ def test_old_card_does_not_count_as_new():
     board["data"]["discovered"][0]["since"] = "2026-11-20T08:00:00Z"
     assert stage(run(board), "hypothesis_cards")["status"] == "failed"
     assert stage(run(board), "no_fallback_drafts")["status"] == "passed"  # zero NEW drafts
+
+
+def test_ritual_marked_events_since_release_switch_must_be_zero():
+    switched_at = "2026-11-28T06:00:00Z"
+    pre_switch_and_genuine = [
+        {
+            "ts": "2026-11-27T05:15:00Z",
+            "outcome": "no_hypothesis",
+            "detail": (
+                "First-run setup is pending, so I haven't extracted the document yet. "
+                "I'd go by Finch, a calm, direct AI assistant 🐦. Does that work for you, and what should I call you?"
+            ),
+        },
+        {
+            "ts": "2026-11-28T07:00:00Z",
+            "outcome": "no_hypothesis",
+            "detail": "The article reports quarterly earnings with no testable market mechanism.",
+        },
+    ]
+    assert dpd.count_ritual_events_since_switch(pre_switch_and_genuine, switched_at) == 0
+    passing = dpd.judge(good_board(), good_health(), NOW, ledger_events=pre_switch_and_genuine, switched_at=switched_at)
+    assert passing["verdict"] == "passed"
+    assert passing["ritual_events_since_switch"] == 0
+    assert stage(passing, "hypothesis_cards")["values"]["ritual_events_since_switch"] == 0
+
+    post_switch_ritual = [
+        *pre_switch_and_genuine,
+        {
+            "ts": "2026-11-28T07:30:00Z",
+            "outcome": "no_hypothesis",
+            "detail": "First-run setup is pending; what should I call you?",
+        },
+        {
+            "ts": "2026-11-28T08:10:00Z",
+            "outcome": "no_hypothesis",
+            "detail": "請問該怎麼稱呼你？本次工作階段無法安全完成 BOOTSTRAP.md",
+        },
+    ]
+    assert dpd.count_ritual_events_since_switch(post_switch_ritual, switched_at) == 2
+    failing = dpd.judge(good_board(), good_health(), NOW, ledger_events=post_switch_ritual, switched_at=switched_at)
+    assert failing["verdict"] == "failed" and failing["failed_stages"] == ["hypothesis_cards"]
+    assert failing["ritual_events_since_switch"] == 2
+    hc = stage(failing, "hypothesis_cards")
+    assert hc["status"] == "failed" and hc["reason"] == "ritual_marked_events_since_switch:2"
+    assert hc["values"]["ritual_events_since_switch"] == 2
+
+    board_with_summary_events = good_board()
+    board_with_summary_events["data"]["discovery_summary"]["switched_at"] = switched_at
+    board_with_summary_events["data"]["discovery_summary"]["events"] = post_switch_ritual
+    from_board = run(board_with_summary_events)
+    assert from_board["verdict"] == "failed"
+    assert stage(from_board, "hypothesis_cards")["reason"] == "ritual_marked_events_since_switch:2"
+
+
+def test_missing_unreadable_or_incomplete_ritual_observation_or_switch_time_fails(monkeypatch):
+    monkeypatch.delenv("ACCEPTANCE_RELEASE_SWITCHED_AT", raising=False)
+
+    # Missing observation (neither count nor event list) must fail, never default to 0.
+    missing_obs = good_board()
+    missing_obs["data"]["discovery_summary"]["llm_calls"] = {
+        "status": "ok",
+        "release_switched_at": "2026-11-28T06:00:00Z",
+    }
+    report = run(missing_obs)
+    assert report["verdict"] == "failed"
+    assert report["ritual_events_since_switch"] is None
+    assert stage(report, "hypothesis_cards")["reason"] == "unreadable:ritual_events_since_switch:observation_missing"
+
+    # Missing release switch time must fail.
+    missing_switch = good_board()
+    del missing_switch["data"]["discovery_summary"]["llm_calls"]["release_switched_at"]
+    report = run(missing_switch)
+    assert report["verdict"] == "failed"
+    assert stage(report, "hypothesis_cards")["reason"] == "unreadable:ritual_events_since_switch:release_switch_time_missing"
+
+    # Invalid release switch time must fail.
+    invalid_switch = good_board()
+    invalid_switch["data"]["discovery_summary"]["llm_calls"]["release_switched_at"] = "not-a-timestamp"
+    report = run(invalid_switch)
+    assert report["verdict"] == "failed"
+    assert stage(report, "hypothesis_cards")["reason"] == "unreadable:ritual_events_since_switch:release_switch_time_invalid"
+
+    # Truncated ledger event scan must fail.
+    truncated_obs = good_board()
+    truncated_obs["data"]["discovery_summary"]["llm_calls"]["ritual_events_truncated"] = True
+    report = run(truncated_obs)
+    assert report["verdict"] == "failed"
+    assert stage(report, "hypothesis_cards")["reason"] == "unreadable:ritual_events_since_switch:observation_truncated"
+
+    # Unreadable ritual_events_status must fail.
+    unreadable_obs = good_board()
+    unreadable_obs["data"]["discovery_summary"]["llm_calls"]["ritual_events_status"] = "unavailable"
+    unreadable_obs["data"]["discovery_summary"]["llm_calls"]["ritual_events_reason"] = "extraction_ledger_events_missing"
+    report = run(unreadable_obs)
+    assert report["verdict"] == "failed"
+    assert (
+        stage(report, "hypothesis_cards")["reason"]
+        == "unreadable:ritual_events_since_switch:extraction_ledger_events_missing"
+    )
+
+    # Timestamp list or event list with missing/invalid timestamp must fail.
+    bad_ts_list = good_board()
+    bad_ts_list["data"]["discovery_summary"]["llm_calls"]["ritual_event_timestamps"] = ["bad-ts"]
+    report = run(bad_ts_list)
+    assert report["verdict"] == "failed"
+    assert (
+        stage(report, "hypothesis_cards")["reason"]
+        == "unreadable:ritual_events_since_switch:ledger_event_timestamp_invalid"
+    )
+
+    bad_event_ts = good_board()
+    bad_event_ts["data"]["discovery_summary"]["llm_calls"]["ritual_events"] = [
+        {"ts": "bad-ts", "outcome": "no_hypothesis", "detail": "what should I call you?"}
+    ]
+    report = run(bad_event_ts)
+    assert report["verdict"] == "failed"
+    assert (
+        stage(report, "hypothesis_cards")["reason"]
+        == "unreadable:ritual_events_since_switch:ledger_event_timestamp_invalid"
+    )
+
+
+def test_bounded_scan_earlier_switch_override_requires_proven_coverage(tmp_path, monkeypatch):
+    import sqlite3
+    from services.source_ingestion import discovery_summary as ds
+    from services.source_ingestion.distillation_worker import DistillationJobQueue
+    from services.source_ingestion.hypothesis_card import ExtractionLedger
+
+    for key in ("GIT_SHA", "PANTHEON_DEPLOYMENT_SHA", "PANTHEON_DEPLOY_SHA", "BFF_COMMIT",
+                "PANTHEON_RELEASE_SWITCHED_AT", "ACCEPTANCE_RELEASE_SWITCHED_AT"):
+        monkeypatch.delenv(key, raising=False)
+
+    now_epoch = NOW.timestamp()
+    queue = DistillationJobQueue(tmp_path / "distill_job_queue.jsonl", now=lambda: now_epoch)
+    ledger_path = tmp_path / "l2_extraction_ledger.sqlite"
+    ledger = ExtractionLedger(ledger_path, daily_cap=400, now=lambda: now_epoch)
+    assert ledger.reserve_call("s1", "d1")
+
+    with sqlite3.connect(ledger_path) as conn:
+        for ts, sid, detail in (
+            ("2026-11-28T07:00:00Z", "s-bad-07", "First-run setup is pending; what should I call you?"),
+            ("2026-11-28T08:00:00Z", "s-ok-08", "Quarterly revenue report with no testable mechanism."),
+            ("2026-11-28T09:00:00Z", "s-ok-09", "Monthly sales summary with no testable mechanism."),
+            ("2026-11-28T10:00:00Z", "s-ok-10", "Earnings call transcript with no testable mechanism."),
+        ):
+            conn.execute(
+                "INSERT INTO events(ts, source_id, outcome, detail, usage) VALUES(?,?,?,?,?)",
+                (ts, sid, "no_hypothesis", detail, None),
+            )
+
+    monkeypatch.setattr(ds, "LEDGER_EVENT_SCAN_CAP", 2)
+    summary_bounded = ds.read_discovery_summary(
+        queue_path=queue.path,
+        tenant_id="tenant-dev",
+        ledger_path=ledger_path,
+        now=now_epoch,
+        release_switched_at="2026-11-28T11:00:00Z",
+    )
+    llm_bounded = summary_bounded["llm_calls"]
+    assert llm_bounded["ritual_event_timestamps"] == []
+    assert "ritual_events" not in llm_bounded
+    assert llm_bounded["ritual_events_truncated"] is False
+    assert llm_bounded["ritual_events_scan_hit_cap"] is True
+    assert llm_bounded["ritual_events_oldest_scanned_at"] == "2026-11-28T09:00:00Z"
+
+    board_bounded = good_board()
+    board_bounded["data"]["discovery_summary"]["llm_calls"] = llm_bounded
+
+    # Producer cutoff 11:00 is covered (oldest scanned 09:00 < 11:00) and passes.
+    rep_11 = dpd.judge(board_bounded, good_health(), NOW)
+    assert rep_11["verdict"] == "passed"
+    assert rep_11["ritual_events_since_switch"] == 0
+
+    # Overriding cutoff to 06:00 (earlier than oldest scanned 09:00 when scan hit cap=2) must fail unavailable,
+    # never falsely pass with count=0.
+    rep_06 = dpd.judge(board_bounded, good_health(), NOW, switched_at="2026-11-28T06:00:00Z")
+    assert rep_06["verdict"] == "failed"
+    assert rep_06["ritual_events_since_switch"] is None
+    assert stage(rep_06, "hypothesis_cards")["reason"] == "unreadable:ritual_events_since_switch:observation_truncated"
+
+    # Without ritual_events_scan_hit_cap metadata, an earlier switch override also fails closed.
+    board_no_cap_meta = copy.deepcopy(board_bounded)
+    del board_no_cap_meta["data"]["discovery_summary"]["llm_calls"]["ritual_events_scan_hit_cap"]
+    rep_no_meta = dpd.judge(board_no_cap_meta, good_health(), NOW, switched_at="2026-11-28T06:00:00Z")
+    assert rep_no_meta["verdict"] == "failed"
+    assert rep_no_meta["ritual_events_since_switch"] is None
+    assert (
+        stage(rep_no_meta, "hypothesis_cards")["reason"]
+        == "unreadable:ritual_events_since_switch:observation_missing_for_switch_override"
+    )
+
+    # With scan cap >= total rows (scan_hit_cap=False), overriding cutoff to 06:00 has proven full-ledger
+    # coverage and catches the 07:00 ritual event without exposing any source_id or detail.
+    monkeypatch.setattr(ds, "LEDGER_EVENT_SCAN_CAP", 10)
+    summary_full = ds.read_discovery_summary(
+        queue_path=queue.path,
+        tenant_id="tenant-dev",
+        ledger_path=ledger_path,
+        now=now_epoch,
+        release_switched_at="2026-11-28T11:00:00Z",
+    )
+    assert summary_full["llm_calls"]["ritual_event_timestamps"] == ["2026-11-28T07:00:00Z"]
+    assert "ritual_events" not in summary_full["llm_calls"]
+    assert "s-bad-07" not in json.dumps(summary_full)
+    board_full = good_board()
+    board_full["data"]["discovery_summary"]["llm_calls"] = summary_full["llm_calls"]
+    rep_full_06 = dpd.judge(board_full, good_health(), NOW, switched_at="2026-11-28T06:00:00Z")
+    assert rep_full_06["verdict"] == "failed"
+    assert rep_full_06["ritual_events_since_switch"] == 1
+    assert stage(rep_full_06, "hypothesis_cards")["reason"] == "ritual_marked_events_since_switch:1"
+
+
+def test_e2e_check_and_main_with_real_queue_ledger_and_discovery_summary(tmp_path, server, monkeypatch, capsys):
+    import sqlite3
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+    from services.source_ingestion.distillation_worker import DistillationJobQueue
+    from services.source_ingestion.hypothesis_card import ExtractionLedger
+
+    now_epoch = NOW.timestamp()
+    switch_iso = "2026-11-28T06:00:00Z"
+    queue_path = tmp_path / "distill_job_queue.jsonl"
+    ledger_path = tmp_path / "l2_extraction_ledger.sqlite"
+    queue = DistillationJobQueue(queue_path, now=lambda: now_epoch)
+    ledger = ExtractionLedger(ledger_path, daily_cap=400)
+
+    def make_source(sid: str) -> SourceRecord:
+        return SourceRecord(
+            source_id=sid,
+            connector_id="conn",
+            source_type="news",
+            title=f"TSMC supply chain {sid}",
+            content_ref=f"https://example.test/{sid}",
+            status="normalized",
+            metadata={"tenant_id": "tenant-dev", "body": "台積電月營收創高"},
+        )
+
+    # 1. Carded record + pre-switch ritual event + post-switch genuine abstention -> check/main must PASS.
+    assert ledger.reserve_call("s-card", "d-card")
+    job_card = queue.enqueue_source_record(make_source("s-card"), enqueued_at=now_epoch - 3600)
+    queue.mark_done(job_card.job_id, seed_id="seed-s-card", processed_at=now_epoch - 1800)
+    ledger.put_card("s-card", job_card.source_digest, {"claim": "Monthly revenue surprise drifts", "testability": "testable"})
+
+    with sqlite3.connect(ledger_path) as conn:
+        conn.execute(
+            "INSERT INTO events(ts, source_id, outcome, detail, usage) VALUES(?,?,?,?,?)",
+            (
+                "2026-11-28T05:00:00Z",
+                "s-pre-ritual",
+                "no_hypothesis",
+                "First-run setup is still open; what should I call you?",
+                None,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO events(ts, source_id, outcome, detail, usage) VALUES(?,?,?,?,?)",
+            (
+                "2026-11-28T07:00:00Z",
+                "s-post-genuine",
+                "no_hypothesis",
+                "Quarterly revenue report states no testable market mechanism.",
+                None,
+            ),
+        )
+
+    def project_board_from_summary(summary: dict) -> dict:
+        board = good_board()
+        collected = summary["collected_text_records"]
+        closed = summary["closed_text_records"]
+        cards = summary["hypothesis_cards"]
+        llm = summary["llm_calls"]
+        board["data"]["counts"]["collected_text_records"] = {"value": collected["last_24h"]["total"], "status": "ok"}
+        board["data"]["counts"]["hypothesis_cards_today"] = {"value": cards["today"], "status": "ok"}
+        board["data"]["counts"]["llm_calls_today"] = {
+            "value": llm["calls"],
+            "status": llm["status"],
+            "cap": llm["daily_cap"],
+            "scope": llm["scope"],
+        }
+        board["data"]["discovered"] = [
+            {
+                "kind": "hypothesis_card",
+                "source_id": c["source_id"],
+                "title": c["title"],
+                "claim": c["claim"],
+                "claim_status": c["claim_status"],
+                "since": c["carded_at"],
+            }
+            for c in cards["newest"]
+        ] + [d for d in board["data"]["discovered"] if d.get("kind") == "research_demand"]
+        board["data"]["discovery_summary"] = {
+            "window": summary.get("window"),
+            "collected_by_source_family": collected["last_24h"]["by_source_family"],
+            "closed_last_24h": closed["last_24h"],
+            "closed_total": closed["total"],
+            "llm_calls": llm,
+            "bounds": summary.get("bounds"),
+        }
+        return board
+
+    summary_clean = read_discovery_summary(
+        queue_path=queue_path,
+        tenant_id="tenant-dev",
+        ledger_path=ledger_path,
+        now=now_epoch,
+        release_switched_at=switch_iso,
+    )
+    assert summary_clean["llm_calls"]["ritual_events_since_switch"] == 0
+    Handler.board = project_board_from_summary(summary_clean)
+    Handler.health = good_health()
+
+    for key, value in {
+        "ACCEPTANCE_BFF_URL": server,
+        "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer",
+        "ACCEPTANCE_VIEWER_CLIENT_SECRET": "client-SECRET-VALUE",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("ACCEPTANCE_RELEASE_SWITCHED_AT", raising=False)
+
+    assert dpd.main(now=NOW) == 0
+    out_clean = capsys.readouterr().out
+    assert "VERDICT passed" in out_clean
+    assert '"ritual_events_since_switch": 0' in out_clean
+
+    # 2. Post-switch ritual failure (outbox collapses reason to hypothesis_extraction_failed) -> check/main must FAIL.
+    assert ledger.reserve_call("s-post-ritual", "d-post-ritual")
+    job_ritual = queue.enqueue_source_record(make_source("s-post-ritual"), enqueued_at=now_epoch - 1200)
+    queue.mark_skipped(
+        job_ritual.job_id,
+        reason="hypothesis_extraction_failed: openclaw_workspace_first_run_ritual: 請問該怎麼稱呼你？",
+        processed_at=now_epoch - 900,
+    )
+    with sqlite3.connect(ledger_path) as conn:
+        conn.execute(
+            "INSERT INTO events(ts, source_id, outcome, detail, usage) VALUES(?,?,?,?,?)",
+            (
+                "2026-11-28T08:30:00Z",
+                "s-post-ritual",
+                "failed",
+                "openclaw_workspace_first_run_ritual: 請問該怎麼稱呼你？",
+                None,
+            ),
+        )
+
+    summary_contaminated = read_discovery_summary(
+        queue_path=queue_path,
+        tenant_id="tenant-dev",
+        ledger_path=ledger_path,
+        now=now_epoch,
+        release_switched_at=switch_iso,
+    )
+    assert summary_contaminated["closed_text_records"]["last_24h"]["by_reason"] == {"hypothesis_extraction_failed": 1}
+    assert summary_contaminated["llm_calls"]["ritual_events_since_switch"] == 1
+    Handler.board = project_board_from_summary(summary_contaminated)
+
+    assert dpd.main(now=NOW) == 1
+    out_contaminated = capsys.readouterr().out
+    assert "VERDICT failed failed=hypothesis_cards" in out_contaminated
+    assert "reason=ritual_marked_events_since_switch:1" in out_contaminated
+    assert '"ritual_events_since_switch": 1' in out_contaminated
+
+    # 3. Missing release switch input (even with controller started_at present after the 08:30Z event)
+    #    must fail closed with release_switch_time_missing rather than guessing started_at or import time.
+    for key in ("GIT_SHA", "PANTHEON_DEPLOYMENT_SHA", "PANTHEON_DEPLOY_SHA", "BFF_COMMIT",
+                "PANTHEON_RELEASE_SWITCHED_AT", "ACCEPTANCE_RELEASE_SWITCHED_AT"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "distill_controller_state.json").write_text(
+        json.dumps({"started_at": "2026-11-28T10:00:00Z"}), encoding="utf-8"
+    )
+    summary_no_switch = read_discovery_summary(
+        queue_path=queue_path,
+        tenant_id="tenant-dev",
+        ledger_path=ledger_path,
+        now=now_epoch,
+    )
+    assert summary_no_switch["llm_calls"]["ritual_events_status"] == "unavailable"
+    assert summary_no_switch["llm_calls"]["ritual_events_reason"] == "release_switch_time_missing"
+    Handler.board = project_board_from_summary(summary_no_switch)
+    assert dpd.main(now=NOW) == 1
+    out_no_switch = capsys.readouterr().out
+    assert "VERDICT failed failed=hypothesis_cards" in out_no_switch
+    assert "reason=unreadable:ritual_events_since_switch:release_switch_time_missing" in out_no_switch
+
+    # 4. Same-release restart: release SHA switched at 06:00Z, restarted at 10:00Z on the same SHA.
+    release_sha = "7a9674ea259bbac883e42f3ee217b3e8f68170fe"
+    queue.record_release_switch(deployment_sha=release_sha, switched_at=switch_iso)
+    ledger.record_release_switch(deployment_sha=release_sha, switched_at=switch_iso)
+    (tmp_path / "distill_controller_state.json").write_text(
+        json.dumps({"deployment": {"git_sha": release_sha}, "started_at": "2026-11-28T10:00:00Z"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_SHA", release_sha)
+    DistillationJobQueue(queue_path, now=lambda: now_epoch)
+    ExtractionLedger(ledger_path, daily_cap=400, now=lambda: now_epoch)
+    monkeypatch.delenv("GIT_SHA", raising=False)
+    summary_restarted = read_discovery_summary(
+        queue_path=queue_path,
+        tenant_id="tenant-dev",
+        ledger_path=ledger_path,
+        now=now_epoch,
+    )
+    assert summary_restarted["llm_calls"]["release_switched_at"] == switch_iso
+    assert summary_restarted["llm_calls"]["ritual_events_since_switch"] == 1
+    Handler.board = project_board_from_summary(summary_restarted)
+    assert dpd.main(now=NOW) == 1
+    out_restarted = capsys.readouterr().out
+    assert "reason=ritual_marked_events_since_switch:1" in out_restarted
 
 
 @pytest.mark.parametrize("card", [
@@ -369,8 +821,123 @@ def test_probe_skips_naming_missing_variables():
     assert done.returncode == 77 and "ACCEPTANCE_BFF_URL" in done.stdout
 
 
+def test_probe_runs_in_clean_stdlib_only_interpreter_without_site_packages(server):
+    from datetime import timedelta
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ACCEPTANCE_") and k not in ("PYTHONPATH", "PYTHONHOME")
+    }
+    skip_done = subprocess.run(
+        [sys.executable, "-S", str(PROBE)],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert skip_done.returncode == 77, skip_done.stdout + skip_done.stderr
+    assert "ACCEPTANCE_BFF_URL" in skip_done.stdout
+    assert "ModuleNotFoundError" not in (skip_done.stdout + skip_done.stderr)
+
+    now_utc = datetime.now(timezone.utc)
+    iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    today_str = now_utc.strftime("%Y-%m-%d")
+    switch_iso = iso(now_utc - timedelta(hours=3))
+    recent_iso = iso(now_utc - timedelta(hours=1))
+
+    live_board = good_board()
+    live_board["data"]["discovered"][0]["since"] = recent_iso
+    live_board["data"]["discovered"][1]["since"] = iso(now_utc - timedelta(days=5))
+    live_board["data"]["scaffolded"][0]["latest_at"] = recent_iso
+    live_board["data"]["templates"][0]["evaluation"]["evaluation_context"]["window_end"] = today_str
+    live_board["data"]["discovery_summary"]["llm_calls"].update(
+        utc_day=today_str,
+        release_switched_at=switch_iso,
+        ritual_events_oldest_scanned_at=iso(now_utc - timedelta(hours=4)),
+    )
+    live_health = good_health()
+    live_health["data"]["last_success"]["at"] = recent_iso
+    live_health["data"]["downstream_actual_state"]["checked_at"] = recent_iso
+
+    Handler.board = live_board
+    Handler.health = live_health
+    run_env = {
+        **clean_env,
+        "ACCEPTANCE_BFF_URL": server,
+        "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer",
+        "ACCEPTANCE_VIEWER_CLIENT_SECRET": "client-SECRET-VALUE",
+    }
+    pass_done = subprocess.run(
+        [sys.executable, "-S", str(PROBE)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert pass_done.returncode == 0, pass_done.stdout + pass_done.stderr
+    assert "VERDICT passed" in pass_done.stdout
+    assert '"ritual_events_since_switch": 0' in pass_done.stdout
+
+    ritual_board = copy.deepcopy(live_board)
+    ritual_board["data"]["discovery_summary"]["llm_calls"]["ritual_events_since_switch"] = 1
+    ritual_board["data"]["discovery_summary"]["llm_calls"]["ritual_event_timestamps"] = [recent_iso]
+    Handler.board = ritual_board
+    fail_done = subprocess.run(
+        [sys.executable, "-S", str(PROBE)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert fail_done.returncode == 1, fail_done.stdout + fail_done.stderr
+    assert "VERDICT failed failed=hypothesis_cards" in fail_done.stdout
+    assert "reason=ritual_marked_events_since_switch:1" in fail_done.stdout
+
+
+def stale_world(now_utc):
+    """Date every timestamp and date in the normal wire shapes 31 days back."""
+    board, health = good_board(), good_health()
+    stale_at = now_utc - timedelta(days=31)
+    stale = stale_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_day = stale_at.strftime("%Y-%m-%d")
+    for item in board["data"]["discovered"]:
+        item["since"] = stale
+    board["data"]["scaffolded"][0]["latest_at"] = stale
+    board["data"]["templates"][0]["evaluation"]["evaluation_context"]["window_end"] = stale_day
+    board["data"]["discovery_summary"]["llm_calls"].update(
+        utc_day=stale_day, release_switched_at=stale,
+        ritual_events_oldest_scanned_at=stale,
+    )
+    health["data"]["last_success"]["at"] = stale
+    health["data"]["downstream_actual_state"]["checked_at"] = stale
+    return board, health
+
+
+def test_stale_world_fails_at_the_original_clock_window_and_real_now():
+    real_now = datetime.now(timezone.utc)
+    moments = [NOW, NOW.replace(hour=10), NOW.replace(hour=17, minute=34), real_now]
+    # Keep one world stale at every checkpoint, even when this test is run
+    # more than 31 days after the historical failure window.
+    board, health = stale_world(min(moments))
+    for moment in moments:
+        report = dpd.judge(board, health, moment)
+        assert report["verdict"] == "failed", (moment, report)
+        for name, reason in (
+            ("template_search", "last_search_stale"),
+            ("governed_market_dataset", "governed_snapshot_stale"),
+            ("templates_evaluated", "evaluation_stale"),
+            ("distillation_dead_letters", "distillation_state_stale"),
+        ):
+            result = stage(report, name)
+            assert result["status"] == "failed" and result["reason"] == reason, (moment, result)
+
+
 def test_probe_fails_on_a_dated_world_get_only_and_never_prints_secrets(server):
-    done = exec_probe(server)  # the synthetic world is from 2026-11-28; the wall clock is later
+    # The subprocess uses the real UTC clock; all served dates are 31 days
+    # before test time, independently of the fixed NOW used by other tests.
+    Handler.board, Handler.health = stale_world(datetime.now(timezone.utc))
+    done = exec_probe(server)
     out = done.stdout + done.stderr
     assert done.returncode == 1 and "VERDICT failed" in out
     assert "tok-SECRET-VALUE" not in out and "client-SECRET-VALUE" not in out
@@ -408,3 +975,149 @@ def test_both_routes_the_probe_reads_are_get_routes_of_the_real_bff_application(
     registered = {e.raw_path for e in scan_fastapi_routes(bff_main.app) if e.method == "GET"}
     assert dpd.ALPHA_FACTORY.split("?")[0] in registered
     assert dpd.DISTILLATION_HEALTH.rsplit("/", 1)[0] + "/{loop_id}" in registered
+
+
+def test_probe_reports_unsent_separately_from_spend():
+    board = good_board()
+    board["data"]["discovery_summary"]["llm_calls"]["unsent_calls"] = 96
+    values = stage(run(board), "hypothesis_cards")["values"]
+    assert values["calls_today"] == 40
+    assert values["unsent_calls_today"] == 96
+    assert values["cap"] == 400
+    del board["data"]["discovery_summary"]["llm_calls"]["unsent_calls"]
+    assert stage(run(board), "hypothesis_cards")["values"]["unsent_calls_today"] is None
+
+
+@pytest.mark.parametrize('integrity_reason', ['template_checksum_mismatch', 'template_tenant_mismatch'])
+@pytest.mark.parametrize('attempted', [0, 1])
+def test_hosted_20261127_empty_search_cannot_pass_search_or_gate(integrity_reason, attempted):
+    """Rebuild the two real demands that the old probe incorrectly passed on 11/27."""
+    board = good_board()
+    board['data']['scaffolded'] = [
+        {'kind': 'template_search', 'demand_id': demand_id, 'attempt_count': 4,
+         'latest_run_id': run_id, 'latest_at': at, 'outcome': 'completed',
+         'reason': 'search_completed', 'reason_code': 'search_completed',
+         'templates_attempted': attempted, 'excluded_by_reason': {integrity_reason: 171}}
+        for demand_id, run_id, at in (
+            ('rd-796e24e24bf2055d3c42', 'rrun-20261127-032', '2026-11-27T10:07:59Z'),
+            ('rd-975bb89106f1c696a680', 'matching-second-run', '2026-11-27T10:11:48Z'))]
+    report = run(board)
+    search = stage(report, 'template_search')
+    gate = stage(report, 'gate_attempts')
+    assert search['values']['templates_attempted'] == attempted
+    assert search['values']['excluded_by_reason'] == {integrity_reason: 171}
+    if attempted:
+        assert search['status'] == gate['status'] == 'passed'
+        assert gate['values']['working_results'] == 2
+    else:
+        assert search['reason'] == 'last_search_attempted_nothing'
+        assert search['status'] == gate['status'] == 'failed'
+        assert gate['values']['working_results'] == 0
+        # The new typed unavailable response must retain the same explicit failure.
+        board['data']['scaffolded'][-1].update(
+            outcome='failed', reason='template_search_unavailable:template_integrity_mismatch:171',
+            reason_code='template_search_unavailable')
+        assert stage(run(board), 'template_search')['reason'] == 'last_search_attempted_nothing'
+
+
+@pytest.mark.parametrize("earlier_attempt", [False, True])
+@pytest.mark.parametrize("code, owner_reason, expected_code", [
+    ("market_evaluation_over_memory", "market_evaluation_over_memory:346726400+257949696:402653184",
+     "market_evaluation_over_memory"),
+    ("market_evaluation_over_limit", "market_evaluation_over_limit:1001:1000", "market_evaluation_over_limit"),
+    ("dataset_unavailable", "dataset_unavailable:missing_snapshot", "dataset_unavailable"),
+    ("template_search_unavailable", "template_search_unavailable:owner_offline", "template_search_unavailable"),
+    (None, "market_evaluation_over_memory:346726400+257949696:402653184", "market_evaluation_over_memory"),
+    (None, None, "reason_not_recorded"),
+    (None, "search_completed", "search_completed"),
+])
+def test_zero_attempt_refusal_preserves_owner_reason_even_with_earlier_attempts(
+        earlier_attempt, code, owner_reason, expected_code):
+    board = good_board()
+    latest = copy.deepcopy(board["data"]["scaffolded"][0])
+    latest.update(latest_at="2026-11-28T23:13:00Z", templates_attempted=0,
+                  reason_code=code, reason=owner_reason, excluded_by_reason={})
+    board["data"]["scaffolded"] = (board["data"]["scaffolded"] if earlier_attempt else []) + [latest]
+    # Evaluate the 23:13Z hosted incident at its observation time; keep NOW unchanged.
+    now = NOW.replace(hour=23, minute=14)
+    search = dpd.stage_template_search(board, now)
+    gate = dpd.stage_gate_attempts(board, now)
+    assert search["status"] == "failed"
+    assert search["reason"] == "last_search_attempted_nothing:" + expected_code
+    assert search["values"]["templates_attempted"] == 0
+    assert search["values"]["excluded_by_reason"] == {}
+    assert search["values"]["owner_reason"] == owner_reason
+    assert search["values"]["reason_code"] == code
+    assert gate["values"]["working_results"] == int(earlier_attempt)
+    assert gate["status"] == ("passed" if earlier_attempt else "failed")
+
+
+@pytest.mark.parametrize("earlier_case, expected", [
+    ("working", "passed"), ("absent", "failed"), ("other_demand", "failed"),
+    ("outside_window", "failed"), ("zero_attempts", "failed"),
+    ("unavailable", "failed"), ("unfinished", "failed"), ("same_time", "failed"),
+    ("missing_demand", "failed"), ("window_boundary", "passed"),
+])
+def test_zero_attempt_completed_search_requires_earlier_working_result_for_same_demand(earlier_case, expected):
+    board = good_board()
+    earlier = board["data"]["scaffolded"][0]
+    latest = copy.deepcopy(earlier)
+    latest.update(latest_at="2026-11-28T11:00:00Z", templates_attempted=0,
+                  reason_code="search_completed", reason="search_completed")
+    if earlier_case == "other_demand":
+        earlier["demand_id"] = "rd-other"
+    elif earlier_case == "outside_window":
+        earlier["latest_at"] = dpd._iso(NOW - dpd.GATE_WINDOW - timedelta(seconds=1))
+    elif earlier_case == "window_boundary":
+        earlier["latest_at"] = dpd._iso(NOW - dpd.GATE_WINDOW)
+    elif earlier_case == "zero_attempts":
+        earlier["templates_attempted"] = 0
+    elif earlier_case == "unavailable":
+        earlier.update(reason_code="dataset_unavailable", reason="dataset_unavailable", outcome="failed")
+    elif earlier_case == "unfinished":
+        earlier.update(reason_code=None, reason=None, outcome="running")
+    elif earlier_case == "same_time":
+        earlier["latest_at"] = latest["latest_at"]
+    elif earlier_case == "missing_demand":
+        earlier["demand_id"] = latest["demand_id"] = None
+    board["data"]["scaffolded"] = ([] if earlier_case == "absent" else [earlier]) + [latest]
+    search = dpd.stage_template_search(board, NOW)
+    gate = dpd.stage_gate_attempts(board, NOW)
+    assert search["status"] == expected
+    if expected == "passed":
+        assert gate["status"] == "passed"
+        assert gate["values"]["working_results"] == 1
+        assert gate["values"]["by_reason"] == {"last_search_attempted_nothing": 1, "survivorship_limited": 1}
+    else:
+        assert search["reason"] == "last_search_attempted_nothing:search_completed"
+
+
+@pytest.mark.parametrize("extraction_ratio, expected", [(1.0, "passed"), (1.5, "passed"), (1.6, "failed")])
+def test_card_ratio_uses_owner_extraction_step(extraction_ratio, expected):
+    board = good_board()
+    board["data"]["counts"]["llm_calls_today"].update(value=200, distinct_sources=100)
+    board["data"]["discovery_summary"]["llm_calls"].update(
+        extraction_calls=int(extraction_ratio * 100), compile_calls=200 - int(extraction_ratio * 100),
+        extraction_calls_per_source=extraction_ratio)
+    result = stage(run(board), "hypothesis_cards")
+    assert result["status"] == expected
+    values = result["values"]
+    assert values["calls_today"] == 200 and values["calls_per_source"] == 2.0
+    assert values["compile_calls"] == 200 - int(extraction_ratio * 100)
+    assert values["extraction_calls_per_source"] == extraction_ratio
+    assert values["calls_per_source_basis"] == "extraction"
+    if expected == "failed":
+        assert result["reason"] == "llm_calls_per_source_over_limit"
+
+
+@pytest.mark.parametrize("ratio", ["missing", None, "1.0", True, float("nan"), float("inf"), -1])
+def test_missing_or_unreadable_split_keeps_1128_total_failure(ratio):
+    board = good_board()
+    board["data"]["counts"]["llm_calls_today"].update(value=400, distinct_sources=207)
+    if ratio != "missing":
+        board["data"]["discovery_summary"]["llm_calls"]["extraction_calls_per_source"] = ratio
+    result = stage(run(board), "hypothesis_cards")
+    assert result["status"] == "failed" and result["reason"] == "llm_calls_per_source_over_limit"
+    assert result["values"]["calls_per_source"] == 1.932
+    assert result["values"]["calls_per_source_basis"] == "total"
+    assert result["values"]["extraction_calls_per_source"] is None

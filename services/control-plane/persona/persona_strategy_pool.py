@@ -175,6 +175,7 @@ class PoolDecisionRequest(BaseModel):
 
 
 PERSONA_CYCLE_ACTOR = "persona-pool-cycle"
+ENVELOPE_REPUBLISH = "envelope_republish"
 
 
 class ConsultationMemoVerifier(Protocol):
@@ -465,6 +466,27 @@ class PersonaStrategyPoolStore:
         else:
             raise PoolVersionConflict("pool changed concurrently; re-read and retry")
         return dict(body)
+
+    def append_envelope_republish(
+        self, persona_id: str, tenant_id: str, *, expected_version: int, reasons: list[str], actor_id: str,
+    ) -> dict[str, Any]:
+        """Append one version identical to the current one so the running envelope can be republished.
+
+        Only for carrying pool member joined_at into an envelope published before it was carried:
+        the publisher refuses a pool version that is not newer than the running envelope. Members,
+        stages and weights are copied unchanged; this is not a reweight and admits nothing.
+        """
+        current = self.current(persona_id, tenant_id)
+        if current["pool_version"] != expected_version:
+            raise PoolVersionConflict("pool changed; re-read before republishing")
+        decision = {"action": ENVELOPE_REPUBLISH, "status": "republished", "reasons": list(reasons),
+                    "execution_context": "paper", "members_unchanged_from": current["pool_version"]}
+        return self.append(persona_id, tenant_id, AppendPoolVersionRequest(
+            expected_version=expected_version,
+            members=[PoolMember.model_validate(m) for m in current["members"]],
+            change_reason=(f"envelope republish of pool v{current['pool_version']} membership unchanged; "
+                           "carries member joined_at into the running envelope; " + "; ".join(reasons))),
+            actor_id=actor_id, decision=decision)
 
     def _validate_membership(
         self, previous: Mapping[str, Any] | None, members: list[PoolMember], tenant_id: str,
@@ -847,6 +869,8 @@ class PersonaStrategyPoolStore:
                              "days": stats[ref]["days"], "drawdown": stats[ref]["drawdown"]})
         return outcomes
 
+    MAX_REFUSALS = 20
+
     def _record_refusal(
         self,
         persona_id: str,
@@ -855,6 +879,7 @@ class PersonaStrategyPoolStore:
         actor_id: str,
         exc: PoolMemberRefused,
     ) -> None:
+        step = str(getattr(exc, "step", None) or "member")
         for _ in range(8):
             current = self._records.get(persona_id)
             if current is not None and current.get("tenant_id") != tenant_id:
@@ -864,16 +889,40 @@ class PersonaStrategyPoolStore:
                 if current is not None
                 else {"persona_id": persona_id, "tenant_id": tenant_id, "versions": [], "refusals": []}
             )
-            record["refusals"] = list(record.get("refusals", [])) + [
-                {
-                    "refused_at": self._now(),
-                    "actor_id": actor_id,
-                    "artifact_ref": exc.artifact_ref,
-                    "reason": exc.reason,
-                    "attempted_against_version": request.expected_version,
-                    "change_reason": request.change_reason,
-                }
-            ]
+            ts = self._now()
+            refusals = list(record.get("refusals") or [])
+            if (
+                refusals
+                and isinstance(refusals[-1], Mapping)
+                and str(refusals[-1].get("step") or "member") == step
+                and refusals[-1].get("reason") == exc.reason
+                and refusals[-1].get("artifact_ref") == exc.artifact_ref
+            ):
+                newest = dict(refusals[-1])
+                newest.setdefault("refused_at", ts)
+                newest["last_at"] = ts
+                newest["count"] = int(newest.get("count") or 1) + 1
+                newest["step"] = step
+                newest["actor_id"] = actor_id
+                newest["artifact_ref"] = exc.artifact_ref
+                newest["attempted_against_version"] = request.expected_version
+                newest["change_reason"] = request.change_reason
+                refusals[-1] = newest
+            else:
+                refusals.append(
+                    {
+                        "refused_at": ts,
+                        "last_at": ts,
+                        "count": 1,
+                        "step": step,
+                        "actor_id": actor_id,
+                        "artifact_ref": exc.artifact_ref,
+                        "reason": exc.reason,
+                        "attempted_against_version": request.expected_version,
+                        "change_reason": request.change_reason,
+                    }
+                )
+            record["refusals"] = refusals[-self.MAX_REFUSALS :]
             ok, _ = self._records.compare_and_set(persona_id, current, record)
             if ok:
                 return

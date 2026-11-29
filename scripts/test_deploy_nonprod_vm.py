@@ -2505,7 +2505,9 @@ def test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_r
 
     refresh_steps = refresh_wf["jobs"]["refresh"]["steps"]
     refresh_by_id = {s.get("id"): (idx, s) for idx, s in enumerate(refresh_steps) if s.get("id")}
-    assert refresh_by_id["taifex_refresh"][0] < refresh_by_id["refresh"][0]
+    # The 00:30Z backup must fetch official opens before the market-open guard;
+    # TAIFEX remains a separate refresh with its own dataset and egress.
+    assert refresh_by_id["refresh"][0] < refresh_by_id["taifex_refresh"][0]
     assert refresh_by_id["taifex_refresh"][1]["env"]["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-taifex-futures-options-chip"
     assert refresh_by_id["taifex_refresh"][1]["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "taifex_ssf_contracts"
     assert refresh_by_id["taifex_refresh"][1]["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "openapi.taifex.com.tw,www.taifex.com.tw"
@@ -4197,7 +4199,7 @@ def _run_manage_refresh_runtime_shell(
 ) -> tuple[subprocess.CompletedProcess[str], list[str], list[str]]:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     curl_fn = _prune_shell_function("curl_with_retry")
-    manage_fn = _prune_shell_function("manage_source_ingest_refresh_runtime")
+    manage_fn = "\n".join(_prune_shell_function(n) for n in ("source_ingest_restore_clock", "wait_for_source_ingest_restore_readiness", "manage_source_ingest_refresh_runtime"))
 
     fake = tmp_path / "bin"
     fake.mkdir(parents=True, exist_ok=True)
@@ -4239,7 +4241,7 @@ sys.exit(1 if n <= {fail_attempts} else 0)
 
     sleep = fake / "sleep"
     sleep.write_text(
-        f'#!/usr/bin/env bash\necho "$*" >> "{sleep_log}"\n',
+        f'#!/usr/bin/env bash\necho "$*" >> "{sleep_log}"\necho $(( $(cat "{tmp_path / "clock"}" 2>/dev/null || echo 0) + $1 )) > "{tmp_path / "clock"}"\n',
         encoding="utf-8",
     )
     sleep.chmod(0o755)
@@ -4254,6 +4256,7 @@ sys.exit(1 if n <= {fail_attempts} else 0)
         + curl_fn
         + "\n"
         + manage_fn
+        + f'\nsource_ingest_restore_clock() {{ cat "{tmp_path / "clock"}" 2>/dev/null || echo 0; }}\n'
         + f'\nmanage_source_ingest_refresh_runtime "{env_file}" "{action}" "sha256:aa" "2330.TW"\n'
     )
     proc = subprocess.run(
@@ -4265,14 +4268,15 @@ sys.exit(1 if n <= {fail_attempts} else 0)
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     curls = curl_log.read_text(encoding="utf-8").splitlines() if curl_log.exists() else []
     sleeps = sleep_log.read_text(encoding="utf-8").splitlines() if sleep_log.exists() else []
     return proc, curls, sleeps
 
 
-@pytest.mark.parametrize("action", ["bounded", "restore"])
-def test_manage_source_ingest_refresh_runtime_waits_for_readyz_36x5_on_bounded_and_restore(
+@pytest.mark.parametrize("action", ["bounded"])
+def test_manage_source_ingest_refresh_runtime_waits_for_readyz_36x5_on_bounded(
     tmp_path: Path, action: str
 ) -> None:
     # 18 failures (= 90s warmup, exceeding the old 12x5=60s restore cap and previously
@@ -4703,7 +4707,7 @@ docker() {{
     "ps -a -q --filter label=com.docker.compose.project=pantheon --filter label=com.docker.compose.service="*)
       case "$*" in
         *"status=created"*) : ;;
-        *"service=source-ingest "*|*"service=source-ingest") echo cid-src ;;
+        *"service=source-ingest "*|*"service=source-ingest") echo cid-src; [[ -z "${{FAKE_EXTRA_SOURCE_INGEST:-}}" ]] || echo cid-src-2 ;;
         *) : ;;
       esac ;;
     "rm -f 62f4371e62ff") : > "$STATE/created" ;;
@@ -4791,7 +4795,7 @@ verify_source_ingest_container_counts; echo "VERIFY=$?"
 def _steady_check_run(tmp_path: Path, *, running: bool, mode: str = "collector_steady_pull") -> tuple[subprocess.CompletedProcess[str], list[str], dict]:
     fns = "\n".join(
         _prune_shell_function(n)
-        for n in ("remove_source_ingest_compose_leftovers", "verify_source_ingest_container_counts", "execute_steady_posture_check")
+        for n in ("remove_source_ingest_compose_leftovers", "verify_source_ingest_container_counts", "steady_posture_problem", "execute_steady_posture_check")
     )
     calls = tmp_path / "calls"
     out = tmp_path / "steady.json"
@@ -6401,7 +6405,8 @@ def _steady_harness(tmp_path: Path, body: str, *, health_script: str = "echo hea
         for n in (
             "remove_source_ingest_compose_leftovers", "verify_source_ingest_container_counts",
             "steady_check_find_refresh_orphans", "steady_check_settle_refresh_orphans",
-            "steady_check_cleanup_call_files", "steady_check_health_bound_seconds", "execute_steady_posture_check",
+            "steady_check_cleanup_call_files", "steady_check_health_bound_seconds", "steady_posture_problem",
+            "execute_steady_posture_check",
         )
     )
     calls = tmp_path / "calls"
@@ -6554,8 +6559,8 @@ _RUN_FUNCTIONS = (
     "steady_check_find_refresh_orphans", "steady_check_settle_refresh_orphans", "steady_check_cleanup_call_files",
     "steady_check_health_bound_seconds", "bounded_runtime_state_dir", "bounded_runtime_list_state_dirs",
     "bounded_runtime_state_set", "bounded_runtime_record_memory", "bounded_runtime_market_open_guard",
-    "bounded_runtime_validate_profile", "bounded_runtime_restore_from_state", "bounded_runtime_restore_all_states",
-    "execute_steady_posture_check", "execute_bounded_source_refresh_entrypoint",
+    "bounded_runtime_validate_profile", "bounded_runtime_matches_steady_record", "bounded_runtime_retire_if_not_in_place", "bounded_runtime_restore_from_state",
+    "bounded_runtime_restore_all_states", "steady_posture_problem", "execute_steady_posture_check", "run_finmind_broker_whole_market", "execute_bounded_source_refresh_entrypoint",
 )
 
 
@@ -6640,12 +6645,13 @@ docker() {{
     "inspect --format {{{{.State.OOMKilled}}}} cid-src") echo {'true' if self.oom else 'false'} ;;
     "exec cid-src cat /sys/fs/cgroup/memory.peak") echo {self.peak} ;;
     "inspect --format {{{{json .Config.Env}}}} cid-src") echo '["A=1"]' ;;
-    "inspect --format {{{{.State.Status}}}} "*) echo exited ;;
-    "ps -a -q --filter name=^pantheon-bounded-refresh-"*) : ;;
+    "image inspect "*) grep -qxF -- "${{@: -1}}" "{self.dir / 'missing_images'}" 2>/dev/null && return 1 ;;
+    "inspect --format {{{{.State.Status}}}} "*) grep -qxF -- "${{@: -1}}" "{self.dir / 'gone_containers'}" 2>/dev/null && return 1; echo exited ;;
+    "ps -a -q --filter name=^pantheon-bounded-refresh-"*) cat "{self.dir / 'bounded_containers'}" 2>/dev/null ;;
     "ps -a -q --filter label=com.docker.compose.project=pantheon"*)
       case "$*" in
         *"status=created"*) cat "$CREATED" ;;
-        *"service=source-ingest "*|*"service=source-ingest") echo cid-src ;;
+        *"service=source-ingest "*|*"service=source-ingest") echo cid-src; [[ -z "${{FAKE_EXTRA_SOURCE_INGEST:-}}" ]] || echo cid-src-2 ;;
         *) : ;;
       esac ;;
     "rm -f "*) : ;;
@@ -6900,8 +6906,8 @@ def test_trading_day_before_market_open_restores_steady_once_and_marks_remaining
 @pytest.mark.parametrize(
     ("now", "blocked"),
     [
-        ("2026-11-18T00:34:00Z", False),   # Wednesday, a profile still fits before 00:55Z
-        ("2026-11-18T00:35:00Z", True),    # last start: 00:55Z minus profile and restore budgets
+        ("2026-11-18T00:29:00Z", False),   # Wednesday, a profile still fits before 00:55Z
+        ("2026-11-18T00:30:00Z", True),    # last start: 00:55Z minus profile and restore budgets
         ("2026-11-18T00:56:00Z", True),
         ("2026-11-18T05:29:00Z", True),    # still inside the session
         ("2026-11-18T07:00:00Z", False),   # after the close: the normal afternoon cron
@@ -6914,6 +6920,30 @@ def test_market_open_guard_window(now: str, blocked: bool) -> None:
     proc = subprocess.run(["bash", "-c", f'{script}\nbounded_runtime_market_open_guard; echo "GUARD=$?"'],
                           env={**os.environ, "PANTHEON_REFRESH_NOW": now}, capture_output=True, text=True, check=False)
     assert f"GUARD={0 if blocked else 1}" in proc.stdout, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("now", "blocked"),
+    [("2026-11-30T00:25:45Z", False), ("2026-11-30T00:30:00Z", True)],
+)
+def test_market_open_guard_backup_dispatch_with_default_budgets(now: str, blocked: bool) -> None:
+    # The external backup timer fires at 08:25 Taipei. Allow 45s dispatch
+    # latency while retaining the 900s profile + 600s cold-start restore reserve.
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"PANTHEON_REFRESH_PROFILE_BUDGET_SECONDS", "PANTHEON_REFRESH_RESTORE_BUDGET_SECONDS"}
+    }
+    env["PANTHEON_REFRESH_NOW"] = now
+    script = _prune_shell_function("bounded_runtime_market_open_guard")
+    proc = subprocess.run(
+        ["bash", "-c", f"{script}\nbounded_runtime_market_open_guard"],
+        env=env, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert proc.returncode == (0 if blocked else 1), proc.stdout + proc.stderr
+    if blocked:
+        assert "market_open_0055z" in proc.stdout and "last profile start 00:30Z" in proc.stdout
+    else:
+        assert proc.stdout == ""
 
 
 def test_profile_outside_the_run_union_or_finmind_without_token_is_rejected_before_any_change(tmp_path: Path) -> None:
@@ -6956,8 +6986,668 @@ def test_next_run_restores_the_bounded_runtime_a_dead_run_left_before_recording_
     assert sorted(p.name for p in host.state_root.glob("pantheon-bounded-runtime-*")) == ["pantheon-bounded-runtime-9002"]
 
 
+# --- TW-REFRESH-STALE-BOUNDED-RUNTIME-RECORD-BLOCKS-REFRESH-20261127: stale records are retired, not restored ---
+
+_SHA_OLD = "sha256:" + "0" * 64
+
+
+def _write_stale_record(host: _BoundedRuntimeHost, run_id: str, *, phase: str, enter_count: int, image: str,
+                        steady_ids: str = "old-sched old-proj") -> Path:
+    record = host.state_root / f"pantheon-bounded-runtime-{run_id}"
+    record.mkdir()
+    (record / "pre_env.json").write_text('["A=1"]\n', encoding="utf-8")
+    (record / "state.env").write_text(
+        f"BR_PHASE={phase}\nBR_IMAGE_ID={image}\nBR_STEADY_IDS='{steady_ids}'\nBR_CONTROLLER_MODE=collector_steady_pull\n"
+        f"BR_LEASE_SECONDS=120\nBR_HOSTS={host.union}\nBR_FINMIND=true\nBR_ENTER_COUNT={enter_count}\n",
+        encoding="utf-8",
+    )
+    return record
+
+
+def test_never_entered_record_of_a_dead_run_on_an_older_release_is_retired_and_the_refresh_proceeds(tmp_path: Path) -> None:
+    # Replay of run 45985422058: captured, never entered, its image three releases old and gone, its steady
+    # containers gone, a healthy newer source-ingest running. Every later refresh used to fail on it.
+    host = _BoundedRuntimeHost(tmp_path, run_id="46075700478")
+    record = _write_stale_record(host, "45985422058", phase="captured", enter_count=0, image=_SHA_OLD)
+    (tmp_path / "missing_images").write_text(_SHA_OLD + "\n", encoding="utf-8")
+    (tmp_path / "gone_containers").write_text("old-sched\nold-proj\n", encoding="utf-8")
+    retired_log = host.state_root / "pantheon-bounded-runtime-retired.log"
+    retired_log.write_text("".join(f"old receipt {i}\n" for i in range(5)), encoding="utf-8")
+    proc, outcome = host.run_profile(0, *_FULL_RUN_PROFILES[2], extra_env={"BOUNDED_RUNTIME_RETIRED_LOG_LINES": "3"})
+    assert outcome["status"] == "completed", (outcome, proc.stdout[-800:], proc.stderr[-800:])
+    assert "bounded_runtime_stale_restore_failed" not in proc.stdout + proc.stderr
+    # Nothing of the dead record was restored: the only recreate is this run's own bounded runtime.
+    assert [e.split()[0] for e in host.event_lines()] == ["bounded"], host.event_lines()
+    assert "docker start old-sched old-proj" not in host.docker_calls()
+    receipt = (f"bounded runtime record retired: run=45985422058 phase=captured enter_count=0 reason=never_entered "
+               f"recorded_image={_SHA_OLD} current_image={_SHA_A}")
+    assert receipt in proc.stdout, proc.stdout
+    assert not record.exists()
+    assert sorted(p.name for p in host.state_root.glob("pantheon-bounded-runtime-[0-9]*")) == ["pantheon-bounded-runtime-46075700478"]
+    # The receipt log keeps a bounded tail and does not match the record glob.
+    lines = retired_log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3 and lines[:2] == ["old receipt 3", "old receipt 4"] and receipt in lines[2], lines
+    # The run's own steady check restores its own bounded runtime once, as before.
+    _, steady = host.steady_check()
+    assert steady["status"] == "healthy" and steady["reason"] == "bounded_runtime_restored_once", steady
+    assert [e.split()[0] for e in host.event_lines()] == ["bounded", "restore"]
+
+
+def test_entered_record_superseded_by_a_later_release_is_retired_by_the_steady_check(tmp_path: Path) -> None:
+    host = _BoundedRuntimeHost(tmp_path, run_id="9100")
+    record = _write_stale_record(host, "9001", phase="entered", enter_count=1, image=_SHA_OLD)
+    proc, steady = host.steady_check()
+    assert steady["status"] == "healthy" and steady["reason"] == "bounded_runtime_record_retired", (steady, proc.stdout)
+    assert host.event_lines() == [], "the recorded (older) image is never restored"
+    assert "docker start old-sched old-proj" not in host.docker_calls()
+    assert "reason=superseded_by_release" in proc.stdout and f"recorded_image={_SHA_OLD} current_image={_SHA_A}" in proc.stdout
+    assert not record.exists()
+
+
+def test_never_entered_record_with_an_unhealthy_steady_posture_is_restored_as_recorded(tmp_path: Path) -> None:
+    host = _BoundedRuntimeHost(tmp_path, run_id="9100")
+    record = _write_stale_record(host, "9001", phase="captured", enter_count=0, image=_SHA_A, steady_ids="steady-sched steady-proj")
+    host.mode_file.write_text("bounded\n", encoding="utf-8")   # the dead run had already stopped the steady controller
+    proc, steady = host.steady_check()
+    assert "not healthy (source-ingest-scheduler_not_running); restoring it as recorded" in proc.stdout, proc.stdout
+    assert [e.split()[0] for e in host.event_lines()] == ["restore"]
+    assert "docker start steady-sched steady-proj" in host.docker_calls()
+    assert steady["status"] == "healthy" and steady["reason"] == "bounded_runtime_restored_once", steady
+    assert not record.exists()
+
+
+def test_entered_record_with_its_bounded_runtime_in_place_restores_as_before(tmp_path: Path) -> None:
+    host = _BoundedRuntimeHost(tmp_path, run_id="9100")
+    record = _write_stale_record(host, "9001", phase="entered", enter_count=1, image=_SHA_A, steady_ids="steady-sched steady-proj")
+    (tmp_path / "bounded_containers").write_text("bx1\n", encoding="utf-8")
+    host.mode_file.write_text("bounded\n", encoding="utf-8")
+    proc, outcome = host.run_profile(0, *_FULL_RUN_PROFILES[2])
+    (tmp_path / "bounded_containers").write_text("", encoding="utf-8")
+    assert outcome["status"] == "completed", (outcome, proc.stderr[-800:])
+    assert [e.split()[0] for e in host.event_lines()] == ["restore", "bounded"], host.event_lines()
+    calls = host.docker_calls()
+    assert "docker rm -f bx1" in calls and "docker start steady-sched steady-proj" in calls
+    assert "record retired" not in proc.stdout
+    assert not record.exists()
+
+
+@pytest.mark.parametrize("failure,part", [("image", "recorded_image_missing"), ("counts", "container_counts")])
+def test_genuine_stale_restore_failure_keeps_the_record_and_names_the_failing_part(tmp_path: Path, failure: str, part: str) -> None:
+    host = _BoundedRuntimeHost(tmp_path, run_id="9100")
+    record = _write_stale_record(host, "9001", phase="entered", enter_count=1, image=_SHA_A, steady_ids="steady-sched steady-proj")
+    (tmp_path / "bounded_containers").write_text("bx1\n", encoding="utf-8")
+    if failure == "image":
+        (tmp_path / "missing_images").write_text(_SHA_A + "\n", encoding="utf-8")
+    else:
+        # A second source-ingest container stays behind: the count check fails.
+        host.created_file.write_text("", encoding="utf-8")
+    extra = {} if failure == "image" else {"FAKE_EXTRA_SOURCE_INGEST": "1"}
+    proc, outcome = host.run_profile(0, *_FULL_RUN_PROFILES[2], extra_env=extra)
+    text = proc.stdout + proc.stderr
+    assert f"bounded_runtime_stale_restore_failed: run_9001:{part}" in text, text[-1500:]
+    assert outcome.get("status") == "failed" and part in outcome.get("reason", ""), outcome
+    assert record.exists() and (record / "state.env").exists(), "a failed restore keeps the record"
+    assert "record retired" not in proc.stdout
+    if failure == "image":
+        assert not any(e.startswith("restore") for e in host.event_lines()), "a missing image is never recreated"
+
+
+
+# --- TW-REFRESH-RESTORE-IN-PLACE-AND-COLD-START-WAIT-20261128 ---
+
+@pytest.mark.parametrize("mismatch", ["", "env", "stopped", "source_stopped", "bounded", "unhealthy"])
+def test_kept_entered_record_retires_only_with_the_complete_recorded_steady_posture(tmp_path: Path, mismatch: str) -> None:
+    host = _BoundedRuntimeHost(tmp_path, run_id="9100")
+    record = _write_stale_record(host, "9001", phase="entered", enter_count=1, image=_SHA_A,
+                                 steady_ids="steady-sched steady-proj")
+    (record / "pre_env.json").write_text('["FINMIND_API_TOKEN=steady-old","A=1"]')
+    script = host._prelude() + host.fns + """
+eval "$(declare -f docker | sed '1s/docker/docker_base/')"
+docker() {
+  case "$*" in
+    "inspect --format {{.State.Status}} "*)
+      if [[ "$MISMATCH" == stopped && "${@: -1}" == steady-proj ]] || [[ "$MISMATCH" == source_stopped && "${@: -1}" == cid-src ]]; then
+        echo exited
+      else echo running; fi ;;
+    "inspect --format {{json .Config.Env}} cid-src")
+      if [[ "$MISMATCH" == env ]]; then echo '["A=2","FINMIND_API_TOKEN=steady-old"]'; else docker_base "$@"; fi ;;
+    "ps -a -q --filter name=^pantheon-bounded-refresh-"*) [[ "$MISMATCH" != bounded ]] || echo bx1 ;;
+    *) docker_base "$@" ;;
+  esac
+}
+"""
+    if mismatch == "unhealthy":
+        script += 'steady_posture_problem() { reason="source-ingest_unhealthy"; }\n'
+    script += f'bounded_runtime_restore_from_state "{record}"\n'
+    proc = subprocess.run(["bash", "-c", script], env={**host._env("", "", ""), "MISMATCH": mismatch},
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    if not mismatch:
+        assert host.event_lines() == [], "an already restored source-ingest must not be recreated"
+        assert "reason=restored_in_place" in proc.stdout
+        assert "docker start steady-sched steady-proj" not in host.docker_calls()
+        assert "reason=restored_in_place" in (host.state_root / "pantheon-bounded-runtime-retired.log").read_text()
+    else:
+        assert [e.split()[0] for e in host.event_lines()] == ["restore"]
+        assert "reason=restored_in_place" not in proc.stdout
+    assert not record.exists()
+
+
+@pytest.mark.parametrize("health,posture,ready,expected", [("starting", "", True, 0), ("starting", "source-ingest_unhealthy", True, 1), ("starting", "", False, 1), ("unhealthy", "", True, 1)])
+def test_restore_readiness_timeout_rechecks_starting_posture_once(tmp_path: Path, health: str, posture: str, ready: bool, expected: int) -> None:
+    host = _BoundedRuntimeHost(tmp_path)
+    record = _write_stale_record(host, "9001", phase="entered", enter_count=1, image=_SHA_A,
+                                 steady_ids="steady-sched steady-proj")
+    checks = tmp_path / "checks"
+    script = host._prelude() + host.fns + f"""
+bounded_runtime_retire_if_not_in_place() {{ return 1; }}
+manage_source_ingest_refresh_runtime() {{ return 75; }}
+curl() {{ return {0 if ready else 1}; }}
+steady_posture_problem() {{ echo check >> "{checks}"; reason="{posture}"; }}
+eval "$(declare -f docker | sed '1s/docker/docker_base/')"
+docker() {{
+  case "$*" in
+    "inspect --format {{{{if .State.Health}}}}"*) echo {health} ;;
+    *) docker_base "$@" ;;
+  esac
+}}
+bounded_runtime_restore_from_state "{record}"
+"""
+    proc = subprocess.run(["bash", "-c", script], env=host._env("", "", ""), capture_output=True, text=True, timeout=30)
+    assert proc.returncode == expected, proc.stdout + proc.stderr
+    assert (checks.read_text().splitlines() if checks.exists() else []) == (["check"] if health == "starting" else [])
+    assert record.exists() == bool(expected)
+
+
+
+
+@pytest.mark.parametrize("image", ["", _SHA_OLD])
+def test_restored_in_place_match_rejects_missing_or_different_image(tmp_path: Path, image: str) -> None:
+    host = _BoundedRuntimeHost(tmp_path)
+    record = _write_stale_record(host, "9001", phase="entered", enter_count=1, image=_SHA_A)
+    script = host._prelude() + host.fns + f"""
+BR_IMAGE_ID={_SHA_A}
+bounded_runtime_matches_steady_record "{record}" cid-src "{image}"
+"""
+    proc = subprocess.run(["bash", "-c", script], env=host._env("", "", ""), capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 1
+    assert host.event_lines() == []
+
+def test_manage_restore_uses_the_longer_deadline_and_preserves_timeout_status(tmp_path: Path) -> None:
+    # Exercise the actual Python recreate/env validation plus shell wait routing.
+    for failures, expected in [(40, 0), (100, 75)]:
+        run_dir = tmp_path / str(failures)
+        run_dir.mkdir()
+        proc, curls, sleeps = _run_manage_refresh_runtime_shell(run_dir, "restore", fail_attempts=failures)
+        assert proc.returncode == expected, proc.stderr
+        assert len(curls) == (41 if failures == 40 else 60)
+        assert sleeps == ["5"] * (40 if failures == 40 else 60)
+
+def test_restore_ready_wait_uses_an_injected_monotonic_deadline(tmp_path: Path) -> None:
+    # Curl time counts too: simulate a 193-second cold start, then a wait that never becomes ready.
+    for ready_at, expected in [(193, 0), (9999, 75)]:
+        clock = tmp_path / f"clock-{ready_at}"
+        clock.write_text("0")
+        script = _prune_shell_function("wait_for_source_ingest_restore_readiness") + f"""
+source_ingest_restore_clock() {{ cat "{clock}"; }}
+sleep() {{ echo $(( $(cat "{clock}") + $1 )) > "{clock}"; }}
+curl() {{
+  local now=$(cat "{clock}")
+  echo $((now + 5)) > "{clock}"
+  (( now >= {ready_at} ))
+}}
+wait_for_source_ingest_restore_readiness
+"""
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+        assert proc.returncode == expected, proc.stderr
+        assert int(clock.read_text()) == (205 if expected == 0 else 300)
+
 def test_preflight_waits_for_a_warming_up_source_ingest_instead_of_failing_on_one_short_call() -> None:
     snapshot = {"snapshot_id": "s", "event_time": "2026-10-02T06:00:00Z", "calendar_evidence": {"market": "TWSE"}}
     result, _ = _run_real_taiwan_preflight(snapshot, calendar_valid=True, fail_first=2)
     assert (result["status"], result["reason"]) == ("skipped", "holiday")
     assert "timeout=3" not in (ROOT / "scripts/deploy_nonprod_vm.sh").read_text(encoding="utf-8").split("<<'PREFLIGHT_PY'", 1)[1].split("PREFLIGHT_PY", 1)[0]
+
+
+def _dry_run_dev(extra_env: dict[str, str]) -> subprocess.CompletedProcess:
+    env = {"PATH": "/usr/bin:/bin:/usr/local/bin", **extra_env}
+    return subprocess.run(
+        [
+            str(DEPLOY_SCRIPT), "--environment", "dev",
+            "--sha", "95a1455e3dc1a275b8d541fd2c432c3971013308",
+            "--project-id", "pantheon-dev-20260902", "--dry-run",
+        ],
+        capture_output=True, text=True, check=False, cwd=ROOT, env=env,
+    )
+
+
+def test_dev_deploy_maps_agora_paper_execution_token_without_printing_it() -> None:
+    """AGORA-PAPER-INTENT-EXECUTION-20261127: configured=true|false info only, never the value."""
+    secret = "s3cret-agora-paper-execution-token-value"
+    configured = _dry_run_dev({"DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN": secret})
+    assert configured.returncode == 0, configured.stderr
+    assert "dev_agora_paper_execution_service_token_configured=true" in configured.stdout
+    assert secret not in configured.stdout + configured.stderr
+
+    # No new deploy gate: an unset secret is reported, not refused.
+    unset = _dry_run_dev({})
+    assert unset.returncode == 0, unset.stderr
+    assert "dev_agora_paper_execution_service_token_configured=false" in unset.stdout
+
+
+def test_dev_deploy_wires_agora_paper_execution_token_through_secret_pattern() -> None:
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert 'AGORA_PAPER_EXECUTION_SERVICE_TOKEN="${AGORA_PAPER_EXECUTION_SERVICE_TOKEN:-$DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN}"' in script
+    assert 'AGORA_PAPER_EXECUTION_SERVICE_TOKEN=$(shell_quote "${AGORA_PAPER_EXECUTION_SERVICE_TOKEN:-}")' in script
+    # The hosted compose run is never the local profile.
+    assert "AGORA_PAPER_EXECUTION_TOKEN_PROFILE=hosted" in script
+    # No deploy refusal keyed on this token (2026-11-17 rule).
+    assert not re.search(r"error \"[^\"]*AGORA_PAPER_EXECUTION", script)
+    workflow = (ROOT / ".github/workflows/nonprod-deploy.yml").read_text(encoding="utf-8")
+    line = "DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN: ${{ secrets.DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN }}"
+    assert workflow.count(line) == workflow.count(
+        "DEV_OPENCLAW_ADAPTER_SERVICE_TOKEN: ${{ secrets.DEV_OPENCLAW_ADAPTER_SERVICE_TOKEN }}"
+    )
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert compose.count("AGORA_PAPER_EXECUTION_TOKEN_PROFILE: ${AGORA_PAPER_EXECUTION_TOKEN_PROFILE:-local}") == 2
+
+
+# --- SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127: whole-market broker run inside source-ingest ---
+
+def _extract_broker_whole_market_func() -> str:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    start = text.index("run_finmind_broker_whole_market() {")
+    end = text.index("\ncheck_taiwan_refresh_preflight() {", start)
+    return text[start:end]
+
+
+def _run_whole_market_func(tmp_path: Path, exec_mode: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    """exec_mode: 'real' runs the in-container python locally (repo on PYTHONPATH, no network: no token);
+    'complete' / 'garbage' print a canned receipt / non-JSON."""
+    import sys as _sys
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "docker_calls.jsonl"
+    (bin_dir / "docker").write_text(f"""#!{_sys.executable}
+import json, os, subprocess, sys
+args = sys.argv[1:]
+with open({str(calls)!r}, "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if args[:1] == ["compose"]:
+    print("cid-source-ingest"); sys.exit(0)
+if args[:1] == ["exec"]:
+    code = sys.stdin.read()
+    assert "run_whole_market_session" in code
+    mode = {exec_mode!r}
+    if mode == "complete":
+        print(json.dumps({{"status": "complete", "rows": 80000, "stored_symbol_count": 2000, "requests_made": 1,
+                          "fallback_required": False}}))
+    elif mode == "garbage":
+        print("Traceback: boom")
+    else:
+        env = dict(os.environ)
+        i = 0
+        while i < len(args):
+            if args[i] == "-e":
+                k, _, v = args[i + 1].partition("=")
+                if v or "=" in args[i + 1]:
+                    env[k] = v
+                i += 2
+            else:
+                i += 1
+        env["PYTHONPATH"] = {str(ROOT)!r}
+        env["SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT"] = {str(tmp_path / "mds")!r}
+        sys.exit(subprocess.run([{_sys.executable!r}, "-c", code], env=env).returncode)
+    sys.exit(0)
+sys.exit(1)
+""")
+    (bin_dir / "docker").chmod(0o755)
+    script = tmp_path / "run.sh"
+    script.write_text("set -euo pipefail\ninfo() { :; }\n" + _extract_broker_whole_market_func()
+                      + '\nrun_finmind_broker_whole_market\nprintf "%s\\n" "${BROKER_WHOLE_MARKET_JSON}"\n')
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FINMIND_API_TOKEN": "",
+           "SOURCE_INGEST_BOUNDED_TRADE_DATE": "2026-11-20"}
+    env.pop("FINMIND_API_TOKEN")
+    proc = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, check=False, timeout=120)
+    return proc, [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+
+def test_whole_market_func_passes_token_by_name_and_restricts_egress(tmp_path: Path) -> None:
+    proc, calls = _run_whole_market_func(tmp_path, "complete")
+    assert proc.returncode == 0, proc.stderr
+    receipt = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert receipt["status"] == "complete" and receipt["fallback_required"] is False
+    exec_args = next(c for c in calls if c[:1] == ["exec"])
+    assert "FINMIND_API_TOKEN" in exec_args  # by name only, never NAME=value
+    assert not any(a.startswith("FINMIND_API_TOKEN=") for a in exec_args)
+    assert "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=api.finmindtrade.com,storage.googleapis.com" in exec_args
+    assert "cid-source-ingest" in exec_args
+
+
+def test_whole_market_func_without_receipt_requires_fallback(tmp_path: Path) -> None:
+    proc, _ = _run_whole_market_func(tmp_path, "garbage")
+    assert proc.returncode == 0, proc.stderr
+    receipt = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert receipt["status"] == "failed" and receipt["fallback_required"] is True and receipt["requests_made"] == 0
+
+
+def test_whole_market_in_container_python_runs_and_reports_missing_credential(tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow")
+    proc, _ = _run_whole_market_func(tmp_path, "real")
+    assert proc.returncode == 0, proc.stderr
+    receipt = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert receipt["status"] == "credential_unavailable" and receipt["fallback_required"] is True
+    assert receipt["trade_date"] == "2026-11-20" and receipt["requests_made"] == 0
+    assert (tmp_path / "mds/receipts/tw_broker_whole_market/date=2026-11-20.json").is_file()
+
+
+def test_entrypoint_whole_market_complete_skips_per_symbol_path_and_refusal_falls_back() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    start = text.index("execute_bounded_source_refresh_entrypoint() {")
+    body = text[start:text.index('preflight_output="$(check_taiwan_refresh_preflight', start)]
+    hook = body[body.index("    run_finmind_broker_whole_market || true\n"):]
+    # complete/already_complete -> completed; partial -> partial (never fresh); both return before any job.
+    assert '[[ "${wm_status}" == "complete" || "${wm_status}" == "already_complete" ]] && wm_outcome_status="completed"' in hook
+    assert 'local wm_outcome_status="partial"' in hook
+    assert hook.index('write_bounded_refresh_outcome "${wm_outcome_status}"') < hook.index("return 0") < hook.index("COORDINATOR NOTICE")
+    # The outcome file carries the receipt and, on fallback, a coordinator notice.
+    assert 'payload["broker_whole_market"] = wm' in text and 'payload["coordinator_notice"]' in text
+
+
+# --- SOURCE-BROKER-TWO-YEAR-BACKFILL-HOSTED-20261127: two-year broker backfill inside source-ingest ---
+
+def _extract_broker_backfill_funcs() -> str:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    stamp_start = text.index("stamp_refresh_call_id() {")
+    stamp_end = text.index("\n# Proves the latest closed Taiwan session", stamp_start)
+    bf_start = text.index("run_finmind_broker_backfill() {")
+    bf_end = text.index("\nexecute_bounded_source_refresh_entrypoint() {", bf_start)
+    return text[stamp_start:stamp_end] + "\n" + text[bf_start:bf_end]
+
+
+def _run_broker_backfill_func(
+    tmp_path: Path,
+    exec_mode: str,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], Path]:
+    import sys as _sys
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    state_root = tmp_path / "br_state"
+    state_root.mkdir(exist_ok=True)
+    events_file = tmp_path / "br_events.log"
+    calls = tmp_path / "docker_calls.jsonl"
+    img_sha = "a" * 64
+    (bin_dir / "docker").write_text(f"""#!{_sys.executable}
+import json, os, subprocess, sys
+args = sys.argv[1:]
+with open({str(calls)!r}, "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+joined = " ".join(args)
+if args[:1] == ["compose"]:
+    if "images -q source-ingest" in joined:
+        print({img_sha!r}); sys.exit(0)
+    if "ps --status running -q source-ingest-scheduler" in joined:
+        print("steady-sched"); sys.exit(0)
+    if "ps --status running -q source-ingest-agora-projector" in joined:
+        print("steady-proj"); sys.exit(0)
+    if "ps -q source-ingest" in joined or "ps -a -q source-ingest" in joined:
+        print("cid-source-ingest"); sys.exit(0)
+    sys.exit(0)
+if args[:1] == ["inspect"]:
+    target = args[-1]
+    fmt = args[2] if len(args) > 2 else ""
+    if "{{.Image}}" in fmt:
+        print("sha256:" + {img_sha!r}); sys.exit(0)
+    if "{{json .Config.Env}}" in fmt:
+        if target == "steady-sched":
+            print('["PANTHEON_TENANT_ID=t","PANTHEON_ENV=dev","GIT_SHA=gitsha1","SOURCE_INGEST_CONTROLLER_MODE=collector_steady_pull"]')
+        else:
+            print('["A=1","FINMIND_API_TOKEN=steady-old"]')
+        sys.exit(0)
+    if "{{.HostConfig.Memory}}" in fmt:
+        print(os.environ.get("FAKE_LIMIT_BYTES", "6442450944")); sys.exit(0)
+    if "{{.State.OOMKilled}}" in fmt:
+        print(os.environ.get("FAKE_OOM", "false")); sys.exit(0)
+    sys.exit(0)
+if args[:2] == ["image", "inspect"]:
+    print("sha256:" + {img_sha!r}); sys.exit(0)
+if args[:1] in (["stop"], ["start"], ["rm"]):
+    sys.exit(0)
+if args[:1] == ["ps"]:
+    if "service=source-ingest" in joined and "status=created" not in joined:
+        print("cid-source-ingest")
+    sys.exit(0)
+if args[:1] == ["exec"]:
+    if args[-2:] == ["cat", "/sys/fs/cgroup/memory.peak"]:
+        print(os.environ.get("FAKE_PEAK_BYTES", "545259520")); sys.exit(0)
+    code = sys.stdin.read()
+    assert "run_backfill" in code and "verify_two_year_backfill_coverage" in code
+    mode = {exec_mode!r}
+    if mode == "ok":
+        print(json.dumps({{
+            "connector_id": "tw-finmind-broker-daily-report",
+            "dataset": "tw_broker_top",
+            "mode": "two_year_backfill",
+            "status": "ok",
+            "completed_count": 3,
+            "requests_made": 3,
+            "top_records": 120,
+            "detail_records": 0,
+            "total_stored_sessions": 3,
+        }}))
+    elif mode == "garbage":
+        print("Traceback: boom")
+    else:
+        env = dict(os.environ)
+        i = 0
+        while i < len(args):
+            if args[i] == "-e":
+                k, _, v = args[i + 1].partition("=")
+                if v or "=" in args[i + 1]:
+                    env[k] = v
+                i += 2
+            else:
+                i += 1
+        env["PYTHONPATH"] = {str(ROOT)!r}
+        env["SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT"] = {str(tmp_path / "mds")!r}
+        if mode == "real_between_sessions":
+            prelude = '''
+import io, os, pyarrow as pa, pyarrow.parquet as pq
+from services.source_ingestion.connectors import finmind_taiwan as ft
+rows = [
+    {{"date": "2026-06-08", "stock_id": "2330", "securities_trader_id": "9200", "securities_trader": "A", "price": 950.0, "buy": 4000, "sell": 300}},
+    {{"date": "2026-06-08", "stock_id": "2330", "securities_trader_id": "1440", "securities_trader": "B", "price": 949.0, "buy": 100, "sell": 2100}},
+]
+buf = io.BytesIO()
+pq.write_table(pa.Table.from_pylist(rows), buf)
+body = buf.getvalue()
+def _fake_fetch(self, dataset, day_s):
+    os.environ["PANTHEON_REFRESH_NOW"] = "2026-11-18T00:35:00Z"
+    return body, {{}}
+ft.FinMindLiveFetcher.fetch_storage_objects_raw = _fake_fetch
+'''
+            code = prelude + "\\n" + code
+        elif mode == "real_failing_session":
+            prelude = '''
+import os
+from services.source_ingestion.connectors import finmind_taiwan as ft
+def _boom_fetch(self, dataset, day_s):
+    tok = os.environ.get("FINMIND_API_TOKEN") or ""
+    raise ft.FinMindFetchError(f"upstream storage_objects 502 with secret={{tok}}")
+ft.FinMindLiveFetcher.fetch_storage_objects_raw = _boom_fetch
+'''
+            code = prelude + "\\n" + code
+        sys.exit(subprocess.run([{_sys.executable!r}, "-c", code], env=env).returncode)
+    sys.exit(0)
+sys.exit(1)
+""")
+    (bin_dir / "docker").chmod(0o755)
+    out_file = tmp_path / "backfill-outcome.json"
+    script = tmp_path / "run_backfill.sh"
+    script.write_text(
+        "set -euo pipefail\n"
+        "info() { :; }\n"
+        "curl_with_retry() { :; }\n"
+        f'EVENTS_FILE={str(events_file)!r}\n'
+        'manage_source_ingest_refresh_runtime() {\n'
+        '  echo "$2 hosts=${PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS:-} finmind=${PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN:-false}" >> "${EVENTS_FILE}"\n'
+        '}\n'
+        + _extract_broker_backfill_funcs()
+        + f'\nrun_finmind_broker_backfill "{out_file}"\n'
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "BOUNDED_RUNTIME_STATE_ROOT": str(state_root),
+        "PANTHEON_REFRESH_RUN_ID": "9101",
+        "PANTHEON_REFRESH_NOW": "2026-11-27T10:30:00Z",
+        "FINMIND_API_TOKEN": "tok-super-secret-value",
+        "PANTHEON_REFRESH_CALL_ID": "call-backfill-1",
+        **(extra_env or {}),
+    }
+    if extra_env and "FINMIND_API_TOKEN" in extra_env and not extra_env["FINMIND_API_TOKEN"]:
+        env.pop("FINMIND_API_TOKEN", None)
+    proc = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, check=False, timeout=120)
+    recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+    return proc, recorded, out_file
+
+
+def test_broker_backfill_func_passes_token_by_name_and_restricts_egress(tmp_path: Path) -> None:
+    proc, calls, out_file = _run_broker_backfill_func(tmp_path, "ok")
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["status"] == "ok" and payload["call_id"] == "call-backfill-1"
+    assert "tok-super-secret-value" not in out_file.read_text(encoding="utf-8")
+    assert payload["bounded_runtime"] == {
+        "enter_recreates": 1,
+        "finmind_token": True,
+        "hosts": "api.finmindtrade.com,storage.googleapis.com",
+        "memory_limit_bytes": 6442450944,
+        "memory_peak_bytes": 545259520,
+        "oom_killed": False,
+        "restore_recreates": 1,
+    }
+    events = (tmp_path / "br_events.log").read_text(encoding="utf-8").splitlines()
+    assert [e.split()[0] for e in events] == ["bounded", "restore"]
+    assert not list((tmp_path / "br_state").glob("pantheon-bounded-runtime-*"))
+    exec_args = next(c for c in calls if c[:1] == ["exec"] and "-i" in c)
+    assert "FINMIND_API_TOKEN" in exec_args
+    assert not any(a.startswith("FINMIND_API_TOKEN=") for a in exec_args)
+    assert "PANTHEON_EXTERNAL_EGRESS=allowlist" in exec_args
+    assert "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=api.finmindtrade.com,storage.googleapis.com" in exec_args
+    assert "cid-source-ingest" in exec_args
+
+
+def test_broker_backfill_func_rejects_wrong_hosts_and_missing_token_without_docker(tmp_path: Path) -> None:
+    bad_hosts_dir = tmp_path / "bad_hosts"
+    bad_hosts_dir.mkdir()
+    proc, calls, out_file = _run_broker_backfill_func(
+        bad_hosts_dir, "ok", {"PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": "evil.example.com"}
+    )
+    assert proc.returncode != 0 and calls == []
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["status"] == "failed" and payload["reason"] == "invalid_egress_host_allowlist"
+
+    no_tok_dir = tmp_path / "no_tok"
+    no_tok_dir.mkdir()
+    proc2, calls2, out_file2 = _run_broker_backfill_func(
+        no_tok_dir, "ok", {"FINMIND_API_TOKEN": ""}
+    )
+    assert proc2.returncode != 0 and calls2 == []
+    payload2 = json.loads(out_file2.read_text(encoding="utf-8"))
+    assert payload2["status"] == "credential_unavailable" and payload2["reason"] == "missing_credential"
+
+
+def test_broker_backfill_in_container_verify_only_runs_with_egress_deny_and_no_token(tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow")
+    proc, calls, out_file = _run_broker_backfill_func(
+        tmp_path,
+        "real",
+        {"BROKER_BACKFILL_VERIFY_ONLY": "true", "FINMIND_API_TOKEN": ""},
+    )
+    # Empty store fails the 480-session check cleanly while still writing the structured coverage report.
+    assert proc.returncode != 0
+    exec_args = next(c for c in calls if c[:1] == ["exec"])
+    assert "FINMIND_API_TOKEN" not in exec_args
+    assert "PANTHEON_EXTERNAL_EGRESS=deny" in exec_args
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["mode"] == "two_year_backfill_verify"
+    assert payload["coverage"]["read_only"] is True
+    assert payload["coverage"]["min_sessions_required"] == 480
+    assert not (tmp_path / "mds").exists()
+
+
+def test_broker_backfill_market_open_guard_blocks_start_and_stops_between_sessions(tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow")
+    # 1. Dispatch inside the Taiwan weekday market-open window (Wednesday 00:40Z): no bounded enter, no FinMind request.
+    inside_dir = tmp_path / "inside"
+    inside_dir.mkdir()
+    proc_in, calls_in, out_in = _run_broker_backfill_func(
+        inside_dir,
+        "real",
+        {"PANTHEON_REFRESH_NOW": "2026-11-18T00:40:00Z"},
+    )
+    assert proc_in.returncode != 0
+    assert calls_in == []
+    assert not (inside_dir / "br_events.log").exists()
+    payload_in = json.loads(out_in.read_text(encoding="utf-8"))
+    assert payload_in["status"] == "not_run"
+    assert payload_in["stopped_reason"] == "market_open_0055z"
+    assert "market_open_0055z" in payload_in["reason"] and "00:55Z" in payload_in["reason"]
+    assert payload_in["requests_made"] == 0
+
+    # 2. Dispatch starts at 00:29Z (allowed), finishes session 2026-06-08, then reaches 00:30Z before session 2026-06-09.
+    between_dir = tmp_path / "between"
+    between_dir.mkdir()
+    proc_bw, _calls_bw, out_bw = _run_broker_backfill_func(
+        between_dir,
+        "real_between_sessions",
+        {
+            "PANTHEON_REFRESH_NOW": "2026-11-18T00:29:00Z",
+            "BROKER_BACKFILL_START_DATE": "2026-06-08",
+            "BROKER_BACKFILL_END_DATE": "2026-06-09",
+            "BROKER_BACKFILL_MIN_INTERVAL_SECONDS": "0.6",
+        },
+    )
+    assert proc_bw.returncode == 0, proc_bw.stderr
+    payload_bw = json.loads(out_bw.read_text(encoding="utf-8"))
+    assert payload_bw["status"] == "ok"
+    assert payload_bw["stopped_reason"] == "market_open_0055z"
+    assert "market_open_0055z" in payload_bw["reason"]
+    assert payload_bw["completed_count"] == 1
+    assert payload_bw["remaining_dates_count"] == 1
+    assert payload_bw["requests_made"] == 1
+    assert payload_bw["bounded_runtime"]["enter_recreates"] == 1
+    assert payload_bw["bounded_runtime"]["restore_recreates"] == 1
+
+
+def test_broker_backfill_stderr_reaches_step_log_with_traceback_and_redacted_token(tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow")
+    proc, _calls, out_file = _run_broker_backfill_func(
+        tmp_path,
+        "real_failing_session",
+        {
+            "BROKER_BACKFILL_START_DATE": "2026-06-08",
+            "BROKER_BACKFILL_END_DATE": "2026-06-08",
+        },
+    )
+    assert proc.returncode != 0
+    assert "Traceback (most recent call last):" in proc.stderr
+    assert "session 2026-06-08 failed:" in proc.stderr
+    assert "FinMindFetchError: upstream storage_objects 502 with secret=***" in proc.stderr
+    assert "tok-super-secret-value" not in proc.stderr
+    assert "tok-super-secret-value" not in proc.stdout
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["status"] == "partial"
+    assert "2026-06-08" in payload["failed"]
+    assert "tok-super-secret-value" not in json.dumps(payload)
+
+
+def test_refresh_only_routes_broker_backfill_flag() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "--broker-backfill) export BROKER_BACKFILL=true; shift ;;" in text
+    assert "--broker-backfill-verify) export BROKER_BACKFILL=true; export BROKER_BACKFILL_VERIFY_ONLY=true; shift ;;" in text
+    assert 'elif [[ "${BROKER_BACKFILL:-false}" == "true" ]]; then\n      run_finmind_broker_backfill "${REFRESH_OUTPUT_PATH:-}"' in text

@@ -23,6 +23,8 @@ import logging
 import math
 import os
 import sys
+import uuid
+from types import SimpleNamespace
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
@@ -50,6 +52,7 @@ from services.execution.lean_runtime.intraday_settlement import (
 
     SETTLEMENT_RECORD_SUFFIX,
     STATUS_SETTLED,
+    STATUS_EXPIRED,
     PENDING_RECORD_SUFFIX,
     advance_decision,
     PENDING_DISCOVERY_DAYS,
@@ -78,6 +81,7 @@ from services.runtime_auth import RuntimeManagerAuthConfig, resolve_runtime_mana
 from services.trade_journey.correlation_envelope import (
     CorrelationEnvelopeError,
     mint_trade_envelope,
+    propagate_envelope,
     validate_envelope,
 )
 
@@ -85,6 +89,22 @@ log = logging.getLogger(__name__)
 
 SIGNAL_SCHEMA_VERSION = "1.0"
 _WORKER_NAME = "paper-signal-producer"
+DECISION_JOURNEY_SUFFIX = "#journey"
+DECISION_SENT_SUFFIX = "#lifecycle-sent:"
+
+
+def _decision_telemetry(binding: Mapping[str, Any]) -> Any:
+    """Use the runtime's schema and transport with the discovered binding snapshot."""
+    from services.execution.lean_runtime.paper_runtime import RuntimeTelemetryEmitter
+    from services.execution.lean_runtime.runtime_identity import RuntimeIdentity
+
+    return RuntimeTelemetryEmitter(
+        RuntimeIdentity.from_env({
+            "PANTHEON_RUNTIME_ROLE": _WORKER_NAME,
+            "PANTHEON_TELEMETRY_URL": os.getenv("PANTHEON_TELEMETRY_URL") or os.getenv("PANTHEON_TELEMETRY_API_URL", ""),
+        }),
+        SimpleNamespace(resolve=lambda: dict(binding)),
+    )
 
 
 @dataclass(frozen=True)
@@ -1217,6 +1237,8 @@ class CurrentArtifactStrategy:
                     **{key: member[key] for key in (
                         "artifact_id", "version", "checksum", "risk_weight", "virtual_only"
                     )},
+                    # Pool admission time pinned in the envelope (absent on older envelopes).
+                    **({"joined_at": member["joined_at"]} if member.get("joined_at") else {}),
                     "view": portfolio_result["member_views"][member["member_id"]],
                     "underlying_count": len(member["artifact"]["parameters"]["symbols"]),
                 }
@@ -2027,6 +2049,20 @@ def _binding_dict_from_obj(binding: Any) -> dict[str, Any]:
     }
 
 
+TRADER_SERVANT_PAPER_BOOK_KIND = "trader_servant_paper_book"
+
+
+def _is_trader_servant_paper_book_binding(binding: Any) -> bool:
+    """True when the binding is a trader servant paper book (executes trader intents only)."""
+    b_dict = _binding_dict_from_obj(binding)
+    metadata = b_dict.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return False
+    return (
+        str(metadata.get("book_kind") or "").strip() == TRADER_SERVANT_PAPER_BOOK_KIND
+    )
+
+
 def _paper_signal_identity(
     signal: dict[str, Any],
     binding: Mapping[str, Any],
@@ -2477,6 +2513,7 @@ class PaperSignalProducer:
         strategy: Any,
         intraday_bar_reader: Callable[[str, str, str, datetime], Sequence[Any]] | None = None,
         daily_bar_reader: Callable[[str, str, datetime], Sequence[Any]] | None = None,
+        telemetry_for: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> None:
         self._store_for = store_for
         self._strategy = strategy
@@ -2485,6 +2522,128 @@ class PaperSignalProducer:
         self._intraday_bar_reader = intraday_bar_reader or reconciled_intraday_bar_reader
         # (symbol, session_date, now) -> the official daily bar of that session (with its open).
         self._daily_bar_reader = daily_bar_reader or official_daily_open_reader
+        self._telemetry_for = telemetry_for or _decision_telemetry
+
+    def _decision_journey(
+        self, store: Any, binding: Mapping[str, Any], pending: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """First writer owns identity and exact park payload; pending stays immutable."""
+        decision_id = str(pending["decision_id"])
+        existing = store.get_decision_record(decision_id + DECISION_JOURNEY_SUFFIX)
+        if isinstance(existing, Mapping):
+            return existing
+        out = pending["decision_out"]
+        out_metadata = out.get("metadata") or {}
+        metadata = {key: out_metadata[key] for key in ("persona_id", "sponsor_persona_id") if key in out_metadata}
+        plan = pending["plan"]
+        parked_at = plan.get("decision_time") or out_metadata.get("decision_time") or out_metadata["market_input_event_time"]
+        binding_metadata = binding.get("metadata") or {}
+        binding = {key: value for key, value in binding.items() if key in {
+            "binding_id", "runtime_id", "capital_pool_id", "artifact_id", "artifact_version",
+            "plan_id", "deployment_plan_id", "persona_capital_binding_id", "persona_id",
+            "sponsor_persona_id", "deployment_stage", "deployment_mode", "effective_at",
+            "tenant_id", "environment",
+        }}
+        binding["metadata"] = {key: binding_metadata[key] for key in ("persona_id", "sponsor_persona_id") if key in binding_metadata}
+        signal = json.loads(json.dumps(out))
+        # Deterministic fallback also preserves identity if the identity write fails.
+        seed = str(uuid.uuid5(uuid.NAMESPACE_URL, "paper-decision:" + decision_id))
+        envelope = mint_trade_envelope(
+            {"tenant_id": out.get("tenant_id") or binding.get("tenant_id") or "default",
+             "environment": "paper", **dict(out.get("correlation_envelope") or {})},
+            producer="execution.paper-signal-producer", now=str(parked_at),
+            event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, decision_id + ":origin")),
+            journey_id=out.get("journey_id") or "tj_" + seed,
+            id_factory=lambda: seed,
+        )
+        signal["correlation_envelope"] = envelope
+        signal["journey_id"] = envelope["journey_id"]
+        _paper_signal_identity(signal, binding, str(parked_at))
+        metadata.update({key: signal[key] for key in (
+            "signal_id", "run_id", "journey_id", "correlation_envelope",
+        )})
+        metadata.update({
+            "decision_id": decision_id, "strategy_id": out["strategy_id"],
+            "quantity": out.get("quantity"), "side": str(out.get("action") or "").lower(),
+            "symbol": pending["symbol"], "decision_status": STATUS_PENDING,
+            "reason_code": STATUS_PENDING,
+            "reason_detail": {key: plan[key] for key in ("decision_day", "target_day", "expires_at")},
+            **{key: plan[key] for key in ("decision_day", "target_day", "expires_at", "execution_target_bar_start")},
+            "sequence_no": 1, "causal_parent_id": envelope["event_id"],
+        })
+        record = {"journey_id": envelope["journey_id"], "correlation_envelope": envelope,
+                  "parked_at": parked_at, "binding": dict(binding), "metadata": metadata}
+        # Payload construction is independent of delivery availability.
+        try:
+            record["park_event"] = self._telemetry_for(binding).build_event(
+                "trade_decision", {"action": "trade_decision_recorded"}, metadata=metadata,
+                event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, decision_id + ":" + STATUS_PENDING)),
+                created_at=str(parked_at),
+            )
+        except Exception as exc:  # telemetry never governs settlement
+            self._degraded_by_binding[str(binding["binding_id"])] = f"decision_lifecycle_unavailable: {exc}"
+        try:
+            return store.put_decision_record(decision_id + DECISION_JOURNEY_SUFFIX, record)
+        except Exception as exc:
+            self._degraded_by_binding[str(binding["binding_id"])] = f"decision_journey_write_failed: {exc}"
+            return record
+
+    def _emit_decision_state(
+        self, store: Any, decision_id: str, journey: Mapping[str, Any],
+        settled: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Retry exact events on every index pass; mark only remote acceptance."""
+        binding_id = str(journey["binding"]["binding_id"])
+        state = STATUS_EXPIRED if settled is not None else STATUS_PENDING
+        marker = decision_id + DECISION_SENT_SUFFIX + state
+        try:
+            if store.get_decision_record(marker) is not None:
+                return
+            emitter = self._telemetry_for(journey["binding"])
+            if getattr(emitter, "enabled", True) is False:
+                return  # optional telemetry is unconfigured; leave no sent marker
+            payload = self._park_event(journey)
+            if not isinstance(payload, Mapping):
+                raise ValueError("park lifecycle payload unavailable")
+            if settled is not None:
+                # Derive expiry from the frozen park payload so a redeploy cannot
+                # change binding/authority fields on a retry of the same event id.
+                payload = json.loads(json.dumps(payload))
+                metadata = payload["metadata"]
+                metadata.update({
+                    "decision_status": STATUS_EXPIRED,
+                    "reason_code": "target_session_not_reconciled_by_expiry",
+                    "reason_detail": {**metadata["reason_detail"], "expired_at": settled["expired_at"]},
+                    "sequence_no": 2, "causal_parent_id": payload["event_id"],
+                    "correlation_envelope": payload["correlation_envelope"],
+                })
+                event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, decision_id + ":" + state))
+                payload.update({
+                    "event_id": event_id, "created_at": str(settled["expired_at"]),
+                    "sequence_no": 2, "causal_parent_id": metadata["causal_parent_id"],
+                    "correlation_envelope": propagate_envelope(
+                        payload["correlation_envelope"], producer="execution.paper_runtime",
+                        event_id=event_id, event_time=str(settled["expired_at"]),
+                    ),
+                })
+            if payload is None or not emitter.emit_payload(payload):
+                raise ValueError("telemetry did not accept " + state)
+            store.put_decision_record(marker, {"event_id": payload["event_id"]})
+        except Exception as exc:
+            self._degraded_by_binding[binding_id] = f"decision_lifecycle_unavailable: {exc}"
+
+    def _park_event(self, journey: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        payload = journey.get("park_event")
+        if isinstance(payload, Mapping):
+            return payload
+        # A failed build did not send anything. Retry from the frozen inputs,
+        # never from the current binding or the current settlement clock.
+        decision_id = journey["metadata"]["decision_id"]
+        return self._telemetry_for(journey["binding"]).build_event(
+            "trade_decision", {"action": "trade_decision_recorded"}, metadata=dict(journey["metadata"]),
+            event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, decision_id + ":" + STATUS_PENDING)),
+            created_at=str(journey["parked_at"]),
+        )
 
     @property
     def degraded_bindings(self) -> dict[str, str]:
@@ -2500,6 +2659,7 @@ class PaperSignalProducer:
         pending: Mapping[str, Any],
         out: Mapping[str, Any],
         grading_marks: Sequence[tuple[str, Mapping[str, Any]]] = (),
+        lifecycle_binding: Mapping[str, Any] | None = None,
     ) -> int:
         putter = getattr(store, "put_decision_record", None)
         getter = getattr(store, "get_decision_record", None)
@@ -2523,6 +2683,10 @@ class PaperSignalProducer:
         # pending record.  Both steps are idempotent so a restart/retry completes them, and a
         # retry after the submission cutoff (which never reaches here) cannot strand a record.
         existing_pending = getter(decision_id + PENDING_RECORD_SUFFIX)
+        journey = self._decision_journey(
+            store, lifecycle_binding or {**dict(out), "binding_id": binding_id},
+            existing_pending if isinstance(existing_pending, Mapping) else record,
+        )
         day = str((existing_pending if isinstance(existing_pending, Mapping) else pending)["plan"]["decision_day"])
         slot = 0
         while True:
@@ -2540,6 +2704,7 @@ class PaperSignalProducer:
                 if bar_day is not None:
                     putter(_grading_carry_id(graded_id, bar_day), {"carrier_decision_id": decision_id})
             putter(decision_id + PENDING_RECORD_SUFFIX, record)
+        self._emit_decision_state(store, decision_id, journey)
         log.info("intraday decision %s parked as pending_settlement for %s", decision_id, binding_id)
         return 0
 
@@ -2554,6 +2719,9 @@ class PaperSignalProducer:
         """
         b_dict = _binding_dict_from_obj(binding)
         binding_id = b_dict["binding_id"]
+        if _is_trader_servant_paper_book_binding(binding):
+            self._degraded_by_binding.pop(binding_id, None)
+            return 0
         store = self._store_for(binding)
         getter = getattr(store, "get_decision_record", None)
         if not callable(getter) or not callable(getattr(store, "put_decision_record", None)):
@@ -2580,6 +2748,14 @@ class PaperSignalProducer:
                     break
                 decision_id = str(entry["decision_id"])
                 already_enqueued = getter(decision_id + ENQUEUED_RECORD_SUFFIX) is not None
+                pending = getter(decision_id + PENDING_RECORD_SUFFIX)
+                journey = None
+                # Legacy already-admitted orders have their own runtime journey.
+                # Do not open another one while revisiting their grading index.
+                should_observe = not already_enqueued or getter(decision_id + DECISION_JOURNEY_SUFFIX) is not None
+                if should_observe and isinstance(pending, Mapping) and isinstance(pending.get("decision_out"), Mapping):
+                    journey = self._decision_journey(store, b_dict, pending)
+                    self._emit_decision_state(store, decision_id, journey)
                 try:
                     advance_decision(store, decision_id, reader, now=now)
                 except Exception as exc:  # noqa: BLE001 - a reader fault leaves the decision pending
@@ -2589,6 +2765,8 @@ class PaperSignalProducer:
                     # Order already admitted; advance_decision above still graded it (deferred grading).
                     continue
                 settled = getter(decision_id + SETTLEMENT_RECORD_SUFFIX)
+                if isinstance(settled, Mapping) and settled.get("status") == STATUS_EXPIRED and journey:
+                    self._emit_decision_state(store, decision_id, journey, settled)
                 if not isinstance(settled, Mapping) or settled.get("status") != STATUS_SETTLED:
                     continue
                 pending = getter(decision_id + PENDING_RECORD_SUFFIX) or {}
@@ -2596,6 +2774,16 @@ class PaperSignalProducer:
                 if not isinstance(decision_out, Mapping):
                     continue
                 release_out = json.loads(json.dumps(decision_out))
+                if journey:
+                    release_out["journey_id"] = journey["journey_id"]
+                    release_out["correlation_envelope"] = journey["correlation_envelope"]
+                    release_out.setdefault("metadata", {})["journey_id"] = journey["journey_id"]
+                    try:
+                        park_event = self._park_event(journey)
+                        if park_event:
+                            release_out["metadata"]["parked_decision_event"] = park_event
+                    except Exception as exc:
+                        self._degraded_by_binding[binding_id] = f"decision_lifecycle_unavailable: {exc}"
                 self._drop_already_graded_rows(store, release_out)
                 count = self._enqueue_output(
                     binding, now_iso, release_out, settled_fill=settled["fill"]
@@ -2637,6 +2825,9 @@ class PaperSignalProducer:
         """Emit + enqueue signals for one binding; return the count enqueued."""
         b_dict = _binding_dict_from_obj(binding)
         binding_id = b_dict["binding_id"]
+        self._degraded_by_binding.pop(binding_id, None)
+        if _is_trader_servant_paper_book_binding(binding):
+            return 0
         try:
             released = self.settle_pending_intraday(binding, now_iso)
         except Exception as exc:  # noqa: BLE001 - a settlement-index fault must not block daily production
@@ -2645,6 +2836,9 @@ class PaperSignalProducer:
         return released + self._produce_current(binding, binding_id, now_iso)
 
     def _produce_current(self, binding: Any, binding_id: str, now_iso: str) -> int:
+        if _is_trader_servant_paper_book_binding(binding):
+            self._degraded_by_binding.pop(binding_id, None)
+            return 0
 
         # Generate strategy output
         try:
@@ -2658,7 +2852,6 @@ class PaperSignalProducer:
             )
             return 0
 
-        self._degraded_by_binding.pop(binding_id, None)
         if isinstance(out, dict) and "portfolio_decisions" in out:
             return sum(self._enqueue_output(binding, now_iso, decision)
                        for decision in out["portfolio_decisions"])
@@ -2777,7 +2970,8 @@ class PaperSignalProducer:
                 # is reconciled and the delayed settlement fills it (see
                 # ``settle_pending_intraday``).
                 return self._park_pending_intraday(
-                    store, binding_id, str(out.get("decision_id") or ""), intraday_pending, out
+                    store, binding_id, str(out.get("decision_id") or ""), intraday_pending, out,
+                    lifecycle_binding=b_dict,
                 )
 
             expression = out.pop("expression", None)
@@ -2897,6 +3091,7 @@ class PaperSignalProducer:
                 return self._park_pending_intraday(
                     store, binding_id, str(out.get("decision_id") or ""), daily_pending, out,
                     grading_marks=grading_to_mark,
+                    lifecycle_binding=b_dict,
                 )
 
             if isinstance(out.get("metadata"), dict):
@@ -3172,8 +3367,18 @@ def main() -> int:  # pragma: no cover
         raise ValueError("PAPER_PRODUCER_MAX_TICKS must be >= 0")
     health_file = os.getenv("PAPER_PRODUCER_HEALTH_FILE", "").strip()
     strategy = _runner_strategy()
-    producer = PaperSignalProducer(
-        store_for=_redis_store_factory(signal_store_url), strategy=strategy
+    store_for = _redis_store_factory(signal_store_url)
+    producer = PaperSignalProducer(store_for=store_for, strategy=strategy)
+    # AGORA-PAPER-INTENT-EXECUTION-20261127: trader-confirmed Agora paper
+    # intents are consumed in this same cycle (no new service).
+    from services.execution.lean_runtime.agora_paper_intent_consumer import (
+        consumer_status_from_env,
+    )
+
+    agora_intents, agora_intent_status = consumer_status_from_env(store_for)
+    log.info(
+        "agora paper intent consumer state=%s reason=%s",
+        agora_intent_status["state"], agora_intent_status.get("reason", "none"),
     )
     log.info("paper_signal_producer started; interval=%.0fs", interval)
     startup_line, startup_gap = expression_startup_report(
@@ -3196,6 +3401,9 @@ def main() -> int:  # pragma: no cover
         "execution_mode": "paper",
         "live_capital_enabled": False,
         "live_order_submission_enabled": False,
+        "agora_paper_intents": None,
+        # Readable consumer state; not_configured never degrades the producer.
+        "agora_paper_intent_consumer": agora_intent_status,
     }
     if startup_gap:
         health["status"] = "degraded"
@@ -3230,6 +3438,12 @@ def main() -> int:  # pragma: no cover
                     )
 
             counts = producer.tick(bindings, now_iso) if bindings else {}
+            if agora_intents is not None:
+                try:
+                    health["agora_paper_intents"] = agora_intents.consume(bindings, now_iso)
+                except Exception as exc:  # noqa: BLE001 - never stop strategy production
+                    log.warning("agora paper intent consumer failed: %s", exc)
+                    health["agora_paper_intents"] = {"errors": 1}
             degraded_bindings = producer.degraded_bindings
             if degraded_bindings:
                 health["status"] = "degraded"

@@ -2270,14 +2270,17 @@ class RuntimeConfigurationContractTests(unittest.TestCase):
         # while both Codex accounts are quota-terminal; both lanes share this cap.
         self.assertEqual(config["ready_dispatcher"]["max_concurrent_per_account"][account], 6)
 
-    def test_repo_claude_dispatch_uses_the_shared_account_cap(self) -> None:
+    def test_repo_claude_dispatch_uses_separate_account_caps(self) -> None:
         config = json.loads(Path(__file__).with_name("config.json").read_text())
-        account = supervisor.agent_account_id(config, "claude")
-        self.assertTrue(bool(account) and account == supervisor.agent_account_id(config, "claude2"))
-        # Operator 2026-11-11: run Claude2 at full capacity; both lanes share the claude1 account cap.
-        self.assertEqual(config["ready_dispatcher"]["max_concurrent_per_account"][account], 6)
+        # Operator 2026-11-27: each Claude lane has its own login and account cap.
+        accounts = {name: supervisor.agent_account_id(config, name) for name in ("claude", "claude2")}
+        self.assertTrue(all(accounts.values()))
+        self.assertNotEqual(accounts["claude"], accounts["claude2"])
+        caps = config["ready_dispatcher"]["max_concurrent_per_account"]
+        self.assertEqual([caps[accounts["claude"]], caps[accounts["claude2"]]], [6, 3])
         expected_capacity = {"claude": 3, "claude2": 3}
         for agent_id, capacity in expected_capacity.items():
+            account = accounts[agent_id]
             with self.subTest(agent_id=agent_id, capacity=capacity):
                 lane = supervisor.delivery_lane_for_agent(config, agent_id)
                 self.assertEqual(lane.max_parallel, capacity)
@@ -8253,8 +8256,15 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             self.config, self.task, state=state,
             owner_candidates=["Codex2"], preferred_reviewers=["Codex", "Antigravity"],
         )
+        # An unavailable endpoint without auth evidence is transient/unknown.
+        self.assertIsNone(pair)
+        state["delivery_health"]["endpoints"]["antigravity"]["reason_kind"] = "auth"
+        pair = supervisor.plan_task_assignment_pair(
+            self.config, self.task, state=state,
+            owner_candidates=["Codex2"], preferred_reviewers=["Codex", "Antigravity"],
+        )
         self.assertEqual(pair, ("Codex2", "Codex"))
-        with mock.patch.object(supervisor, "load_runtime_state", return_value=state):
+        with mock.patch.object(supervisor, "load_runtime_state_snapshot", return_value=state):
             evidence = supervisor._review_exception_capacity_evidence(
                 self.config, "Codex2", "Codex", self.task
             )
@@ -8285,6 +8295,20 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             return self._drain_status_outbox(config)
 
         with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain):
+            # The original healthy-other-family fixture now must fail closed,
+            # while retaining the real-lock evidence test for a valid exception.
+            self.assertFalse(
+                supervisor.persist_task_reassignment(
+                    self.config, task_id="TASK-1", new_owner="Codex2",
+                    new_reviewer="Codex", message="incumbent retry",
+                )
+            )
+            self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["generation"], 1)
+            self.assertEqual(captured, [])
+            state["delivery_health"]["endpoints"]["antigravity"].update(
+                state="unavailable", reason_kind="auth"
+            )
+            runtime_state.save_runtime_state(self.config, state)
             self.assertTrue(
                 supervisor.persist_task_reassignment(
                     self.config,
@@ -8301,7 +8325,148 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertNotIn("no capacity evidence supplied", text)
         self.assertNotIn("evidence_unavailable", text)
         self.assertIn("review_independence_exception", text)
-        self.assertIn("available:antigravity", text)
+        self.assertIn("antigravity:terminal_auth:antigravity", text)
+        event = captured[0]["events"][0]
+        task = supervisor.load_status(self.config)["tasks"][0]
+        for entry in event["review_independence_exception"]["considered"]:
+            self.assertLessEqual(len(entry["reason"]), 120)
+            self.assertIn(f"{entry['family']}={entry['reason']}", task["next"])
+            self.assertIn(f"{entry['family']}={entry['reason']}", event["message"])
+
+    def test_pair_planning_waits_for_transient_other_family_and_retries(self) -> None:
+        self._add_agent("antigravity", "Antigravity")
+        self._add_agent("claude", "Claude")
+        self._add_agent("claude2", "Claude2")
+        self.task.update(owner="Codex", reviewer="Antigravity")
+        original_can_take = supervisor.agent_can_take_task
+        # Incumbent Antigravity and Claude are terminal; Claude2 is the
+        # transiently refused lane in the 11/28 incident. It is deliberately
+        # outside allowed_reviewers to prove constraints cannot erase capacity.
+        for mode in ("unknown", "stale", "retry_after", "busy"):
+            for fixed in (False, True):
+                with self.subTest(mode=mode, fixed=fixed):
+                    state = self._state()
+                    for agent in ("antigravity", "claude"):
+                        state["delivery_health"]["endpoints"][agent].update(
+                            state="unavailable", reason_kind="auth"
+                        )
+                    entry = state["delivery_health"]["endpoints"]["claude2"]
+                    if mode == "unknown":
+                        entry.clear()
+                    elif mode == "stale":
+                        entry["valid_until"] = "2000-01-01T00:00:00Z"
+                    elif mode == "retry_after":
+                        state["delivery_health"]["accounts"]["claude2_account"].update(
+                            state="retry_after", reason_kind="rate_limit",
+                            retry_at="2999-01-01T00:00:00Z",
+                        )
+
+                    def can_take(config, name, task, *, state=None):
+                        if mode == "busy" and str(name).casefold() == "claude2":
+                            return False
+                        return original_can_take(config, name, task, state=state)
+
+                    kwargs = {"fixed_owner": "Codex"} if fixed else {"owner_candidates": ["Codex"]}
+                    with mock.patch.object(supervisor, "agent_can_take_task", side_effect=can_take):
+                        self.assertIsNone(supervisor.plan_task_assignment_pair(
+                            self.config, self.task, state=state,
+                            preferred_reviewers=["Codex2", "Claude2"],
+                            allowed_reviewers=["Codex2"], **kwargs,
+                        ))
+                    # Later cycle: health/refusal recovered; cross-family wins.
+                    state = self._state()
+                    self.assertEqual(supervisor.plan_task_assignment_pair(
+                        self.config, self.task, state=state,
+                        preferred_reviewers=["Codex2", "Claude2"],
+                        allowed_reviewers=["Codex2", "Claude2"], **kwargs,
+                    ), ("Codex", "Claude2"))
+
+    def test_reviewer_recovery_waits_for_busy_other_family_then_retries(self) -> None:
+        self._add_agent("antigravity", "Antigravity")
+        self._add_agent("claude", "Claude")
+        self._add_agent("claude2", "Claude2")
+        self.task.update(status="review", owner="Codex", reviewer="Antigravity")
+        self.task["delivery_binding"] = review_admission_binding()
+        self.config["worker_reassignment"]["reviewer_fallbacks"]["Antigravity"] = ["Codex2", "Claude2"]
+        state = self._state()
+        for agent in ("antigravity", "claude"):
+            state["delivery_health"]["endpoints"][agent].update(
+                state="unavailable", reason_kind="auth"
+            )
+        original_can_take = supervisor.agent_can_take_task
+
+        def busy(config, name, task, *, state=None):
+            return str(name).casefold() != "claude2" and original_can_take(config, name, task, state=state)
+
+        with (
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": [self.task]}),
+            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
+        ):
+            with mock.patch.object(supervisor, "agent_can_take_task", side_effect=busy):
+                self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+            persist.assert_not_called()
+            self.assertEqual(self.task["reviewer"], "Antigravity")
+            self.assertEqual(self.task["status"], "review")
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Claude2")
+
+    def test_reviewer_recovery_all_terminal_records_every_family_and_message(self) -> None:
+        self._add_agent("antigravity", "Antigravity")
+        self._add_agent("claude", "Claude")
+        self._add_agent("claude2", "Claude2")
+        self._add_agent("copilot", "Copilot")
+        self._add_agent("piastra", "PiAstra")
+        self.task.update(status="review", owner="Codex", reviewer="Antigravity")
+        self.task["delivery_binding"] = review_admission_binding()
+        status = supervisor.load_status(self.config)
+        status["tasks"] = [self.task]
+        supervisor.write_status(self.config, status, source="test-seed")
+        self.config["worker_reassignment"]["reviewer_fallbacks"]["Antigravity"] = ["Codex2", "Claude2"]
+        state = runtime_state.default_state()
+        state["delivery_health"] = healthy_delivery_health(self.config)
+        state["delivery_health"]["endpoints"]["antigravity"].update(
+            state="unavailable", reason_kind="auth"
+        )
+        for agent in ("claude", "claude2"):
+            state["delivery_health"]["accounts"][f"{agent}_account"].update(
+                state="retry_after", reason_kind="quota_terminal",
+                retry_at="2999-01-01T00:00:00Z",
+            )
+        for agent in ("copilot", "piastra"):
+            self.config["agents"][agent]["max_parallel"] = 0
+        runtime_state.save_runtime_state(self.config, state)
+        captured = []
+
+        def drain(config):
+            captured.extend(supervisor.load_status(config)["status_activity_outbox"]["events"])
+            return self._drain_status_outbox(config)
+
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=drain):
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+        task = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual((task["owner"], task["reviewer"]), ("Codex", "Codex2"))
+        self.assertEqual(task["status"], "review")
+        self.assertEqual(len(captured), 1)
+        exception = captured[0]["review_independence_exception"]
+        reasons = {entry["family"]: entry["reason"] for entry in exception["considered"]}
+        self.assertEqual(set(reasons), {"claude", "antigravity", "copilot", "piastra"})
+        self.assertEqual(reasons["claude"], "claude:terminal_quota:claude; claude2:terminal_quota:claude2")
+        self.assertNotIn("evidence_unavailable", json.dumps(exception))
+        for family, reason in reasons.items():
+            self.assertLessEqual(len(reason), 120)
+            self.assertIn(f"{family}={reason}", task["next"])
+            self.assertIn(f"{family}={reason}", captured[0]["message"])
+            self.assertIn(f"{family}={reason}", supervisor.load_status(self.config)["handoffs"][-1]["message"])
+
+    def test_same_family_assignment_fails_closed_without_runtime_snapshot(self) -> None:
+        with mock.patch.object(supervisor, "load_runtime_state_snapshot", side_effect=RuntimeError("unreadable")):
+            self.assertIsNone(supervisor.plan_task_assignment_pair(
+                self.config, self.task, fixed_owner="Codex",
+            ))
+            self.assertFalse(supervisor.persist_task_reassignment(
+                self.config, task_id="TASK-1", new_owner="Codex2",
+                new_reviewer="Codex", message="must wait",
+            ))
 
     def test_evidence_failure_records_evidence_unavailable_with_error_class(self) -> None:
         with mock.patch.object(
@@ -8483,7 +8648,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             "state": "healthy", "valid_until": future_iso, "status": "ready"
         }
 
-        # Case 1: When piastra lane capacity is 0, recovery is blocked without mutating or rotating
+        # Case 1: piastra capacity 0 and no configured PiAstra fallback: blocked, not mutated
         cfg_zero = copy.deepcopy(self.config)
         cfg_zero["agents"]["piastra"]["max_parallel"] = 0
         pair_zero = supervisor.worker_recovery_assignment_pair(cfg_zero, state, self.status, self.task, receipt)
@@ -8530,6 +8695,38 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertEqual(len(plan["events"]), 1)
         self.assertEqual(plan["events"][0]["target_agent"], "PiAstra")
         self.assertEqual(plan["events"][0]["reason"], supervisor.REASON_OWNED_IN_PROGRESS)
+
+    def test_promotion_drain_reviewer_falls_back_only_when_incumbent_is_terminal(self) -> None:
+        # Replay 2026-11-27 AGORA-DECISION-EVIDENCE-KINDS-20261127: the review
+        # drained, then the reviewer's account went quota_terminal for days.
+        self._add_agent("antigravity", "Antigravity")
+        self._add_agent("claude2", "Claude2")
+        account = supervisor.normalize_agent_id("antigravity-account")
+        self.config["ready_dispatcher"]["max_concurrent_per_account"][account] = 1
+        self.config["worker_reassignment"]["reviewer_fallbacks"]["Antigravity"] = ["Claude2"]
+        self.task.update(status="review", owner="Codex", reviewer="Antigravity")
+        self.task["delivery_binding"] = review_admission_binding()
+        receipt = {"recovery_role": "reviewer", "reason_kind": "promotion_drained",
+                   "worker": {"agent": "Antigravity"}}
+
+        def pair(state: dict[str, object]) -> tuple[str, str] | None:
+            return supervisor.worker_recovery_assignment_pair(
+                self.config, state, self.status, self.task, receipt,
+            )
+
+        self.assertEqual(pair(self._state()), ("Codex", "Antigravity"))
+        busy = self._state()
+        busy["workers"]["w-busy"] = {
+            "provider": "antigravity", "status": "running", "task_id": "OTHER-TASK",
+        }
+        # Busy is not terminal: the drained continuation keeps its pair.
+        self.assertIsNone(pair(busy))
+        exhausted = self._state()
+        exhausted["delivery_health"]["accounts"][account] = {
+            "state": "retry_after", "reason_kind": "quota_terminal",
+            "retry_at": "2999-01-01T00:00:00Z",
+        }
+        self.assertEqual(pair(exhausted), ("Codex", "Claude2"))
 
     def test_approved_closeout_recovery_preserves_exact_reviewer_binding(self) -> None:
         self.task.update(

@@ -22,6 +22,143 @@ class _NoCoordinator:
         raise AssertionError("owner chain must not run")
 
 
+def _dispatched_world(world):
+    from services.control_plane.bff.tests.test_persona_pool_publish_route import PERSONA, TENANT
+    world.append([world.member("artifact-a", 1.0)], 0)
+    world.publisher.publish(tenant_id=TENANT, persona_id=PERSONA, requested_by="test")
+    history = world.publisher.history(TENANT, PERSONA)
+    # The hosted legacy shape: binding moved, receipt remains dispatched, no runtime_id.
+    history["published"]["1"]["status"] = "dispatched"
+    history["current_envelope"] = None
+    key = world.publisher._key(TENANT, PERSONA)
+    old = world.publisher.records.get(key)
+    assert world.publisher.records.compare_and_set(key, old, history)[0]
+    return TENANT, PERSONA, history
+
+
+def test_hosted_dispatch_v2_to_v6_keeps_one_binding_read_per_cycle(world, monkeypatch, tmp_path):
+    from services.control_plane.bff.tests.test_persona_pool_publish_route import H, PERSONA, TENANT, _client
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, PoolAutonomyCycle
+    from services.persona.pool_publish_port import membership_digest
+
+    for expected in range(2):
+        world.append([world.member("artifact-a", 1.0)], expected)
+    world.publisher.publish(tenant_id=TENANT, persona_id=PERSONA, requested_by="test", pool_version=2)
+    key = world.publisher._key(TENANT, PERSONA)
+    old = world.publisher.records.get(key)
+    import copy
+    legacy = copy.deepcopy(old)
+    legacy["published"]["2"]["status"] = "dispatched"
+    for pin in legacy["published"]["2"]["members"]:
+        pin.pop("joined_at", None)
+    legacy["current_envelope"] = None
+    assert world.publisher.records.compare_and_set(key, old, legacy)[0]
+    for expected in range(2, 6):
+        world.append([world.member("artifact-a", 1.0)], expected)
+    current = world.pool.current(PERSONA, TENANT)
+    pending = {"decision_id": "old-publication-decision", "created_by_id": "persona-svc", "tenant_id": TENANT,
+               "persona_id": PERSONA, "decision_state": "proposed", "metadata": {
+                   "decision_kind": "pool_envelope_publication", "paper_only": True,
+                   "membership_digest": membership_digest(current)}}
+    retired = []
+    client = _client(world, monkeypatch, tmp_path)
+    def transport(method, service, path, tenant, body=None):
+        if service == "evolution":
+            if method == "GET":
+                return [pending] if pending["decision_state"] == "proposed" else []
+            assert path.endswith("/supersede")
+            pending["decision_state"] = "superseded"
+            retired.append(body)
+            return pending
+        response = client.request(method, path, json=body, headers=H)
+        assert response.status_code == 200, response.text
+        return response.json()
+    reads = []
+    reader = world.coordinator.runtime_binding_reader
+    world.coordinator.runtime_binding_reader = lambda *args: reads.append(args) or reader(*args)
+    ports = HttpPoolCyclePorts(transport, pool_store=world.pool,
+                              consultation_factory=lambda *a: pytest.fail("no consultation"))
+    cycle = PoolAutonomyCycle(ports)
+    persona = {"persona_id": PERSONA, "tenant_id": TENANT}
+    first = cycle._publish(persona, "confirm-v2")
+    assert first["status"] == "published" and first["pool_version"] == 2 and first["next_pool_version"] == 6
+    assert len(reads) == 1 and len(retired) == 1 and pending["decision_state"] == "superseded"
+    for packet, expected_status, expected_reads in (("dispatch-v6", "unconfirmed", 1),
+                                                   ("confirm-v6", "unchanged", 1), ("settled", "unchanged", 0)):
+        reads.clear()
+        result = cycle._publish(persona, packet)
+        assert result["status"] == expected_status, result
+        assert len(reads) == expected_reads
+    history = world.publisher.history(TENANT, PERSONA)
+    assert history["current_envelope"]["pool_version"] == 6
+    assert history["published"]["6"]["members"][0]["joined_at"] == current["members"][0]["joined_at"]
+    assert len(retired) == 1 and len(world.pool.versions(PERSONA, TENANT)) == 6
+
+
+def test_dispatched_running_envelope_confirms_once_without_registry_or_dispatch(world):
+    tenant, persona, before = _dispatched_world(world)
+    reads = []
+    reader = world.coordinator.runtime_binding_reader
+    world.coordinator.runtime_binding_reader = lambda *a: reads.append(a) or reader(*a)
+    world.coordinator.publish_pool_envelope = lambda *a: pytest.fail("must not redispatch")
+    world.publisher._registry_view = lambda *a: pytest.fail("no registry read needed to confirm")
+    out = world.publisher.publish(tenant_id=tenant, persona_id=persona, requested_by="test", pool_version=1)
+    history = world.publisher.history(tenant, persona)
+    assert out["status"] == "published" and len(reads) == 1
+    assert history["current_envelope"]["artifact_id"] == before["published"]["1"]["envelope_artifact_id"]
+    assert history["published"]["1"] == {**before["published"]["1"], "status": "published"}
+    assert history["refusals"] == before["refusals"]
+
+
+def test_unmoved_dispatch_retries_existing_owner_chain_with_one_snapshot(world):
+    from services.control_plane.bff.tests.test_persona_pool_publish_route import PERSONA, TENANT
+    world.append([world.member("artifact-a", 1.0)], 0)
+    world.transport.queue_dispatch = True
+    reads = []
+    reader = world.coordinator.runtime_binding_reader
+    world.coordinator.runtime_binding_reader = lambda *a: reads.append(a) or reader(*a)
+    for _ in range(2):
+        reads.clear()
+        out = world.publisher.publish(tenant_id=TENANT, persona_id=PERSONA, requested_by="cycle",
+                                      pool_version=1, defer_confirmation=True)
+        assert out["status"] == "dispatched" and len(reads) == 1
+    assert world.publisher.history(TENANT, PERSONA)["current_envelope"] is None
+
+
+def test_pending_owner_read_failure_remains_dispatched_without_new_refusal(world):
+    tenant, persona, before = _dispatched_world(world)
+    def unavailable(*a):
+        raise RuntimeError("owner_unavailable")
+    world.coordinator.runtime_binding_reader = unavailable
+    out = world.publisher.publish(tenant_id=tenant, persona_id=persona, requested_by="cycle",
+                                  pool_version=1, defer_confirmation=True)
+    assert out["status"] == "dispatched" and "owner_unavailable" in out["note"]
+    assert world.publisher.history(tenant, persona) == before
+
+
+@pytest.mark.parametrize("field,value", [("artifact_id", "other"), ("artifact_version", "9.9.9"),
+    ("deployment_mode", "live"), ("persona_capital_binding_id", "foreign"), ("status", "paused")])
+def test_confirmation_requires_exact_active_paper_binding(world, field, value):
+    from types import SimpleNamespace
+    tenant, persona, history = _dispatched_world(world)
+    entry = history["published"]["1"]
+    binding = next(b for b in world.runtime.bindings.values() if b["status"] == "active")
+    ids = SimpleNamespace(capital_pool_id=binding["capital_pool_id"],
+                          persona_capital_binding_id=binding["persona_capital_binding_id"])
+    assert not world.publisher._binding_moved(ids, entry, bindings=[{**binding, field: value}])
+    assert world.publisher.history(tenant, persona)["published"]["1"]["status"] == "dispatched"
+
+
+def test_confirmation_does_not_choose_between_two_nonterminal_bindings(world):
+    from types import SimpleNamespace
+    tenant, persona, history = _dispatched_world(world)
+    binding = next(b for b in world.runtime.bindings.values() if b["status"] == "active")
+    ids = SimpleNamespace(capital_pool_id=binding["capital_pool_id"],
+                          persona_capital_binding_id=binding["persona_capital_binding_id"])
+    assert not world.publisher._binding_moved(ids, history["published"]["1"],
+                                              bindings=[binding, {**binding, "status": "paused"}])
+
+
 class _Pool:
     def current(self, persona_id, tenant_id):
         raise PoolNotFound("no strategy pool for persona 'p'")
@@ -327,3 +464,81 @@ def test_screened_member_admitted_by_governed_boundary_is_enveloped_and_publishe
     assert live[0]["runtime_id"] == runtime_before["runtime_id"] and live[0]["deployment_mode"] == "paper"
     assert live[0]["capital_pool_id"] == runtime_before["capital_pool_id"]
     assert world.runtime.positions == positions and world.runtime.ledger == ledger
+
+
+# ---------------------------------------------------------------------------
+# POOL-MEMBER-JOINED-AT-CARRY-20261126: an envelope running without joined_at gets it through one
+# automatic republish. Real: pool store, cycle publish step, cycle HTTP ports, BFF publish route,
+# publisher, coordinator, governance and deployment fakes of the World, the producer and the book.
+# ---------------------------------------------------------------------------
+def test_running_envelope_without_joined_at_is_republished_once_and_reaches_the_book(world, monkeypatch, tmp_path):
+    from services.control_plane.bff import persona_pool_publisher as publisher_module
+    from services.control_plane.bff.tests.test_persona_pool_publish_route import H, PERSONA, TENANT, _client, _live
+    from services.control_plane.persona.test_pool_policy import _producer_books
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, PoolAutonomyCycle
+
+    client = _client(world, monkeypatch, tmp_path)
+    world.append([world.member("artifact-a", 1.0)], 0)
+    joined = world.pool.current(PERSONA, TENANT)["members"][0]["joined_at"]
+
+    # 1. The envelope running on hosted today: published before the carry (no joined_at in envelope or pins).
+    carry = publisher_module.PersonaPoolPublisher._build_envelope
+
+    def before_the_carry(self, tenant_id, ids, pool, *rest):
+        # The dev publisher before 6cc27c784 wrote neither envelope members nor pins with joined_at.
+        bare = {**pool, "members": [{k: v for k, v in m.items() if k != "joined_at"} for m in pool["members"]]}
+        envelope, pins = carry(self, tenant_id, ids, bare, *rest)
+        return envelope, [{k: v for k, v in pin.items() if k != "joined_at"} for pin in pins]
+
+    monkeypatch.setattr(publisher_module.PersonaPoolPublisher, "_build_envelope", before_the_carry)
+    assert client.post(f"/bff/personas/{PERSONA}/strategy-pool/publish", json={}, headers=H).status_code == 200
+    monkeypatch.setattr(publisher_module.PersonaPoolPublisher, "_build_envelope", carry)
+    old = _live(world)[0]
+    assert "joined_at" not in _envelope_body(world, old["artifact_id"])["strategy_logic"]["members"][0]
+
+    # 2. The cycle's publish step through the real HTTP ports (BFF calls go to the real route).
+    def transport(method, service, path, tenant, body=None):
+        if service == "evolution" and method == "GET":
+            return []
+        assert service == "bff" and tenant == TENANT
+        response = client.request(method, path, json=body, headers=H)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    persona = {"persona_id": PERSONA, "tenant_id": TENANT}
+    ports = HttpPoolCyclePorts(transport, pool_store=world.pool, consultation_factory=lambda *a: pytest.fail("no consultation"))
+    cycle = PoolAutonomyCycle(ports)
+    first = cycle._publish(persona, "pk-1")
+    assert first["status"] == "unconfirmed", first
+    assert first["reasons"] == ["envelope_member_admission_missing:artifact-a"] and first["republished_version"] == 2
+    versions = world.pool.versions(PERSONA, TENANT)
+    assert len(versions) == 2 and versions[1]["members"] == versions[0]["members"]
+    assert versions[1]["decision"]["action"] == "envelope_republish"
+
+    # 3. The new running envelope carries joined_at; same runtime, paper, automated governance approval.
+    new = _live(world)[0]
+    assert new["runtime_id"] == old["runtime_id"] and new["artifact_id"] == first["envelope_artifact_id"]
+    envelope = _envelope_body(world, new["artifact_id"])
+    [pinned] = envelope["strategy_logic"]["members"]
+    assert pinned["joined_at"] == joined and pinned["risk_weight"] == 1.0
+    approval = world.transport.objects[("governance", f"/api/governance/approvals/{_approval_id(client, 2)}")]
+    assert approval["decision"] == "approved" and approval["actor_role"] == "automated_gate"
+
+    # 4. The producer's member views carry it into the book's admitted_at.
+    _, [book] = _producer_books(envelope, first_day=joined[:10], sessions=3)
+    assert book["admitted_at"] == joined
+
+    # 5. Once per persona: the next cycle publishes nothing and appends nothing.
+    second = cycle._publish(persona, "pk-2")
+    assert second["status"] == "unchanged" and second["reasons"] == []
+    assert len(world.pool.versions(PERSONA, TENANT)) == 2 and _live(world)[0]["artifact_id"] == new["artifact_id"]
+
+
+def _envelope_body(world, artifact_id):
+    return world.transport.objects[("registry", f"/api/registry/strategy-artifacts/{artifact_id}")]["entry"]["metadata"]["strategy_artifact"]
+
+
+def _approval_id(client, pool_version):
+    from services.control_plane.bff.tests.test_persona_pool_publish_route import H, PERSONA
+    history = client.get(f"/bff/personas/{PERSONA}/strategy-pool/publish-history", headers=H).json()["data"]
+    return history["published"][str(pool_version)]["approval_decision_id"]

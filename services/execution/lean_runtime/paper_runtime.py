@@ -7690,15 +7690,40 @@ class PaperRuntimeService:
         from services.execution.lean_runtime.member_virtual_book import MemberVirtualBooks
 
         member_book_path = str(resolved_lifecycle_path) + ".member-books.json"
-        # Deployment replaces runtime IDs when publishing an envelope. Keep
-        # immutable member histories under the persona identity across replacements.
-        if not configured_lifecycle_path and not performance_state_path and self._identity.persona_id:
+        member_book_options: dict[str, Any] = {}
+        # Deployment replaces runtime IDs and RuntimeBindings when publishing an envelope. Keep
+        # immutable member histories under the persona identity across replacements, also when the
+        # reconciler sets a per-binding PANTHEON_PERFORMANCE_STATE_PATH (hosted): one book file per
+        # persona, never one per binding (MEMBER-BOOK-ADMISSION-GAP-FILL-20261126).
+        if not configured_lifecycle_path and self._identity.persona_id:
             import hashlib
+            from services.execution.lean_runtime.member_virtual_book import (
+                governed_admission_replay_source,
+            )
+
+            tenant_for_books = os.getenv("PANTHEON_TENANT_ID", "default")
             member_scope = hashlib.sha256(json.dumps([
-                os.getenv("PANTHEON_TENANT_ID", "default"), self._identity.persona_id
+                tenant_for_books, self._identity.persona_id
             ]).encode()).hexdigest()
-            member_book_path = str(Path(resolved_lifecycle_path).parent / "member-books" / (member_scope + ".json"))
-        self._member_virtual_books = MemberVirtualBooks(member_book_path)
+            books_dir = Path(resolved_lifecycle_path).parent
+            member_book_path = str(books_dir / "member-books" / (member_scope + ".json"))
+            # Books written under earlier per-binding files (<binding state>.lifecycle-outbox.json
+            # .member-books.json) are read, never moved or deleted, to carry a member's recorded marks once.
+            member_book_options["legacy_paths"] = (
+                sorted(books_dir.glob("*.member-books.json")) if books_dir.is_dir() else []
+            )
+
+            def _registry_entry(artifact_id: str, tenant_id: str) -> Any:
+                from services.evolution.approved_baselines import http_registry_entry_reader
+
+                reader = getattr(self, "_member_entry_reader", None) or http_registry_entry_reader
+                return reader(artifact_id, tenant_id)
+
+            member_book_options["history_source"] = governed_admission_replay_source(
+                entry_reader=_registry_entry,
+                tenant_id=(tenant_for_books.strip() or "default"),
+            )
+        self._member_virtual_books = MemberVirtualBooks(member_book_path, **member_book_options)
         self._lifecycle_outbox = LifecycleTelemetryOutbox(resolved_lifecycle_path)
         try:
             self._lifecycle_chains = self._lifecycle_outbox.chains()
@@ -8544,9 +8569,37 @@ class PaperRuntimeService:
 
         return self._member_virtual_books.snapshot(baseline_resolver=resolve, **scope)
 
+    def _import_parked_decision(self, parked_event: Any, signal_metadata: Mapping[str, Any]) -> None:
+        try:
+            if isinstance(parked_event, Mapping):
+                # Admit the exact upstream park into the existing outbox before
+                # continuing its chain. Ingest collapses the exact duplicate.
+                envelope = validate_envelope(parked_event.get("correlation_envelope"))
+                journey_id = str(envelope["journey_id"])
+                if (
+                    parked_event.get("event_type") != "trade_decision"
+                    or parked_event.get("sequence_no") != 1
+                    or (parked_event.get("metadata") or {}).get("decision_status") != "pending_settlement"
+                    or journey_id != signal_metadata.get("journey_id")
+                    or parked_event.get("signal_id") != signal_metadata.get("signal_id")
+                    or parked_event.get("run_id") != signal_metadata.get("run_id")
+                ):
+                    raise LifecycleTelemetryOutboxError("invalid upstream park event")
+                if journey_id not in self._lifecycle_chains:
+                    checkpoint = {"sequence_no": 1, "event_id": parked_event["event_id"],
+                                  "correlation_envelope": dict(envelope)}
+                    self._lifecycle_outbox.admit(
+                        payload=parked_event, journey_id=journey_id, checkpoint=checkpoint,
+                    )
+                    self._lifecycle_chains[journey_id] = checkpoint
+                    self._flush_lifecycle_outbox()
+        except (CorrelationEnvelopeError, ValueError, TypeError) as exc:
+            raise LifecycleTelemetryOutboxError("invalid upstream park event") from exc
+
     def _handle_order_event(self, event: OrderEvent, *, replay: bool = False) -> None:
         if event.event_type == "signal_generation":
             signal_metadata = self._signal_lifecycle_metadata(event.metadata)
+            parked_event = signal_metadata.pop("parked_decision_event", None)
             member_views = signal_metadata.get("portfolio_member_views")
             if isinstance(member_views, dict) and member_views:
                 mark = signal_metadata.get("market_data") or {}
@@ -8578,6 +8631,7 @@ class PaperRuntimeService:
             )
             signal_metadata.pop("instrument_counterfactual_rows", None)
             try:
+                self._import_parked_decision(parked_event, signal_metadata)
                 signal_payload = self._emit_lifecycle_telemetry(
                     "signal_generation",
                     {

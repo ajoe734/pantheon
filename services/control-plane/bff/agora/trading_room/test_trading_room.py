@@ -123,7 +123,12 @@ def _make_intent(intent_id: str = "int-001") -> dict:
         "spec_version": "1.0",
         "intent_id": intent_id,
         "operator_id": "user-001",
-        "metadata": {"tenant_id": "tenant-001", "user_id": "user-001"},
+        "metadata": {
+            "tenant_id": "tenant-001",
+            "user_id": "user-001",
+            "decision": "approve",
+            "human_decision_id": "hdl-001",
+        },
         "intent_type": "entry_interest",
         "direction": "neutral",
         "subject": {"symbol": "AAPL", "strategy_ref": "strat-001"},
@@ -140,7 +145,7 @@ def _make_handoff(
     intent_id: str = "int-001",
     handoff_id: str = "hof-001",
     requested_stage: str = "paper",
-    handoff_type: str = "paper_validation_request",
+    handoff_type: str = "paper_execution_request",
     target_queue: str | None = None,
     state: str = "submitted",
 ) -> dict:
@@ -161,6 +166,7 @@ def _make_handoff(
             "action": "enter",
             "symbol": "AAPL",
             "direction": "neutral",
+            "quantity": 10,
             "non_binding": True,
         },
     }
@@ -546,7 +552,7 @@ def test_governed_intent_handoff_no_order_route_proof():
         handoff_id="hof-001",
         intent_id="int-001",
         requested_stage="paper",
-        handoff_type="paper_validation_request",
+        handoff_type="paper_execution_request",
         state="submitted",
         strategy_id="strat-001",
         strategy_spec_registry_id="reg-001",
@@ -621,14 +627,24 @@ def test_submit_handoff_paper_persists_request_only_record():
     assert resp.status_code == 202, resp.text
     data = resp.json()["data"]
     assert data["requested_stage"] == "paper"
-    assert data["target_queue"] == "management_governance"
+    assert data["target_queue"] == "paper_execution"
     assert data["state"] == "submitted"
     assert data["no_order_route_proof"] == "agora_request_only_no_order_route"
 
     handoff = store.get_handoff("hof-paper")
     assert handoff is not None
     assert handoff["state"] == "submitted"
-    assert handoff["target_queue"] == "management_governance"
+    assert handoff["target_queue"] == "paper_execution"
+    assert handoff["paper_execution"]["owner"]["tenant_id"] == "tenant-001"
+    assert handoff["paper_execution"]["order"] == {
+        "symbol": "AAPL",
+        "action": "enter",
+        "side": "buy",
+        "quantity": 10.0,
+        "quantity_type": "SHARES",
+        "order_type": "market",
+    }
+    assert handoff["paper_execution"]["decision_lock_ref"] == "hdl-001"
     assert store.get_intent_state("int-paper") == "submitted"
     with open(_GOVERNED_HANDOFF_SCHEMA_PATH) as f:
         schema = json.load(f)
@@ -1911,7 +1927,7 @@ _TRADING_INTENT_SCHEMA_PATH = os.path.join(
 )
 _GOVERNED_HANDOFF_SCHEMA_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
-    "..", "..", "..", "specs", "agora", "v4", "governed_intent_handoff.schema.json",
+    "..", "..", "..", "specs", "agora", "v15", "governed_intent_handoff.schema.json",
 )
 _WORKSPACE_SCHEMA_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -2504,8 +2520,7 @@ def test_scoped_decision_pagination_and_queue_etag():
 
 
 @pytest.mark.parametrize("stage,kind,queue", [
-    ("shadow", "shadow_start", "shadow_research"),
-    ("paper", "paper_validation_request", "management_governance"),
+    ("paper", "paper_execution_request", "paper_execution"),
     ("canary", "promotion_review_request", "promotion_review"),
     ("live", "promotion_review_request", "promotion_review"),
 ])
@@ -2530,6 +2545,122 @@ def test_handoff_readback_remains_request_only(stage, kind, queue):
     assert client.post(url + "/withdraw", headers=_write_headers("withdraw")).status_code == 200
     detail = _client(store).get(url, headers=_write_headers()).json()
     assert detail["status"] == detail["handoffs"][0]["state"] == "withdrawn"
+
+
+def test_shadow_handoff_writes_declared_no_trade_decision_lock_without_handoff_queue():
+    store = TradingRoomStore()
+    store.upsert_decision_event(_make_event(event_id="evt-001"))
+    store.upsert_intent(_make_intent("int-shadow"))
+    client = _client(store)
+    url = "/bff/agora/trading-intents/int-shadow"
+    body = _make_handoff(
+        intent_id="int-shadow",
+        handoff_id="hof-shadow",
+        requested_stage="shadow",
+        handoff_type="shadow_start",
+    )
+    resp = client.post(url + "/handoffs", headers=_write_headers("shadow-lock"), json=body)
+    assert resp.status_code == 202, resp.text
+    data = resp.json()["data"]
+    assert data["requested_stage"] == "shadow"
+    assert data["execution_observation_kind"] == "declared_no_trade"
+    assert data["human_decision_id"].startswith("hdl-")
+    assert "target_queue" not in data
+    assert store.get_handoff("hof-shadow") is None
+    assert store.list_handoffs_for_intent("int-shadow") == []
+    assert store.get_intent_state("int-shadow") == "converted"
+    lock_resp = client.get(
+        "/bff/agora/trading-room/decision-events/evt-001/decision-lock",
+        headers=_write_headers("read-lock"),
+    )
+    assert lock_resp.status_code == 200, lock_resp.text
+    lock = lock_resp.json()["data"]
+    assert lock["human_decision_id"] == data["human_decision_id"]
+    assert lock["execution_observation_kind"] == "declared_no_trade"
+    assert lock["arms"]["human_actual"]["execution_observation_kind"] == "declared_no_trade"
+    assert lock["arms"]["human_actual"]["action"] == "no_trade"
+    assert lock["immutable"] is True
+
+
+def test_shadow_decision_and_handoff_persist_decided_state_on_copy_on_read_store():
+    """Verify shadow decision and shadow intent-handoff persist event state='decided'
+    on a copy-on-read store (mirroring PostgresTradingRoomStore._call deep-copy reads)
+    and that a subsequent approve returns 409 without creating an intent.
+    """
+    import copy
+
+    class CopyOnReadTradingRoomStore(TradingRoomStore):
+        def get_decision_event(self, decision_event_id: str):
+            return copy.deepcopy(super().get_decision_event(decision_event_id))
+
+        def list_decision_events(self, **kwargs):
+            return copy.deepcopy(super().list_decision_events(**kwargs))
+
+        def get_intent(self, intent_id: str):
+            return copy.deepcopy(super().get_intent(intent_id))
+
+    store = CopyOnReadTradingRoomStore()
+    store.upsert_decision_event(_make_event(event_id="evt-cor-decision"))
+    client = _client(store)
+    decision_url = "/bff/agora/trading-room/decision-events/evt-cor-decision"
+    etag = client.get(decision_url, headers=_write_headers()).headers["etag"]
+
+    resp = client.post(
+        decision_url + "/decisions",
+        headers={**_write_headers("cor-shadow-1"), "If-Match": etag},
+        json={"decision": "shadow", "rationale": "track shadow only"},
+    )
+    assert resp.status_code == 201, resp.text
+    persisted = store.get_decision_event("evt-cor-decision")
+    assert persisted is not None
+    assert persisted["state"] == "decided"
+    assert persisted["decision_state"] == "handed_off"
+    pending = client.get(
+        "/bff/agora/trading-room/decision-events",
+        params={"state": "pending_review"},
+        headers=_write_headers(),
+    ).json()["items"]
+    assert pending == []
+
+    # Later approve with updated ETag or wildcard must return 409 and create no intent
+    after_etag = client.get(decision_url, headers=_write_headers()).headers["etag"]
+    assert after_etag != etag
+    approve_after = client.post(
+        decision_url + "/decisions",
+        headers={**_write_headers("cor-approve-after-shadow"), "If-Match": after_etag},
+        json={"decision": "approve"},
+    )
+    assert approve_after.status_code == 409, approve_after.text
+    assert approve_after.json()["detail"]["reason"] == "decision_event_not_actionable"
+    assert not store._intents
+
+    # Intent-handoff shadow path on copy-on-read store also persists state='decided'
+    store.upsert_decision_event(_make_event(event_id="evt-cor-handoff"))
+    intent = _make_intent("int-cor-shadow")
+    intent["linked_event_ids"] = ["evt-cor-handoff"]
+    store.upsert_intent(intent)
+    handoff_resp = client.post(
+        "/bff/agora/trading-intents/int-cor-shadow/handoffs",
+        headers=_write_headers("cor-handoff-shadow"),
+        json=_make_handoff(
+            intent_id="int-cor-shadow",
+            handoff_id="hof-cor-shadow",
+            requested_stage="shadow",
+            handoff_type="shadow_start",
+        ),
+    )
+    assert handoff_resp.status_code == 202, handoff_resp.text
+    handoff_event = store.get_decision_event("evt-cor-handoff")
+    assert handoff_event is not None
+    assert handoff_event["state"] == "decided"
+    assert handoff_event["decision_state"] == "handed_off"
+    approve_after_handoff = client.post(
+        "/bff/agora/trading-room/decision-events/evt-cor-handoff/decisions",
+        headers={**_write_headers("cor-approve-after-handoff"), "If-Match": "*"},
+        json={"decision": "approve"},
+    )
+    assert approve_after_handoff.status_code == 409, approve_after_handoff.text
+    assert approve_after_handoff.json()["detail"]["reason"] == "decision_event_not_actionable"
 
 
 def test_decision_changed_during_write_returns_412_without_orphan_intent():

@@ -45,12 +45,26 @@ from services.source_ingestion.seed_materializer import (
     SeedMaterializationService,
 )
 from services.source_ingestion.hypothesis_card import (
+    DAILY_CAP_REACHED,
+    FIXED_DEFECT_REATTEMPT_OUTCOMES,
+    HOSTED_DEFECT_CLOSED_SOURCE_BACKLOG,
+    HOSTED_DEFECT_REATTEMPT_EXPECTED_CALLS,
+    HOSTED_DEFECT_REATTEMPT_EXPECTED_DAYS,
+    MAX_RECORD_ATTEMPTS_PER_DAY,
+    MAX_RECORD_ATTEMPTS_TOTAL,
+    RECORD_DAILY_LIMIT,
+    RECORD_TOTAL_LIMIT,
+    RESERVED,
+    ExtractionLedger,
+    FixedDefectOutcome,
     HypothesisExtractor,
     assess_source_relevance,
     card_to_strategy_seed_metadata,
     extraction_origin,
     extractor_from_env,
+    fixed_defect_for_skip_reason,
     l2_extraction_tick_budget_seconds,
+    sync_release_switch_row,
 )
 from services.source_ingestion.hypothesis_compiler import (
     COMPILED,
@@ -71,10 +85,31 @@ MARKET_SOURCE_SKIP_REASON: str = (
     "source_type=market does not produce Registry strategy drafts"
 )
 DEFER_TTL_SECONDS = 14 * 86400
+# Planned (non-failure) deferral reasons: the only ``reason`` values
+# ``DistillationJobQueue.defer_budget`` writes, and the exact set
+# ``metrics()["deferred"]`` counts, so the controller never reads a planned
+# deferral as a Registry delivery retry (one shared definition).
+DEFERRAL_BUDGET_EXHAUSTED = "budget_exhausted"
+DEFERRAL_ATTEMPTS_DEFERRED = "attempts_deferred"
+DEFERRAL_EXTRACTION_TICK_BUDGET = "extraction_tick_budget"
+DEFERRAL_EXTRACTION_UNAVAILABLE = "extraction_unavailable"
+PLANNED_DEFERRAL_REASONS = frozenset({
+    DEFERRAL_BUDGET_EXHAUSTED,
+    DEFERRAL_ATTEMPTS_DEFERRED,
+    DEFERRAL_EXTRACTION_TICK_BUDGET,
+    DEFERRAL_EXTRACTION_UNAVAILABLE,
+})
 # A started job's lease covers one extraction call (its deadline) plus this.
 EXTRACTION_LEASE_MARGIN_SECONDS = 60.0
 EXTRACTION_ATTEMPTS_EXHAUSTED_REASON = "l2_extraction_attempts_exhausted"
 DEFAULT_MAX_LEASE_EXPIRIES = 5
+# Typed closure of an older pending/retry_wait (or claimed but not started)
+# version once a newer version of the same source was admitted. The reason
+# text carries the newer job id: ``superseded_by_newer_version: <job_id>``.
+SUPERSEDED_BY_NEWER_VERSION_REASON = "superseded_by_newer_version"
+# Typed closure of a version whose card was reused from an earlier version of
+# the same source that already delivered it (no call, no second draft).
+CARD_REUSED_REASON = "hypothesis_card_reused"
 LEASE_BACKOFF_BASE_SECONDS = 30.0
 LEASE_BACKOFF_CAP_SECONDS = 3600.0
 LEASE_RECOVER_BATCH = 200
@@ -208,6 +243,18 @@ _VOLATILE_VERSION_METADATA_KEYS: tuple[str, ...] = (
     *_VOLATILE_RUN_METADATA_KEYS,
     "raw_storage_refs",
 )
+# Paths relative to SourceRecord.metadata. Keep this separate from the two
+# historical projections above: committed jobs may still carry either digest.
+# Only these leaves vary per collector run; PIT event time, collector policy,
+# content_hash and all other governed fields remain part of version identity.
+_VOLATILE_COLLECTOR_METADATA_PATHS: tuple[tuple[str, ...], ...] = (
+    ("available_time",),
+    ("ingest_time",),
+    ("pit", "available_time"),
+    ("raw_uri",),
+    ("collector", "run_id"),
+    ("collector", "bundle_sha256"),
+)
 
 
 def _canonical_json(value: Mapping[str, Any]) -> str:
@@ -217,10 +264,23 @@ def _canonical_json(value: Mapping[str, Any]) -> str:
 def _source_version_identity_with_exclusions(
     source: SourceRecord,
     excluded_keys: Sequence[str],
+    excluded_paths: Sequence[tuple[str, ...]] = (),
 ) -> dict[str, Any]:
     metadata = dict(source.metadata)
     for volatile_key in excluded_keys:
         metadata.pop(volatile_key, None)
+    for path in excluded_paths:
+        parent = metadata
+        for key in path[:-1]:
+            child = parent.get(key)
+            if not isinstance(child, Mapping):
+                break
+            # Copy each traversed mapping so projecting never mutates the
+            # committed snapshot (including its first-seen PIT timestamps).
+            parent[key] = dict(child)
+            parent = parent[key]
+        else:
+            parent.pop(path[-1], None)
     return {
         "source_id": source.source_id,
         "connector_id": source.connector_id,
@@ -234,16 +294,20 @@ def _source_version_identity_with_exclusions(
 def source_version_identity(source: SourceRecord) -> dict[str, Any]:
     """Return the content projection that defines one normalized source version.
 
-    Run-local correlation fields and batch-scoped raw archive references are
-    deliberately excluded so that re-ingesting the same normalized content in a
+    Run-local correlation fields, collector observations and raw archive
+    references are deliberately excluded so that re-ingesting the same content in a
     later run maps to the same version, while a revised title, reference, body,
     content hash, or governed metadata creates a distinct event and
-    distillation job.
+    distillation job. Top-level created_at and trace_id are already absent from
+    every projection. First-seen available_time is read from the immutable
+    distillation_source_versions.payload_json by source_for_job(), not from this
+    projection or the latest connector observation.
     """
 
     return _source_version_identity_with_exclusions(
         source,
         _VOLATILE_VERSION_METADATA_KEYS,
+        _VOLATILE_COLLECTOR_METADATA_PATHS,
     )
 
 
@@ -267,11 +331,22 @@ def _legacy_raw_refs_source_version_digest(source: SourceRecord) -> str:
 
 
 def source_version_digest_matches(source: SourceRecord, digest: str) -> bool:
-    """Return True when ``digest`` matches the current or pre-repair projection."""
+    """Accept current, pre-collector-repair and pre-raw-refs-repair digests.
+
+    Validate historical digests against their committed snapshot, whose run
+    fields produced them. Admission compares current content projections and
+    resolves later observations to that original digest without re-keying jobs.
+    """
 
     if not digest:
         return False
     if source_version_digest(source) == digest:
+        return True
+    previous_identity = _canonical_json(
+        _source_version_identity_with_exclusions(source, _VOLATILE_VERSION_METADATA_KEYS)
+    )
+    previous_digest = "sha256:" + hashlib.sha256(previous_identity.encode("utf-8")).hexdigest()
+    if previous_digest == digest:
         return True
     if "raw_storage_refs" not in source.metadata:
         return False
@@ -411,6 +486,16 @@ def is_lineage_conflict_failure(reason: str) -> bool:
     return any(m in text for m in LINEAGE_CONFLICT_MARKERS)
 
 
+def is_extraction_unavailable_failure(reason: str) -> bool:
+    """True for a failure or dead letter caused by extraction being unavailable."""
+    return str(reason or "").startswith(EXTRACTION_UNAVAILABLE_MARKER)
+
+
+DEFAULT_SUPERSEDED_RESOLVE_LIMIT = 100
+DEFAULT_EXTRACTION_REDRIVE_LIMIT = 20
+DEFAULT_DEFECT_REATTEMPT_LIMIT = 100
+
+
 class DistillationJobStatus(str, Enum):
     PENDING = "pending"
     LEASED = "leased"
@@ -423,6 +508,14 @@ class DistillationJobStatus(str, Enum):
 
 class DistillationError(ValueError):
     """Raised when a distillation invariant is violated."""
+
+
+class DistillationSupersededError(DistillationError):
+    """``begin_job`` closed the claimed job because a newer version of its source exists.
+
+    The job was never started and no attempt was counted; ``run_pending``
+    counts it as skipped (not as a lost lease).
+    """
 
 
 class DistillationLeaseError(DistillationError):
@@ -462,6 +555,7 @@ class DistillationJob:
     deferred_since: str | None = None
     priority_reason: str | None = None
     demand_score: int = 0
+    defect_reattempted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         status = self.status.value if isinstance(self.status, DistillationJobStatus) else str(self.status)
@@ -558,6 +652,14 @@ class DistillationRunResult:
     retried: int = 0
     dead_lettered: int = 0
     deferred: int = 0
+    # Jobs returned to retry_wait because the extraction model/adapter did
+    # not answer (timeout, transport, billing). Not Registry delivery trouble.
+    extraction_retried: int = 0
+    superseded_dead_letters_resolved: int = 0
+    extraction_dead_letters_redriven: int = 0
+    defect_reattempted: int = 0
+    # Claimed versions closed because a newer version of the source exists.
+    superseded_versions: int = 0
     lease_lost: tuple[str, ...] = ()
     # Today's L2 extraction spend (ledger summary) when an extractor is wired.
     extraction: Mapping[str, Any] | None = None
@@ -574,6 +676,11 @@ class DistillationRunResult:
             "retried": self.retried,
             "dead_lettered": self.dead_lettered,
             "deferred": self.deferred,
+            "extraction_retried": self.extraction_retried,
+            "superseded_dead_letters_resolved": self.superseded_dead_letters_resolved,
+            "extraction_dead_letters_redriven": self.extraction_dead_letters_redriven,
+            "defect_reattempted": self.defect_reattempted,
+            "superseded_versions": self.superseded_versions,
             "lease_lost": list(self.lease_lost),
             **({"extraction": dict(self.extraction)} if self.extraction is not None else {}),
         }
@@ -802,7 +909,19 @@ class DistillationJobQueue:
                       AND job_id IN (SELECT job_id FROM distillation_outbox
                                       WHERE status IN ('pending', 'leased', 'retry_wait'))"""
             )
+        if "defect_reattempted" not in cols:
+            connection.execute(
+                "ALTER TABLE distillation_outbox ADD COLUMN defect_reattempted INTEGER NOT NULL DEFAULT 0"
+            )
         self._migrate_terminal_counts(connection)
+        defect_idx = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'distillation_outbox_defect_reattempt_idx'"
+        ).fetchone()
+        if defect_idx is not None and (
+            "no_hypothesis:%" not in str(defect_idx["sql"] or "")
+            or "hypothesis_compiler_failed:%" not in str(defect_idx["sql"] or "")
+        ):
+            connection.execute("DROP INDEX IF EXISTS distillation_outbox_defect_reattempt_idx")
         # Indexes support the bounded claim, lease recovery, pruning and the
         # per-tick readbacks; none of them may require a sort or a scan that
         # grows with total history.
@@ -819,6 +938,12 @@ class DistillationJobQueue:
                ON distillation_outbox(lease_expires_at) WHERE status = 'leased'""",
             """CREATE INDEX IF NOT EXISTS distillation_outbox_prune_idx
                ON distillation_outbox(status, processed_at) WHERE pruned_at IS NULL""",
+            """CREATE INDEX IF NOT EXISTS distillation_outbox_defect_reattempt_idx
+               ON distillation_outbox(enqueued_at)
+               WHERE status = 'skipped' AND defect_reattempted = 0
+                 AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
+                      OR skip_reason LIKE 'no_hypothesis:%'
+                      OR skip_reason LIKE 'hypothesis_compiler_failed:%')""",
             # Exact (source_id, source_digest) readbacks (get/claim/due_tenants)
             # would otherwise scan the whole outbox for every lookup.
             """CREATE INDEX IF NOT EXISTS distillation_outbox_source_version_idx
@@ -827,6 +952,30 @@ class DistillationJobQueue:
                ON distillation_dead_letters(resolved_at) WHERE resolved_at IS NOT NULL""",
         ):
             connection.execute(statement)
+        sync_release_switch_row(connection, now_epoch=float(self._now()))
+
+    def record_release_switch(
+        self,
+        *,
+        deployment_sha: str | None = None,
+        switched_at: Any = None,
+        env: Mapping[str, str] | None = None,
+    ) -> dict[str, str] | None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                out = sync_release_switch_row(
+                    connection,
+                    now_epoch=float(self._now()),
+                    deployment_sha=deployment_sha,
+                    switched_at=switched_at,
+                    env=env,
+                )
+                connection.execute("COMMIT")
+                return out
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
 
     @staticmethod
     def _migrate_terminal_counts(connection: sqlite3.Connection) -> None:
@@ -898,6 +1047,7 @@ class DistillationJobQueue:
             deferred_since=_timestamp_text(row["deferred_since"]),
             priority_reason=row["priority_reason"],
             demand_score=int(row["demand_score"]),
+            defect_reattempted=bool(int(row["defect_reattempted"] or 0)) if "defect_reattempted" in row_keys else False,
         )
 
     def _select_job(self, connection: sqlite3.Connection, job_id: str) -> sqlite3.Row | None:
@@ -947,6 +1097,80 @@ class DistillationJobQueue:
             ):
                 return str(row["source_digest"])
         return source_digest
+
+    @staticmethod
+    def _newer_version_job_id(connection: sqlite3.Connection, job_id: str) -> str | None:
+        """Job id of the newest later-admitted version of this job's source, if any.
+
+        Only versioned rows take part (legacy source-id jobs carry no version).
+        A row holding a committed seed (``seed_id`` set while awaiting a Registry
+        replay) is never superseded: its replay is committed lineage, not a paid call.
+        Admission order is (enqueued_at, rowid); a PK lookup plus one range of
+        ``distillation_outbox_source_version_idx``.
+        """
+        row = connection.execute(
+            """
+            SELECT newer.job_id
+              FROM distillation_outbox AS current
+              JOIN distillation_outbox AS newer
+                ON newer.source_id = current.source_id
+               AND newer.source_digest <> ''
+               AND current.seed_id IS NULL
+               AND (newer.enqueued_at > current.enqueued_at
+                    OR (newer.enqueued_at = current.enqueued_at AND newer.rowid > current.rowid))
+             WHERE current.job_id = ? AND current.source_digest <> ''
+             ORDER BY newer.enqueued_at DESC, newer.rowid DESC
+             LIMIT 1
+            """,
+            (job_id,),
+        ).fetchone()
+        return str(row["job_id"]) if row is not None else None
+
+    def _supersede_older_versions(
+        self, connection: sqlite3.Connection, *, source_id: str, newer_job_id: str, now: float,
+    ) -> list[str]:
+        """Close older pending/retry_wait versions of ``source_id`` as superseded by ``newer_job_id``.
+
+        A leased older version is left to its lease holder: ``begin_job`` closes
+        it if it has not started; one already calling the model finishes and its
+        answer is reused by the newer version.
+        """
+        newer = connection.execute(
+            "SELECT rowid AS rid, enqueued_at FROM distillation_outbox WHERE job_id = ?", (newer_job_id,),
+        ).fetchone()
+        if newer is None:
+            return []
+        newer_at = float(newer["enqueued_at"])
+        rows = connection.execute(
+            """
+            SELECT job_id, status
+              FROM distillation_outbox
+             WHERE source_id = ? AND source_digest <> '' AND job_id <> ?
+               AND status IN ('pending', 'retry_wait')
+               AND seed_id IS NULL
+               AND (enqueued_at < ? OR (enqueued_at = ? AND rowid < ?))
+            """,
+            (source_id, newer_job_id, newer_at, newer_at, int(newer["rid"])),
+        ).fetchall()
+        closed: list[str] = []
+        for row in rows:
+            if self._close_row_skipped(
+                connection, str(row["job_id"]), from_status=str(row["status"]),
+                skip_reason=f"{SUPERSEDED_BY_NEWER_VERSION_REASON}: {newer_job_id}", now=now,
+            ):
+                closed.append(str(row["job_id"]))
+        return closed
+
+    def delivered_version(self, source_id: str, *, exclude_job_id: str) -> str | None:
+        """Job id of another version of ``source_id`` that is ``done`` (its card was delivered)."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT job_id FROM distillation_outbox
+                    WHERE source_id = ? AND job_id <> ? AND status = 'done'
+                    ORDER BY enqueued_at DESC, rowid DESC LIMIT 1""",
+                (source_id, exclude_job_id),
+            ).fetchone()
+        return str(row["job_id"]) if row is not None else None
 
     def _insert_source_version_and_job(
         self,
@@ -1019,7 +1243,7 @@ class DistillationJobQueue:
                     raise DistillationError(
                         f"source version identity collision: {source_id}:{source_digest}"
                     )
-                connection.execute(
+                inserted = connection.execute(
                     """
                     INSERT INTO distillation_outbox (
                         job_id, event_id, source_id, source_digest,
@@ -1040,7 +1264,7 @@ class DistillationJobQueue:
                         self._default_max_attempts,
                         enqueued_at,
                     ),
-                )
+                ).rowcount
                 row = self._select_job(connection, job_id)
                 if row is None:
                     raise DistillationError(f"distillation outbox insert failed: {job_id}")
@@ -1050,6 +1274,12 @@ class DistillationJobQueue:
                     or str(row["event_version"]) != event_version
                 ):
                     raise DistillationError(f"distillation job identity collision: {job_id}")
+                if inserted == 1 and versioned and source_digest:
+                    # Only the newest version of a source is eligible: older
+                    # versions still waiting are closed in the same transaction.
+                    self._supersede_older_versions(
+                        connection, source_id=source_id, newer_job_id=job_id, now=enqueued_at,
+                    )
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
@@ -1342,6 +1572,9 @@ class DistillationJobQueue:
         limit: int = 100,
         tenant_id: str | None = None,
         priority_by_tenant: Mapping[str, DemandPriority] | None = None,
+        job_ids: Sequence[str] | None = None,
+        superseded_out: list[str] | None = None,
+        exclude_job_ids: Sequence[str] = (),
     ) -> list[DistillationJob]:
         """Claim up to ``limit`` due jobs without reading the whole backlog.
 
@@ -1349,6 +1582,9 @@ class DistillationJobQueue:
         count an attempt. ``begin_job`` starts each job's own lease and counts
         the attempt. Candidate selection reads at most ``limit`` new rows plus a
         bounded window of budget-deferred rows, in index order (no temp sort).
+        Only the newest version of a source is eligible: a candidate with a
+        later-admitted version is closed as superseded instead of leased (its
+        id is appended to ``superseded_out``).
         """
         effective_now = _timestamp(now) if now is not None else self._now()
         tenant = str(tenant_id or "").strip() or None
@@ -1375,62 +1611,108 @@ class DistillationJobQueue:
                        )
                     """
                     tenant_params = (tenant,)
+                if exclude_job_ids:
+                    placeholders = ",".join("?" for _ in exclude_job_ids)
+                    tenant_clause += f" AND job_id NOT IN ({placeholders})"
+                    tenant_params += tuple(exclude_job_ids)
                 selected: dict[str, sqlite3.Row] = {}
-                # With demand ordering on, read a wider arrival window so that
-                # papers and demand-relevant rows behind older news can be seen.
-                new_window = max(take, NEW_CANDIDATE_WINDOW) if priority_by_tenant else take
-                for status in ("pending", "retry_wait"):
-                    # Index (status, available_at, enqueued_at) yields this
-                    # order directly; LIMIT bounds rows read and parsed.
-                    for row in connection.execute(
-                        f"""
-                        SELECT job_id, available_at, enqueued_at, deferred_since
-                          FROM distillation_outbox
-                         WHERE status = ? AND available_at <= ?
-                           {tenant_clause}
-                         ORDER BY available_at, enqueued_at
-                         LIMIT ?
-                        """,
-                        (status, effective_now, *tenant_params, new_window),
-                    ).fetchall():
-                        selected[str(row["job_id"])] = row
-                    if priority_by_tenant:
-                        # Papers (about 11 a day) are never starved by news volume.
+                if job_ids is not None:
+                    explicit_ids = [str(jid) for jid in job_ids if str(jid)]
+                    if explicit_ids:
+                        placeholders = ", ".join("?" for _ in explicit_ids)
                         for row in connection.execute(
                             f"""
-                            SELECT job_id, available_at, enqueued_at, deferred_since
+                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                              FROM distillation_outbox
+                             WHERE job_id IN ({placeholders})
+                               AND status IN ('pending', 'retry_wait')
+                               AND available_at <= ?
+                               {tenant_clause}
+                            """,
+                            (*explicit_ids, effective_now, *tenant_params),
+                        ).fetchall():
+                            selected[str(row["job_id"])] = row
+                else:
+                    # With demand ordering on, read a wider arrival window so that
+                    # papers and demand-relevant rows behind older news can be seen.
+                    new_window = max(take, NEW_CANDIDATE_WINDOW) if priority_by_tenant else take
+                    for status in ("pending", "retry_wait"):
+                        # Index (status, available_at, enqueued_at) yields this
+                        # order directly; LIMIT bounds rows read and parsed.
+                        for row in connection.execute(
+                            f"""
+                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
                               FROM distillation_outbox
                              WHERE status = ? AND available_at <= ?
-                               AND EXISTS (
-                                   SELECT 1 FROM distillation_source_versions AS paper_version
-                                    WHERE paper_version.source_id = distillation_outbox.source_id
-                                      AND paper_version.source_digest = distillation_outbox.source_digest
-                                      AND json_extract(paper_version.payload_json, '$.source_type') = 'paper')
                                {tenant_clause}
                              ORDER BY available_at, enqueued_at
                              LIMIT ?
                             """,
-                            (status, effective_now, *tenant_params, take),
+                            (status, effective_now, *tenant_params, new_window),
                         ).fetchall():
                             selected[str(row["job_id"])] = row
-                    # Budget-deferred backlog precedes new work: take a bounded
-                    # window of it through its partial index.
-                    for row in connection.execute(
-                        f"""
-                        SELECT job_id, available_at, enqueued_at, deferred_since
-                          FROM distillation_outbox
-                         WHERE status = ? AND available_at <= ?
-                           AND deferred_since IS NOT NULL
-                           {tenant_clause}
-                         ORDER BY enqueued_at
-                         LIMIT ?
-                        """,
-                        (status, effective_now, *tenant_params, DEFERRED_CANDIDATE_WINDOW),
-                    ).fetchall():
-                        selected[str(row["job_id"])] = row
+                        if any(int(r["defect_reattempted"] or 0) for r in selected.values()):
+                            # Ensure fresh due work is never hidden behind re-opened defect rows.
+                            for row in connection.execute(
+                                f"""
+                                SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                                  FROM distillation_outbox
+                                 WHERE status = ? AND available_at <= ?
+                                   AND defect_reattempted = 0
+                                   {tenant_clause}
+                                 ORDER BY available_at, enqueued_at
+                                 LIMIT ?
+                                """,
+                                (status, effective_now, *tenant_params, new_window),
+                            ).fetchall():
+                                selected[str(row["job_id"])] = row
+                        if priority_by_tenant:
+                            # Papers (about 11 a day) are never starved by news volume.
+                            for row in connection.execute(
+                                f"""
+                                SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                                  FROM distillation_outbox
+                                 WHERE status = ? AND available_at <= ?
+                                   AND EXISTS (
+                                       SELECT 1 FROM distillation_source_versions AS paper_version
+                                        WHERE paper_version.source_id = distillation_outbox.source_id
+                                          AND paper_version.source_digest = distillation_outbox.source_digest
+                                          AND json_extract(paper_version.payload_json, '$.source_type') = 'paper')
+                                   {tenant_clause}
+                                 ORDER BY available_at, enqueued_at
+                                 LIMIT ?
+                                """,
+                                (status, effective_now, *tenant_params, take),
+                            ).fetchall():
+                                selected[str(row["job_id"])] = row
+                        # Budget-deferred backlog precedes new work: take a bounded
+                        # window of it through its partial index.
+                        for row in connection.execute(
+                            f"""
+                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                              FROM distillation_outbox
+                             WHERE status = ? AND available_at <= ?
+                               AND deferred_since IS NOT NULL
+                               {tenant_clause}
+                             ORDER BY enqueued_at
+                             LIMIT ?
+                            """,
+                            (status, effective_now, *tenant_params, DEFERRED_CANDIDATE_WINDOW),
+                        ).fetchall():
+                            selected[str(row["job_id"])] = row
                 priorities = priority_by_tenant or {}
                 ranked = []
                 for candidate in selected.values():
+                    newer_job_id = self._newer_version_job_id(connection, str(candidate["job_id"]))
+                    if newer_job_id is not None:
+                        status_row = self._select_job(connection, str(candidate["job_id"]))
+                        if status_row is not None and self._close_row_skipped(
+                            connection, str(candidate["job_id"]), from_status=str(status_row["status"]),
+                            skip_reason=f"{SUPERSEDED_BY_NEWER_VERSION_REASON}: {newer_job_id}",
+                            now=effective_now,
+                        ) and superseded_out is not None:
+                            superseded_out.append(str(candidate["job_id"]))
+                        continue
                     payload_row = connection.execute(
                         """SELECT source.payload_json
                              FROM distillation_outbox
@@ -1447,13 +1729,15 @@ class DistillationJobQueue:
                         reason="demand_read_missing_tenant" if not scope else "demand_reader_not_configured",
                     ))
                     deferred = candidate["deferred_since"] is not None
+                    reattempt = bool(int(candidate["defect_reattempted"] or 0))
                     score = priority.score(payload)
                     is_paper = isinstance(payload, dict) and payload.get("source_type") == "paper"
-                    # Deferred backlog precedes new work; within each group papers
-                    # first, then demand score. Stable arrival ties. A hint only
-                    # orders: it never admits, drops or changes tenant scope, and a
-                    # record that does not fit the cap is deferred, not dropped.
-                    key = (0 if deferred else 1, 0 if is_paper else 1, -score,
+                    # Fresh work (deferred backlog, then new work) precedes fixed-defect
+                    # re-attempts; within each group papers first, then demand score.
+                    # Stable arrival ties. A hint only orders: it never admits, drops or
+                    # changes tenant scope, and a record that does not fit the cap is
+                    # deferred, not dropped.
+                    key = (1 if reattempt else 0, 0 if deferred else 1, 0 if is_paper else 1, -score,
                            candidate["enqueued_at"] if deferred else candidate["available_at"],
                            candidate["enqueued_at"], candidate["job_id"])
                     ranked.append((key, candidate, priority.reason, score))
@@ -1542,9 +1826,13 @@ class DistillationJobQueue:
         Time spent in the claim and in earlier jobs of the same batch does not
         consume the job's lease. A job whose claim placeholder lease lapsed but
         which nobody recovered is still ours (the token is the fence), so it may
-        start; a superseded token raises ``DistillationLeaseError``.
+        start; a superseded token raises ``DistillationLeaseError``. A job whose
+        source got a newer version after the claim is closed as superseded and
+        raises ``DistillationSupersededError`` (no attempt, no call).
         """
         effective_now = _timestamp(now) if now is not None else self._now()
+        newer_job_id: str | None = None
+        current: sqlite3.Row | None = None
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -1554,41 +1842,65 @@ class DistillationJobQueue:
                     raise DistillationLeaseError(
                         f"stale distillation lease start: {job.job_id}"
                     )
-                expires_at = effective_now + float(lease_seconds)
-                connection.execute(
-                    """UPDATE distillation_outbox
-                          SET attempts = attempts + 1, lease_started = 1,
-                              lease_expires_at = ?, updated_at = ?
-                        WHERE job_id = ?""",
-                    (expires_at, effective_now, job.job_id),
-                )
-                connection.execute(
-                    """UPDATE distillation_inbox
-                          SET attempts = attempts + 1, lease_expires_at = ?, updated_at = ?
-                        WHERE event_id = ? AND status = 'processing'""",
-                    (expires_at, effective_now, str(row["event_id"])),
-                )
-                current = self._select_job(connection, job.job_id)
-                connection.execute("COMMIT")
+                newer_job_id = self._newer_version_job_id(connection, job.job_id)
+                if newer_job_id is not None:
+                    # A newer version was admitted after the claim: close this
+                    # one (fenced by our token) without starting or calling it.
+                    self._close_row_skipped(
+                        connection, job.job_id, from_status="leased",
+                        skip_reason=f"{SUPERSEDED_BY_NEWER_VERSION_REASON}: {newer_job_id}",
+                        now=effective_now,
+                    )
+                    connection.execute("COMMIT")
+                else:
+                    current = self._start_claimed(connection, row, job, effective_now, lease_seconds)
+                    connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
                 raise
+        if newer_job_id is not None:
+            raise DistillationSupersededError(f"{job.job_id} superseded by newer version {newer_job_id}")
         assert current is not None
         return self._job_from_row(current)
+
+    def _start_claimed(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, job: DistillationJob,
+        effective_now: float, lease_seconds: float,
+    ) -> sqlite3.Row | None:
+        """Count the attempt and start the job's own lease (inside the caller's transaction)."""
+        expires_at = effective_now + float(lease_seconds)
+        connection.execute(
+            """UPDATE distillation_outbox
+                  SET attempts = attempts + 1, lease_started = 1,
+                      lease_expires_at = ?, updated_at = ?
+                WHERE job_id = ?""",
+            (expires_at, effective_now, job.job_id),
+        )
+        connection.execute(
+            """UPDATE distillation_inbox
+                  SET attempts = attempts + 1, lease_expires_at = ?, updated_at = ?
+                WHERE event_id = ? AND status = 'processing'""",
+            (expires_at, effective_now, str(row["event_id"])),
+        )
+        return self._select_job(connection, job.job_id)
 
     def defer_budget(
         self,
         job: DistillationJob,
         *,
         now: float,
-        reason: str = "budget_exhausted",
+        reason: str = DEFERRAL_BUDGET_EXHAUSTED,
         next_window: bool = True,
     ) -> None:
         """Return a fenced lease without burning retries.
 
         ``next_window`` waits for the next UTC cap window (14-day deferral TTL);
         otherwise the job is due again at once (end of this tick's budget).
+        ``reason`` must be one of ``PLANNED_DEFERRAL_REASONS`` so ``metrics()``
+        counts the row as deferred rather than as a delivery retry.
         """
+        if reason not in PLANNED_DEFERRAL_REASONS:
+            raise ValueError(f"unplanned distillation deferral reason: {reason!r}")
         if not next_window:
             self._release_started(job, now=now, reason=reason)
             return
@@ -1841,6 +2153,7 @@ class DistillationJobQueue:
         base_delay_seconds: float,
         now: str | datetime | float | None = None,
         permanent: bool = False,
+        committed_seed_id: str | None = None,
     ) -> DistillationJobStatus:
         effective_now = _timestamp(now) if now is not None else self._now()
         with self._connect() as connection:
@@ -1855,14 +2168,22 @@ class DistillationJobQueue:
                 ):
                     raise DistillationLeaseError(f"stale distillation lease failure: {job.job_id}")
                 attempts = int(row["attempts"])
-                # Unavailable model/adapter uses the long schedule of auth outages.
-                auth_failure = is_auth_registry_failure(error) or error.startswith(
-                    EXTRACTION_UNAVAILABLE_MARKER
+                # Unavailable model/adapter (card or compiler proposer) uses the long schedule of auth outages.
+                extraction_failure = error.startswith(
+                    (EXTRACTION_UNAVAILABLE_MARKER, COMPILER_FAILED_MARKER)
                 )
+                auth_failure = is_auth_registry_failure(error) or extraction_failure
                 attempt_limit = int(row["max_attempts"])
                 if auth_failure:
                     attempt_limit = max(attempt_limit, AUTH_RETRY_MAX_ATTEMPTS)
-                dead_letter = permanent or attempts >= attempt_limit
+                was_extraction_dead_letter = False
+                if extraction_failure:
+                    dl_row = connection.execute(
+                        "SELECT redrive_count FROM distillation_dead_letters WHERE job_id = ?",
+                        (job.job_id,),
+                    ).fetchone()
+                    was_extraction_dead_letter = dl_row is not None and int(dl_row["redrive_count"]) > 0
+                dead_letter = permanent or was_extraction_dead_letter or attempts >= attempt_limit
                 status = (
                     DistillationJobStatus.DEAD_LETTER
                     if dead_letter
@@ -1883,6 +2204,7 @@ class DistillationJobQueue:
                        SET status = ?, available_at = ?, processed_at = ?,
                            last_error = ?, lease_owner = NULL,
                            lease_token = NULL, lease_expires_at = NULL,
+                           seed_id = COALESCE(?, seed_id),
                            updated_at = ?
                      WHERE job_id = ?
                     """,
@@ -1891,6 +2213,7 @@ class DistillationJobQueue:
                         available_at,
                         effective_now if dead_letter else None,
                         error,
+                        committed_seed_id,
                         effective_now,
                         job.job_id,
                     ),
@@ -2278,19 +2601,37 @@ class DistillationJobQueue:
         requested_by: str,
         note: str,
         now: float,
+        defect_reattempted: bool = False,
+        priority_reason: str | None = None,
     ) -> bool:
-        changed = connection.execute(
-            """
-            UPDATE distillation_outbox
-               SET status = 'pending', available_at = ?,
-                   processed_at = NULL, attempts = 0,
-                   lease_owner = NULL, lease_token = NULL,
-                   lease_expires_at = NULL, lease_expiries = 0,
-                   lease_started = 0, updated_at = ?
-             WHERE job_id = ? AND status = 'dead_letter'
-            """,
-            (now, now, job_id),
-        ).rowcount
+        if defect_reattempted:
+            changed = connection.execute(
+                """
+                UPDATE distillation_outbox
+                   SET status = 'pending', available_at = ?,
+                       processed_at = NULL, attempts = 0,
+                       lease_owner = NULL, lease_token = NULL,
+                       lease_expires_at = NULL, lease_expiries = 0,
+                       lease_started = 0, defect_reattempted = 1,
+                       priority_reason = COALESCE(?, priority_reason),
+                       updated_at = ?
+                 WHERE job_id = ? AND status = 'dead_letter'
+                """,
+                (now, priority_reason, now, job_id),
+            ).rowcount
+        else:
+            changed = connection.execute(
+                """
+                UPDATE distillation_outbox
+                   SET status = 'pending', available_at = ?,
+                       processed_at = NULL, attempts = 0,
+                       lease_owner = NULL, lease_token = NULL,
+                       lease_expires_at = NULL, lease_expiries = 0,
+                       lease_started = 0, updated_at = ?
+                 WHERE job_id = ? AND status = 'dead_letter'
+                """,
+                (now, now, job_id),
+            ).rowcount
         if changed != 1:
             return False
         connection.execute(
@@ -2332,11 +2673,455 @@ class DistillationJobQueue:
         if changed != 1:
             return False
         connection.execute(
-            """UPDATE distillation_inbox SET status = 'skipped', updated_at = ?
-                WHERE job_id = ? AND status IN ('dead_letter', 'retry_wait', 'pending')""",
+            """UPDATE distillation_inbox SET status = 'skipped', lease_owner = NULL, lease_token = NULL,
+                       lease_expires_at = NULL, updated_at = ?
+                WHERE job_id = ? AND status IN ('dead_letter', 'retry_wait', 'pending', 'processing')""",
             (now, job_id),
         )
         return True
+
+    def _newer_terminal_outbox_version(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        job_id: str,
+        source_id: str,
+    ) -> sqlite3.Row | None:
+        newer = connection.execute(
+            """
+            SELECT newer.job_id, newer.status, newer.defect_reattempted
+              FROM distillation_outbox AS current
+              JOIN distillation_outbox AS newer
+                ON newer.source_id = current.source_id
+               AND (newer.enqueued_at > current.enqueued_at
+                    OR (newer.enqueued_at = current.enqueued_at
+                        AND newer.rowid > current.rowid))
+             WHERE current.job_id = ?
+               AND current.source_id = ?
+               AND (newer.status IN ('done', 'skipped', 'failed', 'dead_letter')
+                    OR newer.defect_reattempted > 0)
+             ORDER BY newer.enqueued_at DESC, newer.rowid DESC
+             LIMIT 1
+            """,
+            (job_id, source_id),
+        ).fetchone()
+        if newer is not None:
+            return newer
+        current_exists = connection.execute(
+            "SELECT 1 FROM distillation_outbox WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if current_exists is not None:
+            return None
+        return connection.execute(
+            """
+            SELECT job_id, status, defect_reattempted
+              FROM distillation_outbox
+             WHERE source_id = ? AND job_id <> ?
+               AND (status IN ('done', 'skipped', 'failed', 'dead_letter')
+                    OR defect_reattempted > 0)
+             ORDER BY enqueued_at DESC, rowid DESC
+             LIMIT 1
+            """,
+            (source_id, job_id),
+        ).fetchone()
+
+    def _resolve_superseded_dead_letter_row(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        job_id: str,
+        newer_job_id: str,
+        newer_status: str,
+        requested_by: str,
+        now: float,
+    ) -> bool:
+        status_label = (
+            newer_status
+            if newer_status in ("done", "skipped", "failed", "dead_letter")
+            else "skipped"
+        )
+        note_text = f"superseded by newer version {newer_job_id} ({status_label})"
+        self._close_row_skipped(
+            connection,
+            job_id,
+            from_status="dead_letter",
+            skip_reason=note_text,
+            now=now,
+        )
+        changed = connection.execute(
+            """
+            UPDATE distillation_dead_letters
+               SET last_redrive_actor = ?,
+                   last_redrive_note = ?,
+                   resolved_at = ?
+             WHERE job_id = ? AND resolved_at IS NULL
+            """,
+            (requested_by, note_text, now, job_id),
+        ).rowcount
+        return changed == 1
+
+    def resolve_superseded_dead_letters(
+        self,
+        *,
+        requested_by: str,
+        limit: int = DEFAULT_SUPERSEDED_RESOLVE_LIMIT,
+        tenant_id: str | None = None,
+        include_auth: bool = True,
+        now: str | datetime | float | None = None,
+    ) -> list[str]:
+        """Resolve dead letters whose source has a newer outbox version in a terminal state.
+
+        Uses the same owner resolution path as auth recovery: the stale outbox
+        row is closed ``skipped`` with ``superseded by newer version <id> (<status>)``
+        and the dead-letter row records ``last_redrive_actor``, ``last_redrive_note``
+        and ``resolved_at`` while remaining readable in ``distillation_dead_letters``.
+        Bounded by ``limit`` per call.
+        """
+        tenant = str(tenant_id or "").strip() or None
+        if tenant_id is not None and tenant is None:
+            raise ValueError("tenant_id must be a non-empty explicit tenant")
+        cap = max(0, int(limit))
+        effective_now = _timestamp(now) if now is not None else self._now()
+        superseded: list[str] = []
+        tenant_clause = ""
+        params: tuple[Any, ...] = ()
+        if tenant is not None:
+            tenant_clause = """
+               AND EXISTS (
+                   SELECT 1
+                     FROM distillation_outbox AS outbox
+                     JOIN distillation_source_versions AS source_version
+                       ON source_version.source_id = outbox.source_id
+                      AND source_version.source_digest = outbox.source_digest
+                    WHERE outbox.job_id = distillation_dead_letters.job_id
+                      AND json_extract(source_version.payload_json, '$.metadata.tenant_id') = ?
+               )
+            """
+            params = (tenant,)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = connection.execute(
+                    f"""
+                    SELECT job_id, source_id, reason
+                      FROM distillation_dead_letters
+                     WHERE resolved_at IS NULL
+                       {tenant_clause}
+                     ORDER BY created_at, job_id
+                    """,
+                    params,
+                ).fetchall()
+                for row in rows:
+                    if len(superseded) >= cap:
+                        break
+                    if not include_auth and is_auth_registry_failure(str(row["reason"])):
+                        continue
+                    job_id = str(row["job_id"])
+                    source_id = str(row["source_id"])
+                    newer = self._newer_terminal_outbox_version(
+                        connection, job_id=job_id, source_id=source_id,
+                    )
+                    if newer is None:
+                        continue
+                    if self._resolve_superseded_dead_letter_row(
+                        connection,
+                        job_id=job_id,
+                        newer_job_id=str(newer["job_id"]),
+                        newer_status=str(newer["status"]),
+                        requested_by=requested_by,
+                        now=effective_now,
+                    ):
+                        superseded.append(job_id)
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
+        return superseded
+
+    def redrive_extraction_unavailable_dead_letters(
+        self,
+        *,
+        requested_by: str,
+        note: str = "l2 extractor configured and answering; extraction-unavailable dead-letter redrive",
+        max_redrives: int = MAX_RECORD_ATTEMPTS_TOTAL,
+        limit: int = DEFAULT_EXTRACTION_REDRIVE_LIMIT,
+        tenant_id: str | None = None,
+        ledger: ExtractionLedger | None = None,
+        now: str | datetime | float | None = None,
+        exclude_job_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    ) -> dict[str, list[str]]:
+        """Recover dead letters caused by ``hypothesis_extraction_unavailable``.
+
+        A dead letter whose source has a newer outbox version in a terminal
+        state is resolved as superseded without making a model call. A dead
+        letter that is still the newest version of its source is redriven when
+        within ``max_redrives``, the daily call cap, and the per-record attempt
+        limits (3/day, 6/total) checked via ``ledger``.
+        Returns ``{"redriven": [...], "superseded": [...]}`` job ids.
+        """
+        tenant = str(tenant_id or "").strip() or None
+        if tenant_id is not None and tenant is None:
+            raise ValueError("tenant_id must be a non-empty explicit tenant")
+        budget = max(0, int(max_redrives))
+        cap = max(0, int(limit))
+        effective_now = _timestamp(now) if now is not None else self._now()
+        excluded = {str(jid) for jid in exclude_job_ids}
+        redriven: list[str] = []
+        superseded: list[str] = []
+        tenant_clause = ""
+        params: tuple[Any, ...] = ()
+        if tenant is not None:
+            tenant_clause = """
+               AND EXISTS (
+                   SELECT 1
+                     FROM distillation_outbox AS outbox
+                     JOIN distillation_source_versions AS source_version
+                       ON source_version.source_id = outbox.source_id
+                      AND source_version.source_digest = outbox.source_digest
+                    WHERE outbox.job_id = distillation_dead_letters.job_id
+                      AND json_extract(source_version.payload_json, '$.metadata.tenant_id') = ?
+               )
+            """
+            params = (tenant,)
+        remaining_fn = getattr(ledger, "remaining_daily_calls", None) if ledger is not None else None
+        remaining_daily = remaining_fn() if callable(remaining_fn) else None
+        can_attempt_fn = getattr(ledger, "can_attempt", None) if ledger is not None else None
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = connection.execute(
+                    f"""
+                    SELECT job_id, source_id, source_digest, reason, redrive_count
+                      FROM distillation_dead_letters
+                     WHERE resolved_at IS NULL
+                       {tenant_clause}
+                     ORDER BY created_at, job_id
+                    """,
+                    params,
+                ).fetchall()
+                for row in rows:
+                    reason_text = str(row["reason"])
+                    is_unavail = is_extraction_unavailable_failure(reason_text)
+                    defect = None if is_unavail else fixed_defect_for_skip_reason(reason_text)
+                    if not is_unavail and defect is None:
+                        continue
+                    job_id = str(row["job_id"])
+                    source_id = str(row["source_id"])
+                    if job_id in excluded or job_id in redriven or job_id in superseded:
+                        continue
+                    newer = self._newer_terminal_outbox_version(
+                        connection, job_id=job_id, source_id=source_id,
+                    )
+                    if newer is not None:
+                        if self._resolve_superseded_dead_letter_row(
+                            connection,
+                            job_id=job_id,
+                            newer_job_id=str(newer["job_id"]),
+                            newer_status=str(newer["status"]),
+                            requested_by=requested_by,
+                            now=effective_now,
+                        ):
+                            superseded.append(job_id)
+                        continue
+                    latest = connection.execute(
+                        """
+                        SELECT job_id, source_digest, defect_reattempted
+                          FROM distillation_outbox
+                         WHERE source_id = ?
+                         ORDER BY enqueued_at DESC, rowid DESC
+                         LIMIT 1
+                        """,
+                        (source_id,),
+                    ).fetchone()
+                    if latest is None or str(latest["job_id"]) != job_id:
+                        continue
+                    row_budget = min(budget, 1) if defect is not None else budget
+                    if len(redriven) >= cap or int(row["redrive_count"]) >= row_budget:
+                        continue
+                    if defect is not None and int(latest["defect_reattempted"] or 0) > 0:
+                        continue
+                    if remaining_daily is not None and len(redriven) >= remaining_daily:
+                        continue
+                    digest = str(latest["source_digest"] or row["source_digest"] or "")
+                    if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
+                        continue
+                    redrive_note = (
+                        f"fixed_defect_reattempt:{defect.code}:{requested_by}"
+                        if defect is not None
+                        else note
+                    )
+                    if self._redrive_dead_letter_row(
+                        connection,
+                        job_id,
+                        requested_by=requested_by,
+                        note=redrive_note,
+                        now=effective_now,
+                        defect_reattempted=(defect is not None),
+                        priority_reason=redrive_note if defect is not None else None,
+                    ):
+                        redriven.append(job_id)
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
+        return {"redriven": redriven, "superseded": superseded}
+
+    def reattempt_fixed_defect_records(
+        self,
+        *,
+        requested_by: str,
+        limit: int = DEFAULT_DEFECT_REATTEMPT_LIMIT,
+        tenant_id: str | None = None,
+        now: str | datetime | float | None = None,
+        ledger: ExtractionLedger | None = None,
+        exclude_job_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    ) -> list[str]:
+        """Re-open at most once records whose newest version was closed by a fixed defect.
+
+        Only ``skipped`` rows with ``defect_reattempted = 0`` that are still the
+        newest outbox version of their source and whose ``skip_reason`` matches
+        ``FIXED_DEFECT_REATTEMPT_OUTCOMES`` are eligible. Irrelevant,
+        admission-denied (redaction) and genuine model-abstained records never match.
+        Stamped with ``defect_reattempted = 1`` so ``claim_due`` orders them
+        after fresh records and they are never re-opened a second time.
+        """
+        tenant = str(tenant_id or "").strip() or None
+        if tenant_id is not None and tenant is None:
+            raise ValueError("tenant_id must be a non-empty explicit tenant")
+        cap = max(0, int(limit))
+        if cap == 0:
+            return []
+        effective_now = _timestamp(now) if now is not None else self._now()
+        excluded = {str(jid) for jid in exclude_job_ids}
+        remaining_fn = getattr(ledger, "remaining_daily_calls", None) if ledger is not None else None
+        remaining_daily = remaining_fn() if callable(remaining_fn) else None
+        can_attempt_fn = getattr(ledger, "can_attempt", None) if ledger is not None else None
+        if remaining_daily is not None and remaining_daily <= 0:
+            return []
+        tenant_clause = ""
+        params: tuple[Any, ...] = ()
+        if tenant is not None:
+            tenant_clause = """
+               AND EXISTS (
+                   SELECT 1
+                     FROM distillation_source_versions AS source_version
+                    WHERE source_version.source_id = distillation_outbox.source_id
+                      AND source_version.source_digest = distillation_outbox.source_digest
+                      AND json_extract(source_version.payload_json, '$.metadata.tenant_id') = ?
+               )
+            """
+            params = (tenant,)
+        reopened: list[str] = []
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = connection.execute(
+                    f"""
+                    SELECT job_id, source_id, source_digest, skip_reason
+                      FROM distillation_outbox
+                     WHERE status = 'skipped'
+                       AND defect_reattempted = 0
+                       AND pruned_at IS NULL
+                       AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
+                            OR skip_reason LIKE 'no_hypothesis:%'
+                            OR skip_reason LIKE 'hypothesis_compiler_failed:%')
+                       {tenant_clause}
+                       AND NOT EXISTS (
+                           SELECT 1
+                             FROM distillation_outbox AS newer
+                            WHERE newer.source_id = distillation_outbox.source_id
+                              AND (newer.enqueued_at > distillation_outbox.enqueued_at
+                                   OR (newer.enqueued_at = distillation_outbox.enqueued_at
+                                       AND newer.rowid > distillation_outbox.rowid))
+                       )
+                     ORDER BY enqueued_at, job_id
+                    """,
+                    params,
+                ).fetchall()
+                for row in rows:
+                    if len(reopened) >= cap:
+                        break
+                    if remaining_daily is not None and len(reopened) >= remaining_daily:
+                        break
+                    defect = fixed_defect_for_skip_reason(row["skip_reason"])
+                    if defect is None:
+                        continue
+                    job_id = str(row["job_id"])
+                    if job_id in excluded:
+                        continue
+                    source_id = str(row["source_id"])
+                    digest = str(row["source_digest"] or "")
+                    if digest:
+                        payload_row = connection.execute(
+                            """
+                            SELECT payload_json
+                              FROM distillation_source_versions
+                             WHERE source_id = ? AND source_digest = ?
+                            """,
+                            (source_id, digest),
+                        ).fetchone()
+                        if payload_row is None or str(payload_row["payload_json"]) == PRUNED_PAYLOAD_JSON:
+                            continue
+                    if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
+                        continue
+                    changed = connection.execute(
+                        """
+                        UPDATE distillation_outbox
+                           SET status = 'pending',
+                               available_at = ?,
+                               processed_at = NULL,
+                               seed_id = NULL,
+                               registry_id = NULL,
+                               strategy_id = NULL,
+                               version = NULL,
+                               checksum = NULL,
+                               last_error = NULL,
+                               skip_reason = NULL,
+                               attempts = 0,
+                               deferred_since = NULL,
+                               priority_reason = ?,
+                               demand_score = 0,
+                               lease_owner = NULL,
+                               lease_token = NULL,
+                               lease_expires_at = NULL,
+                               lease_expiries = 0,
+                               lease_started = 0,
+                               defect_reattempted = 1,
+                               updated_at = ?
+                         WHERE job_id = ? AND status = 'skipped' AND defect_reattempted = 0
+                        """,
+                        (
+                            effective_now,
+                            f"fixed_defect_reattempt:{defect.code}:{requested_by}",
+                            effective_now,
+                            job_id,
+                        ),
+                    ).rowcount
+                    if changed != 1:
+                        continue
+                    connection.execute(
+                        """
+                        UPDATE distillation_inbox
+                           SET status = 'retry_wait',
+                               attempts = 0,
+                               lease_owner = NULL,
+                               lease_token = NULL,
+                               lease_expires_at = NULL,
+                               result_ref = NULL,
+                               last_error = NULL,
+                               applied_at = NULL,
+                               updated_at = ?
+                         WHERE job_id = ? AND status = 'skipped'
+                        """,
+                        (effective_now, job_id),
+                    )
+                    reopened.append(job_id)
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
+        return reopened
 
     def redrive_lease_expired_dead_letters(
         self,
@@ -2354,7 +3139,8 @@ class DistillationJobQueue:
         restart, so a still-crashing worker does not churn the queue. A job
         that exhausts its leases again is dead-lettered again by
         ``_recover_expired`` with its ``redrive_count`` kept. Only the newest
-        outbox version of a source is redriven; an older one is left alone.
+        outbox version of a source is redriven; an older one whose source has a
+        newer terminal version is resolved as superseded.
         """
         tenant = str(tenant_id or "").strip() or None
         if tenant_id is not None and tenant is None:
@@ -2390,20 +3176,35 @@ class DistillationJobQueue:
                     (*params, cap * 4 + 1),
                 ).fetchall()
                 for row in rows:
+                    job_id = str(row["job_id"])
+                    source_id = str(row["source_id"])
+                    newer = self._newer_terminal_outbox_version(
+                        connection, job_id=job_id, source_id=source_id,
+                    )
+                    if newer is not None:
+                        self._resolve_superseded_dead_letter_row(
+                            connection,
+                            job_id=job_id,
+                            newer_job_id=str(newer["job_id"]),
+                            newer_status=str(newer["status"]),
+                            requested_by=requested_by,
+                            now=now,
+                        )
+                        continue
                     if len(redriven) >= cap:
                         break
                     latest = connection.execute(
                         """SELECT job_id FROM distillation_outbox WHERE source_id = ?
                             ORDER BY enqueued_at DESC, rowid DESC LIMIT 1""",
-                        (str(row["source_id"]),),
+                        (source_id,),
                     ).fetchone()
-                    if latest is None or str(latest["job_id"]) != str(row["job_id"]):
+                    if latest is None or str(latest["job_id"]) != job_id:
                         continue
                     if self._redrive_dead_letter_row(
-                        connection, str(row["job_id"]),
+                        connection, job_id,
                         requested_by=requested_by, note=note, now=now,
                     ):
-                        redriven.append(str(row["job_id"]))
+                        redriven.append(job_id)
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
@@ -2564,6 +3365,7 @@ class DistillationJobQueue:
             "dead_letter": 0,
             "skipped": 0,
             "deferred": 0,
+            "extraction_retry": 0,
         }
         with self._connect() as connection:
             rows = connection.execute(
@@ -2573,10 +3375,25 @@ class DistillationJobQueue:
                  GROUP BY status
                 """
             ).fetchall()
+            # Every planned deferral, including ``extraction_tick_budget``
+            # (released for the next tick without ``deferred_since``).
+            reasons = sorted(PLANNED_DEFERRAL_REASONS)
             metrics["deferred"] = int(connection.execute(
+                f"""SELECT COUNT(*) FROM distillation_outbox WHERE status = 'retry_wait'
+                   AND last_error IN ({", ".join("?" for _ in reasons)})""",
+                reasons,
+            ).fetchone()[0])
+            # Extraction provider failures waiting for their retry: the model
+            # or adapter did not answer, the Registry was never called.
+            metrics["extraction_retry"] = int(connection.execute(
                 """SELECT COUNT(*) FROM distillation_outbox WHERE status = 'retry_wait'
-                   AND deferred_since IS NOT NULL
-                   AND last_error IN ('budget_exhausted', 'attempts_deferred')""",
+                   AND (substr(last_error, 1, ?) = ? OR substr(last_error, 1, ?) = ?)""",
+                (
+                    len(EXTRACTION_UNAVAILABLE_MARKER),
+                    EXTRACTION_UNAVAILABLE_MARKER,
+                    len(COMPILER_FAILED_MARKER),
+                    COMPILER_FAILED_MARKER,
+                ),
             ).fetchone()[0])
         for row in rows:
             metrics[str(row["status"])] = int(row["count"])
@@ -2605,16 +3422,21 @@ class DistillationJobQueue:
         return counts
 
     def list_dead_letters(
-        self, *, include_payload: bool = True, limit: int | None = None,
+        self,
+        *,
+        include_payload: bool = True,
+        limit: int | None = None,
+        include_resolved: bool = False,
     ) -> list[dict[str, Any]]:
         columns = "*" if include_payload else (
             "job_id, event_id, source_id, source_digest, attempts, reason, "
             "created_at, redrive_count, last_redrive_actor, last_redrive_note, resolved_at"
         )
+        where_clause = "" if include_resolved else "WHERE resolved_at IS NULL"
         sql = f"""
                 SELECT {columns}
                   FROM distillation_dead_letters
-                 WHERE resolved_at IS NULL
+                 {where_clause}
                  ORDER BY created_at, job_id
                 """
         params: tuple[Any, ...] = ()
@@ -2827,6 +3649,10 @@ _EXTERNAL_TEXT_TYPES: frozenset[SourceType] = frozenset(
 IRRELEVANT_REASON = "l2_irrelevant"
 EXTRACTION_DISABLED_REASON = "l2_extraction_disabled"
 EXTRACTION_UNAVAILABLE_MARKER = "hypothesis_extraction_unavailable"
+COMPILER_FAILED_MARKER = "hypothesis_compiler_failed"
+# ``_distill_one`` outcome for a job sent back to retry_wait because the
+# extraction model/adapter did not answer (never a Registry call).
+EXTRACTION_RETRY_OUTCOME = "extraction_retry"
 
 
 def _with_hypothesis_card(source: SourceRecord, card: Mapping[str, Any]) -> SourceRecord:
@@ -2898,6 +3724,13 @@ class DistillationWorker:
     ) -> None:
         self._hypothesis_extractor = hypothesis_extractor
         self._hypothesis_compiler = hypothesis_compiler
+        if (
+            self._hypothesis_compiler is not None
+            and self._hypothesis_extractor is not None
+            and getattr(self._hypothesis_compiler, "ledger", None) is None
+            and hasattr(self._hypothesis_compiler, "bind_ledger")
+        ):
+            self._hypothesis_compiler.bind_ledger(self._hypothesis_extractor.ledger)
         self._demand_reader = demand_reader
         self._queue = job_queue or DistillationJobQueue()
         self._seed_store = seed_store or StrategySpecSeedStore()
@@ -2910,6 +3743,9 @@ class DistillationWorker:
         self._lease_seconds = max(0.1, float(lease_seconds))
         self._tick_extraction_budget = l2_extraction_tick_budget_seconds()
         self._tick_extraction_seconds = 0.0
+        self._tick_extractor_answered = False
+        self._tick_extractor_unavailable = False
+        self._tick_adapter_unavailable = False
         self._retry_base_seconds = max(0.0, float(retry_base_seconds))
         self._registry_sync = registry_sync
 
@@ -2949,56 +3785,164 @@ class DistillationWorker:
             A DistillationRunResult summarising what happened.
         """
         effective_now = _timestamp(now) if now is not None else self._queue._now()
+        superseded_resolved: list[str] = []
+        if self._queue.dead_letter_count():
+            superseded_resolved.extend(
+                self._queue.resolve_superseded_dead_letters(
+                    requested_by=self._created_by,
+                    limit=max(DEFAULT_SUPERSEDED_RESOLVE_LIMIT, int(limit)),
+                    tenant_id=tenant_id,
+                    include_auth=False,
+                    now=effective_now,
+                )
+            )
         priorities = {}
         if self._hypothesis_extractor is not None and self._demand_reader is not None:
             for tenant in self._queue.due_tenants(now=effective_now, tenant_id=tenant_id):
                 priorities[tenant] = self._demand_reader.read(tenant, now=effective_now)
-        claimed = self._queue.claim_due(
-            worker_id=self._worker_id,
-            lease_seconds=self._lease_seconds,
-            now=now,
-            limit=limit,
-            tenant_id=tenant_id,
-            priority_by_tenant=priorities,
-        )
+        superseded_versions: list[str] = []
         self._tick_extraction_seconds = 0.0
+        self._tick_extractor_answered = False
+        self._tick_extractor_unavailable = False
+        self._tick_adapter_unavailable = False
         processed = created = refreshed = skipped = failed = 0
         registry_synced = retried = dead_lettered = 0
-        deferred = 0
+        deferred = extraction_retried = 0
+        extraction_dead_letters_redriven = defect_reattempted = 0
         lease_lost: list[str] = []
-        for claimed_job in claimed:
-            try:
-                # The job's own lease starts now; claim time and earlier jobs of
-                # this batch do not consume it, and only here is an attempt counted.
-                job = self._queue.begin_job(
-                    claimed_job, lease_seconds=self._job_lease_seconds(), now=now,
+
+        def run_batch(batch: Sequence[DistillationJob]) -> None:
+            nonlocal processed, created, refreshed, skipped, failed
+            nonlocal registry_synced, retried, dead_lettered, deferred, extraction_retried
+            for claimed_job in batch:
+                try:
+                    # The job's own lease starts now; claim time and earlier jobs of
+                    # this batch do not consume it, and only here is an attempt counted.
+                    job = self._queue.begin_job(
+                        claimed_job, lease_seconds=self._job_lease_seconds(), now=now,
+                    )
+                    outcome, delivery = self._process_claimed(
+                        job, source_records, now=now, effective_now=effective_now,
+                    )
+                except DistillationSupersededError:
+                    # A newer version of the source arrived after the claim:
+                    # closed without a call; the newer version carries the work.
+                    superseded_versions.append(claimed_job.job_id)
+                    continue
+                except DistillationLeaseError:
+                    # A superseded token on one job must not abort the tick: the
+                    # job belongs to someone else or was recovered. Record it so
+                    # the tick reports degraded with the job id.
+                    lease_lost.append(claimed_job.job_id)
+                    continue
+                processed += 1
+                if outcome == "created":
+                    created += 1
+                elif outcome == "refreshed":
+                    refreshed += 1
+                elif outcome == "skipped":
+                    skipped += 1
+                elif outcome == "failed":
+                    failed += 1
+                elif outcome == "deferred":
+                    deferred += 1
+                elif outcome == EXTRACTION_RETRY_OUTCOME:
+                    extraction_retried += 1
+                if delivery == "registry_synced":
+                    registry_synced += 1
+                elif delivery == "retry_wait":
+                    retried += 1
+                elif delivery == "dead_letter":
+                    dead_lettered += 1
+
+        # Claim one job at a time while L2 is enabled: a socket/policy failure
+        # must leave the rest of the backlog unclaimed for the next tick.
+        claimed: list[DistillationJob] = []
+        phase1_job_ids: set[str] = set()
+        while len(claimed) < max(0, int(limit)):
+            batch = self._queue.claim_due(
+                worker_id=self._worker_id, lease_seconds=self._lease_seconds, now=now,
+                limit=1 if self._hypothesis_extractor is not None else max(0, int(limit)),
+                tenant_id=tenant_id, priority_by_tenant=priorities,
+                superseded_out=superseded_versions, exclude_job_ids=tuple(phase1_job_ids),
+            )
+            if not batch:
+                break
+            claimed.extend(batch)
+            phase1_job_ids.update(job.job_id for job in batch)
+            run_batch(batch)
+            if self._tick_adapter_unavailable:
+                break
+
+        # Phase 2: after all due fresh records have run, redrive newest-version
+        # extraction-unavailable dead letters and re-attempt newest-version
+        # fixed-defect records once, within the daily call cap, per-record
+        # attempt limits (3/day, 6/total) and the tick extraction time budget.
+        while (
+            self._hypothesis_extractor is not None
+            and processed < max(0, int(limit))
+            and self._tick_extraction_seconds < self._tick_extraction_budget
+        ):
+            if self._tick_adapter_unavailable or (self._tick_extractor_unavailable and not self._tick_extractor_answered):
+                break
+            ledger = getattr(self._hypothesis_extractor, "ledger", None)
+            remaining_fn = getattr(ledger, "remaining_daily_calls", None)
+            remaining_cap = remaining_fn() if callable(remaining_fn) else int(limit)
+            remaining_slots = max(0, int(limit) - processed)
+            batch_budget = min(remaining_slots, remaining_cap)
+            if batch_budget <= 0:
+                break
+            step_limit = 1  # stop before another claim after adapter unavailability
+            if self._queue.dead_letter_count():
+                dl_out = self._queue.redrive_extraction_unavailable_dead_letters(
+                    requested_by=self._created_by,
+                    limit=min(step_limit, DEFAULT_EXTRACTION_REDRIVE_LIMIT),
+                    tenant_id=tenant_id,
+                    ledger=ledger,
+                    now=effective_now,
+                    exclude_job_ids=phase1_job_ids,
                 )
-                outcome, delivery = self._process_claimed(
-                    job, source_records, now=now, effective_now=effective_now,
-                )
-            except DistillationLeaseError:
-                # A superseded token on one job must not abort the tick: the
-                # job belongs to someone else or was recovered. Record it so
-                # the tick reports degraded with the job id.
-                lease_lost.append(claimed_job.job_id)
-                continue
-            processed += 1
-            if outcome == "created":
-                created += 1
-            elif outcome == "refreshed":
-                refreshed += 1
-            elif outcome == "skipped":
-                skipped += 1
-            elif outcome == "failed":
-                failed += 1
-            elif outcome == "deferred":
-                deferred += 1
-            if delivery == "registry_synced":
-                registry_synced += 1
-            elif delivery == "retry_wait":
-                retried += 1
-            elif delivery == "dead_letter":
-                dead_lettered += 1
+                superseded_resolved.extend(dl_out["superseded"])
+                redriven_ids = dl_out["redriven"]
+                if redriven_ids:
+                    extraction_dead_letters_redriven += len(redriven_ids)
+                    redriven_claimed = self._queue.claim_due(
+                        worker_id=self._worker_id,
+                        lease_seconds=self._lease_seconds,
+                        now=now,
+                        limit=len(redriven_ids),
+                        tenant_id=tenant_id,
+                        priority_by_tenant=priorities,
+                        job_ids=redriven_ids,
+                    )
+                    if not redriven_claimed:
+                        break
+                    run_batch(redriven_claimed)
+                    continue
+            reopened_ids = self._queue.reattempt_fixed_defect_records(
+                requested_by=self._created_by,
+                limit=min(step_limit, DEFAULT_DEFECT_REATTEMPT_LIMIT),
+                tenant_id=tenant_id,
+                now=effective_now,
+                ledger=ledger,
+                exclude_job_ids=phase1_job_ids,
+            )
+            if not reopened_ids:
+                break
+            defect_reattempted += len(reopened_ids)
+            reopened_claimed = self._queue.claim_due(
+                worker_id=self._worker_id,
+                lease_seconds=self._lease_seconds,
+                now=now,
+                limit=len(reopened_ids),
+                tenant_id=tenant_id,
+                priority_by_tenant=priorities,
+                job_ids=reopened_ids,
+            )
+            if not reopened_claimed:
+                break
+            run_batch(reopened_claimed)
+
         return DistillationRunResult(
             processed=processed,
             created=created,
@@ -3009,6 +3953,11 @@ class DistillationWorker:
             retried=retried,
             dead_lettered=dead_lettered,
             deferred=deferred,
+            extraction_retried=extraction_retried,
+            superseded_dead_letters_resolved=len(superseded_resolved),
+            extraction_dead_letters_redriven=extraction_dead_letters_redriven,
+            defect_reattempted=defect_reattempted,
+            superseded_versions=len(superseded_versions),
             lease_lost=tuple(lease_lost),
             extraction=self._extraction_summary(),
         )
@@ -3131,6 +4080,11 @@ class DistillationWorker:
             retried=run_result.retried,
             dead_lettered=run_result.dead_lettered,
             deferred=run_result.deferred,
+            extraction_retried=run_result.extraction_retried,
+            superseded_dead_letters_resolved=run_result.superseded_dead_letters_resolved,
+            extraction_dead_letters_redriven=run_result.extraction_dead_letters_redriven,
+            defect_reattempted=run_result.defect_reattempted,
+            superseded_versions=run_result.superseded_versions,
             lease_lost=run_result.lease_lost,
             extraction=run_result.extraction,
         )
@@ -3162,8 +4116,8 @@ class DistillationWorker:
         """Run distillation for one job. Returns outcome string for accounting.
 
         The first value is one of ``created``, ``refreshed``, ``skipped``,
-        or ``failed``. The second reports Registry delivery state when a
-        terminal Registry sink is configured.
+        ``failed``, ``deferred`` or ``extraction_retry``. The second reports
+        Registry delivery state when a terminal Registry sink is configured.
         """
         if source.status == SourceRecordStatus.REJECTED:
             self._queue.mark_skipped(
@@ -3232,16 +4186,34 @@ class DistillationWorker:
                     # for the next tick without counting an attempt.
                     self._queue.defer_budget(
                         job, now=_timestamp(now) if now is not None else self._queue._now(),
-                        reason="extraction_tick_budget", next_window=False,
+                        reason=DEFERRAL_EXTRACTION_TICK_BUDGET, next_window=False,
                     )
-                    return "deferred", "extraction_tick_budget"
+                    return "deferred", DEFERRAL_EXTRACTION_TICK_BUDGET
                 started = time.monotonic()
                 try:
-                    outcome = self._hypothesis_extractor.extract(source, digest=version_key or "")
+                    if job.defect_reattempted:
+                        # A fixed-defect re-attempt gets its one call even when
+                        # an earlier answer exists for the same input.
+                        outcome = self._hypothesis_extractor.extract(
+                            source, digest=version_key or "", reuse_answers=False,
+                        )
+                    else:
+                        outcome = self._hypothesis_extractor.extract(source, digest=version_key or "")
                 finally:
                     self._tick_extraction_seconds += time.monotonic() - started
+                if outcome.status == DEFERRAL_EXTRACTION_UNAVAILABLE:
+                    self._tick_adapter_unavailable = True
+                    self._queue.defer_budget(
+                        job, now=_timestamp(now) if now is not None else self._queue._now(),
+                        reason=DEFERRAL_EXTRACTION_UNAVAILABLE, next_window=False,
+                    )
+                    return "deferred", DEFERRAL_EXTRACTION_UNAVAILABLE
+                if outcome.status == "unavailable":
+                    self._tick_extractor_unavailable = True
+                elif outcome.status in ("card", "no_hypothesis", "rejected", "failed") and outcome.detail != "cached":
+                    self._tick_extractor_answered = True
                 if outcome.card is None:
-                    if outcome.status in ("budget_exhausted", "attempts_deferred"):
+                    if outcome.status in (DEFERRAL_BUDGET_EXHAUSTED, DEFERRAL_ATTEMPTS_DEFERRED):
                         # Daily cap, or this record already had 3 calls today:
                         # wait for the next UTC day without burning an attempt.
                         self._queue.defer_budget(
@@ -3264,7 +4236,9 @@ class DistillationWorker:
                             base_delay_seconds=self._retry_base_seconds,
                             now=now,
                         )
-                        return "failed", failure_status.value
+                        # Counted apart from ``failed``: the controller reads
+                        # ``failed`` as Registry delivery trouble.
+                        return EXTRACTION_RETRY_OUTCOME, failure_status.value
                     reason = {
                         "rejected": "hypothesis_rejected",
                         "irrelevant": IRRELEVANT_REASON,
@@ -3279,22 +4253,68 @@ class DistillationWorker:
                     )
                     return "skipped", reason
                 card = outcome.card
-                self._queue.clear_budget_deferral(
-                    job, now=_timestamp(now) if now is not None else self._queue._now(),
-                )
+                extra = outcome.extra or {}
+                if "reused_event_id" in extra:
+                    reused_event_id = extra["reused_event_id"]
+                    delivered_by = self._queue.delivered_version(source.source_id, exclude_job_id=job.job_id)
+                    if delivered_by is not None:
+                        # Same source, same extraction input, card already
+                        # delivered by an earlier version: no second draft.
+                        self._queue.mark_skipped(
+                            job.job_id,
+                            reason=(f"{CARD_REUSED_REASON}: L2 event {reused_event_id};"
+                                    f" card delivered by {delivered_by}"),
+                            processed_at=now,
+                            claim_token=job.lease_token,
+                        )
+                        return "skipped", CARD_REUSED_REASON
                 if self._hypothesis_compiler is not None:
-                    compiled = self._hypothesis_compiler.compile(outcome.card)
+                    compile_started = time.monotonic()
+                    try:
+                        compiled = self._hypothesis_compiler.compile(
+                            outcome.card,
+                            source_id=source.source_id,
+                            digest=version_key or "",
+                        )
+                    finally:
+                        self._tick_extraction_seconds += time.monotonic() - compile_started
+                    if compiled.status == DEFERRAL_EXTRACTION_UNAVAILABLE:
+                        self._tick_adapter_unavailable = True
+                        self._queue.defer_budget(
+                            job, now=_timestamp(now) if now is not None else self._queue._now(),
+                            reason=DEFERRAL_EXTRACTION_UNAVAILABLE, next_window=False,
+                        )
+                        return "deferred", DEFERRAL_EXTRACTION_UNAVAILABLE
+                    if compiled.status in (DEFERRAL_BUDGET_EXHAUSTED, DEFERRAL_ATTEMPTS_DEFERRED):
+                        self._queue.defer_budget(
+                            job,
+                            now=_timestamp(now) if now is not None else self._queue._now(),
+                            reason=compiled.status,
+                        )
+                        return "deferred", compiled.status
+                    if compiled.status == "attempts_exhausted":
+                        reason = f"{EXTRACTION_ATTEMPTS_EXHAUSTED_REASON}: {compiled.reason}"
+                        self._queue.mark_skipped(
+                            job.job_id, reason=reason, processed_at=now, claim_token=job.lease_token,
+                        )
+                        return "skipped", EXTRACTION_ATTEMPTS_EXHAUSTED_REASON
                     if compiled.status == SKIPPED_COMPILE and str(compiled.reason).startswith("proposer_failed"):
+                        self._tick_extractor_unavailable = True
                         # Transport/compiler failure is not a delivered outcome:
                         # retry durably instead of materializing an uncompiled seed.
                         failure_status = self._queue.mark_retry_or_dead_letter(
                             job,
-                            error=f"hypothesis_compiler_failed: {compiled.reason}",
+                            error=f"{COMPILER_FAILED_MARKER}: {compiled.reason}",
                             base_delay_seconds=self._retry_base_seconds,
                             now=now,
                         )
-                        return "failed", failure_status.value
+                        return EXTRACTION_RETRY_OUTCOME, failure_status.value
+                    if not compiled.extra.get("cached"):
+                        self._tick_extractor_answered = True
                     if compiled.status in {NOT_EXPRESSIBLE, NEEDS_DATA, SUPPORT_ADDED}:
+                        self._queue.clear_budget_deferral(
+                            job, now=_timestamp(now) if now is not None else self._queue._now(),
+                        )
                         # No new draft: refusal is recorded, or an existing
                         # draft's support_count was incremented instead.
                         reason = {
@@ -3316,6 +4336,9 @@ class DistillationWorker:
                             **card,
                             "factor_rule_v1": {**compiled.artifact, "rule_fingerprint": compiled.fingerprint},
                         }
+                self._queue.clear_budget_deferral(
+                    job, now=_timestamp(now) if now is not None else self._queue._now(),
+                )
                 source = _with_hypothesis_card(source, card)
 
         try:
@@ -3367,6 +4390,7 @@ class DistillationWorker:
                     error=f"registry_sync_failed: {type(exc).__name__}: {exc}",
                     base_delay_seconds=self._retry_base_seconds,
                     now=now,
+                    committed_seed_id=result.seed.seed_id,
                 )
                 return "failed", failure_status.value
             if registry_result.status == "skipped":
@@ -3480,9 +4504,16 @@ __all__ = [
     "DistillationLeaseError",
     "DistillationRunResult",
     "DistillationWorker",
+    "FIXED_DEFECT_REATTEMPT_OUTCOMES",
+    "FixedDefectOutcome",
+    "HOSTED_DEFECT_CLOSED_SOURCE_BACKLOG",
+    "HOSTED_DEFECT_REATTEMPT_EXPECTED_CALLS",
+    "HOSTED_DEFECT_REATTEMPT_EXPECTED_DAYS",
     "MARKET_SOURCE_SKIP_REASON",
-    "is_transient_registry_failure",
     "RegistrySyncResult",
+    "fixed_defect_for_skip_reason",
+    "is_extraction_unavailable_failure",
+    "is_transient_registry_failure",
     "make_distillation_worker",
     "source_version_digest",
     "source_version_digest_matches",

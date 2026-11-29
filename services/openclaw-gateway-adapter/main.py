@@ -112,6 +112,7 @@ from assistant_openclaw_provider import (
     AssistantOpenClawProvider,
     DEFAULT_AGENT_ID as OPENCLAW_DEFAULT_AGENT_ID,
     STRUCTURED_AGENT_ID as OPENCLAW_STRUCTURED_AGENT_ID,
+    STRUCTURED_MAX_OUTPUT_TOKENS_CEILING,
     OpenClawProviderError as GatewayOpenClawProviderError,
     delegates_kernel_mode_to_codex,
     derive_session_user,
@@ -920,6 +921,9 @@ class AssistantProviderStructuredInvokeRequest(BaseModel):
     # Caller deadline for the whole turn (policy check + gateway call). It can
     # only shorten the adapter's own timeout, never extend it.
     timeout_seconds: Optional[float] = None
+    # Output token limit for the turn; sent to the Gateway so the model stops
+    # there. Bounded by the provider's ceiling; omitted means not stated.
+    max_output_tokens: Optional[int] = None
     tools: Optional[Any] = None
     tool_choice: Optional[Any] = None
     # See AssistantProviderInvokeRequest.model's comment -- no mounted route
@@ -941,6 +945,15 @@ class AssistantProviderStructuredInvokeRequest(BaseModel):
             raise ValueError(
                 "an explicit model override is not supported on this mounted route; "
                 "routing is by agent_id only"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def bound_max_output_tokens(self) -> "AssistantProviderStructuredInvokeRequest":
+        value = self.max_output_tokens
+        if value is not None and not 1 <= value <= STRUCTURED_MAX_OUTPUT_TOKENS_CEILING:
+            raise ValueError(
+                f"max_output_tokens must be between 1 and {STRUCTURED_MAX_OUTPUT_TOKENS_CEILING}"
             )
         return self
 
@@ -1918,6 +1931,8 @@ def invoke_openclaw_structured_provider(
         "operator_id": x_operator_id.strip(),
         "trace_id": x_trace_id,
     }
+    if req.max_output_tokens is not None:
+        invoke_kwargs["max_output_tokens"] = req.max_output_tokens
     if req.agent_id is not None:
         invoke_kwargs["agent_id"] = req.agent_id
     if req.session_id is not None:
@@ -3898,7 +3913,41 @@ def cancel_session(session_id: str) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 
-def _lifecycle_upstream_factory() -> Optional[OpenClawUpstreamClient]:
+class _LifecycleUpstreamClient:
+    """Adapt the optional collection API for Pantheon-owned lifecycle records."""
+
+    def __init__(self, upstream: OpenClawUpstreamClient) -> None:
+        self._upstream = upstream
+
+    def create_session(self, req: Any) -> Dict[str, Any]:
+        try:
+            return self._upstream.create_session(req)
+        except UpstreamClientError as exc:
+            degraded = _degraded_session_collection_route_error(exc)
+            if degraded is exc:
+                raise
+            # Only a missing collection route gets one bounded health probe.
+            # Auth and other upstream rejections retain their original meaning.
+            if not _probe_upstream().get("reachable"):
+                raise degraded from exc
+            return {
+                "mode": "pantheon_owned",
+                "compatibility": "gateway_without_session_collection",
+                "upstream_session_id": None,
+                "route": "/api/sessions",
+            }
+
+    def get_session(self, session_id: str) -> Dict[str, Any]:
+        return self._upstream.get_session(session_id)
+
+    def cancel_session(self, session_id: str) -> Dict[str, Any]:
+        return self._upstream.cancel_session(session_id)
+
+    def list_sessions(self) -> List[Dict[str, Any]]:
+        return self._upstream.list_sessions()
+
+
+def _lifecycle_upstream_factory() -> Optional[_LifecycleUpstreamClient]:
     """Hand the lifecycle a configured upstream client when one exists.
 
     Returning None signals to the lifecycle that no upstream channel is
@@ -3909,7 +3958,7 @@ def _lifecycle_upstream_factory() -> Optional[OpenClawUpstreamClient]:
     """
     if not OPENCLAW_GATEWAY_URL:
         return None
-    return _client()
+    return _LifecycleUpstreamClient(_client())
 
 
 _LIFECYCLE_STORE = SessionLifecycleStore(upstream_factory=_lifecycle_upstream_factory)

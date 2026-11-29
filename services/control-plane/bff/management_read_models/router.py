@@ -27,6 +27,8 @@ And preserves create_management_read_models_router for the 5 composed Management
 
 from __future__ import annotations
 
+from services.control_plane.bff.core.owner_reads import json_read_response
+
 import asyncio
 import inspect
 import json
@@ -49,7 +51,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 from services.control_plane.bff.core.owner_reads import management_read_deadline, remaining_management_read_budget
-from .service import ManagementService, _MANAGEMENT_STORE_OVERRIDE
+from .service import ManagementService, _MANAGEMENT_STORE_OVERRIDE, _human_inbox_contributors_for_source_type
 
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.operations_read_model import OperationsReadModelEnvelope
@@ -255,9 +257,13 @@ def _get_human_inbox_degraded_payload(
     if completed_contributors:
         # Keep every contributor that finished; the rest report the real reason.
         completed = dict(completed_contributors)
+        target_keys = (
+            _human_inbox_contributors_for_source_type(source_type)
+            or ("approval_queue", "governance_review_queue", "incidents", "persona_readiness")
+        )
         missing = {
             key: ManagementService._human_inbox_timeout_surface(key, snap, reason)
-            for key in ("approval_queue", "governance_review_queue", "incidents", "persona_readiness")
+            for key in target_keys
             if key not in completed
         }
         payload = self.compose_human_inbox(
@@ -1685,6 +1691,7 @@ def create_management_router(
     # 3. Management Cockpit Aggregate
     # -----------------------------------------------------------------------
     @router.get("/bff/management/cockpit")
+    @json_read_response
     async def bff_management_cockpit(
         authorization: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
@@ -1745,6 +1752,7 @@ def create_management_router(
     # 4. Trading Pulse
     # -----------------------------------------------------------------------
     @router.get("/bff/management/trading-pulse")
+    @json_read_response
     def bff_management_trading_pulse(
         authorization: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
@@ -1758,6 +1766,7 @@ def create_management_router(
     # 5. Trading Pulse Rankings
     # -----------------------------------------------------------------------
     @router.get("/bff/management/trading-pulse/rankings")
+    @json_read_response
     def bff_management_trading_pulse_rankings(
         limit: int = Query(default=20, ge=1, le=200),
         authorization: Optional[str] = Header(default=None),

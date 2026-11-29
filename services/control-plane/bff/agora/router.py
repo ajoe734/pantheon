@@ -403,6 +403,10 @@ def create_agora_router(
         trading_room_store=trading_room_store,
         workshop_store=workshop_store,
         decision_lock_owner=resolved_decision_lock_owner,
+        imitation_candidate_reader=getattr(
+            resolved_decision_lock_owner, "imitation_candidate_resolver", None
+        ),
+        get_read_store=get_read_store,
     ))
     router.include_router(create_performance_router(
         **_kw,
@@ -445,6 +449,7 @@ def create_agora_router(
         **_kw,
         get_read_store=get_read_store,
         surfaces_reader=_operational_surface_readback,
+        workshop_store=workshop_store,
     ))
     # ------------------------------------------------------------------ #
     # Migrated Agora Route Handlers (40 decorators, 38 endpoints/aliases)

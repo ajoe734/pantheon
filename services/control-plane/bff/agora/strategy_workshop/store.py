@@ -1408,8 +1408,15 @@ class MemoryWorkshopStore:
 
     def create_completeness_snapshot(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
+            snaps = self._snapshots.setdefault(snapshot["workshop_id"], [])
+            existing = next(
+                (row for row in snaps if snapshot.get("snapshot_id") and row["snapshot_id"] == snapshot["snapshot_id"]),
+                None,
+            )
+            if existing is not None:  # idempotent per snapshot_id (one per reconstruction job)
+                return dict(existing)
             snap = _format_snapshot_row(snapshot, snapshot["workshop_id"], snapshot.get("created_at") or _utc_now())
-            self._snapshots.setdefault(snapshot["workshop_id"], []).append(snap)
+            snaps.append(snap)
             return dict(snap)
 
     def get_latest_completeness_snapshot(
@@ -1479,6 +1486,23 @@ class MemoryWorkshopStore:
     # --- typed workshop cards ---
 
     def record_workshop_card(self, card: Dict[str, Any]) -> Dict[str, Any]:
+        row = self._upsert_workshop_card(card, condition=False, expected_job_id=None)
+        assert row is not None
+        return row
+
+    def compare_and_set_workshop_card(
+        self, card: Dict[str, Any], *, expected_job_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Upsert ``card`` only while the stored ``payload.job_id`` equals
+        ``expected_job_id`` (``None`` matches an absent card or a card without
+        a job id). Returns the written row, or ``None`` when another writer
+        holds the slot. The reconstruction job record uses this so exactly one
+        job owns each conversation sequence."""
+        return self._upsert_workshop_card(card, condition=True, expected_job_id=expected_job_id)
+
+    def _upsert_workshop_card(
+        self, card: Dict[str, Any], *, condition: bool, expected_job_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
         with self._lock:
             wid = card["workshop_id"]
             bucket = self._cards.setdefault(wid, [])
@@ -1486,6 +1510,13 @@ class MemoryWorkshopStore:
                 (idx for idx, item in enumerate(bucket) if item.get("card_id") == card.get("card_id")),
                 None,
             )
+            if condition:
+                current_job_id = (
+                    (bucket[existing_idx].get("payload") or {}).get("job_id")
+                    if existing_idx is not None else None
+                )
+                if current_job_id != expected_job_id:
+                    return None
             sequence_no = int(card.get("sequence_no") or (len(bucket) + 1))
             now = card.get("created_at", _utc_now())
             row: Dict[str, Any] = {
@@ -3285,12 +3316,14 @@ class PostgresWorkshopStore:
         now = _utc_now()
         row = _format_snapshot_row(snapshot, snapshot["workshop_id"], now)
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 f"""
                 INSERT INTO {self._cst}
                     (snapshot_id, workshop_id, strategy_version_id,
                      state_map_json, blocking_items_json, next_question_json, created_at)
                 VALUES (%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s)
+                ON CONFLICT (snapshot_id) DO NOTHING
+                RETURNING snapshot_id
                 """,
                 (
                     row["snapshot_id"], row["workshop_id"], row["strategy_version_id"],
@@ -3298,6 +3331,20 @@ class PostgresWorkshopStore:
                     _json_dumps(row["next_question_json"]), row["created_at"],
                 ),
             )
+            if cur.fetchone() is None:  # idempotent per snapshot_id (one per reconstruction job)
+                existing = conn.execute(
+                    f"""
+                    SELECT snapshot_id, workshop_id, strategy_version_id,
+                           state_map_json::text, blocking_items_json::text,
+                           next_question_json::text, created_at::text
+                    FROM {self._cst} WHERE snapshot_id = %s
+                    """,
+                    (row["snapshot_id"],),
+                ).fetchone()
+                if existing is not None:
+                    row = _row_to_dict(existing, _SNAPSHOT_COLS)
+                    for key in ("state_map_json", "blocking_items_json", "next_question_json"):
+                        row[key] = _decode_json(row.get(key))
         return row
 
     def get_latest_completeness_snapshot(
@@ -3450,6 +3497,20 @@ class PostgresWorkshopStore:
     # --- typed workshop cards ---
 
     def record_workshop_card(self, card: Dict[str, Any]) -> Dict[str, Any]:
+        row = self._upsert_workshop_card(card, condition=False, expected_job_id=None)
+        assert row is not None
+        return row
+
+    def compare_and_set_workshop_card(
+        self, card: Dict[str, Any], *, expected_job_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Conditional upsert: see ``MemoryWorkshopStore.compare_and_set_workshop_card``.
+        The check and the write are one ``INSERT .. ON CONFLICT .. WHERE``."""
+        return self._upsert_workshop_card(card, condition=True, expected_job_id=expected_job_id)
+
+    def _upsert_workshop_card(
+        self, card: Dict[str, Any], *, condition: bool, expected_job_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
         workshop_id = card["workshop_id"]
         with self._connect() as conn:
             cur = conn.execute(
@@ -3477,7 +3538,7 @@ class PostgresWorkshopStore:
                 "created_at": now,
                 "updated_at": card.get("updated_at"),
             }
-            conn.execute(
+            cur = conn.execute(
                 f"""
                 INSERT INTO {self._wct}
                     (card_id, workshop_id, sequence_no, card_type, status, title, summary,
@@ -3498,7 +3559,12 @@ class PostgresWorkshopStore:
                     evidence_refs_json = EXCLUDED.evidence_refs_json,
                     allowed_actions_json = EXCLUDED.allowed_actions_json,
                     updated_at = COALESCE(EXCLUDED.updated_at, now())
-                """,
+                """ + (
+                    f"""
+                WHERE ({self._wct}.payload_json->>'job_id') IS NOT DISTINCT FROM %s
+                RETURNING card_id
+                """ if condition else ""
+                ),
                 (
                     row["card_id"], row["workshop_id"], row["sequence_no"],
                     row["card_type"], row["status"], row["title"], row["summary"],
@@ -3509,8 +3575,11 @@ class PostgresWorkshopStore:
                     _json_dumps(row["evidence_refs"]),
                     _json_dumps(row["allowed_actions"]),
                     row["created_at"], row["updated_at"],
+                    *((expected_job_id,) if condition else ()),
                 ),
             )
+            if condition and cur.fetchone() is None:
+                return None
         return row
 
     def list_workshop_cards(

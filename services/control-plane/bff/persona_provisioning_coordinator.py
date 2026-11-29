@@ -98,6 +98,9 @@ ScheduleRegistrar = Callable[[str, str, str], Mapping[str, Any]]
 ScheduleRemover = Callable[[str], Mapping[str, Any]]
 # (plan_id, capital_pool_id) -> RuntimeBindings read back by plan and by pool.
 RuntimeBindingReader = Callable[[str, str], "list[Mapping[str, Any]]"]
+# (binding_id, observed status) -> request retirement of a live RuntimeBinding at
+# its owner; success counts only through a later RuntimeBindingReader readback.
+RuntimeBindingRetirer = Callable[[str, str], Any]
 # persona_id -> authoritative Persona readback after archiving (None if absent).
 PersonaArchiver = Callable[[str], "Mapping[str, Any] | None"]
 # persona_id -> OpenClaw agent projection (own agent, SOUL, memory). Best effort:
@@ -220,6 +223,12 @@ def deterministic_provisioning_ids(record: ProvisioningRecord) -> ProvisioningId
         separators=(",", ":"),
     )
     token = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+    return provisioning_ids_for_token(token)
+
+
+def provisioning_ids_for_token(token: str) -> ProvisioningIds:
+    """Owner identities for one deterministic token (one Persona, or one book generation)."""
+
     plan_id = f"plan-persona-paper-{token}"
     return ProvisioningIds(
         token=token,
@@ -718,9 +727,60 @@ class PersonaProvisioningCoordinator:
 
         return publish
 
+    def _is_non_trading_paper_enrollment_record(self, record: ProvisioningRecord) -> bool:
+        """True when a provisioning record belongs to a non-trading persona or trader servant paper book."""
+        from .personas import fleet_classification as _fleet_cls
+
+        raw_payload = getattr(record, "request_payload", None)
+        payload = raw_payload if isinstance(raw_payload, Mapping) else {}
+        raw_result = getattr(record, "result", None)
+        result = raw_result if isinstance(raw_result, Mapping) else {}
+        raw_references = getattr(record, "references", None)
+        references = raw_references if isinstance(raw_references, Mapping) else {}
+        to_dict = getattr(record, "to_dict", None)
+        record_dict = to_dict() if callable(to_dict) else {}
+        if _fleet_cls.is_non_trading_persona(payload) or (
+            isinstance(record_dict, Mapping) and _fleet_cls.is_non_trading_persona(record_dict)
+        ):
+            return True
+        for container in (
+            payload,
+            payload.get("paper_book") if isinstance(payload.get("paper_book"), Mapping) else {},
+            result,
+            references,
+        ):
+            if str(container.get("book_kind") or "").strip().lower() == "trader_servant_paper_book":
+                return True
+        if (
+            str(getattr(record, "idempotency_key", None) or "").strip().startswith("trader-paper-book:")
+            or str(payload.get("mandate") or "").strip().lower() == "user_private_agora_servant_paper_book"
+        ):
+            return True
+        try:
+            provider = getattr(self, "persona_owner_provider", None)
+            owner = provider() if callable(provider) else None
+            getter = getattr(owner, "get_persona", None) if owner is not None else None
+            persona_id = str(getattr(record, "persona_id", None) or "").strip()
+            persona = getter(persona_id) if callable(getter) and persona_id else None
+        except Exception:
+            persona = None
+        if isinstance(persona, Mapping):
+            if _fleet_cls.is_non_trading_persona(persona):
+                return True
+            meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+            paper_book = meta.get("paper_book") if isinstance(meta.get("paper_book"), Mapping) else {}
+            if (
+                str(meta.get("book_kind") or paper_book.get("book_kind") or "").strip().lower()
+                == "trader_servant_paper_book"
+            ):
+                return True
+        return False
+
     def _enroll_in_place(self, record: ProvisioningRecord) -> ProvisioningRecord:
         """Enrol under the lease this coordinator already holds; readback on the ledger."""
 
+        if self._is_non_trading_paper_enrollment_record(record):
+            return record
         try:
             outcome = self._paper_enrollment(record).enroll().to_dict()
         except Exception as exc:  # noqa: BLE001 - never blocks paper admission
@@ -763,6 +823,8 @@ class PersonaProvisioningCoordinator:
         """
 
         if record.state not in {"provisioning", "succeeded"}:
+            return record
+        if self._is_non_trading_paper_enrollment_record(record):
             return record
         active = self.store.acquire(
             record.tenant_id,
@@ -864,8 +926,26 @@ class PersonaProvisioningCoordinator:
         record: ProvisioningRecord,
         *,
         reason: str = "dev paper release case retired",
+        retain_persona: bool = False,
+        ids: ProvisioningIds | None = None,
+        runtime_binding_reader: RuntimeBindingReader | None = None,
+        runtime_binding_retirer: RuntimeBindingRetirer | None = None,
+        fence: Callable[[ProvisioningRecord], None] | None = None,
     ) -> ProvisioningRecord:
         """Retire the whole case this coordinator created; symmetric to create.
+
+        ``retain_persona`` retires only the book (saga, RuntimeBindings,
+        PersonaCapitalBinding, CapitalPool): the Persona, its first-evaluation
+        schedule, its memory and its owner scope are never touched.  ``ids``
+        names the owner identities to retire when they are not the record's
+        deterministic ones (a later trader paper book generation).  A
+        ``runtime_binding_retirer`` lets the RuntimeBinding step retire live
+        bindings itself instead of only verifying a saga already did.
+        ``fence`` validates the stored row (before the terminal shortcut and
+        again under the lease, before ANY retirement mutation); when it raises,
+        the lease is released unchanged and the error propagates, so a caller
+        whose ``ids`` were derived from a stale read can never retire a newer
+        row.
 
         Every step is GET-first and idempotent, uses the owning service's
         existing API, and counts only once an authoritative readback proves
@@ -882,6 +962,8 @@ class PersonaProvisioningCoordinator:
             raise PersonaProvisioningCoordinationError(
                 "Persona provisioning must be reserved before retirement"
             )
+        if fence is not None:
+            fence(existing)
         if existing.state == "retired":
             return existing
         active = self.store.acquire(
@@ -894,11 +976,32 @@ class PersonaProvisioningCoordinator:
             raise PersonaProvisioningCoordinationError(
                 "Persona provisioning record is leased by another coordinator"
             )
-        ids = deterministic_provisioning_ids(active)
+        if fence is not None:
+            try:
+                fence(active)
+            except BaseException:
+                self.store.release(
+                    active,
+                    lease_owner=self.lease_owner,
+                    lease_seconds=self.lease_seconds,
+                )
+                raise
+            if active.state == "retired":
+                return self.store.release(
+                    active,
+                    lease_owner=self.lease_owner,
+                    lease_seconds=self.lease_seconds,
+                )
+        ids = ids or deterministic_provisioning_ids(active)
         prior = active.references.get("retirement")
         retirement: dict[str, Any] = dict(prior) if isinstance(prior, Mapping) else {}
         retirement.setdefault("reason", reason)
         retirement.setdefault("started_at", utc_now())
+        if retain_persona or retirement.get("scope") == "book":
+            # A started book-only retirement never widens to the Persona on replay.
+            retain_persona = True
+            retirement["scope"] = "book"
+            retirement["persona_retained"] = {"persona_id": active.persona_id}
         retirement["status"] = "pending"
         retirement.pop("pending_step", None)
         retirement.pop("pending_reason", None)
@@ -911,11 +1014,19 @@ class PersonaProvisioningCoordinator:
             ("first_evaluation_schedule", lambda r: (r, self._retire_schedule(r))),
             ("compensation", lambda r: self._retire_compensation(r, ids)),
             ("deployment_saga", lambda r: (r, self._retire_saga(r, ids))),
-            ("runtime_bindings", lambda r: (r, self._retire_runtime_bindings(r, ids))),
+            ("runtime_bindings", lambda r: (r, self._retire_runtime_bindings(
+                r, ids, reader=runtime_binding_reader, retirer=runtime_binding_retirer,
+            ))),
             ("persona_capital_binding", lambda r: (r, self._retire_pcb(r, ids))),
             ("capital_pool", lambda r: (r, self._retire_pool(r, ids))),
             ("persona", lambda r: (r, self._retire_persona(r))),
         ]
+        if retain_persona:
+            steps = [
+                step
+                for step in steps
+                if step[0] not in {"first_evaluation_schedule", "persona"}
+            ]
         for name, run in steps:
             try:
                 active, receipt = run(active)
@@ -1050,22 +1161,53 @@ class PersonaProvisioningCoordinator:
         self,
         record: ProvisioningRecord,
         ids: ProvisioningIds,
+        *,
+        reader: RuntimeBindingReader | None = None,
+        retirer: RuntimeBindingRetirer | None = None,
     ) -> Mapping[str, Any]:
-        if self.runtime_binding_reader is None:
+        """Prove every RuntimeBinding of the case is terminal.
+
+        Without a ``retirer`` the deployment saga owns binding retirement and
+        this step only verifies it.  With a ``retirer`` (a book with no saga)
+        each live binding is retired through it and counts only once a fresh
+        readback shows it terminal.
+        """
+
+        read = reader or self.runtime_binding_reader
+        if read is None:
             raise PersonaProvisioningCoordinationError(
                 "RuntimeBinding reader is not configured"
             )
-        bindings = self.runtime_binding_reader(ids.deployment_plan_id, ids.capital_pool_id)
-        observed: dict[str, str] = {}
-        for binding in bindings or []:
-            binding_id = str(binding.get("binding_id") or binding.get("id") or "")
-            observed[binding_id] = str(binding.get("status") or "")
+
+        def observe() -> dict[str, str]:
+            observed: dict[str, str] = {}
+            for binding in read(ids.deployment_plan_id, ids.capital_pool_id) or []:
+                binding_id = str(binding.get("binding_id") or binding.get("id") or "")
+                observed[binding_id] = str(binding.get("status") or "")
+            return observed
+
+        observed = observe()
         live = {k: v for k, v in observed.items() if v not in TERMINAL_RUNTIME_BINDING_STATUSES}
+        retired_here: list[str] = []
+        if live and retirer is not None:
+            for binding_id, status in sorted(live.items()):
+                try:
+                    retirer(binding_id, status)
+                except Exception:  # noqa: BLE001 - response loss reconciled by readback
+                    pass
+                retired_here.append(binding_id)
+            observed = observe()
+            live = {
+                k: v for k, v in observed.items() if v not in TERMINAL_RUNTIME_BINDING_STATUSES
+            }
         if live:
             raise PersonaProvisioningCoordinationError(
                 f"RuntimeBindings are not retired: {sorted(live.items())}"
             )
-        return {"bindings": observed}
+        receipt: dict[str, Any] = {"bindings": observed}
+        if retired_here:
+            receipt["retired_by_case"] = retired_here
+        return receipt
 
     def _retire_pcb(self, record: ProvisioningRecord, ids: ProvisioningIds) -> Mapping[str, Any]:
         return self._revoke_binding(
@@ -3907,6 +4049,33 @@ class PersonaProvisioningCoordinator:
         )
 
     @staticmethod
+    def _book_generation_symbols(record: ProvisioningRecord) -> list[str] | None:
+        """Universe of a trader paper book's current generation (generation >= 2).
+
+        PAPER-TRADER-BOOK-LEGACY-BOOK-REPAIR-20261128: a replaced trader book keeps
+        its one ledger row (and its request payload/hash); the replacement
+        generation's universe is recorded under ``references.book_generation``
+        by the trader paper book ensure. Only that book row kind is honoured.
+        """
+
+        if not str(record.idempotency_key or "").startswith("trader-paper-book:"):
+            return None
+        if (
+            str(record.request_payload.get("mandate") or "").strip()
+            != "user_private_agora_servant_paper_book"
+        ):
+            return None
+        generation = record.references.get("book_generation")
+        if not isinstance(generation, Mapping):
+            return None
+        symbols = generation.get("symbols")
+        if not isinstance(symbols, list) or not symbols or not all(
+            isinstance(item, str) and item.strip() for item in symbols
+        ):
+            return None
+        return [str(item).strip() for item in symbols]
+
+    @staticmethod
     def _paper_universe(
         record: ProvisioningRecord,
         *,
@@ -3921,15 +4090,17 @@ class PersonaProvisioningCoordinator:
         if not isinstance(symbols, list) or not all(
             isinstance(item, str) and item.strip() for item in symbols
         ):
-            category = classify_market_token(
-                market if market is not None else record.request_payload.get("market")
-            )
-            if category not in (None, "US"):
-                raise PersonaProvisioningCoordinationError(
-                    f"paper universe symbols are required for market {category}; "
-                    "no default universe is assumed"
+            symbols = PersonaProvisioningCoordinator._book_generation_symbols(record)
+            if symbols is None:
+                category = classify_market_token(
+                    market if market is not None else record.request_payload.get("market")
                 )
-            symbols = ["SPY"]
+                if category not in (None, "US"):
+                    raise PersonaProvisioningCoordinationError(
+                        f"paper universe symbols are required for market {category}; "
+                        "no default universe is assumed"
+                    )
+                symbols = ["SPY"]
         bar_frequency = str(record.request_payload.get("bar_frequency") or "1d")
         # SD_INTRADAY_MINUTE_BARS §6.1: only governed frequencies may be provisioned.
         try:
@@ -5348,6 +5519,223 @@ class PersonaProvisioningCoordinator:
             receipt=receipt,
         )
 
+    def build_paper_execution_projection_metadata(
+        self,
+        record: ProvisioningRecord,
+        ids: ProvisioningIds,
+        *,
+        deployment_plan_receipt: Mapping[str, Any] | None = None,
+        registry_receipt: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build the paper RuntimeBinding execution projection via StagePlanner.build_execution_projection.
+
+        Reuses the approved-artifact projection contract used by
+        ``services.deployment.service.DeploymentService.create_plan`` for inline
+        paper artifacts (``object_store``, ``strategy_id``, ``artifact_checksum``,
+        ``symbol``/``symbols``, ``market_data_policy``). Requires real validated
+        Registry and Deployment owner receipts and fails closed when either receipt
+        is absent, incomplete, or not approved.
+        """
+        from services.control_plane.governance.deployment_plan import (
+            DeploymentPlan,
+            DeploymentPlanError,
+            StagePlanner,
+        )
+        from services.registry.strategy_artifact import (
+            strategy_artifact_minimum_closes,
+            validate_strategy_artifact,
+        )
+
+        if not isinstance(registry_receipt, Mapping) or not registry_receipt:
+            raise PersonaProvisioningCoordinationError(
+                "Approved StrategyArtifact RegistryEntry receipt is required to build paper execution projection",
+                reason_code="registry_receipt_missing",
+            )
+        if not isinstance(deployment_plan_receipt, Mapping) or not deployment_plan_receipt:
+            raise PersonaProvisioningCoordinationError(
+                "Approved DeploymentPlan receipt is required to build paper execution projection",
+                reason_code="deployment_plan_receipt_missing",
+            )
+
+        symbols, _, _ = self._paper_universe(record)
+        explicit_market = self._explicit_market(record, symbols)
+        self._validate_registry(
+            registry_receipt,
+            ids,
+            state="approved",
+            registry_id=ids.strategy_artifact_id,
+            version=ids.version,
+            approval_decision_id=ids.strategy_artifact_approval_decision_id,
+            artifact_type="execution_bundle",
+            expected_market=explicit_market,
+        )
+        entry = deepcopy(dict(_registry_entry(registry_receipt)))
+        if (
+            entry.get("approval_decision_id") != ids.strategy_artifact_approval_decision_id
+            or not isinstance(entry.get("approved_at"), str)
+            or not str(entry.get("approved_at") or "").strip()
+        ):
+            raise PersonaProvisioningCoordinationError(
+                "Approved StrategyArtifact RegistryEntry is missing approval_decision_id or approved_at",
+                reason_code="registry_entry_unapproved",
+            )
+        entry_meta = (
+            dict(entry.get("metadata") or {})
+            if isinstance(entry.get("metadata"), Mapping)
+            else {}
+        )
+        raw_artifact = entry_meta.get("strategy_artifact")
+        if not isinstance(raw_artifact, Mapping):
+            raise PersonaProvisioningCoordinationError(
+                "StrategyArtifact RegistryEntry is missing metadata.strategy_artifact"
+            )
+        artifact = deepcopy(dict(raw_artifact))
+
+        try:
+            validate_strategy_artifact(artifact)
+        except StrategyArtifactValidationError as exc:
+            raise PersonaProvisioningCoordinationError(str(exc)) from exc
+
+        checksum = _artifact_checksum(artifact)
+        for artifact_field, registry_field in (
+            ("artifact_id", "registry_id"),
+            ("strategy_id", "strategy_id"),
+            ("version", "version"),
+        ):
+            if artifact.get(artifact_field) != entry.get(registry_field):
+                raise PersonaProvisioningCoordinationError(
+                    f"StrategyArtifact {artifact_field} does not match Registry"
+                )
+        if entry.get("checksum") != checksum:
+            raise PersonaProvisioningCoordinationError(
+                "StrategyArtifact checksum does not match approved Registry entry"
+            )
+
+        raw_plan_meta = deployment_plan_receipt.get("metadata")
+        plan_meta: dict[str, Any] = (
+            deepcopy(dict(raw_plan_meta))
+            if isinstance(raw_plan_meta, Mapping)
+            else {}
+        )
+        raw_rollback = deployment_plan_receipt.get("rollback")
+        rollback_map = raw_rollback if isinstance(raw_rollback, Mapping) else {}
+        if (
+            deployment_plan_receipt.get("plan_id") != ids.deployment_plan_id
+            or deployment_plan_receipt.get("approval_decision_id")
+            != ids.strategy_artifact_approval_decision_id
+            or deployment_plan_receipt.get("artifact_id") != ids.strategy_artifact_id
+            or deployment_plan_receipt.get("artifact_version") != ids.version
+            or deployment_plan_receipt.get("artifact_type") != "execution_bundle"
+            or deployment_plan_receipt.get("strategy_id") != ids.strategy_id
+            or deployment_plan_receipt.get("capital_pool_id") != ids.capital_pool_id
+            or deployment_plan_receipt.get("target_stage") != "paper"
+            or deployment_plan_receipt.get("status")
+            not in {"approved", "executing", "executed"}
+            or not isinstance(deployment_plan_receipt.get("created_at"), str)
+            or not str(deployment_plan_receipt.get("created_at") or "").strip()
+            or deployment_plan_receipt.get("binding_id") == ids.persona_capital_binding_id
+            or plan_meta.get("persona_capital_binding_id")
+            != ids.persona_capital_binding_id
+            or plan_meta.get("strategy_artifact_id") != ids.strategy_artifact_id
+            or rollback_map.get("target_artifact_id")
+            != ids.baseline_strategy_artifact_id
+            or rollback_map.get("target_version") != ids.baseline_version
+            or (
+                explicit_market is not None
+                and plan_meta.get("market") != explicit_market
+            )
+        ):
+            raise PersonaProvisioningCoordinationError(
+                "DeploymentPlan readback does not match approved paper admission",
+                reason_code="deployment_plan_invalid",
+            )
+        try:
+            plan_obj = DeploymentPlan.from_dict(deployment_plan_receipt)
+        except (KeyError, TypeError, ValueError, DeploymentPlanError) as exc:
+            raise PersonaProvisioningCoordinationError(
+                f"DeploymentPlan readback is incomplete or invalid: {exc}",
+                reason_code="deployment_plan_invalid",
+            ) from exc
+        plan_errors = plan_obj.validate()
+        if plan_errors:
+            raise PersonaProvisioningCoordinationError(
+                "DeploymentPlan readback validation failed: " + "; ".join(plan_errors),
+                reason_code="deployment_plan_invalid",
+            )
+
+        try:
+            projection = StagePlanner().build_execution_projection(plan_obj, entry)
+        except DeploymentPlanError as exc:
+            raise PersonaProvisioningCoordinationError(str(exc)) from exc
+
+        artifact_text = json.dumps(
+            artifact,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        object_store = (
+            deepcopy(dict(plan_meta.get("object_store")))
+            if isinstance(plan_meta.get("object_store"), Mapping)
+            else {}
+        )
+        object_store[projection.metadata_key] = projection.metadata
+        object_store[projection.artifact_key] = artifact_text
+
+        result: dict[str, Any] = {
+            "object_store": object_store,
+            "strategy_id": str(artifact["strategy_id"]),
+            "artifact_checksum": checksum,
+        }
+        parameters = (
+            artifact.get("parameters")
+            if isinstance(artifact.get("parameters"), Mapping)
+            else {}
+        )
+        symbol = str(plan_meta.get("symbol") or "").strip()
+        if symbol:
+            result["symbol"] = symbol
+        else:
+            symbols = parameters.get("symbols")
+            cleaned = (
+                [x.strip() for x in symbols if isinstance(x, str) and x.strip()]
+                if isinstance(symbols, list)
+                else []
+            )
+            if (
+                not isinstance(symbols, list)
+                or not cleaned
+                or len(cleaned) != len(symbols)
+                or len(set(cleaned)) != len(cleaned)
+            ):
+                raise PersonaProvisioningCoordinationError(
+                    "paper_plan_symbols_invalid: inline paper artifact requires an explicit symbol "
+                    "or a non-empty list of distinct approved symbols"
+                )
+            if len(cleaned) == 1:
+                result["symbol"] = cleaned[0]
+            else:
+                result["symbols"] = list(cleaned)
+
+        existing_policy = plan_meta.get("market_data_policy")
+        if isinstance(existing_policy, Mapping):
+            result["market_data_policy"] = deepcopy(dict(existing_policy))
+        else:
+            try:
+                minimum_closes = strategy_artifact_minimum_closes(artifact)
+            except (StrategyArtifactValidationError, KeyError, TypeError, ValueError) as exc:
+                raise PersonaProvisioningCoordinationError(
+                    f"minimum_closes cannot be derived: {exc}"
+                ) from exc
+            result["market_data_policy"] = {
+                "owner": "source-ingest",
+                "contract": "latest_stored_normalized",
+                "minimum_closes": minimum_closes,
+                "max_age_seconds": 86400,
+            }
+        return result
+
     def _coordinate_deployment_dispatch(
         self,
         record: ProvisioningRecord,
@@ -5502,8 +5890,15 @@ class PersonaProvisioningCoordinator:
     # ------------------------------------------------------------------
     # Pool envelope publication (R6): same owner paths, paper scope only.
     # ------------------------------------------------------------------
-    def publish_pool_envelope(self, publication: Mapping[str, Any]) -> dict[str, Any]:
+    def publish_pool_envelope(
+        self, publication: Mapping[str, Any], *, binding_snapshot: list[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Admit one immutable pool-envelope artifact and move the binding.
+
+        ``binding_snapshot`` is the publisher's just-read owner state, supplied
+        internally to share one pre-dispatch read in a daily cycle. It is never
+        accepted in a public request; all binding identity/stage checks below
+        and the Deployment owner's replacement guards still run.
 
         Every owner write is GET-first with authoritative readback, so a
         retry after response loss, or a duplicate publish, replays instead of
@@ -5552,10 +5947,10 @@ class PersonaProvisioningCoordinator:
             )
         bindings = [
             b
-            for b in self.runtime_binding_reader(
+            for b in (binding_snapshot if binding_snapshot is not None else self.runtime_binding_reader(
                 str(previous.get("plan_id") or ids.deployment_plan_id),
                 ids.capital_pool_id,
-            )
+            ))
             if str(b.get("status") or "") not in TERMINAL_RUNTIME_BINDING_STATUSES
         ]
         current = [

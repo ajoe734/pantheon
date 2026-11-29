@@ -1,6 +1,8 @@
 """Persona collection and fleet routes."""
 from __future__ import annotations
 
+from services.control_plane.bff.core.owner_reads import json_read_response
+
 import asyncio
 import logging
 from typing import Any, Dict, List, Optional
@@ -9,7 +11,7 @@ from fastapi import APIRouter, Body, Header, Query
 
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.ports.read_surface_ports import PaperReconcilerUnavailableError
-from ..fleet_classification import classify_persona_list_scope
+from ..fleet_classification import classify_persona_list_scope, persona_classification
 from ..service import (
     PersonaProvisioningCoordinationError,
     ProvisioningConflict,
@@ -29,6 +31,7 @@ from ..service import (
     _persona_create_required_data_sources,
     _persona_create_response,
     _persona_create_validate_paper_only,
+    _persona_fleet_record_visible_to,
     _persona_fleet_shared_payload,
     _persona_fleet_slim_list_payload,
     _persona_intent_all_items,
@@ -177,8 +180,14 @@ def build_collection_router(ctx: PersonaRouteContext) -> APIRouter:
         _require_read_role(identity)
         snapshot_at = utc_now()
         tenant_id = str(_bff_me_tenant_payload(identity, requested_tenant=None)["id"])
+        viewer_user_id = _fleet_viewer_user_id(identity, tenant_id, utc_now)
         directory = _get_persona_directory_snapshot(tenant_id, snapshot_at=snapshot_at)
-        raw_personas = list(directory.records_by_id.values())
+        raw_personas = [
+            raw
+            for raw in directory.records_by_id.values()
+            if _persona_fleet_record_visible_to(raw, viewer_user_id)
+        ]
+        canonical_total = len(raw_personas)
         if state:
             raw_personas = [
                 raw for raw in raw_personas if _persona_record_projected_state(raw) == state
@@ -187,17 +196,19 @@ def build_collection_router(ctx: PersonaRouteContext) -> APIRouter:
             raw_personas = [
                 raw for raw in raw_personas if _persona_record_archetype(raw) == archetype
             ]
-        canonical_total = len(directory.records_by_id)
         filtered_total = len(raw_personas)
         catalog_default_total = len(directory.catalog_defaults_by_id)
         page_raw, next_page_token = _page_slice(raw_personas, page_token, page_size)
         page_items = _project_persona_list_records(page_raw)
         for raw_rec, item in zip(page_raw, page_items):
-            if isinstance(item, dict) and "listScope" not in item:
-                item["listScope"] = classify_persona_list_scope(
-                    raw_rec if isinstance(raw_rec, dict) else item,
-                    projected_state=str(item.get("state") or ""),
-                )
+            if isinstance(item, dict):
+                owner_record = raw_rec if isinstance(raw_rec, dict) else item
+                item["personaPurpose"] = persona_classification(owner_record)["persona_purpose"]
+                if "listScope" not in item:
+                    item["listScope"] = classify_persona_list_scope(
+                        owner_record,
+                        projected_state=str(item.get("state") or ""),
+                    )
         return {
             "data": page_items,
             "items": page_items,
@@ -455,6 +466,7 @@ def build_collection_router(ctx: PersonaRouteContext) -> APIRouter:
 
 
     @router.get("/bff/management/persona-fleet")
+    @json_read_response
     def bff_management_persona_fleet(
         state: Optional[str] = None,
         health: Optional[str] = None,

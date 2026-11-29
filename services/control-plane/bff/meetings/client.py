@@ -9,6 +9,8 @@ import re
 import json
 import os
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import urllib.error
 import urllib.parse
@@ -23,9 +25,23 @@ from services.control_plane.bff.core.owner_reads import (
     remaining_management_read_budget,
     management_read_deadline,
     selected_tenant,
+    submit_owner_read,
 )
 
 MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000
+
+# Four concurrent inbox reads, each with three independent consultation GETs.
+# Slots bound outstanding work as well as threads; there is no growing queue.
+_INBOX_CONSULTATION_SLOTS = threading.BoundedSemaphore(12)
+_INBOX_CONSULTATION_EXECUTOR = ThreadPoolExecutor(
+    max_workers=12, thread_name_prefix="inbox-consultation",
+)
+# One Research GET per admitted inbox read, separate from consultation workers
+# so a stalled consultation pool cannot queue the other owner's read.
+_INBOX_RESEARCH_SLOTS = threading.BoundedSemaphore(4)
+_INBOX_RESEARCH_EXECUTOR = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="inbox-research",
+)
 
 _PRIVATE_SCOPES = frozenset({
     "persona_private",
@@ -1529,6 +1545,57 @@ class MeetingsOwnerClient:
             raise MeetingsOwnerNotFoundError(clean_id)
         return dict(raw)
 
+    # ---- Persona gate panels (operator decision 2026-11-26) -------------------
+    # Gate panels moved out of the Agora committee; the Management meetings center
+    # lists them beside deliberative meetings. Reads only.
+
+    def list_gate_panels(self) -> List[Dict[str, Any]]:
+        raw = self._call("GET", "/api/consult/requests")
+        if not isinstance(raw, list):
+            raise MeetingsOwnerUnavailableError("invalid_gate_panel_list_response")
+        out: List[Dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, Mapping) or not item.get("request_id"):
+                raise MeetingsOwnerUnavailableError("invalid_gate_panel_list_response")
+            if self.tenant_id and str(item.get("tenant_id") or "") != self.tenant_id:
+                raise MeetingsOwnerUnavailableError("gate_panel_tenant_mismatch")
+            if item.get("consultation_type") == "persona_panel":
+                out.append(dict(item))
+        return out
+
+    def get_gate_panel(self, request_id: str) -> Dict[str, Any]:
+        clean_id = str(request_id or "").strip()
+        if not clean_id:
+            raise MeetingsOwnerNotFoundError("")
+        raw = self._call("GET", f"/api/consult/requests/{quote(clean_id, safe='')}")
+        if not isinstance(raw, Mapping) or str(raw.get("request_id") or "") != clean_id:
+            raise MeetingsOwnerUnavailableError("invalid_gate_panel_response")
+        if self.tenant_id and str(raw.get("tenant_id") or "") != self.tenant_id:
+            raise MeetingsOwnerNotFoundError(clean_id)
+        if raw.get("consultation_type") != "persona_panel":
+            raise MeetingsOwnerNotFoundError(clean_id)
+        return dict(raw)
+
+    def get_gate_panel_transcript(self, request_id: str) -> Optional[Dict[str, Any]]:
+        """Transcript of one panel; ``None`` when the owner has none recorded."""
+        try:
+            raw = self._call("GET", f"/api/consult/requests/{quote(request_id, safe='')}/transcript")
+        except MeetingsOwnerNotFoundError:
+            return None
+        if not isinstance(raw, Mapping):
+            raise MeetingsOwnerUnavailableError("invalid_gate_panel_transcript_response")
+        return dict(raw)
+
+    def list_gate_panel_memos(self, request_id: str) -> List[Dict[str, Any]]:
+        raw = self._call(
+            "GET", ConsultationServiceClient._with_query("/api/consult/memos", {"request_id": request_id})
+        )
+        if not isinstance(raw, list) or any(
+            not isinstance(m, Mapping) or not m.get("memo_id") or m.get("request_id") != request_id for m in raw
+        ):
+            raise MeetingsOwnerUnavailableError("invalid_gate_panel_memo_list_response")
+        return [dict(m) for m in raw]
+
     def list_proposals(
         self,
         *,
@@ -2057,17 +2124,99 @@ def _human_input_ticket_items(page: Mapping[str, Any], *, tenant_id: str, snapsh
 
 @contextmanager
 def _inbox_owner_budget():
-    # Each independent owner gets part of the existing contributor deadline;
-    # one slow source cannot consume the other source's entire read allowance.
+    # Both owners inherit this one absolute deadline. Parallel reads can use
+    # the former two 40% phases together, leaving 20% for inbox projection.
     from services.control_plane.bff.governance.service import human_inbox_surface_timeout_seconds
-    allowance = human_inbox_surface_timeout_seconds() * 0.4
-    remaining = remaining_management_read_budget(allowance)
-    budget = min(allowance, remaining) if remaining is not None else allowance
-    token = management_read_deadline.set(time.monotonic() + max(0, budget))
+    allowance = human_inbox_surface_timeout_seconds() * 0.8
+    deadline = time.monotonic() + allowance
+    parent_deadline = management_read_deadline.get()
+    if parent_deadline is not None:
+        deadline = min(deadline, parent_deadline)
+    token = management_read_deadline.set(deadline)
     try:
         yield
     finally:
         management_read_deadline.reset(token)
+
+
+def _read_inbox_consultation(tenant_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Read independent collections concurrently under one owner deadline.
+
+    Each worker has its own client (whose socket timeout is mutable) and a
+    copied request context. Late results cannot mutate the returned snapshot.
+    """
+    def read(name: str) -> Any:
+        client = MeetingsOwnerClient(tenant_id=tenant_id, actor_id="human-inbox")
+        result = (client.list_meetings(limit=100) if name == "list_meetings"
+                  else getattr(client, name)())
+        if remaining_management_read_budget() <= 0:
+            raise TimeoutError("consultation read deadline exceeded")
+        return result
+
+    results: Dict[str, Any] = {}
+    reads: Dict[str, Any] = {}
+    futures: Dict[str, Any] = {}
+    for name in ("list_meetings", "list_proposals", "get_catalogue"):
+        if remaining_management_read_budget() <= 0:
+            reads[name] = {"status": "unavailable", "reason": f"read_timeout:{name}"}
+            continue
+        if not _INBOX_CONSULTATION_SLOTS.acquire(blocking=False):
+            reads[name] = {"status": "unavailable", "reason": f"owner_read_capacity_exhausted:{name}"}
+            continue
+        try:
+            future = submit_owner_read(_INBOX_CONSULTATION_EXECUTOR, lambda name=name: read(name))
+        except BaseException:
+            _INBOX_CONSULTATION_SLOTS.release()
+            raise
+        future.add_done_callback(lambda _future, slots=_INBOX_CONSULTATION_SLOTS: slots.release())
+        futures[name] = future
+    if futures:
+        done, _ = wait(futures.values(), timeout=remaining_management_read_budget())
+    else:
+        done = set()
+    for name, future in futures.items():
+        reason = None
+        status = "unavailable"
+        if future not in done:
+            future.cancel()
+            reason = f"read_timeout:{name}"
+        else:
+            try:
+                results[name] = future.result()
+            except (TimeoutError, MeetingsOwnerUnavailableError, MeetingsOwnerValidationError,
+                    MeetingsOwnerNotFoundError) as exc:
+                # The shared HTTP client wraps socket/URL timeouts twice. Keep
+                # that transport distinction local to the inbox read surface.
+                cause: Optional[BaseException] = exc
+                timed_out = False
+                while cause is not None:
+                    if isinstance(cause, TimeoutError) or getattr(cause, "reason", None) == "read_timeout":
+                        timed_out = True
+                        break
+                    if isinstance(cause, urllib.error.URLError) and isinstance(cause.reason, TimeoutError):
+                        timed_out = True
+                        break
+                    cause = cause.__cause__
+                reason = (f"read_timeout:{name}" if timed_out else
+                          f"{exc.reason}:{name}")
+                if getattr(exc, "status_code", None) in (401, 403):
+                    status = "denied"
+        reads[name] = {"status": status if reason else "ok", "reason": reason}
+
+    failures = [row["reason"] for row in reads.values() if row["reason"]]
+    denied = any(row["status"] == "denied" for row in reads.values())
+    if denied:
+        results.clear()
+    next_cursor = (results.get("list_meetings") or {}).get("next_cursor")
+    if next_cursor:
+        failures.append("owner_page_has_more")
+    return results, {
+        "status": ("denied" if denied else "degraded" if failures and results else
+                   "unavailable" if failures else "ok"),
+        "reason": ";".join(failures) or None,
+        "next_cursor": next_cursor,
+        "reads": reads,
+    }
 
 
 def read_human_inbox_meeting_items(
@@ -2102,32 +2251,48 @@ def read_human_inbox_meeting_items(
     from services.control_plane.bff.research.client import ResearchServiceClient, ResearchCommandError, resolve_orchestrator_base_url
 
     # Resolve from the authenticated caller, never the contributor service actor.
-    if resolve_orchestrator_base_url():
+    research_configured = bool(resolve_orchestrator_base_url())
+    if research_configured:
         eff_tenant = verified_caller_tenant(tenant_id=tenant_id)
-    client = MeetingsOwnerClient(tenant_id=eff_tenant, actor_id="human-inbox")
     surfaces: Dict[str, Any] = {}
     items: List[Dict[str, Any]] = []
     # A partial owner failure must not hide work from a different owner.
     with _inbox_owner_budget():
-        try:
-            meetings_res = client.list_meetings(limit=100)
-            proposals_res = client.list_proposals()
-            catalogue_res = client.get_catalogue()
-            items.extend(project_human_inbox_meeting_items(
-                snapshot_at=snapshot_at, meetings=meetings_res.get("items") or [],
-                proposals=proposals_res.get("items") or [], catalogue=catalogue_res))
-            surfaces["consultation"] = {
-                "status": "degraded" if meetings_res.get("next_cursor") else "ok",
-                "reason": "owner_page_has_more" if meetings_res.get("next_cursor") else None,
-                "next_cursor": meetings_res.get("next_cursor"),
-            }
-        except (MeetingsOwnerUnavailableError, MeetingsOwnerValidationError, MeetingsOwnerNotFoundError) as exc:
-            surfaces["consultation"] = {"status": "denied" if exc.status_code in (401, 403) else "unavailable",
-                                        "reason": exc.reason}
-    if resolve_orchestrator_base_url():
-        with _inbox_owner_budget():
+        def read_research() -> Dict[str, Any]:
+            page = ResearchServiceClient().list_research_ticket_page(human_actionable=True, page_size=100)
+            if remaining_management_read_budget() <= 0:
+                raise TimeoutError("Research owner read deadline exceeded")
+            return page
+
+        research_future = None
+        if not research_configured:
+            surfaces["research"] = {"status": "unavailable", "reason": "research_owner_unconfigured"}
+        elif remaining_management_read_budget() <= 0:
+            surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
+        elif not _INBOX_RESEARCH_SLOTS.acquire(blocking=False):
+            surfaces["research"] = {"status": "unavailable", "reason": "owner_read_capacity_exhausted:list_research_ticket_page"}
+        else:
             try:
-                page = ResearchServiceClient().list_research_ticket_page(human_actionable=True, page_size=100)
+                research_future = submit_owner_read(_INBOX_RESEARCH_EXECUTOR, read_research)
+            except BaseException:
+                _INBOX_RESEARCH_SLOTS.release()
+                raise
+            research_future.add_done_callback(lambda _future, slots=_INBOX_RESEARCH_SLOTS: slots.release())
+
+        results, surfaces["consultation"] = _read_inbox_consultation(eff_tenant)
+        items.extend(project_human_inbox_meeting_items(
+            snapshot_at=snapshot_at,
+            meetings=(results.get("list_meetings") or {}).get("items") or [],
+            proposals=(results.get("list_proposals") or {}).get("items") or [],
+            catalogue=results.get("get_catalogue") or {},
+        ))
+        if research_future is not None:
+            try:
+                done, _ = wait((research_future,), timeout=remaining_management_read_budget())
+                if research_future not in done:
+                    research_future.cancel()
+                    raise TimeoutError("Research owner read deadline exceeded")
+                page = research_future.result()
                 items.extend(_human_input_ticket_items(page, tenant_id=eff_tenant, snapshot_at=snapshot_at,
                                                       identity=identity))
                 surfaces["research"] = {
@@ -2138,8 +2303,233 @@ def read_human_inbox_meeting_items(
             except ResearchCommandError as exc:
                 surfaces["research"] = {"status": "denied" if exc.status_code in (401, 403) else "unavailable",
                                         "reason": str(exc), "status_code": exc.status_code}
-    else:
-        surfaces["research"] = {"status": "unavailable", "reason": "research_owner_unconfigured"}
+            except TimeoutError:
+                surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
     states = [s["status"] for s in surfaces.values()]
     return items, {"status": "ok" if all(s == "ok" for s in states) else "degraded" if any(s in {"ok", "degraded"} for s in states) else "unavailable",
                    "source": "bff_composed", "snapshot_at": snapshot_at, "surfaces": surfaces}
+
+
+# ---- Persona gate panels in the Management meetings center -------------------------
+
+GATE_PANEL_SESSION_CLASS = "gate_panel"
+_GATE_PANEL_TERMINAL_STATUSES = frozenset({
+    "published", "completed", "closed", "cancelled", "canceled", "rejected",
+    "dead_lettered", "failed", "expired",
+})
+
+
+def _text(value: Any) -> str:
+    return str(value).strip() if value is not None else ""
+
+
+def _gate_panel_meta(request: Mapping[str, Any]) -> Dict[str, Any]:
+    metadata = request.get("metadata") if isinstance(request.get("metadata"), Mapping) else {}
+    panel = metadata.get("panel") if isinstance(metadata.get("panel"), Mapping) else {}
+    return dict(panel)
+
+
+def gate_panel_conclusion(
+    request: Mapping[str, Any],
+    transcript: Optional[Mapping[str, Any]],
+    *,
+    names: Any = None,
+) -> Dict[str, Any]:
+    """Each reviewer's recommendation and the gate decision, from the owner transcript."""
+    panel = _gate_panel_meta(request)
+    roles = {
+        _text(p.get("persona_id")): _text(p.get("role"))
+        for p in panel.get("participants") or []
+        if isinstance(p, Mapping) and _text(p.get("persona_id"))
+    }
+    reviewers: Dict[str, Dict[str, Any]] = {}
+    gate: Dict[str, Any] = {}
+    events = transcript.get("events") if isinstance(transcript, Mapping) else None
+    for event in events or []:
+        if not isinstance(event, Mapping):
+            continue
+        actor = event.get("actor") if isinstance(event.get("actor"), Mapping) else {}
+        content = event.get("content") if isinstance(event.get("content"), Mapping) else {}
+        if event.get("event_type") == "panel_synthesis" and isinstance(content.get("gate"), Mapping):
+            gate = dict(content["gate"])
+            continue
+        if actor.get("actor_type") == "persona" and event.get("event_type") != "panel_contribution_rejected":
+            pid = _text(actor.get("actor_id") or content.get("persona_id"))
+            if pid and content.get("recommendation") is not None:
+                reviewers[pid] = {
+                    "persona_id": pid,
+                    "role": _text(content.get("role")) or roles.get(pid) or None,
+                    "recommendation": content.get("recommendation"),
+                }
+    for pid, role in roles.items():
+        reviewers.setdefault(pid, {"persona_id": pid, "role": role or None, "recommendation": None})
+    rows = list(reviewers.values())
+    for row in rows:
+        if names is not None:
+            name, missing = names.persona(row["persona_id"])
+            row["persona_display_name"] = name
+            if missing:
+                row["persona_name_missing"] = True
+    gate_decision = _text(gate.get("outcome")) or None
+    return {
+        "gate_decision": gate_decision,
+        "operator_decision_required": bool(gate.get("operator_decision_required"))
+        if gate else None,
+        "vetoed_by": gate.get("vetoed_by") if gate else None,
+        "reasons": [r for r in gate.get("reasons") or [] if isinstance(r, str)] if gate else [],
+        "reviewers": rows,
+        "status": "ok" if gate_decision else "pending",
+        "reason": None if gate_decision else (
+            "no_panel_transcript" if transcript is None else "gate_decision_not_recorded"
+        ),
+    }
+
+
+def gate_panel_title(request: Mapping[str, Any], conclusion: Mapping[str, Any], *, names: Any = None) -> str:
+    """``<persona> pool v<version>: <reviewer recommendations> -> <gate decision>``."""
+    panel = _gate_panel_meta(request)
+    gated = panel.get("gated_decision") if isinstance(panel.get("gated_decision"), Mapping) else {}
+    persona_id = _text(request.get("from_persona_id") or panel.get("initiator_persona_id"))
+    persona = persona_id
+    if names is not None and persona_id:
+        persona = names.persona(persona_id)[0]
+    decision_type = _text(gated.get("type") or request.get("target_type")).replace("_", " ")
+    version = _text(gated.get("target_version"))
+    target = " ".join(x for x in (persona, f"pool v{version}" if version else "", decision_type) if x)
+    recommendations = ", ".join(
+        f"{_text(r.get('persona_display_name') or r.get('persona_id'))} {r['recommendation']}"
+        for r in conclusion.get("reviewers") or []
+        if r.get("recommendation") is not None
+    )
+    outcome = _text(conclusion.get("gate_decision")) or "pending"
+    return f"{target}: {recommendations} -> {outcome}" if recommendations else f"{target}: {outcome}"
+
+
+def shape_gate_panel_item(
+    request: Mapping[str, Any],
+    transcript: Optional[Mapping[str, Any]],
+    *,
+    names: Any = None,
+) -> Dict[str, Any]:
+    """One persona gate panel as a Management meetings list row."""
+    from services.control_plane.bff.agora.committee.owner import project_panel_rounds
+
+    request_id = _text(request.get("request_id"))
+    panel = _gate_panel_meta(request)
+    gated = panel.get("gated_decision") if isinstance(panel.get("gated_decision"), Mapping) else {}
+    conclusion = gate_panel_conclusion(request, transcript, names=names)
+    rounds = project_panel_rounds(transcript)
+    participants = [
+        {"persona_id": r["persona_id"], "role": r.get("role"), "origin": "institutional"}
+        for r in conclusion["reviewers"]
+    ]
+    status = _text(request.get("status")) or "submitted"
+    completed_at = request.get("completed_at")
+    return {
+        "id": request_id,
+        "meeting_id": request_id,
+        "session_id": request_id,
+        "request_id": request_id,
+        "session_class": GATE_PANEL_SESSION_CLASS,
+        "consultation_type": "persona_panel",
+        "meeting_type": GATE_PANEL_SESSION_CLASS,
+        "title": gate_panel_title(request, conclusion, names=names),
+        "topic": request.get("task"),
+        "status": status,
+        "effective_status": status,
+        "outcome": conclusion["gate_decision"],
+        "conclusion": conclusion,
+        "gated_decision": {
+            "type": gated.get("type") or request.get("target_type"),
+            "id": gated.get("id") or request.get("target_id"),
+            "target_version": gated.get("target_version"),
+        },
+        "policy_id": panel.get("policy_id") or request.get("policy_id"),
+        "subject_persona_id": request.get("from_persona_id") or panel.get("initiator_persona_id"),
+        "chair_persona_id": None,
+        "participants": participants,
+        "participant_count": len(participants),
+        "has_agora_participants": False,
+        "has_private_servant": False,
+        "round": 1,
+        "rounds": rounds,
+        "evidence_refs": [r for r in request.get("evidence_refs") or [] if isinstance(r, str)],
+        "created_at": request.get("created_at"),
+        "completed_at": completed_at,
+        "closed_at": completed_at,
+        "href": f"/management/meetings/{quote(request_id, safe='')}" if request_id else None,
+        "environment_ceiling": "paper",
+        "execution_authority": "none",
+    }
+
+
+def gate_panel_matches(
+    item: Mapping[str, Any],
+    *,
+    status: Optional[str],
+    meeting_type: Optional[str],
+    persona_id: Optional[str],
+) -> bool:
+    if meeting_type and _text(meeting_type).lower() not in {"gate_panel", "persona_panel"}:
+        return False
+    if persona_id and persona_id != item.get("subject_persona_id") and not any(
+        p.get("persona_id") == persona_id for p in item.get("participants") or []
+    ):
+        return False
+    if status:
+        st = _text(status).lower()
+        current = _text(item.get("status")).lower()
+        if st in {"open", "upcoming"}:
+            return current not in _GATE_PANEL_TERMINAL_STATUSES
+        if st in {"closed", "completed", "history"}:
+            return current in _GATE_PANEL_TERMINAL_STATUSES or bool(item.get("completed_at"))
+        return st in {current, _text(item.get("outcome")).lower()}
+    return True
+
+
+def shape_gate_panel_detail(
+    request: Mapping[str, Any],
+    transcript: Optional[Mapping[str, Any]],
+    memos: Sequence[Mapping[str, Any]],
+    *,
+    tenant_id: str,
+    snapshot_at: str,
+    names: Any = None,
+) -> Dict[str, Any]:
+    """One persona gate panel with its positions, memo and the existing case-file view."""
+    from services.control_plane.bff.agora.committee.owner import project_panel, project_panel_rounds, unavailable_case
+
+    request_id = _text(request.get("request_id"))
+    item = shape_gate_panel_item(request, transcript, names=names)
+    case_file_view = (
+        project_panel(transcript, request_id=request_id, tenant_id=tenant_id)
+        if transcript is not None
+        else unavailable_case("no_panel_transcript")
+    )
+    rounds = project_panel_rounds(transcript, case_file_view=case_file_view)
+    memo_rows = [_strip_private_fields(dict(m)) or {} for m in memos]
+    summary = next((m for m in memo_rows if m.get("memo_type") == "committee_summary"), None)
+    detail = {
+        **item,
+        "rounds": rounds,
+        "positions": rounds[0]["positions"] if rounds else [],
+        "memo": summary or (memo_rows[0] if memo_rows else None),
+        "memos": memo_rows,
+        "case_file_view": case_file_view,
+    }
+    return {
+        "status": "ok",
+        "owner": "consultation",
+        "reason": None,
+        "fallback_used": False,
+        **detail,
+        "data": {"status": "ok", "source": "consultation", **detail},
+        "meta": {
+            "snapshot_at": snapshot_at,
+            "status": "ok",
+            "source": "consultation",
+            "surfaces": {
+                "meeting_detail": {"status": "ok", "source": "consultation", "snapshot_at": snapshot_at},
+            },
+        },
+    }

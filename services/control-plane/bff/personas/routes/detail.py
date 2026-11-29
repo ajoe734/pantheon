@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query
 
@@ -21,6 +21,7 @@ from ..service import (
     _list_governance_audit_events,
     _merged_skill_records,
     _merged_tool_records,
+    _persona_fleet_record_visible_to,
     _persona_provisioning_store,
     _persona_record_for_provisioning,
     _project_persona_dto,
@@ -32,9 +33,25 @@ from ..service import (
     build_persona_runtime_profile,
     deterministic_provisioning_ids,
 )
+from .collection import _fleet_viewer_user_id
 from .common import PersonaRouteContext, make_context_dependency
 
 log = logging.getLogger(__name__)
+
+
+def _lazy_viewer_user_id(
+    identity: Any, utc_now: Any, tenant_id: Optional[str] = None
+) -> Callable[[], str]:
+    """Lazy _fleet_viewer_user_id for _ensure_persona_exists(viewer_user_id=...).
+
+    The caller tenant and the Agora scope resolve only if the record is user_private.
+    """
+
+    def _resolve() -> str:
+        tenant = tenant_id or str(_bff_me_tenant_payload(identity, requested_tenant=None)["id"])
+        return _fleet_viewer_user_id(identity, tenant, utc_now)
+
+    return _resolve
 
 
 def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
@@ -587,6 +604,14 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
                     "Persona not found",
                     f"Persona {persona_id} does not exist",
                 )
+            if not _persona_fleet_record_visible_to(
+                raw, _fleet_viewer_user_id(identity, caller_tenant, utc_now)
+            ):
+                raise _bff_error(
+                    404, ErrorCode.RESOURCE_NOT_FOUND,
+                    "Persona not found",
+                    f"Persona {persona_id} does not exist",
+                )
             rb_overlay = _resolve_active_runtime_binding_overlay(raw)
             dto = _project_persona_dto(
                 raw,
@@ -666,7 +691,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: persona route policy."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         policy = _service.get_route_policy_for_persona(persona_id)
         if not policy:
@@ -694,7 +719,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: persona OpenClaw runtime profile contract."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         persona = _service.get_persona(persona_id) or {"persona_id": persona_id}
         route_policy = _service.get_route_policy_for_persona(persona_id)
@@ -727,7 +752,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: persona activity (sessions + recent consultations)."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         sessions = _service.get_sessions_for_persona(persona_id) or []
         consultations: List[Dict[str, Any]] = _service.list_consultations_for_persona(persona_id) or []
@@ -753,7 +778,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: persona evaluations (teaching sessions stand in until evaluation runs ship)."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         teaching = _service.get_teaching_sessions_for_persona(persona_id) or []
         return {
@@ -776,7 +801,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: canonical Memory Plane entries for a persona."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         memory, source = _retrieve_canonical_persona_memory(persona_id, identity, authorization, (x_tenant_id or '').strip() or None)
         surface_status = "ok" if source["available"] else "degraded"
@@ -802,7 +827,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: audit trail for a persona."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         events = _list_governance_audit_events(include_agora_events=False) or []
         filtered = _filter_audit_events_by_target(events, persona_id)
@@ -825,7 +850,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: skills accessible to a persona, derived from capability snapshot (PER-002)."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
         effective_skill_ids = list((snapshot or {}).get("effective_skills") or [])
@@ -862,7 +887,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: tools accessible to a persona, derived from capability snapshot (PER-002)."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
         effective_tool_ids = list((snapshot or {}).get("effective_tools") or [])
@@ -899,7 +924,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         """BFF: capability snapshot surface for a persona (PER-002 read surface)."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
-        _ensure_persona_exists(persona_id)
+        _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
         data: Dict[str, Any] = {

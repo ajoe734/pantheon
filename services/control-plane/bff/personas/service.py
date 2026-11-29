@@ -54,7 +54,11 @@ BFF_DATA_DIR = os.getenv("BFF_DATA_DIR", "/tmp/pantheon/bff")
 from services.control_plane.cron.persona_cron_registrar import (
     DEFAULT_HTTP_RESPONSE_ALLOWANCE_SECONDS,
 )
-from services.control_plane.bff.core.owner_reads import cached_owner_call, request_read_scope, selected_tenant, shared_persona_directory_list, submit_owner_read
+from services.control_plane.bff.core.owner_reads import (
+    ReadSnapshots, authorization as owner_authorization, cached_owner_call,
+    request_read_scope, selected_tenant, shared_persona_directory_list, submit_owner_read,
+    reusable_read_snapshot, read_model_snapshot, cockpit_read_reuse,
+)
 
 from ..models import (
     ActionCommandStatus,
@@ -1448,6 +1452,22 @@ def repair_paper_pool_risk_policy(tenant_id: str, persona_id: str, **kwargs: Any
     )
 
 
+from .trader_paper_book import (
+    DEFAULT_TRADER_PAPER_STARTING_CAPITAL,
+    DEFAULT_TRADER_PAPER_STARTING_CAPITAL_CURRENCY,
+    TRADER_PAPER_STARTING_CAPITAL_CURRENCY_ENV_KEYS,
+    TRADER_PAPER_STARTING_CAPITAL_ENV_KEYS,
+    ensure_trader_paper_book,
+    read_trader_paper_book,
+    resolve_trader_paper_starting_capital,
+    trader_paper_book_ids,
+    trader_paper_book_provisioning_record,
+    validate_paper_only_stage,
+    validate_servant_persona_paper_ceiling,
+)
+
+
+
 # --- retire_persona_provisioning_case ---
 def retire_persona_provisioning_case(
     tenant_id: str,
@@ -1528,7 +1548,9 @@ def plan_persona_provisioning_case_retirement(
     """
 
     record = _persona_provisioning_store().get_by_persona(tenant_id, persona_id)
-    if record is None:
+    if record is None or _is_trader_paper_book_ledger_row(record):
+        # PAPER-TRADER-BOOK-LEGACY-BOOK-REPAIR-20261128: a trader paper book row
+        # (even a retired book generation) is never the servant Persona's case.
         return None
     retirement = record.references.get("retirement")
     retirement = retirement if isinstance(retirement, Mapping) else {}
@@ -2717,11 +2739,6 @@ def _persona_fleet_prefetch_independent_reads(tenant_id: Optional[str] = None) -
         ),
         submit_owner_read(
             _PERSONA_FLEET_READ_EXECUTOR,
-            lambda: _persona_provisioning_records_shared(_persona_provisioning_store(), clean_tenant),
-            warm_key=f"persona_fleet_provisioning:{clean_tenant}",
-        ),
-        submit_owner_read(
-            _PERSONA_FLEET_READ_EXECUTOR,
             _fleet_capital_bindings,
             warm_key="persona_fleet_capital_bindings",
         ),
@@ -2761,18 +2778,28 @@ def _persona_fleet_prefetch_independent_reads(tenant_id: Optional[str] = None) -
 # --- _persona_provisioning_records_shared ---
 def _persona_provisioning_records_shared(store: Any, clean_tenant: str) -> List[Any]:
     """Durable provisioning ledger read, shared per request (value or failure)."""
-    # The fleet projection needs only a slim subset of each ledger row; stores
-    # that can project it server-side expose ``*_for_fleet`` (others return full).
-    read_prov = (
-        getattr(store, "list_by_tenant_for_fleet", None) or store.list_by_tenant
-        if clean_tenant
-        else getattr(store, "list_all_for_fleet", None) or store.list_all
-    )
-    read_args = (clean_tenant,) if clean_tenant else ()
+    # Directory inputs include risk provenance/policy metadata. Postgres
+    # selects only projection inputs in SQL and validates its cross-request
+    # cache on this call; request sharing adds no time-based staleness.
     return cached_owner_call(
-        ("persona_provisioning_records", "fleet_slim", id(store), clean_tenant),
-        lambda: list(read_prov(*read_args)),
+        ("persona_provisioning_records", "directory", id(store), clean_tenant),
+        lambda: _persona_provisioning_records_directory(store, clean_tenant),
     )
+
+
+def _persona_provisioning_records_directory(store: Any, clean_tenant: str) -> List[Any]:
+    read_directory = getattr(store, "list_for_directory", None)
+    if callable(read_directory):
+        return list(read_directory(clean_tenant or None))
+    read_prov = store.list_by_tenant if clean_tenant else store.list_all
+    return list(read_prov(*((clean_tenant,) if clean_tenant else ())))
+
+
+def _is_trader_paper_book_ledger_row(record: Any) -> bool:
+    """A trader servant paper book's ledger row is not a Persona provisioning projection."""
+    from .trader_paper_book import is_trader_paper_book_ledger_record
+
+    return is_trader_paper_book_ledger_record(record)
 
 
 # --- _list_persona_records ---
@@ -2827,8 +2854,7 @@ def _list_persona_records(
             # once; a failure is cached too, so every caller sees it.
             prov_records = _persona_provisioning_records_shared(store, clean_tenant)
         else:
-            read_prov = store.list_by_tenant if clean_tenant else store.list_all
-            prov_records = read_prov(*((clean_tenant,) if clean_tenant else ()))
+            prov_records = _persona_provisioning_records_directory(store, clean_tenant)
     except Exception as exc:
         log.warning("Persona provisioning store list failed for dependency %s", "persona_provisioning_store")
         raise _bff_error(
@@ -2841,6 +2867,10 @@ def _list_persona_records(
         ) from exc
 
     for record in prov_records:
+        if _is_trader_paper_book_ledger_row(record):
+            # PAPER-TRADER-BOOK-LEGACY-BOOK-REPAIR-20261128: the book's authority
+            # lease row shares the servant persona_id but never relabels it.
+            continue
         try:
             persona_proj, _ = _persona_record_for_provisioning(
                 record,
@@ -2937,6 +2967,8 @@ def _get_persona_record_for_detail(
             suggestion="Inspect persona provisioning persistence health before retrying",
         ) from exc
 
+    if prov_record is not None and _is_trader_paper_book_ledger_row(prov_record):
+        prov_record = None
     if prov_record is not None:
         try:
             persona_proj, _ = _persona_record_for_provisioning(
@@ -3117,8 +3149,9 @@ def _persona_strategy_discovery_payload(
     include_blocked: bool,
     snapshot_at: str,
     discovery_session_id: Optional[str] = None,
+    viewer_user_id: Optional[Callable[[], Optional[str]]] = None,
 ) -> Dict[str, Any]:
-    _ensure_persona_exists(persona_id)
+    _ensure_persona_exists(persona_id, viewer_user_id=viewer_user_id)
     persona = _get_active_read_store().get_persona(persona_id)
     if persona is None:
         directory = _get_persona_directory_snapshot()
@@ -3174,6 +3207,7 @@ def _persona_strategy_matches_response(
     page_token: Optional[str],
     page_size: int,
     discovery_session_id: Optional[str] = None,
+    viewer_user_id: Optional[Callable[[], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     snapshot_at = utc_now()
     payload = _persona_strategy_discovery_payload(
@@ -3182,6 +3216,7 @@ def _persona_strategy_matches_response(
         include_blocked=include_blocked,
         snapshot_at=snapshot_at,
         discovery_session_id=discovery_session_id,
+        viewer_user_id=viewer_user_id,
     )
     matches = payload["matches"]
     page_items, next_page_token = _page_slice(matches, page_token, page_size)
@@ -5992,12 +6027,78 @@ def _persona_owner_supports_paper_enrollment(owner: Any) -> bool:
     )
 
 
+def _is_non_trading_paper_enrollment_record(
+    record: ProvisioningRecord,
+    *,
+    persona_owner: Any = None,
+) -> bool:
+    """True when a provisioning record belongs to a non-trading persona or trader servant paper book.
+
+    Reuses ``fleet_classification.is_non_trading_persona`` (``persona_class`` ``agora_servant``)
+    and ``book_kind`` ``trader_servant_paper_book`` without introducing a second list of
+    non-trading persona classes.
+    """
+    raw_payload = getattr(record, "request_payload", None)
+    payload = raw_payload if isinstance(raw_payload, Mapping) else {}
+    raw_result = getattr(record, "result", None)
+    result = raw_result if isinstance(raw_result, Mapping) else {}
+    raw_references = getattr(record, "references", None)
+    references = raw_references if isinstance(raw_references, Mapping) else {}
+    to_dict = getattr(record, "to_dict", None)
+    record_dict = to_dict() if callable(to_dict) else {}
+    if _fleet_cls.is_non_trading_persona(payload) or (
+        isinstance(record_dict, Mapping) and _fleet_cls.is_non_trading_persona(record_dict)
+    ):
+        return True
+    for container in (
+        payload,
+        payload.get("paper_book") if isinstance(payload.get("paper_book"), Mapping) else {},
+        result,
+        references,
+    ):
+        if str(container.get("book_kind") or "").strip().lower() == "trader_servant_paper_book":
+            return True
+    if (
+        str(getattr(record, "idempotency_key", None) or "").strip().startswith("trader-paper-book:")
+        or str(payload.get("mandate") or "").strip().lower() == "user_private_agora_servant_paper_book"
+    ):
+        return True
+    owner = persona_owner
+    if owner is None:
+        try:
+            owner = _get_active_write_owner()
+        except Exception:
+            owner = None
+    getter = getattr(owner, "get_persona", None) if owner is not None else None
+    persona_id = str(getattr(record, "persona_id", None) or "").strip()
+    if callable(getter) and persona_id:
+        try:
+            persona = getter(persona_id)
+        except Exception:
+            persona = None
+        if isinstance(persona, Mapping):
+            if _fleet_cls.is_non_trading_persona(persona):
+                return True
+            meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+            paper_book = meta.get("paper_book") if isinstance(meta.get("paper_book"), Mapping) else {}
+            if (
+                str(meta.get("book_kind") or paper_book.get("book_kind") or "").strip().lower()
+                == "trader_servant_paper_book"
+            ):
+                return True
+    return False
+
+
 def _is_paper_enrollment_record_actionable(
     record: ProvisioningRecord,
     now: datetime,
     retry_seconds: int,
+    *,
+    persona_owner: Any = None,
 ) -> bool:
     if record.state not in {"provisioning", "succeeded"}:
+        return False
+    if _is_non_trading_paper_enrollment_record(record, persona_owner=persona_owner):
         return False
     existing = (record.references or {}).get("paper_enrollment")
     if enrollment_settled(existing):
@@ -6047,7 +6148,8 @@ def _reconcile_paper_enrollment_once() -> int:
     and concurrent replicas.  Failures stay a readable readback on the record.
     """
 
-    if not _persona_owner_supports_paper_enrollment(_get_active_write_owner()):
+    owner = _get_active_write_owner()
+    if not _persona_owner_supports_paper_enrollment(owner):
         return 0
     enrolled = 0
     try:
@@ -6060,7 +6162,9 @@ def _reconcile_paper_enrollment_once() -> int:
         0, int(os.getenv("PANTHEON_PERSONA_ENROLLMENT_RETRY_SECONDS", "600"))
     )
     for record in records:
-        if not _is_paper_enrollment_record_actionable(record, now, retry_seconds):
+        if not _is_paper_enrollment_record_actionable(
+            record, now, retry_seconds, persona_owner=owner
+        ):
             continue
         try:
             coordinator = PersonaProvisioningCoordinator(
@@ -6115,6 +6219,9 @@ def _reconcile_paper_risk_policy_renewal_once() -> int:
         return 0
     now = datetime.now(timezone.utc)
     for record in records:
+        if _is_trader_paper_book_ledger_row(record):
+            # The book's own ensure call owns its paper risk policy gate.
+            continue
         if record.state != "succeeded" or not PersonaProvisioningCoordinator.paper_risk_renewal_due(
             (record.references or {}).get("paper_risk_policy_renewal"), now
         ):
@@ -7208,9 +7315,84 @@ _PERSONA_PATCH_SERVER_MANAGED_FIELDS = frozenset({
 
 
 # --- _ensure_persona_exists ---
-def _ensure_persona_exists(persona_id: str, caller_tenant: Optional[str] = None) -> None:
+def _ensure_persona_exists(
+    persona_id: str,
+    caller_tenant: Optional[str] = None,
+    viewer_user_id: Optional[Callable[[], Optional[str]]] = None,
+    *,
+    require_exists: bool = True,
+) -> None:
+    """Raise the missing-persona 404; the read-side variant also applies the owner rule.
+
+    Write routes pass no viewer and keep the existence-only check. Read routes pass
+    viewer_user_id (a lazy resolver): a user_private record
+    (_persona_fleet_record_visible_to) read by anyone but its owning Agora user answers
+    the same 404 as a missing persona. The viewer is resolved only for a private record,
+    so every other record costs no Agora scope resolution and keeps its current answer.
+    With require_exists=False a persona absent from a healthy directory is left to the
+    caller's own owner read; an absent record while the persona registry read is
+    unavailable, missing/unconfigured or of unknown status fails closed (503), since
+    its visibility is unknown.
+
+    The read variant runs in one request read scope, so the directory snapshot and the
+    registry status share a single persona-registry owner call.
+    """
+    if viewer_user_id is None:
+        _ensure_persona_exists_in_scope(persona_id, caller_tenant, None, require_exists)
+        return
+    with request_read_scope():
+        _ensure_persona_exists_in_scope(persona_id, caller_tenant, viewer_user_id, require_exists)
+
+
+_PERSONA_REGISTRY_UNHEALTHY_SOURCES = frozenset({"missing", "unavailable", "unknown", "unconfigured"})
+
+
+def _persona_registry_read_unavailable() -> bool:
+    """True unless the active read store positively reports a healthy persona registry read.
+
+    Fails closed: an unavailable, missing/unconfigured (PersonaFleetPort maps a
+    "not configured" owner to source="missing" with empty records), empty or unknown
+    status, an absent dataset_source capability, or a status read error all leave a
+    user_private record's visibility unknown.
+    """
+    store = _get_active_read_store()
+    source_of = getattr(store, "dataset_source", None)
+    if not callable(source_of):
+        return True
+    try:
+        source = source_of("personas")
+    except Exception:
+        return True
+    if not isinstance(source, str) or not source.strip():
+        return True
+    return source.strip().lower() in _PERSONA_REGISTRY_UNHEALTHY_SOURCES
+
+
+def _ensure_persona_exists_in_scope(
+    persona_id: str,
+    caller_tenant: Optional[str],
+    viewer_user_id: Optional[Callable[[], Optional[str]]],
+    require_exists: bool,
+) -> None:
     directory = _get_persona_directory_snapshot(caller_tenant)
-    if persona_id in directory.records_by_id:
+    record = directory.records_by_id.get(persona_id)
+    if record is None:
+        if not require_exists:
+            if viewer_user_id is not None and _persona_registry_read_unavailable():
+                raise _bff_error(
+                    503,
+                    ErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "Persona registry is unavailable",
+                    "Persona visibility cannot be confirmed while the persona registry read is unavailable",
+                    precondition_failed="persona_registry",
+                    suggestion="Retry after the persona registry recovers",
+                )
+            return
+    elif (
+        viewer_user_id is None
+        or _persona_fleet_record_visible_to(record, None)
+        or _persona_fleet_record_visible_to(record, viewer_user_id())
+    ):
         return
     raise _bff_error(
         404, ErrorCode.RESOURCE_NOT_FOUND,
@@ -9084,7 +9266,7 @@ def _promotion_review_items(
     quarter_window = _pm12_quarter_window(quarter, snapshot_at)
     caller_tenant_id = str(_bff_me_tenant_payload(identity, requested_tenant=None)["id"])
     rows = _pm12_persona_league_rows(tenant_id=caller_tenant_id, include_route_policy=False, include_health=False, include_allowed_actions=False)
-    ranked_items = _pm12_quarterly_ranking_items(rows, quarter_window=quarter_window)
+    ranked_items = _pm12_quarterly_items_shared(rows, quarter_window=quarter_window)
     (
         public_evidence_refs,
         canonical_evidence_refs,
@@ -9543,23 +9725,22 @@ def _pm12_persona_league_rows(
 # persona-league, persona-league/rankings and quarterly-ranking all recompute.
 # Concurrent identical reads share one computation (single-flight); a finished
 # result is reused for at most _PM12_LEAGUE_ROWS_REUSE_SECONDS, measured from the
-# moment the computation STARTED, so a store change is visible to the first read
-# after that window. Failures are never stored. Every caller gets its own deep
-# copy so one response can never mutate another's rows.
+# moment the computation STARTED. Internal composers borrow read-only rows;
+# compatibility callers retain independent deep copies. Retention is bounded
+# to 16 entries / 16 MiB, including expired scopes removed on the next access.
 _PM12_LEAGUE_ROWS_REUSE_SECONDS = 10.0  # hard ceiling: 30s
 _PM12_LEAGUE_ROWS_WAIT_SECONDS = 30.0
-_pm12_league_rows_lock = threading.Lock()
-_pm12_league_rows_entries: Dict[Any, Any] = {}
-_pm12_league_rows_inflight: Dict[Any, Any] = {}
+_pm12_league_snapshots = ReadSnapshots(entries=16, bytes_limit=16 * 1024 * 1024)
+_pm12_league_rows_inflight = _pm12_league_snapshots.inflight
+_pm12_borrow_rows = ContextVar("pm12_borrow_rows", default=False)
 
 
 def _pm12_league_rows_cache_clear() -> None:
-    with _pm12_league_rows_lock:
-        _pm12_league_rows_entries.clear()
+    _pm12_league_snapshots.clear()
 
 
 def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
-    """Unfiltered, summary-free league rows; same output as _pm12_persona_league_rows."""
+    """Borrow only in internal read composers; public callers get isolated copies."""
     import weakref
 
     def compute() -> List[Dict[str, Any]]:
@@ -9568,53 +9749,53 @@ def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[s
             include_route_policy=False,
             include_health=False,
             include_allowed_actions=False,
+            reuse_request_read=cockpit_read_reuse.get(),
         )
 
     store = _get_active_read_store()
     try:
-        store_ref = weakref.ref(store)
+        key = (weakref.ref(store), id(_persona_provisioning_store()),
+               str(tenant_id or "").strip(), selected_tenant.get(),
+               hashlib.sha256((owner_authorization.get() or "").encode()).digest())
+        hash(key)
     except TypeError:
         return compute()
-    key = (
-        id(store),
-        id(_persona_provisioning_store()),
-        str(tenant_id or "").strip(),
-        selected_tenant.get(),
-    )
-    while True:
-        with _pm12_league_rows_lock:
-            entry = _pm12_league_rows_entries.get(key)
-            if entry is not None:
-                expires, ref, rows = entry
-                if ref() is store and time.monotonic() < expires:
-                    return copy.deepcopy(rows)
-                _pm12_league_rows_entries.pop(key, None)
-            flight = _pm12_league_rows_inflight.get(key)
-            leader = flight is None
-            if leader:
-                flight = {"event": threading.Event(), "rows": None}
-                _pm12_league_rows_inflight[key] = flight
-        if not leader:
-            flight["event"].wait(_PM12_LEAGUE_ROWS_WAIT_SECONDS)
-            if flight["rows"] is not None:
-                return copy.deepcopy(flight["rows"])
-            continue  # leader failed (or timed out): recompute, never reuse a failure
-        started = time.monotonic()
-        try:
-            rows = compute()
-            flight["rows"] = rows
-            with _pm12_league_rows_lock:
-                _pm12_league_rows_entries[key] = (
-                    started + min(_PM12_LEAGUE_ROWS_REUSE_SECONDS, 30.0),
-                    store_ref,
-                    rows,
-                )
-            return copy.deepcopy(rows)
-        finally:
-            with _pm12_league_rows_lock:
-                if _pm12_league_rows_inflight.get(key) is flight:
-                    del _pm12_league_rows_inflight[key]
-            flight["event"].set()
+    _pm12_league_snapshots.ttl = min(_PM12_LEAGUE_ROWS_REUSE_SECONDS, 30.0)
+    rows = _pm12_league_snapshots.read(key, compute)
+    return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
+
+
+def _pm12_borrowed_league_rows(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
+    token = _pm12_borrow_rows.set(cockpit_read_reuse.get())
+    try:
+        return _pm12_persona_league_rows_shared(tenant_id=tenant_id)
+    finally:
+        _pm12_borrow_rows.reset(token)
+
+
+def _pm12_rolling_projection(rows: List[Dict[str, Any]]) -> Any:
+    def compute():
+        items, snapshot_id = _pm12_attach_ranking_snapshot(
+            [_pm12_persona_league_ranking_item(row) for row in rows],
+            surface="rolling", period="short_cycle",
+        )
+        return (rows, items, snapshot_id, {str(item.get("persona_id") or ""): item for item in items})
+    # Retain rows with the basis: their id cannot be recycled while cached.
+    return reusable_read_snapshot(("pm12_rolling_basis", id(rows)), compute)
+
+
+def _pm12_rolling_basis(rows: List[Dict[str, Any]]) -> Any:
+    projection = _pm12_rolling_projection(rows)
+    return projection[1], projection[2]
+
+
+def _pm12_quarterly_items_shared(rows, *, quarter_window, telemetry_cache=None):
+    def compute():
+        return rows, _pm12_quarterly_ranking_items(
+            rows, quarter_window=quarter_window, telemetry_cache=telemetry_cache,
+        )
+    key = ("pm12_quarterly_items", id(rows), tuple(sorted(quarter_window.items())))
+    return reusable_read_snapshot(key, compute)[1]
 
 
 # --- _pm12_persona_league_source_surfaces ---
@@ -11654,18 +11835,15 @@ def _persona_fleet_submit_post_rank_reads(
 # Single-flight + short memo for the whole persona-fleet response (slim list plus
 # per-row persona_cycle_health), same pattern as _pm12_persona_league_rows_shared.
 # Reuse window is measured from computation start (hard ceiling 30s); failures
-# are never stored; every caller receives its own deep copy. A reused payload
+# are never stored; every caller receives its own JSON clone. A reused payload
 # keeps the snapshot_at of when it was actually computed.
 _PERSONA_FLEET_REUSE_SECONDS = 10.0  # hard ceiling: 30s
 _PERSONA_FLEET_WAIT_SECONDS = 30.0
-_persona_fleet_shared_lock = threading.Lock()
-_persona_fleet_shared_entries: Dict[Any, Any] = {}
-_persona_fleet_shared_inflight: Dict[Any, Any] = {}
+_persona_fleet_snapshots = ReadSnapshots(entries=32, bytes_limit=8 * 1024 * 1024)
 
 
 def _persona_fleet_shared_cache_clear() -> None:
-    with _persona_fleet_shared_lock:
-        _persona_fleet_shared_entries.clear()
+    _persona_fleet_snapshots.clear()
 
 
 def _persona_fleet_shared_payload(
@@ -11714,50 +11892,19 @@ def _persona_fleet_shared_payload(
     store = _get_active_read_store()
     try:
         store_ref = weakref.ref(store)
+        hash(store_ref)
     except TypeError:
         return compute()
     key = (
-        id(store),
+        store_ref,
         id(_persona_provisioning_store()),
         str(tenant_id or "").strip(),
-        selected_tenant.get(),
+        selected_tenant.get(), hashlib.sha256((owner_authorization.get() or "").encode()).digest(),
         state, health, deployment_stage, market_scope, q, purpose, data_scope,
         archived, page_token, page_size, viewer_user_id,
     )
-    while True:
-        with _persona_fleet_shared_lock:
-            entry = _persona_fleet_shared_entries.get(key)
-            if entry is not None:
-                expires, ref, payload = entry
-                if ref() is store and time.monotonic() < expires:
-                    return copy.deepcopy(payload)
-                _persona_fleet_shared_entries.pop(key, None)
-            flight = _persona_fleet_shared_inflight.get(key)
-            leader = flight is None
-            if leader:
-                flight = {"event": threading.Event(), "payload": None}
-                _persona_fleet_shared_inflight[key] = flight
-        if not leader:
-            flight["event"].wait(_PERSONA_FLEET_WAIT_SECONDS)
-            if flight["payload"] is not None:
-                return copy.deepcopy(flight["payload"])
-            continue  # leader failed: recompute, never reuse a failure
-        started = time.monotonic()
-        try:
-            payload = compute()
-            flight["payload"] = payload
-            with _persona_fleet_shared_lock:
-                _persona_fleet_shared_entries[key] = (
-                    started + min(_PERSONA_FLEET_REUSE_SECONDS, 30.0),
-                    store_ref,
-                    payload,
-                )
-            return copy.deepcopy(payload)
-        finally:
-            with _persona_fleet_shared_lock:
-                if _persona_fleet_shared_inflight.get(key) is flight:
-                    del _persona_fleet_shared_inflight[key]
-            flight["event"].set()
+    _persona_fleet_snapshots.ttl = min(_PERSONA_FLEET_REUSE_SECONDS, 30.0)
+    return _clone_json_value(_persona_fleet_snapshots.read(key, compute))
 
 
 # --- _persona_fleet_slim_list_payload ---
@@ -11791,19 +11938,8 @@ def _persona_fleet_slim_list_payload(
     # reads); the directory read then overlaps the league's wait on the
     # in-flight Registry count instead of following it.
     try:
-        league_rows = _pm12_persona_league_rows(
-            state=None,
-            archetype=None,
-            q="",
-            tenant_id=tenant_id,
-            include_route_policy=False,
-            include_health=False,
-            include_allowed_actions=False,
-            reuse_request_read=True,
-            on_records_read=lambda: _persona_fleet_submit_post_rank_reads(
-                directory_future, tenant_id, snapshot_at
-            ),
-        )
+        league_rows = _pm12_borrowed_league_rows(tenant_id=tenant_id)
+        _persona_fleet_submit_post_rank_reads(directory_future, tenant_id, snapshot_at)
         directory = directory_future[0].result()
     except Exception:
         if prefetch_futures or directory_future:
@@ -11829,7 +11965,7 @@ def _persona_fleet_slim_list_payload(
         telemetry_cache = {}
     paper_rankings = {
         str(item.get("persona_id") or item.get("id") or "").strip(): item
-        for item in _pm12_quarterly_ranking_items(
+        for item in _pm12_quarterly_items_shared(
             league_rows,
             quarter_window=quarter_window,
             telemetry_cache=telemetry_cache,
@@ -13427,7 +13563,10 @@ def _dataset_surface_status(
 
         resolved_store = _get_active_read_store(read_store)
         if source is None:
-            src = getattr(resolved_store, "dataset_source", lambda d: "missing")(dataset) if resolved_store else "missing"
+            src = reusable_read_snapshot(
+                ("persona_dataset_source", id(resolved_store), dataset),
+                lambda: getattr(resolved_store, "dataset_source", lambda d: "missing")(dataset),
+            ) if resolved_store else "missing"
             if dataset == "incidents":
                 p = (
                     getattr(getattr(resolved_store, "lifecycle_telemetry_governance", None), "incidents", None)
@@ -13455,7 +13594,10 @@ def _dataset_surface_status(
     if source is None:
         if store is not None:
             if hasattr(store, "dataset_source") and callable(store.dataset_source):
-                source = store.dataset_source(dataset)
+                source = reusable_read_snapshot(
+                    ("persona_dataset_source", id(store), dataset),
+                    lambda: store.dataset_source(dataset),
+                )
             else:
                 source = getattr(store, "source", "missing")
         else:
@@ -18497,8 +18639,8 @@ class PersonaService:
     ) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         quarter_window = _pm12_quarter_window(quarter, snap)
-        rows = _pm12_persona_league_rows_shared(tenant_id=caller_tenant_id)
-        ranked_items = _pm12_quarterly_ranking_items(rows, quarter_window=quarter_window)
+        rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+        ranked_items = _pm12_quarterly_items_shared(rows, quarter_window=quarter_window)
         (
             public_evidence_refs,
             canonical_evidence_refs,
@@ -19083,6 +19225,7 @@ class PersonaService:
         finally:
             _current_persona_service.reset(token)
 
+    @read_model_snapshot
     def get_quarterly_ranking(
         self,
         *,
@@ -19408,6 +19551,7 @@ class PersonaService:
             _current_persona_service.reset(token)
 
     @request_read_scope()
+    @read_model_snapshot
     def get_persona_league(
         self,
         *,
@@ -19422,44 +19566,23 @@ class PersonaService:
     ) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         slice_fn = page_slice_fn or _page_slice
-        all_rows = _pm12_persona_league_rows_shared(tenant_id=caller_tenant_id)
-        all_rows = [r for r in all_rows if not _fleet_cls.is_non_trading_persona(r)]
-        ranking_basis, ranking_snapshot_id = _pm12_attach_ranking_snapshot(
-            [_pm12_persona_league_ranking_item(row) for row in all_rows],
-            surface="rolling",
-            period="short_cycle",
-        )
-        ranking_by_persona = {
-            str(item.get("persona_id") or ""): item
-            for item in ranking_basis
-            if str(item.get("persona_id") or "")
-        }
-        rows = _pm12_filter_persona_items(
-            [
-                {
-                    **row,
-                    **{
-                        field: ranking_by_persona.get(str(row.get("persona_id") or ""), {}).get(field)
-                        for field in (
-                            "eligible",
-                            "exclusion_reason",
-                            "exclusion_reasons",
-                            "exclusion_codes",
-                            "evidence_coverage",
-                            "evidence_refs",
-                            "source_confidence",
-                            "ranking_snapshot_id",
-                        )
-                    },
-                }
-                for row in all_rows
-            ],
-            state=state,
-            archetype=archetype,
-            q=q,
+        all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+        _, ranking_basis, ranking_snapshot_id, ranking_by_persona = _pm12_rolling_projection(all_rows)
+        rows = (
+            _pm12_filter_persona_items(all_rows, state=state, archetype=archetype, q=q)
+            if state or archetype or q.strip() else all_rows
         )
         total = len(rows)
         page_items, next_page_token = slice_fn(rows, page_token, page_size)
+        page_items = [
+            {**row, **{
+                field: ranking_by_persona.get(str(row.get("persona_id") or ""), {}).get(field)
+                for field in (
+                    "eligible", "exclusion_reason", "exclusion_reasons", "exclusion_codes",
+                    "evidence_coverage", "evidence_refs", "source_confidence", "ranking_snapshot_id",
+                )
+            }} for row in page_items
+        ]
         import contextvars as _cv
 
         def _allowed_for(pid_: str) -> Any:
@@ -19537,6 +19660,7 @@ class PersonaService:
             },
         }
 
+    @read_model_snapshot
     def get_persona_league_rankings(
         self,
         *,
@@ -19569,14 +19693,10 @@ class PersonaService:
         # Ranking blocks never read the per-persona route-policy / health /
         # allowed-actions summaries; skipping them removes 2-3 store reads per
         # persona from this read path without changing any ranking field.
-        rows = _pm12_persona_league_rows_shared(tenant_id=caller_tenant_id)
+        rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
 
         # Pre-enrich and filter the base league rows represented as ranking items
-        base_items, ranking_snapshot_id = _pm12_attach_ranking_snapshot(
-            [_pm12_persona_league_ranking_item(row) for row in rows],
-            surface="rolling",
-            period="short_cycle",
-        )
+        base_items, ranking_snapshot_id = _pm12_rolling_basis(rows)
         enriched_items = _pm12_filter_persona_items(
             base_items,
             state=state,

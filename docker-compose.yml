@@ -280,6 +280,9 @@ services:
       # Issued meeting-owner principal (consultation-svc, role service) for meeting-action tickets at the
       # research owner, read per request from the rotating file; no signing secret is distributed.
       CONSULTATION_RESEARCH_SERVICE_TOKEN_FILE: ${CONSULTATION_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/CONSULTATION_RESEARCH_SERVICE_TOKEN}
+      # Issued case-file research reader (role service, distinct read subject) for the panel case file's
+      # backtest owner-binding facts read; the research owner refuses the shared viewer token above.
+      CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN_FILE: ${CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN_FILE:-/run/pantheon-principals/CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN}
       PANTHEON_TELEMETRY_API_URL: http://telemetry:8083
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-}
       # Issued telemetry-read principal (viewer: GET /api/telemetry/runtime-summaries only), read per request.
@@ -542,6 +545,10 @@ services:
       # A tick spends at most the tick budget on extraction (+ one call), inside the 300 s health window.
       PANTHEON_L2_EXTRACTION_DEADLINE_SECONDS: ${PANTHEON_L2_EXTRACTION_DEADLINE_SECONDS:-90}
       PANTHEON_L2_EXTRACTION_TICK_BUDGET_SECONDS: ${PANTHEON_L2_EXTRACTION_TICK_BUDGET_SECONDS:-120}
+      # HYPOTHESIS_CARD token limits (L2-HYPOTHESIS-CARD-TOKEN-BUDGET-AND-USAGE-20261126): the output limit is sent
+      # to the provider so the model stops there; the input limit is checked on the prompt before the call (bounded).
+      PANTHEON_L2_EXTRACTION_MAX_OUTPUT_TOKENS: ${PANTHEON_L2_EXTRACTION_MAX_OUTPUT_TOKENS:-3072}
+      PANTHEON_L2_EXTRACTION_MAX_INPUT_TOKENS: ${PANTHEON_L2_EXTRACTION_MAX_INPUT_TOKENS:-40000}
       # A compiled card rule is bound to the governed whole-market dataset (HYPOTHESIS-CARD-GOVERNED-BINDING-20261125):
       # a logical id or a pinned gmd- snapshot; no symbol list. Unset or not governed keeps every rule a research-only
       # draft with the reason in the controller state. The boundary is read from the stored daily bars below.
@@ -987,7 +994,7 @@ services:
 
   research-orchestrator-svc:
     profiles: ["research", "root"]
-    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-384m}
+    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-1024m}
     build:
       context: .
       dockerfile: services/research/Dockerfile
@@ -1620,6 +1627,15 @@ services:
       AGORA_HANDOFF_SERVICE_TOKEN: ${AGORA_HANDOFF_SERVICE_TOKEN:-pantheon-local-agora-handoff-service-token}
       AGORA_HANDOFF_ALLOWED_SERVICE_ACTOR: policy-learning-agora-handoff-drainer
       AGORA_HANDOFF_SERVICE_TENANTS: ${AGORA_HANDOFF_SERVICE_TENANTS:-${POLICY_LEARNING_AGORA_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-pantheon-local}}}
+      # The paper execution lane (paper-signal-producer) drains trader-confirmed
+      # paper handoffs and writes their state back through a tenant-bound internal
+      # service route; Agora itself routes no order (AGORA-PAPER-INTENT-EXECUTION-20261127).
+      AGORA_PAPER_EXECUTION_SERVICE_TOKEN: ${AGORA_PAPER_EXECUTION_SERVICE_TOKEN:-pantheon-local-agora-paper-execution-service-token}
+      # local: the public default above is accepted only here; the dev deploy sets
+      # hosted, where an unset/default/placeholder token keeps the lane not_configured.
+      AGORA_PAPER_EXECUTION_TOKEN_PROFILE: ${AGORA_PAPER_EXECUTION_TOKEN_PROFILE:-local}
+      AGORA_PAPER_EXECUTION_ALLOWED_SERVICE_ACTOR: paper-signal-producer
+      AGORA_PAPER_EXECUTION_SERVICE_TENANTS: ${AGORA_PAPER_EXECUTION_SERVICE_TENANTS:-${PANTHEON_BFF_TENANT_ID:-pantheon-local}}
       AGORA_GOVERNANCE_STORE_BACKEND: ${AGORA_GOVERNANCE_STORE_BACKEND:-postgres}
       AGORA_GOVERNANCE_STORE_DSN: ${AGORA_GOVERNANCE_STORE_DSN:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
       AGORA_GOVERNANCE_STORE_SCHEMA: ${AGORA_GOVERNANCE_STORE_SCHEMA:-agora}
@@ -2012,6 +2028,13 @@ services:
       PERSONA_URL: ${PERSONA_URL:-http://persona:8002}
       PANTHEON_PERSONA_SERVICE_TOKEN: ${PANTHEON_PERSONA_SERVICE_TOKEN:-pantheon-local-persona-service-token}
       PANTHEON_PERSONA_SERVICE_ACTOR_ID: operator-bff
+      # Servant read-only data tools (AGORA-SERVANT-DATA-TOOLS-20261127) read
+      # source-ingest owner routes with a short service JWT; secret/issuer/
+      # audience must match the source-ingest verifier fallbacks above.
+      PANTHEON_SOURCE_INGEST_API_URL: ${PANTHEON_SOURCE_INGEST_API_URL:-http://source-ingest:8097}
+      PANTHEON_RUNTIME_JWT_SECRET: ${PANTHEON_RUNTIME_JWT_SECRET:-${PANTHEON_BFF_JWT_SECRET:-${PANTHEON_DEV_BFF_JWT_SECRET:-}}}
+      PANTHEON_RUNTIME_JWT_ISSUER: ${PANTHEON_RUNTIME_JWT_ISSUER:-${PANTHEON_BFF_JWT_ISSUER:-${PANTHEON_DEV_BFF_JWT_ISSUER:-}}}
+      PANTHEON_RUNTIME_JWT_AUDIENCE: ${PANTHEON_RUNTIME_JWT_AUDIENCE:-${PANTHEON_BFF_JWT_AUDIENCE:-${PANTHEON_DEV_BFF_JWT_AUDIENCE:-}}}
     volumes:
       - bff-data:/data/bff
     depends_on:
@@ -2019,6 +2042,9 @@ services:
         condition: service_healthy
         required: false
       persona:
+        condition: service_healthy
+        required: false
+      source-ingest:
         condition: service_healthy
         required: false
       operator-bff:
@@ -3075,6 +3101,17 @@ services:
       # Layer C instrument expression: off until the cutover task turns it on.
       PANTHEON_PAPER_EXPRESSION_LAYER: ${PANTHEON_PAPER_EXPRESSION_LAYER:-off}
       PAPER_PRODUCER_HEALTH_FILE: ${PAPER_PRODUCER_HEALTH_FILE:-/data/health/paper-signal-producer-health.json}
+      # Trader-confirmed Agora paper intents (AGORA-PAPER-INTENT-EXECUTION-20261127):
+      # drained from the BFF service boundary, executed in the trader's paper book
+      # through DecisionSignalProducer, fills read from the broker paper simulator.
+      PANTHEON_AGORA_PAPER_INTENT_CONSUMER: ${PANTHEON_AGORA_PAPER_INTENT_CONSUMER:-auto}
+      PANTHEON_AGORA_BFF_INTERNAL_URL: ${PANTHEON_AGORA_BFF_INTERNAL_URL:-http://operator-bff:8001}
+      AGORA_PAPER_EXECUTION_SERVICE_TOKEN: ${AGORA_PAPER_EXECUTION_SERVICE_TOKEN:-pantheon-local-agora-paper-execution-service-token}
+      # local: the public default above is accepted only here; the dev deploy sets
+      # hosted, where an unset/default/placeholder token keeps the lane not_configured.
+      AGORA_PAPER_EXECUTION_TOKEN_PROFILE: ${AGORA_PAPER_EXECUTION_TOKEN_PROFILE:-local}
+      AGORA_PAPER_EXECUTION_SERVICE_TENANTS: ${AGORA_PAPER_EXECUTION_SERVICE_TENANTS:-${PANTHEON_BFF_TENANT_ID:-pantheon-local}}
+      PANTHEON_BROKER_PAPER_URL: ${PANTHEON_BROKER_PAPER_URL:-http://broker:8102}
       PANTHEON_LIVE_BROKER_ENABLED: "false"
       PANTHEON_CANARY_EXECUTION_ENABLED: "false"
     volumes:
