@@ -130,7 +130,7 @@ def test_hosted_2026_11_25_fixture_fails_naming_every_broken_stage():
     assert report["verdict"] == "failed"
     assert report["failed_stages"] == list(dpd.STAGES)
     reasons = {s["stage"]: s["reason"] for s in report["stages"]}
-    assert reasons["template_search"] == "last_search_unavailable:mandate_universe_missing"
+    assert reasons["template_search"] == "last_search_attempted_nothing:mandate_universe_missing"
     assert reasons["templates_evaluated"] == "no_template_evaluated"
     assert reasons["governed_market_dataset"] == "no_governed_snapshot_recorded"
     assert reasons["gate_attempts"] == "gate_attempts_without_result"  # the one search attempt was unavailable
@@ -1018,6 +1018,78 @@ def test_hosted_20261127_empty_search_cannot_pass_search_or_gate(integrity_reaso
             outcome='failed', reason='template_search_unavailable:template_integrity_mismatch:171',
             reason_code='template_search_unavailable')
         assert stage(run(board), 'template_search')['reason'] == 'last_search_attempted_nothing'
+
+
+@pytest.mark.parametrize("earlier_attempt", [False, True])
+@pytest.mark.parametrize("code, owner_reason, expected_code", [
+    ("market_evaluation_over_memory", "market_evaluation_over_memory:346726400+257949696:402653184",
+     "market_evaluation_over_memory"),
+    ("market_evaluation_over_limit", "market_evaluation_over_limit:1001:1000", "market_evaluation_over_limit"),
+    ("dataset_unavailable", "dataset_unavailable:missing_snapshot", "dataset_unavailable"),
+    ("template_search_unavailable", "template_search_unavailable:owner_offline", "template_search_unavailable"),
+    (None, "market_evaluation_over_memory:346726400+257949696:402653184", "market_evaluation_over_memory"),
+    (None, None, "reason_not_recorded"),
+    (None, "search_completed", "search_completed"),
+])
+def test_zero_attempt_refusal_preserves_owner_reason_even_with_earlier_attempts(
+        earlier_attempt, code, owner_reason, expected_code):
+    board = good_board()
+    latest = copy.deepcopy(board["data"]["scaffolded"][0])
+    latest.update(latest_at="2026-11-28T23:13:00Z", templates_attempted=0,
+                  reason_code=code, reason=owner_reason, excluded_by_reason={})
+    board["data"]["scaffolded"] = (board["data"]["scaffolded"] if earlier_attempt else []) + [latest]
+    # Evaluate the 23:13Z hosted incident at its observation time; keep NOW unchanged.
+    now = NOW.replace(hour=23, minute=14)
+    search = dpd.stage_template_search(board, now)
+    gate = dpd.stage_gate_attempts(board, now)
+    assert search["status"] == "failed"
+    assert search["reason"] == "last_search_attempted_nothing:" + expected_code
+    assert search["values"]["templates_attempted"] == 0
+    assert search["values"]["excluded_by_reason"] == {}
+    assert search["values"]["owner_reason"] == owner_reason
+    assert search["values"]["reason_code"] == code
+    assert gate["values"]["working_results"] == int(earlier_attempt)
+    assert gate["status"] == ("passed" if earlier_attempt else "failed")
+
+
+@pytest.mark.parametrize("earlier_case, expected", [
+    ("working", "passed"), ("absent", "failed"), ("other_demand", "failed"),
+    ("outside_window", "failed"), ("zero_attempts", "failed"),
+    ("unavailable", "failed"), ("unfinished", "failed"), ("same_time", "failed"),
+    ("missing_demand", "failed"), ("window_boundary", "passed"),
+])
+def test_zero_attempt_completed_search_requires_earlier_working_result_for_same_demand(earlier_case, expected):
+    board = good_board()
+    earlier = board["data"]["scaffolded"][0]
+    latest = copy.deepcopy(earlier)
+    latest.update(latest_at="2026-11-28T11:00:00Z", templates_attempted=0,
+                  reason_code="search_completed", reason="search_completed")
+    if earlier_case == "other_demand":
+        earlier["demand_id"] = "rd-other"
+    elif earlier_case == "outside_window":
+        earlier["latest_at"] = dpd._iso(NOW - dpd.GATE_WINDOW - timedelta(seconds=1))
+    elif earlier_case == "window_boundary":
+        earlier["latest_at"] = dpd._iso(NOW - dpd.GATE_WINDOW)
+    elif earlier_case == "zero_attempts":
+        earlier["templates_attempted"] = 0
+    elif earlier_case == "unavailable":
+        earlier.update(reason_code="dataset_unavailable", reason="dataset_unavailable", outcome="failed")
+    elif earlier_case == "unfinished":
+        earlier.update(reason_code=None, reason=None, outcome="running")
+    elif earlier_case == "same_time":
+        earlier["latest_at"] = latest["latest_at"]
+    elif earlier_case == "missing_demand":
+        earlier["demand_id"] = latest["demand_id"] = None
+    board["data"]["scaffolded"] = ([] if earlier_case == "absent" else [earlier]) + [latest]
+    search = dpd.stage_template_search(board, NOW)
+    gate = dpd.stage_gate_attempts(board, NOW)
+    assert search["status"] == expected
+    if expected == "passed":
+        assert gate["status"] == "passed"
+        assert gate["values"]["working_results"] == 1
+        assert gate["values"]["by_reason"] == {"last_search_attempted_nothing": 1, "survivorship_limited": 1}
+    else:
+        assert search["reason"] == "last_search_attempted_nothing:search_completed"
 
 
 @pytest.mark.parametrize("extraction_ratio, expected", [(1.0, "passed"), (1.5, "passed"), (1.6, "failed")])
