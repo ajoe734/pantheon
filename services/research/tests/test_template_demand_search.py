@@ -580,7 +580,8 @@ def test_a_new_daily_snapshot_never_reevaluates_a_template_and_the_trial_count_r
     first = search.run(demand)['discovery']['template_search']
     assert len(first['attempts']) == 2
     counts = {fam: search.gate.get_family_total_trial_count(fam) for fam in {a['family_id'] for a in first['attempts'].values()}}
-    assert sum(counts.values()) == 2  # one trial per template
+    # With attested coverage the real gate evaluates both screen and entry-control variants.
+    assert sum(counts.values()) == 4  # two trials per unique template; no daily re-spend
     # the next trading day: another snapshot id (so another artifact id) over the same boundary
     context['dataset'] = {**context['dataset'], 'dataset_id': 'gmd-2026-10-31-' + '0' * 40,
                           'source_dataset_refs': ['daily_bars:gmd-2026-10-31-' + '0' * 40]}
