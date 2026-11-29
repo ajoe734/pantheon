@@ -1,0 +1,136 @@
+{
+  "task_id": "INTEGRATION-UNBLOCK-MGMT-GATE-FULL-PASS-HOSTED-ACCEPTANCE-20261114-PR-LOOKUP-FAILED-2D405FCA898E",
+  "owner": "Codex",
+  "reviewer": "Codex2",
+  "base_sha": "7055a8c4f4fd05d19c66bb5645e13a467eaaddc1",
+  "root_cause": {
+    "reason": "pr-lookup-failed",
+    "upstream_failure": "HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)",
+    "failed_operation": "gh pr view 7892 --json number,title,url,headRefName,headRefOid,baseRefName,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup,state,mergeCommit,mergedAt,commits,autoMergeRequest",
+    "mechanism": "fetch_pr_for_task propagated CommandFailure from a single upstream GraphQL 504. integrate_candidate published an unblock request; this did not invalidate the source task approval or modify its PR.",
+    "classification": "Development tooling / RC5 integration coordination instance; same transient-5xx mechanism already recorded by INTEGRATION-UNBLOCK-BFF-PM12-HOLDINGS-SERVING-BINDING-20261125-PR-LOOKUP-FAILED-7F274500240D. No new class or task opened.",
+    "request_sha256": "53167d9804cd27bfbbd06fb77a06eab573602b893f0b88d78206eb2ca6983f38"
+  },
+  "resolution": {
+    "code_change": "None. GitHub reads recovered; scripts/git/auto_integrator.py is unchanged.",
+    "delivery": "Only this repair task evidence is delivered on its own branch and PR. No push, rebase, closure or commit on the source branch.",
+    "source_pr_disposition": "PR #7892 is discoverable on its exact approved head. The integrator lookup and requiredness enrichment succeed, validate_pr returns no problem, and checks are pending only on Smoke acceptance. The lookup incident no longer strands the source PR; its merge remains with the scheduled canonical supervisor integrator after required checks.",
+    "owned_layer": "Task-scoped diagnosis and read-only recovery evidence.",
+    "not_changing": "Source acceptance artifacts, source PR commits, canonical approval, merge authority, supervisor runtime or product runtime.",
+    "composes_with": "Existing scheduled auto-integrator and source task MGMT-GATE-FULL-PASS-HOSTED-ACCEPTANCE-20261114 generation 5."
+  },
+  "live_recheck": {
+    "observed_at": "2026-11-29T13:28:31.867992+00:00",
+    "canonical_status": "review_approved",
+    "canonical_reviewer": "Codex2",
+    "canonical_binding_matches_live_head": true,
+    "pr": {
+      "number": 7892,
+      "url": "https://github.com/ajoe734/pantheon/pull/7892",
+      "state": "OPEN",
+      "headRefName": "task/MGMT-GATE-FULL-PASS-HOSTED-ACCEPTANCE-20261114",
+      "headRefOid": "b7ddba536bc2a26ee90c8d253d8c0155d2a59cfc",
+      "baseRefName": "dev",
+      "isDraft": false,
+      "mergeStateStatus": "BLOCKED",
+      "autoMergeRequest": null,
+      "mergeCommit": null,
+      "mergedAt": null
+    },
+    "checks": {
+      "state": "pending",
+      "total": 35,
+      "failing": [],
+      "pending": [
+        "Smoke acceptance"
+      ]
+    },
+    "validation_problem": null,
+    "commands": [
+      [
+        "gh",
+        "pr",
+        "list",
+        "--head",
+        "task/MGMT-GATE-FULL-PASS-HOSTED-ACCEPTANCE-20261114",
+        "--base",
+        "dev",
+        "--state",
+        "open",
+        "--json",
+        "number",
+        "--limit",
+        "10"
+      ],
+      [
+        "gh",
+        "pr",
+        "view",
+        "7892",
+        "--json",
+        "number,title,url,headRefName,headRefOid,baseRefName,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup,state,mergeCommit,mergedAt,commits,autoMergeRequest"
+      ],
+      [
+        "gh",
+        "api",
+        "graphql",
+        "-F",
+        "owner=ajoe734",
+        "-F",
+        "repo=pantheon",
+        "-F",
+        "number=7892",
+        "-f",
+        "query=\nquery($owner: String!, $repo: String!, $number: Int!) {\n  repository(owner: $owner, name: $repo) {\n    pullRequest(number: $number) {\n      statusCheckRollup {\n        contexts(first: 100) {\n          nodes {\n            __typename\n            ... on CheckRun {\n              name\n              isRequired(pullRequestNumber: $number)\n            }\n            ... on StatusContext {\n              context\n              isRequired(pullRequestNumber: $number)\n            }\n          }\n        }\n      }\n    }\n  }\n}\n"
+      ]
+    ]
+  },
+  "validation": [
+    {
+      "command": "Governed AI_NAME=Codex ai-status.sh show for this repair and the source task",
+      "exit_status": 0,
+      "result": "Repair in_progress; source review_approved with matching delivery_binding and review_binding head b7ddba536bc2a26ee90c8d253d8c0155d2a59cfc."
+    },
+    {
+      "command": "Read-only Python call to scripts.git.auto_integrator.fetch_pr_for_task, validate_pr and summarize_status_rollup; actual gh argv recorded in live_recheck.commands",
+      "exit_status": 0,
+      "result": "OPEN PR #7892, exact approved head, autoMergeRequest=null; 35 check entries, no failures, Smoke acceptance pending."
+    },
+    {
+      "command": "timeout 55s python3 -m unittest scripts/git/test_auto_integrator.py",
+      "exit_status": 0,
+      "result": "183 tests passed in 2.690 s."
+    }
+  ],
+  "unsuccessful_diagnostics": [
+    {
+      "command": "timeout 55s python3 scripts/git/auto_integrator.py --task-id MGMT-GATE-FULL-PASS-HOSTED-ACCEPTANCE-20261114 --json",
+      "exit_status": 2,
+      "result": "Worker cannot write central integration lock parent. Not an executed integration pass or a successful dry-run."
+    },
+    {
+      "command": "Same read-only dry-run with --no-lock --no-open-unblock",
+      "exit_status": 2,
+      "result": "Preflight rejects non-writable central git common dir. No source/canonical mutation performed; no integration success claimed."
+    }
+  ],
+  "runtime_budget": {
+    "recurring_jobs_added": 0,
+    "emitters_added": 0,
+    "persistent_runtime_writers_added": 0,
+    "hosted_daily_growth_bytes": 0,
+    "cleanup": "No hosted storage added. One bounded git-tracked evidence JSON; diagnostic /tmp files use worker workspace lifecycle."
+  },
+  "residual_findings": [
+    {
+      "finding": "A single transient GitHub 5xx lookup still publishes a repair request instead of waiting for the next scheduled pass.",
+      "owner": "Development tooling domain / existing RC5 package; same mechanism in prior PR-lookup evidence cited above.",
+      "disposition": "Coordinator must attach this instance and prior instance to the register. Register and persistent regression test file scripts/git/test_auto_integrator.py are outside this task artifact contract; no retry-policy change or one-off task opened."
+    },
+    {
+      "finding": "Source PR Smoke acceptance was still in progress at readback.",
+      "owner": "Source task owner and scheduled integrator",
+      "disposition": "Normal CI wait, not a declared dependency or repair blocker. No merge/done/hosted acceptance claim for either delivery."
+    }
+  ]
+}
