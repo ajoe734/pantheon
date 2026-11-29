@@ -1,0 +1,247 @@
+{
+  "task_id": "TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129",
+  "owner": "Codex",
+  "reviewer": "Codex2",
+  "hosted_acceptance": {
+    "status": "pending_coordinator_after_release",
+    "transport": "HttpPoolCyclePorts.reconcile_demands -> POST /api/research/persona-demands/reconcile",
+    "no_vm_or_ssh_used": true,
+    "expected_result": "For each reported open demand, on-demand reconcile records a failed Research run with the typed zero-attempt reason and no family trial. research-orchestrator-svc cgroup memory.peak must be below the deployed 1024 MiB limit.",
+    "no_new_probe": true,
+    "release_identity": "Not deployed or verified by this worker; coordinator must bind the exact served manifest after release."
+  },
+  "measurement": {
+    "post_load_rss_bytes": 241176576,
+    "post_load_peak_rss_bytes": 240291840,
+    "symbols": 60,
+    "days": 485,
+    "load_seconds": 5.618174777948298,
+    "evaluation_seconds": 836.5253127230098,
+    "peak_rss_bytes": 497668096,
+    "end_rss_bytes": 497668096,
+    "backend": "vectorbt_portfolio",
+    "ru_maxrss_peak_bytes": 496619520,
+    "peak_method": "Conservative maximum of getrusage(RUSAGE_SELF).ru_maxrss * 1024 and end-of-evaluation /proc/self/statm RSS. Baseline uses /proc/self/statm.",
+    "status": "completed",
+    "exit_code": 0,
+    "source_symbols": 1950,
+    "source_rows": 945750,
+    "python": "3.12.3",
+    "method": "Fresh local Research service module process (_load_service_module), _template_search_context -> _load_template_search_governed_dataset -> build_market_boundary + dataset_for over scratch daily_bars. Then compile_template(KMID), GovernedVectorbtInputAdapter.prepare and one VectorbtBackend.run with real backend and Taiwan fill costs. No screen algorithm, sampling, truncation or safety rule changed. This measures one numerical backtest; full gate IS/OOS/WF/control and evidence assembly are not measured.",
+    "data": "Cost measurement only: recorded 2330 OHLCV last 485 sessions (2024-10-30..2026-10-30, 730 calendar days) copied under 1950 synthetic TW codes with price scales. The real governed loader chooses its 60-symbol cap (29100 rows). Only the scratch market sets both coverage flags true. Not hosted results, source coverage evidence, admission or investment evidence.",
+    "limitations": "Local fresh process does not reproduce all resident caches of the hosted service. The cap projects the measured RSS increment onto the larger coordinator-reported hosted baseline before adding the existing guard increment. Cgroup memory.peak including cache/kernel/children remains a coordinator acceptance check after deploy.",
+    "script_sha256": "cdcc20aef2ad6fb0e8fa9dfa6905779ff8e331446816ee5ddb38f6e46136f551",
+    "source_fixture_sha256": "5e06f3b9ebacea8e0a7852bee281401b7b56d987bf7ea89625a00c6bbc05d9a9"
+  },
+  "validation": [
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/research/tests/test_template_demand_search.py scripts/test_compose_memory_limits.py -q --tb=short",
+      "exit_code": 0,
+      "result": "57 passed in 58.63s (49 search + 8 memory contracts)"
+    },
+    {
+      "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_screen_survivorship_gate_integration.py services/registry/test_candidate_pool.py -q --tb=short",
+      "exit_code": 0,
+      "result": "48 passed in 219.32s"
+    },
+    {
+      "command": "PANTHEON_VECTORBT_BACKEND=real timeout 3600 /tmp/template-refusals-venv/bin/python /tmp/template-refusals-measure.py evaluate",
+      "exit_code": 0,
+      "result": "One real numerical backtest over 60 x 485 completed in 836.53s; values and method under measurement. This scratch script is intentionally not committed."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Repository provision verified from a foreign cwd with no PYTHONPATH; both final pytest batches used .venv-pantheon. Installed numpy 2.4.6, pandas 3.0.6, pyarrow 26.0.1, vectorbt 1.1.1 match the isolated measurement pins."
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit_code": 0,
+      "result": "No whitespace errors before final evidence commit."
+    },
+    {
+      "command": "timeout 100 .venv-pantheon/bin/python3 -m pytest services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease -q --tb=short",
+      "exit_code": 0,
+      "result": "1 passed, 1 warning in 39.56s; unchanged test, isolated SQLite lease reproduction, no PostgreSQL or hosted acceptance claim"
+    },
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/research/tests/test_template_demand_search.py scripts/test_compose_memory_limits.py -q --tb=short",
+      "exit_code": 0,
+      "result": "57 passed, 327 warnings in 55.89s after dev ae9c13503 composition"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest acceptance/test_discovery_pipeline_day.py -q --tb=short",
+      "exit_code": 0,
+      "result": "81 passed, 2 warnings in 19.83s; existing separately owned probe composed unchanged from dev"
+    },
+    {
+      "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_screen_survivorship_gate_integration.py services/registry/test_candidate_pool.py -q --tb=short",
+      "exit_code": 0,
+      "result": "48 passed, 390 warnings in 217.76s after dev ae9c13503 composition"
+    }
+  ],
+  "residual_findings": [
+    {
+      "finding": "Search does not consume source-owner attested pool market yet",
+      "owner": "boundary/discovery coordinators, conversations 5724fc3b and 2dc972b7",
+      "disposition": "separate follow-up; fail closed here"
+    },
+    {
+      "finding": "Screen replay is nonincremental; 60x485 exceeds the unchanged 5200 symbol-day guard",
+      "owner": "boundary/discovery coordinators",
+      "disposition": "separate replay follow-up; guard remains"
+    },
+    {
+      "finding": "Pool-cycle admit_trial refusals are not written onto the research demand",
+      "owner": "boundary coordinator 5724fc3b; operator disposition pending",
+      "disposition": "Already registered by the coordinator in current dev (#8059), no task yet; retained unchanged during register conflict resolution and not repaired in this search task."
+    },
+    {
+      "finding": "Consultation real-time lease test assumes at least 34 renewals within 35 seconds and observed 33 on CI despite successful fencing and completion. Unchanged isolated rerun passed.",
+      "owner": "RC1 required-check timing class / persona-loop owner (77b586b6); original source MEETING-WORKFLOW-TIMEOUT-AND-MEMORY-20261122",
+      "disposition": "Attached to existing required-check-under-CI-load class in problem-register.md; no unrelated test weakening or runtime repair in this search task."
+    }
+  ],
+  "implementation": {
+    "coverage_rule": "candidate_pool.market_survivorship_attested uses missing_survivorship_attestations as the sole literal-True rule; pool snapshot uses the same predicate. Gate and backtest adapter untouched.",
+    "run_failure": "Search prefixes zero-attempt memory/cost refusals with template_search_unavailable. Existing main._execute_template_search already raises _RetrainFailure for this prefix, so main.py needs no code change. Partial searches retain bare resource reasons and remain completed, covered through the actual executor.",
+    "no_probe_change": true
+  },
+  "incomplete_attempts_not_passed": [
+    {
+      "batch": "initial 300-second search suite",
+      "exit_code": 124,
+      "disposition": "Rerun in a bounded 2700-second batch; timeout is not a passed suite."
+    },
+    {
+      "batch": "full gate memory measurement",
+      "exit_code": 143,
+      "disposition": "Stopped because full gate repeats numerical evaluations. Replaced by the requested single 60x485 real numerical backtest; interrupted measurement is not a passed result."
+    },
+    {
+      "batch": "first single-backend measurement invocation",
+      "exit_code": 1,
+      "disposition": "Backend required explicit PANTHEON_VECTORBT_BACKEND=real; rerun with the real backend enabled."
+    },
+    {
+      "batch": "initial full 2700-second search suite",
+      "exit_code": 143,
+      "disposition": "Stopped after observing the attested full-history gate counter 4. The subsequent full-history shards were also stopped after discovering the existing CI per-file bound. Neither is counted as passed; the final recorded short-history lifecycle fixtures preserve the original exact two-trial assertion and the complete 57-test file batch passed."
+    },
+    {
+      "batch": "two full-history lifecycle shards (3 cases and 2 cases)",
+      "exit_code": 143,
+      "disposition": "Both stopped and collected after discovering the existing 300-second CI per-file limit. Neither is counted as passed. All 49 search cases rerun successfully in the final 57-test batch using recorded short-history lifecycle fixtures."
+    },
+    {
+      "batch": "first short-history full search suite",
+      "exit_code": 1,
+      "disposition": "48 passed, retention ratio failed with the smaller refusal body. Preserved the original quarter-size threshold and added a real compiled artifact to the retention fixture using an explicit passing gate double; final 57-test batch passed."
+    }
+  ],
+  "limit": {
+    "service": "research-orchestrator-svc",
+    "limit_mib": 1024,
+    "old_limit_mib": 384,
+    "added_mib": 640,
+    "guard_increment_bytes": 257949696,
+    "hosted_post_load_rss_bytes": 346726400,
+    "projected_hosted_peak_bytes": 603217920,
+    "required_cap_bytes": 956852907,
+    "formula": "Round up to 256 MiB: max(1.5 * measured peak, (max(measured peak, hosted baseline + measured peak - measured post-load baseline) + existing 246 MiB guard increment) / 0.9).",
+    "hosted_available_mib": 14781,
+    "hosted_headroom_source": "Task brief: about 15.5 GB available on 32 GB hosted dev, 2026-11-29 00:54Z; conservatively converted as decimal GB (14781 MiB). This worker did not access hosted."
+  },
+  "runtime_budget": {
+    "new_job": false,
+    "new_runtime_writer": false,
+    "new_runtime_file": false,
+    "cadence": "Unchanged persona daily cycle or on-demand reconcile. No new polling or schedule.",
+    "count_size_growth_cap_cleanup": "One reason string replaces the current search reason per run, not one exclusion per template. The new dataset reason has at most the two fixed flag names; no new retained record or object and no accumulating list. Existing run/demand writers, cadence, retention and cleanup are unchanged (demand TTL 30 days, closed attempt compaction 60 days after expiry).",
+    "memory_added_mib": 640,
+    "hosted_available_mib_conservative": 14781,
+    "reason_bytes_utf8": 88,
+    "hosted_personas": 3,
+    "reported_open_demands": 2,
+    "search_reason_count_per_current_receipt": 1,
+    "reason_growth_per_day": "Zero accumulated reasons in the current demand receipt: one value is replaced each search. Existing per-run Research records retain their existing cadence/count/retention; this task adds no per-template refusal entries or runtime writer."
+  },
+  "changed_test_assertions": [
+    {
+      "change": "setup_search supplies a test-only attested 120-session snapshot from the unchanged recorded bars; the integrity worker uses the full attested view.",
+      "why": "Lifecycle/receipt tests originally reached the real gate only to be refused for coverage. Their real gate path now explicitly refuses insufficient_history, preserving the original one compiled-template trial, deduplication and persistence checks within the existing CI 300-second per-file limit. Full recorded-bar compiler/input tests, 60x485 hosted-shaped refusal tests, numerical integration and the measured 60x485 backend evaluation are retained. Production never truncates the boundary or fabricates coverage."
+    },
+    {
+      "change": "The real persona reconcile and empty-authority worker tests now require failed runs, the exact dataset reason, zero attempts and no trial/backtest file, replacing completed runs with one gate refusal.",
+      "why": "This is the required new behavior: dataset-wide refusal precedes any template or trial. Original recorded market bars and owner HTTP shapes remain unchanged."
+    },
+    {
+      "change": "Zero-attempt memory/cost expectations gain template_search_unavailable; partial-run reasons remain unchanged. The old 384 MiB memory boundary is pinned explicitly instead of using the newly resized default.",
+      "why": "Verify required failed-vs-completed semantics while preserving the historic 90-percent threshold boundary, unreadable cgroup/RSS and configured-fallback checks."
+    },
+    {
+      "change": "Daily snapshot deduplication retains its original exact two-trial total for two templates, adds the real gate insufficient_history status and verifies no daily re-spend. Hosted checksum lifecycle cases add the same real gate status and exact one-trial assertion.",
+      "why": "The 120-session test authority exercises a legitimate gate refusal before numerical screen/control trials. The intermediate full-history fixture observed four screen/control trials, but it made lifecycle tests exceed the existing CI per-file bound and is not the final fixture. No gate or trial rule changes."
+    },
+    {
+      "change": "The retention case uses an explicit passing gate double to retain the real compiled artifact and validates that artifact before expiry. Existing expired/status/trial/body-removal checks and the original size < full/4 assertion are unchanged.",
+      "why": "A short-history refusal has a smaller gate body and exposes the old artifact-removal assertion as vacuous (no artifact was present). The final fixture exercises both artifact and gate compaction, rather than weakening the quarter-size threshold. No numerical admission, approval or pool membership is claimed by this unit-test gate double."
+    }
+  ],
+  "reported_hosted_incident": {
+    "source": "Coordinator facts in task-scoped brief, not independently probed by this worker",
+    "tenant_id": "tenant-dev",
+    "demands": [
+      {
+        "demand_id": "rd-796e24e24bf2055d3c42",
+        "persona_id": "persona-6507750312870d03a241"
+      },
+      {
+        "demand_id": "rd-975bb89106f1c696a680",
+        "persona_id": "persona-ee7112a829d38b9135ac"
+      }
+    ],
+    "runs_at_384m": [
+      "rrun-20261128-034",
+      "rrun-20261128-035"
+    ],
+    "rss_bytes": [
+      339406848,
+      346726400
+    ],
+    "runs_at_temporary_1g": [
+      "rrun-20261129-036",
+      "rrun-20261129-037"
+    ],
+    "cost_reason": "market_evaluation_over_limit:60x485:5200",
+    "templates_attempted": 0,
+    "original_run_status": "completed",
+    "cgroup_peak_without_evaluation_bytes": 522199040,
+    "original_limit_restored": true
+  },
+  "hosted_shape_test_scope": "The local normal demand-store schema retains the two exact recorded tenant/persona/demand identities. Refusal fixtures reproduce 60 symbols x 485 sessions using recorded OHLCV copied under synthetic codes; no backtest is run on those fixtures and they claim no source attestation. Whole-market cost measurement is recorded separately.",
+  "source_validation": {
+    "status": "passed",
+    "unique_tests": 105,
+    "independent_review": "pending Codex2 on new head; prior-head approval does not carry",
+    "recorded_at": "2026-11-29T02:13:09.322731+00:00"
+  },
+  "source_acceptance": {
+    "1_shared_preflight": "Shared literal-True rule in candidate_pool.py; dataset refusal before memory/cost, compile, trial and registration; no gate or adapter change. Covered by hosted-shaped refusal and pool parity tests.",
+    "2_run_status": "Real Research worker records failed with rejection.detail for both reported RSS values, 60x485 cost refusal and unattested market on both exact demand/persona identities; partial runs remain completed with their existing bare reason.",
+    "3_memory": "Measured fresh service loader + real numerical evaluation, projected RSS offset, unchanged 246 MiB guard and 90% threshold; compose/fallback 1024 MiB, 8 contracts passed. Full gate multi-window/control and hosted cgroup peaks are not claimed by this single numerical measurement.",
+    "4_budget": "No new runtime writer/job/file; one current reason per search receipt, unchanged cadence and retention; +640 MiB ceiling vs conservative 14781 MiB reported hosted headroom.",
+    "5_hosted": "Pending coordinator after release, as assigned in the brief; no hosted or SSH access by worker.",
+    "6_tests": "All final 105 tests passed; original exact deduplication trial total and quarter-size compaction assertion retained; changed status assertions and test-authority history documented under changed_test_assertions."
+  },
+  "ci_return": {
+    "failed_head": "3519e271041cce76b9e52b82f42dd37d44b4fe21",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46212759957",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/46212759957/job/141190677023",
+    "failure": "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease: 33 obtain-phase renewals versus >=34 required; completed outcome and no rival claim assertions passed before failure. Consultation batch: 326 passed, 1 failed.",
+    "disposition": "Outside search scope: no Consultation code or test changes. Existing loop waits lease_seconds/3 between renewals plus scheduling and write time; fixed renewal count depends on runner timing. Unchanged isolated test passed; new-head CI must still pass.",
+    "base_refresh": "Merged dev ae9c1350338e3175873d3e0b15b13823cea34154, including the separately owned discovery probe; no edits to that probe.",
+    "local_revalidation": "105 task-scoped tests + 81 composed discovery-probe tests + 1 unchanged Consultation test passed; all bounded batches collected with exit code 0.",
+    "new_head_ci": "Pending new-head GitHub checks; the failed prior-head check is not counted as passed."
+  }
+}
