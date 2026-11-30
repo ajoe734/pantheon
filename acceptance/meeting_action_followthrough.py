@@ -252,6 +252,14 @@ def _human_observed(t, fails, unavailable, fetch):
         if request.get("action") != "request_input":
             continue
         req = request.get("input_request") or {}
+        # A recovery is neither a human response nor a review. Use its effective
+        # recipient only for the same original request; retain the old event.
+        recovery = next((e for e in events[i + 1:] if e.get("action") in
+                         {"request_input", "recover_input_recipient"}), {})
+        if recovery.get("action") == "recover_input_recipient":
+            if (recovery.get("recipient_recovery") or {}).get("resolution") == "retry_persona":
+                continue
+            req = recovery.get("input_request") or {}
         human = req.get("human_actor_id")
         if not human or not req.get("reason"):
             fails.append(f"human_request_unbound:{t['ticket_id']}")
@@ -263,14 +271,47 @@ def _human_observed(t, fails, unavailable, fetch):
             if event.get("action") != "provide_input":
                 continue
             supplied = event.get("human_input") or {}
-            if event.get("transitioned_by") != human or supplied.get("provided_by") != human:
+            provider = event.get("transitioned_by")
+            if (not provider or supplied.get("provided_by") != provider
+                    or (human != "operator" and provider != human)
+                    or provider in {"consultation-svc", "persona-pool-cycle", t.get("owner")}):
                 fails.append(f"human_input_actor_mismatch:{t['ticket_id']}")
                 continue
-            _evidence(t, supplied.get("evidence_refs"), human, fails, unavailable, fetch)
+            _evidence(t, supplied.get("evidence_refs"), provider, fails, unavailable, fetch)
             if any(e.get("action") == "submit" and e.get("accountable_owner") == t.get("owner")
                    for e in events[j + 1:]):
                 return True
     return False
+
+
+def check_pending_recipient(t, fetch, fails, unavailable):
+    """Prove the original waiting ticket is actionable in the authenticated inbox.
+
+    This observation never counts as a real response, submission or acceptance.
+    Named-human history remains valid; the writer controls who may assign it.
+    """
+    if t.get("action_state") != "waiting_for_input":
+        return None
+    aid = t["ticket_id"]
+    request = t.get("input_request") or {}
+    recipient = request.get("human_actor_id")
+    proof = {"ticket_id": aid, "recipient": recipient, "revision": t.get("revision"), "status": "unverified"}
+    if (not recipient or recipient != t.get("required_actor") or not request.get("reason")
+            or recipient in {"consultation-svc", "persona-pool-cycle", t.get("owner")}):
+        fails.append(f"human_recipient_unreachable:{aid}")
+        return proof
+    item, err = read(fetch, "/bff/management/human-inbox/" + quote("meeting_action:" + aid, safe=""))
+    if err:
+        unavailable.append(f"BFF:human_recipient:{aid}:{err}")
+        return proof
+    if (item.get("ticket_id") != aid or item.get("required_actor") != recipient
+            or item.get("revision") != t.get("revision") or item.get("owner") != t.get("owner")
+            or item.get("status") != "waiting_for_input" or item.get("response_action") != "provide_input"
+            or item.get("can_respond") is not True or item.get("input_request") != request):
+        fails.append(f"human_inbox_recipient_unbound:{aid}")
+        return proof
+    proof["status"] = "awaiting_real_human_input"
+    return proof
 
 
 def _cycles(fetch, packet_ids, tickets, scope, fails, unavailable):
@@ -528,7 +569,9 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     break
                 previous_event = active[max(active)]
                 action = event.get("action")
-                expected_state = "waiting_for_input" if action == "request_input" else "in_progress"
+                recovery = event.get("recipient_recovery") or {}
+                expected_state = "waiting_for_input" if (action == "request_input" or
+                    (action == "recover_input_recipient" and recovery.get("resolution") == "operator_input")) else "in_progress"
                 previous_state = previous_event.get("to_action_state", "returned")
                 request = event.get("input_request") or {}
                 human = event.get("human_input") or {}
@@ -538,12 +581,25 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     human_refs = human.get("evidence_refs")
                     valid_actor = (previous_state == "waiting_for_input"
                         and bool(request.get("human_actor_id"))
-                        and event.get("transitioned_by") == request["human_actor_id"] == human.get("provided_by")
+                        and event.get("transitioned_by") == human.get("provided_by")
+                        and (request["human_actor_id"] == "operator"
+                             or event.get("transitioned_by") == request["human_actor_id"])
+                        and event.get("transitioned_by") not in {owner, "persona-pool-cycle", "consultation-svc"}
                         and isinstance(human_refs, list) and 1 <= len(human_refs) <= 8
                         and len(_rows(human_refs)) == len(human_refs)
                         and all(r.get("tenant_id") == scope[0] and r.get("artifact_id") and r.get("checksum")
                                 and r.get("kind") in {"research_note", "research_artifact"} for r in human_refs))
-                if (action not in {"start", "request_input", "provide_input"}
+                if action == "recover_input_recipient":
+                    former = (previous_event.get("input_request") or {}).get("human_actor_id")
+                    valid_actor = (previous_state == "waiting_for_input"
+                        and former in {owner, "persona-pool-cycle", "consultation-svc"}
+                        and recovery.get("from_actor") == former and bool(recovery.get("reason"))
+                        and recovery.get("resolution") in {"retry_persona", "operator_input"}
+                        and event.get("transitioned_by") not in {None, "", owner, "persona-pool-cycle", "consultation-svc"}
+                        and recovery.get("to_actor") == (owner if expected_state == "in_progress" else "operator")
+                        and (expected_state == "in_progress" or
+                             (request.get("human_actor_id") == "operator" and bool(request.get("reason")))))
+                if (action not in {"start", "request_input", "provide_input", "recover_input_recipient"}
                         or type(event.get("revision")) is not int or event["revision"] != max(active) + 1
                         or event.get("accountable_owner") != owner or not valid_actor
                         or not _time(event.get("transitioned_at")) or not _time(previous_event.get("transitioned_at"))
@@ -799,6 +855,8 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
                 pending.append(f"independent_acceptance:{aid}")
     report["m1_valid"] = not fails and not unavailable and m1.get("status") == "closed"
     human = [_human_observed(t, fails, unavailable, fetch) for t in tickets]
+    recipient_proofs = [check_pending_recipient(t, fetch, fails, unavailable) for t in tickets]
+    report["human_recipients"] = [p for p in recipient_proofs if p]
     if not any(human):
         pending.append("human_assignment_submission_or_request_input_resume_same_ticket")
     packet_ids = packet_ids or []

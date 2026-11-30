@@ -694,3 +694,63 @@ def test_resumed_return_never_accepts_gaps_replay_stale_or_foreign_work(change, 
     change(d)
     r = run(d, M2)
     assert not r["passed"] and any(s.startswith(expected) for s in r["failed"]), r
+
+
+def pending_ticket(recipient="operator"):
+    d = hosted()["operator"]
+    t = d[TP]
+    t.update(action_state="waiting_for_input", revision=1, required_actor=recipient,
+             input_request={"human_actor_id": recipient, "reason": "Supply licensed observations"})
+    item = {"ticket_id": TID, "owner": t["owner"], "required_actor": recipient,
+            "revision": 1, "status": "waiting_for_input", "response_action": "provide_input", "can_respond": True,
+            "input_request": copy.deepcopy(t["input_request"])}
+    path = "/bff/management/human-inbox/meeting_action%3A" + TID
+    d[path] = item
+    return d, path
+
+
+def test_reachable_operator_request_is_pending_and_never_a_response_or_acceptance():
+    docs, _ = pending_ticket()
+    result = run(docs)
+    assert result["verdict"] == "pending", result
+    assert result["human_recipients"] == [{"ticket_id": TID, "recipient": "operator", "revision": 1,
+                                           "status": "awaiting_real_human_input"}]
+    assert not result["tickets"][0]["submitted"] and not result["tickets"][0]["accepted"]
+    assert "human_assignment_submission_or_request_input_resume_same_ticket" in result["pending_observations"]
+
+
+@pytest.mark.parametrize("recipient", ["consultation-svc", "persona-pool-cycle", SCOPE[2][5:]])
+def test_service_or_persona_human_recipient_is_a_violation_even_if_inbox_says_can_respond(recipient):
+    docs, _ = pending_ticket(recipient)
+    result = run(docs)
+    assert result["verdict"] == "violation" and f"human_recipient_unreachable:{TID}" in result["failed"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda i: i.update(ticket_id="another-ticket"), lambda i: i.update(required_actor="consultation-svc"),
+    lambda i: i.update(revision=0), lambda i: i.update(can_respond=False),
+    lambda i: i.update(input_request={"human_actor_id": "operator", "reason": "different"}),
+])
+def test_inbox_proof_must_bind_same_original_recipient_and_revision(change):
+    docs, path = pending_ticket()
+    change(docs[path])
+    result = run(docs)
+    assert f"human_inbox_recipient_unbound:{TID}" in result["failed"]
+
+
+def test_recovered_operator_input_counts_actual_provider_not_inbox_alias():
+    docs = submission_review_chain()
+    t = docs[TP]
+    index = next(i for i, e in enumerate(t["lifecycle_history"]) if e.get("action") == "request_input")
+    request = t["lifecycle_history"][index]
+    original = copy.deepcopy(request)
+    original["input_request"]["human_actor_id"] = "consultation-svc"
+    recovery = {"action": "recover_input_recipient", "input_request": {**request["input_request"],
+        "human_actor_id": "operator"}, "recipient_recovery": {"resolution": "operator_input"}}
+    t["lifecycle_history"].insert(index + 1, recovery)
+    t["lifecycle_history"][index] = original
+    fails, unavailable = [], []
+    assert maf._human_observed(t, fails, unavailable, fetch(docs))
+    assert not fails and not unavailable
+    recovery["recipient_recovery"]["resolution"] = "retry_persona"
+    assert not maf._human_observed(t, [], [], fetch(docs))

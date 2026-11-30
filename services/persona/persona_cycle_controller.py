@@ -1491,12 +1491,12 @@ class CycleOwners:
             source_unavail = ticket.get("source_unavailable")
             if source_unavail and source_unavail not in _REPLACEABLE_ORIGIN_REASONS:
                 raise ValueError("approved_source_unavailable:" + source_unavail)
-            missing, human = params.get("missing_requirement"), params.get("human_actor_id")
+            missing = params.get("missing_requirement")
             if not isinstance(missing, str) or not missing.strip() or len(missing) > 2000:
                 raise ValueError("specific_missing_requirement_required")
-            if not isinstance(human, str) or not human.strip() or len(human) > 256:
-                raise ValueError("required_human_identity_missing")
-            plan["command"].update(reason=missing, human_actor_id=human)
+            # Same tenant operator inbox as direct Consultation human work.
+            # Model text identifies the missing evidence, never its recipient.
+            plan["command"].update(reason=missing, human_actor_id="operator")
         else:
             if ticket.get("required_data"):
                 plan["required_data"] = list(ticket["required_data"])
@@ -1583,7 +1583,8 @@ class CycleOwners:
             if command["action"] == "submit" and ticket.get("action_state") in {"submitted", "accepted", "returned"}:
                 state_matches = any(r.get("artifact_id") == note["note_id"] for r in ticket.get("evidence_refs", []))
             if command["action"] == "request_input" and ticket.get("input_request"):
-                state_matches = ticket["input_request"].get("reason") == command["reason"]
+                state_matches = (ticket["input_request"].get("reason") == command["reason"]
+                                 and ticket["input_request"].get("human_actor_id") == command["human_actor_id"])
             if ticket.get("ticket_id") != plan["ticket_id"] or ticket.get("tenant_id") != persona["tenant_id"] \
                     or ticket.get("owner") != persona["persona_id"] or not state_matches:
                 raise ValueError("ticket_receipt_mismatch")

@@ -1,0 +1,143 @@
+{
+  "task_id": "MEETING-ACTION-HUMAN-RECIPIENT-RECOVERY-20261130",
+  "root_cause_class": "RC2 WP2.3 meeting action follow-through",
+  "owner": "Codex",
+  "independent_reviewer": "Claude2",
+  "review_decision": "Pending independent canonical exact-head review; this manifest is owner evidence, not an approval.",
+  "base_commit": "151fde23178074ea9dece8cae8c964a48c2b2abc",
+  "composition": [
+    "#8079 source reader",
+    "#8084 return feedback",
+    "#8092 retrieval query attribution",
+    "#8090 pulse snapshot freshness (normal dev merge; no task-owned edits)",
+    "#8093 coordinator incident register (documentation-only advance after suites)"
+  ],
+  "behavior": [
+    "Persona chooses tenant operator inbox from controller convention, ignoring model recipients",
+    "Research normal caller boundary rejects unverified named recipients and internal identities",
+    "Authenticated human operator retains named delegation authority; sentinel input requires real human operator",
+    "Explicit bounded CAS recovery of same legacy waiting ticket, preserving original request event and review feedback",
+    "Retry-persona or concrete operator-input resolution; neither fabricates evidence or review",
+    "Read-only probe joins original waiting recipient/revision to authenticated inbox and real provider evidence",
+    "Retry-persona clears current input_request on persistence, recovery snapshot, detail and list while preserving the original request event; no stale reason in current Persona next step"
+  ],
+  "original_ticket": {
+    "ticket_id": "rt-action-16f4b51de06f6629684a6ab4402dbc5a",
+    "tenant_id": "tenant-dev",
+    "owner": "persona-ee7112a829d38b9135ac",
+    "meeting_id": "mtg-34ee6bcfe9cf8d22",
+    "observed_revision": 1,
+    "observed_required_actor": "consultation-svc",
+    "receipt_observed_at": "2026-11-30T10:15:21.007967+00:00",
+    "receipt_file": "docs/deployment/evidence/MEETING-ACTION-HUMAN-RECIPIENT-RECOVERY-20261130/hosted-before.redacted.json",
+    "receipt_sha256": "e011a21c7491226457d842524a3b983fa2e2be30dc4c5da0835a375ca3cb09c7",
+    "new_hosted_write_performed": false,
+    "post_deploy_recovery": "Pending coordinator source verification and once-only authorized command in README.md"
+  },
+  "verification": {
+    "local_terminal_suites_passed": 604,
+    "local_skipped": 0,
+    "owner_http_postgresql": {
+      "passed": 283,
+      "exit_code": 0
+    },
+    "persona_actions_and_shared_probe": {
+      "passed": 217,
+      "exit_code": 0
+    },
+    "persona_cycle_and_openclaw_runtime": {
+      "passed": 104,
+      "exit_code": 0
+    },
+    "post_rebase_composition": {
+      "passed": 138,
+      "exit_code": 0,
+      "skipped": 0,
+      "base": "b59160d0b"
+    },
+    "receipt_feedback_regressions": {
+      "passed": 10,
+      "exit_code": 0
+    },
+    "real_inbox_probe_join": {
+      "passed": 2,
+      "exit_code": 0
+    },
+    "recovery_capacity_budget": {
+      "passed": 20,
+      "exit_code": 0
+    },
+    "expanded_single_batch": {
+      "exit_code": 124,
+      "counted_as_pass": false,
+      "disposition": "Replaced by the three terminal suite batches above"
+    },
+    "commands_and_output": "validation.txt",
+    "guards": "git diff --check and repository commit trailer verification exit 0",
+    "test_cleanup": "Disposable task PostgreSQL stopped/removed after all terminal outputs; exit 0",
+    "retry_current_request_correction": {
+      "prior_head_rejected": "f4cf0edc29a9c03c6d10acbeafb9c88b9810b92b",
+      "baseline_regression": {
+        "failed": 2,
+        "passed": 2,
+        "exit_code": 1
+      },
+      "focused_recovery_capacity_and_bff": {
+        "passed": 6,
+        "exit_code": 0,
+        "skipped": 0
+      },
+      "coordinator_external_regression": {
+        "passed": 1,
+        "exit_code": 0,
+        "skipped": 0
+      },
+      "full_owner_consultation_bff_http_postgresql": {
+        "passed": 284,
+        "exit_code": 0,
+        "skipped": 0
+      },
+      "shared_read_only_probe": {
+        "passed": 122,
+        "exit_code": 0,
+        "skipped": 0
+      },
+      "checks": [
+        "Six concurrent exact recovery calls create one revision/event",
+        "Current persisted request and public Research/BFF detail/list input_request are null",
+        "Revision-1 request history unchanged; recovery attributed to actual operator",
+        "Exact replay before and after Persona submission never restores obsolete request",
+        "Human Inbox empty for recovered original; operator_input and genuine response path still pass"
+      ],
+      "scope": "Source/local proof only; public current fields drive Persona next step. Hosted action card recovery remains coordinator acceptance."
+    },
+    "initial_source_suite_head": "f4cf0edc29a9c03c6d10acbeafb9c88b9810b92b"
+  },
+  "runtime_budget": "runtime-budget.json",
+  "writer_registration": "Existing research.research_tickets entry in docs/operations/storage-manifest.json",
+  "hosted_acceptance_owner": "MEETING-HOSTED-ACCEPTANCE-20261115",
+  "delivery": {
+    "merge_commit": null,
+    "deployed": false,
+    "accepted": false,
+    "note": "Source PR/head bound by governed handoff; only canonical integrator may merge after Claude2 exact-head approval."
+  },
+  "residual_findings": [
+    {
+      "finding": "RW-01 whole-table retention/WAL/MVCC maintenance remains unbounded",
+      "disposition": "Existing RC3 WP3.1, preserve open obligations; unchanged by recovery"
+    },
+    {
+      "finding": "Original W48 ticket awaits post-deploy verified recovery and natural response/review/result-use proof",
+      "disposition": "RC2 WP2.3; coordinator and MEETING-HOSTED-ACCEPTANCE-20261115"
+    },
+    {
+      "finding": "Owner has no authoritative cross-user reachability directory",
+      "disposition": "Named delegation stays with authenticated human operator authority; models/services limited to tenant inbox"
+    },
+    {
+      "finding": "Git automatic housekeeping in shared worktree attempts to pack/prune read-only shared refs and reflogs; fetch/commit succeeded but housekeeping reports errors",
+      "disposition": "Development-tooling coordinator to classify; no repair in product scope. Subsequent delivery commands disable automatic housekeeping per invocation only (gc.auto=0, maintenance.auto=false), no repository configuration change."
+    }
+  ]
+}
