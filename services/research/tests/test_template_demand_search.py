@@ -82,6 +82,181 @@ def attested_view(*, history_days=None):
     return ds
 
 
+def _owner_window(sessions, *, flag=True, digest='evidence-one'):
+    block = {'attested': flag, 'reasons': [] if flag else ['historical status not collected'],
+             'gaps': [] if flag else [{'session': sessions[0], 'reason': 'pre-intake no-close rows missing'}]}
+    return {'schema_version': 'survivorship_attestation.v1', 'store': 'daily_bars',
+            'includes_delisted': flag, 'includes_suspended': flag, 'evidence_digest': digest,
+            'window': {'first': sessions[0], 'last': sessions[-1], 'sessions': len(sessions)},
+            'delisted': copy.deepcopy(block), 'suspended': copy.deepcopy(block)}
+
+
+@pytest.mark.parametrize('flag', [True, False, 1, 'true'])
+def test_source_owner_attests_exact_screened_sessions(tmp_path, monkeypatch, flag):
+    import services.research.template_demand_search as module
+    dataset = governed_view()
+    days = sorted({r['date'] for r in dataset['records']})[:3]
+    dataset['records'] = [r for r in dataset['records'] if r['date'] in days]
+    # A row excluded from the screen cannot enlarge its attestation window.
+    dataset['records'].append({**dataset['records'][0], 'date': '2099-01-01', 'available_time': None})
+    calls = []
+    owner = _owner_window(days, flag=flag)
+    def attest(root, sessions):
+        calls.append((root, sessions))
+        return owner
+    monkeypatch.setattr(module, 'attest_daily_bars_window', attest)
+    market = market_from_dataset(dataset, root=tmp_path)
+    assert calls == [(tmp_path, days)]
+    assert market['trading_sessions'] == days
+    assert market['includes_delisted'] is (flag is True)
+    assert market['includes_suspended'] is (flag is True)
+    assert market['survivorship_attestation']['delisted'] == owner['delisted']
+    assert market['survivorship_read']['elapsed_seconds'] >= 0
+
+
+@pytest.mark.parametrize('changed', ['first', 'last', 'sessions'])
+def test_source_owner_true_for_different_window_fails_closed(monkeypatch, changed):
+    import services.research.template_demand_search as module
+    def attest(root, sessions):
+        result = _owner_window(sessions)
+        result['window'][changed] = 0 if changed == 'sessions' else '2000-01-01'
+        return result
+    monkeypatch.setattr(module, 'attest_daily_bars_window', attest)
+    market = market_from_dataset(governed_view())
+    assert market['includes_delisted'] is market['includes_suspended'] is False
+    assert 'survivorship_window_mismatch' in market['survivorship_attestation']['delisted']['reasons']
+
+
+def test_survivorship_memo_binds_every_session_and_current_evidence_digest():
+    from services.research.template_demand_search import _validated_survivorship
+    days = ['2026-11-23', '2026-11-24', '2026-11-26']
+    other = ['2026-11-23', '2026-11-25', '2026-11-26']  # identical endpoints and count
+    memo = {}
+    attested = _owner_window(days)
+    first = _validated_survivorship(attested, days, memo)
+    first['includes_delisted'] = False  # caller cannot poison the memo
+    assert _validated_survivorship(attested, days, memo)['includes_delisted'] is True
+    assert list(memo) == [(tuple(days), 'evidence-one')]
+    assert _validated_survivorship(_owner_window(other, flag=False), other, memo)['includes_delisted'] is False
+    assert list(memo) == [(tuple(other), 'evidence-one')]
+    assert _validated_survivorship(_owner_window(days, flag=False, digest='evidence-two'), days, memo)[
+        'includes_delisted'] is False
+    assert list(memo) == [(tuple(days), 'evidence-two')]
+    # Even a false response with an unchanged digest cannot reuse an old true.
+    _validated_survivorship(attested, days, memo)
+    assert _validated_survivorship(_owner_window(days, flag=False), days, memo)['includes_delisted'] is False
+
+
+def test_owner_gaps_reach_one_bounded_search_refusal_before_any_trial(tmp_path, monkeypatch):
+    import services.research.template_demand_search as module
+    search, _, demand, _ = setup_search(tmp_path, templates=entries('qlib_alpha158:KMID', 'qlib_alpha158:KLEN'))
+    dataset = governed_view()
+    search.context_loader = lambda d: {'dataset': dataset, 'universe': ['2330.TW', '0050.TW'],
+                                       'templates': entries()}
+    calls = []
+    def attest(root, sessions):
+        calls.append(list(sessions))
+        result = _owner_window(sessions, flag=False)
+        # Ensure refusal bounds survive full-window gap arrays.
+        result['delisted']['gaps'] *= 800
+        return result
+    monkeypatch.setattr(module, 'attest_daily_bars_window', attest)
+    result = search.run(demand)['discovery']['template_search']
+    assert len(calls) == 1
+    assert result['templates_attempted'] == 0 and result['attempts'] == {}
+    assert not (tmp_path / 'trials.json').exists()
+    assert 'historical status not collected' in result['reason']
+    assert 'pre-intake no-close rows missing' in result['reason']
+    assert len(result['reason']) <= module.SURVIVORSHIP_REFUSAL_MAX_CHARS == 2048
+    assert result['survivorship']['window'] == _owner_window(calls[0])['window']
+    assert result['survivorship']['includes_delisted'] is False
+
+
+def test_attested_owner_read_is_shared_by_multiple_template_gate_attempts(tmp_path, monkeypatch):
+    import services.research.template_demand_search as module
+    from services.research.alpha_replication import admission
+    search, _, demand, context = setup_search(tmp_path, templates=entries('qlib_alpha158:KMID', 'qlib_alpha158:KLEN'))
+    assert len(context['templates']) == 2
+    context['dataset'].pop('candidate_pool_market')
+    calls, gates = [], []
+    def attest(root, sessions):
+        calls.append(list(sessions))
+        return _owner_window(sessions)
+    def evaluate(**kwargs):
+        gates.append(kwargs['dataset']['candidate_pool_market'])
+        return SimpleNamespace(passed=False, admission_status=SimpleNamespace(value='rejected'),
+                               to_dict=lambda: {'reason': 'test_numeric_gate'})
+    monkeypatch.setattr(module, 'attest_daily_bars_window', attest)
+    monkeypatch.setattr(module, 'process_rss_bytes', lambda *args: 1)
+    monkeypatch.setattr(module, 'container_memory_limit_bytes', lambda *args: 2 * 1024**3)
+    monkeypatch.setattr(admission, 'evaluate_template_candidate', evaluate)
+    result = search.run(demand)['discovery']['template_search']
+    assert len(calls) == 1 and result['templates_attempted'] == len(gates) == 2
+    assert all(gate is gates[0] for gate in gates)
+    assert gates[0]['includes_delisted'] is gates[0]['includes_suspended'] is True
+    assert result['survivorship']['evidence_digest'] == 'evidence-one'
+
+
+def test_owner_exception_and_missing_digest_preserve_fail_closed_diagnostics(monkeypatch):
+    import services.research.template_demand_search as module
+    def broken(*args):
+        raise OSError('unavailable')
+    monkeypatch.setattr(module, 'attest_daily_bars_window', broken)
+    market = market_from_dataset(governed_view())
+    assert market['includes_delisted'] is market['includes_suspended'] is False
+    assert market['survivorship_attestation']['delisted']['reasons'] == ['survivorship_read_error:OSError']
+    monkeypatch.setattr(module, 'attest_daily_bars_window',
+                        lambda root, sessions: _owner_window(sessions, flag=False, digest=None))
+    market = market_from_dataset(governed_view())
+    assert market['includes_delisted'] is market['includes_suspended'] is False
+    block = market['survivorship_attestation']['delisted']
+    assert 'historical status not collected' in block['reasons'] and block['gaps']
+
+
+def test_owner_timeout_discards_late_true_and_bounds_outstanding_reads(monkeypatch):
+    import services.research.template_demand_search as module
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def slow(root, sessions):
+        calls.append(list(sessions))
+        entered.set()
+        assert release.wait(5)
+        return _owner_window(sessions)
+    monkeypatch.setattr(module, 'attest_daily_bars_window', slow)
+    try:
+        market = market_from_dataset(governed_view(), timeout_seconds=0.01)
+        assert entered.is_set()
+        again = market_from_dataset(governed_view(), timeout_seconds=0.01)
+        assert len(calls) == 1
+        for value in (market, again):
+            assert value['includes_delisted'] is value['includes_suspended'] is False
+            assert value['survivorship_attestation']['delisted']['reasons'] == ['survivorship_read_timeout']
+    finally:
+        release.set()
+        for worker in threading.enumerate():
+            if worker.name == 'discovery-survivorship-read':
+                worker.join(5)
+                assert not worker.is_alive()
+    assert market['includes_delisted'] is False  # no late publication
+    fresh = market_from_dataset(governed_view(), timeout_seconds=1)
+    assert fresh['includes_delisted'] is True and len(calls) == 2
+
+
+def test_consumer_imports_only_the_public_survivorship_reader():
+    import ast
+    paths = [Path(__file__).parents[1] / 'template_demand_search.py',
+             Path(__file__).parents[1] / 'alpha_replication/card_production_wiring.py']
+    imports = []
+    for path in paths:
+        source = path.read_text()
+        assert '/api/source-ingest/candidate-pool-market' not in source
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ImportFrom) and (node.module or '').startswith('services.source_ingestion'):
+                imports.extend(alias.name for alias in node.names)
+    assert imports.count('attest_daily_bars_window') == 1
+    assert not {'_capture', '_suspension_captures', '_read_closed_days'} & set(imports)
+
+
 def entries(*ids):
     result = []
     for t in load_library_templates():
@@ -333,7 +508,8 @@ def test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial(
     attempts = row['discovery']['template_search']['attempts']
     reason = 'template_search_unavailable:survivorship_unattested:includes_delisted,includes_suspended'
     assert attempts == {} and row['discovery']['template_search']['templates_attempted'] == 0
-    assert row['discovery']['template_search']['reason'] == run['rejection']['detail'] == reason
+    assert row['discovery']['template_search']['reason'] == run['rejection']['detail']
+    assert run['rejection']['detail'].startswith(reason + ';delisted.reasons=')
     assert not (tmp_path / 'trials.json').exists()
     assert not (tmp_path / 'alpha' / 'backtest_runs.json').exists()
     # A repeat cycle may record the outcome again, but cannot re-evaluate this candidate.
@@ -534,8 +710,9 @@ def test_search_loads_the_governed_market_from_an_empty_authority_directory(tmp_
     assert run['status'] == 'failed'
     ts = module.research_demand_store.list('tenant-a')[0]['discovery']['template_search']
     assert ts['attempts'] == {} and ts['templates_attempted'] == 0
-    assert ts['reason'] == run['rejection']['detail'] == (
-        'template_search_unavailable:survivorship_unattested:includes_delisted,includes_suspended')
+    assert ts['reason'] == run['rejection']['detail']
+    assert ts['reason'].startswith(
+        'template_search_unavailable:survivorship_unattested:includes_delisted,includes_suspended;')
     assert list(authority.iterdir()) == []
 
 
@@ -903,7 +1080,7 @@ def test_dataset_refusal_precedes_every_template_guard_and_trial(
     monkeypatch.setattr(search.gate, 'get_family_total_trial_count', forbidden)
     monkeypatch.setattr(search.gate, 'record_family_trial', forbidden)
     result = search.run(demand)['discovery']['template_search']
-    assert result['reason'] == 'template_search_unavailable:survivorship_unattested:' + missing
+    assert result['reason'].startswith('template_search_unavailable:survivorship_unattested:' + missing + ';')
     assert result['templates_attempted'] == 0 and result['attempts'] == {}
     assert result['excluded'] == [] and result['excluded_by_reason'] == {}
     assert context['dataset']['candidate_pool_market'] == original_market
@@ -953,7 +1130,10 @@ def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
             assert not worker.is_alive(), 'hosted-shape refusal did not terminate'
     run = module.get_run(run_id)
     assert run['status'] == module.store.get_task(run['task_id'])['status'] == 'failed', run
-    assert run['rejection']['detail'] == 'template_search_unavailable:' + reason
+    if attested:
+        assert run['rejection']['detail'] == 'template_search_unavailable:' + reason
+    else:
+        assert run['rejection']['detail'].startswith('template_search_unavailable:' + reason + ';')
     assert run['failed_step'] == 'template_search'
     assert run['template_search']['templates_attempted'] == 0
     assert run['template_search']['demand_ref'] == demand_id

@@ -65,6 +65,9 @@ SURVIVORSHIP_REFUSAL_MAX_CHARS = 2048
 # Python cannot cancel a synchronous in-process owner read. Late results are
 # discarded; subsequent runs fail closed while that read remains in flight.
 _SURVIVORSHIP_READ_SLOT = threading.BoundedSemaphore(1)
+# One normalized pair only (no bars, gaps or evidence arrays); accessed under
+# the read slot. The owner is still called to invalidate evidence on every run.
+_SURVIVORSHIP_MEMO: dict = {}
 
 
 def _survivorship_failure(sessions: list[str], reason: str) -> dict:
@@ -76,7 +79,7 @@ def _survivorship_failure(sessions: list[str], reason: str) -> dict:
 
 
 def _validated_survivorship(owner: Mapping, sessions: list[str], memo: dict) -> dict:
-    """One-entry, call-scoped memo; always re-read the owner before checking it.
+    """One-entry flags memo; always re-read the owner before checking it.
 
     The public API returns first/last/count; the full list passed to that API is
     bound into its evidence_digest. Retain that exact list in our key as well.
@@ -95,15 +98,21 @@ def _validated_survivorship(owner: Mapping, sessions: list[str], memo: dict) -> 
     digest = owner.get("evidence_digest")
     if not isinstance(digest, str) or not digest:
         memo.clear()
-        return _survivorship_failure(sessions, "survivorship_read_error:MissingEvidenceDigest")
-    key = (tuple(sessions), digest)
-    if key not in memo:
         result = copy.deepcopy(dict(owner))
-        for name in ("includes_delisted", "includes_suspended"):
-            result[name] = owner.get(name) is True
+        result["includes_delisted"] = result["includes_suspended"] = False
+        for name in ("delisted", "suspended"):
+            block = result.setdefault(name, {})
+            block["attested"] = False
+            block["reasons"] = [*(block.get("reasons") or []), "survivorship_read_error:MissingEvidenceDigest"]
+        return result
+    key = (tuple(sessions), digest)
+    flags = (owner.get("includes_delisted") is True, owner.get("includes_suspended") is True)
+    if memo.get(key) != flags:
         memo.clear()
-        memo[key] = result
-    return copy.deepcopy(memo[key])
+        memo[key] = flags
+    result = copy.deepcopy(dict(owner))
+    result["includes_delisted"], result["includes_suspended"] = memo[key]
+    return result
 
 
 def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) -> tuple[dict, dict]:
@@ -114,7 +123,7 @@ def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) 
     def read():
         try:
             try:
-                result = _validated_survivorship(attest_daily_bars_window(root, sessions), sessions, {})
+                result = _validated_survivorship(attest_daily_bars_window(root, sessions), sessions, _SURVIVORSHIP_MEMO)
             except Exception as exc:
                 result = _survivorship_failure(sessions, "survivorship_read_error:" + type(exc).__name__)
             if not abandoned.is_set():
@@ -224,6 +233,8 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     before any template is evaluated. Errors and mismatched windows fail closed.
     A bar without a stored ``available_time`` is left out; nothing is invented or imputed.
     """
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("invalid_survivorship_read_timeout")
     symbols: dict[str, dict] = {}
     sessions: set[str] = set()
     for r in dataset.get("records") or []:
@@ -452,6 +463,7 @@ class TemplateDemandSearch:
             market = gate_dataset["candidate_pool_market"]
             record["survivorship"] = {
                 "window": (market.get("survivorship_attestation") or {}).get("window"),
+                "screened_sessions_digest": _digest(market.get("trading_sessions") or []),
                 "includes_delisted": market.get("includes_delisted") is True,
                 "includes_suspended": market.get("includes_suspended") is True,
                 "evidence_digest": (market.get("survivorship_attestation") or {}).get("evidence_digest"),
