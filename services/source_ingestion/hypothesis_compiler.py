@@ -280,14 +280,11 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
             screen["version"] = "candidate_screen.v1"
         if "inputs" not in logic:
             return NOT_EXPRESSIBLE, "missing_inputs", "", None
-    # The same code-owned structure is sent to the adapter and enforced here.
-    error = next(jsonschema.Draft7Validator(_PROPOSAL_SCHEMA).iter_errors(proposal), None)
-    if error is not None:
-        path = ".".join(map(str, error.absolute_path)) or "proposal"
-        return NOT_EXPRESSIBLE, f"invalid_proposal_shape:{path}:{error.validator}", "", None
     if not all(isinstance(proposal.get(k), dict) for k in
                ("strategy_logic", "parameters", "mutation_surface")):
         return NOT_EXPRESSIBLE, "missing_logic_parameters_or_mutation_surface", "", None
+    if not isinstance(proposal["mutation_surface"].get("controls"), list):
+        return NOT_EXPRESSIBLE, "invalid_proposal_shape:mutation_surface.controls:type", "", None
     defaults = {}
     if card is not None:
         try:
@@ -298,6 +295,11 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
             # ValueErrors raised by pairing are code-owned reason codes.
             reason = str(exc) if isinstance(exc, ValueError) else "invalid_pairing_type"
             return NOT_EXPRESSIBLE, f"invalid_pairing:{reason}"[:300], "", None
+    # The same code-owned structure is sent to the adapter and enforced here.
+    error = next(jsonschema.Draft7Validator(_PROPOSAL_SCHEMA).iter_errors(proposal), None)
+    if error is not None:
+        path = ".".join(map(str, error.absolute_path)) or "proposal"
+        return NOT_EXPRESSIBLE, f"invalid_proposal_shape:{path}:{error.validator}", "", None
     logic, params, surface = (proposal[k] for k in
                               ("strategy_logic", "parameters", "mutation_surface"))
     # Governed catalogue only: an unknown dataset/field is never accepted.
@@ -618,7 +620,7 @@ def _proposal_schema() -> dict:
         "allowed_range": _object_schema({"min": {"type": "number"}, "max": {"type": "number"}}),
         "step": {"type": "number", "exclusiveMinimum": 0},
     })
-    return _object_schema({
+    schema = _object_schema({
         "outcome": {"enum": list(_OUTCOMES)}, "reason": {"type": ["string", "null"]},
         "dataset": {"type": ["string", "null"]},
         "strategy_logic": {**logic, "type": ["object", "null"]},
@@ -628,6 +630,12 @@ def _proposal_schema() -> dict:
             "immutable_parameters": {"type": "array", "items": {"type": "string"}},
         }, ("controls",)),
     }, ("outcome",))
+    schema["allOf"] = [{
+        "if": {"properties": {"outcome": {"const": "factor_rule"}}, "required": ["outcome"]},
+        "then": {"required": ["strategy_logic", "parameters", "mutation_surface"],
+                 "properties": {"strategy_logic": {"type": "object"}}},
+    }]
+    return schema
 
 
 _PROPOSAL_SCHEMA = _proposal_schema()
@@ -653,8 +661,11 @@ def proposal_contract_example() -> dict:
     attach_default_market_screen(logic, params, controls)
     logic["screen"]["steps"].append({"kind": "rank", "expression": {"ref": "hc_default_close"},
                                       "refresh": "daily", "side": "top", "count": {"const_param": "count"}})
-    return {"outcome": "factor_rule", "strategy_logic": logic, "parameters": params,
-            "mutation_surface": {"controls": controls, "immutable_parameters": []}}
+    # Reserved default names are compiler-only. The model example must compose
+    # with default pairing without colliding with those reserved names.
+    example = {"outcome": "factor_rule", "strategy_logic": logic, "parameters": params,
+               "mutation_surface": {"controls": controls, "immutable_parameters": []}}
+    return json.loads(json.dumps(example).replace("hc_default_", "example_"))
 
 
 # Measured proposal answers (UTF-8 bytes and estimate_prompt_tokens = ceil(bytes / 3)):
@@ -678,6 +689,7 @@ MEASURED_PROPOSAL_OUTPUT_TOKENS: dict[str, int] = {
     "screen_entry_compact": 896,
     "screen_entry_formatted": 1582,
     "alpha101_max_compact": 2315,
+    "contract_example_compact": 754,
 }
 
 

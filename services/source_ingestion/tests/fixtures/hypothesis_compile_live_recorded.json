@@ -1,0 +1,3158 @@
+{
+  "provenance": "Live answers captured 2026-11-30 ~12:10-12:40Z on hosted dev through AssistantOpenClawProvider.invoke_structured (agent structured-extraction, model override header), prompt = production build_compile_prompt + _PROPOSAL_SCHEMA for 10 random testable cards made on 2026-11-30; validated with origin/dev validate_proposal. Captured by conversation 2dc972b7 (model A/B experiment approved by the operator).",
+  "answers": [
+    {
+      "i": 0,
+      "sid": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "not_expressible",
+      "status": "not_expressible",
+      "reason": "The screen_idea requires selecting stocks by membership in 'NVIDIA supply-chain supplier' ; dataset=; reason=The screen_idea requires selecting stocks by membership in 'NVIDIA supply-chain supplier' set and prioritizing a specific named ent",
+      "proposal": {
+        "outcome": "not_expressible",
+        "reason": "The screen_idea requires selecting stocks by membership in 'NVIDIA supply-chain supplier' set and prioritizing a specific named entity (TSMC); the only provided field is tw_industry_classification.industry_code, which identifies broad industry categories, not NVIDIA-supply-chain membership or individual issuer identity. No catalogue dataset/field/operator can express 'is an NVIDIA supplier' or 'is TSMC specifically', so the screen's core selection predicate cannot be compiled. Likewise the entry_idea is conditioned on a discrete NVIDIA-earnings/guidance-raise event (~75% FY2027 guidance), which is a news-driven event with no catalogue dataset/field or operator to detect it; tw_price_daily.open alone cannot represent the guidance-raise trigger. Both ideas depend on inputs outside the catalogue, so the rule cannot be faithfully expressed.",
+        "dataset": null,
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": []
+        }
+      },
+      "latency_s": 10.36,
+      "usage": [
+        13176,
+        371
+      ]
+    },
+    {
+      "i": 0,
+      "sid": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "not_expressible",
+      "reason": "needs_data_invalid_dataset_name; dataset=__nvidia_earnings_guidance_events____nvidia_taiwan_supplier_membership__; reason=The entry requires timestamped NVIDIA earnings and guidance revisions to identify the first Taiwan market open after a",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The entry requires timestamped NVIDIA earnings and guidance revisions to identify the first Taiwan market open after a qualifying release. tw_price_daily.open provides the execution price, not the event trigger. The screen also requires point-in-time NVIDIA supplier membership: tw_industry_classification.industry_code cannot identify NVIDIA suppliers or prioritize TSMC as the named foundry. The card specifies FY2027, but the cited excerpt says FY2028; the qualifying fiscal year must be verified before compilation.",
+        "dataset": [
+          "nvidia_earnings_guidance_events",
+          "nvidia_taiwan_supplier_membership"
+        ],
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 8.55,
+      "usage": [
+        8386,
+        170
+      ]
+    },
+    {
+      "i": 1,
+      "sid": "collector:collector-news-rss:news-cna-202611200034-aspx:cc7f905d8441",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "factor_rule",
+      "status": "not_expressible",
+      "reason": "invalid_factor_rule:expected strategy_logic.kind == 'factor_rule_v1', got None; dataset=tw_index_daily; reason=Both screen_idea and entry_idea are null; legacy card keeps rule_sketch as entry. The rule_sketch is expressible using tw_index_d",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Both screen_idea and entry_idea are null; legacy card keeps rule_sketch as entry. The rule_sketch is expressible using tw_index_daily.close with ts_mean (annual MA), lag, and comparison operators to detect a break below the annual line and failure to reclaim within 3 bars. No separate screen idea exists, so code applies its declared default; no screen is invented.",
+        "dataset": "tw_index_daily",
+        "strategy_logic": {
+          "screen": null,
+          "signal": {
+            "expression": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "lt",
+                  "args": [
+                    {
+                      "field": "tw_index_daily.close"
+                    },
+                    {
+                      "op": "ts_mean",
+                      "args": [
+                        {
+                          "field": "tw_index_daily.close"
+                        },
+                        {
+                          "const_param": "annual_ma_window"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lt",
+                  "args": [
+                    {
+                      "op": "ts_max",
+                      "args": [
+                        {
+                          "op": "div",
+                          "args": [
+                            {
+                              "field": "tw_index_daily.close"
+                            },
+                            {
+                              "op": "ts_mean",
+                              "args": [
+                                {
+                                  "field": "tw_index_daily.close"
+                                },
+                                {
+                                  "const_param": "annual_ma_window"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "const_param": "reclaim_window"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "reclaim_threshold"
+                    }
+                  ]
+                }
+              ]
+            },
+            "refresh": "daily",
+            "lag": 0
+          },
+          "entry": {
+            "expression": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "lt",
+                  "args": [
+                    {
+                      "field": "tw_index_daily.close"
+                    },
+                    {
+                      "op": "ts_mean",
+                      "args": [
+                        {
+                          "field": "tw_index_daily.close"
+                        },
+                        {
+                          "const_param": "annual_ma_window"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lt",
+                  "args": [
+                    {
+                      "op": "ts_max",
+                      "args": [
+                        {
+                          "op": "div",
+                          "args": [
+                            {
+                              "field": "tw_index_daily.close"
+                            },
+                            {
+                              "op": "ts_mean",
+                              "args": [
+                                {
+                                  "field": "tw_index_daily.close"
+                                },
+                                {
+                                  "const_param": "annual_ma_window"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "const_param": "reclaim_window"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "reclaim_threshold"
+                    }
+                  ]
+                }
+              ]
+            },
+            "side": "short",
+            "refresh": "daily",
+            "lag": 0
+          },
+          "exit": null,
+          "strength": {
+            "expression": {
+              "op": "sub",
+              "args": [
+                {
+                  "const_param": "reclaim_threshold"
+                },
+                {
+                  "op": "div",
+                  "args": [
+                    {
+                      "field": "tw_index_daily.close"
+                    },
+                    {
+                      "op": "ts_mean",
+                      "args": [
+                        {
+                          "field": "tw_index_daily.close"
+                        },
+                        {
+                          "const_param": "annual_ma_window"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "refresh": "daily",
+            "lag": 0
+          }
+        },
+        "parameters": {
+          "annual_ma_window": 252,
+          "reclaim_window": 3,
+          "reclaim_threshold": 1.0
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "key": "annual_ma_window",
+              "type": "int",
+              "default": 252,
+              "min": 200,
+              "max": 260
+            },
+            {
+              "key": "reclaim_window",
+              "type": "int",
+              "default": 3,
+              "min": 1,
+              "max": 10
+            },
+            {
+              "key": "reclaim_threshold",
+              "type": "float",
+              "default": 1.0,
+              "min": 0.98,
+              "max": 1.02
+            }
+          ]
+        }
+      },
+      "latency_s": 15.89,
+      "usage": [
+        12341,
+        1041
+      ]
+    },
+    {
+      "i": 1,
+      "sid": "collector:collector-news-rss:news-cna-202611200034-aspx:cc7f905d8441",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "factor_rule",
+      "status": "not_expressible",
+      "reason": "invalid_pairing:mutation_controls_must_be_list; dataset=tw_index_daily; reason=Compiles the legacy rule_sketch as a short entry: confirm an index break below its annual moving average only after the next three trading closes all fail to exc",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Compiles the legacy rule_sketch as a short entry: confirm an index break below its annual moving average only after the next three trading closes all fail to exceed the break-day level. AI-theme sentiment is part of the claim but is not a condition in the legacy rule_sketch.",
+        "dataset": "tw_index_daily",
+        "strategy_logic": {
+          "version": "factor_rule_v1",
+          "direction": "short",
+          "entry": {
+            "op": "and",
+            "args": [
+              {
+                "op": "lag",
+                "args": [
+                  {
+                    "op": "and",
+                    "args": [
+                      {
+                        "op": "not",
+                        "args": [
+                          {
+                            "op": "lt",
+                            "args": [
+                              {
+                                "op": "sub",
+                                "args": [
+                                  {
+                                    "dataset": "tw_index_daily",
+                                    "field": "close"
+                                  },
+                                  {
+                                    "dataset": "tw_index_daily",
+                                    "field": "change_points"
+                                  }
+                                ]
+                              },
+                              {
+                                "op": "lag",
+                                "args": [
+                                  {
+                                    "op": "ts_mean",
+                                    "args": [
+                                      {
+                                        "dataset": "tw_index_daily",
+                                        "field": "close"
+                                      },
+                                      {
+                                        "const_param": "annual_window"
+                                      }
+                                    ]
+                                  },
+                                  {
+                                    "const_param": "prior_bar"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "op": "lt",
+                        "args": [
+                          {
+                            "dataset": "tw_index_daily",
+                            "field": "close"
+                          },
+                          {
+                            "op": "ts_mean",
+                            "args": [
+                              {
+                                "dataset": "tw_index_daily",
+                                "field": "close"
+                              },
+                              {
+                                "const_param": "annual_window"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "const_param": "reclaim_window"
+                  }
+                ]
+              },
+              {
+                "op": "not",
+                "args": [
+                  {
+                    "op": "gt",
+                    "args": [
+                      {
+                        "op": "ts_max",
+                        "args": [
+                          {
+                            "dataset": "tw_index_daily",
+                            "field": "close"
+                          },
+                          {
+                            "const_param": "reclaim_window"
+                          }
+                        ]
+                      },
+                      {
+                        "op": "lag",
+                        "args": [
+                          {
+                            "op": "ts_mean",
+                            "args": [
+                              {
+                                "dataset": "tw_index_daily",
+                                "field": "close"
+                              },
+                              {
+                                "const_param": "annual_window"
+                              }
+                            ]
+                          },
+                          {
+                            "const_param": "reclaim_window"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "annual_window": 252,
+          "prior_bar": 1,
+          "reclaim_window": 3
+        },
+        "mutation_surface": {
+          "controls": {
+            "annual_window": {
+              "type": "integer",
+              "unit": "trading_bars",
+              "mutable": true
+            },
+            "prior_bar": {
+              "type": "integer",
+              "unit": "trading_bars",
+              "mutable": false
+            },
+            "reclaim_window": {
+              "type": "integer",
+              "unit": "trading_bars",
+              "mutable": true
+            }
+          }
+        }
+      },
+      "latency_s": 18.09,
+      "usage": [
+        7822,
+        845
+      ]
+    },
+    {
+      "i": 2,
+      "sid": "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "factor_rule",
+      "status": "not_expressible",
+      "reason": "invalid_factor_rule:expected strategy_logic.kind == 'factor_rule_v1', got None; dataset=tw_monthly_revenue; reason=Both screen_idea and entry_idea are null, so no screen is compiled and no separate entry/signal/exit is specified; per the ru",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Both screen_idea and entry_idea are null, so no screen is compiled and no separate entry/signal/exit is specified; per the rules a legacy card without either idea keeps rule_sketch as the entry. The rule_sketch expresses going long on accelerating record monthly revenue growth, which maps to tw_monthly_revenue fields (yoy, mom, revenue) available in the catalogue. Management guidance is non-quantifiable and cannot be expressed in the operator/field catalogue, so it is omitted from the executable logic. Revenue is monthly release cadence; lag applied accordingly.",
+        "dataset": "tw_monthly_revenue",
+        "strategy_logic": {
+          "screen": null,
+          "signal": {
+            "expression": {
+              "and": [
+                {
+                  "gt": [
+                    {
+                      "field": "tw_monthly_revenue.yoy"
+                    },
+                    {
+                      "const_param": "min_yoy"
+                    }
+                  ]
+                },
+                {
+                  "and": [
+                    {
+                      "gt": [
+                        {
+                          "field": "tw_monthly_revenue.mom"
+                        },
+                        {
+                          "const_param": "min_mom"
+                        }
+                      ]
+                    },
+                    {
+                      "gt": [
+                        {
+                          "delta": [
+                            {
+                              "field": "tw_monthly_revenue.yoy"
+                            },
+                            {
+                              "const_param": "accel_lookback"
+                            }
+                          ]
+                        },
+                        {
+                          "const_param": "min_yoy_accel"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "release_cadence": "monthly"
+          },
+          "entry": {
+            "source": "rule_sketch",
+            "note": "Legacy card with no entry_idea; rule_sketch retained as entry. Long when signal is true: positive YoY, positive MoM, and YoY accelerating vs prior period. Record-high revenue approximated as current revenue exceeding its trailing max.",
+            "expression": {
+              "and": [
+                {
+                  "field": "signal"
+                },
+                {
+                  "gt": [
+                    {
+                      "field": "tw_monthly_revenue.revenue"
+                    },
+                    {
+                      "ts_max": [
+                        {
+                          "lag": [
+                            {
+                              "field": "tw_monthly_revenue.revenue"
+                            },
+                            {
+                              "const_param": "record_lag"
+                            }
+                          ]
+                        },
+                        {
+                          "const_param": "record_window"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "exit": {
+            "source": "default",
+            "note": "No exit_idea provided; code applies its declared default exit (horizon-based hold of 1 quarter)."
+          },
+          "strength": {
+            "source": "default",
+            "expression": {
+              "clip01": [
+                {
+                  "add": [
+                    {
+                      "mul": [
+                        {
+                          "field": "tw_monthly_revenue.yoy"
+                        },
+                        {
+                          "const_param": "yoy_weight"
+                        }
+                      ]
+                    },
+                    {
+                      "mul": [
+                        {
+                          "field": "tw_monthly_revenue.mom"
+                        },
+                        {
+                          "const_param": "mom_weight"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "parameters": {
+          "min_yoy": 0.0,
+          "min_mom": 0.0,
+          "accel_lookback": 1,
+          "min_yoy_accel": 0.0,
+          "record_lag": 1,
+          "record_window": 11,
+          "yoy_weight": 1.0,
+          "mom_weight": 1.0
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "key": "min_yoy",
+              "type": "float",
+              "min": -0.2,
+              "max": 0.5,
+              "default": 0.0
+            },
+            {
+              "key": "min_mom",
+              "type": "float",
+              "min": -0.2,
+              "max": 0.3,
+              "default": 0.0
+            },
+            {
+              "key": "accel_lookback",
+              "type": "int",
+              "min": 1,
+              "max": 6,
+              "default": 1
+            },
+            {
+              "key": "min_yoy_accel",
+              "type": "float",
+              "min": -0.1,
+              "max": 0.3,
+              "default": 0.0
+            },
+            {
+              "key": "record_lag",
+              "type": "int",
+              "min": 1,
+              "max": 3,
+              "default": 1
+            },
+            {
+              "key": "record_window",
+              "type": "int",
+              "min": 5,
+              "max": 23,
+              "default": 11
+            },
+            {
+              "key": "yoy_weight",
+              "type": "float",
+              "min": 0.0,
+              "max": 5.0,
+              "default": 1.0
+            },
+            {
+              "key": "mom_weight",
+              "type": "float",
+              "min": 0.0,
+              "max": 5.0,
+              "default": 1.0
+            }
+          ]
+        }
+      },
+      "latency_s": 17.9,
+      "usage": [
+        12360,
+        1279
+      ]
+    },
+    {
+      "i": 2,
+      "sid": "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The catalogue contains monthly revenue, YoY growth, and MoM growth, but no point-in-time m; dataset=tw_management_guidance; reason=The catalogue contains monthly revenue, YoY growth, and MoM growth, but no point-in-time management guidance ",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The catalogue contains monthly revenue, YoY growth, and MoM growth, but no point-in-time management guidance dataset. Positive guidance on sustained demand is required by the legacy entry rule and cannot be inferred from historical revenue alone.",
+        "dataset": "tw_management_guidance",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 5.68,
+      "usage": [
+        7825,
+        100
+      ]
+    },
+    {
+      "i": 3,
+      "sid": "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The card's claim and rule_sketch concern Bitcoin price and its correlation with equity mar; dataset=crypto_btc_price; reason=The card's claim and rule_sketch concern Bitcoin price and its correlation with equity markets, driven by US dollar",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The card's claim and rule_sketch concern Bitcoin price and its correlation with equity markets, driven by US dollar strength, real yields, equity volatility, and AI valuation fears. No dataset in the catalogue contains Bitcoin or cryptocurrency price/returns data; the signal_inputs reference tw_macro_cbc.usd_twd (USD/TWD, not a broad US dollar index or real yields), tw_index_daily.change_percent (a Taiwan equity index, not US equities), and ohlcv.close (a generic price field with no Bitcoin instrument available). The core dependent variable (Bitcoin returns) cannot be sourced, and no real-yield field exists. Because neither screen_idea nor entry_idea is provided and the rule_sketch cannot be compiled from available datasets/fields, the rule is not expressible against the catalogue for lack of the required data.",
+        "dataset": "crypto_btc_price",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": []
+        }
+      },
+      "latency_s": 46.41,
+      "usage": [
+        12385,
+        363
+      ]
+    },
+    {
+      "i": 3,
+      "sid": "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The legacy entry sketch requires Bitcoin daily returns. The catalogue lists ohlcv.close bu; dataset=ohlcv; reason=The legacy entry sketch requires Bitcoin daily returns. The catalogue lists ohlcv.close but does not establish that it contain",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The legacy entry sketch requires Bitcoin daily returns. The catalogue lists ohlcv.close but does not establish that it contains a Bitcoin series. The declared equity return and USD/TWD inputs are available, but they cannot substitute for Bitcoin prices.",
+        "dataset": "ohlcv",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 43.65,
+      "usage": [
+        7835,
+        167
+      ]
+    },
+    {
+      "i": 4,
+      "sid": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "factor_rule",
+      "status": "not_expressible",
+      "reason": "invalid_factor_rule:expected strategy_logic.kind == 'factor_rule_v1', got None; dataset=tw_index_daily; reason=Both screen_idea and entry_idea use catalogue datasets/fields and operators. screen_idea compiles to a candidate_screen.v1 with f",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Both screen_idea and entry_idea use catalogue datasets/fields and operators. screen_idea compiles to a candidate_screen.v1 with fundamental quality filters (revenue YoY growth, gross margin) plus a valuation-reduction rank on PE ratio, respecting monthly/quarterly/daily cadences. entry_idea compiles to a long-the-index signal keyed on converging foreign net selling (less negative) combined with the index effectively holding its annual (approx 240-bar) moving average, with exit/strength derived from the same inputs. All numeric constants are declared as const_param in parameters and exposed in mutation_surface.controls.",
+        "dataset": "tw_index_daily",
+        "strategy_logic": {
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "screen_min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "screen_min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "screen_liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "screen_min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "gt": [
+                    {
+                      "field": {
+                        "dataset": "tw_monthly_revenue",
+                        "field": "yoy"
+                      }
+                    },
+                    {
+                      "const_param": "screen_min_revenue_yoy"
+                    }
+                  ]
+                },
+                "refresh": "monthly"
+              },
+              {
+                "kind": "filter",
+                "expression": {
+                  "gt": [
+                    {
+                      "field": {
+                        "dataset": "tw_quarterly_statements",
+                        "field": "gross_margin"
+                      }
+                    },
+                    {
+                      "const_param": "screen_min_gross_margin"
+                    }
+                  ]
+                },
+                "refresh": "quarterly"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "field": {
+                    "dataset": "tw_valuation_bwibbu",
+                    "field": "pe_ratio"
+                  }
+                },
+                "side": "bottom",
+                "count": {
+                  "const_param": "screen_rank_count"
+                },
+                "refresh": "daily"
+              }
+            ]
+          },
+          "signal": {
+            "description": "Post-correction bottoming regime: foreign net selling converging (less negative than prior window mean) AND index effectively holding its annual moving average.",
+            "expression": {
+              "and": [
+                {
+                  "gt": [
+                    {
+                      "field": {
+                        "dataset": "tw_market_institutional_flows",
+                        "field": "foreign_net_shares"
+                      }
+                    },
+                    {
+                      "ts_mean": [
+                        {
+                          "field": {
+                            "dataset": "tw_market_institutional_flows",
+                            "field": "foreign_net_shares"
+                          }
+                        },
+                        {
+                          "const_param": "foreign_flow_window"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "gt": [
+                    {
+                      "field": {
+                        "dataset": "tw_index_daily",
+                        "field": "close"
+                      }
+                    },
+                    {
+                      "mul": [
+                        {
+                          "ts_mean": [
+                            {
+                              "field": {
+                                "dataset": "tw_index_daily",
+                                "field": "close"
+                              }
+                            },
+                            {
+                              "const_param": "annual_ma_window"
+                            }
+                          ]
+                        },
+                        {
+                          "const_param": "annual_ma_hold_factor"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "entry": {
+            "description": "Go long the index when the signal is true.",
+            "expression": {
+              "gt": [
+                {
+                  "signal": true
+                },
+                {
+                  "const_param": "entry_signal_threshold"
+                }
+              ]
+            }
+          },
+          "exit": {
+            "description": "Exit when foreign selling re-intensifies (foreign net shares falls below window mean) or the index loses its annual moving average.",
+            "expression": {
+              "or": [
+                {
+                  "lt": [
+                    {
+                      "field": {
+                        "dataset": "tw_market_institutional_flows",
+                        "field": "foreign_net_shares"
+                      }
+                    },
+                    {
+                      "ts_mean": [
+                        {
+                          "field": {
+                            "dataset": "tw_market_institutional_flows",
+                            "field": "foreign_net_shares"
+                          }
+                        },
+                        {
+                          "const_param": "foreign_flow_window"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "lt": [
+                    {
+                      "field": {
+                        "dataset": "tw_index_daily",
+                        "field": "close"
+                      }
+                    },
+                    {
+                      "ts_mean": [
+                        {
+                          "field": {
+                            "dataset": "tw_index_daily",
+                            "field": "close"
+                          }
+                        },
+                        {
+                          "const_param": "annual_ma_window"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "strength": {
+            "description": "Strength scales with degree of foreign-flow improvement relative to window std, clipped to [0,1].",
+            "expression": {
+              "clip01": [
+                {
+                  "div": [
+                    {
+                      "sub": [
+                        {
+                          "field": {
+                            "dataset": "tw_market_institutional_flows",
+                            "field": "foreign_net_shares"
+                          }
+                        },
+                        {
+                          "ts_mean": [
+                            {
+                              "field": {
+                                "dataset": "tw_market_institutional_flows",
+                                "field": "foreign_net_shares"
+                              }
+                            },
+                            {
+                              "const_param": "foreign_flow_window"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "ts_std": [
+                        {
+                          "field": {
+                            "dataset": "tw_market_institutional_flows",
+                            "field": "foreign_net_shares"
+                          }
+                        },
+                        {
+                          "const_param": "foreign_flow_window"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "parameters": {
+          "screen_min_size": 20,
+          "screen_min_history_bars": 252,
+          "screen_liquidity_window": 20,
+          "screen_min_median_traded_value": 20000000,
+          "screen_min_revenue_yoy": 0.0,
+          "screen_min_gross_margin": 0.2,
+          "screen_rank_count": 50,
+          "foreign_flow_window": 5,
+          "annual_ma_window": 240,
+          "annual_ma_hold_factor": 1.0,
+          "entry_signal_threshold": 0.5
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "key": "screen_min_size",
+              "type": "int",
+              "min": 5,
+              "max": 100,
+              "step": 5
+            },
+            {
+              "key": "screen_min_history_bars",
+              "type": "int",
+              "min": 60,
+              "max": 504,
+              "step": 1
+            },
+            {
+              "key": "screen_liquidity_window",
+              "type": "int",
+              "min": 5,
+              "max": 60,
+              "step": 1
+            },
+            {
+              "key": "screen_min_median_traded_value",
+              "type": "float",
+              "min": 1000000,
+              "max": 500000000,
+              "step": 1000000
+            },
+            {
+              "key": "screen_min_revenue_yoy",
+              "type": "float",
+              "min": -0.5,
+              "max": 1.0,
+              "step": 0.01
+            },
+            {
+              "key": "screen_min_gross_margin",
+              "type": "float",
+              "min": 0.0,
+              "max": 0.8,
+              "step": 0.01
+            },
+            {
+              "key": "screen_rank_count",
+              "type": "int",
+              "min": 10,
+              "max": 200,
+              "step": 5
+            },
+            {
+              "key": "foreign_flow_window",
+              "type": "int",
+              "min": 2,
+              "max": 30,
+              "step": 1
+            },
+            {
+              "key": "annual_ma_window",
+              "type": "int",
+              "min": 120,
+              "max": 252,
+              "step": 1
+            },
+            {
+              "key": "annual_ma_hold_factor",
+              "type": "float",
+              "min": 0.9,
+              "max": 1.1,
+              "step": 0.005
+            },
+            {
+              "key": "entry_signal_threshold",
+              "type": "float",
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.05
+            }
+          ]
+        }
+      },
+      "latency_s": 38.24,
+      "usage": [
+        13975,
+        2207
+      ]
+    },
+    {
+      "i": 4,
+      "sid": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The declared inputs support screening for revenue growth, gross margin, and valuation, and; dataset=tw_quarterly_statements; reason=The declared inputs support screening for revenue growth, gross margin, and valuation, and timing entry usin",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The declared inputs support screening for revenue growth, gross margin, and valuation, and timing entry using foreign flows and the index close. But tw_quarterly_statements lacks a cash-flow field, and the catalogue does not provide the thematic coverage or index constituent weights needed to identify the requested supply-chain names and confirm large-cap leadership. Compiling only the available inputs would omit those parts of the card.",
+        "dataset": "tw_quarterly_statements",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 15.78,
+      "usage": [
+        8931,
+        312
+      ]
+    },
+    {
+      "i": 5,
+      "sid": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The screen_idea requires selecting stocks whose board has resolved to implement a treasury; dataset=corporate_actions_buyback; reason=The screen_idea requires selecting stocks whose board has resolved to implement a treasury-stock (buyback)",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The screen_idea requires selecting stocks whose board has resolved to implement a treasury-stock (buyback) program. No dataset in the catalogue contains buyback/treasury-stock announcement events or corporate-action flags. The drawdown-from-peak component (tw_price_daily.close) is expressible, but the defining eligibility condition (buyback resolution) has no backing data, so the screen cannot be compiled as specified without inventing a dataset. Likewise, entry_idea's core trigger is explicitly conditioned on the treasury-stock buyback announcement session; the price-rebound mechanics (open vs. prior round-number level via tw_price_daily.open/close) are expressible, but anchoring entry to the buyback-announcement event is not, since the event feed is absent from the catalogue.",
+        "dataset": "corporate_actions_buyback",
+        "strategy_logic": null,
+        "parameters": null,
+        "mutation_surface": null
+      },
+      "latency_s": 7.83,
+      "usage": [
+        13318,
+        325
+      ]
+    },
+    {
+      "i": 5,
+      "sid": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The catalogue has no per-stock treasury-stock buyback announcements dataset. The screen re; dataset=tw_treasury_stock_buyback_announcements; reason=The catalogue has no per-stock treasury-stock buyback announcements dataset. The screen requ",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The catalogue has no per-stock treasury-stock buyback announcements dataset. The screen requires a board-approved buyback as of the screening date, and the entry requires the announcement's public release timestamp to identify the following trading session without look-ahead. The listed tw_price_daily.close and tw_price_daily.open fields can measure drawdown and price reaction, but cannot substitute for the buyback event.",
+        "dataset": "tw_treasury_stock_buyback_announcements",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 9.42,
+      "usage": [
+        8528,
+        137
+      ]
+    },
+    {
+      "i": 6,
+      "sid": "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "factor_rule",
+      "status": "not_expressible",
+      "reason": "invalid_factor_rule:expected strategy_logic.kind == 'factor_rule_v1', got None; dataset=tw_price_daily; reason=Both screen_idea and entry_idea map to catalogue datasets/fields and operators. The screen selects a semiconductor-adjacent unive",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Both screen_idea and entry_idea map to catalogue datasets/fields and operators. The screen selects a semiconductor-adjacent universe via industry_code and liquidity using tw_price_daily, then ranks by an event-driven attention/sentiment composite; entry triggers on a sentiment/attention surge with price confirmation. The specific event (Nvidia CEO resignation) and named-beneficiary narrative are not expressible as structured inputs, so they are approximated by community-attention and sentiment proxies on the eligible universe; no numeric constant is hardcoded.",
+        "dataset": "tw_price_daily",
+        "strategy_logic": {
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "screen_min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "gt": [
+                    {
+                      "field": "tw_industry_classification.industry_code"
+                    },
+                    {
+                      "const_param": "industry_code_floor"
+                    }
+                  ]
+                },
+                "refresh": "daily"
+              },
+              {
+                "kind": "filter",
+                "expression": {
+                  "gt": [
+                    {
+                      "ts_mean": [
+                        {
+                          "mul": [
+                            {
+                              "field": "tw_price_daily.close"
+                            },
+                            {
+                              "field": "tw_price_daily.volume"
+                            }
+                          ]
+                        },
+                        {
+                          "const_param": "liquidity_window"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "min_median_traded_value"
+                    }
+                  ]
+                },
+                "refresh": "daily"
+              },
+              {
+                "kind": "rank",
+                "side": "top",
+                "count": {
+                  "const_param": "rank_count"
+                },
+                "expression": {
+                  "add": [
+                    {
+                      "ts_zscore": [
+                        {
+                          "field": "tw_community_attention.engagement_weighted_sentiment"
+                        },
+                        {
+                          "const_param": "attention_lookback"
+                        }
+                      ]
+                    },
+                    {
+                      "ts_zscore": [
+                        {
+                          "pct_change": [
+                            {
+                              "field": "tw_price_daily.close"
+                            },
+                            {
+                              "const_param": "momentum_window"
+                            }
+                          ]
+                        },
+                        {
+                          "const_param": "attention_lookback"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                "refresh": "daily"
+              }
+            ]
+          },
+          "signal": {
+            "expression": {
+              "and": [
+                {
+                  "gt": [
+                    {
+                      "ts_zscore": [
+                        {
+                          "field": "tw_community_attention.engagement_weighted_sentiment"
+                        },
+                        {
+                          "const_param": "sentiment_lookback"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "sentiment_z_threshold"
+                    }
+                  ]
+                },
+                {
+                  "gt": [
+                    {
+                      "pct_change": [
+                        {
+                          "field": "tw_price_daily.close"
+                        },
+                        {
+                          "const_param": "entry_return_window"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "entry_return_threshold"
+                    }
+                  ]
+                }
+              ]
+            },
+            "inputs": [
+              {
+                "dataset": "tw_community_attention",
+                "field": "engagement_weighted_sentiment"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              }
+            ]
+          },
+          "entry": {
+            "direction": "long",
+            "trigger": {
+              "gt": [
+                {
+                  "ts_zscore": [
+                    {
+                      "field": "tw_community_attention.engagement_weighted_sentiment"
+                    },
+                    {
+                      "const_param": "sentiment_lookback"
+                    }
+                  ]
+                },
+                {
+                  "const_param": "sentiment_z_threshold"
+                }
+              ]
+            },
+            "refresh": "daily"
+          },
+          "exit": {
+            "trigger": {
+              "or": [
+                {
+                  "lt": [
+                    {
+                      "ts_zscore": [
+                        {
+                          "field": "tw_community_attention.engagement_weighted_sentiment"
+                        },
+                        {
+                          "const_param": "sentiment_lookback"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "exit_sentiment_z_threshold"
+                    }
+                  ]
+                },
+                {
+                  "lt": [
+                    {
+                      "pct_change": [
+                        {
+                          "field": "tw_price_daily.close"
+                        },
+                        {
+                          "const_param": "exit_return_window"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "exit_return_threshold"
+                    }
+                  ]
+                }
+              ]
+            },
+            "refresh": "daily"
+          },
+          "strength": {
+            "expression": {
+              "clip01": [
+                {
+                  "div": [
+                    {
+                      "ts_zscore": [
+                        {
+                          "field": "tw_community_attention.engagement_weighted_sentiment"
+                        },
+                        {
+                          "const_param": "sentiment_lookback"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "strength_scale"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "parameters": {
+          "screen_min_size": 5,
+          "min_history_bars": 120,
+          "liquidity_window": 20,
+          "min_median_traded_value": 50000000,
+          "industry_code_floor": 0,
+          "rank_count": 10,
+          "attention_lookback": 20,
+          "momentum_window": 5,
+          "sentiment_lookback": 20,
+          "sentiment_z_threshold": 1.5,
+          "entry_return_window": 1,
+          "entry_return_threshold": 0.02,
+          "exit_sentiment_z_threshold": 0.0,
+          "exit_return_window": 3,
+          "exit_return_threshold": -0.03,
+          "strength_scale": 3.0
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "key": "screen_min_size",
+              "min": 1,
+              "max": 50,
+              "step": 1
+            },
+            {
+              "key": "min_history_bars",
+              "min": 20,
+              "max": 500,
+              "step": 10
+            },
+            {
+              "key": "liquidity_window",
+              "min": 5,
+              "max": 60,
+              "step": 5
+            },
+            {
+              "key": "min_median_traded_value",
+              "min": 1000000,
+              "max": 500000000,
+              "step": 1000000
+            },
+            {
+              "key": "industry_code_floor",
+              "min": 0,
+              "max": 100,
+              "step": 1
+            },
+            {
+              "key": "rank_count",
+              "min": 1,
+              "max": 50,
+              "step": 1
+            },
+            {
+              "key": "attention_lookback",
+              "min": 5,
+              "max": 120,
+              "step": 5
+            },
+            {
+              "key": "momentum_window",
+              "min": 1,
+              "max": 60,
+              "step": 1
+            },
+            {
+              "key": "sentiment_lookback",
+              "min": 5,
+              "max": 120,
+              "step": 5
+            },
+            {
+              "key": "sentiment_z_threshold",
+              "min": 0.0,
+              "max": 4.0,
+              "step": 0.1
+            },
+            {
+              "key": "entry_return_window",
+              "min": 1,
+              "max": 20,
+              "step": 1
+            },
+            {
+              "key": "entry_return_threshold",
+              "min": 0.0,
+              "max": 0.1,
+              "step": 0.005
+            },
+            {
+              "key": "exit_sentiment_z_threshold",
+              "min": -2.0,
+              "max": 2.0,
+              "step": 0.1
+            },
+            {
+              "key": "exit_return_window",
+              "min": 1,
+              "max": 20,
+              "step": 1
+            },
+            {
+              "key": "exit_return_threshold",
+              "min": -0.1,
+              "max": 0.0,
+              "step": 0.005
+            },
+            {
+              "key": "strength_scale",
+              "min": 1.0,
+              "max": 6.0,
+              "step": 0.5
+            }
+          ]
+        }
+      },
+      "latency_s": 23.61,
+      "usage": [
+        13121,
+        2145
+      ]
+    },
+    {
+      "i": 6,
+      "sid": "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The screen requires issuer-level beneficiary tags tied to the Nvidia leadership event to d; dataset=news; reason=The screen requires issuer-level beneficiary tags tied to the Nvidia leadership event to distinguish MediaTek from TSMC. The en",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The screen requires issuer-level beneficiary tags tied to the Nvidia leadership event to distinguish MediaTek from TSMC. The entry requires confirmation of the CEO resignation and a narrative explicitly linking MediaTek's expected benefit to its Google partnership. The declared industry codes, closing prices, and aggregate sentiment do not encode those facts. A point-in-time news event dataset with publication timestamps is needed to evaluate both ideas without look-ahead.",
+        "dataset": "news",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 6.0,
+      "usage": [
+        8339,
+        132
+      ]
+    },
+    {
+      "i": 7,
+      "sid": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "factor_rule",
+      "status": "not_expressible",
+      "reason": "invalid_factor_rule:expected strategy_logic.kind == 'factor_rule_v1', got None; dataset=tw_price_daily; reason=Both screen_idea and entry_idea use catalogue datasets/fields/operators. screen_idea selects beaten-down AI supply-chain names (i",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Both screen_idea and entry_idea use catalogue datasets/fields/operators. screen_idea selects beaten-down AI supply-chain names (industry_code filter + drawdown rank + value/pe filter) using tw_industry_classification.industry_code, tw_price_daily.close and tw_valuation_bwibbu.pe_ratio. entry_idea times a long on index momentum/rebound using tw_index_daily.close. No AI-supply-chain industry label can be invented, so the industry filter is expressed against a const_param-declared target code and the drawdown/valuation logic captures 'beaten-down, value' selection. All numeric constants are const_param references.",
+        "dataset": "tw_price_daily",
+        "strategy_logic": {
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "screen_min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "elig_min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "elig_liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "elig_min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "eq_proxy",
+                  "note": "industry membership for AI supply chain target code",
+                  "expr": {
+                    "op": "gt",
+                    "args": [
+                      {
+                        "op": "abs",
+                        "args": [
+                          {
+                            "op": "sub",
+                            "args": [
+                              {
+                                "field": "tw_industry_classification.industry_code"
+                              },
+                              {
+                                "const_param": "target_industry_code"
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "const_param": "industry_match_tol"
+                      }
+                    ]
+                  }
+                },
+                "refresh": "daily"
+              },
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "lt",
+                  "args": [
+                    {
+                      "field": "tw_valuation_bwibbu.pe_ratio"
+                    },
+                    {
+                      "const_param": "max_pe_ratio"
+                    }
+                  ]
+                },
+                "refresh": "daily"
+              },
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "lt",
+                  "args": [
+                    {
+                      "op": "div",
+                      "args": [
+                        {
+                          "field": "tw_price_daily.close"
+                        },
+                        {
+                          "op": "ts_max",
+                          "args": [
+                            {
+                              "field": "tw_price_daily.close"
+                            },
+                            {
+                              "const_param": "drawdown_lookback"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "max_price_to_high"
+                    }
+                  ]
+                },
+                "refresh": "daily"
+              },
+              {
+                "kind": "rank",
+                "side": "bottom",
+                "count": {
+                  "const_param": "rank_count"
+                },
+                "expression": {
+                  "op": "div",
+                  "args": [
+                    {
+                      "field": "tw_price_daily.close"
+                    },
+                    {
+                      "op": "ts_max",
+                      "args": [
+                        {
+                          "field": "tw_price_daily.close"
+                        },
+                        {
+                          "const_param": "drawdown_lookback"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                "refresh": "daily"
+              }
+            ]
+          },
+          "signal": {
+            "expression": {
+              "op": "pct_change",
+              "args": [
+                {
+                  "field": "tw_index_daily.close"
+                },
+                {
+                  "const_param": "index_momentum_window"
+                }
+              ]
+            }
+          },
+          "entry": {
+            "expression": {
+              "op": "gt",
+              "args": [
+                {
+                  "field": "tw_index_daily.close"
+                },
+                {
+                  "op": "ts_mean",
+                  "args": [
+                    {
+                      "field": "tw_index_daily.close"
+                    },
+                    {
+                      "const_param": "index_trend_window"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "exit": {
+            "expression": {
+              "op": "lt",
+              "args": [
+                {
+                  "field": "tw_index_daily.close"
+                },
+                {
+                  "op": "ts_mean",
+                  "args": [
+                    {
+                      "field": "tw_index_daily.close"
+                    },
+                    {
+                      "const_param": "index_exit_window"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "strength": {
+            "expression": {
+              "op": "clip01",
+              "args": [
+                {
+                  "op": "ts_zscore",
+                  "args": [
+                    {
+                      "field": "tw_index_daily.close"
+                    },
+                    {
+                      "const_param": "index_strength_window"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "parameters": {
+          "screen_min_size": 10,
+          "elig_min_history_bars": 252,
+          "elig_liquidity_window": 20,
+          "elig_min_median_traded_value": 20000000,
+          "target_industry_code": 24,
+          "industry_match_tol": 0.5,
+          "max_pe_ratio": 20,
+          "drawdown_lookback": 120,
+          "max_price_to_high": 0.75,
+          "rank_count": 20,
+          "index_momentum_window": 5,
+          "index_trend_window": 20,
+          "index_exit_window": 20,
+          "index_strength_window": 60
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "key": "screen_min_size",
+              "type": "int",
+              "min": 5,
+              "max": 50
+            },
+            {
+              "key": "elig_min_history_bars",
+              "type": "int",
+              "min": 120,
+              "max": 504
+            },
+            {
+              "key": "elig_liquidity_window",
+              "type": "int",
+              "min": 5,
+              "max": 60
+            },
+            {
+              "key": "elig_min_median_traded_value",
+              "type": "float",
+              "min": 1000000,
+              "max": 100000000
+            },
+            {
+              "key": "target_industry_code",
+              "type": "int",
+              "min": 1,
+              "max": 99
+            },
+            {
+              "key": "industry_match_tol",
+              "type": "float",
+              "min": 0.1,
+              "max": 0.9
+            },
+            {
+              "key": "max_pe_ratio",
+              "type": "float",
+              "min": 5,
+              "max": 40
+            },
+            {
+              "key": "drawdown_lookback",
+              "type": "int",
+              "min": 20,
+              "max": 252
+            },
+            {
+              "key": "max_price_to_high",
+              "type": "float",
+              "min": 0.5,
+              "max": 0.95
+            },
+            {
+              "key": "rank_count",
+              "type": "int",
+              "min": 5,
+              "max": 50
+            },
+            {
+              "key": "index_momentum_window",
+              "type": "int",
+              "min": 2,
+              "max": 20
+            },
+            {
+              "key": "index_trend_window",
+              "type": "int",
+              "min": 5,
+              "max": 60
+            },
+            {
+              "key": "index_exit_window",
+              "type": "int",
+              "min": 5,
+              "max": 60
+            },
+            {
+              "key": "index_strength_window",
+              "type": "int",
+              "min": 20,
+              "max": 120
+            }
+          ]
+        }
+      },
+      "latency_s": 23.19,
+      "usage": [
+        13414,
+        1887
+      ]
+    },
+    {
+      "i": 7,
+      "sid": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The catalogue lacks a Taiwan election calendar to anchor both the pre-election drawdown sc; dataset=tw_election_calendar; reason=The catalogue lacks a Taiwan election calendar to anchor both the pre-election drawdown screen and the post-ele",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The catalogue lacks a Taiwan election calendar to anchor both the pre-election drawdown screen and the post-election entry. Index closes cannot identify those event windows. The screen also needs a validated mapping from industry codes to AI supply-chain membership; the catalogue lists industry codes but does not supply that mapping.",
+        "dataset": "tw_election_calendar",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 7.85,
+      "usage": [
+        8574,
+        219
+      ]
+    },
+    {
+      "i": 8,
+      "sid": "collector:collector-news-rss:news-udn-9908679:57131e171329",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "not_expressible",
+      "status": "not_expressible",
+      "reason": "The card's claim is about USD-denominated gold prices being pressured by Fed rate hikes, h; dataset=; reason=The card's claim is about USD-denominated gold prices being pressured by Fed rate hikes, higher US Treasury yields, and a stronger ",
+      "proposal": {
+        "outcome": "not_expressible",
+        "reason": "The card's claim is about USD-denominated gold prices being pressured by Fed rate hikes, higher US Treasury yields, and a stronger USD. The catalogue contains no gold price dataset/field, nor US Treasury yield or Fed funds rate data. The only available signal_inputs (tw_macro_cbc.policy_rate = Taiwan CBC policy rate, tw_macro_cbc.usd_twd = USD/TWD exchange rate) are Taiwanese macro series that do not represent the hypothesis's subject (gold) or its stated drivers (US Fed rate, US Treasury yields). There is no tradable instrument field in the catalogue corresponding to gold, so neither screen_idea nor entry_idea can be compiled, and the claim cannot be mapped onto any catalogue instrument.",
+        "dataset": null,
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": []
+        }
+      },
+      "latency_s": 7.7,
+      "usage": [
+        12401,
+        332
+      ]
+    },
+    {
+      "i": 8,
+      "sid": "collector:collector-news-rss:news-udn-9908679:57131e171329",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The legacy rule sketch requires a Federal Reserve rate series. The supplied tw_macro_cbc.p; dataset=us_fed_policy_rate; reason=The legacy rule sketch requires a Federal Reserve rate series. The supplied tw_macro_cbc.policy_rate is Taiwan’s ",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The legacy rule sketch requires a Federal Reserve rate series. The supplied tw_macro_cbc.policy_rate is Taiwan’s policy rate, so it cannot identify a Fed hike. The catalogue also lacks US Treasury yields and USD-denominated gold prices needed to verify the yield condition and identify a gold pullback. The supplied tw_macro_cbc.usd_twd measures USD strength against TWD only, not broad USD strength.",
+        "dataset": "us_fed_policy_rate",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 8.64,
+      "usage": [
+        7859,
+        210
+      ]
+    },
+    {
+      "i": 9,
+      "sid": "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734",
+      "model": "anthropic/claude-opus-4-8",
+      "model_outcome": "not_expressible",
+      "status": "not_expressible",
+      "reason": "The card describes a one-off, non-recurring regulatory event (the regulator's second-wave ; dataset=; reason=The card describes a one-off, non-recurring regulatory event (the regulator's second-wave short-selling restriction effective Nov 2",
+      "proposal": {
+        "outcome": "not_expressible",
+        "reason": "The card describes a one-off, non-recurring regulatory event (the regulator's second-wave short-selling restriction effective Nov 20) tied to a specific calendar date. There is no dataset field in the catalogue that encodes the short-selling-restriction announcement/effective-date event, so the triggering condition cannot be expressed as a data-driven signal. The card provides neither a screen_idea nor an entry_idea (both null), and the rule_sketch depends on an event flag ('around the short-selling-restriction announcement date') that is not available as a catalogue input. Without a field marking the policy event, the hypothesis cannot be compiled into a reproducible, recurring factor rule over the available datasets and operators.",
+        "dataset": null,
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": []
+        }
+      },
+      "latency_s": 7.9,
+      "usage": [
+        12466,
+        292
+      ]
+    },
+    {
+      "i": 9,
+      "sid": "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734",
+      "model": "openai-api-2/gpt-6.2-sol",
+      "model_outcome": "needs_data",
+      "status": "needs_data",
+      "reason": "The legacy entry rule requires a point-in-time record identifying the regulator's second-w; dataset=tw_short_selling_restriction_events; reason=The legacy entry rule requires a point-in-time record identifying the regulator's second-wave sh",
+      "proposal": {
+        "outcome": "needs_data",
+        "reason": "The legacy entry rule requires a point-in-time record identifying the regulator's second-wave short-selling restriction and its announcement date. The catalogue provides index returns, limit-down counts, and short balances, but none identifies the policy event or when it became public.",
+        "dataset": "tw_short_selling_restriction_events",
+        "strategy_logic": null,
+        "parameters": {},
+        "mutation_surface": {
+          "controls": {}
+        }
+      },
+      "latency_s": 9.2,
+      "usage": [
+        7883,
+        109
+      ]
+    }
+  ],
+  "card_provenance": {
+    "captured_at": "2026-11-30T12:29:11.483603+00:00",
+    "method": "Read-only SQLite cards table on configured hosted dev, source_id join; all retained source/digest versions preserved. Answers are original 2026-11-30 A/B captures, never corrected.",
+    "source_file": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/l2-model-ab-20261130/compile_answers.json"
+  },
+  "cards": {
+    "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032": [
+      {
+        "digest": "sha256:7186c71a8225437e8f72b6c3ca35f988424ad4100bc512f1193f1c5e8cfde8dc",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 4884,
+              "exact_text": "聯發科也因與Google合作，市場看好可望在輝達高層異動中受惠，股價漲幅逾7%",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032",
+              "start": 4845
+            }
+          ],
+          "claim": "MediaTek (聯發科) outperforms on Nvidia leadership turmoil as market expects it to benefit from AI chip reshuffle and its Google partnership, while TSMC remains unaffected.",
+          "conditions": [
+            "Event: Nvidia CEO resigns amid national-security controversy",
+            "Market narrative that MediaTek benefits via Google partnership"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 4884,
+                "exact_text": "聯發科也因與Google合作，市場看好可望在輝達高層異動中受惠，股價漲幅逾7%",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032",
+                "start": 4845
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              {
+                "dataset": "tw_community_attention",
+                "field": "engagement_weighted_sentiment"
+              }
+            ],
+            "statement": "Buy MediaTek on confirmation of the Nvidia CEO resignation event when market narrative flags it as a beneficiary through its Google partnership."
+          },
+          "horizon": "days",
+          "mechanism": "Nvidia CEO resignation raised expectations that production capacity is reallocated and Nvidia's technical lead narrows, benefiting competitors and partners; MediaTek specifically is seen as a winner due to its Google collaboration, driving its stock up over 7%, whereas TSMC price was unaffected.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 4884,
+                  "exact_text": "聯發科也因與Google合作，市場看好可望在輝達高層異動中受惠，股價漲幅逾7%",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032",
+                  "start": 4845
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Around the Nvidia CEO resignation event, MediaTek's return exceeds TSMC's return.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 4844,
+                  "exact_text": "主要晶片代工廠台積電股價不受影響，上漲10元，收在2350元",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032",
+                  "start": 4814
+                }
+              ],
+              "expected_sign": "0",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "TSMC's close around the event is approximately unchanged, showing no material price impact.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 1
+              }
+            }
+          ],
+          "rule_sketch": "On the event of Nvidia CEO resignation, go long names flagged as beneficiaries (MediaTek) relative to unaffected foundry (TSMC).",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 4884,
+                "exact_text": "聯發科也因與Google合作，市場看好可望在輝達高層異動中受惠，股價漲幅逾7%",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032",
+                "start": 4845
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_industry_classification",
+                "field": "industry_code"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Select Taiwan AI semiconductor supply-chain stocks named as potential beneficiaries of Nvidia leadership turmoil (notably MediaTek via its Google partnership) versus the foundry whose price was unaffected (TSMC)."
+          },
+          "signal_inputs": [
+            "tw_price_daily.close",
+            "tw_price_daily.volume",
+            "tw_community_attention.engagement_weighted_sentiment"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan AI semiconductor supply-chain stocks (e.g., MediaTek, TSMC)"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026": [
+      {
+        "digest": "sha256:ed5567bb68b2a52a71beaafd03617873e81c8e8b9057df22fc2851c28f09ef4e",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 36,
+              "exact_text": "輝達上調2028財年營收成長至75% 代理執行長：台積電等供應商全力支持",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+              "start": 0
+            },
+            {
+              "end": 2236,
+              "exact_text": "輝達同時也與供應商密切合作，縮小供需之間的差距，就在這週，「台積電的領導團隊也全力參與協助我們的工作」",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+              "start": 2185
+            }
+          ],
+          "claim": "NVIDIA's upgraded FY2027 revenue growth guidance to ~75% (from 70%), driven by sustained AI demand and TSMC's full supply support, should lift Taiwan supplier stocks like TSMC that participate in NVIDIA's supply chain.",
+          "conditions": [
+            "NVIDIA raises revenue growth guidance above prior estimate",
+            "TSMC publicly confirmed as fully supporting/participating supplier",
+            "AI data-center demand characterized as sustained through 2027-2028"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 1144,
+                "exact_text": "輝達進一步上調2028財年營收成長預測至75%，高於先前預估的70%",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+                "start": 1110
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_price_daily",
+                "field": "open"
+              }
+            ],
+            "statement": "Enter long on TSMC and NVIDIA Taiwan suppliers at the open following NVIDIA's earnings report that raised FY2027 revenue growth guidance to ~75%."
+          },
+          "horizon": "5-10 trading days",
+          "mechanism": "NVIDIA publicly raised revenue growth guidance to ~75% and emphasized TSMC leadership team fully engaged in closing the supply-demand gap; increased NVIDIA demand flows through to its key foundry supplier TSMC, implying higher orders and revenue for TSMC and related Taiwan AI supply-chain names, which should be reflected in stronger price action around the earnings release.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 36,
+                  "exact_text": "輝達上調2028財年營收成長至75% 代理執行長：台積電等供應商全力支持",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+                  "start": 0
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "TSMC shares exhibit positive abnormal returns in the trading days following NVIDIA's guidance raise and TSMC supply-support confirmation.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 2236,
+                  "exact_text": "輝達同時也與供應商密切合作，縮小供需之間的差距，就在這週，「台積電的領導團隊也全力參與協助我們的工作」",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+                  "start": 2185
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "volume"
+              },
+              "statement": "Trading volume in TSMC and NVIDIA supplier stocks rises around the NVIDIA earnings event relative to prior baseline, reflecting the demand news.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1144,
+                  "exact_text": "輝達進一步上調2028財年營收成長預測至75%，高於先前預估的70%",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+                  "start": 1110
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              "statement": "Sustained NVIDIA demand translates into higher subsequent year-over-year monthly revenue growth for TSMC.",
+              "test_kind": "lead_lag",
+              "testability": "testable",
+              "window": {
+                "after": 60,
+                "before": 0
+              }
+            }
+          ],
+          "rule_sketch": "On NVIDIA earnings/guidance-raise event, go long TSMC and Taiwan AI supply-chain stocks; measure abnormal returns in the trading days following the event.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 2236,
+                "exact_text": "輝達同時也與供應商密切合作，縮小供需之間的差距，就在這週，「台積電的領導團隊也全力參與協助我們的工作」",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+                "start": 2185
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_industry_classification",
+                "field": "industry_code"
+              }
+            ],
+            "statement": "Select Taiwan-listed stocks that are NVIDIA supply-chain suppliers, prioritizing TSMC as the named fully-participating foundry supplier."
+          },
+          "signal_inputs": [
+            "tw_price_daily.close",
+            "tw_price_daily.volume",
+            "tw_monthly_revenue.yoy"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan-listed NVIDIA supply-chain stocks, especially TSMC"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911": [
+      {
+        "digest": "sha256:6e53dcaca3ca2d644ca03c8523c262a8d136a7412067959aa42968fc94100256",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 192,
+              "exact_text": "台達電10月營收新台幣746.66億元，年增3成，也比9月成長14.2%，超越今年7月寫下的歷史高點670.73億元，改寫新高",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911",
+              "start": 129
+            },
+            {
+              "end": 343,
+              "exact_text": "AI趨勢與需求沒變，樂觀預估第4季營收比第3季成長，且明年還是成長趨勢",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911",
+              "start": 308
+            }
+          ],
+          "claim": "Delta Electronics' accelerating monthly revenue growth, driven by sustained AI demand, signals continued positive revenue momentum and potential price appreciation.",
+          "conditions": [
+            "Record-high monthly revenue",
+            "Positive YoY and MoM revenue growth",
+            "Management guidance for continued growth"
+          ],
+          "direction": "long",
+          "horizon": "1 quarter",
+          "mechanism": "October revenue hit a record high with 30% YoY and 14.2% MoM growth, surpassing the July peak, driven by unchanged AI trends and demand; management optimistically forecasts Q4 revenue growth over Q3 and continued growth next year, suggesting positive revenue surprises may drive stock returns.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 343,
+                  "exact_text": "AI趨勢與需求沒變，樂觀預估第4季營收比第3季成長，且明年還是成長趨勢",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911",
+                  "start": 308
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              "statement": "Monthly revenue YoY growth will remain positive in subsequent months given sustained AI demand.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 20,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 192,
+                  "exact_text": "台達電10月營收新台幣746.66億元，年增3成，也比9月成長14.2%，超越今年7月寫下的歷史高點670.73億元，改寫新高",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911",
+                  "start": 129
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Stock price will exhibit positive returns following the record-high revenue announcement.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 20,
+                "before": 5
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 165,
+                  "exact_text": "台達電10月營收新台幣746.66億元，年增3成，也比9月成長14.2%",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911",
+                  "start": 129
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "volume"
+              },
+              "statement": "Trading volume will increase around the record revenue announcement reflecting investor attention.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 10,
+                "before": 3
+              }
+            }
+          ],
+          "rule_sketch": "Go long stocks showing accelerating record monthly revenue growth with positive management guidance on sustained demand.",
+          "signal_inputs": [
+            "tw_monthly_revenue.yoy",
+            "tw_monthly_revenue.mom",
+            "tw_monthly_revenue.revenue"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan-listed stocks, AI supply chain"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-cna-202611200034-aspx:cc7f905d8441": [
+      {
+        "digest": "sha256:5168845eda2cf07dfe8a774f3caf531cedfacd2636593b03697a0c4b42a5dcc5",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 1608,
+              "exact_text": "台股昨天跌破年線，多頭結構已改變，如果沒辦法在3天內迅速站回，行情可能陷入整理，時間將拉長；接下來要觀察企業交出的成績單會不會開始出現下修",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611200034-aspx:cc7f905d8441",
+              "start": 1539
+            }
+          ],
+          "claim": "When the Taiwan weighted index breaks below its annual moving average amid fading AI-theme confidence, failure to reclaim the level within roughly 3 trading days signals a prolonged consolidation phase.",
+          "conditions": [
+            "Index has broken below its annual moving average",
+            "AI-theme sentiment deteriorating",
+            "Failure to reclaim the annual line within 3 trading days"
+          ],
+          "direction": "short",
+          "horizon": "days to weeks",
+          "mechanism": "Analysts state the index broke below its annual line and the bullish structure has changed; if it cannot quickly climb back above within 3 days the trend may enter extended consolidation, with subsequent downward earnings revisions to watch.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 1584,
+                  "exact_text": "台股昨天跌破年線，多頭結構已改變，如果沒辦法在3天內迅速站回，行情可能陷入整理，時間將拉長",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611200034-aspx:cc7f905d8441",
+                  "start": 1539
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              },
+              "statement": "After the index breaks below its annual moving average and fails to reclaim it within 3 trading days, index returns over the following 10 days are negative or flat.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 10,
+                "before": 3
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1584,
+                  "exact_text": "如果沒辦法在3天內迅速站回，行情可能陷入整理，時間將拉長",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611200034-aspx:cc7f905d8441",
+                  "start": 1556
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "change_points"
+              },
+              "statement": "Cases where the index reclaims the annual line within 3 trading days show less negative forward returns than cases where it does not (regime split on reclaim success).",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 10,
+                "before": 3
+              }
+            }
+          ],
+          "rule_sketch": "Flag when index close breaks below 1-year moving average; if close fails to recover above the level within 3 trading days, expect negative/range-bound returns over the following weeks.",
+          "signal_inputs": [
+            "tw_index_daily.close",
+            "tw_index_daily.change_points"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan weighted index (TAIEX) and large-cap AI-related constituents"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734": [
+      {
+        "digest": "sha256:edb38334c42d913b364f6e97111ad32aef3724ed2c669e821232467847290936",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 1931,
+              "exact_text": "台股本週前4天重挫5248點，金管會昨天祭出第2波限空令，但仍難敵賣壓",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734",
+              "start": 1896
+            },
+            {
+              "end": 1971,
+              "exact_text": "今天除了大型權值股，中小型股跌勢尤其慘重。今天上市櫃公司合計約365檔個股跌停",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734",
+              "start": 1932
+            }
+          ],
+          "claim": "A new regulatory short-selling restriction (the regulator's second-wave 限空令) imposed during a sharp Taiwan equity selloff fails to stem heavy selling pressure, so the policy event is associated with continued large index declines rather than stabilization.",
+          "conditions": [
+            "During a sharp drawdown with collapsing investor confidence",
+            "Regulator imposes a second-wave short-selling restriction",
+            "Heavy selling pressure and widespread limit-down stocks present"
+          ],
+          "direction": "short",
+          "horizon": "days",
+          "mechanism": "The regulator imposed a second wave of short-selling restrictions effective Nov 20, intended to curb downside pressure, but investor confidence collapsed and selling pressure overwhelmed the measure; the index still fell sharply intraday despite the restriction, indicating the policy intervention did not halt the decline during a sentiment/valuation-driven panic.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 1931,
+                  "exact_text": "台股本週前4天重挫5248點，金管會昨天祭出第2波限空令，但仍難敵賣壓",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734",
+                  "start": 1896
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "change_percent"
+              },
+              "statement": "On and immediately after the short-selling-restriction announcement date, the TAIEX index daily change_percent remains negative rather than reversing positive, indicating the measure did not stop the decline.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 2,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1971,
+                  "exact_text": "今天除了大型權值股，中小型股跌勢尤其慘重。今天上市櫃公司合計約365檔個股跌停",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734",
+                  "start": 1932
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_market_breadth_daily",
+                "field": "stocks_limit_down"
+              },
+              "statement": "Around the restriction date the count of limit-down stocks stays elevated, consistent with selling pressure overwhelming the policy intervention.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 2,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1931,
+                  "exact_text": "台股本週前4天重挫5248點，金管會昨天祭出第2波限空令，但仍難敵賣壓",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734",
+                  "start": 1896
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_margin_transactions",
+                "field": "short_balance"
+              },
+              "statement": "Because the restriction curbs short selling, the market short_balance should decline around the event date even as prices keep falling.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 1
+              }
+            }
+          ],
+          "rule_sketch": "Around the short-selling-restriction announcement date, track index change_percent and breadth; expect continued negative returns and elevated limit-down counts rather than a reversal.",
+          "signal_inputs": [
+            "tw_index_daily.change_percent",
+            "tw_index_daily.close",
+            "tw_margin_transactions.short_balance",
+            "tw_market_breadth_daily.stocks_limit_down"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan listed equity index (TAIEX) and broad market constituents"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b": [
+      {
+        "digest": "sha256:330ecefad9f66b4d23e2670e17e1fa56af51d99ae85a875afa22089126127fef",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 1232,
+              "exact_text": "美元走強、實質殖利率上升及市場波動加劇都對加密貨幣形成壓力，比特幣走勢也日益與股市同步。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b",
+              "start": 1188
+            },
+            {
+              "end": 1070,
+              "exact_text": "人工智慧（AI）類股估值偏高，引發投資人不安，也拖累其他風險資產。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b",
+              "start": 1037
+            }
+          ],
+          "claim": "Bitcoin's price has become increasingly correlated with equity markets, so equity-market stress (driven by AI valuation fears) coincides with Bitcoin drawdowns rather than offsetting them.",
+          "conditions": [
+            "Rising US dollar",
+            "Rising real yields",
+            "Elevated market volatility",
+            "AI valuation concerns weighing on risk assets"
+          ],
+          "direction": "unspecified",
+          "horizon": "days",
+          "mechanism": "A strengthening US dollar, rising real yields, and heightened volatility pressure Bitcoin, and its trajectory has become increasingly synchronized with the stock market; AI-infrastructure spending worries that drag down equities also drag down other risk assets including crypto.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 1232,
+                  "exact_text": "美元走強、實質殖利率上升及市場波動加劇都對加密貨幣形成壓力，比特幣走勢也日益與股市同步。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b",
+                  "start": 1188
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "change_percent"
+              },
+              "statement": "On days when the equity index return is negative, Bitcoin returns tend to be negative as well, reflecting positive Bitcoin-equity return correlation.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1232,
+                  "exact_text": "美元走強、實質殖利率上升及市場波動加劇都對加密貨幣形成壓力，比特幣走勢也日益與股市同步。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b",
+                  "start": 1188
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_macro_cbc",
+                "field": "usd_twd"
+              },
+              "statement": "When the US dollar strengthens, Bitcoin price subsequently declines.",
+              "test_kind": "lead_lag",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1232,
+                  "exact_text": "美元走強、實質殖利率上升及市場波動加劇都對加密貨幣形成壓力，比特幣走勢也日益與股市同步。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b",
+                  "start": 1188
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "ohlcv",
+                "field": "close"
+              },
+              "statement": "During regimes of elevated equity-market volatility, the positive Bitcoin-equity return correlation is stronger than in calm regimes.",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 0
+              }
+            }
+          ],
+          "rule_sketch": "When equity index returns fall and the US dollar strengthens, expect Bitcoin returns to move in the same (negative) direction, reflecting positive Bitcoin-equity return correlation and negative USD sensitivity.",
+          "signal_inputs": [
+            "tw_macro_cbc.usd_twd",
+            "tw_index_daily.change_percent",
+            "ohlcv.close"
+          ],
+          "testability": "testable",
+          "universe": "Bitcoin and broad equity indices"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9908679:57131e171329": [
+      {
+        "digest": "sha256:be3a0290bac20605204e1348a361c68201f0d75d8999e074ff77a05083c8b3b7",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 2915,
+              "exact_text": "市場分析指出，若美國聯準會（Fed）於2026年12月再次升息，使市場利率維持高檔，將提高持有黃金的機會成本。由於黃金本身不具孳息特性，當美國公債殖利率走升時，黃金的相對需求將受到短暫壓抑；同時，高利率環境亦會支撐美元走勢，對以美元計價的金價形成短期壓力。",
+              "source_record_id": "collector:collector-news-rss:news-udn-9908679:57131e171329",
+              "start": 2787
+            }
+          ],
+          "claim": "If the Fed raises rates in December 2026, higher market rates and a stronger USD will exert short-term downward pressure on USD-denominated gold prices, because non-yielding gold's holding cost rises when Treasury yields climb.",
+          "conditions": [
+            "Fed raises rates in December 2026",
+            "US Treasury yields stay elevated",
+            "USD strengthens on higher rates"
+          ],
+          "direction": "long",
+          "horizon": "short-term pressure within long-term uptrend",
+          "mechanism": "Gold pays no yield, so when the Fed hikes rates and US Treasury yields rise, the opportunity cost of holding gold increases and relative demand is temporarily suppressed; higher rates also support the USD, pressuring USD-priced gold in the short term, even as long-term central-bank buying underpins prices.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 2915,
+                  "exact_text": "市場分析指出，若美國聯準會（Fed）於2026年12月再次升息，使市場利率維持高檔，將提高持有黃金的機會成本。由於黃金本身不具孳息特性，當美國公債殖利率走升時，黃金的相對需求將受到短暫壓抑；同時，高利率環境亦會支撐美元走勢，對以美元計價的金價形成短期壓力。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9908679:57131e171329",
+                  "start": 2787
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_macro_cbc",
+                "field": "policy_rate"
+              },
+              "statement": "A Fed rate hike (rise in policy rate) is associated with short-term downward pressure on USD-priced gold and gold-mining-linked prices in the days following the hike.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 10,
+                "before": 5
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 2915,
+                  "exact_text": "同時，高利率環境亦會支撐美元走勢，對以美元計價的金價形成短期壓力。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9908679:57131e171329",
+                  "start": 2882
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_macro_cbc",
+                "field": "usd_twd"
+              },
+              "statement": "A stronger USD (higher USD/TWD) is contemporaneously associated with lower USD-denominated gold-linked prices over short windows.",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 5
+              }
+            }
+          ],
+          "rule_sketch": "When policy_rate rises and USD strengthens, expect short-term negative pressure on gold-linked prices; treat pullbacks as long-term entry points.",
+          "signal_inputs": [
+            "tw_macro_cbc.policy_rate",
+            "tw_macro_cbc.usd_twd"
+          ],
+          "testability": "testable",
+          "universe": "Gold and gold-mining-linked instruments (e.g., gold mining ETF 009832)"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9909913:551206874e69": [
+      {
+        "digest": "sha256:6cf6ab6ac83d81c82d6c2807e391446c15a0b7c13e973a294bd0972f69c13d41",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 27,
+              "exact_text": "美股期貨勁揚 法人：台股選後拚重返4萬點12月波動收斂",
+              "source_record_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+              "start": 0
+            },
+            {
+              "end": 2952,
+              "exact_text": "市場恐慌因素降低，台股籌碼漸沉澱，九合一選後行情回歸基本面，台股走勢震盪反彈格局，加權指數今天收月線挑戰重返4萬點，12月波動率可漸收斂",
+              "source_record_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+              "start": 2884
+            },
+            {
+              "end": 5882,
+              "exact_text": "歷年12月行情上漲機率超越7成以上，預期九合一選後行情開始反映價值面，台股走勢震盪反彈格局，看好跌深AI供應鏈仍可望受惠黃仁勳回任效應",
+              "source_record_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+              "start": 5815
+            }
+          ],
+          "claim": "After the nine-in-one local elections, with panic factors reduced and chips settling, the Taiwan weighted index will mount a volatile rebound challenging a return to 40,000 points, with December volatility converging as beaten-down AI supply-chain names benefit.",
+          "conditions": [
+            "Post nine-in-one elections",
+            "Reduced market panic factors",
+            "December seasonality historically up >70%",
+            "Institutional chips settling"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 2952,
+                "exact_text": "市場恐慌因素降低，台股籌碼漸沉澱，九合一選後行情回歸基本面，台股走勢震盪反彈格局，加權指數今天收月線挑戰重返4萬點，12月波動率可漸收斂",
+                "source_record_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+                "start": 2884
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Buy after the nine-in-one election as the index challenges a return to 40,000 points amid a volatile upward trend in December."
+          },
+          "horizon": "December (about 1 month)",
+          "mechanism": "Post-election fear subsides and institutional positioning settles; the rally reverts to fundamentals. A strong TSMC ADR implies a ~7% premium over spot, and historically December rises over 70% of the time, driving a volatile rebound especially in beaten-down AI supply-chain stocks.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 2952,
+                  "exact_text": "市場恐慌因素降低，台股籌碼漸沉澱，九合一選後行情回歸基本面，台股走勢震盪反彈格局，加權指數今天收月線挑戰重返4萬點，12月波動率可漸收斂",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+                  "start": 2884
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              },
+              "statement": "In the month following the nine-in-one election, the Taiwan weighted index will rise, challenging a return toward 40,000 points.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 20,
+                "before": 5
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 2952,
+                  "exact_text": "市場恐慌因素降低，台股籌碼漸沉澱，九合一選後行情回歸基本面，台股走勢震盪反彈格局，加權指數今天收月線挑戰重返4萬點，12月波動率可漸收斂",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+                  "start": 2884
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              },
+              "statement": "Realized volatility of the Taiwan index will converge (decline) during December relative to the pre-election period.",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 20,
+                "before": 10
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5882,
+                  "exact_text": "歷年12月行情上漲機率超越7成以上，預期九合一選後行情開始反映價值面，台股走勢震盪反彈格局，看好跌深AI供應鏈仍可望受惠黃仁勳回任效應",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+                  "start": 5815
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Beaten-down AI supply-chain stocks will outperform, rebounding more strongly during the post-election December period.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 20,
+                "before": 5
+              }
+            }
+          ],
+          "rule_sketch": "Long beaten-down AI supply-chain stocks after local elections; expect index to rebound toward 40,000 with lower December realized volatility.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 5882,
+                "exact_text": "歷年12月行情上漲機率超越7成以上，預期九合一選後行情開始反映價值面，台股走勢震盪反彈格局，看好跌深AI供應鏈仍可望受惠黃仁勳回任效應",
+                "source_record_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+                "start": 5815
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_industry_classification",
+                "field": "industry_code"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              {
+                "dataset": "tw_valuation_bwibbu",
+                "field": "pe_ratio"
+              }
+            ],
+            "statement": "Select beaten-down AI supply-chain stocks that were heavily corrected pre-election and whose valuations now reflect value."
+          },
+          "signal_inputs": [
+            "tw_index_daily.close",
+            "tw_price_daily.close",
+            "tw_valuation_bwibbu.pe_ratio",
+            "tw_market_institutional_flows.foreign_net_shares",
+            "tw_market_institutional_flows.trust_net_shares"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan listed/OTC equities, especially AI supply-chain"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9": [
+      {
+        "digest": "sha256:468dfebd63562787a8a093eaa4e93ca1432c97e95f1658a946b8d19fdf00e0ae",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 3039,
+              "exact_text": "上周祭出<a href=\"https://udn.com/search/tagging/2/%E5%BA%AB%E8%97%8F%E8%82%A1\" rel=\"庫藏股\" data-rel=\"/2/124336\" class=\"tag\"><strong>庫藏股</strong></a><a href=\"https://udn.com/search/tagging/2/%E8%AD%B7%E7%9B%A4\" rel=\"護盤\" data-rel=\"/2/107336\" class=\"tag\"><strong>護盤</strong></a>，30日開高後一度衝達漲停10,560元，重返萬元，盤中漲幅逾5%。",
+              "source_record_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+              "start": 2736
+            }
+          ],
+          "claim": "A buyback (treasury stock) program announced to defend a sharply fallen stock price is associated with short-term price support, producing an upward price reaction around the buyback-driven session.",
+          "conditions": [
+            "Stock has experienced a large prior drawdown (~66.5% from peak)",
+            "Board has resolved to implement a treasury-stock buyback",
+            "Fundamentals strong (record monthly revenue growth, rising order book)"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 5793,
+                "exact_text": "信驊一開盤就衝上萬元，早盤以10,555元開高後衝達漲停10,560元，但也曾一度下滑至9,920元，之後再往上拉升，重返萬元。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+                "start": 5729
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_price_daily",
+                "field": "open"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Buy around the session following the treasury-stock buyback announcement when the stock opens higher and rebounds back above the prior round-number level (NT$10,000), targeting the move toward limit-up."
+          },
+          "horizon": "days",
+          "mechanism": "After Aspeed fell ~66.5% from its peak, the board approved a treasury-stock buyback to maintain the company's credit and shareholder equity. Buyback demand plus strong fundamentals (record October revenue +177.78% YoY, 2027 order book already exceeding full-year 2026 revenue, double-digit price hikes from Q4) drive the stock back above NT$10,000 and toward the daily limit-up.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 3039,
+                  "exact_text": "30日開高後一度衝達漲停10,560元，重返萬元，盤中漲幅逾5%。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+                  "start": 3006
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Around the buyback announcement/defense session, the stock exhibits a positive price reaction (close rises).",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5793,
+                  "exact_text": "信驊一開盤就衝上萬元，早盤以10,555元開高後衝達漲停10,560元，但也曾一度下滑至9,920元，之後再往上拉升，重返萬元。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+                  "start": 5729
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "volume"
+              },
+              "statement": "Trading volume increases around the buyback-driven rebound session relative to prior sessions.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 2,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 3136,
+                  "exact_text": "信驊10月合併營收20.3億元，月增24.03%、年增177.78%，連續12個月改寫新高，累計今年前10月營收138.34億元，年增87.65%",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+                  "start": 3063
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              "statement": "Months with strong year-over-year revenue growth coincide with stronger subsequent stock performance (fundamental support for the rebound).",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 20,
+                "before": 0
+              }
+            }
+          ],
+          "rule_sketch": "On buyback announcement following a large drawdown, expect positive short-horizon returns and elevated volume as the stock rebounds toward prior round-number levels.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 5705,
+                "exact_text": "但近期台股大幅回檔，信驊股價也直往下跌，2萬元、1萬元關卡相繼失守，董事會決議實施庫藏股，以維護公司信用及股東權益。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+                "start": 5647
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Select Taiwan-listed stocks that have fallen sharply from a recent peak and whose board has resolved to implement a treasury-stock (buyback) program; Aspeed (5274) is the subject example."
+          },
+          "signal_inputs": [
+            "tw_price_daily.close",
+            "tw_monthly_revenue.yoy",
+            "tw_price_daily.volume"
+          ],
+          "testability": "testable",
+          "universe": "Single stock: Aspeed Technology (5274), Taiwan listed"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93": [
+      {
+        "digest": "sha256:75a6e309db4f3f0b98f366ed7d4903fd068f337a8338608f3beccf64ba37838a",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 6130,
+              "exact_text": "若美國經濟數據未進一步強化Fed鷹派政策預期，加上外資賣壓逐步收斂，台股有機會延續築底反彈；反之，若美債殖利率與美元再度走高、AI科技股重新承壓，指數仍可能面臨較大幅度震盪。",
+              "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+              "start": 6043
+            }
+          ],
+          "claim": "After Taiwan's weighted index undergoes rapid correction, if US economic data does not further reinforce Fed hawkish expectations and foreign investor selling pressure converges, the index can extend a bottoming rebound; otherwise it faces larger swings.",
+          "conditions": [
+            "Index has undergone rapid correction releasing high-valuation pressure",
+            "US jobs/economic data does not further reinforce Fed hawkish expectations",
+            "Foreign investor selling pressure gradually converges",
+            "AI/semiconductor stocks do not come under renewed pressure"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 5823,
+                "exact_text": "短線操作宜避免在指數大幅反彈後追高，並持續觀察外資等資金動向、大型權值股能否穩定領軍、美債殖利率與美元走勢，以及指數能否有效站穩年線，作為判斷市場是否真正止穩的重要訊號。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                "start": 5738
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_market_institutional_flows",
+                "field": "foreign_net_shares"
+              },
+              {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Avoid chasing highs after a large index rebound; wait for signals of stabilization such as converging foreign selling, large-cap weighted stocks leading steadily, and the index effectively holding its annual moving average before buying."
+          },
+          "horizon": "short-term (1-2 weeks)",
+          "mechanism": "Taiwan equities are in a high-volatility bottoming phase after rapid correction. Market focus shifts from themes to fundamentals; foreign capital flows, Fed policy expectations driven by US jobs data, and whether AI/semiconductor stocks stabilize directly drive Taiwan's AI supply chain and index direction. Converging foreign selling plus non-hawkish data supports rebound; rising US yields/USD and renewed AI pressure risk larger swings.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 6130,
+                  "exact_text": "若美國經濟數據未進一步強化Fed鷹派政策預期，加上外資賣壓逐步收斂，台股有機會延續築底反彈；反之，若美債殖利率與美元再度走高、AI科技股重新承壓，指數仍可能面臨較大幅度震盪。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                  "start": 6043
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              },
+              "statement": "When foreign investor net selling converges (becomes less negative), the Taiwan weighted index tends to rise over the following days, consistent with the mechanism that converging foreign selling supports a bottoming rebound.",
+              "test_kind": "lead_lag",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 5
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5823,
+                  "exact_text": "短線操作宜避免在指數大幅反彈後追高，並持續觀察外資等資金動向、大型權值股能否穩定領軍、美債殖利率與美元走勢，以及指數能否有效站穩年線，作為判斷市場是否真正止穩的重要訊號。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                  "start": 5738
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_market_institutional_flows",
+                "field": "foreign_net_shares"
+              },
+              "statement": "Days with larger foreign net selling are associated with lower subsequent index returns, as persistent foreign selling pressure drives larger downside swings.",
+              "test_kind": "dose_response",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5439,
+                  "exact_text": "近期AI科技股震盪加劇，市場對AI資本支出與實際獲利貢獻檢視日益嚴格，美國大型科技股及半導體族群能否止穩，也將直接牽動台灣AI供應鏈與半導體族群的投資氣氛。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                  "start": 5361
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "US large-cap tech/semiconductor stabilization leads Taiwan's semiconductor supply-chain stocks in the same direction, reflecting the stated linkage between US tech and Taiwan's AI supply chain.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 1
+              }
+            }
+          ],
+          "rule_sketch": "In a post-correction bottoming regime, go long the index when foreign net flows turn less negative and US data is non-hawkish; reduce exposure when foreign selling and index volatility rise.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 5983,
+                "exact_text": "中長期仍可留意AI、先進製程、先進封裝、高速傳輸及AI伺服器等具結構性需求支撐的領域。不過，在市場由題材驅動逐漸回歸基本面的環境下，選股應更重視營收成長、毛利率、現金流及實質獲利能力，並適度降低僅具題材、但缺乏獲利支撐的高估值個股曝險。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                "start": 5865
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              {
+                "dataset": "tw_valuation_bwibbu",
+                "field": "pe_ratio"
+              }
+            ],
+            "statement": "Focus on the Taiwan weighted index and the AI/advanced-process/advanced-packaging/high-speed-transmission/AI-server supply chain and large-cap weighted stocks, preferring names with revenue growth, gross margin, cash flow and real earnings while reducing exposure to high-valuation theme-only stocks lacking earnings support."
+          },
+          "signal_inputs": [
+            "tw_market_institutional_flows.foreign_net_shares",
+            "tw_index_daily.close",
+            "tw_macro_cbc.policy_rate",
+            "tw_price_daily.close"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan weighted index and AI/semiconductor supply chain, large-cap weighted stocks"
+        }
+      }
+    ]
+  }
+}
