@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +22,8 @@ REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIE
             "ACCEPTANCE_OPERATOR_CLIENT_ID", "ACCEPTANCE_OPERATOR_CLIENT_SECRET",
             "ACCEPTANCE_MEETING_ACTION_TENANT", "ACCEPTANCE_MEETING_ACTION_TYPE", "ACCEPTANCE_MEETING_ACTION_SUBJECT")
 MAX_BYTES = 8 * 1024 * 1024
+MAX_REQUESTS = 96
+MAX_SECONDS = 240
 
 
 def _load():
@@ -80,7 +83,9 @@ def observe(module, operator, viewer, m1, m2, scope, packets):
             report["unavailable"].append("Research:viewer_list_read")
         report["viewer_negative"] = {"actor_id": me["operator_id"], "role": "viewer", "denied_ticket_ids": denied}
     if report["failed"] or report["unavailable"]:
-        report.update(passed=False, pending=False, verdict="violation" if report["failed"] else "unavailable")
+        report["denied"] = [s for s in report["unavailable"] if s.endswith((":http_401", ":http_403"))]
+        report.update(passed=False, pending=False, verdict="violation" if report["failed"] else
+                      "denied" if report["denied"] else "unavailable")
     return report
 
 
@@ -97,17 +102,26 @@ def main() -> int:
         return 77
     base = os.environ["ACCEPTANCE_BFF_URL"].rstrip("/")
     scope = tuple(os.environ["ACCEPTANCE_MEETING_ACTION_" + key].strip() for key in ("TENANT", "TYPE", "SUBJECT"))
+    deadline, requests = time.monotonic() + MAX_SECONDS, 0
+
+    def request(req):
+        nonlocal requests
+        requests += 1
+        # At most one in-flight 15s read can extend this deadline.
+        if requests > MAX_REQUESTS or time.monotonic() >= deadline:
+            raise RuntimeError("observation_budget_exhausted")
+        return _request(req)
 
     def login(role):
         prefix = "ACCEPTANCE_" + role.upper()
         body = json.dumps({"grant_type": "client_credentials", "client_id": os.environ[prefix + "_CLIENT_ID"],
                            "client_secret": os.environ[prefix + "_CLIENT_SECRET"],
                            "roles": [role], "tenant_id": scope[0]}).encode()
-        token = _request(urllib.request.Request(base + "/bff/auth/dev-login", data=body, method="POST",
+        token = request(urllib.request.Request(base + "/bff/auth/dev-login", data=body, method="POST",
                                                headers={"Content-Type": "application/json"})).get("access_token")
         if not token:
             raise RuntimeError("no_access_token")
-        return lambda path: _request(urllib.request.Request(base + path, method="GET",
+        return lambda path: request(urllib.request.Request(base + path, method="GET",
                                       headers={"Authorization": "Bearer " + token}))
 
     try:

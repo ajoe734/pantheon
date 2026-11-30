@@ -1,0 +1,226 @@
+{
+  "observed_at": "2026-11-30T04:50:17.056973+00:00",
+  "pair_before": {
+    "fe": "14c5441fe09d57f30cd089f7512811bb9b72f431",
+    "bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "manifest_bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "root": "46279698137",
+    "profile": "operator-live"
+  },
+  "credential_source": "existing served BFF dev-login OPERATOR_A and VIEWER credentials; no token minting",
+  "observations": [
+    {
+      "m1": "mtg-9857b34f04dac356",
+      "exit_status": 77,
+      "report": {
+        "cycles": [
+          {
+            "decision_states": [
+              "rejected"
+            ],
+            "packet_id": "ooda-persona-4abbfbdd50fe623b5cf988bb25dd21529bc688e489986af7a7c1deb715fa14b0",
+            "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc"
+          }
+        ],
+        "denied": [],
+        "failed": [],
+        "m1": "mtg-9857b34f04dac356",
+        "m1_valid": true,
+        "m2": null,
+        "passed": false,
+        "pending": true,
+        "pending_observations": [
+          "owner_submission:rt-action-2062525f1f69efb40a3dee02571203bc",
+          "independent_acceptance:rt-action-2062525f1f69efb40a3dee02571203bc",
+          "human_assignment_submission_or_request_input_resume_same_ticket",
+          "persona_cycle_submission_receipt_and_citations:rt-action-2062525f1f69efb40a3dee02571203bc",
+          "m2_same_series_natural_review"
+        ],
+        "reader": {
+          "actor_id": "pantheon-dev-operator-a",
+          "role": "operator",
+          "tenant_id": "tenant-dev"
+        },
+        "tickets": [
+          {
+            "accepted": false,
+            "assignee_kind": "persona",
+            "owner": "persona-6507750312870d03a241",
+            "revision": 0,
+            "state": "open",
+            "submitted": false,
+            "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc"
+          }
+        ],
+        "unavailable": [],
+        "verdict": "pending",
+        "viewer_negative": {
+          "actor_id": "pantheon-dev-viewer",
+          "denied_ticket_ids": [
+            "rt-action-2062525f1f69efb40a3dee02571203bc"
+          ],
+          "role": "viewer"
+        }
+      },
+      "stderr_empty": true
+    },
+    {
+      "m1": "mtg-34ee6bcfe9cf8d22",
+      "exit_status": 77,
+      "report": {
+        "cycles": [],
+        "denied": [],
+        "failed": [],
+        "m1": "mtg-34ee6bcfe9cf8d22",
+        "m1_valid": true,
+        "m2": null,
+        "passed": false,
+        "pending": true,
+        "pending_observations": [
+          "owner_submission:rt-action-16f4b51de06f6629684a6ab4402dbc5a",
+          "independent_acceptance:rt-action-16f4b51de06f6629684a6ab4402dbc5a",
+          "human_assignment_submission_or_request_input_resume_same_ticket",
+          "persona_cycle_submission_receipt_and_citations:rt-action-16f4b51de06f6629684a6ab4402dbc5a",
+          "m2_same_series_natural_review"
+        ],
+        "reader": {
+          "actor_id": "pantheon-dev-operator-a",
+          "role": "operator",
+          "tenant_id": "tenant-dev"
+        },
+        "tickets": [
+          {
+            "accepted": false,
+            "assignee_kind": "persona",
+            "owner": "persona-ee7112a829d38b9135ac",
+            "revision": 0,
+            "state": "open",
+            "submitted": false,
+            "ticket_id": "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+          }
+        ],
+        "unavailable": [],
+        "verdict": "pending",
+        "viewer_negative": {
+          "actor_id": "pantheon-dev-viewer",
+          "denied_ticket_ids": [
+            "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+          ],
+          "role": "viewer"
+        }
+      },
+      "stderr_empty": true
+    },
+    {
+      "m1": "mtg-dab680d691cfab61",
+      "exit_status": 77,
+      "report": {
+        "cycles": [],
+        "denied": [],
+        "failed": [],
+        "m1": "mtg-dab680d691cfab61",
+        "m1_valid": true,
+        "m2": null,
+        "passed": false,
+        "pending": true,
+        "pending_observations": [
+          "owner_submission:rt-action-978778a2e816de5292558b64c31fb79e",
+          "independent_acceptance:rt-action-978778a2e816de5292558b64c31fb79e",
+          "human_assignment_submission_or_request_input_resume_same_ticket",
+          "persona_cycle_submission_receipt_and_citations:rt-action-978778a2e816de5292558b64c31fb79e",
+          "m2_same_series_natural_review"
+        ],
+        "reader": {
+          "actor_id": "pantheon-dev-operator-a",
+          "role": "operator",
+          "tenant_id": "tenant-dev"
+        },
+        "tickets": [
+          {
+            "accepted": false,
+            "assignee_kind": "persona",
+            "owner": "persona-2448c7053e33ea48da47",
+            "revision": 0,
+            "state": "open",
+            "submitted": false,
+            "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e"
+          }
+        ],
+        "unavailable": [],
+        "verdict": "pending",
+        "viewer_negative": {
+          "actor_id": "pantheon-dev-viewer",
+          "denied_ticket_ids": [
+            "rt-action-978778a2e816de5292558b64c31fb79e"
+          ],
+          "role": "viewer"
+        }
+      },
+      "stderr_empty": true
+    },
+    {
+      "m1": "mtg-e585f6a827ede4d4",
+      "exit_status": 77,
+      "report": {
+        "cycles": [],
+        "denied": [],
+        "failed": [],
+        "m1": "mtg-e585f6a827ede4d4",
+        "m1_valid": true,
+        "m2": null,
+        "passed": false,
+        "pending": true,
+        "pending_observations": [
+          "owner_submission:rt-action-ac71eba28b4007b1941a4c4adceab910",
+          "independent_acceptance:rt-action-ac71eba28b4007b1941a4c4adceab910",
+          "human_assignment_submission_or_request_input_resume_same_ticket",
+          "persona_cycle_submission_receipt_and_citations:rt-action-ac71eba28b4007b1941a4c4adceab910",
+          "m2_same_series_natural_review"
+        ],
+        "reader": {
+          "actor_id": "pantheon-dev-operator-a",
+          "role": "operator",
+          "tenant_id": "tenant-dev"
+        },
+        "tickets": [
+          {
+            "accepted": false,
+            "assignee_kind": "persona",
+            "owner": "persona-6507750312870d03a241",
+            "revision": 0,
+            "state": "open",
+            "submitted": false,
+            "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910"
+          }
+        ],
+        "unavailable": [],
+        "verdict": "pending",
+        "viewer_negative": {
+          "actor_id": "pantheon-dev-viewer",
+          "denied_ticket_ids": [
+            "rt-action-ac71eba28b4007b1941a4c4adceab910"
+          ],
+          "role": "viewer"
+        }
+      },
+      "stderr_empty": true
+    }
+  ],
+  "deployed_executable": {
+    "sha256": "ac537280bb1371a4ff3c96a54421212226dcb63c5f68e89295fa1cc2b58e3e97",
+    "role": "viewer (verified source)",
+    "m2_absent_behavior": "returns before reading M1 (verified source)"
+  },
+  "candidate_sha256": {
+    "acceptance/probes/meeting-action-followthrough": "8d9bdb3991da09b2f000127dc3a4c57172c974c3ed2e5e153e7c535471057bda",
+    "acceptance/meeting_action_followthrough.py": "24205fe192b287bd51e1c3c786eea9b9d995440269d5818ca652ad1883abd04b"
+  },
+  "pair_after": {
+    "fe": "14c5441fe09d57f30cd089f7512811bb9b72f431",
+    "bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "manifest_bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "root": "46279698137",
+    "profile": "operator-live"
+  },
+  "pair_stable": true
+}

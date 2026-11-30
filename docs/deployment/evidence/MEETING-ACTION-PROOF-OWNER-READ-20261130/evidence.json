@@ -1,0 +1,68 @@
+{
+  "task_id": "MEETING-ACTION-PROOF-OWNER-READ-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "review_state": "awaiting independent exact-head review",
+  "root_cause_class": "RC2 WP2.3 meeting-action execution, existing register incident / PR #8078",
+  "scope": "Repair the existing GET-only proof's authenticated owner reads and current safe DTO joins; preserve viewer denial and strict whole-chain obligations.",
+  "artifacts": [
+    "acceptance/probes/meeting-action-followthrough",
+    "acceptance/meeting_action_followthrough.py",
+    "acceptance/test_meeting_action_followthrough.py",
+    "acceptance/README.md",
+    "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/README.md",
+    "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-shapes.redacted.json",
+    "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-observation.json"
+  ],
+  "validation": {
+    "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py",
+    "result": "83 passed in 5.34s; exit 0",
+    "diff_check": "git diff --check: exit 0",
+    "hosted": "Normal executable, supplied with existing operator-A and viewer credentials via environment, four original real M1 meetings; all product reads GET-only. Four terminal exits 77/pending, no violations or unavailable reads. Exact candidate hashes and stable served FE/BFF pair are recorded in hosted-observation.json. Operator positives and unrelated viewer negatives verified for all four tickets. This is successful observation of pending work, not a whole-chain pass or deployment of the source candidate."
+  },
+  "current_runtime": {
+    "bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "fe": "14c5441fe09d57f30cd089f7512811bb9b72f431",
+    "root": "46279698137",
+    "profile": "operator-live",
+    "old_executable_sha256": "ac537280bb1371a4ff3c96a54421212226dcb63c5f68e89295fa1cc2b58e3e97"
+  },
+  "pending_observation_owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 (existing RC2 WP2.3 chain; original MEETING-HOSTED-ACCEPTANCE-20261115 archive preserved)",
+  "pending_obligations": [
+    "Actual owner submission on the existing four open tickets",
+    "Independent acceptance, distinct from submission",
+    "Genuine submitted human assignment or request, input and resumed owner submission on the same ticket",
+    "Persona cycle submission receipt and resolved recorded citations",
+    "Natural distinct same-series M2 with frozen evidence inputs and recorded review/citations"
+  ],
+  "runtime_budget": {
+    "cadence": "on-demand observation only; no new recurring work",
+    "max_actions": 24,
+    "max_explicit_packets": 12,
+    "max_requests_including_login": 96,
+    "max_response_bytes": 8388608,
+    "per_request_timeout_seconds": 15,
+    "total_request_admission_seconds": 240,
+    "maximum_with_inflight_seconds": 255,
+    "persistent_writers": 0,
+    "daily_growth_bytes": 0,
+    "cap_and_cleanup": "No stored product rows/files. Stdout only. Temporary hosted candidate directory was automatically removed. Finite static redacted fixtures and evidence are task artifacts. No storage-manifest registration needed."
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 WP2.3",
+      "owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 / existing persona-loop coordinator",
+      "finding": "Four existing work orders remain open revision 0; observed packet decisions are rejected. The separate PERSONA-MEETING-ACTION-CONSULTATION-READ-20261130 transport repair still needs deployment and a real eligible cycle submission; M2 and human work remain unobserved. Do not manufacture events or create a new release gate."
+    },
+    {
+      "class": "RC1 / existing BFF availability ownership",
+      "owner": "RC1 coordinator",
+      "finding": "One contract-inspection operator dev-login returned HTTP 502; a later bounded inspection and all four normal final probe runs succeeded. Record this availability instance without treating a successful retry as its repair. No proxy/auth availability change is included."
+    },
+    {
+      "class": "RC2 WP2.3 safe evidence reads",
+      "owner": "Research evidence_notes / Persona case_file_view / Consultation prior_actions and action_read",
+      "finding": "Historical note bodies, withheld case citations or incomplete frozen owner scans can be unavailable through current safe UI paths. The checker names the owning field and remains nonzero; it does not expose private evidence or invent prior_action_evidence."
+    }
+  ]
+}

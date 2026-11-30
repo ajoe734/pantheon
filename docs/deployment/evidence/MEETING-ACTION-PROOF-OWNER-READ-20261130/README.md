@@ -1,0 +1,105 @@
+# Meeting action proof owner-read repair
+
+Task: `MEETING-ACTION-PROOF-OWNER-READ-20261130`. Owner Codex; independent reviewer Claude2.
+Existing incident class: RC2 WP2.3, W47/W48 meeting-action execution row, register PR #8078.
+
+The old executable in the running BFF image has SHA256
+`ac537280bb1371a4ff3c96a54421212226dcb63c5f68e89295fa1cc2b58e3e97`.
+Read directly from `/workspace/acceptance/probes/meeting-action-followthrough` in the served
+`pantheon-operator-bff-1` container: it is byte-identical to the pre-repair repository executable.
+It uses viewer credentials and exits before reading M1 when M2 is absent. The served pair during
+inspection and normal-entry observation was BFF `7a71cef60ddde06310ca479e5b2e7843a23965fc`,
+FE `14c5441fe09d57f30cd089f7512811bb9b72f431`, deployment Root `46279698137`,
+frontend profile `operator-live`. These identities describe the observed product, not deployment
+of this source repair.
+
+`hosted-shapes.redacted.json` was derived from the actual operator and viewer GET responses on
+2026-11-30: `/bff/me`, Management minutes, Research ticket detail and the existing OODA detail UI
+route. Private prose is replaced by `[redacted]`; prompts, auth sessions, unrelated telemetry and
+private-memory content are omitted. IDs and existing nesting remain. No `tenant_id`,
+`meeting_series` or `prior_action_evidence` was added to the minutes. Component tests extend this
+shape using Research's real note digest and lifecycle contracts; their synthetic completion is
+only component validation, never hosted acceptance. The executable has no fixture mode.
+
+The actual DTO contracts were inspected in BFF `meetings/client.py`, auth `handlers.py`,
+Research `write_owner.py`, Consultation `meeting_outputs.py` and Persona
+`persona_cycle_controller.py`. The runner uses the existing dev-login `roles` and `tenant_id`
+options, dedicated operator-A credentials and unrelated viewer credentials from the served BFF's
+existing credential configuration. No credentials, JWT signing material, private prompts or note
+bodies are recorded. Tokens stay in the subprocess's memory; no browser refresh session is made.
+Only authentication uses POST; all product observations are GETs. The source candidate was
+executed from a temporary directory on the dev host, automatically removed afterwards; no image,
+deployment, service or product record was changed.
+
+`hosted-observation.json` records four normal executable invocations, their terminal exit statuses,
+exact candidate hashes and pair before/after. Every operator detail is readable; every unrelated
+viewer ticket read is 404 and the corresponding scoped list is empty. Each real ticket remains
+`open`, revision 0. The primary Persona packet records a cited but rejected action decision.
+The result is **pending, exit 77**, with separate obligations for owner submission, independent
+acceptance, human assignment/submission or request/input/resumption on the same work order,
+Persona cycle submission receipt/citations, and natural M2. An unrelated viewer denial is positive
+privacy evidence, not a broken Research reader.
+
+M2 joins use the recorded public `prior_actions` evidence refs and `evidence_available`,
+`action_read.pages`/owner queries and reviews, plus Research's submission/review history. The
+Consultation owner sets `evidence_available` false when its frozen evidence read fails. No current
+owner state can retroactively excuse missing M2 work. A partial owner scan or hidden historical
+note/case file is unavailable, with field and owner named, and cannot pass. Cycle submission joins
+the Persona, tenant, packet, tool run, ticket, Research receipt and recorded resolved case citations.
+No new product route, privilege, recurring job, release gate or persistent writer is introduced.
+
+Validation:
+
+```bash
+timeout 60 "$PANTHEON_DEPENDENCY_PYTHON" -m pytest -q \
+  acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py
+git diff --check
+```
+
+83 tests passed. The tests cover operator-positive/viewer-negative behavior through the actual
+probe main entry point, missing M2 with valid/invalid M1, distinct denied/unavailable states,
+legacy W47, changed series/tenant, note integrity and actors, self-review, pending human work,
+incomplete scans, frozen M2 evidence/review inputs, future snapshots and cycle receipts/citations.
+The broader release discovery tests pass; release-switch behavior and probe discovery are unchanged.
+
+To repeat the hosted observation, supply the existing operator/viewer client environment variables
+from their approved credential source, then run the normal executable with the following nonsecret
+observation inputs (do not put secrets in command arguments):
+
+```bash
+ACCEPTANCE_BFF_URL=https://api.dev.mvl-cap.tw \
+ACCEPTANCE_MEETING_ACTION_TENANT=tenant-dev \
+ACCEPTANCE_MEETING_ACTION_TYPE=MT-1 \
+ACCEPTANCE_MEETING_ACTION_SUBJECT=pool:persona-6507750312870d03a241 \
+ACCEPTANCE_MEETING_ACTION_M1=mtg-9857b34f04dac356 \
+ACCEPTANCE_MEETING_ACTION_PACKETS=ooda-persona-4abbfbdd50fe623b5cf988bb25dd21529bc688e489986af7a7c1deb715fa14b0 \
+python3 acceptance/probes/meeting-action-followthrough
+```
+
+Keep M2 unset until an actual later same-series meeting exists. Its current absence must not block
+a release switch or trigger data fabrication. Continuing natural-event observation stays with
+`PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112`; the original
+`MEETING-HOSTED-ACCEPTANCE-20261115` archive remains historical evidence.
+
+Runtime budget: on demand only, at most 24 actions, 12 named packets, 96 requests including
+2 dev-login exchanges, 8 MiB per response, 15 seconds per request and a 240-second total request
+admission deadline plus one in-flight request (maximum 255 seconds). Output is stdout only.
+New recurring cadence, stored product rows/files, daily growth and cleanup work: all zero.
+The finite redacted fixture and evidence are committed task artifacts, not a new runtime store.
+
+Residual findings to retain in handoff:
+
+- The existing four work orders still need actual execution and acceptance, human handoff and
+  natural M2; these remain with RC2 WP2.3 and the existing Persona cycle hosted owner. No new task
+  is opened by this proof repair. The separately owned Consultation reader repair must be deployed
+  and observed in a real eligible cycle; an HTTP transport check alone does not prove execution.
+- During contract inspection one operator dev-login request returned HTTP 502. A fresh bounded
+  inspection and all four normal probe invocations succeeded. This availability instance belongs
+  to existing RC1/BFF availability ownership; no auth, proxy or availability repair is in this task.
+- If an older submitted note is no longer in Research detail, or a case citation is withheld by
+  the existing safe UI projection, the probe names that field's owner and stays nonzero. It does
+  not fetch private Consultation context or broaden the BFF projection.
+
+Source publication requires the normal exact-head handoff to Claude2, canonical approval/checks
+and supervisor integration. Whole-chain hosted acceptance remains pending; no approval or merge
+evidence is fabricated in this owner manifest.

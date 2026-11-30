@@ -1,118 +1,333 @@
-"""Falsification tests for acceptance/meeting_action_followthrough.py (component validation, not hosted acceptance)."""
+"""Hosted-shape regressions and falsification; component examples are not hosted proof."""
 from __future__ import annotations
 
 import copy
+import importlib.machinery
+import json
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import meeting_action_followthrough as maf  # noqa: E402
+import meeting_action_followthrough as maf
 
-SERIES = {"tenant_id": "tenant-dev", "meeting_type": "MT-1", "subject_ref": "pool-1"}
-P, H = "rt-action-" + "p" * 8, "rt-action-" + "h" * 8
-NOTE = {"kind": "research_note", "artifact_id": "note-1", "checksum": "c1"}
-
-
-def ticket(tid, kind, state, **kw):
-    t = {"ticket_id": tid, "tenant_id": "tenant-dev", "owner": "persona-1" if kind == "persona" else "human-1",
-         "assignee": "persona-1" if kind == "persona" else "human-1", "action_state": state, "revision": 4,
-         "meeting_action": {"meeting_id": "mtg-1", "meeting_type": "MT-1", "subject_ref": "pool-1",
-                            "assignee_kind": kind, "deliverable": "Report", "acceptance_criterion": "Compare A/B",
-                            "due_at": "2026-11-20T00:00:00Z"},
-         "evidence_refs": [], "evidence_notes": [], "lifecycle_history": []}
-    t.update(kw)
-    return t
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-shapes.redacted.json"
+M1, M2 = "mtg-9857b34f04dac356", "mtg-component-m2"
+TID = "rt-action-2062525f1f69efb40a3dee02571203bc"
+PID = "ooda-persona-4abbfbdd50fe623b5cf988bb25dd21529bc688e489986af7a7c1deb715fa14b0"
+SCOPE = ("tenant-dev", "MT-1", "pool:persona-6507750312870d03a241")
+MP, TP, PP = maf.MEETING_PATH.format(M1), maf.TICKET_PATH.format(TID), maf.PACKET_PATH.format(PID)
+PROBE_PATH = ROOT / "acceptance/probes/meeting-action-followthrough"
+loader = importlib.machinery.SourceFileLoader("meeting_owner_probe", str(PROBE_PATH))
+probe = types.ModuleType(loader.name)
+probe.__file__ = str(PROBE_PATH)
+loader.exec_module(probe)
 
 
-def world():
-    accepted = ticket(P, "persona", "accepted", evidence_refs=[NOTE],
-        evidence_notes=[{"note_id": "note-1", "body": "A over B", "checksum": "c1", "ticket_id": P, "tenant_id": "tenant-dev"}],
-        lifecycle_history=[{"action": "submit", "transitioned_by": "persona-pool-cycle"},
-                           {"action": "accept", "transitioned_by": "consultation-svc"}],
-        review_decision={"reason": "meets criterion", "review_source": "mtg-2"})
-    waiting = ticket(H, "human", "waiting_for_input")
-    m1 = {"meeting_series": SERIES, "actions": [{"action_id": P, "assignee_kind": "persona", "state": "dispatch_pending"},
-                                                 {"action_id": H, "assignee_kind": "human", "state": "dispatch_pending"}]}
-    m2 = {"meeting_series": SERIES,
-          "prior_actions": [{"action_id": H, "meeting_id": "mtg-1", "state": "waiting_for_input"}],
-          "rounds": [{"positions": [{"citations": [{"item_id": "meeting_action:" + H}]}]}]}
-    return {"/bff/management/meetings/mtg-1": m1, "/bff/management/meetings/mtg-2": m2,
-            maf.TICKET_PATH.format(P): accepted, maf.TICKET_PATH.format(H): waiting}
+def hosted():
+    return json.loads(FIXTURE.read_text())
 
 
-def run(docs, m1="mtg-1", m2="mtg-2"):
-    def fetch(path):
-        if path not in docs:
-            raise RuntimeError("http_404")
-        return copy.deepcopy(docs[path])
-    return maf.check_chain(fetch, m1, m2)
+def fetch(docs):
+    def get(path):
+        body = docs.get(path)
+        if body is None or body.get("http_error"):
+            raise RuntimeError("http_" + str((body or {}).get("http_error", 404)))
+        return copy.deepcopy(body)
+    return get
 
 
-def test_valid_chain_passes_with_distinct_submitter_and_verifier():
-    r = run(world())
-    assert r["passed"], r["failed"]
-    t = {x["ticket_id"]: x for x in r["tickets"]}
-    assert t[P]["submitter"] != t[P]["verifier"] and r["open_or_returned"] == [H]
-    assert r["next_meeting"]["presented"] == [H]
+def run(docs, m2=None):
+    return maf.check_chain(fetch(docs), M1, m2, expected_scope=SCOPE, packet_ids=[PID])
 
 
-def test_pending_is_never_passed():
-    r = maf.check_chain(lambda p: None, None, "mtg-2")
-    assert r["pending"] and not r["passed"]
+def test_real_m1_checked_without_m2_and_reports_actual_open_ticket_and_rejected_cycle():
+    d = hosted()["operator"]
+    assert "tenant_id" not in d[MP]["data"] and "meeting_series" not in d[MP]["data"]
+    assert "prior_action_evidence" not in d[MP]["data"]
+    result = run(d)
+    assert result["pending"] and not result["passed"] and result["m1_valid"]
+    assert result["failed"] == [] and result["unavailable"] == []
+    assert result["tickets"] == [{"ticket_id": TID, "state": "open", "owner": "persona-6507750312870d03a241",
+                                  "assignee_kind": "persona", "revision": 0, "submitted": False, "accepted": False}]
+    assert result["cycles"][0]["decision_states"] == ["rejected"]
+    assert len(result["pending_observations"]) == 5
 
 
-def test_same_meeting_and_legacy_w47_fail():
-    assert run(world(), "mtg-1", "mtg-1")["failed"] == ["same_meeting_twice"]
-    assert "legacy_w47_is_historical_context_not_proof" in run(world(), maf.LEGACY_W47_MEETING_ID, "mtg-2")["failed"]
-
-
-def mutate(fn):
-    d = world()
-    fn(d)
-    return run(d)
-
-
-@pytest.mark.parametrize("name,fn,expected", [
-    ("nonexistent evidence", lambda d: d[maf.TICKET_PATH.format(P)].update(evidence_notes=[]), "evidence_unresolved"),
-    ("checksum drift", lambda d: d[maf.TICKET_PATH.format(P)]["evidence_notes"][0].update(checksum="x"), "evidence_unresolved"),
-    ("inbox ack as evidence", lambda d: d[maf.TICKET_PATH.format(P)].update(evidence_refs=[{"kind": "membership_ack", "artifact_id": "joined"}]), "evidence_not_owner_artifact"),
-    ("generic closed demand", lambda d: d[maf.TICKET_PATH.format(P)].update(evidence_refs=[{"kind": "research_demand", "artifact_id": "dm-1"}]), "evidence_not_owner_artifact"),
-    ("wrong tenant", lambda d: d[maf.TICKET_PATH.format(P)].update(tenant_id="tenant-b"), "ticket_wrong_tenant"),
-    ("wrong series", lambda d: d[maf.TICKET_PATH.format(H)]["meeting_action"].update(subject_ref="pool-2"), "ticket_wrong_series"),
-    ("wrong meeting", lambda d: d[maf.TICKET_PATH.format(H)]["meeting_action"].update(meeting_id="mtg-0"), "ticket_wrong_meeting"),
-    ("self verified", lambda d: d[maf.TICKET_PATH.format(P)]["lifecycle_history"][1].update(transitioned_by="persona-pool-cycle"), "submitter_is_verifier"),
-    ("no ticket", lambda d: d.pop(maf.TICKET_PATH.format(H)), "ticket_unreadable"),
-    ("series differs across meetings", lambda d: d["/bff/management/meetings/mtg-2"].update(meeting_series={**SERIES, "subject_ref": "pool-9"}), "series_mismatch_or_unstable"),
-    ("missing opportunity", lambda d: d["/bff/management/meetings/mtg-2"].update(prior_actions=[]), "missing_opportunity"),
-    ("only persona items", lambda d: d["/bff/management/meetings/mtg-1"].update(actions=d["/bff/management/meetings/mtg-1"]["actions"][:1]), "m1_missing_persona_or_human_item"),
+@pytest.mark.parametrize("change,expected", [
+    (lambda d: d[TP].update(tenant_id="other"), "ticket_wrong_tenant"),
+    (lambda d: d[TP]["meeting_action"].update(subject_ref="other"), "ticket_wrong_series"),
+    (lambda d: d[TP]["meeting_action"].update(meeting_id="other"), "ticket_wrong_meeting"),
+    (lambda d: d[TP].update(owner="other"), "ticket_owner_mismatch"),
+    (lambda d: d[MP]["data"].update(series_subject_ref="other"), "m1_series_or_identity_mismatch"),
+    (lambda d: d[MP]["data"].update(case_file_items=[]), "recorded_source_unresolved"),
+    (lambda d: d[MP]["data"]["actions"][0].update(source_action_id="other"), "ticket_origin_identity_mismatch"),
+    (lambda d: d["/bff/me"]["data"].update(tenant_id="other"), "authenticated_operator_or_tenant_mismatch"),
+    (lambda d: d["/bff/me"]["data"].update(roles=["viewer"]), "authenticated_operator_or_tenant_mismatch"),
+    (lambda d: d[PP]["data"].update(tenant_id="other"), "cycle_scope_mismatch"),
 ])
-def test_falsification_fails(name, fn, expected):
-    r = mutate(fn)
-    assert not r["passed"] and any(f.startswith(expected) for f in r["failed"]), (name, r["failed"])
+def test_invalid_m1_fails_even_when_m2_is_absent(change, expected):
+    d = hosted()["operator"]
+    change(d)
+    r = run(d)
+    assert not r["passed"] and not r["pending"] and any(x.startswith(expected) for x in r["failed"])
 
 
-def test_submitted_work_must_be_presented_with_evidence_and_answered_by_decision():
-    d = world()
-    d[maf.TICKET_PATH.format(H)].update(action_state="submitted", evidence_refs=[NOTE],
-        evidence_notes=[{"note_id": "note-1", "body": "x", "checksum": "c1", "ticket_id": H, "tenant_id": "tenant-dev"}],
-        lifecycle_history=[{"action": "submit", "transitioned_by": "human-1"}])
-    d["/bff/management/meetings/mtg-2"]["prior_actions"] = [{"action_id": H, "meeting_id": "mtg-1", "state": "submitted"}]
-    d["/bff/management/meetings/mtg-2"]["rounds"] = []
-    failed = run(d)["failed"]
-    assert f"submitted_evidence_not_presented:{H}" in failed and f"decision_neither_reviews_nor_cites:{H}" in failed
-    d["/bff/management/meetings/mtg-2"].update(prior_action_evidence=[{"action_id": H, "status": "ok"}],
-        synthesis={"action_reviews": [{"action_id": H, "decision": "return"}]})
-    assert run(d)["passed"]
+def note(ticket, nid, actor):
+    # Research's actual digest and detail projection, using synthetic component content.
+    payload = {"id": nid, "note_id": nid, "title": "Component report", "body": "Measured component result",
+               "source_refs": [], "_meeting_binding": {"tenant_id": SCOPE[0], "ticket_id": TID, "actor_id": actor}}
+    checksum = maf._digest(payload)
+    ticket["evidence_notes"].append({k: payload[k] for k in ("note_id", "title", "body", "source_refs")}
+                                  | payload["_meeting_binding"] | {"checksum": checksum})
+    return {"kind": "research_note", "artifact_id": nid, "tenant_id": SCOPE[0], "checksum": checksum}
 
 
-def test_probe_without_meetings_is_pending_exit_77_and_never_leaks_secret():
-    probe = Path(__file__).resolve().parent / "probes" / "meeting-action-followthrough"
-    env = {"PATH": "/usr/bin:/bin", "ACCEPTANCE_BFF_URL": "http://127.0.0.1:9", "ACCEPTANCE_VIEWER_CLIENT_ID": "v",
-           "ACCEPTANCE_VIEWER_CLIENT_SECRET": "s3cret-value"}
-    done = subprocess.run([sys.executable, "-I", str(probe)], env=env, capture_output=True, text=True)
-    assert done.returncode == 77 and "pending" in done.stdout and "s3cret-value" not in done.stdout + done.stderr
-    done = subprocess.run([sys.executable, "-I", str(probe)], env={"PATH": "/usr/bin"}, capture_output=True, text=True)
-    assert done.returncode == 77 and "missing" in done.stdout
+def component_chain():
+    """Derive a complete *component* scenario using current real contracts, never a hosted assertion."""
+    d = hosted()["operator"]
+    t, m1, p = d[TP], d[MP]["data"], d[PP]["data"]
+    human = "human-component"
+    h = note(t, "note-input", human)
+    n = note(t, "note-result", "persona-pool-cycle")
+    req = {"human_actor_id": human, "reason": "A specific supplement", "requested_at": "2026-11-26T09:00:00Z"}
+    supplied = {"provided_by": human, "evidence_refs": [h], "provided_at": "2026-11-26T09:01:00Z"}
+    decision = {"decision": "accept", "reason": "Criterion met", "review_source": M2,
+                "reviewed_by": "consultation-svc", "submission_revision": 3}
+    t.update(action_state="accepted", revision=4, evidence_refs=[n], input_request=req,
+             human_input=supplied, review_decision=decision)
+    t["lifecycle_history"] += [
+        {"action": "request_input", "transitioned_by": "persona-pool-cycle", "revision": 1, "input_request": req},
+        {"action": "provide_input", "transitioned_by": human, "revision": 2, "human_input": supplied},
+        {"action": "submit", "transitioned_by": "persona-pool-cycle", "accountable_owner": t["owner"],
+         "revision": 3, "evidence_refs": [n], "idempotency_key": "component-command", "transitioned_at": "2026-11-26T09:03:00Z"},
+        {"action": "accept", "transitioned_by": "consultation-svc", "revision": 4, "review_decision": decision}]
+    m2 = copy.deepcopy(m1)
+    m2.update(meeting_id=M2, created_at="2026-11-27T10:00:00Z", closed_at="2026-11-27T10:10:00Z",
+              actions=[], prior_actions=[{"action_id": TID, "meeting_id": M1, "owner": t["owner"],
+                                         "state": "submitted",
+                                         "revision": 3, "evidence_refs": [n], "evidence_available": True}],
+              prior_action_reviews=[{"action_id": TID, "decision": "accept", "reason": "Criterion met"}])
+    d[maf.MEETING_PATH.format(M2)] = {"data": m2}
+    c = p["persona_cycle"]
+    c["decisions"][0]["status"] = "submitted"
+    # The public case-file projection is the normal UI read, not an invented evidence field.
+    case = p["case_file_view"]["case_files"][0]
+    c["decisions"][0].update(case_file_id=case["case_file_id"], case_file_digest=case["digest"])
+    tool = c["tool_use"]
+    c["meeting_action_attempts"] = [{"ticket_id": TID, "tenant_id": SCOPE[0], "persona_id": t["owner"],
+        "packet_id": PID, "run_id": tool["run_id"], "run_ref": tool["run_ref"],
+        "command": {"action": "submit", "expected_revision": 2, "idempotency_key": "component-command"},
+        "result": {"status": "submitted", "ticket_id": TID, "packet_id": PID, "delivered_by": t["owner"],
+                   "run_id": tool["run_id"], "run_ref": tool["run_ref"], "revision": 3,
+                   "owner_state": "submitted", "evidence_refs": [n]}}]
+    return d
+
+
+def test_complete_contract_example_passes_only_as_component_validation():
+    r = run(component_chain(), M2)
+    assert r["passed"], r
+    assert r["tickets"][0]["submitter"] != r["tickets"][0]["verifier"]
+    assert r["next_meeting"]["decision_answered"] == [TID]
+
+
+@pytest.mark.parametrize("change,expected", [
+    (lambda d: d[TP]["evidence_notes"][-1].update(body="changed"), "evidence_unresolved"),
+    (lambda d: d[TP]["evidence_notes"][-1].update(actor_id="other"), "evidence_unresolved"),
+    (lambda d: d[TP]["evidence_refs"][0].update(kind="membership_ack"), "evidence_not_owner_artifact"),
+    (lambda d: d[TP]["lifecycle_history"][-1].update(transitioned_by="persona-pool-cycle"), "submitter_is_verifier"),
+    (lambda d: d[TP]["review_decision"].update(submission_revision=1), "review_receipt_unbound"),
+    (lambda d: d[maf.MEETING_PATH.format(M2)]["data"].update(series_subject_ref="other"), "m2_series_or_identity_mismatch"),
+    (lambda d: d[maf.MEETING_PATH.format(M2)]["data"].update(tenant_id="other"), "m2_series_or_identity_mismatch"),
+    (lambda d: d[maf.MEETING_PATH.format(M2)]["data"].update(created_at="2026-11-24T00:00:00Z"), "m2_not_after_m1"),
+    (lambda d: d[maf.MEETING_PATH.format(M2)]["data"].update(prior_actions=[]), "missing_opportunity"),
+    (lambda d: d[maf.MEETING_PATH.format(M2)]["data"]["prior_actions"][0].update(evidence_refs=[]), "submitted_evidence_not_presented"),
+    (lambda d: d[maf.MEETING_PATH.format(M2)]["data"].update(prior_action_reviews=[], rounds=[]), "decision_neither_reviews_nor_cites"),
+    (lambda d: d[TP]["lifecycle_history"][2].update(transitioned_by="other"), "human_input_actor_mismatch"),
+    (lambda d: d[PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]["result"].update(ticket_id="other"), "cycle_submission_unbound"),
+    (lambda d: d[PP]["data"]["persona_cycle"]["decisions"][0]["cited_case_file_item_ids"].append("invented-id"), "cycle_submission_unbound"),
+    (lambda d: d[PP]["data"]["persona_cycle"]["meeting_action_attempts"][0].update(run_id="other"), "cycle_submission_unbound"),
+])
+def test_falsification_cannot_pass(change, expected):
+    d = component_chain()
+    change(d)
+    r = run(d, M2)
+    assert not r["passed"] and any(s.startswith(expected) for s in r["failed"]), r
+
+
+def test_unreadable_owner_names_field_and_owner_without_leaking_exception():
+    d = component_chain()
+    d[TP]["evidence_notes"] = []
+    r = run(d, M2)
+    assert not r["passed"] and any(x.startswith("Research:evidence_notes:") for x in r["unavailable"])
+    def unavailable(path):
+        raise RuntimeError("private note and credential")
+    r = maf.check_chain(unavailable, M1, None, expected_scope=SCOPE)
+    assert r["unavailable"] == ["BFF:authenticated_actor:read_unavailable"]
+    assert "private" not in json.dumps(r)
+
+
+def test_submitted_is_not_accepted_and_missing_human_resume_stays_pending():
+    d = component_chain()
+    d[TP].update(action_state="submitted", review_decision=None)
+    d[TP]["lifecycle_history"] = [e for e in d[TP]["lifecycle_history"] if e.get("action") == "submit"]
+    r = run(d, M2)
+    assert not r["passed"]
+    assert f"independent_acceptance:{TID}" in r["pending_observations"]
+    assert "human_assignment_submission_or_request_input_resume_same_ticket" in r["pending_observations"]
+
+
+def test_missing_m2_differs_from_unreadable_m2_and_incomplete_scan():
+    assert run(hosted()["operator"])["verdict"] == "pending"
+    assert run(hosted()["operator"], "unreadable-m2")["verdict"] == "unavailable"
+    d = component_chain()
+    d[maf.MEETING_PATH.format(M2)]["data"]["action_read"]["pages"]["outstanding"]["has_more"] = True
+    r = run(d, M2)
+    assert not r["passed"] and "Consultation:action_read.pages:incomplete" in r["unavailable"]
+
+
+def test_same_meeting_and_w47_are_historical_and_legacy_fixture_shape_cannot_pass():
+    assert maf.check_chain(lambda p: None, M1, M1)["failed"] == ["same_meeting_twice"]
+    assert "legacy_w47_is_historical_context_not_proof" in maf.check_chain(lambda p: None, maf.LEGACY_W47_MEETING_ID, M2)["failed"]
+    d = component_chain()
+    d[MP]["data"].pop("series_subject_ref")
+    d[MP]["data"]["meeting_series"] = dict(zip(("tenant_id", "meeting_type", "subject_ref"), SCOPE))
+    assert not run(d, M2)["passed"]
+
+
+def viewer_get(d):
+    get = fetch(d)
+    return lambda path: {"data": [], "page_info": {"next_page_token": None}} if "?" in path else get(path)
+
+
+def test_operator_positive_viewer_negative_and_denial_is_not_a_ticket_failure():
+    d = hosted()
+    r = probe.observe(maf, fetch(d["operator"]), viewer_get(d["viewer"]), M1, None, SCOPE, [PID])
+    assert r["pending"] and r["viewer_negative"]["denied_ticket_ids"] == [TID]
+    assert r["failed"] == [] and r["unavailable"] == []
+    d["viewer"][TP] = d["operator"][TP]
+    r = probe.observe(maf, fetch(d["operator"]), viewer_get(d["viewer"]), M1, None, SCOPE, [PID])
+    assert not r["pending"] and f"unrelated_viewer_read_private_ticket:{TID}" in r["failed"]
+
+
+def test_normal_probe_main_uses_login_options_and_get_only_after_login(monkeypatch, capsys):
+    d = hosted()
+    for name in probe.REQUIRED:
+        monkeypatch.setenv(name, "credential-do-not-print")
+    monkeypatch.setenv("ACCEPTANCE_BFF_URL", "https://bff.example")
+    for key, value in zip(("TENANT", "TYPE", "SUBJECT"), SCOPE):
+        monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_" + key, value)
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_M1", M1)
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_PACKETS", PID)
+    monkeypatch.delenv("ACCEPTANCE_MEETING_ACTION_M2", raising=False)
+    seen = []
+    def request(req):
+        path = req.full_url.removeprefix("https://bff.example")
+        seen.append((req.get_method(), path))
+        if path == "/bff/auth/dev-login":
+            body = json.loads(req.data)
+            assert body["tenant_id"] == SCOPE[0] and body["roles"] in (["operator"], ["viewer"])
+            assert "browser_session" not in body
+            return {"access_token": body["roles"][0]}
+        assert req.get_method() == "GET"
+        role = req.get_header("Authorization").removeprefix("Bearer ")
+        return (viewer_get(d[role]) if role == "viewer" else fetch(d[role]))(path)
+    monkeypatch.setattr(probe, "_request", request)
+    assert probe.main() == 77
+    assert [m for m, _ in seen].count("POST") == 2
+    output = capsys.readouterr().out
+    assert TID in output and "credential-do-not-print" not in output and "[redacted]" not in output
+
+
+def test_probe_without_m1_exits_77_without_network_or_secret_output():
+    result = subprocess.run([sys.executable, "-I", str(PROBE_PATH)], env={"PATH": "/usr/bin:/bin"},
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 77 and "m1_not_yet_observed" in result.stdout
+
+
+def test_later_live_acceptance_cannot_discharge_m2_that_only_saw_open_work():
+    d = component_chain()
+    m2 = d[maf.MEETING_PATH.format(M2)]["data"]
+    m2["prior_actions"][0].update(state="open", revision=0, evidence_refs=[], evidence_available=False)
+    m2.update(prior_action_reviews=[], rounds=[])
+    r = run(d, M2)
+    assert r["pending"] and f"m2_submitted_evidence_and_decision:{TID}" in r["pending_observations"]
+
+
+def test_invented_prior_evidence_flag_does_not_replace_real_snapshot():
+    d = component_chain()
+    m2 = d[maf.MEETING_PATH.format(M2)]["data"]
+    m2["prior_actions"][0].update(evidence_refs=[], evidence_available=False)
+    m2["prior_action_evidence"] = [{"action_id": TID, "status": "ok"}]
+    assert not run(d, M2)["passed"]
+
+
+def test_recorded_evidence_cannot_have_been_submitted_after_m2():
+    d = component_chain()
+    d[TP]["lifecycle_history"][-2]["transitioned_at"] = "2026-11-28T00:00:00Z"
+    assert f"m2_snapshot_from_future:{TID}" in run(d, M2)["failed"]
+
+
+def test_bounded_actions_packets_and_owner_scan_series():
+    d = hosted()["operator"]
+    d[MP]["data"]["actions"] *= 25
+    assert "m1_duplicate_or_excess_actions" in run(d)["failed"]
+    d = hosted()["operator"]
+    r = maf.check_chain(fetch(d), M1, None, expected_scope=SCOPE, packet_ids=[PID] * 13)
+    assert "duplicate_or_excess_packets" in r["failed"]
+    d = component_chain()
+    d[maf.MEETING_PATH.format(M2)]["data"]["action_read"]["pages"]["submitted"]["owner_query"]["subject_ref"] = "wrong"
+    assert "m2_owner_query_wrong_series" in run(d, M2)["failed"]
+
+
+def test_denied_unavailable_and_configuration_are_distinct():
+    for code, verdict in [(403, "denied"), (503, "unavailable"), (404, "unavailable")]:
+        d = hosted()["operator"]
+        d[TP] = {"http_error": code}
+        r = run(d)
+        assert not r["passed"] and r["verdict"] == verdict
+    r = maf.check_chain(lambda p: pytest.fail("must not fetch"), M1, None)
+    assert r["unavailable"] == ["Operator:expected_tenant_type_series_required"]
+
+
+def test_viewer_list_leak_same_actor_and_auth_error_cannot_prove_denial():
+    d = hosted()
+    negative = viewer_get(d["viewer"])
+    def leak(path):
+        return {"data": [{"ticket_id": TID}]} if "?" in path else negative(path)
+    r = probe.observe(maf, fetch(d["operator"]), leak, M1, None, SCOPE, [])
+    assert "unrelated_viewer_listed_private_tickets" in r["failed"]
+    d["viewer"]["/bff/me"]["data"]["operator_id"] = d["operator"]["/bff/me"]["data"]["operator_id"]
+    r = probe.observe(maf, fetch(d["operator"]), viewer_get(d["viewer"]), M1, None, SCOPE, [])
+    assert "viewer_not_unrelated_same_tenant" in r["failed"]
+    d = hosted()
+    d["viewer"][TP] = {"http_error": 403}
+    r = probe.observe(maf, fetch(d["operator"]), viewer_get(d["viewer"]), M1, None, SCOPE, [])
+    assert not r["pending"] and any(s.endswith(":http_403") for s in r["unavailable"])
+
+
+def test_in_progress_m2_is_pending_without_inventing_a_missing_opportunity():
+    d = component_chain()
+    d[maf.MEETING_PATH.format(M2)]["data"].update(status="running", prior_actions=[])
+    r = run(d, M2)
+    assert r["pending"] and "m2_not_closed" in r["pending_observations"] and not r["failed"]
+
+
+def test_unreadable_frozen_inputs_identify_owners_without_fabricating_violations():
+    d = component_chain()
+    d[PP]["data"].pop("case_file_view")
+    r = run(d, M2)
+    assert not r["failed"] and any(s.startswith("Persona:case_file_view.case_files:") for s in r["unavailable"])
+    d = component_chain()
+    m2 = d[maf.MEETING_PATH.format(M2)]["data"]
+    m2["prior_actions"][0]["evidence_available"] = False
+    r = run(d, M2)
+    assert not r["failed"] and any(s.startswith("Consultation:prior_actions.evidence_available:") for s in r["unavailable"])
+    m2["prior_actions"] = []
+    m2["action_read"]["pages"]["outstanding"]["has_more"] = True
+    r = run(d, M2)
+    assert not r["failed"] and any(s.endswith(":scan_incomplete") for s in r["unavailable"])
