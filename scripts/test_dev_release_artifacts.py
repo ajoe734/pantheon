@@ -953,7 +953,7 @@ def test_slow_service_that_becomes_healthy_within_budget_passes(stack_case):
     original = docker.call
     state = {"polls": 0}
 
-    def slow(*args):
+    def slow(*args, **kwargs):
         if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT and docker.by_cid(args[-1])[0] == "source-ingest" and \
                 docker.containers["source-ingest"]["image_id"] == stack["services"]["source-ingest"]["image_id"]:
             state["polls"] += 1
@@ -961,7 +961,7 @@ def test_slow_service_that_becomes_healthy_within_budget_passes(stack_case):
                 docker.containers["source-ingest"]["health"] = "starting"
             else:
                 docker.containers["source-ingest"]["health"] = "healthy"
-        return original(*args)
+        return original(*args, **kwargs)
 
     docker.call = slow
     _, clock = restore_stack(stack_case)
@@ -973,8 +973,8 @@ def test_recreated_service_with_compose_default_environment_fails_the_proof(stac
     docker.mutate_to_candidate()
     original = docker.call
 
-    def reset_tenant(*args):
-        result = original(*args)
+    def reset_tenant(*args, **kwargs):
+        result = original(*args, **kwargs)
         if args[0] == "compose":
             docker.containers["source-ingest"]["env"]["PANTHEON_TENANT_ID"] = "compose-default"
         return result
@@ -1949,10 +1949,10 @@ def test_non_wait_compose_failure_is_not_tolerated(stack_case):
     docker.mutate_to_candidate()
     original = docker.call
 
-    def failing(*args):
+    def failing(*args, **kwargs):
         if args[0] == "compose" and "--wait" not in args and "up" in args and "--force-recreate" in args:
             raise artifacts.ArtifactError("Docker artifact operation failed")
-        return original(*args)
+        return original(*args, **kwargs)
     docker.call = failing
     with pytest.raises(artifacts.ArtifactError):
         restore_stack(stack_case, readback_seconds=60)
@@ -1989,3 +1989,153 @@ def test_failure_record_names_image_reference_and_rejects_forged_docker_detail()
     forged = {**record, "docker": {**record["docker"], "stderr": "x" * 5000}}
     assert artifacts.remote_failure_record(json.dumps(forged).encode()) is None
     assert "docker" not in artifacts.failure_record(artifacts.ArtifactError("plain"), "restore")
+
+
+@pytest.mark.parametrize('health,expected', [
+    ({}, 300),
+    ({'start_period': '420s', 'interval': '30s', 'retries': 3, 'timeout': '10s'}, 640),
+    ({'start_period': '12m', 'interval': '60s', 'retries': 9, 'timeout': '30s'}, 900),
+    ({'start_period': '1m30.5s', 'interval': '500ms', 'retries': 4, 'timeout': '250ms'}, 300),
+    ({'disable': True, 'start_period': '2h'}, 300),
+])
+def test_restore_up_deadline_uses_selected_health_budget_and_cap(health, expected):
+    model = {'services': {'selected': {'healthcheck': health},
+                          'unselected': {'healthcheck': {'start_period': '24h'}}}}
+    assert artifacts.restore_up_deadline(model, ['selected']) == expected
+    model['services']['other'] = {'healthcheck': {'start_period': '500s'}}
+    assert artifacts.restore_up_deadline(model, ['selected', 'other']) == max(expected, 740)
+
+
+@pytest.mark.parametrize('bad', ['secret-value', '-1s', None, True, float('nan')])
+def test_restore_deadline_rejects_invalid_duration(bad):
+    with pytest.raises(artifacts.ArtifactError):
+        artifacts.restore_up_deadline({'services': {'svc': {'healthcheck': {'interval': bad}}}}, ['svc'])
+
+
+@pytest.mark.parametrize('group', ['trio', 'running', 'completed'])
+@pytest.mark.parametrize('failure', ['timeout', 'exit'])
+def test_failed_restore_up_repoints_all_names_and_reads_back(stack_case, monkeypatch, capsys, group, failure):
+    _, docker, _, _, stack, _, _ = stack_case
+    docker.mutate_to_candidate()
+    original_call = docker.call
+    selected_calls = []
+    readbacks = []
+    original_readback = artifacts.readback_stack
+
+    def readback(*args, **kwargs):
+        readbacks.append(True)
+        return original_readback(*args, **kwargs)
+
+    def call(*args, **kwargs):
+        if args[0] == 'compose' and 'config' in args:
+            model = json.loads(original_call(*args, **kwargs))
+            for name in model['services']:
+                model['services'][name]['healthcheck'] = {
+                    'start_period': '420s', 'interval': '30s', 'retries': 3, 'timeout': '10s'}
+            return json.dumps(model)
+        if args[0] != 'compose' or 'up' not in args:
+            return original_call(*args, **kwargs)
+        operation, names = artifacts.docker_call_identity(args)
+        assert operation == 'compose up'
+        assert kwargs['timeout_seconds'] == 640
+        selected_calls.append(names)
+        target = (('operator-bff' in names) if group == 'trio' else
+                  (ONE_SHOT in names) if group == 'completed' else ('source-ingest' in names))
+        result = original_call(*args, **kwargs)
+        if target:
+            # The CLI already changed images but left multiple services created.
+            broken = [] if group == 'trio' and failure == 'exit' else [n for n in names if n != ONE_SHOT][:2]
+            for name in broken:
+                docker.containers[name].update(status='created', health=None)
+            error = artifacts.DockerOperationError('Docker artifact operation failed', args, 641, 640)
+            if failure == 'exit':
+                raise error from subprocess.CalledProcessError(1, ['docker', *args], stderr='fixture unhealthy')
+            raise error
+        return result
+
+    monkeypatch.setattr(docker, 'call', call)
+    monkeypatch.setattr(artifacts, 'readback_stack', readback)
+    # Preserve the established --wait health-exit tolerance for the sealed trio.
+    if group == 'trio' and failure == 'exit':
+        result, _ = restore_stack(stack_case, readback_seconds=0)
+        assert result['restore_wait_failed'] == sorted(SEALED)
+    else:
+        with pytest.raises(artifacts.StackError) as caught:
+            restore_stack(stack_case, readback_seconds=0)
+        record = artifacts.failure_record(caught.value, 'restore')
+        assert record['exit_code'] != 0
+        assert record['restore_compose_failures'][0]['docker_call']['elapsed_seconds'] == 641
+        assert record['restore_compose_failures'][0]['docker_call']['operation'] == 'compose up'
+        assert record['restore_compose_failures'][0]['docker_call']['deadline_seconds'] == 640
+        created = {name for name, row in docker.containers.items() if row['status'] == 'created'}
+        assert created <= set(record.get('services', []))
+        assert artifacts.remote_failure_record(json.dumps(record).encode()) == record
+    assert len(selected_calls) == 3
+    assert readbacks == [True]
+    for name, row in stack['services'].items():
+        assert docker.tags['pantheon-' + name] == row['image_id']
+    assert capsys.readouterr().out == '', 'stdout remains one final readback document in the driver'
+    config_calls = [c for c in docker.calls if c[0] == 'compose' and 'config' in c and c.count('-f') == 2]
+    assert len(config_calls) == 3, 'each up renders its base and actual image override'
+
+
+@pytest.mark.parametrize('bad', [
+    {'operation': ['compose up']}, {'services': ['bad/name']},
+    {'elapsed_seconds': float('nan')}, {'elapsed_seconds': -1},
+    {'deadline_seconds': 901}, {'unexpected': 'secret'},
+])
+def test_remote_failure_rejects_invalid_new_call_metadata(bad):
+    error = artifacts.DockerOperationError('private exception text', ('compose', 'up', 'svc'), 301, 300)
+    record = artifacts.failure_record(error, 'restore')
+    record['docker_call'].update(bad)
+    assert artifacts.remote_failure_record(json.dumps(record).encode()) is None
+
+
+@pytest.mark.parametrize('failure', ['guard', 'image'])
+def test_restore_never_defers_guard_or_non_compose_failures(stack_case, monkeypatch, failure):
+    _, docker, _, _, _, _, _ = stack_case
+    docker.mutate_to_candidate()
+    original_call = docker.call
+    readbacks = []
+    def call(*args, **kwargs):
+        if failure == 'guard' and args[0] == 'compose' and 'up' in args:
+            raise artifacts.ArtifactError('fixture guard cancellation')
+        if failure == 'image' and args[0] == 'tag':
+            raise artifacts.DockerOperationError('fixture tag failure', args, 301, 300)
+        return original_call(*args, **kwargs)
+    monkeypatch.setattr(docker, 'call', call)
+    monkeypatch.setattr(artifacts, 'readback_stack', lambda *args, **kwargs: readbacks.append(True))
+    with pytest.raises(artifacts.ArtifactError):
+        restore_stack(stack_case)
+    assert readbacks == []
+    if failure == 'guard':
+        assert not any(c[0] == 'tag' for c in docker.calls)
+
+
+def test_multiple_failed_ups_keep_all_diagnostics_and_wrong_image_is_hard(stack_case, monkeypatch):
+    _, docker, _, _, stack, _, _ = stack_case
+    docker.mutate_to_candidate()
+    original = docker.call
+    failed_names = []
+    def call(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[0] == 'compose' and 'up' in args:
+            _, names = artifacts.docker_call_identity(args)
+            failed_names.append(names)
+            error = artifacts.DockerOperationError('fixture timeout', args, 301, 300)
+            if '--wait' in args:
+                raise error from subprocess.CalledProcessError(1, ['docker', *args], stderr='unhealthy')
+            if ONE_SHOT in names:
+                docker.containers[ONE_SHOT]['image_id'] = 'sha256:' + 'f' * 64
+                docker.containers['svc-03']['status'] = 'created'
+            raise error
+        return result
+    monkeypatch.setattr(docker, 'call', call)
+    with pytest.raises(artifacts.StackMixedError) as caught:
+        restore_stack(stack_case, readback_seconds=0)
+    record = artifacts.failure_record(caught.value, 'restore')
+    assert set(record['services']) == {ONE_SHOT, 'svc-03'}
+    assert [row['docker_call']['services'] for row in record['restore_compose_failures']] == failed_names
+    assert len(failed_names) == 3
+    assert artifacts.remote_failure_record(json.dumps(record).encode()) == record
+    assert all(docker.tags['pantheon-' + s] == row['image_id'] for s, row in stack['services'].items())

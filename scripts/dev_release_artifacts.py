@@ -333,12 +333,12 @@ def docker_call_identity(args):
 def valid_docker_call(value):
     return (isinstance(value, dict) and set(value) == {
         "operation", "services", "elapsed_seconds", "deadline_seconds"} and
-        value["operation"] in (_DOCKER_VERBS | {"unknown"} |
+        isinstance(value["operation"], str) and value["operation"] in (_DOCKER_VERBS | {"unknown"} |
                                {"image " + s for s in _DOCKER_SUBVERBS} | {"compose up", "compose config"}) and
         isinstance(value["services"], list) and len(value["services"]) <= 64 and
         all(isinstance(s, str) and SERVICE_NAME.fullmatch(s) for s in value["services"]) and
-        type(value["elapsed_seconds"]) in (int, float) and math.isfinite(value["elapsed_seconds"]) and
-        value["elapsed_seconds"] >= 0 and type(value["deadline_seconds"]) in (int, float) and
+        type(value["elapsed_seconds"]) in (int, float) and 0 <= value["elapsed_seconds"] <= 86400 and
+        type(value["deadline_seconds"]) in (int, float) and
         0 < value["deadline_seconds"] <= 900)
 
 
@@ -376,7 +376,7 @@ def restore_up_deadline(model, names):
         budgets.append(_duration_seconds(health.get("start_period", "0s")) +
                        _duration_seconds(health.get("interval", "30s")) * retries +
                        _duration_seconds(health.get("timeout", "30s")))
-    return min(900, max(300, math.ceil(max(budgets) + 120)))
+    return max(300, math.ceil(min(900, max(budgets) + 120)))
 
 
 def redact_docker_stderr(raw, limit: int = DOCKER_STDERR_LIMIT) -> str:
@@ -400,9 +400,7 @@ def docker_failure_detail(cause) -> dict | None:
     args = [x for x in cause.cmd[1:] if isinstance(x, str)]
     if args[:1] == ["--host"]:
         args = args[2:]
-    words = [x for x in args if not x.startswith("-")][:6]
-    operation = [w for w in words[:1] if w in _DOCKER_VERBS]
-    operation += [w for w in words[1:] if w in _DOCKER_SUBVERBS][:1]
+    operation, _ = docker_call_identity(args)
     image = None
     for word in args:
         if _DOCKER_REF.fullmatch(word) and (word.startswith("sha256:") or ":" in word or "@" in word):
@@ -412,7 +410,7 @@ def docker_failure_detail(cause) -> dict | None:
         i = args.index("--input")
         if i + 1 < len(args):
             image = Path(args[i + 1]).name[:128]
-    return {"operation": " ".join(operation) or "unknown", "image": image,
+    return {"operation": operation, "image": image,
             "stderr": redact_docker_stderr(getattr(cause, "stderr", None))}
 
 
@@ -1260,6 +1258,7 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
 
     wait_failed: list[str] = []
     compose_failures = []
+    fatal_compose_failures = []
 
     def compose_up(stage: str, services: dict[str, dict], tail: tuple[str, ...], names: list[str]) -> None:
         override = Path(stage) / "images.json"
@@ -1275,9 +1274,6 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
         check_lease()
         model = _json(docker.call(*command, "config", "--format", "json").encode())
         seconds = restore_up_deadline(model, names)
-        # Only service names and a number cross stdout; rendered config never does.
-        print(json.dumps({"operation": "restore-compose-up", "services": sorted(names),
-                          "deadline_seconds": seconds}, sort_keys=True), flush=True)
         command.extend(("up", "-d", "--no-build", "--pull", "never", *tail, *names))
         check_lease()
         try:
@@ -1293,10 +1289,11 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
                     error.__cause__, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
                 # Guard cancellation, admission, and other non-CLI errors are hard.
                 raise
+            compose_failures.append(error)
             if "--wait" in tail and isinstance(error.__cause__, subprocess.CalledProcessError):
                 wait_failed.extend(names)
             else:
-                compose_failures.append(error)
+                fatal_compose_failures.append(error)
         override.unlink()
 
     recreated, started = [], []
@@ -1373,11 +1370,11 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
             if compose_failures:
                 error.compose_failures = compose_failures
             raise
-        if compose_failures:
+        if fatal_compose_failures:
             error = StackError("restore Compose up failed after stack readback",
                                proof.get("residual_unhealthy", {}))
             error.compose_failures = compose_failures
-            raise error from compose_failures[0]
+            raise error from fatal_compose_failures[0]
         # Reported beside (not inside) the strict stack proof: health is not a restore requirement here.
         unhealthy = proof.pop("unhealthy_at_capture", None)
         result["stack"] = proof
@@ -1392,7 +1389,7 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
             result["restore_wait_failed"] = sorted(wait_failed)
         result["recreated_services"] = sorted(recreated)
         result["started_services"] = sorted(started)
-    elif compose_failures:
+    elif fatal_compose_failures:
         # Image-only restores still perform readback before reporting CLI failure.
         problems = {}
         for service in SERVICES:
@@ -1403,7 +1400,7 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
                 problems[service] = "not-running"
         error = StackError("restore Compose up failed after image readback", problems)
         error.compose_failures = compose_failures
-        raise error from compose_failures[0]
+        raise error from fatal_compose_failures[0]
     observed = {service: _current(docker, service)["image_id"] for service in SERVICES}
     if any(observed[service] != bundle["services"][service]["image_id"] for service in SERVICES):
         raise ArtifactError("restored image readback mismatch")

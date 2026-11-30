@@ -130,6 +130,12 @@ class GuardedDocker(a.Docker):
     def call(self, *args, timeout_seconds=300):
         self.barrier.check()
         timeout_seconds = a.docker_deadline(args, timeout_seconds)
+        operation, services = a.docker_call_identity(args)
+        if operation == "compose up":
+            # Keep stdout a single readback document. No rendered config/argv.
+            print(json.dumps({"operation": "restore-compose-up", "services": services,
+                              "deadline_seconds": timeout_seconds}, sort_keys=True),
+                  file=__import__("sys").stderr, flush=True)
         environment = {k: v for k, v in os.environ.items() if k not in
                        {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"}}
         command = [self.executable, "--host", "unix:///var/run/docker.sock", *args]
@@ -158,7 +164,7 @@ class GuardedDocker(a.Docker):
                     raise a.DockerOperationError("Docker artifact operation failed", args,
                                                  time.monotonic() - started, timeout_seconds) from subprocess.CalledProcessError(process.returncode, command, output=None, stderr=a.redact_docker_stderr(stderr))
                 return output
-            except BaseException:
+            except BaseException as error:
                 # Stay in the remote watchdog's PGID so its STOP/TERM contains
                 # the Docker CLI too. Locally terminate only our exact child;
                 # the outer watchdog owns cleanup of remaining descendants.
@@ -169,6 +175,9 @@ class GuardedDocker(a.Docker):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.communicate()
+                if isinstance(error, OSError):
+                    raise a.DockerOperationError("Docker artifact operation failed", args,
+                                                 time.monotonic() - started, timeout_seconds) from error
                 raise
 
 
