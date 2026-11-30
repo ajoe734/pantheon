@@ -3381,9 +3381,11 @@ def fetch_eligible_paper_bindings(
         req = urllib.request.Request(url, headers=_request_headers(), method="GET")
         with urllib.request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("bindings"), list):
+            raise ValueError("runtime-manager desired-state bindings must be an array")
         bindings = [
             binding
-            for binding in payload.get("bindings", [])
+            for binding in payload["bindings"]
             if binding.get("status") == "active"
         ]
         # Preserve the active snapshot's existing all-or-nothing admission.

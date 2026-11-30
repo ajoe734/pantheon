@@ -6021,3 +6021,44 @@ def test_runner_healthcheck_preserves_tick_startup_and_active_failure_gates(tmp_
             assert result["retired_binding_issues"] == producer.degraded_bindings
         elif mode == "tick_failure":
             assert result["last_failure_reason"] == "discovery pass failed"
+
+
+def test_runner_empty_inventory_recovers_but_malformed_or_failed_reads_degrade(tmp_path):
+    active = {"binding_id": "rb-inventory", "status": "active", "deployment_mode": "paper"}
+    shape_error = "runtime-manager desired-state bindings must be an array"
+    for mode, inventory, error in (
+        ("empty", {"bindings": []}, None),
+        ("missing", {}, shape_error),
+        ("null", {"bindings": None}, shape_error),
+        ("object", {"bindings": {}}, shape_error),
+        ("not_object", [], shape_error),
+        ("desired_error", OSError("inventory unavailable"), "inventory unavailable"),
+        ("detail_error", {"bindings": [active]}, "detail unavailable"),
+    ):
+        producer = MagicMock()
+        producer.tick.return_value = {active["binding_id"]: 0}
+        producer.degraded_bindings = {active["binding_id"]: "artifact_unavailable: invalid metadata"}
+        producer.settlement_waits = []
+        responses = [_runtime_response({"bindings": [active]}), _runtime_response(active),
+                     inventory if isinstance(inventory, Exception) else _runtime_response(inventory)]
+        if mode == "detail_error":
+            responses.append(OSError(error))
+        health = tmp_path / (mode + ".json")
+        with patch.dict(os.environ, {"SIGNAL_STORE_URL": "redis://unused", "PANTHEON_RUNTIME_MANAGER_URL": "http://unused",
+                "PAPER_PRODUCER_MAX_TICKS": "2", "PAPER_PRODUCER_INTERVAL_SECONDS": "0.001",
+                "PAPER_PRODUCER_HEALTH_FILE": str(health)}, clear=False), \
+             patch.object(_psp, "_require_paper_only_configuration"), \
+             patch.object(_psp, "_runner_strategy"), patch.object(_psp, "_redis_store_factory"), \
+             patch.object(_psp, "expression_startup_report", return_value=("test", None)), \
+             patch.object(_psp, "PaperSignalProducer", return_value=producer), \
+             patch("urllib.request.urlopen", side_effect=responses), \
+             patch("services.execution.lean_runtime.agora_paper_intent_consumer.consumer_status_from_env",
+                   return_value=(None, {"state": "not_configured"})):
+            assert main() == 0
+            assert healthcheck() == (1 if error else 0), mode
+        result = json.loads(health.read_text())
+        assert result["ticks"] == 2
+        assert result["status"] == ("degraded" if error else "ok"), mode
+        assert result["last_failure_reason"] == error, mode
+        assert producer.tick.call_count == (1 if error else 2), mode
+        assert result["degraded_bindings"] == (producer.degraded_bindings if error else {}), mode
