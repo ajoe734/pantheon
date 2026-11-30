@@ -553,6 +553,11 @@ class MemberVirtualBooks:
                     raise ValueError("out-of-order virtual mark")
             rows.append(observation)
             self._fill_admission(key, book, member_id, member, symbol)
+        # This is a persona store: publication moves the current member/symbol book,
+        # rather than retaining a second envelope-scoped copy in unfiltered reads.
+        current_keys = {json.dumps([binding_id, envelope_checksum, mid, symbol]) for mid in members}
+        candidate = {key: book for key, book in candidate.items()
+                     if book["symbol"] != symbol or book["member_id"] not in members or key in current_keys}
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(self.path, json.dumps(

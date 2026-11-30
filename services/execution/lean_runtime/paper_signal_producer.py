@@ -2721,11 +2721,7 @@ class PaperSignalProducer:
         log.info("intraday decision %s parked as pending_settlement for %s", decision_id, binding_id)
         return 0
 
-    def supersede_retired_pending(self, binding: Mapping[str, Any], now_iso: str) -> int:
-        """Visit only this retired binding's index; never consult a price or queue."""
-        now = parse_ts(now_iso, field="now")
-        if _is_trader_servant_paper_book_binding(binding) or not _recently_retired_paper_binding(binding, now):
-            return 0
+    def _pending_ids(self, binding, now):
         store = self._store_for(binding)
         today = now.astimezone(TAIPEI_TZ).date()
         for back in range(PENDING_DISCOVERY_DAYS):
@@ -2736,24 +2732,34 @@ class PaperSignalProducer:
                 if entry is None:
                     break
                 slot += 1
-                decision_id = str(entry["decision_id"])
-                settled = supersede_pending_decision(
-                    store, decision_id, binding_id=binding["binding_id"],
-                    retired_at=binding["retired_at"],
-                    replacement_binding_id=binding.get("replacement_binding_id"),
-                )
-                # Existing settlements are immutable. Only retry the lifecycle
-                # for this termination, never re-observe a previously filled order.
-                if not isinstance(settled, Mapping) or settled.get("reason") != "superseded_by_publication":
-                    continue
-                pending = store.get_decision_record(decision_id + PENDING_RECORD_SUFFIX)
-                if isinstance(pending, Mapping) and isinstance(pending.get("decision_out"), Mapping):
-                    journey = self._decision_journey(store, binding, pending)
-                    self._emit_decision_state(store, decision_id, journey)
-                    self._emit_decision_state(store, decision_id, journey, settled)
+                yield str(entry["decision_id"])
+
+    def _supersede_one(self, store, binding, decision_id):
+        settled = supersede_pending_decision(
+            store, decision_id, binding_id=binding["binding_id"],
+            retired_at=binding["retired_at"],
+            replacement_binding_id=binding.get("replacement_binding_id"),
+        )
+        if not isinstance(settled, Mapping) or settled.get("reason") != "superseded_by_publication":
+            return
+        pending = store.get_decision_record(decision_id + PENDING_RECORD_SUFFIX)
+        if isinstance(pending, Mapping) and isinstance(pending.get("decision_out"), Mapping):
+            journey = self._decision_journey(store, binding, pending)
+            self._emit_decision_state(store, decision_id, journey)
+            self._emit_decision_state(store, decision_id, journey, settled)
+
+    def supersede_retired_pending(self, binding: Mapping[str, Any], now_iso: str) -> int:
+        """Fallback when no verified shared-runtime successor is available."""
+        now = parse_ts(now_iso, field="now")
+        if _is_trader_servant_paper_book_binding(binding) or not _recently_retired_paper_binding(binding, now):
+            return 0
+        store = self._store_for(binding)
+        for decision_id in self._pending_ids(binding, now):
+            self._supersede_one(store, binding, decision_id)
         return 0
 
-    def settle_pending_intraday(self, binding: Any, now_iso: str) -> int:
+    def settle_pending_intraday(self, binding: Any, now_iso: str, *,
+                                replacement_binding=None, decision_ids=None) -> int:
         """Advance parked intraday decisions; enqueue only those whose fill is real.
 
         Reads the per-binding pending index, asks the reconciled-only reader for the D+1
@@ -2767,8 +2773,11 @@ class PaperSignalProducer:
         if _is_trader_servant_paper_book_binding(binding):
             self._degraded_by_binding.pop(binding_id, None)
             return 0
-        if b_dict.get("status") == "retired":
+        retired = b_dict.get("status") == "retired"
+        if retired and replacement_binding is None:
             return self.supersede_retired_pending(b_dict, now_iso)
+        if retired and not _recently_retired_paper_binding(b_dict, parse_ts(now_iso)):
+            return 0
         store = self._store_for(binding)
         getter = getattr(store, "get_decision_record", None)
         if not callable(getter) or not callable(getattr(store, "put_decision_record", None)):
@@ -2785,67 +2794,84 @@ class PaperSignalProducer:
         # Discover every outstanding decision over the whole record-retention window (not a
         # calendar-age guess): a decision whose D+1 is after a long holiday stays discoverable
         # until settlement/grading is terminal or the store itself retires the record.
-        for back in range(0, PENDING_DISCOVERY_DAYS):
-            day = (today - timedelta(days=back)).isoformat()
-            slot = 0
-            while True:
-                entry = getter(index_slot_id(binding_id, day, slot))
-                slot += 1
-                if entry is None:
-                    break
-                decision_id = str(entry["decision_id"])
-                already_enqueued = getter(decision_id + ENQUEUED_RECORD_SUFFIX) is not None
-                pending = getter(decision_id + PENDING_RECORD_SUFFIX)
-                journey = None
-                # Legacy already-admitted orders have their own runtime journey.
-                # Do not open another one while revisiting their grading index.
-                should_observe = not already_enqueued or getter(decision_id + DECISION_JOURNEY_SUFFIX) is not None
-                if should_observe and isinstance(pending, Mapping) and isinstance(pending.get("decision_out"), Mapping):
-                    journey = self._decision_journey(store, b_dict, pending)
-                    self._emit_decision_state(store, decision_id, journey)
+        for decision_id in (decision_ids if decision_ids is not None else self._pending_ids(b_dict, now)):
+            already_enqueued = getter(decision_id + ENQUEUED_RECORD_SUFFIX) is not None
+            pending = getter(decision_id + PENDING_RECORD_SUFFIX)
+            if retired and (not isinstance(pending, Mapping) or
+                    parse_ts(pending["plan"]["execution_target_bar_start"]) >= parse_ts(b_dict["retired_at"])):
+                self._supersede_one(store, b_dict, decision_id)
+                continue
+            existing = getter(decision_id + SETTLEMENT_RECORD_SUFFIX)
+            if retired and existing is not None and existing.get("retired_binding_id") != binding_id:
+                continue  # pre-cutover terminal records are immutable and never newly released
+            journey = None
+            # Legacy already-admitted orders have their own runtime journey.
+            # Do not open another one while revisiting their grading index.
+            should_observe = not already_enqueued or getter(decision_id + DECISION_JOURNEY_SUFFIX) is not None
+            if should_observe and isinstance(pending, Mapping) and isinstance(pending.get("decision_out"), Mapping):
+                journey = self._decision_journey(store, b_dict, pending)
+                self._emit_decision_state(store, decision_id, journey)
+            try:
+                context = ({"retired_binding_id": binding_id, "retired_at": b_dict["retired_at"],
+                            "replacement_binding_id": replacement_binding["binding_id"],
+                            "target_open_before_retirement": True} if retired else None)
+                advance_decision(store, decision_id, reader, now=now, settlement_context=context)
+            except Exception as exc:  # noqa: BLE001 - a reader fault leaves the decision pending
+                self._degraded_by_binding[binding_id] = f"intraday_settlement_unavailable: {exc}"
+                continue
+            if already_enqueued:
+                # Order already admitted; advance_decision above still graded it (deferred grading).
+                continue
+            settled = getter(decision_id + SETTLEMENT_RECORD_SUFFIX)
+            if isinstance(settled, Mapping) and settled.get("status") == STATUS_EXPIRED and journey:
+                self._emit_decision_state(store, decision_id, journey, settled)
+            if not isinstance(settled, Mapping) or settled.get("status") != STATUS_SETTLED:
+                continue
+            pending = getter(decision_id + PENDING_RECORD_SUFFIX) or {}
+            decision_out = pending.get("decision_out")
+            if not isinstance(decision_out, Mapping):
+                continue
+            release_out = json.loads(json.dumps(decision_out))
+            if journey:
+                release_out["journey_id"] = journey["journey_id"]
+                release_out["correlation_envelope"] = journey["correlation_envelope"]
+                release_out.setdefault("metadata", {})["journey_id"] = journey["journey_id"]
                 try:
-                    advance_decision(store, decision_id, reader, now=now)
-                except Exception as exc:  # noqa: BLE001 - a reader fault leaves the decision pending
-                    self._degraded_by_binding[binding_id] = f"intraday_settlement_unavailable: {exc}"
-                    continue
-                if already_enqueued:
-                    # Order already admitted; advance_decision above still graded it (deferred grading).
-                    continue
-                settled = getter(decision_id + SETTLEMENT_RECORD_SUFFIX)
-                if isinstance(settled, Mapping) and settled.get("status") == STATUS_EXPIRED and journey:
-                    self._emit_decision_state(store, decision_id, journey, settled)
-                if not isinstance(settled, Mapping) or settled.get("status") != STATUS_SETTLED:
-                    continue
-                pending = getter(decision_id + PENDING_RECORD_SUFFIX) or {}
-                decision_out = pending.get("decision_out")
-                if not isinstance(decision_out, Mapping):
-                    continue
-                release_out = json.loads(json.dumps(decision_out))
-                if journey:
-                    release_out["journey_id"] = journey["journey_id"]
-                    release_out["correlation_envelope"] = journey["correlation_envelope"]
-                    release_out.setdefault("metadata", {})["journey_id"] = journey["journey_id"]
-                    try:
-                        park_event = self._park_event(journey)
-                        if park_event:
-                            release_out["metadata"]["parked_decision_event"] = park_event
-                    except Exception as exc:
-                        self._degraded_by_binding[binding_id] = f"decision_lifecycle_unavailable: {exc}"
-                self._drop_already_graded_rows(store, release_out)
-                count = self._enqueue_output(
-                    binding, now_iso, release_out, settled_fill=settled["fill"]
-                )
-                if count:
-                    for graded_id, graded_state in pending.get("grading_marks") or ():
-                        store.put_decision_record(
-                            _grading_record_id(graded_id),
-                            {**graded_state, "carried_by_signal_id": decision_out.get("signal_id")},
-                        )
-                # Marked even when dedup skipped the enqueue: the order is already admitted.
-                store.put_decision_record(
-                    decision_id + ENQUEUED_RECORD_SUFFIX, {"decision_id": decision_id, "enqueued": count}
-                )
-                released += count
+                    park_event = self._park_event(journey)
+                    if park_event:
+                        release_out["metadata"]["parked_decision_event"] = park_event
+                except Exception as exc:
+                    self._degraded_by_binding[binding_id] = f"decision_lifecycle_unavailable: {exc}"
+            self._drop_already_graded_rows(store, release_out)
+            destination = replacement_binding or binding
+            if retired:
+                metadata = release_out.setdefault("metadata", {})
+                metadata["decision_origin"] = {
+                    "binding_id": binding_id,
+                    "artifact_id": b_dict.get("artifact_id"),
+                    "artifact_version": b_dict.get("artifact_version"),
+                    "artifact_checksum": metadata.get("artifact_checksum"),
+                    "retired_at": b_dict["retired_at"],
+                    "replacement_binding_id": destination["binding_id"],
+                }
+                release_out["binding_id"] = destination["binding_id"]
+                metadata["binding_id"] = destination["binding_id"]
+            count = self._enqueue_output(
+                destination, now_iso, release_out, settled_fill=settled["fill"]
+            )
+            if count:
+                for graded_id, graded_state in pending.get("grading_marks") or ():
+                    store.put_decision_record(
+                        _grading_record_id(graded_id),
+                        {**graded_state, "carried_by_signal_id": decision_out.get("signal_id")},
+                    )
+            # Marked even when dedup skipped the enqueue: the order is already admitted.
+            store.put_decision_record(
+                decision_id + ENQUEUED_RECORD_SUFFIX,
+                {"decision_id": decision_id, "enqueued": count,
+                 "released_to_binding_id": _binding_dict_from_obj(destination)["binding_id"]}
+            )
+            released += count
         return released
 
     @staticmethod
@@ -3173,20 +3199,75 @@ class PaperSignalProducer:
             )
         return enqueued
 
+    @staticmethod
+    def _shared_successor(binding, by_id):
+        """Explicit forward publication lineage only; never infer a successor by pool."""
+        origin = binding
+        seen = {binding["binding_id"]}
+        while binding.get("status") == "retired":
+            successor = by_id.get(binding.get("replacement_binding_id"))
+            if not successor or successor["binding_id"] in seen:
+                return None
+            if _is_trader_servant_paper_book_binding(successor):
+                return None
+            for field in ("runtime_id", "capital_pool_id"):
+                if not origin.get(field) or origin[field] != successor.get(field):
+                    return None
+            for field in ("tenant_id", "persona_id"):
+                old = origin.get(field) or (origin.get("metadata") or {}).get(field)
+                new = successor.get(field) or (successor.get("metadata") or {}).get(field)
+                if old != new:
+                    return None
+            if successor.get("deployment_mode") != "paper":
+                return None
+            seen.add(successor["binding_id"])
+            binding = successor
+        return binding if binding.get("status") == "active" else None
+
     def tick(self, bindings: Sequence[Any], now_iso: str) -> dict[str, int]:
-        """Produce for every binding; return {binding_id: enqueued_count}."""
-        binding_ids = {
-            _binding_dict_from_obj(binding)["binding_id"] for binding in bindings
-        }
-        self._degraded_by_binding = {
-            binding_id: reason
-            for binding_id, reason in self._degraded_by_binding.items()
-            if binding_id in binding_ids
-        }
-        return {
-            _binding_dict_from_obj(b)["binding_id"]: self.produce(b, now_iso)
-            for b in bindings
-        }
+        """Settle shared queues in target-open order, then create current decisions."""
+        by_id = {_binding_dict_from_obj(b)["binding_id"]: _binding_dict_from_obj(b) for b in bindings}
+        self._degraded_by_binding = {bid: reason for bid, reason in self._degraded_by_binding.items() if bid in by_id}
+        now = parse_ts(now_iso)
+        groups = {}
+        for binding in by_id.values():
+            if (binding.get("status") != "retired" or _is_trader_servant_paper_book_binding(binding)
+                    or not _recently_retired_paper_binding(binding, now)):
+                continue
+            successor = self._shared_successor(binding, by_id)
+            if successor:
+                groups.setdefault(successor["binding_id"], []).append(binding)
+        counts = {}
+        for destination_id, origins in groups.items():
+            destination = by_id[destination_id]
+            sources = [*origins, destination]
+            schedule = []
+            for source in sources:
+                bid = source["binding_id"]
+                counts[bid] = 0
+                self._degraded_by_binding.pop(bid, None)
+                store = self._store_for(source)
+                for did in self._pending_ids(source, now):
+                    pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
+                    if isinstance(pending, Mapping):
+                        schedule.append((parse_ts(pending["plan"]["execution_target_bar_start"]), bid, did))
+            for _, bid, did in sorted(schedule):
+                source = by_id[bid]
+                counts[bid] += self.settle_pending_intraday(
+                    source, now_iso, replacement_binding=destination if bid != destination_id else None,
+                    decision_ids=[did],
+                )
+                store = self._store_for(source)
+                if store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX) is None:
+                    # Do not let a newer mark overtake an earlier missing official open.
+                    self._degraded_by_binding[bid] = "earlier_target_settlement_pending"
+                    break
+            counts[destination_id] += self._produce_current(destination, destination_id, now_iso)
+        for binding in bindings:
+            bid = _binding_dict_from_obj(binding)["binding_id"]
+            if bid not in counts:
+                counts[bid] = self.produce(binding, now_iso)
+        return counts
 
 
 # ---------------------------------------------------------------------------
