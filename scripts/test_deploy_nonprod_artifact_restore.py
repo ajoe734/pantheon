@@ -1111,9 +1111,9 @@ docker, http = state["docker"], state["http"]
 class GuardedModel:
     def __init__(self, barrier):
         self.barrier = barrier
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         self.barrier.check()
-        output = docker.call(*args)
+        output = docker.call(*args, **kwargs)
         self.barrier.check()
         return output
     def __getattr__(self, name):
