@@ -2806,6 +2806,7 @@ class DownstreamHealthMonitor:
                     target.name,
                     target.base_url,
                     health_path=target.health_path,
+                    component_kind=target.component_kind,
                     checked_at=observed_at,
                     window_started_at=window_started_at,
                 )
@@ -2974,11 +2975,15 @@ class DownstreamHealthMonitor:
         base_url: str,
         *,
         health_path: Optional[str] = None,
+        component_kind: Optional[str] = None,
         checked_at: Optional[str] = None,
         window_started_at: Optional[str] = None,
     ) -> DownstreamProbeResult:
-        target = self._resolve_target_registry().get(name)
-        kind = target.component_kind if target else "http_service"
+        # _probe_all already resolved and validated the complete registry.
+        # Keep the fallback for independent callers, without reparsing every
+        # configured target once per target on every scheduled probe.
+        target = self._resolve_target_registry().get(name) if component_kind is None else None
+        kind = component_kind or (target.component_kind if target else "http_service")
         started = time.monotonic()
         if kind == "file_worker":
             file_path = health_path or (target.health_path if target else None) or base_url.removeprefix("file://")
@@ -3685,6 +3690,9 @@ class DownstreamHealthMonitor:
         ]
 
     async def flush_outcomes(self) -> List[Dict[str, Any]]:
+        with self._pending_lock:
+            if not self._pending_windows and not self._pending_probes:
+                return []
         crossed = await asyncio.to_thread(self.flush_outcomes_sync)
         for window in crossed:
             key = (str(window["target_name"]), str(window["window_started_at"]))

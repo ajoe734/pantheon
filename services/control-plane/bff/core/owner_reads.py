@@ -32,14 +32,25 @@ _COCKPIT_READ_PATHS = frozenset(
 )
 
 
-def _snapshot_size(value: Any) -> int:
-    """Account retained JSON containers and keys once, without recursive calls."""
+def _snapshot_size(value: Any, *, known: Optional[dict] = None) -> int:
+    """Account JSON graphs, borrowing bounds for already retained read-only roots.
+
+    A composed DTO often embeds the very same owner collection as another
+    snapshot. Its existing charge (including that snapshot's key) is an upper
+    bound, so we can skip walking it again. Shared descendants may be charged
+    twice; the byte cap stays conservative. ``known`` holds strong references
+    for this calculation, preventing id recycling even during cache eviction.
+    """
     size, seen, pending = 0, set(), [value]
     while pending:
         item = pending.pop()
         if id(item) in seen:
             continue
         seen.add(id(item))
+        accounted = known.get(id(item)) if known else None
+        if accounted is not None and accounted[0] is item:
+            size += accounted[1]
+            continue
         size += sys.getsizeof(item)
         if isinstance(item, dict):
             pending.extend(item.keys())
@@ -102,7 +113,10 @@ class ReadSnapshots:
             value = compute()
             flight["value"] = value
             try:
-                size = _snapshot_size((key, value))
+                with self.lock:
+                    known = {id(v): (v, s) for expires, v, s in self.entries.values()
+                             if self.clock() < expires}
+                size = _snapshot_size((key, value), known=known)
                 if value == "unavailable" or (isinstance(value, tuple) and value and value[0] == "unavailable"):
                     size = self.bytes_limit + 1
             except TypeError:
