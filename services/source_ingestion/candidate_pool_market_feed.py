@@ -242,6 +242,18 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
     try:
         for session in sessions:
             runs = (reader.read_lineage(session).get("runs") or {})
+            try:  # only the committed manifest generation backs a capture: lineage is written before the manifest swap
+                manifest = reader._manifest(session)
+            except FileNotFoundError:
+                manifest = None
+            # source granularity: a manifest that carries ``lineage_captures`` is the one record of the captures its
+            # committed rows back (status included): lineage written by an interrupted write is never read. A manifest
+            # of an older generation has only the run list (the store upgrades it before its next write).
+            bound = (manifest or {}).get("lineage_captures")
+            bound = bound if isinstance(bound, dict) else None
+            refs = (manifest or {}).get("lineage_refs")
+            if bound is not None:
+                runs = {rid: {"captures": caps} for rid, caps in bound.items()}
 
             def valid(cap: Mapping[str, Any]) -> bool:
                 venue = str(cap.get("venue") or "")
@@ -251,18 +263,25 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
             # Index the row-to-capture join once. Scanning every capture for every
             # no-close row made a whole-window attestation quadratic per day.
             row_venues: dict[tuple[str, str], set[str]] = {}
+            prefix_venues: dict[str, list[tuple[str, str]]] = {}
             for run_id in sorted(runs):
                 for cap in runs[run_id].get("captures", ()):
-                    if not valid(cap):
+                    if not valid(cap) or (bound is None and refs is not None and run_id not in refs):
                         continue
-                    row_venues.setdefault((run_id, cap.get("row_source_id")), set()).add(cap["venue"])
+                    ids = [cap.get("row_source_id")] if "row_source_id" in cap or "row_source_ids" not in cap else []
+                    ids += list(cap.get("row_source_ids") or ())
+                    for sid in ids:
+                        row_venues.setdefault((run_id, sid), set()).add(cap["venue"])
+                    if cap.get("row_source_prefix"):  # the shared form: one entry covers every row of the collector
+                        prefix_venues.setdefault(run_id, []).append((str(cap["row_source_prefix"]), cap["venue"]))
                     held = captures.setdefault((session, cap["venue"]), {"ref": (
                         f"bundle://{cap['collector_source_id']}/{DAILY_BAR_DATASET}/{session}@{cap['upstream_endpoint']}"
                         f"#{str(cap.get('bundle_sha12') or '')[:12]}")})
                     if cap.get("status_known"):
                         held.setdefault("non_traded", set())
             for row in reader.read_not_traded(session):
-                venues = row_venues.get((row["lineage_ref"], row["source_id"]), set())
+                venues = set(row_venues.get((row["lineage_ref"], row["source_id"]), ()))
+                venues.update(v for p, v in prefix_venues.get(row["lineage_ref"], ()) if str(row["source_id"] or "").startswith(p))
                 if len(venues) == 1:  # a row that cannot be tied to one venue's capture is not counted
                     venue = next(iter(venues))
                     symbols = captures.setdefault((session, venue), {"ref": ""}).setdefault("non_traded", set())
