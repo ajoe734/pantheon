@@ -1,0 +1,84 @@
+{
+  "task_id": "CI-WATCHDOG-RESUME-TEST-MARGIN-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause_class": "Required check that fails under CI load",
+  "scope": [
+    "scripts/test_dev_remote_watchdog.py",
+    "docs/deployment/evidence/CI-WATCHDOG-RESUME-TEST-MARGIN-20261130/evidence.json"
+  ],
+  "incident": {
+    "pr": 8090,
+    "run": 46392161723,
+    "job": 141760362262,
+    "timestamp": "2026-11-30T09:47:23Z",
+    "shard": 11,
+    "line": 242,
+    "failure": "AssertionError: 75 != 0",
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/46392161723/job/141760362262"
+  },
+  "pre_change_reproduction": {
+    "command": ".venv-pantheon/bin/python3 /tmp/ci-watchdog-margin-repro.py",
+    "exit_code": 0,
+    "method": "Execute the original test unchanged via unittest; patch only the real child script sleep from 0.45 to 1.5 seconds to deterministically outlive its fixed heartbeat budget. Keep startup_timeout=1.5, pause=0.12, silence_kill=2.0, poll=0.01, real base64 envelope, nonce, sender frames 1..24, /proc stop/resume checks and 0.04-second cadence. The fixed 22 post-resume frames exhaust before the child finishes; the child is stopped again and the silence deadline returns 75.",
+    "attempts": [
+      {
+        "elapsed_seconds": 3.156,
+        "returncode": 75,
+        "assertion": "75 != 0 at original line 242"
+      },
+      {
+        "elapsed_seconds": 3.196,
+        "returncode": 75,
+        "assertion": "75 != 0 at original line 242"
+      },
+      {
+        "elapsed_seconds": 3.206,
+        "returncode": 75,
+        "assertion": "75 != 0 at original line 242"
+      }
+    ],
+    "reproducer_python": "import json\nimport time\nimport unittest\nfrom unittest import mock\nfrom scripts import test_dev_remote_watchdog as tests\n\noriginal_envelope = tests._envelope_bytes\noriginal_spawn = tests.TestDevRemoteWatchdog._spawn\nrecords = []\n\nfor attempt in range(1, 4):\n    children = []\n    def slow_child(script, seconds=5):\n        assert 'sleep 0.45\\n' in script\n        return original_envelope(script.replace('sleep 0.45\\n', 'sleep 1.5\\n'), seconds)\n    def spawn(case, **kwargs):\n        child = original_spawn(case, **kwargs)\n        children.append(child)\n        return child\n    case = tests.TestDevRemoteWatchdog('test_runtime_pause_still_triggers_at_pause_after_launch')\n    result = unittest.TestResult()\n    started = time.monotonic()\n    with mock.patch.object(tests, '_envelope_bytes', side_effect=slow_child), mock.patch.object(tests.TestDevRemoteWatchdog, '_spawn', spawn):\n        case.run(result)\n    failures = [trace for _, trace in result.failures]\n    row = dict(attempt=attempt, elapsed_seconds=round(time.monotonic()-started, 3), errors=result.errors, failures=failures, watchdog_returncode=children[0].returncode)\n    records.append(row)\n    print(json.dumps(row), flush=True)\n    assert not result.errors and len(failures) == 1\n    assert '75 != 0' in failures[0] and children[0].returncode == 75\nprint('PASS: original fixed 22-frame test fails 3/3 with a 1.5-second child; no watchdog/sender changes')\n",
+    "limitation": "Controlled reproduction confirms the fixed-count failure mechanism, not the precise scheduling history of the original CI job."
+  },
+  "change": {
+    "pause_seconds": 0.3,
+    "heartbeat_cadence_seconds": 0.02,
+    "margin_ratio": 15,
+    "child_sleep_seconds": 0.9,
+    "startup_timeout_seconds": 1.5,
+    "pause_wait_seconds": 0.8,
+    "resume_wait_seconds": 1.0,
+    "heartbeat_hang_guard_seconds": 10.0,
+    "heartbeat_limit": "Until watchdog exits; no frame count cap",
+    "assertions": "All five tests retained. Original pause wait and assertLess(elapsed, 0.8), resume observation and assertEqual(process.wait(timeout=4), 0) unchanged. Longer child sleep keeps it alive beyond the increased pause. No changed assertions."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+      "exit_code": 0,
+      "result": "5 passed in 5.68s"
+    }
+  ],
+  "cpu_load_validation": {
+    "status": "pending"
+  },
+  "runtime_budget": {
+    "new_hosted_file_writer_job_or_workflow_input": false,
+    "hosted_cadence": "none",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap": 0,
+    "cleanup": "No added runtime writer or fixture. Existing test/watchdog TemporaryDirectory cleanup and process teardown retained. Only the declared static repository evidence file is added. Local validation CPU workers are bounded and joined; no hosted manifest registration needed."
+  },
+  "hosted_verification": "Not performed; separate operator acceptance task owns it. No VM, SSH or operator-key access.",
+  "residual_findings": [
+    {
+      "finding": "run_watchdog validates a fresh heartbeat batch, then evaluates child.poll() using paused and the previous last_heartbeat before refreshing last_heartbeat in the fresh branch. A child exit in that same batch can therefore return 75 despite a newly validated heartbeat.",
+      "evidence": "scripts/dev_remote_watchdog.py run_watchdog: result = child.poll() and child exited without fresh channel check precede if fresh: last_heartbeat update.",
+      "disposition": "Coordinator must attach to the watchdog/runtime owner under the registered timing-failure class. Production semantics are outside this test-only scope; watchdog and guarded sender are unchanged.",
+      "proof_level": "source inspection; not a claim of reproducing the original CI scheduling"
+    }
+  ]
+}
