@@ -28,7 +28,7 @@
       {
         "stage": "warm_instrument_authority (inside _warm_controller_readback, added before /readyz by #8021)",
         "grows_with": "stored normalized/tw_price_daily run files that the daily-bars manifests do not cover; the per-file cache was process memory only, so every container start re-read all of them",
-        "local_measurement": "bench_cold_start_authority (synthetic hosted-shape rows, 9 run files per date, 3,400 rows per file, about 1.8 MB per file): 900 files / 1.65 GB -> 23.52 s cold; 1,800 files / 3.31 GB -> 47.38 s cold (14 s/GB, linear)",
+        "local_measurement": "python -m services.source_ingestion.tests.test_cold_start_stage_bounds bench-authority WORKDIR DATES (synthetic hosted-shape rows, 9 run files per date, 3,400 rows per file, about 1.8 MB per file): 900 files / 1.65 GB -> 23.52 s cold; 1,800 files / 3.31 GB -> 47.38 s cold (14 s/GB, linear)",
         "hosted_estimate_before": "15 GB x 14 to 14.5 s/GB = about 210 to 217 s, which is the observed 195 to 220 s cold start",
         "after": "persisted per-date summary: unchanged store 0.18 s (900 files) and 0.25 s (1,800 files); one more date landed 0.42 s and 0.67 s (only that date's 9 files, 16.6 MB, read); estimate at the hosted 8,881 files: about 1 s of stat plus about 0.5 s summary load",
         "memory": "end-to-end runtime cold start on the 1.65 GB store: RSS 448.7 MB with the summary off, 83.9 MB with it"
@@ -36,7 +36,7 @@
       {
         "stage": "evidence_repository (PostgresSourceEvidenceRepository.__init__ -> reload(): SELECT of every row, ORDER BY append_id, fetchall, deserialize, replay into in-memory indexes)",
         "grows_with": "source_ingest.source_evidence rows (all record types)",
-        "local_measurement": "bench_cold_start_evidence_reload against a throwaway postgres:16-alpine (tmpfs, 4 GB cap, loopback only) in the 2026-11-25 hosted type mix: 158,968 rows / 262 MB table -> 8.96 s, RSS +0.85 GB; 317,940 rows / 522 MB -> 17.19 s, RSS +1.7 GB (linear)",
+        "local_measurement": "python -m services.source_ingestion.tests.test_cold_start_stage_bounds bench-evidence-reload DSN SCHEMA SCALE against a throwaway postgres:16-alpine (tmpfs, 4 GB cap, loopback only) in the 2026-11-25 hosted type mix: 158,968 rows / 262 MB table -> 8.96 s, RSS +0.85 GB; 317,940 rows / 522 MB -> 17.19 s, RSS +1.7 GB (linear)",
         "hosted_estimate": "hosted rows carry about twice the bytes (569 MB vs 262 MB at the same row count), so about 18 to 20 s and 1.7 GB; slope about +0.35 s a day locally (about +0.7 s a day at hosted payload size)",
         "status": "not repaired in this change: the in-memory replay is load-bearing for write-time dedupe and reference validation (InMemoryEvidenceRepository.add_* via PostgresSourceEvidenceRepository.add_*), so bounding it changes pg_store.py write semantics; recorded as residual for cb4f6795 with its measured slope"
       },

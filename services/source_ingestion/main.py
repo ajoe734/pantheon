@@ -6,6 +6,7 @@ and mounts the five route family routers.
 
 from __future__ import annotations
 
+import os
 import time
 
 _MODULE_IMPORT_STARTED = time.monotonic()
@@ -101,7 +102,7 @@ def create_app(runtime: SourceIngestionRuntime | None = None) -> FastAPI:
 
 # Default singleton runtime and application composition.  The import clock covers everything from this module's
 # first line to the app object uvicorn serves; the runtime clock inside it logs one line per cold-start stage.
-_import_clock = StartupClock()
+_import_clock = StartupClock(emit=os.getenv("SOURCE_INGEST_STARTUP_STAGE_LOG", "1") != "0")
 _import_clock.started = _MODULE_IMPORT_STARTED
 _import_clock.record("module_import", time.monotonic() - _MODULE_IMPORT_STARTED, {})
 runtime = create_runtime()
