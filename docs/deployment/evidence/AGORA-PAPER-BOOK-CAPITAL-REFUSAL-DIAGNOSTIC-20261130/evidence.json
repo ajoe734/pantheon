@@ -2,7 +2,7 @@
   "schema_version": "pantheon.task-source-evidence.v1",
   "task_id": "AGORA-PAPER-BOOK-CAPITAL-REFUSAL-DIAGNOSTIC-20261130",
   "owner": "Codex2",
-  "reviewer": "Antigravity2",
+  "reviewer": "Codex",
   "scope": "Source diagnostic only; existing authenticated tenant/trader paper ensure entry",
   "base_sha": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
   "head_binding": "The committed manifest blob and exact PR head are frozen by the governed owner handoff (REVIEW_HEAD_SHA/REVIEW_FILE); this file does not self-attest independent approval.",
@@ -71,6 +71,11 @@
       "finding": "Actual hosted refusal remains unidentified and unrepaired",
       "owner": "Parent PAPER-TRADER-BOOK-GEN2-RISK-POLICY-REFUSED-20261129 and RC4 coordinators",
       "disposition": "Keep parent hold/acceptance obligations; diagnostic merge does not close them"
+    },
+    {
+      "finding": "Required Smoke acceptance is red on an unchanged source-ingestion dated collector fixture; real-clock failure and fixture-clock success reproduced locally. Current diagnostic BFF suite passes 20 tests.",
+      "owner": "Market-data coordinator cb4f6795; existing RC1 required-check calendar/wall-clock class",
+      "disposition": "Owning coordinator must attach the incident and arrange the test-clock repair in its own work package. Keep PR #8076 unmerged/unaccepted; after the owning repair lands, refresh the diagnostic branch and repeat exact-head review. See ci_return_diagnosis for terminal receipts."
     }
   ],
   "source_sha256": {
@@ -78,5 +83,41 @@
     "services/control-plane/bff/personas/trader_paper_book.py": "db17f2f7a709ae145d06ad1180f775afcf8f7850f2e8d7b8166aaf22c6aa43c4",
     "services/control-plane/bff/agora/servant/router.py": "239c0350a527c20e5d656490b183e24b9adb70f7518f833d6c13b5f8035125c2",
     "services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py": "a5de6db427fd00c4283d361f92ae9b2933bc5964c875c01f033bba42407aaab9"
+  },
+  "review_assignment_note": "Canonical generation 2 assigns Codex; prior manifest named Antigravity2. No current-head independent approval is asserted here; the reopened delivery requires fresh governed review.",
+  "ci_return_diagnosis": {
+    "returned_head": "d862d4ae23d90dd5522bacda06ebbe114c6a28b3",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8076",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46343701665/job/141601170700",
+    "step": "Source ingestion shards; Smoke acceptance",
+    "node_id": "services/source_ingestion/tests/test_collector_empty_attempt_recovery.py::test_configured_scheduler_recovers_and_resumes_capped_delivery[collector-tw-threads]",
+    "ci_terminal_result": "Job FAILURE; shard 2 exit 1; final empty poll expected completed but got failed at line 183. Other source shards passed. This is not a passed acceptance check.",
+    "reproduction_command": "timeout 90 /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q 'services/source_ingestion/tests/test_collector_empty_attempt_recovery.py::test_configured_scheduler_recovers_and_resumes_capped_delivery[collector-tw-threads]' --tb=short",
+    "reproduction_terminal_result": "1 failed in 1.90s; exit 1; identical assertion to CI",
+    "root_cause": "Captured complete Threads poll is dated 2026-11-28T00:16:28Z with cadence_seconds=86400. The test does not freeze the collector health clock. After 2026-11-30T00:16:28Z, newest_bundle_older_than_twice_cadence correctly makes its final empty poll fail. Production freshness policy must remain unchanged.",
+    "clock_countercheck": {
+      "script": "import os\nimport sys\nfrom datetime import datetime, timezone\n\nsys.path.insert(0, os.getcwd())\nimport pytest\nimport services.source_ingestion.connectors.collector_bundle as collector\n\noriginal = collector.observed_from_collector_status\n\ndef diagnostic(*args, **kwargs):\n    if os.environ.get(\"DIAGNOSTIC_FIXTURE_CLOCK\") == \"1\":\n        kwargs[\"now\"] = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)\n    result = original(*args, **kwargs)\n    print({\"fixture_clock\": os.environ.get(\"DIAGNOSTIC_FIXTURE_CLOCK\") == \"1\",\n           \"reasons\": result[\"reasons\"], \"freshness\": result[\"freshness\"]})\n    return result\n\ncollector.observed_from_collector_status = diagnostic\nraise SystemExit(pytest.main([\"-q\", \"-s\", \"--tb=short\",\n    \"services/source_ingestion/tests/test_collector_empty_attempt_recovery.py::test_configured_scheduler_recovers_and_resumes_capped_delivery[collector-tw-threads]\"]))\n",
+      "real_clock_command": "timeout 90 /tmp/bff-ledger-reuse-venv/bin/python /tmp/agora-capital-collector-clock-diagnostic.py",
+      "real_clock_terminal_result": "1 failed in 1.25s; exit 1; final observed reasons=(newest_bundle_older_than_twice_cadence,)",
+      "fixture_clock_command": "DIAGNOSTIC_FIXTURE_CLOCK=1 timeout 90 /tmp/bff-ledger-reuse-venv/bin/python /tmp/agora-capital-collector-clock-diagnostic.py",
+      "fixture_clock_terminal_result": "1 passed in 1.30s; exit 0; final observed reasons=()",
+      "scope": "Process-local diagnostic experiment only; no tracked test, production source, CI gate or threshold was changed. This does not clear CI."
+    },
+    "unchanged_base_trees": {
+      "base": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+      "services/source_ingestion": "a7cb6db001894ff3eb741a64960adc84a6f16104",
+      "services/foundation": "5355e490cc22b62f338aeaae37f3c66385159580",
+      "verification": "git rev-parse HEAD:<path> origin/dev:<path> returned each identical tree pair. No files in either domain differ from the PR base."
+    },
+    "disposition": "Blocked on market-data coordinator cb4f6795 disposition under existing RC1 required-check calendar/wall-clock class (problem-register.md). No active collector/test-clock repair task was found in the coordination-root task mirror at this inspection. Attach this incident to that owning work package; do not create a one-off diagnostic task or change Capital/BFF behavior to address it. After owner repair reaches dev, refresh this branch, rerun required CI and bind a fresh exact-head review.",
+    "diagnostic_recheck_command": "timeout 180 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py -q --tb=short",
+    "diagnostic_recheck_terminal_result": "20 passed, 3 dependency deprecation warnings in 14.60s; exit 0",
+    "terminal_log_sha256": {
+      "ci_failed_job": "75dc3cc0cda443385fd861f022c8f5216c4ff09272178598d543b7e3626fbe1b",
+      "head_reproduction": "e77519be305b85248476212f1122d4224f6c5f2ed53bc8bfe0f440e11f9d3ab6",
+      "clock_real": "b989b87b15bd413479e060bc64329ba86c44ed273aecbb8d1c4a75141d7d1f33",
+      "clock_fixture": "50bc62680c5ce720c946c3791cc2d414376d65ddc2737438f6ad8891b5005b82",
+      "diagnostic_recheck": "1f7652e0a9610fc143d5c8fed848e0148b15c0e5d7b8b72f66b2e860a5af4eb6"
+    }
   }
 }
