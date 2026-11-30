@@ -4,7 +4,7 @@
   "owner": "Codex2",
   "reviewer": "Codex",
   "scope": "Source diagnostic only; existing authenticated tenant/trader paper ensure entry",
-  "base_sha": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+  "base_sha": "c3998533edeb416f6804d1700bccb2be9d0854ac",
   "head_binding": "The committed manifest blob and exact PR head are frozen by the governed owner handoff (REVIEW_HEAD_SHA/REVIEW_FILE); this file does not self-attest independent approval.",
   "owning_class": {
     "register": "docs/operations/problem-register.md",
@@ -31,14 +31,22 @@
     "unknown_message_example": "Capital pool status update failed (HTTP 403; rule=unknown)"
   },
   "validation": {
-    "diagnostic_command": "timeout 180 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py -q --tb=short",
-    "diagnostic_result": "20 passed, 3 dependency deprecation warnings in 11.01s; terminal exit 0",
-    "regression_result": "129 passed, 3 dependency deprecation warnings in 81.20s; terminal exit 0",
-    "protected_paths": "git diff --exit-code origin/dev -- services/capital services/runtime-manager services/control-plane/bff/persona_provisioning.py services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py: exit 0",
-    "local_setup": "System python lacks pytest; reused existing isolated BFF test venv. No packages or shared runtime were modified.",
-    "regression_command": "timeout 240 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py -q --tb=short",
-    "terminal_log_sha256": "e006c0b37efe94391f294371b515ec36bcb5bd33203ba30005a0ccc2608104e2",
-    "static_checks": "git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD; python3 scripts/git/diff_budget.py --base 7a71cef60ddde06310ca479e5b2e7843a23965fc --head HEAD (receipts checked before handoff)"
+    "diagnostic_command": "Included as first module in refreshed regression_command; prior standalone receipt retained in prior_validation",
+    "diagnostic_result": "20 diagnostic tests included in the 129 passing BFF regressions on refreshed base; terminal exit 0",
+    "regression_result": "129 passed, 3 warnings in 76.95s (0:01:16); terminal exit 0",
+    "protected_paths": "git diff --exit-code origin/dev -- services/capital services/runtime-manager services/control-plane/bff/persona_provisioning.py services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py: exit 0; refreshed check also includes services/source_ingestion: exit 0",
+    "local_setup": "Provisioned checkout-scoped .venv-pantheon using scripts/dev/provision_python_distribution.py and supervisor PANTHEON_DEPENDENCY_PYTHON; no shared interpreter mapping or packages changed.",
+    "regression_command": "timeout 240 .venv-pantheon/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py -q --tb=short",
+    "terminal_log_sha256": "fff3472b4c683563c5343b60147efa3335b40757a44e1d20475c07efdd43dd4d",
+    "static_checks": "git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD: exit 0 before handoff",
+    "prior_validation": {
+      "diagnostic_command": "timeout 180 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py -q --tb=short",
+      "diagnostic_result": "20 passed, 3 dependency deprecation warnings in 11.01s; terminal exit 0",
+      "regression_command": "timeout 240 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py -q --tb=short",
+      "regression_result": "129 passed, 3 dependency deprecation warnings in 81.20s; terminal exit 0",
+      "terminal_log_sha256": "e006c0b37efe94391f294371b515ec36bcb5bd33203ba30005a0ccc2608104e2",
+      "local_setup": "System python lacks pytest; reused existing isolated BFF test venv. No packages or shared runtime were modified."
+    }
   },
   "release_verification": {
     "executed_by_worker": false,
@@ -75,7 +83,7 @@
     {
       "finding": "Required Smoke acceptance is red on an unchanged source-ingestion dated collector fixture; real-clock failure and fixture-clock success reproduced locally. Current diagnostic BFF suite passes 20 tests.",
       "owner": "Market-data coordinator cb4f6795; existing RC1 required-check calendar/wall-clock class",
-      "disposition": "Owning coordinator must attach the incident and arrange the test-clock repair in its own work package. Keep PR #8076 unmerged/unaccepted; after the owning repair lands, refresh the diagnostic branch and repeat exact-head review. See ci_return_diagnosis for terminal receipts."
+      "disposition": "Resolved as a merge prerequisite by owning RC1 task COLLECTOR-EMPTY-ATTEMPT-REPLAY-CLOCK-20261130, PR #8077 merged c3998533edeb416f6804d1700bccb2be9d0854ac and canonical done 2026-11-30T04:07:39Z. Diagnostic branch incorporates that merge. Historical failure receipts remain below; refreshed exact-head CI and independent review remain required."
     }
   ],
   "source_sha256": {
@@ -84,7 +92,7 @@
     "services/control-plane/bff/agora/servant/router.py": "239c0350a527c20e5d656490b183e24b9adb70f7518f833d6c13b5f8035125c2",
     "services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py": "a5de6db427fd00c4283d361f92ae9b2933bc5964c875c01f033bba42407aaab9"
   },
-  "review_assignment_note": "Canonical generation 2 assigns Codex; prior manifest named Antigravity2. No current-head independent approval is asserted here; the reopened delivery requires fresh governed review.",
+  "review_assignment_note": "Current canonical generation 3 assigns Codex; prior independent approval is not reused. Supervisor previously reassigned Antigravity2 after recorded terminal quota; Codex and Codex2 are the same model family. Assigned reviewer must record the capacity exception or use governed reassignment when another family has capacity.",
   "ci_return_diagnosis": {
     "returned_head": "d862d4ae23d90dd5522bacda06ebbe114c6a28b3",
     "pr": "https://github.com/ajoe734/pantheon/pull/8076",
@@ -109,7 +117,7 @@
       "services/foundation": "5355e490cc22b62f338aeaae37f3c66385159580",
       "verification": "git rev-parse HEAD:<path> origin/dev:<path> returned each identical tree pair. No files in either domain differ from the PR base."
     },
-    "disposition": "Blocked on market-data coordinator cb4f6795 disposition under existing RC1 required-check calendar/wall-clock class (problem-register.md). No active collector/test-clock repair task was found in the coordination-root task mirror at this inspection. Attach this incident to that owning work package; do not create a one-off diagnostic task or change Capital/BFF behavior to address it. After owner repair reaches dev, refresh this branch, rerun required CI and bind a fresh exact-head review.",
+    "disposition": "Historical failure, retained for audit. The owning RC1 task repaired the fixture clock only in PR #8077; now merged on dev and canonical done. Refreshed source diagnostic is still subject to fresh CI, exact-head governed review and supervisor integration; no hosted acceptance is asserted.",
     "diagnostic_recheck_command": "timeout 180 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py -q --tb=short",
     "diagnostic_recheck_terminal_result": "20 passed, 3 dependency deprecation warnings in 14.60s; exit 0",
     "terminal_log_sha256": {
@@ -119,5 +127,18 @@
       "clock_fixture": "50bc62680c5ce720c946c3791cc2d414376d65ddc2737438f6ad8891b5005b82",
       "diagnostic_recheck": "1f7652e0a9610fc143d5c8fed848e0148b15c0e5d7b8b72f66b2e860a5af4eb6"
     }
+  },
+  "prerequisite_refresh": {
+    "task": "COLLECTOR-EMPTY-ATTEMPT-REPLAY-CLOCK-20261130",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8077",
+    "merge_commit": "c3998533edeb416f6804d1700bccb2be9d0854ac",
+    "canonical_terminal": "done, 2026-11-30T04:07:39Z; governed show receipt inspected",
+    "branch_refresh_commit": "edf89ea9a7662b75ff6e87c24c7b7cf33e373727",
+    "refresh_method": "Merge current dev without rewriting published task history; only prerequisite files imported. All four diagnostic source/test hashes remain unchanged.",
+    "collector_command": "timeout 180 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_empty_attempt_recovery.py -q --tb=short",
+    "collector_result": "23 passed in 3.17s; terminal exit 0",
+    "collector_log_sha256": "11be565afeae0a0eda533b3732fc7dbe54d5852040cc0fc3c24eb37266842ca2",
+    "ci_binding": "Fresh PR head receives CI after publication. Read exact-head checks from GitHub; this committed manifest makes no advance claim that pending checks passed.",
+    "scope": "No diagnostic runtime changes, no parent #8072 change, no hosted actions. Original parent AC1/AC6 and single authorized operator paper-attempt controls preserved."
   }
 }
