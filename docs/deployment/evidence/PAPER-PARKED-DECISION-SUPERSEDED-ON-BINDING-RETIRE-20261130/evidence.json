@@ -1,6 +1,6 @@
 {
   "task_id": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130",
-  "status": "ci_test_repair_implemented_pending_base_refresh_and_fresh_review",
+  "status": "source_ready_for_fresh_exact_head_review",
   "owner": "Codex2",
   "reviewer": "Claude",
   "register": {
@@ -102,7 +102,9 @@
     "services/execution/lean_runtime/test_intraday_settlement.py": "3de72de5d92c8b231693ffe225b821167807815c5b20a1d75491a9c6610b366e",
     "acceptance/probes/paper-parked-decision-superseded": "7743bd161faeafbc083071c1119b9ed2b1e7c37a58e7b15b8c6490eb43ff765f",
     "services/runtime-manager/fleet_desired_state.py": "d8c6669594353f9cf79ceab0a13708d85f635419d65d60d0a36bba0e629f8e91",
-    "services/runtime-manager/test_fleet_desired_state.py": "0374021ea9ffb3f4b0ff5f69823c0979ebc7af67c8abfa67b56aa5483f26f832"
+    "services/runtime-manager/test_fleet_desired_state.py": "0374021ea9ffb3f4b0ff5f69823c0979ebc7af67c8abfa67b56aa5483f26f832",
+    "services/execution/lean_runtime/test_agora_paper_intent_consumer.py": "2352bb520405c390d488f59dc8f0dfb9d217a58cb765e3be807efa53f72559d4",
+    "scripts/test_dev_acceptance_stage.py": "a64f53f095d31db7def91bd3fb8bf2afb50bb97317b56ff6fd4abb6e3a749d0c"
   },
   "runtime_budget": {
     "cadence": "Existing producer pass, default 60 seconds; no new recurring job, emitter, key family, queue or temporary runtime directory.",
@@ -215,7 +217,7 @@
   "ci_return_20261130": {
     "returned_head": "f565e1aae8b42f6ae4eb8f68b9bd45d6e33de12b",
     "pr": "https://github.com/ajoe734/pantheon/pull/8101",
-    "source_ready": false,
+    "source_ready": true,
     "failures": [
       {
         "check": "Service suites (misc)",
@@ -269,10 +271,16 @@
         "result": "77 passed, 3 warnings in 14.24s; terminal output and exit status collected.",
         "log_path": "/tmp/paper-retire-admitted-ci-tests.log",
         "log_sha256": "0fc6b59fb23d207a7b15c531d8e05a2e991edf76ba161403c79dd9b726592b20"
+      },
+      {
+        "command": "timeout 120s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest services/runtime-manager/test_fleet_desired_state.py scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py services/execution/lean_runtime/test_agora_paper_intent_consumer.py scripts/test_dev_acceptance_stage.py -q",
+        "exit_code": 0,
+        "result": "287 passed, 3 warnings, 15 subtests passed in 34.89s; terminal output and exit status collected.",
+        "log_path": "/tmp/paper-retire-admitted-final-tests.log",
+        "log_sha256": "7ba9373f9270d15ce9d7564b0c870377d7313fc07bc232e8289d90a3671d75ac"
       }
     ],
-    "delivery_boundary": "Both authorized test repairs applied and full affected files pass locally. Base refresh, original focused suite, fresh exact-head review and GitHub checks remain required. Same PR #8101; no merged/deployed/accepted/done claim. Runtime budget and residual findings unchanged.",
-    "base_refresh_pending": "Fetched origin/dev 62fa999ff; no tested source changes in that advance. Refresh is required before fresh review handoff after scope admission; not performed solely for this blocked diagnostic evidence update.",
+    "delivery_boundary": "Authorized two-test repair committed and original acceptance regressions pass after current-dev refresh. Ready for fresh Claude review of the new exact head on existing PR #8101. Previous approval does not carry. Required GitHub checks, supervisor integration and hosted proof remain pending; historical full deploy suite timeout is not passed. No merged/deployed/accepted/done claim. Runtime budget and assigned residual findings unchanged.",
     "residual_findings": "Existing RC6 BFF journey reason/probe compatibility and RC2 market-data lateness remain assigned in residual_findings above; no additional out-of-scope product defect found.",
     "historical_proposed_changes_not_applied": [
       {
@@ -284,6 +292,11 @@
         "unified_diff": "--- a/scripts/test_dev_acceptance_stage.py\n+++ b/scripts/test_dev_acceptance_stage.py\n@@ -158,6 +158,7 @@\n         \"probe:mgmt-evolution-pages-readable\",\n         \"probe:mgmt-registry-pages-readable\",\n         \"probe:mgmt-strategy-meeting-research-readable\",\n+        \"probe:paper-parked-decision-superseded\",\n         \"probe:paper-risk-journey\",\n         \"probe:paper-risk-policy-binding\",\n         \"probe:persona-member-book-admission\",\n@@ -168,7 +169,8 @@\n         \"probe:trade-journey-readable\",\n         \"probe:trading-pulse-operator\",\n     ]\n-    for probe_id in (\"probe:paper-risk-journey\", \"probe:paper-risk-policy-binding\",\n+    for probe_id in (\"probe:paper-parked-decision-superseded\",\n+                     \"probe:paper-risk-journey\", \"probe:paper-risk-policy-binding\",\n                      \"probe:persona-risk-profile-change\", \"probe:trade-journey-parked-expired\",\n                      \"probe:trade-journey-quantity-adjustment\"):\n         risk_probe = next(r for r in results if r[\"id\"] == probe_id)\n"
       }
     ],
-    "repair": "Relax the legacy source-text consume call-shape assertion; existing executable runner regression remains the active-only behavior proof. Add the required retirement probe to the fixed discovered inventory and existing exit-77/skipped assertions. Probe discovery, execution, executable bit and release acceptance behavior unchanged."
+    "repair": "Relax the legacy source-text consume call-shape assertion; existing executable runner regression remains the active-only behavior proof. Add the required retirement probe to the fixed discovered inventory and existing exit-77/skipped assertions. Probe discovery, execution, executable bit and release acceptance behavior unchanged.",
+    "anchor_commit": "2f0841251",
+    "base_refresh_commit": "39d2accfba6a7a32bc195a4d68f72708333f2693",
+    "base_sha": "f5ac1848cea773b18bd97c9ddf898e96c80cabd7",
+    "base_refresh": "Clean merge of current dev; all incoming changes preserved. Original validated product source, probe and runtime-manager hashes are unchanged. Post-merge batch includes the changed deployment health test plus both full repaired test files.",
+    "other_checks": "git diff --check passed; storage manifest passed (382 entries, 4 waivers, no failures); original validated source/probe hashes unchanged; dev ancestor verified."
   }
 }
