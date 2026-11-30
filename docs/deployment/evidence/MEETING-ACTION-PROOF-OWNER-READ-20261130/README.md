@@ -1,6 +1,6 @@
 # Meeting action proof owner-read repair
 
-Task: `MEETING-ACTION-PROOF-OWNER-READ-20261130`. Owner Codex; independent reviewer Claude2.
+Task: `MEETING-ACTION-PROOF-OWNER-READ-20261130`. Owner Codex; assigned reviewer Codex2 (canonical recovery exception below).
 Existing incident class: RC2 WP2.3, W47/W48 meeting-action execution row, register PR #8078.
 
 The old executable in the running BFF image has SHA256
@@ -13,10 +13,11 @@ FE `14c5441fe09d57f30cd089f7512811bb9b72f431`, deployment Root `46279698137`,
 frontend profile `operator-live`. These identities describe the observed product, not deployment
 of this source repair.
 
-`hosted-shapes.redacted.json` was derived from the actual operator and viewer GET responses on
+`hosted-shapes.redacted.json` is a focused contract subset of the actual operator and viewer GET responses on
 2026-11-30: `/bff/me`, Management minutes, Research ticket detail and the existing OODA detail UI
 route. Private prose is replaced by `[redacted]`; prompts, auth sessions, unrelated telemetry and
-private-memory content are omitted. IDs and existing nesting remain. No `tenant_id`,
+private-memory content are omitted. IDs, relevant values and existing nesting remain. Duplicate viewer minutes, unrelated ticket rows,
+unused source diagnostics and UI presentation fields are omitted; all six recorded citations remain. No `tenant_id`,
 `meeting_series` or `prior_action_evidence` was added to the minutes. Component tests extend this
 shape using Research's real note digest and lifecycle contracts; their synthetic completion is
 only component validation, never hosted acceptance. The executable has no fixture mode.
@@ -31,8 +32,10 @@ Only authentication uses POST; all product observations are GETs. The source can
 executed from a temporary directory on the dev host, automatically removed afterwards; no image,
 deployment, service or product record was changed.
 
-`hosted-observation.json` records four normal executable invocations, their terminal exit statuses,
-exact candidate hashes and pair before/after. Every operator detail is readable; every unrelated
+`hosted-observation.json` summarizes four normal executable invocations, their terminal exit statuses,
+exact candidate hashes and pair before/after. Common report fields are factored out. Both reduced
+artifacts name the complete pre-reduction snapshot by commit, repository path and SHA256. The
+observation summary also records each full sanitized report digest (sorted-key compact JSON). Every operator detail is readable; every unrelated
 viewer ticket read is 404 and the corresponding scoped list is empty. Each real ticket remains
 `open`, revision 0. The primary Persona packet records a cited but rejected action decision.
 The result is **pending, exit 77**, with separate obligations for owner submission, independent
@@ -75,7 +78,7 @@ timeout 60 "$PANTHEON_DEPENDENCY_PYTHON" -m pytest -q \
 git diff --check
 ```
 
-111 tests passed (5.73 seconds, exit 0). The tests cover operator-positive/viewer-negative behavior through the actual
+111 tests passed again after reduction (5.88 seconds, exit 0). The tests cover operator-positive/viewer-negative behavior through the actual
 probe main entry point, missing M2 with valid/invalid M1, distinct denied/unavailable states,
 legacy W47, changed series/tenant, note integrity and actors, self-review, pending human work,
 incomplete scans, frozen M2 evidence/review inputs, future snapshots and cycle receipts/citations.
@@ -124,8 +127,23 @@ Residual findings to retain in handoff:
   the existing safe UI projection, the probe names that field's owner and stays nonzero. It does
   not fetch private Consultation context or broaden the BFF projection.
 
-Source publication requires the normal exact-head handoff to Claude2, canonical approval/checks
-and supervisor integration. Whole-chain hosted acceptance remains pending; no approval or merge
-evidence is fabricated in this owner manifest.
-Recovery retained canonical owner Codex and reviewer Claude2; no reviewer reassignment or
-same-family review exception was made.
+Source publication requires the normal exact-head handoff to Codex2, canonical approval/checks
+and supervisor integration. Whole-chain hosted acceptance remains pending.
+
+Canonical recovery at 05:04:35Z changed reviewer Claude2 to Codex2 after
+`terminal_quota:claude2`. Event
+`supervisor-task-reassigned-28b1ea220f8fd4992bffe05abd6ced668d1dfc90fd71b2aba67b01d418956fc2`
+records the same-family review exception: both Claude identities and both Antigravity identities
+had terminal quota; Copilot and Piastra had configured zero capacity. This is task-scoped live
+recovery evidence, not an inference from agent names. Governed `show` confirms Codex2 remains
+assigned. The owner has not changed the assignment or issued review approval.
+
+Review correction: original head `bbb345731` failed the 400-added-line evidence cap because the
+fixture had 868 lines. The focused fixture now has 337 lines and the observation summary 180.
+The old source snapshots remain in that immutable commit with their digests; retained DTO values
+were checked recursively against it, and all four summary rows against their original reports.
+Both runtime source hashes still match the 05:01Z hosted observation, so this evidence-only
+reduction does not require a new hosted invocation. `diff_budget.py --base 7d99b7712 --head HEAD`
+passes after anchor `4b39c176c`; `git diff --check` also passes. Required GitHub checks must run
+again on the new head before source integration. The prior Service suites failure was the
+aggregate rejecting skipped legs after Runtime mirror guard failed, not a failing service test.

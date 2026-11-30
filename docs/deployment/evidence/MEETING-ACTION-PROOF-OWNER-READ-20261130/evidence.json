@@ -1,7 +1,7 @@
 {
   "task_id": "MEETING-ACTION-PROOF-OWNER-READ-20261130",
   "owner": "Codex",
-  "reviewer": "Claude2",
+  "reviewer": "Codex2",
   "review_state": "awaiting independent exact-head review",
   "root_cause_class": "RC2 WP2.3 meeting-action execution, existing register incident / PR #8078",
   "scope": "Repair GET-only owner reads and safe DTO joins; require a distinct subsequent Persona decision using the independently reviewed result, while preserving viewer denial, human handoff and strict whole-chain obligations.",
@@ -16,7 +16,7 @@
   ],
   "validation": {
     "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py",
-    "result": "111 passed in 5.73s; exit 0",
+    "result": "111 passed in 5.88s; exit 0 (after focused fixture/evidence reduction)",
     "diff_check": "git diff --check: exit 0",
     "hosted": "Normal executable rerun at 2026-11-30T05:01Z with existing operator-A/viewer credentials and exact checker hash 82ace4dd3265dd66c2e474f33f286551d5c2177c38602fa59679e4dc75caf40b; all product reads GET-only. Four terminal exits 77/pending, no violations or unavailable reads. Operator positives and unrelated viewer negatives verified for all four open revision-0 tickets. All four subsequent-result-use obligations not_yet_observed. Exact hashes and stable served FE/BFF pair are in hosted-observation.json. This observes pending work, not whole-chain acceptance or candidate deployment."
   },
@@ -78,6 +78,46 @@
       "used"
     ],
     "regressions": "Original false-green chain; true qualifying chain; absent/unreviewed/unused results; wrong tenant/Persona/series/origin/revision/review/source digest; wrong/missing/other-decision case ID/digest/item; failed cycle; reused packet; event order.",
-    "reviewer_assignment": "Canonical reviewer remains Claude2. Recovery made no reassignment and claims no capacity exception."
+    "reviewer_assignment": "Canonical recovery changed Claude2 to Codex2 at 2026-11-30T05:04:35Z; task-scoped same-family exception and capacity evidence recorded below."
+  },
+  "reviewer_recovery": {
+    "event_id": "supervisor-task-reassigned-28b1ea220f8fd4992bffe05abd6ced668d1dfc90fd71b2aba67b01d418956fc2",
+    "ts": "2026-11-30T05:04:35Z",
+    "old_reviewer": "Claude2",
+    "new_reviewer": "Codex2",
+    "generation": 4,
+    "review_independence_exception": {
+      "considered": [
+        {
+          "family": "antigravity",
+          "reason": "antigravity:terminal_quota:antigravity; antigravity2:terminal_quota:antigravity2"
+        },
+        {
+          "family": "claude",
+          "reason": "claude:terminal_quota:claude; claude2:terminal_quota:claude2"
+        },
+        {
+          "family": "copilot",
+          "reason": "copilot:configured_zero_capacity"
+        },
+        {
+          "family": "piastra",
+          "reason": "piastra:configured_zero_capacity"
+        }
+      ],
+      "owner_family": "codex",
+      "reviewer_family": "codex"
+    },
+    "reason": "durable terminal_quota:claude2; supervisor recovery, confirmed by governed show at this owner dispatch"
+  },
+  "evidence_reduction": {
+    "rejected_head": "bbb34573178f9387fe3a6a70b6623db36cab00e1",
+    "rejection": "868-line fixture exceeded required 400-added-line evidence cap; Service suites aggregate rejected legs skipped after that guard failure.",
+    "fixture": "337-line real-contract subset; same six source citations and relevant DTO nesting/values. Duplicate viewer minutes, unrelated ticket rows, source diagnostics and unused UI fields omitted.",
+    "hosted_summary": "180 lines; common verdict/actor fields factored out, all four actual ticket/cycle/result-use/viewer-denial observations retained.",
+    "provenance": "Both files reference original commit/path/raw-byte SHA256; summary also includes sorted-key compact JSON SHA256 of each original sanitized report.",
+    "verification": "Original source digests verified; retained operator/viewer DTO fields recursively compared to original subset; all four summary rows compared to original reports; both runtime source SHA256 unchanged.",
+    "diff_budget": "python3 scripts/git/diff_budget.py --base 7d99b7712f8502229c1f986d1c8631ca9fc928f0 --head HEAD: exit 0 after anchor 4b39c176c; rerun for final head.",
+    "hosted_observation_reused": "Existing 05:01Z runs remain valid for unchanged runtime source; all four exit 77/pending, never whole-chain acceptance."
   }
 }
