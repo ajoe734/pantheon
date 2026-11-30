@@ -12,13 +12,14 @@
     "acceptance/README.md",
     "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/README.md",
     "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-shapes.redacted.json",
-    "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-observation.json"
+    "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-observation.json",
+    "services/consultation/tests/test_persona_meeting_action_loop.py"
   ],
   "validation": {
-    "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py",
-    "result": "111 passed in 5.67s; exit 0 (after merging current dev b6d1e1aa4 / PR #8079)",
+    "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py",
+    "result": "111 passed in 5.60s; exit 0 after task-scoped provisioning (current dev b6d1e1aa4 / PR #8079)",
     "diff_check": "git diff --check: exit 0",
-    "hosted": "Normal executable rerun at 2026-11-30T05:01Z with existing operator-A/viewer credentials and exact checker hash 82ace4dd3265dd66c2e474f33f286551d5c2177c38602fa59679e4dc75caf40b; all product reads GET-only. Four terminal exits 77/pending, no violations or unavailable reads. Operator positives and unrelated viewer negatives verified for all four open revision-0 tickets. All four subsequent-result-use obligations not_yet_observed. Exact hashes and stable served FE/BFF pair are in hosted-observation.json. This observes pending work, not whole-chain acceptance or candidate deployment."
+    "hosted": "Normal executable rerun at 2026-11-30T05:36:43Z from source anchor 4c4e24064 with existing operator-A/viewer credentials and the unchanged runtime source hashes. All four final invocations exited 77/pending, no violations/unavailable reads, open revision-0 tickets, no later result use. Operator positives/viewer negatives and stable served FE/BFF pair verified; all four full sanitized report digests match the original observations. Final scopes come from actual authenticated Research origins, including MT-2 persona:<owner>. See hosted-observation.json post_ci_return_rerun. No deployment or whole-chain acceptance claimed."
   },
   "current_runtime": {
     "bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
@@ -126,5 +127,28 @@
     "reason": "First re-handoff rejected because dev advanced to the independently merged Consultation reader repair #8079; non-force merge refreshed the owner branch. No overlapping task files.",
     "checks": "111 focused tests passed again; diff budget against refreshed base and git diff --check exit 0. Prior-head Runtime mirror guard and Commit trailers passed; all required checks must run for the new final head.",
     "hosted": "Runtime probe/checker hashes remain identical to recorded 05:01Z observations; refreshed source is not deployed or whole-chain accepted."
+  },
+  "source_owned_ci_return": {
+    "pr": 8080,
+    "run": 46358784075,
+    "job": 141650042255,
+    "failure": "Existing real-owner Consultation integration caller used obsolete meeting_id=/series= keywords; TypeError with 326 other Consultation tests passing.",
+    "canonical_scope_authority": "2026-11-30T05:32:07Z canonical next explicitly includes this sole affected integration caller; no other active task owns it.",
+    "all_python_callers": "rg check_ticket found the shared definition, check_chain and this single existing integration caller.",
+    "change": "Use the real dispatch receipt and Research ticket, frozen M1 cited case item, explicit tenant/series, and normal Research GET reader with the shared validator. Keep submitted/submitter assertion and require zero unavailable fields.",
+    "preserved": "No keyword compatibility shim, removed test, weakened validator, altered product authorization or change to separate post-review result-use proof.",
+    "anchor": "4c4e24064c02c6c26e25a8f9ba85c3fc6bb4f68f",
+    "postgres_validation": {
+      "command": "RESEARCH_MEETING_TEST_DSN=<isolated-temporary-postgres-dsn> .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider -q --disable-warnings --tb=short services/consultation/tests/test_persona_meeting_action_loop.py services/research/tests/test_meeting_action_tickets.py services/persona/test_meeting_action_execution.py",
+      "setup": "Task-scoped provision_python_distribution.py; real postgres:16-alpine with tmpfs data, random loopback port and generated in-memory password. Container removed on exit. No hosted database or product writes.",
+      "source_anchor": "4c4e24064c02c6c26e25a8f9ba85c3fc6bb4f68f",
+      "started": "2026-11-30T05:36:48.082968+00:00",
+      "result": "98 passed, 457 warnings in 71.21s; exit 0; zero skips",
+      "sanitized_log_sha256": "903208150b204691abb2094f74405833920c0df1f9ba6c597115ebc430e7ea22",
+      "cleanup_exit_status": 0,
+      "earlier_batch": "98 passed, 457 warnings in 69.36s; exit 0; zero skips, cleanup exit 0 using existing coordinator interpreter.",
+      "initial_setup_failure": "Suggested coordinator helper failed git worktree add admission (exit 128) before database/test startup. Equivalent real temporary PostgreSQL batches ran in the existing clean task checkout; setup failure was not counted as a pass."
+    },
+    "hosted": "Four final normal invocations at 05:36:43Z exit 77, identical safe report digests and stable pair. One initial MT-2 invocation used an incorrectly inferred pool scope; the unchanged validator rejected it. Re-read actual Research origins and corrected the input, not the checker."
   }
 }

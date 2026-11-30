@@ -176,5 +176,60 @@
     "actor_id": "pantheon-dev-viewer",
     "role": "viewer"
   },
-  "pending_obligations_reference": "evidence.json:pending_obligations (same six obligations on each observed ticket)"
+  "pending_obligations_reference": "evidence.json:pending_obligations (same six obligations on each observed ticket)",
+  "post_ci_return_rerun": {
+    "observed_at": "2026-11-30T05:36:43.527048+00:00",
+    "source_head": "4c4e24064c02c6c26e25a8f9ba85c3fc6bb4f68f",
+    "normal_entry_point": "python3 acceptance/probes/meeting-action-followthrough",
+    "credential_source": "existing served BFF dev-login OPERATOR_A and VIEWER credentials; no token minting",
+    "observation_methods": "GET only; existing normal dev-login is the only POST",
+    "pair_before_and_after": "identical to pair_before above; exact public manifest and BFF version read before and after",
+    "candidate_sha256": "identical to candidate_sha256 above; no runtime source changed for the caller repair",
+    "full_sanitized_reports": "All four sorted-key compact JSON digests exactly match observations above",
+    "observations": [
+      {
+        "m1": "mtg-9857b34f04dac356",
+        "scope": [
+          "tenant-dev",
+          "MT-1",
+          "pool:persona-6507750312870d03a241"
+        ],
+        "exit_status": 77,
+        "report_sha256": "bb6739b4bd97b6ba7803cadafc63728d8e1c220b9233cbbb63540c3d00bad68c"
+      },
+      {
+        "m1": "mtg-34ee6bcfe9cf8d22",
+        "scope": [
+          "tenant-dev",
+          "MT-1",
+          "pool:persona-ee7112a829d38b9135ac"
+        ],
+        "exit_status": 77,
+        "report_sha256": "7c8d88bca651f72676adc437a172a91c060d254d495dd1309d7f8de2e6837f03"
+      },
+      {
+        "m1": "mtg-dab680d691cfab61",
+        "scope": [
+          "tenant-dev",
+          "MT-1",
+          "pool:persona-2448c7053e33ea48da47"
+        ],
+        "exit_status": 77,
+        "report_sha256": "e6ea42f0940f50de1190b69ca180445585509de3fcaac78e3b028c74d23026d4"
+      },
+      {
+        "m1": "mtg-e585f6a827ede4d4",
+        "scope": [
+          "tenant-dev",
+          "MT-2",
+          "persona:persona-6507750312870d03a241"
+        ],
+        "exit_status": 77,
+        "report_sha256": "7b9561a5c78c87b7c33c59a30d85549d83e9cbf20c1461cec0d5640ffb47e0ca"
+      }
+    ],
+    "verdict": "All four pending; operator positives and viewer negatives retained; tickets open revision 0; later result use absent",
+    "input_correction": "An initial rerun inferred pool:<owner> for MT-2 and correctly exited 1 on wrong-series joins. The actual Research origin uses persona:<owner>. All four final scopes were read from the authenticated Research ticket before invoking the unchanged normal probe; the corrected MT-2 report matches its original digest.",
+    "cleanup": "Temporary candidate directory removed by context exit; local SSH batch exit 0 with empty stderr. No image/deployment/product writes."
+  }
 }

@@ -159,5 +159,39 @@ caller now supplies the actual dispatched action receipt, M1 with its frozen cit
 the explicit tenant/series scope and a normal Research GET reader to the single shared validator.
 Its original submitted/submitter assertion remains, with an additional empty-unavailable check;
 no compatibility branch or proof requirement was removed. The later result-use tests and hosted
-pending observations remain separate. Real temporary PostgreSQL validation is required before
-re-handoff; a skipped integration test is not evidence.
+pending observations remain separate.
+
+Validation of anchor `4c4e24064` used a real `postgres:16-alpine` container with a random
+loopback port, a generated in-memory password and tmpfs data. After task-scoped provisioning,
+the terminal test command was:
+
+```bash
+RESEARCH_MEETING_TEST_DSN=<isolated-temporary-postgres-dsn> \
+  .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider -q --disable-warnings --tb=short \
+  services/consultation/tests/test_persona_meeting_action_loop.py \
+  services/research/tests/test_meeting_action_tickets.py \
+  services/persona/test_meeting_action_execution.py
+timeout 60 .venv-pantheon/bin/python3 -m pytest -q \
+  acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py
+```
+
+Results: **98 passed, zero skips, exit 0** in 71.21s; PostgreSQL container cleanup exit 0.
+The focused proof/release tests passed **111/111, exit 0** in 5.60s. An earlier identical
+PostgreSQL batch using the coordinator's existing dependency interpreter also passed 98/98;
+its suggested detached-worktree helper had first failed admission before launching any tests,
+so the isolated database run used this task's existing clean checkout. Both test batches had
+bounded subprocess timeouts and their terminal output/status were collected.
+
+At **05:36:43Z**, the normal hosted executable ran again for all four real M1s with the same
+runtime source hashes. Each final run exited **77/pending**, with operator-positive/viewer-negative
+reads, open revision-0 tickets, no failed or unavailable joins, and no observed subsequent
+result use. All four complete sanitized report digests exactly match the earlier observations;
+the public manifest and BFF version pair before/after stayed unchanged. This does not deploy
+the candidate or satisfy the natural human/M2/result-use obligations. The temporary hosted
+candidate directory was removed; no product write occurred.
+
+The rerun first inferred `pool:<owner>` for MT-2 and correctly got exit 1 for wrong-series
+joins. Reading the actual authorized Research origin showed `persona:<owner>` for that
+branch. The final four runs use those recorded origins; only the input was corrected.
+`hosted-observation.json` retains the exact scopes and this correction. No validator was relaxed.
+The current `dev` base remains `b6d1e1aa4`; final-head review and required CI remain outstanding.
