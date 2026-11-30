@@ -9,9 +9,10 @@
     "dependency_track": "functional"
   },
   "delivery": {
-    "source": "implemented; independent review pending",
+    "source": "PR #8124 published; canonical independent-review admission blocked by omitted storage-manifest artifact",
     "hosted": "pending deployment and first natural publication after switch",
-    "no_hosted_mutation_performed": true
+    "no_hosted_mutation_performed": true,
+    "pr": "https://github.com/ajoe734/pantheon/pull/8124"
   },
   "behavior": [
     "Only explicit publication-successor lineage with matching nonempty runtime_id/capital_pool_id and tenant/persona identity can forward a retired paper decision.",
@@ -152,5 +153,14 @@
       "owner": "persona-loop coordinator",
       "finding": "Predecessor #8101 hosted probe assumes every retired pending decision is superseded. R2 intentionally settles compatible pre-retirement targets. Keep its original acceptance obligation and restrict its proof to non-forwardable/post-retirement cases, or compose with this R2 probe; do not use its old blanket expectation to reject valid R2 outcomes."
     }
-  ]
+  ],
+  "review_admission_blocker": {
+    "failed_action": "Codex handoff to assigned reviewer Claude",
+    "failed_gate": "changed file docs/operations/storage-manifest.json is outside the task artifact contract for repository pantheon",
+    "why_file_is_required": "Repository AGENTS.md requires changes to persistent writers to register their runtime budget in the existing storage manifest. This task changes settlement/release records and the persona book writer.",
+    "required_actor": "Human/Ops",
+    "governed_repair": "While task is blocked, Human/Ops uses artifact-contract <TASK-ID> add docs/operations/storage-manifest.json <reason>, then normal reopen/redispatch and owner handoff of the current exact PR head.",
+    "source": "AI_COLLABORATION_GUIDE.md artifact-contract rules; active command runtime scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; only todo/blocked allowed.",
+    "no_bypass_performed": true
+  }
 }
