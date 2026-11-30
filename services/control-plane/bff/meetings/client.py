@@ -260,6 +260,49 @@ def _can_view_trader(
     return False
 
 
+_ANONYMOUS_ACTOR_KEYS = frozenset({
+    "persona_id", "revealed_persona_id", "persona_display_name", "persona_name_missing",
+    "owner", "owner_id", "owner_label", "owner_display_name", "assignee", "assignee_id",
+    "assignee_label", "assignee_display_name", "required_actor", "required_actor_id",
+    "required_actor_label", "required_actor_display_name", "next_actor", "next_actor_id",
+    "next_actor_label", "next_actor_display_name", "actor_id", "actor_label",
+    "actor_display_name", "persona_name", "owner_name", "assignee_name",
+    "required_actor_name", "next_actor_name", "actor_name", "label_reveal",
+    "name", "display_name",
+})
+
+
+def _anonymous_actor_data(value: Any) -> Any:
+    """Remove identity side channels from anonymous discussion/action subtrees.
+
+    Keep role/style labels and all work state. Apply recursively because owner
+    snapshots and metadata can carry stale names even after the root id is gone.
+    Human work retains its ordinary actor contract.
+    """
+    if isinstance(value, Mapping):
+        human = str(value.get("owner_kind") or value.get("assignee_kind") or value.get("kind") or "").lower() == "human"
+        keys = {"persona_id", "revealed_persona_id", "persona_display_name", "persona_name_missing", "label_reveal"} if human else _ANONYMOUS_ACTOR_KEYS
+        if value.get("persona_id") or str(value.get("kind") or value.get("actor_type") or "").lower() == "persona":
+            keys = keys | {"id", "name", "display_name"}
+        return {k: _anonymous_actor_data(v) for k, v in value.items() if k not in keys}
+    if isinstance(value, list):
+        return [_anonymous_actor_data(v) for v in value]
+    return value
+
+
+def _redacted_trader_data(value: Any) -> Any:
+    """A redacted trader reference must not retain a stale identity name."""
+    if isinstance(value, Mapping):
+        return {k: _redacted_trader_data(v) for k, v in value.items()
+                if k not in _TRADER_IDENTITY_KEYS | {
+                    "id", "subject_id", "name", "display_name", "trader_name",
+                    "trader_display_name", "user_name", "user_display_name", "raw_text",
+                }}
+    if isinstance(value, list):
+        return [_redacted_trader_data(v) for v in value]
+    return value
+
+
 def _shape_participant(
     participant: Mapping[str, Any],
     *,
@@ -276,6 +319,13 @@ def _shape_participant(
         for k in list(shaped.keys()):
             if k in _TRADER_IDENTITY_KEYS:
                 shaped.pop(k, None)
+        if origin == "private_servant":
+            # Preserve the existing roster id/role, but withhold private names,
+            # including stale names supplied by the owner under metadata.
+            roster_id = shaped.get("persona_id")
+            shaped = _anonymous_actor_data(shaped)
+            if roster_id is not None:
+                shaped["persona_id"] = roster_id
     return shaped
 
 
@@ -292,10 +342,7 @@ def _shape_convened_by(
     if kind in {"agora_user", "trader"}:
         trader_id = str(out.get("id") or out.get("agora_user_id") or out.get("trader_id") or "").strip() or None
         if not _can_view_trader(trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
-            out.pop("id", None)
-            for k in list(out.keys()):
-                if k in _TRADER_IDENTITY_KEYS:
-                    out.pop(k, None)
+            out = _redacted_trader_data(out)
             out["redacted"] = True
     return out
 
@@ -314,11 +361,7 @@ def _shape_subject_ref(
     if kind in {"agora_user", "trader"} or trader_id:
         eff_trader = trader_id or str(out.get("id") or "").strip() or None
         if not _can_view_trader(eff_trader, is_operator=is_operator, caller_user_id=caller_user_id):
-            out.pop("id", None)
-            out.pop("subject_id", None)
-            for k in list(out.keys()):
-                if k in _TRADER_IDENTITY_KEYS or k == "raw_text":
-                    out.pop(k, None)
+            out = _redacted_trader_data(out)
             out["redacted"] = True
     return out
 
@@ -978,8 +1021,7 @@ def shape_meeting_detail(
                 if persona_id:
                     p_copy["revealed_persona_id"] = persona_id
             else:
-                p_copy.pop("persona_id", None)
-                p_copy.pop("revealed_persona_id", None)
+                p_copy = _anonymous_actor_data(p_copy)
                 pos_trader = _extract_trader_id(p_copy, default_trader_id=meeting_trader_id)
                 if not _can_view_trader(pos_trader, is_operator=is_operator, caller_user_id=caller_user_id):
                     for k in list(p_copy.keys()):
@@ -1013,8 +1055,9 @@ def shape_meeting_detail(
         synthesis["cause"] = review_cause
 
     def visible_action_data(value: Any) -> Any:
-        return _visible_action_data(value, tenant_id=tenant_id or raw.get("tenant_id"),
+        cleaned = _visible_action_data(value, tenant_id=tenant_id or raw.get("tenant_id"),
             is_operator=is_operator, caller_user_id=caller_user_id, withheld_ids=withheld_ids)
+        return cleaned if is_operator else _anonymous_actor_data(cleaned)
 
     # Consultation's recorded contract uses these names. Filter the entire
     # source container before extracting a nested value, so parent visibility

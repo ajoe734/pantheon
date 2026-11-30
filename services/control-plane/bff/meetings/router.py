@@ -148,6 +148,12 @@ def _annotate_meeting_names(meeting: Any, names: DisplayNameResolver) -> None:
         strategy_keys=("strategy_id",),
     )
     for participant in meeting.get("participants") or []:
+        # The roster can retain a servant slot while its trader identity is
+        # withheld. Do not turn that slot into a directory identity lookup.
+        if isinstance(participant, dict) and participant.get("servant") and not any(
+            participant.get(key) for key in ("agora_user_id", "trader_id", "user_id")
+        ):
+            continue
         names.annotate(participant, persona_keys=("persona_id",), strategy_keys=())
     for rnd in meeting.get("rounds") or []:
         if isinstance(rnd, dict):
@@ -156,7 +162,13 @@ def _annotate_meeting_names(meeting: Any, names: DisplayNameResolver) -> None:
 
 
 def _annotate_meeting_envelope(payload: Any) -> Any:
-    if not isinstance(payload, dict) or payload.get("status") != "ok":
+    if not isinstance(payload, dict):
+        return payload
+    # Detail status is the meeting lifecycle (closed/open/published), whereas
+    # meta.status records read availability. List envelopes also use status=ok.
+    meta = payload.get("meta")
+    read_status = meta.get("status") if isinstance(meta, dict) else payload.get("status")
+    if read_status != "ok":
         return payload
     names = current_resolver()
     data = payload.get("data") if isinstance(payload.get("data"), dict) else None
