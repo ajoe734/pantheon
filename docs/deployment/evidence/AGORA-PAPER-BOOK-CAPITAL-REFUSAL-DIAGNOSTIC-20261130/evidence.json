@@ -1,0 +1,82 @@
+{
+  "schema_version": "pantheon.task-source-evidence.v1",
+  "task_id": "AGORA-PAPER-BOOK-CAPITAL-REFUSAL-DIAGNOSTIC-20261130",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "scope": "Source diagnostic only; existing authenticated tenant/trader paper ensure entry",
+  "base_sha": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+  "head_binding": "The committed manifest blob and exact PR head are frozen by the governed owner handoff (REVIEW_HEAD_SHA/REVIEW_FILE); this file does not self-attest independent approval.",
+  "owning_class": {
+    "register": "docs/operations/problem-register.md",
+    "work_package": "RC4 Agora servant trader book T7/T8",
+    "coordinators": [
+      "f4c32790",
+      "70b5f70f"
+    ],
+    "parent_repair": "PAPER-TRADER-BOOK-GEN2-RISK-POLICY-REFUSED-20261129",
+    "review_prerequisite": "https://github.com/ajoe734/pantheon/pull/8072#pullrequestreview-6105999211",
+    "consulted_parent_head": "093d889314976de575d1f0210e91fea374daaef9",
+    "disposition": "Separate diagnostic delivery; parent branch untouched and retains all actual repair and hosted obligations. Coordinator owns register/dependency disposition."
+  },
+  "acceptance": {
+    "1": "Capital pool activating risk-policy status PATCH is the explicit error boundary. Trader ensure opts into a typed PaperBookCapitalStatusRefusal; BFF exposes owner=capital, owner_status, owner_rule, reason_code and a fixed public message. A 403 keeps BFF 409 PRECONDITION_FAILED; owner 5xx yields 503 UPSTREAM_ERROR.",
+    "2": "Local authenticated BFF/Capital fixture: fault one candidate into a real Capital risk_policy_missing guard 403. Test arbitrary/sensitive text, nested detail, malformed JSON/UTF-8, oversized bodies, unknown rule, allowlisted rule surrounded by sensitive text, Capital 401/409/422/500/503, other owner errors, unrelated exceptions and the paper-stage guard.",
+    "3": "No guard, credential, route, success payload, owner request body, ledger, generation/replay, readback, retry, writer or job changes. The diagnostic flag defaults false for other coordinator callers. Only the Capital PATCH boundary is typed; other owner exceptions retain their existing behavior and are not labelled Capital.",
+    "4": "Separate task branch/PR with this manifest committed before independent review. Exact head/blob are bound externally at handoff. Existing read-only release verification references follow; no hosted operation was performed by this worker."
+  },
+  "sanitization": {
+    "body_read_limit_bytes": 8193,
+    "maximum_classifiable_body_bytes": 8192,
+    "rules": "Only an allowlisted terminal risk-policy rule in Capital's string detail grammar is classified for HTTP 403. All other body shapes, read/parse errors, larger bodies and unknown rules become owner_rule=unknown. Only fixed text and allowlisted codes leave the boundary; no HTTP URL, reason, body, identifiers or fallback free text is forwarded.",
+    "unknown_message_example": "Capital pool status update failed (HTTP 403; rule=unknown)"
+  },
+  "validation": {
+    "diagnostic_command": "timeout 180 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py -q --tb=short",
+    "diagnostic_result": "20 passed, 3 dependency deprecation warnings in 11.01s; terminal exit 0",
+    "regression_result": "129 passed, 3 dependency deprecation warnings in 81.20s; terminal exit 0",
+    "protected_paths": "git diff --exit-code origin/dev -- services/capital services/runtime-manager services/control-plane/bff/persona_provisioning.py services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py: exit 0",
+    "local_setup": "System python lacks pytest; reused existing isolated BFF test venv. No packages or shared runtime were modified.",
+    "regression_command": "timeout 240 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py -q --tb=short",
+    "terminal_log_sha256": "e006c0b37efe94391f294371b515ec36bcb5bd33203ba30005a0ccc2608104e2",
+    "static_checks": "git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD; python3 scripts/git/diff_budget.py --base 7a71cef60ddde06310ca479e5b2e7843a23965fc --head HEAD (receipts checked before handoff)"
+  },
+  "release_verification": {
+    "executed_by_worker": false,
+    "existing_read_only_probe": "scripts/verify_agora_current_hosted_acceptance.py: verify_gate_01_manifest_exact_pair and verify_gate_02_readiness_and_liveness (GET-only identity/health checks; full acceptance also requires its declared external evidence)",
+    "existing_deploy_receipt_verifier": "scripts/deploy_nonprod_vm.sh: assert_bff_source_sha, verify_steady_stack_complete and verify_exact_component_deployment; do not invoke the deploy script just to probe",
+    "required_evidence_after_governed_deploy": "Coordinator 70b5f70f must verify the hosted manifest exact FE/BFF pair, /bff/version, health/liveness/readiness and every expected steady service running healthy at its expected version using the existing release receipts. A matching BFF version alone is insufficient.",
+    "paper_attempt_authority": "Only the authorized operator may use the single previously approved paper attempt after exact-version verification. Worker must not run hosted ensure or handle hosted credentials."
+  },
+  "runtime_budget": {
+    "cadence": "Existing explicit user ensure only; no added recurring job or owner call",
+    "new_persistent_writers": 0,
+    "new_jobs_emitters_queues_caches": 0,
+    "growth_per_day_bytes": 0,
+    "hosted_size_count_cap_cleanup": "No additional persistent objects at any hosted scale; existing ledger lifecycle unchanged. Diagnostic response parsing is transient and bounded to 8193 bytes per failed status PATCH; request-local data is released with the request.",
+    "storage_manifest_registration": "Not applicable: no writer added or changed"
+  },
+  "not_proven": [
+    "Exact hosted Capital 403 and its actual rule are unknown; local guard fault is representative only",
+    "Original parent AC1 corrective owner-path fix and AC6 hosted gen-2/session proof remain open",
+    "No gen-2 replay implementation or claim of repair success",
+    "No deployment or hosted acceptance of this diagnostic version"
+  ],
+  "residual_findings": [
+    {
+      "finding": "Existing approximately two-minute synchronous ensure/BFF occupancy was recorded by the parent review, not newly measured here",
+      "owner": "Coordinator 70b5f70f",
+      "disposition": "Attach to existing BFF-COCKPIT-FANOUT-CPU class; this diagnostic adds no retry or owner call"
+    },
+    {
+      "finding": "Actual hosted refusal remains unidentified and unrepaired",
+      "owner": "Parent PAPER-TRADER-BOOK-GEN2-RISK-POLICY-REFUSED-20261129 and RC4 coordinators",
+      "disposition": "Keep parent hold/acceptance obligations; diagnostic merge does not close them"
+    }
+  ],
+  "source_sha256": {
+    "services/control-plane/bff/persona_provisioning_coordinator.py": "468ecd9e0eb72bb97ec8cc8cd5037071a20ddfc90c1bbedda5dcdcb616702861",
+    "services/control-plane/bff/personas/trader_paper_book.py": "db17f2f7a709ae145d06ad1180f775afcf8f7850f2e8d7b8166aaf22c6aa43c4",
+    "services/control-plane/bff/agora/servant/router.py": "239c0350a527c20e5d656490b183e24b9adb70f7518f833d6c13b5f8035125c2",
+    "services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py": "a5de6db427fd00c4283d361f92ae9b2933bc5964c875c01f033bba42407aaab9"
+  }
+}
