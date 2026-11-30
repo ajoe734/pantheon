@@ -2920,7 +2920,13 @@ class DownstreamHealthMonitor:
                     else:
                         self._record_loop_12_truth_published()
                 else:
-                    task = loop.create_task(heartbeat_coro, name="bff-loop-12-controller-truth")
+                    # The writer uses the explicit state above. Do not let
+                    # a slow heartbeat retain the probe pass's registry.
+                    registry_token = self._probe_registry.set(None)
+                    try:
+                        task = loop.create_task(heartbeat_coro, name="bff-loop-12-controller-truth")
+                    finally:
+                        self._probe_registry.reset(registry_token)
                     task.add_done_callback(
                         lambda done: self._record_loop_12_truth_outcome(done, dsn)
                     )

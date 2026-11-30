@@ -312,6 +312,31 @@ def test_empty_health_flush_does_no_executor_work_then_flushes_new_samples(tmp_p
     asyncio.run(run())
 
 
+def test_probe_registry_is_released_on_failure_and_not_inherited_by_heartbeat(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "fixture-no-database")
+    monitor = health.DownstreamHealthMonitor(state_path=str(tmp_path / "health.sqlite3"))
+    async def failed(_targets):
+        assert monitor._probe_registry.get() is not None
+        raise ValueError("failed probe")
+    monkeypatch.setattr(monitor, "_probe_targets", failed)
+    async def heartbeat(**kwargs):
+        assert monitor._probe_registry.get() is None
+    monkeypatch.setattr(monitor, "_loop_12_writer_for", lambda _: SimpleNamespace(record_heartbeat=heartbeat))
+    async def run():
+        with pytest.raises(ValueError, match="failed probe"):
+            await monitor._probe_all()
+        assert monitor._probe_registry.get() is None
+        token = monitor._probe_registry.set({})
+        try:
+            monitor.publish_loop_12_controller_truth(state={"targets": {}, "overall_ok": True})
+            await monitor._loop_12_truth_task
+            assert monitor._probe_registry.get() == {}
+            assert monitor._loop_12_truth["status"] == "published"
+        finally:
+            monitor._probe_registry.reset(token)
+    asyncio.run(run())
+
+
 def test_profile_background_jobs(hosted_client, tmp_path, monkeypatch):
     """Measure real job bodies with local owners; never infer hosted thread names.
 
