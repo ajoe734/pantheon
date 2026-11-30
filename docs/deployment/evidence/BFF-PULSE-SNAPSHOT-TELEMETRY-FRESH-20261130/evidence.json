@@ -22,6 +22,36 @@
       {"command": "python3 scripts/check_storage_manifest.py --output /tmp/pulse-refresh-storage.json; git diff --check origin/dev...HEAD; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0, "result": "Storage passed with no failures; whitespace and diff budget passed."}
     ]
   },
+  "ci_return_20261130": {
+    "returned_head": "193230f5e0f3c4546c2dbe2209c7e0d6d73e5c83",
+    "integrated_dev": "c4efa8b62a341359cd83b252cab62bb9e2d63085",
+    "anchor": "e7a64f1875beaa000a98df2823ed8d6b6f34a247",
+    "scope": "Documentation/evidence refresh only. Incoming dev #8091 register change retained unchanged. Runtime and test sources remain byte-identical to the returned head; no assertion or threshold was changed, weakened or deleted.",
+    "required_ci": "The previous head failed only the unrelated watchdog pause/resume test in shard 11. Its failure remains a residual below; local passes do not waive required CI. New-head checks and independent Claude2 review are required before integration.",
+    "validation": [
+      {
+        "command": "timeout 300 /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_management_read_models_router.py acceptance/test_trading_pulse_operator.py",
+        "exit_code": 0,
+        "result": "198 passed, 3 warnings in 170.95s. Interpreter module-path readback confirmed the service imports this task worktree, not the older checkout. Terminal process exit collected."
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "39 passed, 3 warnings in 68.07s. Checkout-scoped interpreter provisioned using scripts/dev/provision_python_distribution.py and supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd import verification passed."
+      },
+      {
+        "command": "timeout 45 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+        "exit_code": 0,
+        "result": "5 passed in 5.41s; original CI failure not reproduced locally."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/pulse-ci-return-storage.json; git diff --check; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "Storage passed with no failures; whitespace and diff budget passed. SHA-256 checks passed for both runtime files, both unmodified release probe files and both unchanged watchdog files."
+      }
+    ],
+    "hosted": "Still pending operator acceptance after deployment; no hosted execution or acceptance claim."
+  },
   "root_cause": {
     "class": "RC3 WP3.4 (cockpit), probe RC1 WP1.2",
     "repair_of": "BFF-COCKPIT-FANOUT-CPU-20261128 / PR #8058 / 4031b05b7",
@@ -118,7 +148,19 @@
     ],
     "status": "pending; local fixture timings do not satisfy these hosted obligations"
   },
-  "residual_findings": [],
+  "residual_findings": [
+    {
+      "class": "RC1 required-check timing class (existing TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC-20261119 / CI-REQUIRED-CHECK-TIMING-FLAKES-20261123 chain)",
+      "finding": "PR #8090 head 193230f5e failed Test sweep (shard 11) only in scripts/test_dev_remote_watchdog.py::TestDevRemoteWatchdog::test_runtime_pause_still_triggers_at_pause_after_launch: expected process exit 0, observed 75. The other 58 shard files passed, including all 7 pulse freshness tests.",
+      "evidence": "https://github.com/ajoe734/pantheon/actions/runs/46392161723/job/141760362262",
+      "unchanged_from_dev": {
+        "scripts/dev_remote_watchdog.py": "17288e717388a86c4bc49d2e03574a36d41fdc734481111c5c6e0deaa47887c6",
+        "scripts/test_dev_remote_watchdog.py": "83c3cb723d751f7b30e87d99742f1bf48e8eae57d4d3e667bdd4b617bd686282"
+      },
+      "local_reproduction": "Not reproduced: unchanged watchdog file passed all 5 tests in 4.94s with /tmp/bff-ledger-reuse-venv/bin/python and in 5.41s with the supervisor-provisioned .venv-pantheon/bin/python3; both bounded commands exited 0. This does not waive required CI or establish the cause of exit 75.",
+      "disposition": "Residual for the RC1 remediation-mechanisms coordinator to attach to the existing required-check timing work package. No watchdog, tooling test, CI gate or assertion change in this BFF task; fresh required CI and independent exact-head review remain required."
+    }
+  ],
   "inherited_residual_findings": [
     {
       "finding": "execute-plans cockpit league rankings limit=200 returns about 575 KB for a short list",
