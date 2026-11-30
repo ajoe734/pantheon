@@ -141,6 +141,46 @@ def test_release_probe_reports_skip_pass_and_wrong_expiry():
     assert check(fetch_for([park, expire], hold_outcome), manifest, now=now)["exit_code"] == 1
 
 
+
+@pytest.mark.parametrize("leak", [False, True])
+def test_release_probe_main_prints_page_bound_message_without_credentials(leak, capsys, monkeypatch):
+    import runpy
+    probe = runpy.run_path(str(Path(__file__).resolve().parents[4] / "acceptance/probes/trade-journey-parked-expired"))
+    main = probe["main"]
+    secrets = {"ACCEPTANCE_VIEWER_CLIENT_ID": "viewer-id", "ACCEPTANCE_VIEWER_CLIENT_SECRET": "viewer-secret"}
+    for key, value in {"ACCEPTANCE_BFF_URL": "https://bff.invalid", "ACCEPTANCE_FE_URL": "https://fe.invalid", **secrets}.items():
+        monkeypatch.setenv(key, value)
+    calls = []
+    def request(req):
+        url = req.full_url
+        if url.endswith("/bff/auth/dev-login"):
+            return {"access_token": "issued-token"}
+        if url.endswith("/deployment.json"):
+            return {"deployedAt": "2026-11-27T00:00:00Z"}
+        calls.append(url)
+        # The journey list never ends, so the real 20-page bound is exceeded.
+        return {"data": {"items": []}, "page_info": {"next_page_token": "t" + str(len(calls))}}
+    monkeypatch.setitem(main.__globals__, "request", request)
+    if leak:
+        real_pages = main.__globals__["pages"]
+        def pages(fetch, path, params, cap):
+            try:
+                yield from real_pages(fetch, path, params, cap)
+            except ValueError as exc:
+                raise ValueError(str(exc) + " viewer-id viewer-secret Authorization: Bearer issued-token") from None
+        monkeypatch.setitem(main.__globals__, "pages", pages)
+    assert main() == 1
+    assert len(calls) == 20
+    output = capsys.readouterr().out
+    assert "failed: ValueError: page bound exceeded" in output
+    assert all(value not in output for value in ["viewer-id", "viewer-secret", "issued-token"])
+    if leak:
+        assert output.count("[redacted]") == 3
+    # RuntimeError output is unchanged.
+    monkeypatch.setitem(main.__globals__, "request", lambda req: (_ for _ in ()).throw(RuntimeError("http_401")))
+    assert main() == 1
+    assert capsys.readouterr().out == "failed: http_401\n"
+
 @pytest.mark.parametrize("action", ["hold", "buy", "sell"])
 def test_release_probe_uses_rendered_producer_list_detail_and_timeline(action):
     import runpy
