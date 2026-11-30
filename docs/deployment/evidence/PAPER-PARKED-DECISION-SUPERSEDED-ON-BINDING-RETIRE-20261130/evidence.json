@@ -1,6 +1,6 @@
 {
   "task_id": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130",
-  "status": "ready_for_independent_review",
+  "status": "implementation_validated_handoff_blocked",
   "owner": "Codex2",
   "reviewer": "Claude2",
   "register": {
@@ -91,5 +91,16 @@
       "owner": "RC2 market-data cb4f6795, TW-REFRESH-OFFICIAL-MARKET-FIRST-20261127",
       "disposition": "Existing root-cause owner. No price transfer, guessed fill, replacement mark or ledger repair is introduced."
     }
-  ]
+  ],
+  "governance_hold": {
+    "failed_gate": "Canonical handoff rejects changed files outside declared task artifacts",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8101",
+    "required_actor": "Human/Ops (artifact-contract is actor restricted and only allowed on todo/blocked)",
+    "required_artifacts": [
+      "acceptance/probes/paper-parked-decision-superseded",
+      "docs/operations/problem-register.md"
+    ],
+    "reason": "Repository rules require an executable read-only acceptance probe and attachment to the existing RC2 register class, but the original task artifact contract omits both supporting files.",
+    "recovery": "After owner blocker transition, authorized coordinator uses governed artifact-contract add for each path, then reopens the existing task and repeats exact-head handoff to Claude2. Do not edit canonical JSON, impersonate Human/Ops or patch the guard."
+  }
 }
