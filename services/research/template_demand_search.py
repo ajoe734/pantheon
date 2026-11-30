@@ -21,6 +21,9 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import Queue
+import threading
+import time
 from typing import Any, Mapping
 
 from services.execution.shioaji_adapter import normalize_taiwan_symbol
@@ -28,6 +31,7 @@ from services.registry.alpha_template import alpha_template_definition_checksum,
 from services.registry.candidate_pool import market_survivorship_attested, missing_survivorship_attestations
 from services.registry.strategy_artifact import validate_strategy_artifact
 from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
+from services.source_ingestion.survivorship_attestation import attest_daily_bars_window
 
 FAMILY_TRIAL_BUDGET = 500
 RUN_BUDGET = 50
@@ -52,6 +56,109 @@ CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
 MAX_EVALUATION_SYMBOL_DAYS = 5200
 _UNSET = object()
+# Provisional bound: >2x the owner's candidate-on-hosted-data cold read
+# (42.583 s, 2026-11-29). Deployed cold p95 is still an acceptance obligation;
+# this is not a measured p95. Never extend this deadline per template.
+SURVIVORSHIP_READ_TIMEOUT_SECONDS = 90.0
+SURVIVORSHIP_REFUSAL_MAX_CHARS = 2048
+# At most one outstanding evidence read per process, including after timeout.
+# Python cannot cancel a synchronous in-process owner read. Late results are
+# discarded; subsequent runs fail closed while that read remains in flight.
+_SURVIVORSHIP_READ_SLOT = threading.BoundedSemaphore(1)
+
+
+def _survivorship_failure(sessions: list[str], reason: str) -> dict:
+    block = {"attested": False, "reasons": [reason], "gaps": []}
+    return {"schema_version": "survivorship_attestation.v1", "store": "daily_bars",
+            "evidence_digest": None, "includes_delisted": False, "includes_suspended": False,
+            "window": {"first": sessions[0], "last": sessions[-1], "sessions": len(sessions)},
+            "delisted": copy.deepcopy(block), "suspended": copy.deepcopy(block)}
+
+
+def _validated_survivorship(owner: Mapping, sessions: list[str], memo: dict) -> dict:
+    """One-entry, call-scoped memo; always re-read the owner before checking it.
+
+    The public API returns first/last/count; the full list passed to that API is
+    bound into its evidence_digest. Retain that exact list in our key as well.
+    Never shortcut the source's evidence invalidation using a dataset id.
+    """
+    expected = {"first": sessions[0], "last": sessions[-1], "sessions": len(sessions)}
+    if owner.get("window") != expected:
+        result = copy.deepcopy(dict(owner))
+        result["includes_delisted"] = result["includes_suspended"] = False
+        for name in ("delisted", "suspended"):
+            block = result.setdefault(name, {})
+            block["attested"] = False
+            block["reasons"] = [*(block.get("reasons") or []), "survivorship_window_mismatch"]
+        memo.clear()
+        return result
+    digest = owner.get("evidence_digest")
+    if not isinstance(digest, str) or not digest:
+        memo.clear()
+        return _survivorship_failure(sessions, "survivorship_read_error:MissingEvidenceDigest")
+    key = (tuple(sessions), digest)
+    if key not in memo:
+        result = copy.deepcopy(dict(owner))
+        for name in ("includes_delisted", "includes_suspended"):
+            result[name] = owner.get(name) is True
+        memo.clear()
+        memo[key] = result
+    return copy.deepcopy(memo[key])
+
+
+def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) -> tuple[dict, dict]:
+    started = time.monotonic()
+    output: Queue = Queue(maxsize=1)
+    abandoned = threading.Event()
+
+    def read():
+        try:
+            try:
+                result = _validated_survivorship(attest_daily_bars_window(root, sessions), sessions, {})
+            except Exception as exc:
+                result = _survivorship_failure(sessions, "survivorship_read_error:" + type(exc).__name__)
+            if not abandoned.is_set():
+                output.put_nowait(result)
+        finally:
+            _SURVIVORSHIP_READ_SLOT.release()
+
+    if _SURVIVORSHIP_READ_SLOT.acquire(blocking=False):
+        worker = threading.Thread(target=read, name="discovery-survivorship-read", daemon=True)
+        try:
+            worker.start()
+        except Exception:
+            _SURVIVORSHIP_READ_SLOT.release()
+            raise
+        worker.join(timeout_seconds)
+        if worker.is_alive():
+            abandoned.set()
+            result = _survivorship_failure(sessions, "survivorship_read_timeout")
+        else:
+            result = output.get_nowait()
+    else:
+        result = _survivorship_failure(sessions, "survivorship_read_timeout")
+    try:
+        memory_peak = int(Path("/sys/fs/cgroup/memory.peak").read_text().strip())
+    except (OSError, ValueError):
+        memory_peak = None
+    return result, {"elapsed_seconds": time.monotonic() - started, "timeout_seconds": timeout_seconds,
+                    "cgroup_memory_peak_bytes": memory_peak}
+
+
+def _survivorship_refusal(market: Mapping) -> str:
+    prefix = ("template_search_unavailable:survivorship_unattested:"
+              + ",".join(missing_survivorship_attestations(market)))
+    attestation = market.get("survivorship_attestation") or {}
+    details = []
+    for name in ("delisted", "suspended"):
+        block = attestation.get(name) or {}
+        # Separate per-field bounds ensure a long reason cannot hide all gaps.
+        for field in ("reasons", "gaps"):
+            values = block.get(field) or []
+            if values:
+                encoded = json.dumps(values, sort_keys=True, separators=(",", ":"))
+                details.append(f"{name}.{field}=" + (encoded if len(encoded) <= 400 else encoded[:397] + "..."))
+    return (prefix + (";" + ";".join(details) if details else ""))[:SURVIVORSHIP_REFUSAL_MAX_CHARS]
 
 
 def process_rss_bytes(statm_path: Path = PROC_STATM_PATH) -> int | None:
@@ -109,12 +216,12 @@ def _symbols(universe):
                    for code, venue in map(normalize_taiwan_symbol, universe)})
 
 
-def market_from_dataset(dataset: Mapping) -> dict:
+def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
+                        timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS) -> dict:
     """``candidate_pool_market.v1`` of the governed boundary, from the dataset's own stored bars only.
 
-    The screen needs this payload. No survivorship attestation is made here: ``includes_delisted`` and
-    ``includes_suspended`` stay false, so the registry marks the pool ``survivorship_limited`` and the gate
-    refuses with that reason until the source owner's attestation exists (a correct refusal, never bypassed).
+    The source owner attests the exact sessions carried by this payload once,
+    before any template is evaluated. Errors and mismatched windows fail closed.
     A bar without a stored ``available_time`` is left out; nothing is invented or imputed.
     """
     symbols: dict[str, dict] = {}
@@ -138,10 +245,16 @@ def market_from_dataset(dataset: Mapping) -> dict:
     for payload in symbols.values():
         payload["bars"].sort(key=lambda b: b["event_time"])
     ordered = sorted(sessions)
+    from services.research.governed_market_dataset import store_root
+
+    attestation, measurement = _read_survivorship(
+        Path(root) if root is not None else store_root(), ordered, timeout_seconds)
     return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
             "source_refs": list(dataset["source_dataset_refs"]), "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,
-            "includes_delisted": False, "includes_suspended": False}
+            "includes_delisted": attestation["includes_delisted"],
+            "includes_suspended": attestation["includes_suspended"],
+            "survivorship_attestation": attestation, "survivorship_read": measurement}
 
 
 def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
@@ -332,14 +445,20 @@ class TemplateDemandSearch:
                 raise ValueError("governed_market_data_missing")
             if dataset.get("data_frequency") not in ("daily", "1d"):
                 raise ValueError("template_search_requires_daily_bars")
-            # A market the dataset owner supplies with its own attestation is used as supplied; otherwise the
-            # unattested market of the same bars is built. Refuse once at dataset level, before any trial.
+            # A market supplied by the dataset owner is retained. Otherwise read
+            # its exact-window attestation once before any template or trial.
             gate_dataset = {**dataset, "candidate_pool_market": dataset.get("candidate_pool_market")
                             or market_from_dataset(dataset)}
             market = gate_dataset["candidate_pool_market"]
+            record["survivorship"] = {
+                "window": (market.get("survivorship_attestation") or {}).get("window"),
+                "includes_delisted": market.get("includes_delisted") is True,
+                "includes_suspended": market.get("includes_suspended") is True,
+                "evidence_digest": (market.get("survivorship_attestation") or {}).get("evidence_digest"),
+                "read": market.get("survivorship_read"),
+            }
             if not market_survivorship_attested(market):
-                record["reason"] = ("template_search_unavailable:survivorship_unattested:"
-                                    + ",".join(missing_survivorship_attestations(market)))
+                record["reason"] = _survivorship_refusal(market)
                 return persist()
             entries = context["templates"]
             if self.registrar is not None:
