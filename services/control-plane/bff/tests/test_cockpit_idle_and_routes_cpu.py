@@ -27,6 +27,7 @@ def hosted_acceptance():
     """
     import argparse
     import statistics
+    import urllib.error
     import urllib.request
     parser = argparse.ArgumentParser(description=hosted_acceptance.__doc__)
     parser.add_argument("--pid", type=int, required=True)
@@ -72,7 +73,11 @@ def hosted_acceptance():
             started = time.monotonic()
             request = urllib.request.Request(args.base_url.rstrip("/") + "/bff/management/" + route,
                                              headers={"Authorization": authorization}, method="GET")
-            with urllib.request.urlopen(request, timeout=30) as response:
+            try:
+                response = urllib.request.urlopen(request, timeout=30)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
                 body = response.read()
                 return {"route": route, "status": response.status, "bytes": len(body),
                         "wall_seconds": time.monotonic() - started}
@@ -86,7 +91,9 @@ def hosted_acceptance():
         result["median_slowest_seconds"] = statistics.median(
             max(row["wall_seconds"] for row in r["reads"]) for r in result["rounds"])
         result["median_cpu_seconds"] = statistics.median(r["cpu_seconds"] for r in result["rounds"])
-        result["bounds_pass"] = result["median_slowest_seconds"] < 4 and result["median_cpu_seconds"] < 3.5
+        result["bounds_pass"] = (all(row["status"] == 200 for r in result["rounds"] for row in r["reads"])
+                                 and result["median_slowest_seconds"] < 4
+                                 and result["median_cpu_seconds"] < 3.5)
     print(json.dumps(result, indent=2))
     return 0 if args.idle_only or result["bounds_pass"] else 1
 
@@ -106,8 +113,32 @@ from services.control_plane.bff.personas import service as ps
 _profile_route = ContextVar("cpu_evidence_route", default=None)
 
 
-def test_profile_cold_concurrent_routes(hosted_client):
+@pytest.fixture
+def production_profile_client(hosted_client, monkeypatch, _saved_evaluator_result_stub):
+    """Seed evaluator-owned saved results before measuring reader-only work.
+
+    The global test fixture wraps attach with a writer-side snapshot_record,
+    deep-freeze and thaw. Those operations are not run by the production GET.
+    Keep its saved results, but measure the original production attachment.
+    No existing behavior test or assertion is changed.
+    """
+    import inspect
     client, server = hosted_client
+    wrapper = ps._pm12_attach_ranking_snapshot
+    original = inspect.getclosurevars(wrapper).nonlocals["attach"]
+    for route in ROUTES[:7]:
+        assert client.get(route, headers={"Authorization": source._make_auth_header()}).status_code == 200
+    monkeypatch.setattr(ps, "_pm12_attach_ranking_snapshot", original)
+    reads.cockpit_snapshots.clear()
+    ps._pm12_league_rows_cache_clear()
+    ps._persona_fleet_shared_cache_clear()
+    server.reset_counts()
+    server.ledger.calls = 0
+    return client, server
+
+
+def test_profile_cold_concurrent_routes(production_profile_client):
+    client, server = production_profile_client
     auth = {"Authorization": source._make_auth_header()}
     local = threading.local()
     rows = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))
@@ -169,6 +200,33 @@ def test_profile_cold_concurrent_routes(hosted_client):
         assert {r: d["payload"] for r, d in results.items()} == {
             r: d["payload"] for r, d in before["routes"].items()
         }
+
+
+def test_measure_production_cold_fanout(production_profile_client):
+    client, server = production_profile_client
+    samples = []
+    for _ in range(5):
+        reads.cockpit_snapshots.clear()
+        ps._pm12_league_rows_cache_clear()
+        ps._persona_fleet_shared_cache_clear()
+        server.reset_counts()
+        server.ledger.calls = 0
+        def get(route):
+            start = time.perf_counter()
+            response = client.get(route, headers={"Authorization": source._make_auth_header()})
+            assert response.status_code == 200, response.text
+            return route, {"wall_seconds": time.perf_counter() - start, "bytes": len(response.content)}
+        cpu = time.process_time()
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            routes = dict(pool.map(get, ROUTES[:7]))
+        samples.append({"process_cpu_seconds": time.process_time() - cpu, "routes": routes,
+                        "retained_bytes": reads.cockpit_snapshots.bytes,
+                        "retained_entries": len(reads.cockpit_snapshots.entries)})
+        assert server.snapshot_counts()["personas_collection"] == 1
+        assert server.ledger.calls == 1
+    output = os.getenv("COCKPIT_COLD_SAMPLES_OUTPUT")
+    if output:
+        Path(output).write_text(json.dumps(samples, indent=2))
 
 
 def test_directory_wrapper_is_sized_only_at_its_owner_source(hosted_client, monkeypatch):
