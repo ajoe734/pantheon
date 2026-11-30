@@ -373,8 +373,12 @@ def _result_use(packets, submission_packets, tickets, scope, m2, fails, unavaila
                 fails.append(f"result_duplicate_records:{aid}:{pid}")
                 continue
             row = rows[0]
+            eligible_series = (scope[2] == "pool:" + decider and scope[1] == "MT-1" or
+                               scope[2] == "persona:" + decider and scope[1] in {"MT-1", "MT-2", "MT-4"}
+                               and (t.get("owner") == decider or scope[1] == "MT-2"
+                                    and t["meeting_action"].get("assignee_kind") == "human"))
             if (obs.get("persona_id") != decider or p.get("persona_ids") != [decider]
-                    or scope[2] not in {"pool:" + decider, "persona:" + decider}
+                    or not eligible_series
                     or (row.get("meeting_type"), row.get("subject_ref")) != scope[1:]
                     or row.get("meeting_id") != t["meeting_action"]["meeting_id"]
                     or row.get("action_id") != aid or row.get("owner") != t.get("owner")
@@ -390,14 +394,20 @@ def _result_use(packets, submission_packets, tickets, scope, m2, fails, unavaila
                            if e.get("action") == "accept" and m2
                            and (e.get("review_decision") or {}).get("review_source") == m2.get("meeting_id")), {})
             decision = review.get("review_decision") or {}
+            snapshot = next((s for s in _rows((m2 or {}).get("prior_actions")) if s.get("action_id") == aid), {})
             submit = next((e for e in _rows(t.get("lifecycle_history")) if e.get("action") == "submit"
                            and e.get("revision") == decision.get("submission_revision")), {})
-            if not review:
-                continue  # A natural independent M2 review is still required.
+            if (not review or snapshot.get("state") not in EVIDENCE_STATES
+                    or not snapshot.get("evidence_available")):
+                # Missing/open/withheld frozen inputs keep their existing M2
+                # pending/unavailable verdict; current acceptance cannot fill them.
+                continue
             if (not submit or review.get("transitioned_by") == submit.get("transitioned_by")
                     or not review.get("transitioned_by")
                     or decision.get("reviewed_by") != review.get("transitioned_by")
                     or decision.get("decision") != "accept" or not decision.get("reason")
+                    or decision.get("submission_revision") != snapshot.get("revision")
+                    or _refs(snapshot.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
                     or row.get("review_decision") != decision or row.get("revision") != review.get("revision")
                     or row.get("review_status") != "accepted"
                     or not _refs(row.get("evidence_refs"))

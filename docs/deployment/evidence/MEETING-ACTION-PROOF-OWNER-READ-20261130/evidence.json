@@ -4,7 +4,7 @@
   "reviewer": "Claude2",
   "review_state": "awaiting independent exact-head review",
   "root_cause_class": "RC2 WP2.3 meeting-action execution, existing register incident / PR #8078",
-  "scope": "Repair the existing GET-only proof's authenticated owner reads and current safe DTO joins; preserve viewer denial and strict whole-chain obligations.",
+  "scope": "Repair GET-only owner reads and safe DTO joins; require a distinct subsequent Persona decision using the independently reviewed result, while preserving viewer denial, human handoff and strict whole-chain obligations.",
   "artifacts": [
     "acceptance/probes/meeting-action-followthrough",
     "acceptance/meeting_action_followthrough.py",
@@ -16,9 +16,9 @@
   ],
   "validation": {
     "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py",
-    "result": "83 passed in 5.34s; exit 0",
+    "result": "111 passed in 5.73s; exit 0",
     "diff_check": "git diff --check: exit 0",
-    "hosted": "Normal executable, supplied with existing operator-A and viewer credentials via environment, four original real M1 meetings; all product reads GET-only. Four terminal exits 77/pending, no violations or unavailable reads. Exact candidate hashes and stable served FE/BFF pair are recorded in hosted-observation.json. Operator positives and unrelated viewer negatives verified for all four tickets. This is successful observation of pending work, not a whole-chain pass or deployment of the source candidate."
+    "hosted": "Normal executable rerun at 2026-11-30T05:01Z with existing operator-A/viewer credentials and exact checker hash 82ace4dd3265dd66c2e474f33f286551d5c2177c38602fa59679e4dc75caf40b; all product reads GET-only. Four terminal exits 77/pending, no violations or unavailable reads. Operator positives and unrelated viewer negatives verified for all four open revision-0 tickets. All four subsequent-result-use obligations not_yet_observed. Exact hashes and stable served FE/BFF pair are in hosted-observation.json. This observes pending work, not whole-chain acceptance or candidate deployment."
   },
   "current_runtime": {
     "bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
@@ -33,7 +33,8 @@
     "Independent acceptance, distinct from submission",
     "Genuine submitted human assignment or request, input and resumed owner submission on the same ticket",
     "Persona cycle submission receipt and resolved recorded citations",
-    "Natural distinct same-series M2 with frozen evidence inputs and recorded review/citations"
+    "Natural distinct same-series M2 with frozen evidence inputs and recorded review/citations",
+    "Separate later eligible Persona decision using independently reviewed result: same tenant/original series, reviewed ticket revision and source evidence, decision-specific case-file ID/digest/result-item citation, distinct packet after review and M2 close"
   ],
   "runtime_budget": {
     "cadence": "on-demand observation only; no new recurring work",
@@ -52,7 +53,7 @@
     {
       "class": "RC2 WP2.3",
       "owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 / existing persona-loop coordinator",
-      "finding": "Four existing work orders remain open revision 0; observed packet decisions are rejected. The separate PERSONA-MEETING-ACTION-CONSULTATION-READ-20261130 transport repair still needs deployment and a real eligible cycle submission; M2 and human work remain unobserved. Do not manufacture events or create a new release gate."
+      "finding": "Four existing work orders remain open revision 0; observed packet decisions are rejected. The separate PERSONA-MEETING-ACTION-CONSULTATION-READ-20261130 transport repair still needs deployment and a real eligible cycle submission; M2 and human work remain unobserved. Do not manufacture events or create a new release gate. A distinct later eligible Persona decision must actually cite the independently reviewed result; no such result observation or use was present in this bounded hosted observation."
     },
     {
       "class": "RC1 / existing BFF availability ownership",
@@ -64,5 +65,19 @@
       "owner": "Research evidence_notes / Persona case_file_view / Consultation prior_actions and action_read",
       "finding": "Historical note bodies, withheld case citations or incomplete frozen owner scans can be unavailable through current safe UI paths. The checker names the owning field and remains nonzero; it does not expose private evidence or invent prior_action_evidence."
     }
-  ]
+  ],
+  "result_use_correction": {
+    "original_head": "3cf98a46cdce86567ecfb72dc2a6b13a82516346",
+    "counterexample": "A submission packet and independent M2 review alone incorrectly passed with zero presented or cited result items. Regression now requires pending.",
+    "qualifying_chain": "Two distinct recorded packets; reviewed verified_results row bound to M2 snapshot and Research review/submission revision/evidence, eligible series Persona, own decision case ID/digest and resolved facts:meeting_action_result:<ticket> citation, later packet start after review and M2 close.",
+    "safe_projection": "Use recorded Observe verified_results for source/review joins; public case_file_view omits raw subject_fields and evidence_refs. No route or visibility expansion.",
+    "states": [
+      "not_yet_observed",
+      "observed_unreviewed",
+      "observed_but_not_used",
+      "used"
+    ],
+    "regressions": "Original false-green chain; true qualifying chain; absent/unreviewed/unused results; wrong tenant/Persona/series/origin/revision/review/source digest; wrong/missing/other-decision case ID/digest/item; failed cycle; reused packet; event order.",
+    "reviewer_assignment": "Canonical reviewer remains Claude2. Recovery made no reassignment and claims no capacity exception."
+  }
 }

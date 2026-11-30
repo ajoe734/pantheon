@@ -48,6 +48,25 @@ note/case file is unavailable, with field and owner named, and cannot pass. Cycl
 the Persona, tenant, packet, tool run, ticket, Research receipt and recorded resolved case citations.
 No new product route, privilege, recurring job, release gate or persistent writer is introduced.
 
+Coordinator correction on the same PR #8080: the original component example at `3cf98a46c`
+could pass with submission and M2 review but no later result use. The checker now requires a
+separate subsequent eligible Persona packet using the independently reviewed result, in addition
+to all prior human, submission and independent-review requirements. Its recorded `verified_results`
+row must match the original action, series/subject, tenant-bound packet, reviewed ticket revision,
+Research review decision and source evidence checksums. The result must be cited by a qualifying
+decision in that decision's own case-file ID/digest, with a resolved `meeting_action_result` item
+from Research. The public case projection does not expose raw subject fields or evidence refs;
+the recorded Observe row supplies those joins. There is no test-only field or private read.
+
+The result packet starts after the recorded review and M2 close and cannot reuse the ticket's
+submission packet. A result observed without decision use is `observed_but_not_used`; a submitted
+unreviewed result is `observed_unreviewed`; absent later data is `not_yet_observed`. These remain
+pending. Wrong scope/revision/evidence is a violation; missing safe owner fields are unavailable.
+The normal hosted executable was rerun at 05:01Z with the exact checker hashes now in
+`hosted-observation.json`: all four invocations ended 77, all tickets remained open revision 0,
+and all four result-use obligations remained unobserved. Operator reads and viewer denials held;
+the served pair stayed unchanged. No hosted completion or candidate deployment is claimed.
+
 Validation:
 
 ```bash
@@ -56,11 +75,16 @@ timeout 60 "$PANTHEON_DEPENDENCY_PYTHON" -m pytest -q \
 git diff --check
 ```
 
-83 tests passed. The tests cover operator-positive/viewer-negative behavior through the actual
+111 tests passed (5.73 seconds, exit 0). The tests cover operator-positive/viewer-negative behavior through the actual
 probe main entry point, missing M2 with valid/invalid M1, distinct denied/unavailable states,
 legacy W47, changed series/tenant, note integrity and actors, self-review, pending human work,
 incomplete scans, frozen M2 evidence/review inputs, future snapshots and cycle receipts/citations.
 The broader release discovery tests pass; release-switch behavior and probe discovery are unchanged.
+Result-use regressions include the original single-packet counterexample, a positive two-packet
+chain, assignment-only and observation-only citations, wrong tenant/Persona/series/origin,
+wrong review/revision/source digest, unresolved or other-decision case IDs/digests, unreviewed
+results, failed cycles, packet reuse and event order. M2's missing/open/withheld frozen inputs
+retain their existing pending/unavailable semantics.
 
 To repeat the hosted observation, supply the existing operator/viewer client environment variables
 from their approved credential source, then run the normal executable with the following nonsecret
@@ -90,7 +114,7 @@ The finite redacted fixture and evidence are committed task artifacts, not a new
 Residual findings to retain in handoff:
 
 - The existing four work orders still need actual execution and acceptance, human handoff and
-  natural M2; these remain with RC2 WP2.3 and the existing Persona cycle hosted owner. No new task
+  natural M2 plus a later result-using Persona decision; these remain with RC2 WP2.3 and the existing Persona cycle hosted owner. No new task
   is opened by this proof repair. The separately owned Consultation reader repair must be deployed
   and observed in a real eligible cycle; an HTTP transport check alone does not prove execution.
 - During contract inspection one operator dev-login request returned HTTP 502. A fresh bounded
@@ -103,3 +127,5 @@ Residual findings to retain in handoff:
 Source publication requires the normal exact-head handoff to Claude2, canonical approval/checks
 and supervisor integration. Whole-chain hosted acceptance remains pending; no approval or merge
 evidence is fabricated in this owner manifest.
+Recovery retained canonical owner Codex and reviewer Claude2; no reviewer reassignment or
+same-family review exception was made.

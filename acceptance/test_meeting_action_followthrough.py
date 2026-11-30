@@ -242,6 +242,53 @@ def test_result_packet_must_start_after_review_and_m2_close(when):
 
 
 @pytest.mark.parametrize("change,expected", [
+    (lambda p: p.update(tenant_id="other"), "cycle_scope_mismatch"),
+    (lambda p: p["persona_cycle"]["observe_bundle"].update(tenant_id="other"), "cycle_scope_mismatch"),
+    (lambda p: p["persona_cycle"]["observe_bundle"].update(persona_id="other"), "result_scope_mismatch"),
+    (lambda p: p.update(persona_ids=["other"]), "result_scope_mismatch"),
+    (lambda p: p["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0]["evidence_refs"][0].update(checksum="other"), "result_review_or_evidence_unbound"),
+])
+def test_result_packet_tenant_persona_and_source_digest_cannot_be_substituted(change, expected):
+    d = component_chain()
+    change(d[RPP]["data"])
+    r = run(d, M2)
+    assert not r["passed"] and any(x.startswith(expected) for x in r["failed"]), r
+
+
+def test_unreviewed_result_is_observation_and_cannot_discharge_reviewed_use():
+    d = component_chain()
+    row = d[RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0]
+    row.update(state="submitted", review_status="submitted", accepted=False, revision=3)
+    r = run(d, M2)
+    assert r["pending"] and r["result_use"][0]["status"] == "observed_unreviewed"
+
+
+def test_later_timestamp_without_result_or_missing_later_packet_stays_nonzero():
+    d = component_chain()
+    d[RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"] = []
+    r = run(d, M2)
+    assert r["pending"] and r["result_use"][0]["status"] == "not_yet_observed"
+    d[RPP] = {"http_error": 404}
+    r = run(d, M2)
+    assert r["verdict"] == "unavailable" and not r["passed"]
+    assert f"Persona:packet:{RPID}:http_404" in r["unavailable"]
+
+
+def test_missing_recorded_result_order_names_owner_and_stays_unavailable():
+    d = component_chain()
+    d[TP]["lifecycle_history"][-1].pop("transitioned_at")
+    r = run(d, M2)
+    assert not r["passed"] and f"Research/Persona/Consultation:result_event_order:{TID}:{RPID}" in r["unavailable"]
+
+
+def test_failed_cycle_result_citation_does_not_count_as_use():
+    d = component_chain()
+    d[RPP]["data"]["persona_cycle"]["failure_reason"] = "agent_turn_unavailable"
+    r = run(d, M2)
+    assert r["pending"] and r["result_use"][0]["status"] == "observed_but_not_used"
+
+
+@pytest.mark.parametrize("change,expected", [
     (lambda d: d[TP]["evidence_notes"][-1].update(body="changed"), "evidence_unresolved"),
     (lambda d: d[TP]["evidence_notes"][-1].update(actor_id="other"), "evidence_unresolved"),
     (lambda d: d[TP]["evidence_refs"][0].update(kind="membership_ack"), "evidence_not_owner_artifact"),

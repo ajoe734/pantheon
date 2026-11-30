@@ -308,6 +308,18 @@ case-file citations from the existing OODA detail UI route. Missing historical n
 owner receipts are reported with field and service owner; private evidence is never exposed to
 repair a missing read surface.
 
+A separate subsequent Persona decision must also use the independently reviewed result.
+`verified_results` must match the original ticket, tenant, series/subject, reviewed revision,
+Research review and submission evidence. The packet must start after the review and M2 close,
+and differ from the packet that submitted that ticket. Its decision must cite
+`facts:meeting_action_result:<ticket>` in its own resolved case-file ID and digest; an assignment
+item, chair review, timestamp or result observation alone cannot satisfy this obligation. The safe
+case projection omits raw subject fields and evidence refs, so those joins use the recorded
+Observe result row, without new read privileges. `result_use` distinguishes `not_yet_observed`,
+`observed_unreviewed`, `observed_but_not_used` and `used`. Missing natural events stay pending;
+scope/revision/evidence violations and unavailable named owner fields stay nonzero. Supply the
+later packet IDs along with the submission packet IDs in `_PACKETS` (same total bound of 12).
+
 Exit 0 requires the whole observed chain; 77 means natural observations pending or missing
 configuration; 1 means violation or denied/unavailable observation (safe HTTP codes and service/
 field names distinguish these). Same meeting twice, W47 `mtg-0f7fa4993625ca47`, changed tenant/series,
