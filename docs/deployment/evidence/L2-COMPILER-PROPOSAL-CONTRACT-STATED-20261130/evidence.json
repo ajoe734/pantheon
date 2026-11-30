@@ -1,0 +1,205 @@
+{
+  "task_id": "L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC2",
+  "scope": "State the enforced compiler proposal contract; code-own fixed discriminators; replay the retained L2 cards once for this fixed compiler defect.",
+  "implementation": [
+    "The same inline schema is sent to the adapter, printed in the prompt and checked after code defaults by validate_proposal. Recursive AST semantics remain with validate_factor_rule_logic.",
+    "A generated canonical example reuses attach_default_market_screen and is checked by the production validator; reserved default identifiers are renamed for model composition.",
+    "Missing kind/screen version are code-owned; conflicting explicit values fail with named codes. Missing inputs are not fabricated; malformed shapes fail with named reasons.",
+    "Three anchored historical machine-reason prefixes select compiler-only reattempts. Existing priority_reason records this fix and survives claim scoring/manual reset; prior card/citation retry flags do not consume the compiler retry.",
+    "Reattempts reuse ledger.cards at the exact source/digest; no card model call. Only matching historical not_expressible cache rows are retired; new successes/content refusals/needs_data are preserved. Ledger limits are unchanged."
+  ],
+  "recorded_answers": {
+    "path": "services/source_ingestion/tests/fixtures/hypothesis_compile_live_recorded.json",
+    "count": 20,
+    "card_sources": 10,
+    "models": [
+      "anthropic/claude-opus-4-8",
+      "openai-api-2/gpt-6.2-sol"
+    ],
+    "provenance": "Original 2026-11-30 A/B answers captured by conversation 2dc972b7; ten retained cards read from hosted ledger with SQLite mode=ro/query_only.",
+    "result": "All six historical rule answers also lack semantic inputs and invent other AST/control structure; replay fails missing_inputs with no KeyError or missing code-owned discriminator. Historical responses are kept unmodified. New hosted model behavior remains to be observed.",
+    "old_fixture": "hypothesis_screen_entry_recorded.json remains explicitly hand-authored in its provenance and compiler test."
+  },
+  "baseline": {
+    "window": [
+      "2026-11-30T00:00:00Z",
+      "2026-11-30T10:00:00Z"
+    ],
+    "source": "Canonical task packet EXECUTION_TASKS.md, conversation 2dc972b7; RC2 discovery class.",
+    "compile_calls": 80,
+    "shape_defects": 48,
+    "model_declared_not_expressible": 11,
+    "other_content_validation": 1,
+    "needs_data": 17,
+    "proposer_failed": 3,
+    "compiled": 0,
+    "rule_drafts": 0,
+    "shape_reason_counts": {
+      "missing_kind": 35,
+      "controls_not_list": 12,
+      "missing_inputs_keyerror": 1
+    },
+    "previous_day_missing_kind": 1
+  },
+  "predeploy_readonly_measurement": {
+    "captured_at": "2026-11-30T12:29:11.483603+00:00",
+    "closed_shape_rows": 49,
+    "split": {
+      "missing_kind": 36,
+      "controls_not_list": 12,
+      "missing_inputs": 1
+    },
+    "prior_defect_reattempt_flag_rows": 16,
+    "previously_unmarked_unpruned_rows": 33,
+    "rows_actually_reopened_by_this_worker": 0,
+    "note": "This worker performed read-only observation only. 49 is the historical shape candidate count, not a claim that all rows can reserve budget immediately or have been reopened."
+  },
+  "prompt_budget": {
+    "estimator": "services.source_ingestion.semantic_extraction.estimate_prompt_tokens (ceil UTF-8 bytes / 3)",
+    "baseline_source_commit": "291b55b194a523adf380c6d01afd0b74a37e1536",
+    "sample": "Ten actual hosted cards in hypothesis_compile_live_recorded.json",
+    "measurements": [
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611145001-aspx:910fa8d8f032",
+        "before_chars": 12697,
+        "after_chars": 20185,
+        "before_tokens": 4233,
+        "after_tokens": 6729
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611180023-aspx:a40389e05026",
+        "before_chars": 12758,
+        "after_chars": 20246,
+        "before_tokens": 4253,
+        "after_tokens": 6749
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911",
+        "before_chars": 11262,
+        "after_chars": 18750,
+        "before_tokens": 3754,
+        "after_tokens": 6250
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611200034-aspx:cc7f905d8441",
+        "before_chars": 11325,
+        "after_chars": 18813,
+        "before_tokens": 3775,
+        "after_tokens": 6271
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611200139-aspx:146030ad5734",
+        "before_chars": 11638,
+        "after_chars": 19126,
+        "before_tokens": 3880,
+        "after_tokens": 6376
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611220017-aspx:23522e4b223b",
+        "before_chars": 11361,
+        "after_chars": 18849,
+        "before_tokens": 3787,
+        "after_tokens": 6283
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9908679:57131e171329",
+        "before_chars": 11363,
+        "after_chars": 18851,
+        "before_tokens": 3788,
+        "after_tokens": 6284
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9909913:551206874e69",
+        "before_chars": 13111,
+        "after_chars": 20599,
+        "before_tokens": 4371,
+        "after_tokens": 6867
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+        "before_chars": 13031,
+        "after_chars": 20519,
+        "before_tokens": 4344,
+        "after_tokens": 6840
+      },
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+        "before_chars": 14200,
+        "after_chars": 21688,
+        "before_tokens": 4734,
+        "after_tokens": 7230
+      }
+    ],
+    "added_characters_per_call": 7488,
+    "added_estimated_tokens_per_call": 2496,
+    "contract_example_compact_tokens": 754,
+    "max_output_tokens_default": 3072,
+    "output_reasoning": "Unchanged output cap. Generated example is 754 estimated compact tokens; existing measured full screen-entry answer is 1582 formatted tokens and the largest compiled library rule is 2315 compact tokens (MEASURED_PROPOSAL_OUTPUT_TOKENS).",
+    "estimate_limit": "Prompt-string estimate only; adapter/system/tool-schema overhead is provider-dependent. Existing ledger usage records remain the actual billed-token evidence."
+  },
+  "runtime_budget": {
+    "new_runtime_writer_table_file_job_or_cadence": false,
+    "cadence": "Existing worker/controller tick only; existing source admission unchanged.",
+    "hosted_count": "49 historical shape-defect rows can each be reopened once for this compiler fix. No extraction call for those retained cards. Existing transient compiler retries remain bounded by the same ledger limits.",
+    "limits": "400 total model calls per UTC day; 3 calls per source per day; 6 calls per source total, summed over source versions and both steps.",
+    "prompt_growth_estimated_tokens_per_day": "2496 * actual_daily_compile_calls; baseline 80 calls => 199680 additional tokens; cap-only bound 400 calls => 998400 tokens/day.",
+    "prompt_growth_one_recompile_for_each_49_candidates": 122304,
+    "storage_size_count_growth": "No new runtime rows per polling tick. Existing queue/cache rows update in place. A successful single pass of all 49 candidates adds at most 49 existing ledger events/attempt updates, at most 49 draft_support rows and at most 49 rule_drafts rows. Transient calls remain within 400/day, 3/source/day and 6/source total. The same partial index expands to compiler closures; no second queue/index/job.",
+    "cleanup": "Existing queue terminal retention/pruning (7 days) and existing card/cache/event retention apply unchanged. No new files to clean. Existing compiler/event stores do not have a new retention policy introduced here."
+  },
+  "validation": {
+    "status": "passed",
+    "commands": [
+      {
+        "command": "timeout 180 /tmp/template-refusals-venv/bin/python -m pytest services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py -q --disable-warnings --maxfail=2",
+        "exit_status": 0,
+        "result": "341 passed, 3 warnings in 81.99s",
+        "terminal_output": "/tmp/l2-contract-focused-tests-final.log"
+      },
+      {
+        "command": "PYTHONPATH=services/openclaw-gateway-adapter:. /tmp/template-refusals-venv/bin/python (adapter keyword and extraction argument validation of canonical proposal and both refusals)",
+        "exit_status": 0,
+        "result": "passed; also repeated by test_compile_contract_matches_adapter_validator in focused suite"
+      },
+      {
+        "command": "git diff --check",
+        "exit_status": 0,
+        "result": "passed"
+      },
+      {
+        "command": "timeout 45 /tmp/template-refusals-venv/bin/python -m pytest services/source_ingestion/tests/test_hypothesis_compiler.py::test_compiler_contract_acceptance_probe_is_read_only_and_reports_draft_sources services/source_ingestion/tests/test_distillation_worker.py::test_compile_shape_reattempt_migrates_index_selects_once_and_excludes_content -q --disable-warnings",
+        "exit_status": 0,
+        "result": "2 passed in 2.69s after adding AST-shape classification and manual-reset marker preservation checks"
+      }
+    ]
+  },
+  "hosted_acceptance": {
+    "status": "pending_deployment_and_observation",
+    "first_24h_after_switch": true,
+    "read_only_python": "\"\"\"Read-only hosted observation of completed compiler calls in the first 24h.\nRun with SWITCH_AT, END_AT, L2_LEDGER, COMPILER_DB, QUEUE_DB, SEED_STORE.\nNo store constructors, paid calls, migrations, queue reopens or writes.\n\"\"\"\nimport collections, datetime, json, os, sqlite3, time\nfrom pathlib import Path\nfrom services.source_ingestion.hypothesis_compiler import card_key\nfrom services.source_ingestion.hypothesis_card import COMPILER_CONTRACT_DEFECT, fixed_defect_for_skip_reason\n\nstart, end = [datetime.datetime.fromisoformat(os.environ[k].replace('Z', '+00:00')) for k in ('SWITCH_AT','END_AT')]\nassert start.tzinfo and end.tzinfo and 0 < (end-start).total_seconds() <= 86400\nwindow = (start.isoformat(), end.isoformat())\ndeadline = time.monotonic() + 30\nconnections = []\ndef ro(key):\n    c = sqlite3.connect(Path(os.environ[key]).resolve().as_uri() + '?mode=ro', uri=True)\n    c.row_factory = sqlite3.Row\n    c.execute('PRAGMA query_only=ON')\n    c.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)\n    c.execute('BEGIN')\n    connections.append(c)\n    return c\n\ndef bounded(cursor, cap=5000):\n    rows = cursor.fetchmany(cap+1)\n    assert len(rows) <= cap, 'read bound exceeded; no partial proof'\n    return rows\n\ndef category(outcome, detail):\n    if outcome != 'not_expressible':\n        return outcome\n    defect = fixed_defect_for_skip_reason('hypothesis_not_expressible: ' + detail)\n    shape = ('missing_inputs', 'invalid_proposal_shape:', 'conflicting_strategy_logic_kind',\n             'conflicting_screen_version', 'invalid_pairing_missing_field', 'invalid_pairing:invalid_pairing_type',\n             'invalid_factor_rule:factor expression node',\n             'invalid_factor_rule:factor_rule_v1 strategy_logic keys',\n             'invalid_factor_rule:factor_rule_v1 entry must',\n             'invalid_factor_rule:factor_rule_v1 exit must')\n    if (defect and defect.code == COMPILER_CONTRACT_DEFECT) or detail.startswith(shape):\n        return 'shape_defect'\n    if detail.startswith('invalid_factor_rule:') or detail.startswith('invalid_pairing:'):\n        return 'content_or_other_validation'\n    return 'model_declared_not_expressible'\n\ntry:\n    ledger, compiler, queue = [ro(k) for k in ('L2_LEDGER','COMPILER_DB','QUEUE_DB')]\n    events = bounded(ledger.execute(\"SELECT id,ts,source_id,outcome,detail FROM events WHERE julianday(ts)>=julianday(?) AND julianday(ts)<julianday(?) AND outcome IN ('compiled','support_added','not_expressible','needs_data','proposer_failed') ORDER BY id\", window))\n    outcomes = collections.Counter(category(r['outcome'],r['detail']) for r in events)\n    drafts = bounded(compiler.execute('SELECT fingerprint,support_count,first_seen FROM rule_drafts WHERE julianday(first_seen)>=julianday(?) AND julianday(first_seen)<julianday(?)', window))\n    recompiles = bounded(queue.execute(\"SELECT job_id,source_id,source_digest,status,skip_reason,seed_id,processed_at FROM distillation_outbox WHERE priority_reason LIKE 'fixed_defect_reattempt:compiler_contract_shape:%' AND updated_at>=? AND updated_at<?\", (start.timestamp(),end.timestamp())))\n    mapping = {}\n    sources = {r['source_id'] for r in events} | {r['source_id'] for r in recompiles}\n    for sid in sorted(sources):\n        for row in bounded(ledger.execute('SELECT digest,card FROM cards WHERE source_id=?',(sid,)),100):\n            card = json.loads(row['card'])\n            mapping[card_key(card)] = {'source_id':sid,'source_digest':row['digest'],'claim':card.get('claim')}\n    draft_rows = []\n    fingerprints = {r['fingerprint'] for r in drafts}\n    for draft in drafts:\n        supports = bounded(compiler.execute('SELECT card_key FROM draft_support WHERE fingerprint=?',(draft['fingerprint'],)))\n        draft_rows.append({**dict(draft),'card_sources':[mapping.get(r[0],{'unresolved_card_key':r[0]}) for r in supports]})\n    recompile_rows = []\n    for row in recompiles:\n        item = dict(row)\n        card_row = ledger.execute('SELECT card FROM cards WHERE source_id=? AND digest=?',(row['source_id'],row['source_digest'])).fetchone()\n        cached = compiler.execute('SELECT status,reason,fingerprint FROM compile_outcomes WHERE card_key=?',(card_key(json.loads(card_row[0])),)).fetchone() if card_row else None\n        item['compile_outcome'] = dict(cached) if cached else None\n        item['completed_compile_events'] = [dict(e) for e in events if e['source_id']==row['source_id']]\n        recompile_rows.append(item)\n    seed_matches = []\n    seed_path = Path(os.environ['SEED_STORE'])\n    assert seed_path.stat().st_size <= 128*1024*1024, 'seed read bound exceeded'\n    with seed_path.open() as stream:\n        for n,line in enumerate(stream,1):\n            assert n <= 20000 and time.monotonic() <= deadline, 'seed read bound exceeded'\n            seed = json.loads(line)\n            fp = seed.get('metadata',{}).get('hypothesis_card',{}).get('factor_rule_v1',{}).get('rule_fingerprint')\n            if fp in fingerprints:\n                seed_matches.append({'seed_id':seed.get('seed_id'),'rule_fingerprint':fp,'source_ids':seed.get('source_ids')})\n    print(json.dumps({'window':window,'completed_compile_calls':len(events),'outcomes':dict(outcomes),\n        'remaining_reasons':dict(collections.Counter(r['detail'] for r in events if r['outcome']=='not_expressible')),\n        'rule_drafts_created':len(draft_rows),'drafts':draft_rows,'reopened_rows_observed':len(recompile_rows),\n        'recompiles':recompile_rows,'strategy_seed_matches':seed_matches,\n        'daily_calls':[dict(r) for r in ledger.execute('SELECT day,n,compile_calls,cap FROM calls WHERE day>=? AND day<=?',(start.date().isoformat(),end.date().isoformat()))],\n        'stage_passed': bool(draft_rows and seed_matches) and outcomes['shape_defect']==0},ensure_ascii=False))\nfinally:\n    for c in connections:\n        c.close()\n",
+    "required_env": [
+      "SWITCH_AT",
+      "END_AT",
+      "L2_LEDGER",
+      "COMPILER_DB",
+      "QUEUE_DB",
+      "SEED_STORE"
+    ],
+    "run": "Execute read_only_python through docker exec -i in the served strategy-distillation-worker after the hosted manifest proves this source version. Use switch time and an end time no later than switch+24h. Compare returned outcomes/drafts/recompiles/seed matches with baseline above.",
+    "pass_rule": "A new compiled draft and its strategy-seed-store match, no remaining shape defect. Zero drafts does not pass; report remaining reasons. No paid calls are made by the probe.",
+    "observed": null
+  },
+  "residual_findings": [
+    {
+      "finding": "Six original A/B factor_rule answers lack required semantic inputs and contain invented AST/control formats. Safely normalizing constants cannot reconstruct that trading content.",
+      "disposition": "Retain exact captures and require post-switch observation of new contract prompts. Do not claim historical answers compile or stage acceptance without a new compiled draft."
+    },
+    {
+      "finding": "Hosted observation and the actual reopened-row count require merge, deployment and a window within the first 24h. This task cannot be reported accepted from source tests.",
+      "disposition": "Assigned reviewer/supervisor to preserve this obligation through source review and deployment; executable read-only probe is included here."
+    }
+  ]
+}
