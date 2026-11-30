@@ -36,7 +36,7 @@
   "cause": "_captures_of put the per-row row_source_id into the capture dedup key, so capture facts shared by a whole bundle (venue, collector source id, upstream endpoint, bundle sha) were stored once per row. Only row_source_id is unique per row; the other five fields have 1-4 distinct values a day.",
   "repair": "Writer compacts a run's captures to one entry per capture fact. Exact row linkage is kept as row_source_prefix (collector:<collector id>: , the form the collector mints) when the collector feeds one venue, else as an explicit row_source_ids list; only ids a committed row of the run backs are kept. Legacy per-row entries stay readable by lineage_venues and _read_captures_from_daily_bars and fold on the next write of the date. One writer, same cadence, parquet and manifest format unchanged.",
   "reproduction_and_result": {
-    "script": "measure_lineage_shape.py (two bundles, 60 ingest runs, 15,120 rows, 126 rows per bundle per run)",
+    "script": "scratch script not committed (outside artifact contract); shape: two bundles, 60 ingest runs, 15,120 rows, 126 rows per bundle per run)",
     "base_0ed98f1cf": {
       "capture_entries": 15120,
       "lineage_bytes": 3620279
