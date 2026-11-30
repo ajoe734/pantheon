@@ -9,7 +9,7 @@
     "dependency_track": "functional"
   },
   "delivery": {
-    "source": "PR #8124 published; canonical independent-review admission blocked by omitted storage-manifest artifact",
+    "source": "PR #8124 published; returned to owner after unrelated collector calendar-clock CI failure; fresh exact-head review required after upstream repair",
     "hosted": "pending deployment and first natural publication after switch",
     "no_hosted_mutation_performed": true,
     "pr": "https://github.com/ajoe734/pantheon/pull/8124"
@@ -144,6 +144,29 @@
   },
   "residual_findings": [
     {
+      "class": "RC1 required-check calendar-clock class",
+      "owner": "remediation mechanisms coordinator; market-data/source-storage domain cb4f6795",
+      "finding": "PR #8124 Branch CI Gate run 46456356771 job 142002104088 (Test sweep shard 9) failed only deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent. The test expects the fixed 202611 fixture to remain the current Taipei month, but at 2026-11-30T16:00:00Z Taipei becomes December. TaifexVixSpider.collect correctly marks daily:202611 complete on the first pass, leaving zero second-pass items instead of the asserted one. Collector files are unchanged from origin/dev ee2459581. This is outside the R2 artifact contract; coordinator must attach it to the existing RC1 calendar-clock required-check class and route to the market-data owner. No collector behavior, assertion or CI gate changed here.",
+      "ci": "https://github.com/ajoe734/pantheon/actions/runs/46456356771/job/142002104088",
+      "ci_terminal_result": "exit 1; 70 test files passed, 1 failed; failed file 85 passed and 1 failed",
+      "identical_blobs_on_task_and_dev": {
+        "deploy/collector/tests/test_spiders_and_pollers.py": "18a960611ce3364783d833c923a2ea33d1c2574b",
+        "deploy/collector/collector_stack/spiders.py": "1d1b0c598c9681d127d4ef61b8ec022605cbb83e"
+      },
+      "local_reproduction": {
+        "command": "timeout 45 /tmp/agy2venv/bin/python -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent --tb=short",
+        "exit_code": 1,
+        "result": "1 failed, 85 deselected in 1.90s; ids2=set()"
+      },
+      "boundary_diagnostic": {
+        "method": "Temporary /tmp pytest plugin replaces collector_stack.runner.utc_iso only for None inputs with DIAGNOSTIC_COLLECTOR_CLOCK; explicit timestamps retain the original function. This is local diagnostic evidence, not a passing CI check or committed collector fix.",
+        "command": "PYTHONPATH=/tmp DIAGNOSTIC_COLLECTOR_CLOCK=<clock> timeout 45 /tmp/agy2venv/bin/python -m pytest -q -p paper_r2_calendar_probe deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent --tb=short",
+        "before": {"clock": "2026-11-30T15:59:59Z", "exit_code": 0, "result": "1 passed, 85 deselected in 1.07s"},
+        "after": {"clock": "2026-11-30T16:00:00Z", "exit_code": 1, "result": "1 failed, 85 deselected in 0.98s; ids2=set()"}
+      },
+      "required_next_action": "Existing coordinator routes deterministic collector clock coverage through its owning class. Once merged upstream, refresh this branch, validate, push and hand off a fresh exact head to Claude. Do not waive or blindly rerun the failed required check. Hosted AC9 remains external_wait."
+    },
+    {
       "class": "RC3",
       "owner": "storage budget coordinator / persona-loop coordinator",
       "finding": "Existing member virtual-book observation arrays have no age/count/byte cap. R2 removes duplicate envelope keys and does not create this growth. Coordinator must attach this residual to the existing RC3 storage class before closing the chain."
@@ -155,6 +178,7 @@
     }
   ],
   "review_admission_blocker": {
+    "status": "resolved by Human/Ops artifact-contract addition at 2026-11-30T16:02:18Z; retained as historical evidence only",
     "failed_action": "Codex handoff to assigned reviewer Claude",
     "failed_gate": "changed file docs/operations/storage-manifest.json is outside the task artifact contract for repository pantheon",
     "why_file_is_required": "Repository AGENTS.md requires changes to persistent writers to register their runtime budget in the existing storage manifest. This task changes settlement/release records and the persona book writer.",
