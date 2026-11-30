@@ -1,0 +1,150 @@
+{
+  "task_id": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "RC2",
+  "predecessor": {
+    "pr": 8101,
+    "merge_commit": "2653735d43610fafa90ce4cdb1a120442cc2347c",
+    "dependency_track": "functional"
+  },
+  "delivery": {
+    "source": "implemented; independent review pending",
+    "hosted": "pending deployment and first natural publication after switch",
+    "no_hosted_mutation_performed": true
+  },
+  "behavior": [
+    "Only explicit publication-successor lineage with matching nonempty runtime_id/capital_pool_id and tenant/persona identity can forward a retired paper decision.",
+    "Targets strictly before retired_at use the unchanged reconciled-only open reader, original expires_at and SET NX settlement. Existing terminal settlements are never rewritten or newly released.",
+    "Targets at/after retirement, or without a compatible active successor, keep superseded_by_publication and target_open_before_retirement. Servant paper-book bindings remain excluded.",
+    "Release retains decision_id/signal_id/journey_id, pinned member views and artifact provenance in metadata.decision_origin; only execution binding and execution timestamp change. Original decision timestamp stays in the immutable pending/journey and decision_origin.",
+    "A shared queue receives retired and replacement pending decisions sorted by execution_target_bar_start, independent of discovery order. An unavailable earlier target holds later marks until it settles or expires; current decision generation and unrelated queues continue.",
+    "Missing official prices expire normally. Expiry after retirement emits under the frozen replacement binding identity while retaining the original journey/parent and retired decision origin.",
+    "Member books migrate immutable member/symbol history into the current binding/envelope key and delete obsolete scope copies. Duplicate/noop replay cannot restore an obsolete scope. admitted_at is first supplied by replacement-version joined_at and is write-once."
+  ],
+  "runtime_admission": {
+    "paper_runtime_code_changed": false,
+    "signal_consumer_code_changed": false,
+    "ledger_or_publication_code_changed": false,
+    "reason": "Producer addresses the successor queue and binding, preserving the runtime/pool identity. Retired releases receive the release clock to satisfy existing staleness admission; original clock remains in provenance. No guard is weakened.",
+    "integration_test": "test_r2_mixed_release_real_runtime_ordering_member_books_and_admission",
+    "local_observation": "Real PaperRuntimeService + SignalConsumer + paper sizing with explicitly synthetic local approval: first 46-share BUY at official open 220 resizes to 45 under max_single_name_weight=0.1; next request is constrained by existing holdings. Duplicate first signal changes neither processed count nor book mark count."
+  },
+  "member_books": {
+    "before_keys": [
+      [
+        "old",
+        "old-envelope",
+        "member-a",
+        "2317.TWSE"
+      ]
+    ],
+    "after_retired_release_keys": [
+      [
+        "new",
+        "old-envelope",
+        "member-a",
+        "2317.TWSE"
+      ]
+    ],
+    "after_replacement_keys": [
+      [
+        "new",
+        "new-envelope",
+        "member-a",
+        "2317.TWSE"
+      ]
+    ],
+    "decision_shape": {
+      "retired": "D=2026-11-30 -> 2026-12-01 open",
+      "replacement": "D=2026-12-01 -> 2026-12-02 open"
+    },
+    "integration_observed_marks": [
+      "2026-12-01",
+      "2026-12-02"
+    ],
+    "admitted_at": "2026-11-18T07:00:00Z, first supplied by replacement view; absent on retired view",
+    "bff_proof": "Integration test passes the actual persisted owner snapshot through PersonaPoolViewsPort.read: memberVirtualBooks contains one unchanged owner book. BFF transport/owner packet are local fixtures, not hosted proof."
+  },
+  "validation": [
+    {
+      "command": "timeout 180 /tmp/agy2venv/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --disable-warnings --maxfail=3",
+      "exit_code": 0,
+      "result": "351 passed, 1 skipped, 47 warnings, 53 subtests passed in 67.02s",
+      "skip_reason": "Existing optional vectorbt cross-check: vectorbt not installed."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true; 382 entries, 4 waivers, failures=[]"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 30 /tmp/agy2venv/bin/python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+      "exit_code": 77,
+      "result": "status=skipped; missing_read_configuration; local invocation only, no hosted observation"
+    }
+  ],
+  "runtime_budget": {
+    "task": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+    "register_class": "RC2",
+    "owner": "paper execution / persona-loop",
+    "writers": [
+      "existing binding-scoped #intraday-settlement and #intraday-enqueued records",
+      "existing replacement signal queue and normal lifecycle emitter",
+      "existing persona-scoped MemberVirtualBooks JSON atomic replacement"
+    ],
+    "cadence": "Existing PAPER_PRODUCER_INTERVAL_SECONDS=60 tick. No new job, emitter, queue or key family. Retired discovery is limited to PENDING_DISCOVERY_DAYS=45; decision records retain the existing 30-day TTL.",
+    "count_at_hosted_scale": "Three paper personas, one member/symbol and one daily decision each: at most three newly released retired-binding decisions per trading day. Release is once per parked decision; existing signal-id fences cover transport replay.",
+    "size": "Recorded hosted-shape synthetic-retimed fixture: settlement 18324 B including 748 B retirement context, pending 17378 B unchanged, release marker 90 B, queued signal 21436 B including the existing imported park payload. Variable payload size follows the existing decision/artifact shape; these are measurements, not enforced byte caps.",
+    "growth_per_day": "At the current three-decision daily scale: about 2.25 KB/day added settlement context, <=270 B/day release markers and <=64.4 KB/day transient queued signals. Existing normal order lifecycle event families are reused, at most one execution chain per decision; no new emitter. Member observations remain one mark/member/symbol/session; key migration removes superseded envelope copies.",
+    "cap": "One settlement and enqueue marker per original decision via SET NX; approximately 90 retained decisions / 30 days at current scale (context about 67.4 KB, markers <=8.1 KB). No new aggregate Redis/queue byte cap. One current book key per observed member/symbol; existing per-book observations have no retention/count cap (RC3 residual, not introduced by R2).",
+    "cleanup": "Redis SET NX uses the existing 30-day TTL without refresh on reads; queues drain through existing ack/fences. Member JSON replaces atomically and removes obsolete observed-member scope keys after successful validation. Existing atomic temp cleanup and lifecycle/telemetry retention are unchanged.",
+    "readers": [
+      "services/execution/lean_runtime/paper_signal_producer.py",
+      "services/execution/lean_runtime/member_virtual_book.py",
+      "services/execution/lean_runtime/paper_runtime.py"
+    ],
+    "bound_proof": {
+      "file": "services/execution/lean_runtime/intraday_settlement.py",
+      "contains": "PENDING_DISCOVERY_DAYS = 45"
+    }
+  },
+  "hosted_acceptance": {
+    "status": "pending; must not mark task accepted/done on source tests",
+    "command": "python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+    "configuration": [
+      "SIGNAL_STORE_URL (existing producer read authority)",
+      "PANTHEON_RUNTIME_MANAGER_URL plus existing runtime-manager read auth",
+      "ACCEPTANCE_RETIREMENTS_SINCE=actual deployment switch timestamp",
+      "ACCEPTANCE_PAPER_RUNTIME_URLS=JSON map of runtime_id to current worker base URL"
+    ],
+    "reads_only": [
+      "Runtime-manager desired-state and binding detail HTTP GET",
+      "Redis GET / is_processed (no dequeue, tick, enqueue, write or token mint)",
+      "Paper worker GET /api/runtime/state"
+    ],
+    "bounds": "45 daily index partitions and at most 2000 indexed decisions per binding; worker recent_order_events is already capped at 20.",
+    "exit_codes": {
+      "0": "Observed eligible post-deploy retirement settled and released with one matching runtime fill or recorded zero-quantity resize; post-retirement decisions superseded. Every read decision id/outcome is printed.",
+      "77": "Skipped until a real qualifying publication and retained runtime outcome exist (also missing configuration).",
+      "1": "Identity, immutable outcome or duplicate runtime execution mismatch; read failure fails closed."
+    },
+    "limitations": "Run after the first post-deploy publication/official-open reconciliation while its events remain among the worker last 20. The command is executable in the producer image; no acceptance catalog/job/deploy gate was added."
+  },
+  "residual_findings": [
+    {
+      "class": "RC3",
+      "owner": "storage budget coordinator / persona-loop coordinator",
+      "finding": "Existing member virtual-book observation arrays have no age/count/byte cap. R2 removes duplicate envelope keys and does not create this growth. Coordinator must attach this residual to the existing RC3 storage class before closing the chain."
+    },
+    {
+      "class": "RC2",
+      "owner": "persona-loop coordinator",
+      "finding": "Predecessor #8101 hosted probe assumes every retired pending decision is superseded. R2 intentionally settles compatible pre-retirement targets. Keep its original acceptance obligation and restrict its proof to non-forwardable/post-retirement cases, or compose with this R2 probe; do not use its old blanket expectation to reject valid R2 outcomes."
+    }
+  ]
+}

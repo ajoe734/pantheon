@@ -778,3 +778,36 @@ def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_
 
     # No new per-binding *.member-books.json file was created.
     assert sorted(tmp_path.glob("*.member-books.json")) == sorted(legacy_book_files)
+
+
+def test_publication_migrates_one_scope_and_replay_cannot_restore_obsolete_key(tmp_path):
+    import json
+    from copy import deepcopy
+    path = tmp_path / "persona-books.json"
+    books = MemberVirtualBooks(path)
+    member = {"artifact_id": "member-a", "version": "1", "checksum": "sha256:member",
+              "virtual_only": False, "view": {"direction": "LONG", "strength": 1}}
+    def mark(binding, checksum, day, members):
+        return books.observe(binding_id=binding, envelope_checksum=checksum, symbol="2317.TWSE",
+            event_time=day + "T01:00:00Z", price=220., open_price=220., source_ref="official-open",
+            members=members, bar_frequency="1d")
+    mark("old", "old-envelope", "2026-11-30", {"member-a": member})
+    before = list(books.books)
+    assert json.loads(before[0]) == ["old", "old-envelope", "member-a", "2317.TWSE"]
+    # Retired decision is routed to the successor but retains its pinned old envelope/views.
+    mark("new", "old-envelope", "2026-12-01", {"member-a": member})
+    assert len(books.books) == 1
+    assert next(iter(books.books.values()))["admitted_at"] is None
+    admitted = {**member, "joined_at": "2026-11-18T07:00:00Z"}
+    mark("new", "new-envelope", "2026-12-02", {"member-a": admitted})
+    after = list(books.books)
+    assert json.loads(after[0]) == ["new", "new-envelope", "member-a", "2317.TWSE"]
+    frozen = deepcopy(books.books)
+    mark("new", "old-envelope", "2026-12-01", {"member-a": member})
+    assert books.books == frozen
+    assert MemberVirtualBooks(path).books == frozen
+    changed_admission = {**admitted, "joined_at": "2026-12-01T10:00:00Z"}
+    mark("new", "new-envelope", "2026-12-03", {"member-a": changed_admission})
+    [book] = books.books.values()
+    assert book["admitted_at"] == admitted["joined_at"]
+    assert [row["event_time"][:10] for row in book["observations"]] == ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"]

@@ -8338,3 +8338,89 @@ class TestPaperSizingBoundRiskPolicySubmissionRecheck(unittest.TestCase):
 
 
 
+
+def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_path, monkeypatch):
+    from services.capital.risk_policy import capital_pool_approval_digest
+    from services.execution.lean_runtime.test_paper_signal_producer import retirement_r2_case
+    from services.execution.lean_runtime.member_virtual_book import MemberVirtualBooks
+    producer, stores, old, new, pending = retirement_r2_case()
+    now = "2026-12-02T09:00:00Z"
+    producer.tick([new, old], now)
+    destination = stores[new["binding_id"]]
+    signals = destination.get_pending()
+    for signal in signals:
+        destination.enqueue(signal)
+    # Reuse the genuine submission path with explicitly synthetic local approval evidence.
+    fixture = TestPaperSizingBoundRiskPolicySubmissionRecheck()
+    try:
+        _, pool = fixture._make_2317_algo([], policy_dict={"max_single_name_weight": .1})
+        monkeypatch.setenv("PANTHEON_MEMBER_VIRTUAL_BOOKS_PATH", str(tmp_path / "books.json"))
+        identity = RuntimeIdentity.from_env({
+            "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime", "PANTHEON_RUNTIME_MODE": "paper",
+            "PANTHEON_RUNTIME_ID": new["runtime_id"], "PANTHEON_RUNTIME_BINDING_ID": new["binding_id"],
+            "PANTHEON_CAPITAL_POOL_ID": new["capital_pool_id"], "PANTHEON_PERSONA_ID": new["persona_id"],
+        })
+        service = PaperRuntimeService(store=destination, identity=identity,
+            runtime_manager_client=_FakeRuntimeManagerClient([new]), telemetry_emitter=_FakeTelemetryEmitter(),
+            capital_pool_reader=lambda _: {**pool, "approval_digest": capital_pool_approval_digest(pool)},
+            lifecycle_outbox_path=tmp_path / "lifecycle.json")
+        service._member_virtual_books = MemberVirtualBooks(tmp_path / "books.json")
+        service._algo._member_virtual_books = service._member_virtual_books
+        service._member_entry_reader = lambda *_: None
+        service._algo.Time = datetime.fromisoformat(now.replace("Z", "+00:00"))
+        service._algo._in_process_broker = True
+        before = list(service._member_virtual_books.books)
+        assert before == []
+        snapshot = service.drain_once()
+        assert snapshot["paper_state"]["processed_signal_count"] == 2
+        # The first 46-share request is capped at 45; the next request has no remaining allocation.
+        fills = [event for event in snapshot["paper_state"]["recent_order_events"] if event["event_type"] == "paper_fill_simulated"]
+        assert len(fills) == 1, snapshot["paper_state"]["recent_order_events"]
+        assert fills[0]["quantity"] == 45
+        book_store = MemberVirtualBooks(tmp_path / "books.json")
+        assert len(book_store.books) == 1
+        [key] = book_store.books
+        [book] = book_store.books.values()
+        member_id = next(iter(pending[0]["decision_out"]["metadata"]["portfolio_member_views"]))
+        assert json.loads(key) == [new["binding_id"], "sha256:new-envelope", member_id, pending[0]["symbol"]]
+        assert [r["event_time"][:10] for r in book["observations"]] == ["2026-12-01", "2026-12-02"]
+        assert book["admitted_at"] == "2026-11-18T07:00:00Z"
+        assert len(book_store.snapshot(binding_id=new["binding_id"], envelope_checksum="sha256:new-envelope")) == 1
+        # Read-only hosted probe consumes real runtime output and cannot count a duplicate as proof.
+        from services.execution.lean_runtime.paper_signal_producer import retirement_acceptance_report
+        def report(runtime):
+            return retirement_acceptance_report([new, old], lambda bid: stores[bid], lambda _: runtime,
+                now=datetime.fromisoformat(now.replace("Z", "+00:00")),
+                since=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        result = report(snapshot)
+        assert result["exit_code"] == 0, (result, fills[0]["metadata"])
+        corrupt = json.loads(json.dumps(snapshot))
+        corrupt["paper_state"]["recent_order_events"].append(fills[0])
+        assert report(corrupt)["exit_code"] == 1
+        corrupt["paper_state"]["recent_order_events"] = []
+        assert report(corrupt)["exit_code"] == 77
+        # The BFF's actual read port returns this one owner book for the persona.
+        from types import SimpleNamespace
+        from services.control_plane.bff.ports.persona_pool import PersonaPoolViewsPort
+        pool_view = {"persona_id": new["persona_id"], "tenant_id": "tenant-dev", "pool_version": 3,
+                     "digest": "recorded-test-pool", "members": [{"artifact_ref": member_id,
+                     "checksum": book["checksum"], "stage": "active", "risk_weight": 1., "baseline_ref": None}]}
+        summary = book_store.snapshot()[0]
+        packet = {"packet_id": "cycle-r2", "tenant_id": "tenant-dev", "persona_ids": [new["persona_id"]],
+                  "environment": "paper", "persona_cycle": {"observe_bundle": {
+                  "tenant_id": "tenant-dev", "persona_id": new["persona_id"], "pool": pool_view,
+                  "books": {member_id: summary}}}}
+        read_store = SimpleNamespace(ooda_management=SimpleNamespace(ooda=SimpleNamespace(
+            get_surface_status=lambda: {"status": "ok"}, list_ooda_packets=lambda: [packet])))
+        port = PersonaPoolViewsPort(read_store=read_store, authorization=None)
+        port._get = lambda owner, path, tenant: {"versions": [pool_view]} if path.endswith("/versions") else pool_view
+        bff, _ = port.read(new["persona_id"], "tenant-dev", snapshot_at=now)
+        assert len(bff["memberVirtualBooks"]) == 1
+        assert bff["memberVirtualBooks"][0]["book"] == summary
+        destination.enqueue(signals[0])  # transport replay uses the original signal-id fence
+        repeated = service.drain_once()
+        assert repeated["paper_state"]["processed_signal_count"] == 2
+        assert len(MemberVirtualBooks(tmp_path / "books.json").books) == 1
+        assert len(MemberVirtualBooks(tmp_path / "books.json").books[key]["observations"]) == 2
+    finally:
+        fixture.doCleanups()
