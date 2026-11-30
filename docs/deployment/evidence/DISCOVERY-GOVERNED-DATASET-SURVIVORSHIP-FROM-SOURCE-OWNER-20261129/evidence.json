@@ -1,0 +1,166 @@
+{
+  "task_id": "DISCOVERY-GOVERNED-DATASET-SURVIVORSHIP-FROM-SOURCE-OWNER-20261129",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC2",
+  "status": "source_candidate_budget_and_hosted_acceptance_held",
+  "source_base": "dd23f0f4977982ff705743ffba0b6fd9f519b61e",
+  "scope": "Research consumer of the public source-owned exact-session daily_bars attestation; same adapter for template searches and card rules. No source policy, data, deployment or memory-limit change.",
+  "contract": {
+    "public_import": "from services.source_ingestion.survivorship_attestation import attest_daily_bars_window",
+    "call": "attest_daily_bars_window(root, candidate_pool_market.trading_sessions)",
+    "window_validation": "The complete sorted list of sessions actually retained in screen bars is passed. The returned first/last/session count must equal its summary. The owner binds the complete list into evidence_digest; the public API does not return that list. Consumer memo additionally keys every requested session, never just endpoints/count.",
+    "flags": "Only literal owner True with matching window and a nonempty evidence_digest becomes True. Mismatch/error/timeout fail closed.",
+    "memo": "One process-local normalized bool pair, keyed by (tuple(exact_sessions), evidence_digest). Always call the owner first so its evidence invalidation runs; never bypass it with a dataset id. False current values cannot reuse earlier true values even with the same digest.",
+    "reasons": "Full owner reasons/gaps retained in market.survivorship_attestation, including owner failures without a digest. Search refusal appends delisted/suspended reasons and gaps: each serialized section <=400 characters, entire reason <=2048 characters.",
+    "measurement": "Each existing search receipt now carries flags, owner window, requested sessions SHA256, owner digest, read elapsed/deadline and cgroup memory.peak. A receipt is replaced on each run, not appended as a new history. Existing supplied candidate_pool_market payloads retain their previous behavior.",
+    "timeout_seconds": 90,
+    "timeout_status": "PROVISIONAL; not accepted. >2x the source owner candidate cold measurement of 42.5833946900093 seconds. Source evidence contains no deployed p95. New combined sample below is 64.39896955998847 seconds; one sample is not p95. Owner/coordinator must supply deployed p95 before this acceptance item can pass.",
+    "timeout_lifetime": "One daemon read thread at most per process, guarded by a semaphore. A timeout discards the result and refuses later reads while the prior synchronous call remains in flight. Python cannot safely kill that call; process exit clears it. No timeout retry loop or accumulating executor queue."
+  },
+  "runtime_budget": {
+    "cadence": "One in-process owner read per newly built screened market in a demand search run or whole-market card-rule gate resolution, before the template loop; follows existing weekday cycles and gate attempts.",
+    "persistent_writers_added": 0,
+    "jobs_added": 0,
+    "files_tables_queues_added": 0,
+    "persistent_growth_bytes_per_day": 0,
+    "existing_receipt_metadata": "One fixed set of scalar diagnostics per existing search receipt, replaced each run; <1 KiB extra for the normal owner contract. Refusal remains capped at 2048 characters. Existing demand/run stores and their retention/cleanup remain authoritative; no new writer or history.",
+    "consumer_memo_cap": "One bool pair + exact-window key (owner maximum 800 sessions and 64-character SHA256); <64 KiB of key/scalar Python objects. Cleared on a new key or invalid evidence; process exit releases it.",
+    "owner_memo_cap": "Existing source owner cache: at most 8 entries / 8 MiB, oldest-entry eviction and process-exit cleanup; unchanged.",
+    "task_budget_bytes": 268435456,
+    "observed_live_service_limits_bytes": {
+      "research-orchestrator-svc": 1073741824,
+      "alpha-replication-worker": 805306368
+    },
+    "budget_verdict": "HELD. Isolated read exited 0, but process RSS peak was 264.4140625 MiB and cgroup memory.peak reached the entire 256 MiB cap. RSS and cgroup accounting differ (including shared pages/reclaim); this is not an OOM claim or proof of safe headroom. Stop per task brief; do not raise any limit. Coordinator must resolve the stale stated budget versus live limits and arrange a justified combined-memory acceptance measurement."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped import distribution provisioned and foreign-CWD imports verified."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/research/alpha_replication/test_card_production_wiring.py",
+      "exit_code": 0,
+      "result": "95 passed, 339 existing deprecation warnings in 102.13 seconds."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    }
+  ],
+  "candidate_hosted_data_measurement": {
+    "status": "observed_only_not_deployed_or_accepted",
+    "host": {
+      "vm": "pantheon-dev-deploy",
+      "project": "pantheon-dev-20260902",
+      "zone": "asia-east1-b"
+    },
+    "image_id": "sha256:a72a39e984cb167c6a8087ddb6d6f19c38223ee4bea91fda7e5be0553a9e0574",
+    "method": "Fresh isolated container of the running research image, with only candidate template_demand_search loaded from stdin through importlib. Source owner, governed dataset resolver and real daily_bars data are from the deployed image/volume. No gate attempt or demand was created. The candidate overlay predates the final scalar-memo/session-digest adjustment; its exact source SHA256 is recorded below. This is not a deployed final-head measurement.",
+    "constraints": {
+      "network": "none",
+      "root_filesystem": "read-only",
+      "cpus": 1,
+      "memory_bytes": 268435456,
+      "memory_swap_bytes": 268435456,
+      "data_mount": "pantheon_source-ingest-data:/data/source-ingest:ro",
+      "bytecode_writes": false,
+      "cleanup": "docker run --rm; subsequent docker ps -a name-filter returned no container"
+    },
+    "candidate_consumer_sha256": "d1e2fd3c73027cea8845c6b97a6926c6e5d7b3941df6b422c01593cc23f7a9dc",
+    "probe_loader_sha256": "b5f2b3d5afd494f7e85723f9cc338b5a7de5c632f3bad0f22716346f8f3fbff3",
+    "exit_code": 0,
+    "terminal_output": [
+      {
+        "stage": "imports_loaded",
+        "peak_rss_mib": 48.92578125,
+        "memory_peak_bytes": 46108672
+      },
+      {
+        "stage": "dataset_loaded",
+        "peak_rss_mib": 228.66015625,
+        "memory_peak_bytes": 268435456,
+        "seconds": 28.22940936102532,
+        "records": 21683,
+        "dataset_id": "gmd-2026-11-30-b2456c1c9fc568b473579cd4d509609f0dc2d9ff"
+      },
+      {
+        "stage": "consumer_read_completed",
+        "peak_rss_mib": 264.4140625,
+        "memory_peak_bytes": 268435456,
+        "flags": {
+          "includes_delisted": false,
+          "includes_suspended": false
+        },
+        "read": {
+          "elapsed_seconds": 64.39896955998847,
+          "timeout_seconds": 90.0,
+          "cgroup_memory_peak_bytes": 268435456
+        },
+        "window": {
+          "first": "2024-11-28",
+          "last": "2026-11-30",
+          "sessions": 486
+        },
+        "evidence_digest": "c304e89c0440015f183ea5cc14575a35d05af781562b1fd76bc70f80bff2a0a6",
+        "reasons": {
+          "delisted": [
+            "71 session(s) lack an all-market capture for a venue",
+            "6 weekday(s) inside the window have no stored session (2025-01-23..): cannot be accounted for without the official TWSE/TPEx holiday schedule (https://www.twse.com.tw/zh/holidaySchedule/holidaySchedule) to account for weekdays without a session"
+          ],
+          "suspended": [
+            "477 session(s) lack a suspension capture for a venue",
+            "suspension evidence is only attested for a window without price-capture gaps"
+          ]
+        },
+        "gap_counts": {
+          "delisted": 77,
+          "suspended": 477
+        }
+      }
+    ],
+    "terminal_shell_output": "container_python_exit=0 memory.peak=268435456",
+    "control_read_race": "A concurrent docker exec to collect memory.events lost the race with normal container removal (exit 1, not running); memory.events was not collected. Do not infer OOM counters from this attempt."
+  },
+  "hosted_acceptance": {
+    "status": "blocked",
+    "deployed_candidate": false,
+    "real_gate_attempt_observed": false,
+    "acceptance": "First actual template search or card-rule gate result on a window the source owner attests, after exact reviewed source is deployed; include flags, owner reasons/gaps, exact screened sessions, measured call latency and combined memory.peak.",
+    "observed_false_flags": "Expected data state, not acceptance: 71 missing venue captures plus 6 weekdays; 477 suspension gaps. No fixture run or diagnostic-only read counts as a real gate attempt.",
+    "remaining": [
+      "Resolve combined-memory budget hold without increasing limits in this task.",
+      "Obtain deployed owner cold p95 and set a justified timeout; 90s remains provisional.",
+      "Assigned different-family Claude2 exact-head review and supervisor merge.",
+      "Deploy exact reviewed head and observe a real gate result; missing source evidence must be repaired by its existing owners."
+    ]
+  },
+  "residual_findings": [
+    {
+      "class": "RC2",
+      "owner": "2dc972b7",
+      "finding": "Brief says 256 MiB worker budget; running research/card services are already configured for 1 GiB/768 MiB respectively. Candidate combined RSS exceeds 256 MiB and cgroup peak saturates that isolated cap. No limit changed; budget disposition remains external."
+    },
+    {
+      "class": "RC2",
+      "owner": "cb4f6795",
+      "task": "SOURCE-SURVIVORSHIP-ATTESTATION-WINDOW-READ-20261129",
+      "finding": "Dependency is canonically satisfied, but its committed evidence has no deployed-image p95. Need external measurement, not reopening or blocking on the completed dependency."
+    },
+    {
+      "class": "RC2",
+      "owner": "cb4f6795",
+      "task": "SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129",
+      "finding": "Actual screened 486-session window 2024-11-28..2026-11-30 remains false with 71 venue-capture gaps and six unaccounted weekdays; source repair and recollection remain with their existing owners."
+    },
+    {
+      "class": "RC2",
+      "owner": "cb4f6795",
+      "task": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
+      "finding": "Actual screened window has 477 suspension evidence gaps. Consumer never invents missing lineage/status/calendar evidence."
+    }
+  ]
+}
