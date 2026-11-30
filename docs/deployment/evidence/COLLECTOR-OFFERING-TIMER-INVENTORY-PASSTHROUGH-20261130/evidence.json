@@ -22,8 +22,8 @@
       "result": "331 passed, 6 skipped"
     },
     {
-      "command": "CI repair: Test sweep shard 9 test_taifex_vix_is_incremental_and_idempotent (commit d6524a645)",
-      "result": "Pre-existing on dev, unrelated to this diff: TaifexVixSpider derives 'current month' from Taipei wall clock, so after 2026-11-30T16:00Z the 202611 fixture month counted as finished. Test-only fix pins started_at/finished_at inside the fixture month; no spider/product change. Re-run after dev merge: cd deploy/collector && pytest -q tests -> 331 passed, 6 skipped."
+      "command": "CI return: Test sweep shard 9 test_taifex_vix_is_incremental_and_idempotent",
+      "result": "Pre-existing on dev ee2459581, unrelated to this diff (Taipei wall-clock month rollover at 2026-11-30T16:00Z vs fixed 202611 fixture). A local clock pin (d6524a645) was reverted because deploy/collector/tests/test_spiders_and_pollers.py is outside this task's artifact contract; the owning repair is COLLECTOR-CI-FIXTURE-DETERMINISM-20261130 / PR #8125. After #8125 merges: refresh this branch from dev, rerun CI, re-handoff exact head."
     }
   ],
   "scope_guard": {

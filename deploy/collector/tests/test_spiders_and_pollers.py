@@ -1111,14 +1111,11 @@ def test_taifex_vix_archives_raw_files_and_parsed_rows(tmp_path, fixtures_dir, t
 
 
 def test_taifex_vix_is_incremental_and_idempotent(tmp_path, fixtures_dir, test_hasher):
-    # Pin the clock inside the fixtures' month: "current month" is Taipei wall-clock derived, so an
-    # unpinned run after 2026-11-30T16:00Z (Dec 1 in Taipei) would treat 202611 as a finished month.
-    at = '2026-11-14T08:00:00Z'
     runner = _vix_runner(tmp_path, test_hasher, _vix_transport(fixtures_dir))
-    first = runner.run_source('collector-tw-taifex-vix', run_id='vix1', started_at=at, finished_at=at)
+    first = runner.run_source('collector-tw-taifex-vix', run_id='vix1')
     second_transport = _vix_transport(fixtures_dir)
     runner2 = _vix_runner(tmp_path, test_hasher, second_transport)
-    second = runner2.run_source('collector-tw-taifex-vix', run_id='vix2', started_at=at, finished_at=at)
+    second = runner2.run_source('collector-tw-taifex-vix', run_id='vix2')
     ids1 = {json.loads(l)['id'] for l in first.bundle.items_path.read_text().splitlines()}
     ids2 = {json.loads(l)['id'] for l in second.bundle.items_path.read_text().splitlines()}
     # Only the still-growing current-month daily file is fetched again, with an unchanged content-derived id.
