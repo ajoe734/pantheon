@@ -135,17 +135,33 @@ def test_changed_or_removed_date_is_read_again(authority):
         (json.dumps({"schema_version": "other"}).encode(), "corrupt:schema_version"),
         (json.dumps({"schema_version": _SCHEMA, "root": "/elsewhere",
                      "symbols": [], "dates": {}}).encode(), "corrupt:root"),
-        ("bad-index", "corrupt:IndexError"),
+        (("symbols", [10_000]), "corrupt:symbols"),
+        (("symbols", [-1]), "corrupt:symbols"),
+        (("symbols", [0.5]), "corrupt:symbols"),
+        (("symbols", [True]), "corrupt:symbols"),
+        (("symbols", [float("inf")]), "corrupt:symbols"),
+        (("symbols", "0"), "corrupt:symbols"),
+        (("files", [["ingest-x.jsonl", -1, 0, 0]]), "corrupt:files"),
+        (("files", [["ingest-x.jsonl", 1, 0.5, 0]]), "corrupt:files"),
+        (("files", [["ingest-x.jsonl", 1, float("inf"), 0]]), "corrupt:files"),
+        (("files", [[7, 1, 0, 0]]), "corrupt:files"),
+        (("entry", []), "corrupt:dates"),
     ],
 )
 def test_corrupt_or_missing_summary_falls_back_to_full_read_and_logs_why(authority, capsys, content, reason):
     root, summary_path, cold_start = authority
     _build(root, 3)
-    if content == "bad-index":
+    if isinstance(content, tuple):
+        # Corrupt the first date's entry of a valid summary; negative/fractional/bool/infinite indices used to be
+        # coerced through int() and silently drop that date's tickers (or raise OverflowError past the fallback).
+        field, value = content
         cold_start()
         doc = json.loads(summary_path.read_text())
-        doc["dates"]["date=2026-10-01"]["symbols"] = [10_000]
-        content = json.dumps(doc).encode()
+        if field == "entry":
+            doc["dates"]["date=2026-10-01"] = value
+        else:
+            doc["dates"]["date=2026-10-01"][field] = value
+        content = json.dumps(doc).encode()  # allow_nan: float("inf") is written as Infinity
     if content is None:
         summary_path.unlink(missing_ok=True)
     else:
@@ -161,6 +177,32 @@ def test_corrupt_or_missing_summary_falls_back_to_full_read_and_logs_why(authori
     # The full read rewrote a valid summary, so the next cold start reads nothing.
     _, stats = cold_start()
     assert stats["summary"] == "loaded" and stats["files_read"] == 0
+
+
+def test_corrupt_summary_keeps_controller_warm_up_and_readiness(tmp_path, monkeypatch, capsys):
+    data = tmp_path / "data"
+    _build(data / "market_data_store", 2)
+    summary_path = data / "instrument_authority_summary.json"
+    summary_path.write_text(
+        json.dumps({"schema_version": _SCHEMA, "root": str(data / "market_data_store"), "symbols": ["1001.TW"],
+                    "dates": {"date=2026-10-01": {"files": [], "symbols": [float("inf")]}}})
+    )
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(data))
+    monkeypatch.delenv("PANTHEON_DAILY_PRICE_READER", raising=False)
+    monkeypatch.delenv("SOURCE_INGEST_INSTRUMENT_AUTHORITY_SUMMARY_PATH", raising=False)
+    _new_process()
+    capsys.readouterr()
+    runtime = rt.SourceIngestionRuntime(data_dir=data)
+    try:
+        assert runtime.controller_readback_ready is True and runtime.controller_readback_warm_error is None
+        lines = [json.loads(x) for x in capsys.readouterr().err.splitlines() if x.startswith("{")]
+        authority_line = next(e for e in lines if e.get("stage") == "warm_instrument_authority")
+        assert authority_line["summary"] == "corrupt:symbols"
+        assert authority_line["files_read"] == 2 * FILES_PER_DATE
+    finally:
+        _register(runtime.MARKET_DATA_STORAGE_ROOT, None)
+        runtime.snapshot_universe.stop_background_sweeps()
+        _new_process()
 
 
 def test_unwritable_summary_keeps_the_answer(authority, tmp_path):

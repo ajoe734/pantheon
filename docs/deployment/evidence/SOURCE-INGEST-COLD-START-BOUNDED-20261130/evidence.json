@@ -14,9 +14,21 @@
     "hosted_access": "No read path from the worker VM to the hosted data: the worker VM (external IP 107.167.182.253) is not DEV_DEPLOY_SSH_HOST (35.194.154.62), it holds no deploy key, and the Root deploy log of 46425958296 carries no source-ingest container output. Hosted measurement therefore comes from (a) the read-only daily storage report (dev-storage-budget runs 46141223038, 46259586890, 46430419917), (b) earlier hosted evidence (SOURCE-INGEST-SCHEDULER-STARTUP-CONTROLLER-TIMEOUT-20261128, BFF-EVIDENCE-DETAIL-AND-PAGING-20261125), (c) local measurements at hosted shape below, and (d) the per-stage lines this change writes on every start (acceptance 2), which the next Root records on hosted. No hosted service was restarted or recreated.",
     "hosted_growth_inputs": {
       "source_ingest.source_evidence": [
-        {"collected_at": "2026-11-28T11:54:02Z", "rows": 153645, "bytes": 533962752},
-        {"collected_at": "2026-11-29T11:57:36Z", "rows": 156536, "bytes": 552263680},
-        {"collected_at": "2026-11-30T13:55:15Z", "rows": 158971, "bytes": 569270272}
+        {
+          "collected_at": "2026-11-28T11:54:02Z",
+          "rows": 153645,
+          "bytes": 533962752
+        },
+        {
+          "collected_at": "2026-11-29T11:57:36Z",
+          "rows": 156536,
+          "bytes": 552263680
+        },
+        {
+          "collected_at": "2026-11-30T13:55:15Z",
+          "rows": 158971,
+          "bytes": 569270272
+        }
       ],
       "source_evidence_2026_11_25": "128,135 rows (evidence_item 43,409, knowledge_object 43,409, source_record 36,619, evidence_bundle 8,162), from BFF-EVIDENCE-DETAIL-AND-PAGING-20261125 evidence",
       "source_evidence_growth_per_day": "about 6,000 rows a day from 2026-11-25 to 2026-11-30 (128,135 -> 158,971)",
@@ -60,7 +72,8 @@
   "acceptance_3_repair": {
     "change": "services/source_ingestion/runtime.py: _InstrumentAuthoritySummary persists, per normalized/tw_price_daily date directory the run-file scan reads, the run-file signatures (name, inode, mtime_ns, size) and the canonical symbols (indices into one symbol table); _single_root_instrument_authority reuses an entry only when the directory's files are exactly the recorded ones and reads every other directory as before; the result is the same union a full read gives (tests compare against a full read after add, change and removal).",
     "unchanged": "daily_bars authority path (PANTHEON_DAILY_PRICE_READER=daily_bars), manifest coverage logic, /readyz payload and gating, readback answers, warm-up order; the warm-up still runs inside SourceIngestionRuntime construction, before the app exists, so /readyz cannot answer 200 before it completes (SOURCE-INGEST-SCHEDULER-STARTUP-CONTROLLER-TIMEOUT-20261128 stays satisfied)",
-    "config": "SOURCE_INGEST_INSTRUMENT_AUTHORITY_SUMMARY_PATH (default <SOURCE_INGEST_DATA_DIR>/instrument_authority_summary.json; off|0|false|no disables)"
+    "config": "SOURCE_INGEST_INSTRUMENT_AUTHORITY_SUMMARY_PATH (default <SOURCE_INGEST_DATA_DIR>/instrument_authority_summary.json; off|0|false|no disables)",
+    "scope_of_bound": "Bounded by this change: the run-file instrument authority stage only. NOT bounded: the Postgres evidence replay (8.96 s -> 17.19 s at doubled rows, linear); this change does not claim the whole cold start is bounded. Disposition requested from domain owner cb4f6795: either accept A3 scoped to the authority stage with the replay as a registered residual, or repair the replay in this class (changes pg_store.py write-time dedupe, outside this task's scoped artifacts)."
   },
   "acceptance_4_target": {
     "target": "container start to first /livez answer at most 90 s at the 2026-11-30 volume",
@@ -71,16 +84,18 @@
   },
   "acceptance_5_tests": {
     "file": "services/source_ingestion/tests/test_cold_start_stage_bounds.py",
-    "branch": "9 passed",
+    "branch": "20 passed",
     "origin_dev_4d06dac2e": "9 failed (same test file run against the origin/dev tree: test_doubled_store_does_not_double_cold_start_reads asserts {8: 2, 16: 2} and dev gives {8: 18, 16: 36}; the fallback tests find no summary status and no fallback line; the readiness test finds no stage lines)",
     "cases": [
       "test_doubled_store_does_not_double_cold_start_reads: run files read by a cold start after one more date lands, at 8 and at 16 stored dates: 2 and 2 (dev 18 and 36); answer equals a full read",
       "test_changed_or_removed_date_is_read_again: only the changed date is re-read; symbols of a removed date disappear as in a full read",
-      "test_corrupt_or_missing_summary_falls_back_to_full_read_and_logs_why: missing, invalid JSON, foreign schema, foreign root, out-of-range index -> full read, source_ingest_summary_fallback line with the reason, summary rewritten, next start reads nothing",
+      "test_corrupt_or_missing_summary_falls_back_to_full_read_and_logs_why: missing, invalid JSON, foreign schema, foreign root, and for the first date's entry: out-of-range, negative (-1), fractional (0.5), bool (true), infinite (Infinity) or non-list symbol indices, negative/fractional/infinite/non-string run-file signature fields, and a non-object entry -> full read (answer equals a full read), source_ingest_summary_fallback line with the reason, summary rewritten, next start reads nothing",
+      "test_corrupt_summary_keeps_controller_warm_up_and_readiness: a summary whose index is Infinity (previously an uncaught OverflowError in the controller warm-up) gives summary=corrupt:symbols, a full read of every run file, controller_readback_ready True and no warm error",
       "test_unwritable_summary_keeps_the_answer: a read-only location keeps the full-read answer and reports summary_write_error",
       "test_warm_up_raises_readiness_only_after_it_completes_and_logs_each_stage: during the warm-up controller_readback_ready is False and readiness reason is controller_readback_warming; after construction it is True; every stage line is written and the runtime total line follows warm_controller_readback; /livez answers 200"
     ],
-    "regression": "779 passed, 4 skipped (the Postgres-DSN tests) across the 22 source-ingest test files that touch the runtime or instrument authority, plus services/source_ingestion/tests/test_controller_worker.py 222 passed and test_ready_covers_snapshot_lookup.py 5 passed; scripts/check_storage_manifest.py passed; python3 -m unittest scripts.test_check_storage_manifest OK"
+    "regression": "779 passed, 4 skipped (the Postgres-DSN tests) across the 22 source-ingest test files that touch the runtime or instrument authority, plus services/source_ingestion/tests/test_controller_worker.py 222 passed and test_ready_covers_snapshot_lookup.py 5 passed; scripts/check_storage_manifest.py passed; python3 -m unittest scripts.test_check_storage_manifest OK",
+    "review_fix_P2": "Codex review of a323d24a5: the summary load coerced indices with int(i), so -1 and 0.5 loaded as valid (files_read=0, tickers lost) and Infinity raised OverflowError past the fallback. Load now requires strict non-bool non-negative ints, indices < len(symbols), 4-element [str, int, int, int] signatures and object entries; any violation is corrupt:<field> and a logged full read; OverflowError/RecursionError are also caught. The 12 new parametrized/readiness cases fail against a323d24a5 runtime.py (12 failed, 8 passed) and pass on this head."
   },
   "acceptance_6_hosted_proof": "pending: after deploy, quote the next Root docker_compose_up source-ingest Started -> Healthy seconds and the source_ingest_startup_stage / source_ingest_startup_total lines from docker logs (first start after deploy expected to show warm_instrument_authority summary=missing with a full read, the following start summary=loaded)",
   "acceptance_7_register": "docs/operations/problem-register.md: class row 'source-ingest cold start (container start to /livez healthy) is slow and growing' (as opened by f4c32790 in #8099, which is open and conflicting) carries this instance, the measured cause and the residual; whichever of #8099 and this PR merges second keeps one copy of the row",
@@ -89,5 +104,14 @@
     "hosted per-stage numbers for every other stage come from the stage lines of the next Root",
     "first start after deploy pays one full authority read before the summary exists"
   ],
-  "local_measurement_hygiene": "throwaway container sicold-pg-20261130 (postgres:16-alpine, tmpfs data, 127.0.0.1 only) and synthetic stores under /tmp/sicold; no hosted data copied, no hosted service touched"
+  "local_measurement_hygiene": "throwaway container sicold-pg-20261130 (postgres:16-alpine, tmpfs data, 127.0.0.1 only) and synthetic stores under /tmp/sicold; no hosted data copied, no hosted service touched",
+  "acceptance_status": {
+    "A1": "not met: requires a hosted read-only per-stage measurement on the deployed image; the worker VM has no read path to the hosted data (see acceptance_1_measurement.hosted_access). Needs an operator/deploy-key holder to run it or grant read-only access.",
+    "A2": "met (stage lines + totals, test-covered)",
+    "A3": "partially met: authority stage bounded; evidence replay still linear, awaiting cb4f6795 scoped disposition",
+    "A4": "estimate only, not accepted until hosted measurement",
+    "A5": "met (tests fail on origin/dev and on a323d24a5 for the review cases, pass on this head)",
+    "A6": "pending after deploy; not reported accepted",
+    "A7": "met (problem-register class row instance)"
+  }
 }

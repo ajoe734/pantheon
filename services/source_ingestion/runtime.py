@@ -470,6 +470,10 @@ def register_instrument_authority_summary(root: str | Path, path: str | Path | N
             _INSTRUMENT_AUTHORITY_SUMMARY_PATHS[key] = Path(path)
 
 
+def _is_nonneg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 class _InstrumentAuthoritySummary:
     """Bounded persisted summary of the run-file instrument authority scan (SOURCE-INGEST-COLD-START-BOUNDED-20261130).
 
@@ -512,15 +516,31 @@ class _InstrumentAuthoritySummary:
             symbols = doc["symbols"]
             if not isinstance(symbols, list) or not all(isinstance(x, str) and "." in x for x in symbols):
                 raise ValueError("symbols")
+            raw_dates = doc["dates"]
+            if not isinstance(raw_dates, dict):
+                raise ValueError("dates")
             dates: dict[str, tuple[tuple[tuple[str, int, int, int], ...], frozenset[str]]] = {}
-            for name, entry in dict(doc["dates"]).items():
-                files = tuple(
-                    (str(f[0]), int(f[1]), int(f[2]), int(f[3])) for f in entry["files"] if len(f) == 4
-                )
-                if len(files) != len(entry["files"]):
+            for name, entry in raw_dates.items():
+                if not isinstance(entry, dict):
+                    raise ValueError("dates")
+                raw_files, raw_indices = entry["files"], entry["symbols"]
+                if not isinstance(raw_files, list) or not all(
+                    isinstance(f, list)
+                    and len(f) == 4
+                    and isinstance(f[0], str)
+                    and all(_is_nonneg_int(v) for v in f[1:])
+                    for f in raw_files
+                ):
                     raise ValueError("files")
-                dates[str(name)] = (files, frozenset(symbols[int(i)] for i in entry["symbols"]))
-        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                # Strict indices: bool, float (0.5, inf), negative or out-of-range entries would silently map to
+                # a wrong symbol (or raise outside this handler), so any of them makes the whole summary corrupt.
+                if not isinstance(raw_indices, list) or not all(
+                    _is_nonneg_int(i) and i < len(symbols) for i in raw_indices
+                ):
+                    raise ValueError("symbols")
+                files = tuple((f[0], f[1], f[2], f[3]) for f in raw_files)
+                dates[name] = (files, frozenset(symbols[i] for i in raw_indices))
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else type(exc).__name__
             summary._fallback(f"corrupt:{reason}")
             return summary
