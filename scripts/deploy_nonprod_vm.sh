@@ -3301,7 +3301,8 @@ PY
   local runtime_rc=$?
   (( runtime_rc == 0 )) || return "${runtime_rc}"
   if [[ "${action}" == "restore" ]]; then
-    wait_for_source_ingest_restore_readiness
+    # "defer_ready": the caller starts the recorded steady scheduler first, then waits itself.
+    [[ "${arg}" == "defer_ready" ]] || wait_for_source_ingest_restore_readiness
   elif [[ "${action}" == "bounded" ]]; then
     curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5
   fi
@@ -4614,12 +4615,19 @@ bounded_runtime_restore_from_state() {
     restore_rc=1; parts+=("recorded_image_missing")
   else
     SOURCE_INGEST_RESTORE_CONTROLLER_MODE="${BR_CONTROLLER_MODE:-reconcile_only}" \
-      manage_source_ingest_refresh_runtime "${dir}/pre_env.json" restore "${BR_IMAGE_ID}" || readiness_rc=$?
-    # Only readiness exhaustion may be reconsidered after starting the steady containers.
-    if (( readiness_rc != 0 && readiness_rc != 75 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
+      manage_source_ingest_refresh_runtime "${dir}/pre_env.json" restore "${BR_IMAGE_ID}" defer_ready || readiness_rc=$?
+    # Image/env/recreate failures are final; readiness is awaited only after the steady scheduler is up.
+    if (( readiness_rc != 0 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
   fi
   # shellcheck disable=SC2086
   if [[ -n "${BR_STEADY_IDS}" ]]; then docker start ${BR_STEADY_IDS} >/dev/null 2>&1 || { restore_rc=1; parts+=("steady_container_start"); }; fi
+  # The steady scheduler is running now, so the API can become ready: wait for it (process liveness is not readiness).
+  # Only after every prerequisite (image, env recreate, steady start) succeeded; otherwise the known failure stands.
+  if (( restore_rc == 0 && readiness_rc == 0 )); then
+    wait_for_source_ingest_restore_readiness || readiness_rc=$?
+    # Deadline exit 75 gets one recheck below; any other nonzero wait exit fails closed with the record kept.
+    if (( readiness_rc != 0 && readiness_rc != 75 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
+  fi
   remove_source_ingest_compose_leftovers
   verify_source_ingest_container_counts || { restore_rc=1; parts+=("container_counts"); LAST_REMOTE_DEPLOY_ERROR="source_ingest_container_count"; }
   if [[ "${BR_CONTROLLER_MODE}" == "collector_steady_pull" ]]; then
@@ -4635,8 +4643,8 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' 2>/dev/null || 
   if (( readiness_rc == 75 )); then
     cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
     reason="source_ingest_readiness_timeout"
-    if [[ -n "${cid}" && "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "${cid}" 2>/dev/null)" == starting ]]; then
-      info "restore readiness deadline ended during startup; rechecking steady posture once"
+    if [[ -n "${cid}" ]]; then
+      info "restore readiness deadline ended; rechecking steady posture and API readiness once"
       steady_posture_problem
       # A healthy Docker liveness check alone does not establish application readiness.
       if [[ -z "${reason}" ]] && ! curl -fsS --max-time 5 --connect-timeout 5 "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
