@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,7 @@ from consult_agent_provisioning import (
 
 from assistant_openclaw_provider import (
     AssistantOpenClawProvider,
+    DEFAULT_TIMEOUT_SECONDS,
     OpenClawProviderError,
     STRUCTURED_AGENT_ID,
     derive_session_user,
@@ -1206,6 +1208,62 @@ def _persona_response(
     return {"status": "completed", "contribution": contribution.to_dict()}
 
 
+def _invoke_persona_contribution(
+    provider: _Provider,
+    prompt: str,
+    payload: ConsultationContributionRequest,
+    persona_id: str,
+    *,
+    agent_id: str,
+    session_id: str,
+    operator_id: str,
+) -> dict[str, Any]:
+    # Share the provider's existing timeout across both answers. The executor
+    # continues renewing the same fenced meeting lease around this HTTP call.
+    deadline = time.monotonic() + float(getattr(provider, "_timeout", DEFAULT_TIMEOUT_SECONDS))
+    invocation = {
+        "agent_id": agent_id,
+        "mode": "user",
+        "session_id": session_id,
+        "operator_id": operator_id,
+        "trace_id": str(payload.request.get("trace_id") or "") or None,
+    }
+    result = provider.invoke(prompt, **invocation)
+    parse_error = None
+    try:
+        response = _persona_response(result, payload, persona_id, agent_id)
+    except ContributionProviderError as exc:
+        # Only the strict JSON parser's failure may cause another model call.
+        # Identity, tool, status, attribution and schema errors remain terminal.
+        cause = exc.__cause__
+        if not isinstance(cause, json.JSONDecodeError):
+            raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:  # Do not start a turn with less than one second.
+            raise
+        parse_error = cause
+        result = provider.invoke(
+            prompt
+            + "\nYour previous answer failed strict JSON parsing: JSONDecodeError: "
+            + f"{cause.msg} at character position {cause.pos}. "
+            + "Answer again with exactly one JSON object satisfying the same schema "
+            + "and attribution above, no prose and no code fence.",
+            timeout_seconds=remaining,
+            **invocation,
+        )
+        response = _persona_response(result, payload, persona_id, agent_id)
+    event_content = response["contribution"]["event_content"]
+    # This is adapter provenance, never a model-authored claim.
+    event_content.pop("answer_format_reask", None)
+    if parse_error is not None:
+        event_content["answer_format_reask"] = {
+            "count": 1,
+            "message": parse_error.msg,
+            "position": parse_error.pos,
+        }
+    return response
+
+
 def _qualified_response(
     result: Any,
     payload: ConsultationContributionRequest,
@@ -1512,16 +1570,14 @@ def create_app(
                         interpretation,
                     )
                 )
-                result = provider.invoke(
+                response = _invoke_persona_contribution(
+                    provider,
                     prompt_text,
+                    payload,
+                    persona_id,
                     agent_id=panel_agent_id,
-                    mode="user",
                     session_id=session_id + ":" + persona_id,
                     operator_id=expected_actor,
-                    trace_id=str(payload.request.get("trace_id") or "") or None,
-                )
-                response = _persona_response(
-                    result, payload, persona_id, panel_agent_id
                 )
                 response["contribution"]["event_content"]["committee_memory_status"] = memory_status
                 if interpretation is not None:
