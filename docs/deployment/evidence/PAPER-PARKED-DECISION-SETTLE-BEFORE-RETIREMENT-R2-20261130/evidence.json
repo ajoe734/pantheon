@@ -9,7 +9,7 @@
     "dependency_track": "functional"
   },
   "delivery": {
-    "source": "PR #8124 published; returned to owner after unrelated collector calendar-clock CI failure; fresh exact-head review required after upstream repair",
+    "source": "PR #8124 refreshed with dev 9a6ad75a5 and Collector repair #8125; scoped validation passed; fresh exact-head Claude review and required GitHub checks remain mandatory before supervisor integration",
     "hosted": "pending deployment and first natural publication after switch",
     "no_hosted_mutation_performed": true,
     "pr": "https://github.com/ajoe734/pantheon/pull/8124"
@@ -95,6 +95,50 @@
       "result": "1 passed, 154 deselected in 2.74s; final probe regression rejects duplicate fill/rejection and accepts real dedup noop"
     }
   ],
+  "refresh_validation": {
+    "reason": "CI_FIXTURE_SOURCE_AVAILABLE redispatch; preserve the existing PR, source scope and hosted AC9",
+    "imported_dev": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "source_merge_commit": "11f0509daae19d590e9a50989c5c2671ab29e924",
+    "provisioning": "python3 scripts/dev/provision_python_distribution.py: exit 0; checkout-scoped .venv-pantheon with supervisor-selected worker-test-python dependencies; foreign-cwd import ownership verified",
+    "validation": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --disable-warnings --maxfail=3",
+        "exit_code": 1,
+        "result": "350 passed, 2 fixture setup errors, 47 warnings, 59 subtests passed in 127.89s; pytest base directory disappeared under inherited worker TMPDIR. Not counted as passed."
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --basetemp=/tmp/paper-r2-validation.7jwXgK --disable-warnings --maxfail=3 --tb=short",
+        "exit_code": 1,
+        "result": "3 failed, 108 passed, 1 warning, 9 subtests passed in 20.69s; ordinary tempfile.TemporaryDirectory still used the disappearing inherited worker TMPDIR. Not counted as passed."
+      },
+      {
+        "command": "env TMPDIR=/tmp/paper-r2-isolated.aumR3U TMP=/tmp/paper-r2-isolated.aumR3U TEMP=/tmp/paper-r2-isolated.aumR3U timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --basetemp=/tmp/paper-r2-isolated.aumR3U/pytest --disable-warnings --maxfail=3 --tb=short",
+        "exit_code": 0,
+        "result": "352 passed, 47 warnings, 59 subtests passed in 106.95s; includes real-runtime R2 mixed release, sizing, dedup, ordered member marks and BFF readback. No test or product source changed for this rerun."
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent --tb=short",
+        "exit_code": 0,
+        "result": "1 passed, 85 deselected in 0.40s at the real December Taipei clock; no diagnostic clock plugin or assertion change"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed=true; 382 entries, 4 waivers, failures=[]"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 30 .venv-pantheon/bin/python3 -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+        "exit_code": 77,
+        "result": "skipped: missing_read_configuration; local CLI verification only, no hosted observation"
+      }
+    ],
+    "ci": "Publishing this evidence triggers required checks on the fresh PR head. Their actual terminal results must be read from GitHub; prior-head successes and expected pre-review canonical-gate failures are not fresh-head approval. No gate waiver or auto-merge is authorized.",
+    "hosted": "Original AC9 remains external_wait; exact deployment identity, first natural retirement and decision-by-decision runtime readback are still required."
+  },
   "runtime_budget": {
     "task": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
     "register_class": "RC2",
@@ -145,6 +189,7 @@
   "residual_findings": [
     {
       "class": "RC1 required-check calendar-clock class",
+      "disposition": "Source repair merged independently in Collector PR #8125, dev 9a6ad75a5. Imported without Collector edits in R2; actual-clock reproducer now passes. Historical failure below retained for audit; required CI must still run on the new R2 head.",
       "owner": "remediation mechanisms coordinator; market-data/source-storage domain cb4f6795",
       "finding": "PR #8124 Branch CI Gate run 46456356771 job 142002104088 (Test sweep shard 9) failed only deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent. The test expects the fixed 202611 fixture to remain the current Taipei month, but at 2026-11-30T16:00:00Z Taipei becomes December. TaifexVixSpider.collect correctly marks daily:202611 complete on the first pass, leaving zero second-pass items instead of the asserted one. Collector files are unchanged from origin/dev ee2459581. This is outside the R2 artifact contract; coordinator must attach it to the existing RC1 calendar-clock required-check class and route to the market-data owner. No collector behavior, assertion or CI gate changed here.",
       "ci": "https://github.com/ajoe734/pantheon/actions/runs/46456356771/job/142002104088",
@@ -165,6 +210,11 @@
         "after": {"clock": "2026-11-30T16:00:00Z", "exit_code": 1, "result": "1 failed, 85 deselected in 0.98s; ids2=set()"}
       },
       "required_next_action": "Existing coordinator routes deterministic collector clock coverage through its owning class. Once merged upstream, refresh this branch, validate, push and hand off a fresh exact head to Claude. Do not waive or blindly rerun the failed required check. Hosted AC9 remains external_wait."
+    },
+    {
+      "class": "RC3 worker temporary-directory lifecycle (routing proposed; root cause unconfirmed)",
+      "owner": "development-tooling / worker runtime coordinator",
+      "finding": "Two refreshed local batches lost directories beneath inherited TMPDIR=/tmp/pantheon-worker-temp/2228930-codex-20261130T174251Z-e6c93b4a during execution: pytest fixture setup first, then ordinary tempfile.TemporaryDirectory. The deleting actor was not captured. An independent mktemp root used for TMPDIR/TMP/TEMP and pytest --basetemp allowed all 352 tests to pass. No repository runtime or cleanup policy was modified. Coordinator must attach this residual to the existing worker-temp storage/lifetime owner before chain closeout; do not infer a product defect or treat the failed batches as passing evidence."
     },
     {
       "class": "RC3",
