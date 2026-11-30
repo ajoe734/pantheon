@@ -4,9 +4,9 @@
   "owner": "Codex2",
   "reviewer": "Claude",
   "register_class": "RC3 / WP3.4; trade-journey coordinator fb22ff9f",
-  "base_commit": "4d06dac2efd466970af8aed2fc22b638f519588d",
+  "base_commit": "2a4f0788613f0aecc45bc6ff1d2451cb7faf5fe6",
   "delivery": {
-    "source": "PR #8119 open; source-owned CI return diagnosed. Blocked on Human/Ops adding the canonical paper integration test to the artifact contract before applying the verified stub repair and resubmitting for fresh exact-head review.",
+    "source": "PR #8119 open; source-owned integration CI return repaired after Human/Ops extended the artifact contract and reopened the task. The recording store gains only resolve_identities returning explicit None bindings. Fresh exact-head Claude review, required CI and supervisor integration remain outstanding; prior approval does not cover this repair.",
     "hosted": "pending coordinator deployment and read-only check; no hosted acceptance claim"
   },
   "implementation": {
@@ -92,7 +92,8 @@
   },
   "changed_assertions": [
     "test_run_capacity_benchmark_projects_full_small_scale_corpus adds per-batch identity-query chunk bounds, zero extra physical connects, and identity_queries_per_500_event_batch == [1,1,1,1]; it prints key/query/connect counts. Existing checkpoint, event count, report, teardown and opt-in wall-clock/RSS assertions are unchanged.",
-    "No existing projector/store/idle-cost assertions were weakened or removed; _RecordingRelationalStore gains the batch lookup contract."
+    "No existing projector/store/idle-cost assertions were weakened or removed; _RecordingRelationalStore gains the batch lookup contract.",
+    "The canonical paper lifecycle integration recording store gains resolve_identities returning dict.fromkeys(keys). All integration test assertions and the production interface are unchanged."
   ],
   "runtime_budget": {
     "new_writers_tables_jobs_emitters_persisted_state": 0,
@@ -117,10 +118,33 @@
       "reproduction_command": "PYTHONPATH=deploy/collector:. /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent",
       "exit_status": 1,
       "result": "1 failed, 85 deselected in 0.49s; ids2 is empty. Shard 9 CI: 70 test files passed, this one failed.",
-      "disposition": "Trade-journey coordinator fb22ff9f must attach this instance to the owning collector/market-data register class or open that class before chain closure, and route a deterministic fixture-clock fix to that owner. No collector edits or CI bypass in this task."
+      "disposition": "Human/Ops recorded the CI job 141962376674 instance against the existing RC1 market-data CI class on COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113 in the 2026-11-30 artifact-contract/reopen instruction. That owner carries the deterministic fixture-clock repair. No collector edits or CI bypass in this task."
     }
   ],
-  "handoff": "Source repair pending Human/Ops artifact-contract extension for the canonical paper integration test. Proposed patch and candidate proof are recorded in ci_return_20261130. Collector month-boundary failure is a residual requiring its owning chain. Do not reuse prior approval or mark done; after repair refresh dev and request fresh exact-head Claude review. Hosted track remains external_wait with coordinator fb22ff9f.",
+  "handoff": "The admitted three-line canonical paper integration test-double repair is applied with unchanged assertions. Current dev 2a4f0788613f0aecc45bc6ff1d2451cb7faf5fe6 is merged without rewriting prior PR commits. Request fresh exact-head Claude review of PR #8119 and this updated evidence; do not reuse prior approval or mark done. The collector month-boundary residual is assigned to the existing RC1 market-data CI class. Hosted track remains external_wait with coordinator fb22ff9f.",
+  "ci_repair_20261130": {
+    "scope": "Only the admitted integration recording store interface and this task evidence; no production change beyond the previously submitted identity batching implementation.",
+    "base_refresh": "Merged origin/dev 2a4f0788613f0aecc45bc6ff1d2451cb7faf5fe6 before validation; no force push or rewritten prior PR commits.",
+    "verification": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+        "exit_status": 0,
+        "result": "1 passed in 2.25s against the committed-source candidate repair, without external injection or changed assertions."
+      },
+      {
+        "command": "TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32854/postgres timeout 180 .venv-pantheon/bin/python3 -m pytest -q -s services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_projection_store.py services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector_capacity.py services/trade_journey/test_resolve_identity_batch.py services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+        "exit_status": 0,
+        "result": "291 passed, no skips, 1 existing StarletteDeprecationWarning in 68.76s. Bounded foreground batch reached terminal exit and all output was collected. Isolated postgres:16-alpine on a dynamically allocated loopback port; no hosted connection. Capacity observed identity queries [1,1,1,1], keys [216,216,225,252], and 3 connections including bootstrap."
+      },
+      {
+        "command": "git diff origin/dev --check",
+        "exit_status": 0,
+        "result": "passed"
+      }
+    ],
+    "assertion_changes": "None in this repair. Added only resolve_identities returning dict.fromkeys(keys) to the separate canonical paper integration recording store.",
+    "runtime_budget": "No new recurring job, writer, persisted state or growth; the task's existing runtime budget is unchanged."
+  },
   "ci_return_20261130": {
     "tested_pr_head": "84864fa18e569dd04b31c61813bfe27a6f1fd127",
     "source_failure": {
@@ -132,6 +156,7 @@
       "candidate_validation": "An external /tmp pytest plugin installs exactly the proposed method on the collected recording store before running the unchanged integration test. This proves the candidate repair; it is not a claim that the committed source integration test passes."
     },
     "governance_hold": {
+      "status": "resolved by Human/Ops artifact-contract extension and reopen on 2026-11-30T16:12:13Z; retained below as historical diagnosis",
       "required_actor": "Human/Ops",
       "reason": "The required integration test file is absent from the canonical artifact contract. scripts/ai_status.py command_artifact_contract permits revisions only by Human/Ops while the task is todo or blocked. No contract, task JSON, runtime, collector source, or out-of-scope test has been edited by this worker.",
       "next": "After blocking, add services/trade_journey/test_canonical_paper_lifecycle_integration.py through the governed artifact-contract command and reopen the existing task for Codex2. Apply the patch recorded here, refresh against current dev, rerun relevant suites, push and re-handoff PR #8119 to Claude for fresh exact-head review. The separate collector failure also needs its owning chain repaired before CI can be green."
