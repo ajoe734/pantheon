@@ -1438,7 +1438,7 @@ verify_exact_component_deployment paper-signal-producer || printf 'rollback\\n' 
 def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DEV-READINESS-RECOVERY-20261002 recovery regression: prove degraded caching and supported binding recovery procedures."""
+    """Active failures degrade health; empty discovery and replacement recover without restart."""
     import json
     from typing import Any
     from services.execution.lean_runtime.paper_signal_producer import (
@@ -1494,20 +1494,23 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
 
     stale_binding = BindingRef(binding_id="rb-stale-001", strategy_id="strat-001")
 
-    # 1. Drive production loop with stale binding on tick 1, followed by empty bindings (retired in DB) on tick 2.
-    #    Proves metadata schema failure causes degraded status, and retiring bindings alone leaves degraded state
-    #    cached in the running process (skipping producer.tick per line 1123).
+    # 1. Observe an active binding failure, then its removal from discovery.
+    #    Empty discovery must clear stale failures in the same running process.
     health_file_degraded = tmp_path / "paper-producer-degraded-health.json"
     monkeypatch.setenv("PAPER_PRODUCER_HEALTH_FILE", str(health_file_degraded))
     monkeypatch.setenv("PAPER_PRODUCER_MAX_TICKS", "2")
 
     phase1_calls = 0
+    active_failure_snapshots: list[tuple[dict[str, Any], int]] = []
 
     def mock_fetch_phase1(url: str, token: str | None = None, *, raise_on_error: bool = False):
         nonlocal phase1_calls
         phase1_calls += 1
         if phase1_calls == 1:
             return [stale_binding]
+        active_failure_snapshots.append((
+            json.loads(health_file_degraded.read_text(encoding="utf-8")), healthcheck()
+        ))
         return []
 
     monkeypatch.setattr(
@@ -1517,11 +1520,24 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
 
     exit_code_degraded = main()
     assert exit_code_degraded == 0
+    assert len(active_failure_snapshots) == 1
+    active_failure, active_healthcheck = active_failure_snapshots[0]
+    assert active_failure["status"] == "degraded"
+    assert active_failure["ticks"] == 1
+    assert active_failure["active_binding_count"] == 1
+    assert active_failure["degraded_binding_count"] == 1
+    assert active_failure["degraded_bindings"]["rb-stale-001"].startswith("artifact_unavailable:")
+    assert active_healthcheck == 1
     payload_degraded = json.loads(health_file_degraded.read_text(encoding="utf-8"))
-    assert payload_degraded["status"] == "degraded"
+    assert payload_degraded["status"] == "ok"
     assert payload_degraded["ticks"] == 2
-    assert "rb-stale-001" in payload_degraded["degraded_bindings"]
-    assert healthcheck() == 1
+    assert payload_degraded["active_binding_count"] == 0
+    assert payload_degraded["degraded_binding_count"] == 0
+    assert payload_degraded["degraded_bindings"] == {}
+    assert payload_degraded["retired_binding_issues"] == {}
+    assert payload_degraded["settlement_waits"] == []
+    assert payload_degraded["last_failure_reason"] is None
+    assert healthcheck() == 0
 
     # 2. Supported Recovery Procedure A: Fresh container restart with 0 active bindings.
     #    Exercises production startup health transition: writes starting, tick 1 with 0 bindings,
@@ -1546,7 +1562,7 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
 
     # 3. Supported Recovery Procedure B: Replacement with valid active binding.
     #    Drives bounded production loop where tick 1 degrades stale binding, then tick 2 receives
-    #    valid active binding. Producer purges stale degraded bindings from memory on tick (lines 876-884),
+    #    valid active binding. Producer purges stale degraded bindings from memory on tick,
     #    transitions status=ok via production write_health, and healthcheck passes without restart.
     health_file_valid = tmp_path / "paper-producer-valid-health.json"
     monkeypatch.setenv("PAPER_PRODUCER_HEALTH_FILE", str(health_file_valid))

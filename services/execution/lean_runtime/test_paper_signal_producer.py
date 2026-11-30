@@ -5813,10 +5813,15 @@ def test_r2_missing_open_waits_without_overtaking_then_expires_or_uses_timely_of
     original_reader = producer._daily_bar_reader
     producer._daily_bar_reader = lambda *args: [] if args[1] == "2026-12-01" else original_reader(*args)
     assert sum(producer.tick([new, old], "2026-12-01T23:30:00Z").values()) == 0
-    assert producer.degraded_bindings == {old["binding_id"]: "earlier_target_settlement_pending"}
+    assert producer.degraded_bindings == {}
+    assert producer.settlement_waits == [{
+        "binding_id": old["binding_id"], "decision_id": pending[0]["decision_id"],
+        "target_open": "2026-12-01T01:00:00+00:00", "reason": "earlier_target_settlement_pending",
+    }]
     assert stores[new["binding_id"]].get_decision_record(pending[1]["decision_id"] + "#intraday-settlement") is None
     assert producer.tick([new, old], "2026-12-02T09:00:00Z")[new["binding_id"]] == 1
     assert producer.degraded_bindings == {}
+    assert producer.settlement_waits == []
     outcome = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
     assert outcome["reason"] == "target_session_not_reconciled_by_expiry" and outcome["fill"] is None
     [expiry] = [e for e in producer._telemetry_for(new).events if e["metadata"].get("decision_status") == "expired_no_price"]
@@ -5871,3 +5876,189 @@ def test_r2_chained_publications_follow_explicit_lineage_and_reject_cycles_or_po
     assert producer._shared_successor(old, {b["binding_id"]: b for b in (old, new, final)}) is None
     new["replacement_binding_id"] = old["binding_id"]
     assert producer._shared_successor(old, {b["binding_id"]: b for b in (old, new)}) is None
+
+
+def test_root33_retired_refused_lifecycle_is_diagnostic_and_logs_only_changes(caplog):
+    import logging
+    producer, store, emitter, raw, retired = retirement_producer()
+    active = {**retired, "binding_id": "active", "status": "active"}
+    producer._strategy = lambda *_: []
+    emit = emitter.emit_payload
+    emitter.emit_payload = lambda payload: False if payload["metadata"]["decision_status"] == "pending_settlement" else emit(payload)
+    health = {}
+    caplog.set_level(logging.INFO, logger=_psp.__name__)
+    for now in ("2026-11-27T05:00:00Z", "2026-11-27T05:01:00Z"):
+        producer.tick([retired], now)
+        _psp._update_producer_health(health, producer, [retired, active], now, None)
+        assert health["status"] == "ok"
+        assert health["degraded_bindings"] == {}
+        assert "decision_lifecycle_unavailable" in health["retired_binding_issues"][retired["binding_id"]]
+    records = [r for r in caplog.records if "retired_binding_issues changed" in r.message]
+    assert len(records) == 1 and records[0].levelno == logging.WARNING
+    assert retired["binding_id"] in records[0].message
+    # A non-retired binding with the very same failure still degrades health.
+    producer._degraded_by_binding[active["binding_id"]] = producer.degraded_bindings[retired["binding_id"]]
+    for _ in range(2):
+        _psp._update_producer_health(health, producer, [retired, active], now, None)
+        assert health["status"] == "degraded" and health["degraded_binding_count"] == 1
+    assert len([r for r in caplog.records if "degraded_bindings changed" in r.message]) == 1
+    producer._degraded_by_binding.clear()
+    _psp._update_producer_health(health, producer, [retired, active], now, None)
+    assert health["status"] == "ok" and health["retired_binding_issues"] == {}
+    assert len([r for r in caplog.records if "retired_binding_issues changed" in r.message]) == 2
+    assert len([r for r in caplog.records if "degraded_bindings changed" in r.message]) == 2
+
+
+def test_shared_runtime_wait_health_and_info_log_clear_after_settlement(caplog):
+    import logging
+    producer, stores, old, new, pending = retirement_r2_case()
+    reader = producer._daily_bar_reader
+    producer._daily_bar_reader = lambda *_: []
+    caplog.set_level(logging.INFO, logger=_psp.__name__)
+    health = {}
+    for now in ("2026-12-01T23:30:00Z", "2026-12-01T23:31:00Z"):
+        producer.tick([new, old], now)
+        _psp._update_producer_health(health, producer, [new, old], now, None)
+        assert health["status"] == "ok" and health["degraded_bindings"] == {}
+        assert len(health["settlement_waits"]) == 1
+        assert health["settlement_waits"][0]["decision_id"] == pending[0]["decision_id"]
+        assert stores[new["binding_id"]].queue_depth() == 0
+    records = [r for r in caplog.records if "settlement_waits changed" in r.message]
+    assert len(records) == 1 and records[0].levelno == logging.INFO
+    assert old["binding_id"] in records[0].message and "earlier_target_settlement_pending" in records[0].message
+    producer._daily_bar_reader = reader
+    producer.tick([new, old], now)
+    _psp._update_producer_health(health, producer, [new, old], now, None)
+    assert health["status"] == "ok" and health["settlement_waits"] == []
+    assert len([r for r in caplog.records if "settlement_waits changed" in r.message]) == 2
+
+
+def test_shared_settlement_exception_is_still_failure_and_startup_gap_degrades():
+    producer, stores, old, new, _ = retirement_r2_case()
+    producer._daily_bar_reader = MagicMock(side_effect=OSError("reader unavailable"))
+    producer.tick([new, old], "2026-12-01T23:30:00Z")
+    health = {}
+    _psp._update_producer_health(health, producer, [new, old], "2026-12-01T23:30:00Z", None)
+    assert "intraday_settlement_unavailable" in health["retired_binding_issues"][old["binding_id"]]
+    producer.tick([new], "2026-12-02T09:00:00Z")
+    _psp._update_producer_health(health, producer, [new], "2026-12-02T09:00:00Z", None)
+    assert health["status"] == "degraded"
+    assert "intraday_settlement_unavailable" in health["degraded_bindings"][new["binding_id"]]
+    producer.tick([], "2026-12-02T09:01:00Z")
+    _psp._update_producer_health(health, producer, [], "2026-12-02T09:01:00Z", "capital reader unavailable")
+    assert health["status"] == "degraded" and health["last_failure_reason"] == "capital reader unavailable"
+    assert health["retired_binding_issues"] == {} and health["settlement_waits"] == []
+
+
+def test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_utc_instant(tmp_path):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from jsonschema import Draft7Validator
+    from services.telemetry.ingest_svc import TelemetryIngestService
+    schema = json.loads((Path(__file__).resolve().parents[2] / "telemetry/telemetry_event.schema.json").read_text())
+    ingest = TelemetryIngestService(schema=schema, storage_dir=str(tmp_path))
+    evidence = Path(__file__).resolve().parents[3] / "docs/deployment/evidence/PAPER-PRODUCER-HEALTH-RETIRED-AND-WAITING-NOT-DEGRADED-20261130/evidence.json"
+    for case in json.loads(evidence.read_text())["recorded_root33_cases"]:
+        # Captured schema-required fields; full payloads are referenced by digest.
+        event, settlement = case["park_event_projection"], case["settlement"]
+        original_event, original_settlement = deepcopy(event), deepcopy(settlement)
+        binding = {k: event[k] for k in ("binding_id", "runtime_id", "capital_pool_id", "artifact_id", "artifact_version", "plan_id", "persona_capital_binding_id")}
+        canonical = SimpleNamespace(**binding, effective_at="2026-11-01T00:00:00Z",
+                                    retired_at=settlement["retired_at"], deployment_mode="paper", execution_mode="paper")
+        ingest._binding_store = SimpleNamespace(get_binding=lambda _: canonical)
+        valid, error, _ = ingest._validate_evidence_contract(event)
+        assert not valid and "after binding retired_at" in error
+        emitter = MagicMock(enabled=True)
+        def accept(payload):
+            Draft7Validator(schema).validate(payload)
+            assert ingest._validate_evidence_contract(payload)[0]
+            return True
+        emitter.emit_payload.side_effect = accept
+        store = InMemoryPendingSignalStore()
+        did = case["decision_id"]
+        store.put_decision_record(did + "#intraday-settlement", settlement)
+        store.put_decision_record(did + "#lifecycle-sent:expired_no_price", json.loads(case["markers"]["expired_no_price"]))
+        producer = _RealPaperSignalProducer(lambda _: store, lambda *_: [], telemetry_for=lambda _: emitter)
+        journey = {"binding": binding, "park_event": event}
+        producer._emit_decision_state(store, did, journey)
+        producer._emit_decision_state(store, did, journey)
+        emitter.emit_payload.assert_called_once()
+        corrected = emitter.emit_payload.call_args.args[0]
+        assert _psp.parse_ts(corrected["created_at"]) == _psp.parse_ts(event["created_at"])
+        assert {**corrected, "created_at": event["created_at"]} == event == original_event
+        assert store.get_decision_record(did + "#intraday-settlement") == original_settlement
+        assert store.get_decision_record(did + "#lifecycle-sent:pending_settlement") == {"event_id": event["event_id"]}
+
+
+def test_runner_healthcheck_preserves_tick_startup_and_active_failure_gates(tmp_path):
+    from datetime import timedelta
+    for mode in ("retired", "active", "startup_gap", "tick_failure"):
+        retired_at = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        binding = {"binding_id": "rb-health", "status": "retired" if mode == "retired" else "active",
+                   "deployment_mode": "paper", "retired_at": retired_at}
+        producer = MagicMock()
+        producer.tick.return_value = {binding["binding_id"]: 0}
+        producer.degraded_bindings = ({binding["binding_id"]: "decision_lifecycle_unavailable: refused"}
+                                      if mode in ("retired", "active") else {})
+        producer.settlement_waits = []
+        if mode == "tick_failure":
+            producer.tick.side_effect = OSError("discovery pass failed")
+        health = tmp_path / (mode + ".json")
+        with patch.dict(os.environ, {"SIGNAL_STORE_URL": "redis://unused", "PANTHEON_RUNTIME_MANAGER_URL": "http://unused",
+                "PAPER_PRODUCER_MAX_TICKS": "1", "PAPER_PRODUCER_HEALTH_FILE": str(health)}, clear=False), \
+             patch.object(_psp, "_require_paper_only_configuration"), \
+             patch.object(_psp, "_runner_strategy"), patch.object(_psp, "_redis_store_factory"), \
+             patch.object(_psp, "expression_startup_report", return_value=("test", "missing capital reader" if mode == "startup_gap" else None)), \
+             patch.object(_psp, "PaperSignalProducer", return_value=producer), \
+             patch.object(_psp, "fetch_eligible_paper_bindings", return_value=[binding]), \
+             patch("services.execution.lean_runtime.agora_paper_intent_consumer.consumer_status_from_env",
+                   return_value=(None, {"state": "not_configured"})):
+            assert main() == 0
+            assert healthcheck() == (0 if mode == "retired" else 1)
+        result = json.loads(health.read_text())
+        assert result["status"] == ("ok" if mode == "retired" else "degraded")
+        if mode == "retired":
+            assert result["retired_binding_issues"] == producer.degraded_bindings
+        elif mode == "tick_failure":
+            assert result["last_failure_reason"] == "discovery pass failed"
+
+
+def test_runner_empty_inventory_recovers_but_malformed_or_failed_reads_degrade(tmp_path):
+    active = {"binding_id": "rb-inventory", "status": "active", "deployment_mode": "paper"}
+    shape_error = "runtime-manager desired-state bindings must be an array"
+    for mode, inventory, error in (
+        ("empty", {"bindings": []}, None),
+        ("missing", {}, shape_error),
+        ("null", {"bindings": None}, shape_error),
+        ("object", {"bindings": {}}, shape_error),
+        ("not_object", [], shape_error),
+        ("desired_error", OSError("inventory unavailable"), "inventory unavailable"),
+        ("detail_error", {"bindings": [active]}, "detail unavailable"),
+    ):
+        producer = MagicMock()
+        producer.tick.return_value = {active["binding_id"]: 0}
+        producer.degraded_bindings = {active["binding_id"]: "artifact_unavailable: invalid metadata"}
+        producer.settlement_waits = []
+        responses = [_runtime_response({"bindings": [active]}), _runtime_response(active),
+                     inventory if isinstance(inventory, Exception) else _runtime_response(inventory)]
+        if mode == "detail_error":
+            responses.append(OSError(error))
+        health = tmp_path / (mode + ".json")
+        with patch.dict(os.environ, {"SIGNAL_STORE_URL": "redis://unused", "PANTHEON_RUNTIME_MANAGER_URL": "http://unused",
+                "PAPER_PRODUCER_MAX_TICKS": "2", "PAPER_PRODUCER_INTERVAL_SECONDS": "0.001",
+                "PAPER_PRODUCER_HEALTH_FILE": str(health)}, clear=False), \
+             patch.object(_psp, "_require_paper_only_configuration"), \
+             patch.object(_psp, "_runner_strategy"), patch.object(_psp, "_redis_store_factory"), \
+             patch.object(_psp, "expression_startup_report", return_value=("test", None)), \
+             patch.object(_psp, "PaperSignalProducer", return_value=producer), \
+             patch("urllib.request.urlopen", side_effect=responses), \
+             patch("services.execution.lean_runtime.agora_paper_intent_consumer.consumer_status_from_env",
+                   return_value=(None, {"state": "not_configured"})):
+            assert main() == 0
+            assert healthcheck() == (1 if error else 0), mode
+        result = json.loads(health.read_text())
+        assert result["ticks"] == 2
+        assert result["status"] == ("degraded" if error else "ok"), mode
+        assert result["last_failure_reason"] == error, mode
+        assert producer.tick.call_count == (1 if error else 2), mode
+        assert result["degraded_bindings"] == (producer.degraded_bindings if error else {}), mode

@@ -2526,6 +2526,7 @@ class PaperSignalProducer:
         self._store_for = store_for
         self._strategy = strategy
         self._degraded_by_binding: dict[str, str] = {}
+        self.settlement_waits: list[dict[str, str]] = []
         # (symbol, session_date, bar_frequency, now) -> reconciled-only bars of that session.
         self._intraday_bar_reader = intraday_bar_reader or reconciled_intraday_bar_reader
         # (symbol, session_date, now) -> the official daily bar of that session (with its open).
@@ -2620,6 +2621,20 @@ class PaperSignalProducer:
             payload = self._park_event(journey)
             if not isinstance(payload, Mapping):
                 raise ValueError("park lifecycle payload unavailable")
+            if settled is None:
+                terminal = store.get_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX)
+                if isinstance(terminal, Mapping) and terminal.get("reason") == "superseded_by_publication":
+                    retired_at = terminal.get("retired_at")
+                    created_at = payload.get("created_at")
+                    # TEL-001 E-4 compares timestamp strings. A +08:00 park
+                    # before retirement can therefore be rejected as too late.
+                    # Correct only this provably rejected representation, keeping
+                    # the same instant, event identity and frozen store records.
+                    if created_at and retired_at and created_at > retired_at:
+                        instant = parse_ts(created_at)
+                        canonical = instant.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                        if instant <= parse_ts(retired_at) and canonical <= retired_at:
+                            payload = {**payload, "created_at": canonical}
             if settled is not None:
                 # Derive expiry from the frozen park payload so a redeploy cannot
                 # change binding/authority fields on a retry of the same event id.
@@ -2943,11 +2958,6 @@ class PaperSignalProducer:
             out = self._strategy(binding, now_iso)
         except SignalDecisionUnavailable as exc:
             self._degraded_by_binding[binding_id] = str(exc)
-            log.warning(
-                "paper_signal_producer degraded binding %s: %s",
-                binding_id,
-                exc,
-            )
             return 0
 
         if isinstance(out, dict) and "portfolio_decisions" in out:
@@ -3251,6 +3261,7 @@ class PaperSignalProducer:
         """Settle shared queues in target-open order, then create current decisions."""
         by_id = {_binding_dict_from_obj(b)["binding_id"]: _binding_dict_from_obj(b) for b in bindings}
         self._degraded_by_binding = {bid: reason for bid, reason in self._degraded_by_binding.items() if bid in by_id}
+        self.settlement_waits = []
         now = parse_ts(now_iso)
         groups = {}
         for binding in by_id.values():
@@ -3289,13 +3300,16 @@ class PaperSignalProducer:
                         # A future target, or a pending target with no later mark to hold,
                         # is ordinary pending settlement and does not degrade health.
                         if target_open <= now and schedule[-1][0] > target_open:
-                            self._degraded_by_binding[bid] = "earlier_target_settlement_pending"
+                            self.settlement_waits.append({
+                                "binding_id": bid, "decision_id": did,
+                                "target_open": target_open.isoformat(),
+                                "reason": "earlier_target_settlement_pending",
+                            })
                         break
             except Exception as exc:
                 # A failed old index/release holds this shared queue's later marks,
                 # while current decision production and unrelated queues continue.
                 self._degraded_by_binding[bid] = "intraday_settlement_unavailable: " + type(exc).__name__
-                log.warning("shared-runtime settlement failed for %s: %s", bid, type(exc).__name__)
             counts[destination_id] += self._produce_current(destination, destination_id, now_iso)
         for binding in bindings:
             bid = _binding_dict_from_obj(binding)["binding_id"]
@@ -3367,9 +3381,11 @@ def fetch_eligible_paper_bindings(
         req = urllib.request.Request(url, headers=_request_headers(), method="GET")
         with urllib.request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("bindings"), list):
+            raise ValueError("runtime-manager desired-state bindings must be an array")
         bindings = [
             binding
-            for binding in payload.get("bindings", [])
+            for binding in payload["bindings"]
             if binding.get("status") == "active"
         ]
         # Preserve the active snapshot's existing all-or-nothing admission.
@@ -3676,6 +3692,41 @@ def healthcheck() -> int:
     )
 
 
+def _update_producer_health(
+    health: dict[str, Any], producer: PaperSignalProducer, bindings: Sequence[Any],
+    now_iso: str, startup_gap: str | None,
+) -> None:
+    """Keep operational waits and retired diagnostics outside container health."""
+    by_id = {_binding_dict_from_obj(b)["binding_id"]: _binding_dict_from_obj(b) for b in bindings}
+    degraded, retired = {}, {}
+    now = parse_ts(now_iso)
+    for bid, reason in producer.degraded_bindings.items():
+        binding = by_id.get(bid)
+        if binding is None:
+            continue
+        if binding.get("status") == "retired":
+            if _recently_retired_paper_binding(binding, now):
+                retired[bid] = reason
+        else:
+            degraded[bid] = reason
+    waits = sorted(producer.settlement_waits, key=lambda w: (w["binding_id"], w["decision_id"]))
+    for key, current, level in (
+        ("degraded_bindings", degraded, logging.WARNING),
+        ("retired_binding_issues", retired, logging.WARNING),
+        ("settlement_waits", waits, logging.INFO),
+    ):
+        previous = health.get(key, [] if key == "settlement_waits" else {})
+        if previous != current:
+            log.log(level, "paper_signal_producer %s changed: previous=%s current=%s", key, previous, current)
+        health[key] = current
+    health["degraded_binding_count"] = len(degraded)
+    health["active_binding_count"] = sum(b.get("status") != "retired" for b in by_id.values())
+    reason = "; ".join(f"{bid}: {reason}" for bid, reason in sorted(degraded.items())) or startup_gap
+    health["status"] = "degraded" if reason else "ok"
+    health["last_failure_reason"] = reason
+    health["last_failure_at" if reason else "last_success_at"] = now_iso
+
+
 def main() -> int:  # pragma: no cover
     import time
     from datetime import datetime, timezone
@@ -3728,6 +3779,8 @@ def main() -> int:  # pragma: no cover
         "enqueued_signal_count": 0,
         "degraded_binding_count": 0,
         "degraded_bindings": {},
+        "retired_binding_issues": {},
+        "settlement_waits": [],
         "execution_mode": "paper",
         "live_capital_enabled": False,
         "live_order_submission_enabled": False,
@@ -3767,7 +3820,7 @@ def main() -> int:  # pragma: no cover
                         len(bindings),
                     )
 
-            counts = producer.tick(bindings, now_iso) if bindings else {}
+            counts = producer.tick(bindings, now_iso)
             if agora_intents is not None:
                 try:
                     health["agora_paper_intents"] = agora_intents.consume(
@@ -3776,29 +3829,8 @@ def main() -> int:  # pragma: no cover
                 except Exception as exc:  # noqa: BLE001 - never stop strategy production
                     log.warning("agora paper intent consumer failed: %s", exc)
                     health["agora_paper_intents"] = {"errors": 1}
-            degraded_bindings = producer.degraded_bindings
-            if degraded_bindings:
-                health["status"] = "degraded"
-                health["last_failure_at"] = now_iso
-                health["last_failure_reason"] = "; ".join(
-                    f"{binding_id}: {reason}"
-                    for binding_id, reason in sorted(degraded_bindings.items())
-                )
-            else:
-                if startup_gap:
-                    health["status"] = "degraded"
-                    health["last_failure_at"] = now_iso
-                    health["last_failure_reason"] = startup_gap
-                else:
-                    health["status"] = "ok"
-                    health["last_success_at"] = now_iso
-                    health["last_failure_reason"] = None
-            health["active_binding_count"] = sum(
-                _binding_dict_from_obj(b).get("status") != "retired" for b in bindings
-            )
+            _update_producer_health(health, producer, bindings, now_iso, startup_gap)
             health["enqueued_signal_count"] = sum(counts.values())
-            health["degraded_binding_count"] = len(degraded_bindings)
-            health["degraded_bindings"] = degraded_bindings
         except Exception as exc:
             log.warning("paper_signal_producer tick failed: %s", exc)
             health["status"] = "degraded"
@@ -3806,8 +3838,6 @@ def main() -> int:  # pragma: no cover
             health["last_failure_reason"] = str(exc)
             health["active_binding_count"] = 0
             health["enqueued_signal_count"] = 0
-            health["degraded_binding_count"] = 0
-            health["degraded_bindings"] = {}
         health["ticks"] = tick
         health["last_tick_at"] = now_iso
         write_health(health_file, health)
