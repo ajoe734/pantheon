@@ -6755,6 +6755,26 @@
     "file": "deploy/collector/collector_stack/state.py",
     "contains": "RATE_LIMIT_BACKOFF_SECONDS = 86400"
    }
+  },
+  {
+   "name": "source-ingest instrument authority summary (instrument_authority_summary.json)",
+   "owner": "source_ingestion",
+   "writer": "services/source_ingestion/runtime.py _InstrumentAuthoritySummary.save_if_dirty (path SOURCE_INGEST_INSTRUMENT_AUTHORITY_SUMMARY_PATH, default <SOURCE_INGEST_DATA_DIR>/instrument_authority_summary.json; off|0|false|no disables it)",
+   "readers": [
+    "services/source_ingestion/runtime.py _InstrumentAuthoritySummary.load (the pre-/readyz instrument authority warm-up and every later run-file authority computation)"
+   ],
+   "register_class": "RC2",
+   "task": "SOURCE-INGEST-COLD-START-BOUNDED-20261130",
+   "cadence": "rewritten atomically (temp file in the same directory + os.replace) at the end of a run-file authority computation that read at least one date directory or saw one disappear: the cold-start warm-up and social pulls that need authority; an unchanged store writes nothing",
+   "cap": "one entry per normalized/tw_price_daily/date=* directory the scan reads (directories covered by daily_bars manifests are not kept): its run-file signatures (name, inode, mtime_ns, size; about 60 B per file) and its canonical symbols as indices into one shared symbol table (about 5 B per symbol and date); measured 1,177,563 B for 100 dates x 9 run files x 2,400 symbols and 2,325,168 B for 200 dates; at the hosted 8,881 run files this is about 0.5 MB of signatures plus about 12 KB per stored date",
+   "size_per_day": "about 12 KB per new trading date (2,400 symbols) plus about 60 B per new run file",
+   "growth": "with the stored run-file dates, never with the number of restarts",
+   "cleanup": "date directories no longer present are dropped on the next write (retain); a temp file is removed when its write fails; deleting the file is safe (the next start does one full read and rewrites it)",
+   "validity": "reused for a date directory only when its run files are exactly the recorded signatures; a missing, unreadable, corrupt (schema, root, index) or foreign summary falls back to the full read and logs source_ingest_summary_fallback with the reason",
+   "bound_proof": {
+    "file": "services/source_ingestion/runtime.py",
+    "contains": "summary.retain({name for name, _ in scan_dirs})"
+   }
   }
  ]
 }
