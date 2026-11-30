@@ -20,6 +20,7 @@ from .client import (
     MeetingsOwnerNotFoundError,
     MeetingsOwnerUnavailableError,
     MeetingsOwnerValidationError,
+    MeetingsOwnerWriteOutcomeUnknownError,
     gate_panel_matches,
     shape_gate_panel_detail,
     shape_gate_panel_item,
@@ -448,8 +449,8 @@ def create_meetings_router(
             utc_now=now_fn,
             write=True,
         )
-        clean_idem = str(idempotency_key or "").strip()
-        if not clean_idem:
+        clean_idem = idempotency_key
+        if not str(clean_idem or "").strip():
             raise err_fn(
                 400,
                 ErrorCode.VALIDATION_FAILED,
@@ -485,6 +486,8 @@ def create_meetings_router(
                 evidence_refs=body.evidence_refs,
                 attribution_record_id=body.attribution_record_id,
             )
+        except MeetingsOwnerWriteOutcomeUnknownError as exc:
+            raise HTTPException(status_code=504, detail=exc.payload) from exc
         except MeetingsOwnerValidationError as exc:
             raise err_fn(
                 exc.status_code,
@@ -563,7 +566,7 @@ def create_meetings_router(
                 "Authenticated operator identity is required to review a meeting",
                 "operator_required",
             )
-        clean_idem = str(idempotency_key or "").strip() or None
+        clean_idem = idempotency_key if str(idempotency_key or "").strip() else None
         snap = now_fn()
         try:
             reviewed_raw = make_client(tenant_id, operator_id).review_meeting(
@@ -572,6 +575,8 @@ def create_meetings_router(
                 reviewed_by=operator_id,
                 idempotency_key=clean_idem,
             )
+        except MeetingsOwnerWriteOutcomeUnknownError as exc:
+            raise HTTPException(status_code=504, detail=exc.payload) from exc
         except MeetingsOwnerNotFoundError as exc:
             raise err_fn(
                 404,

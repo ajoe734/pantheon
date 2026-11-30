@@ -6,8 +6,12 @@ forward to the consultation service (`services/consultation`).
 from __future__ import annotations
 
 import re
+import errno
+import http.client
 import json
+import math
 import os
+import socket
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -29,6 +33,15 @@ from services.control_plane.bff.core.owner_reads import (
 )
 
 MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000
+MEETING_OWNER_WRITE_TIMEOUT_SECONDS = 30.0
+
+
+def _meeting_owner_write_timeout_seconds() -> float:
+    try:
+        value = float(os.getenv("PANTHEON_BFF_MEETING_OWNER_WRITE_TIMEOUT_SECONDS", "30"))
+    except ValueError:
+        return MEETING_OWNER_WRITE_TIMEOUT_SECONDS
+    return value if math.isfinite(value) and value > 0 else MEETING_OWNER_WRITE_TIMEOUT_SECONDS
 
 # Four concurrent inbox reads, each with three independent consultation GETs.
 # Slots bound outstanding work as well as threads; there is no growing queue.
@@ -131,6 +144,23 @@ class MeetingsOwnerUnavailableError(RuntimeError):
         self.reason = reason
         self.status_code = status_code
         self.payload = payload or {}
+
+
+class MeetingsOwnerWriteOutcomeUnknownError(MeetingsOwnerUnavailableError):
+    """The owner may have committed the write; a new key could duplicate it."""
+
+    def __init__(self, idempotency_key: Optional[str]) -> None:
+        super().__init__("owner_write_outcome_unknown", status_code=504, payload={
+            "reason": "owner_write_outcome_unknown",
+            "idempotency_key": idempotency_key,
+            "message": (
+                "The consultation owner may have accepted this write. Retry with the same "
+                "Idempotency-Key and body to return the original meeting or review."
+                if idempotency_key else
+                "The consultation owner may have accepted this review. Read the meeting "
+                "before retrying: no Idempotency-Key was supplied."
+            ),
+        })
 
 
 class MeetingsOwnerNotFoundError(RuntimeError):
@@ -1415,6 +1445,7 @@ class MeetingsOwnerClient:
         eff_timeout = float(budget if budget is not None else (timeout_seconds or 5.0))
         self.tenant_id = str(tenant_id or "").strip()
         self.actor_id = str(actor_id or "operator").strip()
+        self.write_timeout_seconds = _meeting_owner_write_timeout_seconds()
         self.client = ConsultationServiceClient(
             base_url=base_url,
             timeout_seconds=max(0.05, eff_timeout),
@@ -1423,8 +1454,8 @@ class MeetingsOwnerClient:
             tenant_id=self.tenant_id,
         )
 
-    def _ensure_ready(self) -> None:
-        rem = remaining_management_read_budget()
+    def _ensure_ready(self, *, owner_write: bool = False) -> None:
+        rem = None if owner_write else remaining_management_read_budget()
         if rem is not None and rem <= 0.0:
             raise MeetingsOwnerUnavailableError("read_timeout", status_code=504)
         if rem is not None:
@@ -1445,9 +1476,10 @@ class MeetingsOwnerClient:
         payload: Optional[Dict[str, Any]] = None,
         *,
         extra_headers: Optional[Dict[str, str]] = None,
+        owner_write: bool = False,
     ) -> Any:
-        self._ensure_ready()
-        if not extra_headers:
+        self._ensure_ready(owner_write=owner_write)
+        if not extra_headers and not owner_write:
             try:
                 return self.client._request_json(
                     method,
@@ -1478,7 +1510,8 @@ class MeetingsOwnerClient:
             request.add_unredirected_header("Authorization", f"Bearer {self.client._token}")
         request.add_unredirected_header("X-Pantheon-Service-Actor", f"bff:{self.actor_id}")
         try:
-            with urllib.request.urlopen(request, timeout=self.client._timeout_seconds) as response:
+            timeout = self.write_timeout_seconds if owner_write else self.client._timeout_seconds
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 text = response.read().decode("utf-8").strip()
                 return json.loads(text) if text else None
         except urllib.error.HTTPError as exc:
@@ -1494,7 +1527,21 @@ class MeetingsOwnerClient:
                 payload=error_payload if isinstance(error_payload, dict) else {},
             )
             self._raise_mapped_error(c_err, path=path)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            # Only definite pre-connection failures prove the write was not sent.
+            # Timeouts, reset/closed connections and truncated replies are ambiguous.
+            not_sent = isinstance(cause, (ConnectionRefusedError, socket.gaierror)) or (
+                isinstance(cause, OSError) and cause.errno in {
+                    errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH,
+                }
+            )
+            if owner_write and not not_sent:
+                raise MeetingsOwnerWriteOutcomeUnknownError(
+                    (extra_headers or {}).get("Idempotency-Key"),
+                ) from exc
+            raise MeetingsOwnerUnavailableError("consultation_owner_unavailable") from exc
+        except ValueError as exc:
             raise MeetingsOwnerUnavailableError("consultation_owner_unavailable") from exc
 
     def _raise_mapped_error(self, exc: ConsultationClientError, *, path: str) -> None:
@@ -1718,6 +1765,7 @@ class MeetingsOwnerClient:
             "/api/consult/meetings",
             payload,
             extra_headers={"Idempotency-Key": idempotency_key},
+            owner_write=True,
         )
         if not isinstance(raw, Mapping) or not raw.get("meeting_id"):
             raise MeetingsOwnerUnavailableError("invalid_meeting_convene_response")
@@ -1747,6 +1795,7 @@ class MeetingsOwnerClient:
             f"/api/consult/meetings/{quote(clean_id, safe='')}/review",
             payload,
             extra_headers=extra_headers,
+            owner_write=True,
         )
         if not isinstance(raw, Mapping) or not isinstance(raw.get("operator_review"), Mapping):
             raise MeetingsOwnerUnavailableError("invalid_meeting_review_response")
