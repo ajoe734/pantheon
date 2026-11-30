@@ -505,6 +505,43 @@ class RelationalLifecycleProjector:
         materializer.reset_stats()
         return materializer
 
+    def _prefetch_identity_bindings(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        known_receipts: Mapping[str, EventReceiptRow],
+    ) -> dict[tuple[str, str, str, str], str | None]:
+        # Identity links are written only in the final batch transaction. Read
+        # the initial bindings once; _superseded_retry_journey still establishes
+        # provisional bindings in source order, including replacing cached misses.
+        keys: set[tuple[str, str, str, str]] = set()
+        for row in records:
+            if self._row_event_id(row) in known_receipts:
+                continue
+            try:
+                event = self._source_event(row)
+                if event["event_type"] not in LIFECYCLE_EVENT_TYPES:
+                    continue
+                self._validate_fixture_event(event)
+                identity = self._identity(event)
+                self._sequence_no(event)
+            except InvalidLifecycleEvent:
+                # The main pass retains the existing receipt/quarantine behavior.
+                continue
+            metadata = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
+            if _first(event.get("fill_id"), metadata.get("fill_id")) is not None:
+                continue
+            decision_id = _first(event.get("decision_id"), metadata.get("decision_id"))
+            if decision_id is None and not is_noop_order(event, metadata):
+                continue
+            scope = (identity["tenant_id"], identity["environment"])
+            keys.update(
+                (*scope, identifier_type, identity[identifier_type])
+                for identifier_type in ("signal_id", "run_id")
+            )
+            if decision_id is not None:
+                keys.add((*scope, "decision_id", str(decision_id)))
+        return self.store.resolve_identities(tuple(keys))
+
     def _bound_journey(
         self,
         bindings: dict[tuple[str, str, str, str], str | None],
@@ -518,9 +555,6 @@ class RelationalLifecycleProjector:
             identifier_type,
             value,
         )
-        if key not in bindings:
-            resolve = getattr(self.store, "resolve_identity", None)
-            bindings[key] = resolve(*key) if callable(resolve) else None
         return bindings[key]
 
     def _superseded_retry_journey(
@@ -1388,7 +1422,7 @@ class RelationalLifecycleProjector:
         quarantines: list[QuarantineRow] = []
         accepted_entries: list[dict[str, Any]] = []
         batch_fingerprints: dict[str, str] = {}
-        canonical_bindings: dict[tuple[str, str, str, str], str | None] = {}
+        canonical_bindings = self._prefetch_identity_bindings(ordered_records, known_receipts)
         provisional_retries: dict[tuple[str, str, str], list[tuple[int, dict[str, Any]]]] = {}
         non_retry_journeys: set[tuple[str, str, str]] = set()
         duplicates = ignored = quarantined = 0
