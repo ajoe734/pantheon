@@ -19,8 +19,10 @@ FIXTURE = ROOT / "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261
 M1, M2 = "mtg-9857b34f04dac356", "mtg-component-m2"
 TID = "rt-action-2062525f1f69efb40a3dee02571203bc"
 PID = "ooda-persona-4abbfbdd50fe623b5cf988bb25dd21529bc688e489986af7a7c1deb715fa14b0"
+RPID = "ooda-component-subsequent-result"
 SCOPE = ("tenant-dev", "MT-1", "pool:persona-6507750312870d03a241")
 MP, TP, PP = maf.MEETING_PATH.format(M1), maf.TICKET_PATH.format(TID), maf.PACKET_PATH.format(PID)
+RPP = maf.PACKET_PATH.format(RPID)
 PROBE_PATH = ROOT / "acceptance/probes/meeting-action-followthrough"
 loader = importlib.machinery.SourceFileLoader("meeting_owner_probe", str(PROBE_PATH))
 probe = types.ModuleType(loader.name)
@@ -42,7 +44,7 @@ def fetch(docs):
 
 
 def run(docs, m2=None):
-    return maf.check_chain(fetch(docs), M1, m2, expected_scope=SCOPE, packet_ids=[PID])
+    return maf.check_chain(fetch(docs), M1, m2, expected_scope=SCOPE, packet_ids=[PID] + ([RPID] if RPP in docs else []))
 
 
 def test_real_m1_checked_without_m2_and_reports_actual_open_ticket_and_rejected_cycle():
@@ -55,7 +57,8 @@ def test_real_m1_checked_without_m2_and_reports_actual_open_ticket_and_rejected_
     assert result["tickets"] == [{"ticket_id": TID, "state": "open", "owner": "persona-6507750312870d03a241",
                                   "assignee_kind": "persona", "revision": 0, "submitted": False, "accepted": False}]
     assert result["cycles"][0]["decision_states"] == ["rejected"]
-    assert len(result["pending_observations"]) == 5
+    assert len(result["pending_observations"]) == 6
+    assert result["result_use"][0]["status"] == "not_yet_observed"
 
 
 @pytest.mark.parametrize("change,expected", [
@@ -87,8 +90,8 @@ def note(ticket, nid, actor):
     return {"kind": "research_note", "artifact_id": nid, "tenant_id": SCOPE[0], "checksum": checksum}
 
 
-def component_chain():
-    """Derive a complete *component* scenario using current real contracts, never a hosted assertion."""
+def submission_review_chain():
+    """The original counterexample: submission + M2, with no later result use."""
     d = hosted()["operator"]
     t, m1, p = d[TP], d[MP]["data"], d[PP]["data"]
     human = "human-component"
@@ -97,7 +100,8 @@ def component_chain():
     req = {"human_actor_id": human, "reason": "A specific supplement", "requested_at": "2026-11-26T09:00:00Z"}
     supplied = {"provided_by": human, "evidence_refs": [h], "provided_at": "2026-11-26T09:01:00Z"}
     decision = {"decision": "accept", "reason": "Criterion met", "review_source": M2,
-                "reviewed_by": "consultation-svc", "submission_revision": 3}
+                "reviewed_by": "consultation-svc", "submission_revision": 3,
+                "reviewed_at": "2026-11-27T10:09:00Z"}
     t.update(action_state="accepted", revision=4, evidence_refs=[n], input_request=req,
              human_input=supplied, review_decision=decision)
     t["lifecycle_history"] += [
@@ -105,7 +109,8 @@ def component_chain():
         {"action": "provide_input", "transitioned_by": human, "revision": 2, "human_input": supplied},
         {"action": "submit", "transitioned_by": "persona-pool-cycle", "accountable_owner": t["owner"],
          "revision": 3, "evidence_refs": [n], "idempotency_key": "component-command", "transitioned_at": "2026-11-26T09:03:00Z"},
-        {"action": "accept", "transitioned_by": "consultation-svc", "revision": 4, "review_decision": decision}]
+        {"action": "accept", "transitioned_by": "consultation-svc", "revision": 4, "review_decision": decision,
+         "evidence_refs": [n], "transitioned_at": decision["reviewed_at"]}]
     m2 = copy.deepcopy(m1)
     m2.update(meeting_id=M2, created_at="2026-11-27T10:00:00Z", closed_at="2026-11-27T10:10:00Z",
               actions=[], prior_actions=[{"action_id": TID, "meeting_id": M1, "owner": t["owner"],
@@ -128,11 +133,112 @@ def component_chain():
     return d
 
 
+def component_chain():
+    """Complete component example using the actual safe DTO; never hosted proof."""
+    d = submission_review_chain()
+    t = d[TP]
+    p = copy.deepcopy(d[PP]["data"])
+    p.update(packet_id=RPID, created_at="2026-11-28T10:00:00Z", updated_at="2026-11-28T10:01:00Z")
+    row = {"ticket_id": TID, "action_id": TID, "revision": 4, "state": "accepted",
+           "review_status": "accepted", "accepted": True, "owner": t["owner"], "assignee": t["owner"],
+           "assignee_kind": "persona", "meeting_id": M1, "meeting_type": SCOPE[1], "subject_ref": SCOPE[2],
+           "deliverable": t["meeting_action"]["deliverable"],
+           "acceptance_criterion": t["meeting_action"]["acceptance_criterion"],
+           "review_decision": copy.deepcopy(t["review_decision"]), "evidence_refs": copy.deepcopy(t["evidence_refs"])}
+    p["persona_cycle"].update(meeting_action_attempts=[], failure_reason=None,
+        observe_bundle={"tenant_id": SCOPE[0], "persona_id": t["owner"],
+                        "meeting_actions": {"status": "observed", "runnable": [], "verified_results": [row]}})
+    item_id = "facts:meeting_action_result:" + TID
+    # These are exactly the public projection fields, not raw subject_fields.
+    case = {"case_file_id": "casefile-component-result", "digest": "component-result-digest",
+            "persona_id": t["owner"], "groups": {"facts": {"items": [{
+                "item_id": item_id, "kind": "meeting_action_result", "excerpt": "Component result",
+                "source_id": TID, "source_owner": "research-svc", "retrieval_mode": "owner_link"}]}},
+            "private_items_withheld": 0}
+    p["case_file_view"] = {"status": "ok", "case_files": [case]}
+    p["persona_cycle"]["decisions"] = [{"kind": "no_action", "status": "no_action",
+        "case_file_id": case["case_file_id"], "case_file_digest": case["digest"],
+        "cited_case_file_item_ids": [item_id]}]
+    d[RPP] = {"data": p}
+    return d
+
+
 def test_complete_contract_example_passes_only_as_component_validation():
     r = run(component_chain(), M2)
     assert r["passed"], r
     assert r["tickets"][0]["submitter"] != r["tickets"][0]["verifier"]
     assert r["next_meeting"]["decision_answered"] == [TID]
+    assert r["result_use"] == [{"ticket_id": TID, "status": "used", "observed_packets": [RPID], "used_packets": [RPID]}]
+
+
+def test_original_single_packet_submission_and_m2_counterexample_stays_pending():
+    r = run(submission_review_chain(), M2)
+    assert r["pending"] and not r["passed"] and r["failed"] == [] and r["unavailable"] == []
+    assert r["pending_observations"] == [f"subsequent_persona_decision_using_reviewed_result:{TID}"]
+    assert r["result_use"][0]["status"] == "not_yet_observed"
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p["persona_cycle"].update(decisions=[]),
+    lambda p: p["persona_cycle"]["decisions"][0].update(cited_case_file_item_ids=["facts:meeting_action_ticket:" + TID]),
+    lambda p: p["persona_cycle"]["decisions"][0].update(status="rejected"),
+])
+def test_observed_result_without_qualifying_decision_is_distinct_and_pending(change):
+    d = component_chain()
+    change(d[RPP]["data"])
+    r = run(d, M2)
+    assert r["pending"] and r["result_use"][0]["status"] == "observed_but_not_used", r
+
+
+@pytest.mark.parametrize("field,value,expected", [
+    ("subject_ref", "pool:other", "result_scope_mismatch"),
+    ("meeting_type", "MT-2", "result_scope_mismatch"),
+    ("meeting_id", M2, "result_scope_mismatch"),
+    ("owner", "other", "result_scope_mismatch"),
+    ("revision", 3, "result_review_or_evidence_unbound"),
+    ("review_decision", {}, "result_review_or_evidence_unbound"),
+    ("evidence_refs", [], "result_review_or_evidence_unbound"),
+])
+def test_later_result_must_bind_original_scope_review_revision_and_evidence(field, value, expected):
+    d = component_chain()
+    d[RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0][field] = value
+    r = run(d, M2)
+    assert not r["passed"] and any(x.startswith(expected) for x in r["failed"]), r
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p["persona_cycle"]["decisions"][0].update(case_file_digest="wrong"),
+    lambda p: p["persona_cycle"]["decisions"][0].update(case_file_id="wrong"),
+    lambda p: p["case_file_view"]["case_files"][0]["groups"]["facts"].update(items=[]),
+    lambda p: p["case_file_view"]["case_files"].insert(0, {"case_file_id": "another-case", "digest": "other",
+                "persona_id": SCOPE[2].split(":", 1)[1], "groups": {}})
+        or p["persona_cycle"]["decisions"][0].update(case_file_id="another-case", case_file_digest="other"),
+])
+def test_result_citation_must_resolve_in_its_own_case_and_digest(change):
+    d = component_chain()
+    change(d[RPP]["data"])
+    r = run(d, M2)
+    assert not r["passed"] and any(x.startswith("Persona:case_file_view.decision_") for x in r["unavailable"]), r
+
+
+def test_reused_submission_packet_cannot_count_as_later_result_decision():
+    d = component_chain()
+    p = d[PP]["data"]
+    later = d.pop(RPP)["data"]
+    p.update(created_at=later["created_at"], case_file_view=later["case_file_view"])
+    p["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"] = later["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"]
+    # Retain the valid submission decision/case as well as the later-result citation.
+    p["case_file_view"]["case_files"] += hosted()["operator"][PP]["data"]["case_file_view"]["case_files"]
+    p["persona_cycle"]["decisions"] += later["persona_cycle"]["decisions"]
+    r = run(d, M2)
+    assert not r["passed"] and f"result_decision_not_subsequent:{TID}:{PID}" in r["failed"], r
+
+
+@pytest.mark.parametrize("when", ["2026-11-27T10:08:00Z", "2026-11-27T10:09:00Z", "2026-11-27T10:10:00Z"])
+def test_result_packet_must_start_after_review_and_m2_close(when):
+    d = component_chain()
+    d[RPP]["data"]["created_at"] = when
+    assert f"result_decision_not_subsequent:{TID}:{RPID}" in run(d, M2)["failed"]
 
 
 @pytest.mark.parametrize("change,expected", [

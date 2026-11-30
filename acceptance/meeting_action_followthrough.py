@@ -275,6 +275,7 @@ def _human_observed(t, fails, unavailable, fetch):
 
 def _cycles(fetch, packet_ids, tickets, scope, fails, unavailable):
     observed, submitted = [], set()
+    packets, submission_packets = {}, {}
     for pid in packet_ids:
         p, err = read(fetch, PACKET_PATH.format(quote(pid, safe="")))
         if err:
@@ -285,6 +286,7 @@ def _cycles(fetch, packet_ids, tickets, scope, fails, unavailable):
         if p.get("packet_id") != pid or p.get("tenant_id") != scope[0] or obs.get("tenant_id") != scope[0]:
             fails.append(f"cycle_scope_mismatch:{pid}")
             continue
+        packets[pid] = p
         rows = (obs.get("meeting_actions") or {}).get("runnable") or []
         for t in tickets:
             aid, owner = t["ticket_id"], t.get("owner")
@@ -344,7 +346,109 @@ def _cycles(fetch, packet_ids, tickets, scope, fails, unavailable):
                     fails.append(f"cycle_submission_unbound:{aid}")
                 else:
                     submitted.add(aid)
-    return observed, submitted
+                    submission_packets.setdefault(aid, set()).add(pid)
+    return observed, submitted, packets, submission_packets
+
+
+def _result_use(packets, submission_packets, tickets, scope, m2, fails, unavailable):
+    """An assignment decision and a chair review cannot prove subsequent result use.
+
+    The safe case projection omits subject_fields/evidence_refs. Bind those via
+    the packet's recorded verified_results, then resolve the result item within
+    the specific case id AND digest actually cited by the decision.
+    """
+    outcomes = []
+    decider = scope[2].split(":", 1)[-1]
+    for t in tickets:
+        aid = t["ticket_id"]
+        outcome = {"ticket_id": aid, "status": "not_yet_observed", "observed_packets": [], "used_packets": []}
+        for pid, p in packets.items():
+            cycle = p.get("persona_cycle") or {}
+            obs = cycle.get("observe_bundle") or {}
+            rows = [r for r in _rows((obs.get("meeting_actions") or {}).get("verified_results"))
+                    if r.get("ticket_id") == aid]
+            if not rows:
+                continue
+            if len(rows) != 1:
+                fails.append(f"result_duplicate_records:{aid}:{pid}")
+                continue
+            row = rows[0]
+            if (obs.get("persona_id") != decider or p.get("persona_ids") != [decider]
+                    or scope[2] not in {"pool:" + decider, "persona:" + decider}
+                    or (row.get("meeting_type"), row.get("subject_ref")) != scope[1:]
+                    or row.get("meeting_id") != t["meeting_action"]["meeting_id"]
+                    or row.get("action_id") != aid or row.get("owner") != t.get("owner")
+                    or row.get("assignee") != t.get("owner")
+                    or row.get("assignee_kind") != t["meeting_action"].get("assignee_kind")):
+                fails.append(f"result_scope_mismatch:{aid}:{pid}")
+                continue
+            outcome["observed_packets"].append(pid)
+            outcome["status"] = "observed_unreviewed"
+            if row.get("state") != "accepted" or row.get("accepted") is not True:
+                continue
+            review = next((e for e in reversed(_rows(t.get("lifecycle_history")))
+                           if e.get("action") == "accept" and m2
+                           and (e.get("review_decision") or {}).get("review_source") == m2.get("meeting_id")), {})
+            decision = review.get("review_decision") or {}
+            submit = next((e for e in _rows(t.get("lifecycle_history")) if e.get("action") == "submit"
+                           and e.get("revision") == decision.get("submission_revision")), {})
+            if not review:
+                continue  # A natural independent M2 review is still required.
+            if (not submit or review.get("transitioned_by") == submit.get("transitioned_by")
+                    or not review.get("transitioned_by")
+                    or decision.get("reviewed_by") != review.get("transitioned_by")
+                    or decision.get("decision") != "accept" or not decision.get("reason")
+                    or row.get("review_decision") != decision or row.get("revision") != review.get("revision")
+                    or row.get("review_status") != "accepted"
+                    or not _refs(row.get("evidence_refs"))
+                    or _refs(row.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
+                    or _refs(review.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
+                    or any(row.get(k) != t["meeting_action"].get(k) for k in ("deliverable", "acceptance_criterion"))):
+                fails.append(f"result_review_or_evidence_unbound:{aid}:{pid}")
+                continue
+            reviewed_at, started_at, closed_at = (_time(review.get("transitioned_at")),
+                                                  _time(p.get("created_at")), _time(m2.get("closed_at")))
+            if not reviewed_at or not started_at or not closed_at:
+                unavailable.append(f"Research/Persona/Consultation:result_event_order:{aid}:{pid}")
+                continue
+            if (pid in submission_packets.get(aid, set()) or started_at <= reviewed_at or started_at <= closed_at):
+                fails.append(f"result_decision_not_subsequent:{aid}:{pid}")
+                continue
+            outcome["status"] = "observed_but_not_used"
+            item_id = "facts:meeting_action_result:" + aid
+            cases = _rows((p.get("case_file_view") or {}).get("case_files"))
+            for d in _rows(cycle.get("decisions")):
+                if item_id not in (d.get("cited_case_file_item_ids") or []):
+                    continue
+                if (cycle.get("phase") != "terminal" or cycle.get("failure_reason") or p.get("status") != "closed"
+                        or (d.get("kind"), d.get("status")) not in {
+                            ("no_action", "no_action"), ("demand", "requires_owner_gate"),
+                            ("widen_universe", "requires_owner_gate"), ("admit", "requires_owner_gate"),
+                            ("mutate_request", "requires_owner_gate"), ("consult_request", "requires_owner_gate"),
+                            ("harness_patch", "requires_owner_gate"), ("reweight", "deterministic_risk_only"),
+                            ("remove", "deterministic_risk_only")}):
+                    continue
+                case = next((c for c in cases if c.get("case_file_id") == d.get("case_file_id")
+                             and c.get("digest") and c["digest"] == d.get("case_file_digest")
+                             and c.get("persona_id") == decider), {})
+                if not case:
+                    unavailable.append(f"Persona:case_file_view.decision_case:{aid}:{pid}")
+                    continue
+                items = {i.get("item_id"): i for g in (case.get("groups") or {}).values()
+                         for i in _rows(g.get("items")) if i.get("excerpt")}
+                item = items.get(item_id) or {}
+                if (item.get("kind") != "meeting_action_result" or item.get("source_id") != aid
+                        or item.get("source_owner") != "research-svc"
+                        or any(cid not in items for cid in d.get("cited_case_file_item_ids") or [])):
+                    unavailable.append(f"Persona:case_file_view.decision_result_item:{aid}:{pid}")
+                    continue
+                outcome["used_packets"].append(pid)
+            if outcome["used_packets"]:
+                outcome["status"] = "used"
+        if outcome["used_packets"]:
+            outcome["status"] = "used"
+        outcomes.append(outcome)
+    return outcomes
 
 
 def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_scope: tuple | None = None,
@@ -421,14 +525,22 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
     if len(packet_ids) > MAX_PACKETS or len(set(packet_ids)) != len(packet_ids):
         fails.append("duplicate_or_excess_packets")
         return finish()
-    report["cycles"], submitted = _cycles(fetch, packet_ids, tickets, expected_scope, fails, unavailable)
+    report["cycles"], submitted, packets, submission_packets = _cycles(
+        fetch, packet_ids, tickets, expected_scope, fails, unavailable)
     persona = [t for t in tickets if t["meeting_action"].get("assignee_kind") == "persona"]
     if not persona:
         pending.append("persona_assignment_and_cycle_submission")
     for t in persona:
         if t["ticket_id"] not in submitted:
             pending.append(f"persona_cycle_submission_receipt_and_citations:{t['ticket_id']}")
+    def results(m2):
+        report["result_use"] = _result_use(packets, submission_packets, tickets, expected_scope, m2, fails, unavailable)
+        for outcome in report["result_use"]:
+            if outcome["status"] != "used":
+                pending.append(f"subsequent_persona_decision_using_reviewed_result:{outcome['ticket_id']}")
+
     if not m2_id:
+        results({})
         pending.append("m2_same_series_natural_review")
         return finish()
     m2, err = read(fetch, MEETING_PATH.format(quote(m2_id, safe="")))
@@ -449,4 +561,5 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
     for t in tickets:
         if t["ticket_id"] not in report["next_meeting"]["decision_answered"]:
             pending.append(f"m2_submitted_evidence_and_decision:{t['ticket_id']}")
+    results(m2)
     return finish()
