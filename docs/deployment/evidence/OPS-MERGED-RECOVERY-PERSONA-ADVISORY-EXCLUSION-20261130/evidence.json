@@ -1,0 +1,24 @@
+{
+  "task_id": "OPS-MERGED-RECOVERY-PERSONA-ADVISORY-EXCLUSION-20261130",
+  "source_task_id": "PERSONA-CYCLE-SKIP-ADVISORY-PERSONAS-20261127",
+  "record": ".orchestrator/review-evidence/persona_cycle_skip_advisory_personas_merged_recovery_20261130.md",
+  "read_only_sources": [
+    {
+      "command": "python3 over ~/pantheon-ci-deploy/runtime/task-state/task-state-events-v2.jsonl: events for the source id",
+      "output": "line 85377 2026-11-27T11:54:49Z assign (Human/Ops; owner Codex, reviewer Antigravity); 85671 12:47:12Z review_approved Antigravity at superseded head 84da2a848; 85733 13:07:29Z handoff Codex (delivery_binding PR 7963 head c2582d670f56e17637e65ca2dd4d6a0cdba8d8a4, manifest blob c665eac618d0cbb616aa7572840808fa195ad777); 85774 13:22:59Z review_approved Antigravity (github_review_bridge base dev, pr 7963, head c2582d670f56e17637e65ca2dd4d6a0cdba8d8a4, GitHub review 6088816675, proof ref refs/tags/pantheon-review/approve/c2582d670f56e17637e65ca2dd4d6a0cdba8d8a4); 86020 2026-11-27T15:40:27Z reopen Human/Ops (generation 2); 86049 15:53:11Z blocker Codex (done rejected: illegal task transition in_progress --done--; reopening cleared review/delivery bindings)"
+    },
+    {
+      "command": "gh api repos/ajoe734/pantheon/pulls/7963/reviews; gh api repos/ajoe734/pantheon/actions/runs/46403082145",
+      "output": "review 6088816675 by ajoe734 state COMMENTED commit c2582d670f56e17637e65ca2dd4d6a0cdba8d8a4 submitted 2026-11-27T13:22:52Z; run Persona Day Acceptance (daily, read-only) completed/success"
+    },
+    {
+      "command": "git tag --points-at c2582d670f56e17637e65ca2dd4d6a0cdba8d8a4; git rev-parse c2582d670f56:docs/deployment/evidence/PERSONA-CYCLE-SKIP-ADVISORY-PERSONAS-20261127/evidence.json",
+      "output": "tag pantheon-review/approve/c2582d670f56e17637e65ca2dd4d6a0cdba8d8a4; frozen source manifest blob c665eac618d0cbb616aa7572840808fa195ad777"
+    },
+    {
+      "command": "git merge-base --is-ancestor 396a4ae589592ce7fe92592a3e60e3d2d2cfe255 origin/dev; git show -s --format='%H %P %cI' 396a4ae58",
+      "output": "ancestor yes; 396a4ae589592ce7fe92592a3e60e3d2d2cfe255 parents 262a9308193a472502492cb4360377b5c440c91d c2582d670f56e17637e65ca2dd4d6a0cdba8d8a4, 2026-11-27T22:52:29+08:00"
+    }
+  ],
+  "scope": "two artifact files only; no product code, no source task row, reconcile_merged_done not run; written once, no hosted writer added"
+}
