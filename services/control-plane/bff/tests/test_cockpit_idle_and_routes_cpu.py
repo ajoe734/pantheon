@@ -6,16 +6,102 @@ timings are never CI thresholds. Set COCKPIT_IDLE_PROFILE_OUTPUT to save facts.
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+import asyncio
+from contextlib import contextmanager
+import copy
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
+
+
+def hosted_acceptance():
+    """Stdlib-only read-only probe, runnable inside the BFF container.
+
+    python tests/test_cockpit_idle_and_routes_cpu.py --pid 1 --base-url http://127.0.0.1:8000
+    COCKPIT_AUTHORIZATION contains the existing read-only session header.
+    Before deployment run the same command with --idle-only. Output is stdout.
+    """
+    import argparse
+    import statistics
+    import urllib.request
+    parser = argparse.ArgumentParser(description=hosted_acceptance.__doc__)
+    parser.add_argument("--pid", type=int, required=True)
+    parser.add_argument("--base-url", required=True)
+    parser.add_argument("--idle-only", action="store_true")
+    args = parser.parse_args()
+    hz = os.sysconf("SC_CLK_TCK")
+
+    def stat(path):
+        text = path.read_text()
+        fields = text.rsplit(")", 1)[1].split()
+        return {"cpu": (int(fields[11]) + int(fields[12])) / hz,
+                "start_ticks": int(fields[19]), "name": text.split("(", 1)[1].rsplit(")", 1)[0]}
+
+    def sample():
+        root = Path(f"/proc/{args.pid}")
+        result = {"process": stat(root / "stat"), "threads": {}}
+        for path in (root / "task").glob("*/stat"):
+            try:
+                result["threads"][path.parent.name] = stat(path)
+            except FileNotFoundError:
+                pass  # A request worker exited while sampling.
+        return result
+
+    def delta(before, after):
+        threads = {}
+        for tid, row in after["threads"].items():
+            old = before["threads"].get(tid, {})
+            threads[tid] = {"name": row["name"], "cpu_seconds": row["cpu"] - (
+                old.get("cpu", 0) if old.get("start_ticks") == row["start_ticks"] else 0)}
+        return {"cpu_seconds": after["process"]["cpu"] - before["process"]["cpu"],
+                "threads": threads, "before": before, "after": after}
+
+    before = sample()
+    time.sleep(60)
+    result = {"idle_60_seconds": delta(before, sample()), "rounds": []}
+    if not args.idle_only:
+        authorization = os.environ["COCKPIT_AUTHORIZATION"]
+        routes = ["cockpit", "portfolio-book", "persona-league/rankings?criteria=overall&limit=200",
+                  "persona-league", "quarterly-ranking", "quarterly-ranking/formula", "persona-fleet"]
+
+        def get(route):
+            started = time.monotonic()
+            request = urllib.request.Request(args.base_url.rstrip("/") + "/bff/management/" + route,
+                                             headers={"Authorization": authorization}, method="GET")
+            with urllib.request.urlopen(request, timeout=30) as response:
+                body = response.read()
+                return {"route": route, "status": response.status, "bytes": len(body),
+                        "wall_seconds": time.monotonic() - started}
+        for index in range(10):
+            started, before = time.monotonic(), sample()
+            with ThreadPoolExecutor(max_workers=7) as pool:
+                responses = list(pool.map(get, routes))
+            result["rounds"].append({"reads": responses, **delta(before, sample())})
+            if index < 9:
+                time.sleep(max(0, 20 - (time.monotonic() - started)))
+        result["median_slowest_seconds"] = statistics.median(
+            max(row["wall_seconds"] for row in r["reads"]) for r in result["rounds"])
+        result["median_cpu_seconds"] = statistics.median(r["cpu_seconds"] for r in result["rounds"])
+        result["bounds_pass"] = result["median_slowest_seconds"] < 4 and result["median_cpu_seconds"] < 3.5
+    print(json.dumps(result, indent=2))
+    return 0 if args.idle_only or result["bounds_pass"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(hosted_acceptance())
+
+import pytest
 
 from services.control_plane.bff.core import owner_reads as reads
 from services.control_plane.bff.tests.test_cockpit_fanout_cpu import (
     hosted_client, ROUTES, stable, source,
 )
+from services.control_plane.bff import downstream_health_monitor as health
+from services.control_plane.bff.personas import service as ps
 
 _profile_route = ContextVar("cpu_evidence_route", default=None)
 
@@ -39,7 +125,7 @@ def test_profile_cold_concurrent_routes(hosted_client):
             elapsed = time.thread_time() - started
             if stack:
                 stack[-1][2] += elapsed
-            if route and ("/bff/" in code.co_filename and "/tests/" not in code.co_filename
+            if route and ("/services/" in code.co_filename and "/tests/" not in code.co_filename
                           or "/json/encoder.py" in code.co_filename
                           or code.co_filename.endswith("/copy.py")):
                 key = f"{code.co_filename.split('/bff/')[-1]}:{code.co_firstlineno}:{code.co_name}"
@@ -83,3 +169,213 @@ def test_profile_cold_concurrent_routes(hosted_client):
         assert {r: d["payload"] for r, d in results.items()} == {
             r: d["payload"] for r, d in before["routes"].items()
         }
+
+
+def test_directory_wrapper_is_sized_only_at_its_owner_source(hosted_client, monkeypatch):
+    client, server = hosted_client
+    sized = Counter()
+    original = reads._snapshot_size
+
+    def count(value):
+        key = value[0]
+        if isinstance(key, tuple) and len(key) == 3 and isinstance(key[2], tuple):
+            sized[key[2][0]] += 1
+        return original(value)
+
+    monkeypatch.setattr(reads, "_snapshot_size", count)
+    auth = {"Authorization": source._make_auth_header()}
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        results = list(pool.map(lambda route: client.get(route, headers=auth), ROUTES[:7]))
+    assert [r.status_code for r in results] == [200] * 7
+    assert sized["persona_directory_list_shared"] == 0
+    assert sized["pcr_personas"] == 1
+    assert sized["persona_records_merged"] == 1
+    assert server.snapshot_counts()["personas_collection"] == 1
+    assert server.ledger.calls == 1
+
+
+def test_unchanged_health_registry_is_resolved_per_pass_not_per_target(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("PANTHEON_BFF_HEALTH_TARGETS_JSON", json.dumps({
+        f"owner-{n}": f"http://owner-{n}.invalid" for n in range(32)
+    }))
+    monitor = health.DownstreamHealthMonitor(state_path=str(tmp_path / "health.sqlite3"))
+    registry_calls, probes = [], []
+    tick = [datetime.now(timezone.utc)]
+    monkeypatch.setattr(health, "_utc_now_rfc3339", lambda: tick[0].isoformat())
+    original = monitor._configured_target_json
+
+    def registry():
+        registry_calls.append(1)
+        return original()
+
+    def probe(url, timeout):
+        probes.append(url)
+        return True, 200, ""
+
+    monkeypatch.setattr(monitor, "_configured_target_json", registry)
+    monkeypatch.setattr(health, "_probe_http", probe)
+    monkeypatch.setattr(health, "_probe_file_health", lambda *a, **k: (True, 200, ""))
+    # Exercise the real probe, result handling, SQLite store and heartbeat
+    # composition across four simulated 30-second ticks. No HTTP writer.
+    monkeypatch.setattr(health, "_post_json", lambda *a, **k: (True, 200))
+
+    async def run():
+        for _ in range(4):
+            await monitor._probe_all()
+            tick[0] += timedelta(seconds=30)
+    asyncio.run(run())
+    assert len(registry_calls) == 4  # one parse per pass, including event/heartbeat composition
+    assert len(probes) == 32 * 4
+
+
+def test_empty_health_flush_does_no_executor_work_then_flushes_new_samples(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_BFF_HEALTH_TARGETS_JSON", '{"owner":"http://owner.invalid"}')
+    monitor = health.DownstreamHealthMonitor(state_path=str(tmp_path / "health.sqlite3"),
+                                           telemetry_service_jwt="local-fixture-token")
+    calls = []
+    original = monitor.flush_outcomes_sync
+
+    def flush():
+        calls.append(1)
+        return original()
+
+    monkeypatch.setattr(monitor, "flush_outcomes_sync", flush)
+
+    async def run():
+        for _ in range(60):
+            assert await monitor.flush_outcomes() == []
+        assert calls == []
+        monitor.record_downstream_outcome(target_name="owner", ok=True, status_code=200)
+        await monitor.flush_outcomes()
+        assert len(calls) == 1
+        assert monitor.pending_outcome_stats()["pending_samples"] == 0
+        assert monitor._store.list_probes()["owner"].ok
+    asyncio.run(run())
+
+
+def test_profile_background_jobs(hosted_client, tmp_path, monkeypatch):
+    """Measure real job bodies with local owners; never infer hosted thread names.
+
+    PostgreSQL/network boundaries are injected. Costs include local SQLite and
+    loopback HTTP, not remote owner CPU. Mutation ports only record calls.
+    """
+    from services.control_plane.bff.auth.service import ProviderReadinessCache
+    from services.control_plane.bff.core import lifespan
+    from services.control_plane.bff.agora.evidence.worker import run_extraction_batch
+    from services.control_plane.bff.events.router import _default_frontend_bff_event_stream
+
+    client, server = hosted_client
+    base_url = f"http://127.0.0.1:{server.port}"
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("PANTHEON_BFF_HEALTH_TARGETS_JSON", json.dumps({
+        f"owner-{n}": f"{base_url}/owner-{n}" for n in range(32)
+    }))
+    # Remove inherited target URL configuration: only this loopback fixture
+    # and local worker heartbeat files may be probed.
+    for name in list(os.environ):
+        if name.startswith("PANTHEON_") and name.endswith("_URL"):
+            monkeypatch.setenv(name, base_url)
+    monitor = health.DownstreamHealthMonitor(state_path=str(tmp_path / "health.sqlite3"))
+    monkeypatch.setattr(health, "_probe_file_health", lambda *a, **k: (True, 200, ""))
+    monkeypatch.setattr(health, "_post_json", lambda *a, **k: (True, 200))
+
+    samples, counts = {}, Counter()
+
+    def measure(name, fn, cadence, iterations=3):
+        values = []
+        for _ in range(iterations):
+            started = time.process_time()
+            fn()
+            values.append(time.process_time() - started)
+        samples[name] = {"cpu_seconds_per_run": values, "cadence_seconds": cadence}
+
+    def provider():
+        counts["provider_reads"] += 1
+        return reads.http_request_json(base_url + "/provider-status")
+
+    cache = ProviderReadinessCache(probe=provider)
+    measure("provider_readiness", lambda: asyncio.run(cache.refresh()), 30)
+
+    # Startup-only JWKS fetch through the actual auth cache, with local bytes.
+    monkeypatch.setenv("PANTHEON_BFF_JWKS_URI", base_url + "/jwks")
+    measure("jwks_prewarm", lifespan._prewarm_jwks_cache, None, iterations=1)
+
+    tick = [datetime.now(timezone.utc)]
+    monkeypatch.setattr(health, "_utc_now_rfc3339", lambda: tick[0].isoformat())
+    def run_probe():
+        asyncio.run(monitor._probe_all())
+        tick[0] += timedelta(seconds=30)
+    measure("health_probe_and_loop12_composition", run_probe, 30)
+    measure("outcome_flush_empty", lambda: asyncio.run(monitor.flush_outcomes()), 1)
+    measure("delivery_poll_empty", monitor._deliver_due_sync, 1)
+    measure("storage_maintenance", monitor._maintain_storage_sync, health._STORAGE_MAINTENANCE_INTERVAL_SECONDS)
+
+    writer = monitor._loop_12_writer_for("local-profile-no-database")
+    async def record_local(record):
+        merged = writer.store._merge_record(None, record, now=datetime.now(timezone.utc))
+        writer.store.validate_record(merged)
+        counts["loop12_owner_writes"] += 1
+    monkeypatch.setattr(writer.store, "upsert_record", record_local)
+    measure("loop12_heartbeat_writer", lambda: asyncio.run(writer.record_heartbeat(
+        loop_id="bff_health_monitoring", truth_level="reconciled_live_proof",
+        desired_state={"present": True, "source": "fixture", "checked_at": "2026-11-30T00:00:00Z"},
+        downstream_actual_state={"status": "ready", "source": "fixture", "checked_at": "2026-11-30T00:00:00Z"},
+    )), 30)
+    measure("startup_replay_empty", lambda: lifespan.replay_submitted_commands(
+        SimpleNamespace(_get_all_commands=lambda: []), lambda _: None,
+    ), None, iterations=1)
+
+    # Full reconciler scan/projection on the 170 typed ledger records. Keep
+    # pending state pending; terminal persistence/owner writes are recording ports.
+    def list_all():
+        counts["ledger_scans"] += 1
+        return copy.deepcopy(server.ledger.records)
+    monkeypatch.setattr(server.ledger, "list_all", list_all, raising=False)
+    monkeypatch.setattr(server.ledger, "list_non_terminal", lambda **k: [server.ledger.records[4]], raising=False)
+    monkeypatch.setattr(ps, "_persona_readback_snapshot", lambda: ({}, [], []))
+    monkeypatch.setattr(ps, "_persist_persona_provisioning_terminal_transition", lambda *a, **k: counts.update(["terminal_writes"]))
+    # Already enrolled succeeded records; no invented new provisioning work.
+    for record in server.ledger.records:
+        if record.state == "succeeded":
+            record.references["paper_enrollment"] = {
+                "status": "enrolled", "steps": {"publish": {"status": "current"}},
+            }
+            record.references["paper_risk_policy_renewal"] = {"next_check_at": "2099-01-01T00:00:00Z"}
+    token = reads.authorization.set(source._make_auth_header())
+    try:
+        measure("persona_provisioning_pass", ps._reconcile_persona_provisioning_pass, 5)
+    finally:
+        reads.authorization.reset(token)
+
+    # The durable discovery SQL executes through an injected empty owner. The
+    # row/lease scan belongs to PostgreSQL; it is not charged to BFF Python.
+    class EmptyInbox:
+        backend = "postgres"
+        _inbox_table = "agora.dataset_inbox"
+
+        @contextmanager
+        def _connect(self):
+            counts["evidence_discovery_reads"] += 1
+            yield SimpleNamespace(execute=lambda *a, **k: SimpleNamespace(fetchall=lambda: []))
+    measure("agora_evidence_empty", lambda: run_extraction_batch(EmptyInbox(), worker_id="local-profile"), 5)
+
+    # A disconnected SSE generator does no work; connected liveness clients
+    # format one heartbeat/15s and queue-backed channels await new events.
+    async def sse_tick():
+        async def no_wait(seconds):
+            counts["sse_waits"] += 1
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "sleep", no_wait)
+            stream = _default_frontend_bff_event_stream(("system",))
+            await anext(stream)
+            await anext(stream)
+            await stream.aclose()
+    measure("sse_connected_heartbeat", lambda: asyncio.run(sse_tick()), 15)
+    output = os.getenv("COCKPIT_BACKGROUND_OUTPUT")
+    if output:
+        Path(output).write_text(json.dumps({"jobs": samples, "counts": counts,
+                                           "owner_calls": server.snapshot_counts()}, indent=2))
+    assert counts["provider_reads"] == 3
+    assert counts["evidence_discovery_reads"] == 3
+    assert counts["sse_waits"] == 3

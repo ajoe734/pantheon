@@ -2410,6 +2410,10 @@ class DownstreamHealthMonitor:
         self._store = _DurableHealthStore(configured_state_path)
 
         self._state: Dict[str, DownstreamProbeResult] = self._store.list_probes()
+        # One immutable configuration view per probe pass, propagated to its
+        # worker threads. Independent reads and later passes still resolve
+        # current configuration; no cross-tick cache or stale readiness.
+        self._probe_registry = contextvars.ContextVar("health_probe_registry", default=None)
         self._open_incident_ids: Dict[str, str] = {
             name: str(value["incident_id"])
             for name, value in self._store.list_incidents().items()
@@ -2544,6 +2548,9 @@ class DownstreamHealthMonitor:
         return targets
 
     def _resolve_target_registry(self) -> Dict[str, DownstreamTarget]:
+        current = self._probe_registry.get()
+        if current is not None:
+            return current
         targets: Dict[str, DownstreamTarget] = {}
         urls_seen: set[str] = set()
         for target in self._configured_target_json():
@@ -2784,6 +2791,13 @@ class DownstreamHealthMonitor:
 
     async def _probe_all(self) -> None:
         targets = self._resolve_target_registry()
+        token = self._probe_registry.set(targets)
+        try:
+            await self._probe_targets(targets)
+        finally:
+            self._probe_registry.reset(token)
+
+    async def _probe_targets(self, targets: Dict[str, DownstreamTarget]) -> None:
         if not targets:
             await asyncio.to_thread(self._deliver_due_sync)
             return
@@ -2806,7 +2820,6 @@ class DownstreamHealthMonitor:
                     target.name,
                     target.base_url,
                     health_path=target.health_path,
-                    component_kind=target.component_kind,
                     checked_at=observed_at,
                     window_started_at=window_started_at,
                 )
@@ -2975,15 +2988,11 @@ class DownstreamHealthMonitor:
         base_url: str,
         *,
         health_path: Optional[str] = None,
-        component_kind: Optional[str] = None,
         checked_at: Optional[str] = None,
         window_started_at: Optional[str] = None,
     ) -> DownstreamProbeResult:
-        # _probe_all already resolved and validated the complete registry.
-        # Keep the fallback for independent callers, without reparsing every
-        # configured target once per target on every scheduled probe.
-        target = self._resolve_target_registry().get(name) if component_kind is None else None
-        kind = component_kind or (target.component_kind if target else "http_service")
+        target = self._resolve_target_registry().get(name)
+        kind = target.component_kind if target else "http_service"
         started = time.monotonic()
         if kind == "file_worker":
             file_path = health_path or (target.health_path if target else None) or base_url.removeprefix("file://")
