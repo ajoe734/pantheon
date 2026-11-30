@@ -513,6 +513,17 @@ def select_pair(backend, frontend, backend_tip, frontend_tip, served_backend, se
     return tuple(picked)
 
 
+def merge_gate_skips(result, reselect_skips):
+    """Keep every frontend gate skip either selection observed. A commit skipped again by the
+    pre-dispatch re-selection carries that fresher record (gate state and selected_instead);
+    those records are marked selection=pre_dispatch."""
+    if not reselect_skips:
+        return result
+    fresh = {skip["frontend_sha"]: {**skip, "selection": "pre_dispatch"} for skip in reselect_skips}
+    merged = [fresh.pop(skip["frontend_sha"], skip) for skip in result.get("frontend_gate_skips") or []]
+    return {**result, "frontend_gate_skips": merged + list(fresh.values())}
+
+
 def reconcile(backend, frontend, *, fe_url, bff_url, apply=False, fetch=fetch_url_json, sleep=time.sleep,
               quiet_windows=None, now=None):
     result = inspect_pair(backend, frontend, fe_url=fe_url, bff_url=bff_url, fetch=fetch)
@@ -533,8 +544,11 @@ def reconcile(backend, frontend, *, fe_url, bff_url, apply=False, fetch=fetch_ur
     # candidate that is no longer on dev, supersedes; a tip moving past an unchanged
     # candidate does not.
     now_backend, now_frontend = backend.get_ref("dev"), frontend.get_ref("dev")
+    reselect_skips = []
     reselected = select_pair(backend, frontend, now_backend, now_frontend,
-                             result.get("served_backend"), result.get("served_frontend"))
+                             result.get("served_backend"), result.get("served_frontend"),
+                             frontend_gate_skips=reselect_skips)
+    result = merge_gate_skips(result, reselect_skips)
     if reselected != (result["backend_sha"], result["frontend_sha"]):
         return {**result, "state": "superseded_before_dispatch"}
     active_url = busy(backend, frontend)
@@ -580,6 +594,8 @@ def frontend_gate_skip_lines(result):
             used = f"served frontend {instead} used"
         else:
             used = f"older frontend {instead} used"
+        if skip.get("selection") == "pre_dispatch":
+            used += " at pre-dispatch re-selection"
         lines.append(f"- frontend gate skip: frontend {skip.get('frontend_sha')} held back ({gate}); "
                      f"{used}; rerun that gate run to make the commit eligible\n")
     return "".join(lines)

@@ -904,3 +904,57 @@ def test_skip_is_reported_even_when_nothing_is_dispatched():
     result = run(apply=True)
     assert result["state"] == "waiting_for_ci" and not backend.dispatches
     assert F446 in summary_lines(result) and "frontend gate skip" in summary_lines(result)
+
+
+def test_gate_turning_red_between_inspection_and_pre_dispatch_is_reported_when_superseded():
+    # Reviewer reproduction: the tip gate is green at inspection, then reads in_progress on the
+    # pre-dispatch re-selection; the selection changes (no dispatch) and the skip must be reported.
+    backend, frontend, run = frontend_case(gate_446=("completed", "success"))
+    original = frontend.request
+    def request(method, path):
+        payload = original(method, path)
+        if FRONTEND_GATE in path and frontend.gate_reads == 1:
+            frontend.gate[-1] = (GATE_446, F446, "in_progress", None)
+        return payload
+    frontend.request = request
+    result = run(apply=True)
+    assert result["state"] == "superseded_before_dispatch" and not backend.dispatches
+    assert frontend.gate_reads == 2
+    [skip] = result["frontend_gate_skips"]
+    assert skip["frontend_sha"] == F446 and skip["gate_run_id"] == GATE_446
+    assert (skip["gate_status"], skip["gate_conclusion"]) == ("in_progress", None)
+    assert skip["selected_instead"] == F87 and skip["selection"] == "pre_dispatch"
+    text = summary_lines(result)
+    assert f"frontend gate skip: frontend {F446}" in text and "in_progress/None" in text
+    assert f"older frontend {F87} used at pre-dispatch re-selection" in text
+
+
+def test_new_skipped_tip_with_unchanged_selected_pair_is_reported_on_dispatch():
+    # Inspection sees tip F87 (both green); before dispatch dev moves to F446 whose gate failed.
+    # The re-selection still picks F87, so the pair is unchanged and dispatched with the skip.
+    backend, frontend, run = frontend_case()
+    tips = iter([F87, F446])
+    frontend.get_ref = lambda ref: next(tips)
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["frontend_sha"] == F87
+    [skip] = result["frontend_gate_skips"]
+    assert skip["frontend_sha"] == F446 and skip["gate_run_id"] == GATE_446
+    assert skip["selected_instead"] == F87 and skip["selection"] == "pre_dispatch"
+    assert f"frontend gate skip: frontend {F446}" in summary_lines(result)
+
+
+def test_skip_seen_by_both_selections_is_reported_once_with_the_fresher_record():
+    backend, frontend, run = frontend_case()
+    original = frontend.request
+    def request(method, path):
+        payload = original(method, path)
+        if FRONTEND_GATE in path and frontend.gate_reads == 1:
+            frontend.gate[-1] = (GATE_446, F446, "completed", "cancelled")
+        return payload
+    frontend.request = request
+    result = run(apply=True)
+    assert result["state"] == "dispatched" and backend.dispatches[0][1]["frontend_sha"] == F87
+    [skip] = result["frontend_gate_skips"]
+    assert (skip["gate_status"], skip["gate_conclusion"]) == ("completed", "cancelled")
+    assert skip["selection"] == "pre_dispatch"

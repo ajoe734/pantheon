@@ -142,7 +142,10 @@ is read as GitHub reports it on the run (the latest attempt); job and step names
   whatever the state: `- frontend gate skip: frontend <sha> held back (<gate run id>
   <status>/<conclusion> | no dev push run); older frontend <sha> used | served frontend <sha>
   used | no frontend commit selected; rerun that gate run to make the commit eligible`. The
-  JSON result carries the same records under `frontend_gate_skips`.
+  JSON result carries the same records under `frontend_gate_skips`. Skips seen by the
+  pre-dispatch re-selection are kept too (marked `selection: pre_dispatch`, line suffix
+  `at pre-dispatch re-selection`), including when the gate changed after inspection and the
+  run ends `superseded_before_dispatch`, or when a new gate-red tip leaves the pair unchanged.
 - **Budget.** No workflow file, deploy script, workflow input or recurring job changes. Per
   selection at most one extra GitHub list read (dev push runs of the gate), only when a
   frontend commit reaches the gate check; selection cadence is unchanged.
