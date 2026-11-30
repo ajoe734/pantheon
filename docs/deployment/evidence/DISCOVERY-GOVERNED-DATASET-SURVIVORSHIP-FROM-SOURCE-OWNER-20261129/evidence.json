@@ -3,19 +3,19 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "register_class": "RC2",
-  "status": "source_candidate_budget_and_hosted_acceptance_held",
-  "source_base": "dd23f0f4977982ff705743ffba0b6fd9f519b61e",
+  "status": "source_ready_for_independent_review_hosted_acceptance_pending",
+  "source_base": "a51ff49ba2c3acd556bfe19d22614ebfaa71be71",
   "scope": "Research consumer of the public source-owned exact-session daily_bars attestation; same adapter for template searches and card rules. No source policy, data, deployment or memory-limit change.",
   "contract": {
     "public_import": "from services.source_ingestion.survivorship_attestation import attest_daily_bars_window",
     "call": "attest_daily_bars_window(root, candidate_pool_market.trading_sessions)",
     "window_validation": "The complete sorted list of sessions actually retained in screen bars is passed. The returned first/last/session count must equal its summary. The owner binds the complete list into evidence_digest; the public API does not return that list. Consumer memo additionally keys every requested session, never just endpoints/count.",
     "flags": "Only literal owner True with matching window and a nonempty evidence_digest becomes True. Mismatch/error/timeout fail closed.",
-    "memo": "One process-local normalized bool pair, keyed by (tuple(exact_sessions), evidence_digest). Always call the owner first so its evidence invalidation runs; never bypass it with a dataset id. False current values cannot reuse earlier true values even with the same digest.",
+    "memo": "One process-local normalized bool pair, keyed by (tuple(exact_sessions), evidence_digest). Always call the owner first so its evidence invalidation runs; never bypass it with a dataset id. False current values cannot reuse earlier true values even with the same digest. A second demand invokes the same public owner once; the owner checks current signatures and serves its memo without Parquet when evidence is unchanged. Local two-demand test uses actual source manifests/Parquet and proves this, plus one owner call per search run.",
     "reasons": "Full owner reasons/gaps retained in market.survivorship_attestation, including owner failures without a digest. Search refusal appends delisted/suspended reasons and gaps: each serialized section <=400 characters, entire reason <=2048 characters.",
     "measurement": "Each existing search receipt now carries flags, owner window, requested sessions SHA256, owner digest, read elapsed/deadline and cgroup memory.peak. A receipt is replaced on each run, not appended as a new history. Existing supplied candidate_pool_market payloads retain their previous behavior.",
     "timeout_seconds": 90,
-    "timeout_status": "PROVISIONAL; not accepted. >2x the source owner candidate cold measurement of 42.5833946900093 seconds. Source evidence contains no deployed p95. New combined sample below is 64.39896955998847 seconds; one sample is not p95. Owner/coordinator must supply deployed p95 before this acceptance item can pass.",
+    "timeout_status": "PROVISIONAL per coordinator: 64.39896956s hosted cold combined read + 25.60103044s margin (39.75%) = 90s. The source task archived evidence and canonical closeout have no deployed p95. No percentile is inferred from a single cold sample; a timeout refuses with both flags false.",
     "timeout_lifetime": "One daemon read thread at most per process, guarded by a semaphore. A timeout discards the result and refuses later reads while the prior synchronous call remains in flight. Python cannot safely kill that call; process exit clears it. No timeout retry loop or accumulating executor queue."
   },
   "runtime_budget": {
@@ -23,16 +23,30 @@
     "persistent_writers_added": 0,
     "jobs_added": 0,
     "files_tables_queues_added": 0,
-    "persistent_growth_bytes_per_day": 0,
+    "persistent_growth_bytes_per_day": "No new rows or files. Added metadata <1 KiB per existing search receipt; refusal <=2 KiB in its existing reason field. At 3 personas x 1 daily demand, <=18 KiB/day extra across demand and Research-run copies; at 4 measures each (12 demands), <=72 KiB/day. Demand receipt fields replace prior values; historical Research runs retain their existing lifecycle.",
     "existing_receipt_metadata": "One fixed set of scalar diagnostics per existing search receipt, replaced each run; <1 KiB extra for the normal owner contract. Refusal remains capped at 2048 characters. Existing demand/run stores and their retention/cleanup remain authoritative; no new writer or history.",
     "consumer_memo_cap": "One bool pair + exact-window key (owner maximum 800 sessions and 64-character SHA256); <64 KiB of key/scalar Python objects. Cleared on a new key or invalid evidence; process exit releases it.",
     "owner_memo_cap": "Existing source owner cache: at most 8 entries / 8 MiB, oldest-entry eviction and process-exit cleanup; unchanged.",
-    "task_budget_bytes": 268435456,
     "observed_live_service_limits_bytes": {
       "research-orchestrator-svc": 1073741824,
       "alpha-replication-worker": 805306368
     },
-    "budget_verdict": "HELD. Isolated read exited 0, but process RSS peak was 264.4140625 MiB and cgroup memory.peak reached the entire 256 MiB cap. RSS and cgroup accounting differ (including shared pages/reclaim); this is not an OOM claim or proof of safe headroom. Stop per task brief; do not raise any limit. Coordinator must resolve the stale stated budget versus live limits and arrange a justified combined-memory acceptance measurement."
+    "budget_verdict": "Stale 256 MiB hold lifted by coordinator. Compare sampled combined anon peak and remaining headroom below with actual 1024/768 MiB limits. Total cgroup peak includes reclaimable page cache and is reported separately, without calling it anon. Actual deployed-process gate proof remains pending.",
+    "anon_peak_method": "Maximum memory.stat anon sampled every 10 ms by one diagnostic thread while dataset + screen payload + source attestation coexist in a fresh read-only container; sampling can miss shorter spikes. This is a candidate measurement, not the resident service high-water mark.",
+    "count_and_cleanup": "Existing registered research_demands.json writer in docs/operations/storage-manifest.json: up to 12 open demands (3 personas x 4 measures), 30-day demand TTL, closed gate/artifact body compaction after 60 days. Diagnostic fields are one fixed set per receipt, no arrays/history. Historical rows are not deleted by the existing store; no new retention cap or cleanup job is added. Existing retention risk is recorded as a residual.",
+    "live_services_readback": {
+      "method": "Read-only docker inspect and docker exec cat memory.max/memory.peak/memory.stat before probe; existing services unchanged.",
+      "research-orchestrator-svc": {
+        "limit_bytes": 1073741824,
+        "memory_peak_bytes": 313458688,
+        "current_anon_bytes": 138014720
+      },
+      "alpha-replication-worker": {
+        "limit_bytes": 805306368,
+        "memory_peak_bytes": 206987264,
+        "current_anon_bytes": 89743360
+      }
+    }
   },
   "validation": [
     {
@@ -49,10 +63,20 @@
       "command": "git diff --check",
       "exit_code": 0,
       "result": "passed"
+    },
+    {
+      "command": "timeout 45 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py -k second_demand",
+      "exit_code": 0,
+      "result": "1 passed, 62 deselected in 2.75s; actual source memo serves second demand with Parquet entry points forbidden."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/research/alpha_replication/test_card_production_wiring.py",
+      "exit_code": 0,
+      "result": "Before refresh: 96 passed, 363 warnings in 75.25s. After merging current dev 291b55b19 (source capture dedup): 96 passed, 363 warnings in 87.52s. Both bounded batches fully collected."
     }
   ],
   "candidate_hosted_data_measurement": {
-    "status": "observed_only_not_deployed_or_accepted",
+    "status": "historical_observation_256_mib_budget_superseded",
     "host": {
       "vm": "pantheon-dev-deploy",
       "project": "pantheon-dev-20260902",
@@ -123,32 +147,67 @@
       }
     ],
     "terminal_shell_output": "container_python_exit=0 memory.peak=268435456",
-    "control_read_race": "A concurrent docker exec to collect memory.events lost the race with normal container removal (exit 1, not running); memory.events was not collected. Do not infer OOM counters from this attempt."
+    "control_read_race": "A concurrent docker exec to collect memory.events lost the race with normal container removal (exit 1, not running); memory.events was not collected. Do not infer OOM counters from this attempt.",
+    "budget_disposition": "Retained historical sample; its 256 MiB cap was a diagnostic constraint, not either live service limit. See coordinator resolution above."
   },
   "hosted_acceptance": {
-    "status": "blocked",
+    "status": "pending_review_merge_deploy_and_attested_gate",
     "deployed_candidate": false,
     "real_gate_attempt_observed": false,
     "acceptance": "First actual template search or card-rule gate result on a window the source owner attests, after exact reviewed source is deployed; include flags, owner reasons/gaps, exact screened sessions, measured call latency and combined memory.peak.",
     "observed_false_flags": "Expected data state, not acceptance: 71 missing venue captures plus 6 weekdays; 477 suspension gaps. No fixture run or diagnostic-only read counts as a real gate attempt.",
     "remaining": [
-      "Resolve combined-memory budget hold without increasing limits in this task.",
-      "Obtain deployed owner cold p95 and set a justified timeout; 90s remains provisional.",
       "Assigned different-family Claude2 exact-head review and supervisor merge.",
-      "Deploy exact reviewed head and observe a real gate result; missing source evidence must be repaired by its existing owners."
-    ]
+      "Deploy exact reviewed head through existing release lane and bind hosted manifest/service identities.",
+      "Observe first real gate result on an owner-attested window, including process memory.peak and measured owner latency. Current false results are only observed data state. Source repair/recollection remains with existing RC2 owners."
+    ],
+    "existing_chain_probe": "acceptance/probes/discovery-pipeline (read-only existing discovery probe; unchanged). Task-specific attested gate and consumer identity read below supplements it.",
+    "read_only_probe": {
+      "language": "python3",
+      "run": "Inside deployed research-orchestrator-svc: execute newline-joined python_lines with argv[1] pointing to its real research_runs.json. Exit 0 only for a recorded real gate attempt with both owner flags true; 1 for false/no gate; assertion for consumer source mismatch. Pair manifest/image identity and service health must be verified separately before counting acceptance.",
+      "python_lines": [
+        "\"\"\"Run inside the deployed Research container against its real research_runs.json.\"\"\"",
+        "import hashlib, json, sys",
+        "from pathlib import Path",
+        "from services.research import template_demand_search as consumer",
+        "expected_consumer_sha256 = '89dbda3d2f792a5fced87314c58ac4bb3414f7056bcd5d92e8dca24e1a39eaf4'",
+        "assert hashlib.sha256(Path(consumer.__file__).read_bytes()).hexdigest() == expected_consumer_sha256, 'consumer_not_deployed'",
+        "runs = json.loads(Path(sys.argv[1]).read_text())",
+        "observations = []",
+        "for run in runs.values():",
+        "    search = run.get('template_search') or {}",
+        "    att = search.get('survivorship') or {}",
+        "    read = att.get('read') or {}",
+        "    if not read:",
+        "        continue",
+        "    attempts = search.get('attempts') or {}",
+        "    accepted = (att.get('includes_delisted') is True and att.get('includes_suspended') is True",
+        "                and bool(att.get('evidence_digest')) and bool(att.get('screened_sessions_digest'))",
+        "                and any(isinstance(a.get('gate'), dict) and a['gate'] for a in attempts.values())",
+        "                and isinstance(read.get('elapsed_seconds'), (int, float))",
+        "                and read['elapsed_seconds'] < read['timeout_seconds']",
+        "                and isinstance(read.get('cgroup_memory_peak_bytes'), int))",
+        "    observations.append({'run_id':run['run_id'], 'run_at':search.get('run_at'),",
+        "                         'survivorship':att, 'reason':search.get('reason'),",
+        "                         'gate_attempts':len(attempts), 'accepted':accepted})",
+        "print(json.dumps({'observations':observations,",
+        "                  'current_service_memory_peak_bytes':int(Path('/sys/fs/cgroup/memory.peak').read_text())}, sort_keys=True))",
+        "sys.exit(0 if any(row['accepted'] for row in observations) else 1)"
+      ],
+      "execution_status": "Not run on hosted: candidate consumer is not deployed; no actual attested gate claimed."
+    }
   },
   "residual_findings": [
     {
       "class": "RC2",
       "owner": "2dc972b7",
-      "finding": "Brief says 256 MiB worker budget; running research/card services are already configured for 1 GiB/768 MiB respectively. Candidate combined RSS exceeds 256 MiB and cgroup peak saturates that isolated cap. No limit changed; budget disposition remains external."
+      "finding": "RESOLVED budget discrepancy: coordinator corrected AC4 to actual calling-service limits 1024 MiB search / 768 MiB card. No limit changed. Standalone combined anon evidence does not replace deployed gate proof."
     },
     {
       "class": "RC2",
       "owner": "cb4f6795",
       "task": "SOURCE-SURVIVORSHIP-ATTESTATION-WINDOW-READ-20261129",
-      "finding": "Dependency is canonically satisfied, but its committed evidence has no deployed-image p95. Need external measurement, not reopening or blocking on the completed dependency."
+      "finding": "No deployed owner p95 in archived dependency evidence. Coordinator explicitly authorized provisional 90s based on 64.399s + 25.601s margin; no dependency re-block or false p95 claim. Report deployed latency in hosted proof."
     },
     {
       "class": "RC2",
@@ -161,6 +220,150 @@
       "owner": "cb4f6795",
       "task": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
       "finding": "Actual screened window has 477 suspension evidence gaps. Consumer never invents missing lineage/status/calendar evidence."
+    },
+    {
+      "class": "RC2",
+      "owner": "cb4f6795",
+      "finding": "Hosted source evidence changed during cold attestation on the first resumed measurement, failing closed. A concurrently changing window cannot prove a warm memo or attested gate; source writers/recollection remain outside this consumer task."
+    },
+    {
+      "class": "RC2",
+      "owner": "2dc972b7 / cb4f6795",
+      "finding": "At isolated card 768 MiB limit, cgroup peak reached limit due to cache pressure (sampled anon 275.06 MiB, no OOM); cold owner exceeded provisional 90s, and later in-flight call was refused. No deployed p95, no deadline/limit increase. Source latency and real resident-service combined peak remain hosted proof obligations."
+    },
+    {
+      "class": "RC2",
+      "owner": "2dc972b7",
+      "finding": "Existing storage-manifest entry says closed demand rows are retained; Research-run JSON also retains historical runs. Added fixed diagnostics do not create rows, but add <=3 KiB per existing receipt copy (metadata + bounded reason); no lifetime row cap/cleanup is introduced. Retention remains with the existing research writer owner, outside this consumer task."
     }
-  ]
+  ],
+  "coordinator_resolution": {
+    "source": "Canonical task next / task-scoped brief, RC2 coordinator 2dc972b7, 2026-11-30T12:45Z",
+    "budget": "256 MiB in AC4 was a coordinator error copied from MAX_DATASET_SYMBOLS commentary. Use actual calling-service cgroup limits: search 1024 MiB, card 768 MiB. No limit change.",
+    "deadline": "Use deployed owner p95 if available; otherwise 64.399s actual hosted cold measurement plus stated margin, explicitly provisional and fail closed.",
+    "closure": "Continue independent Claude2 exact-head review and supervisor merge. False flags are observed data state, not AC3 acceptance."
+  },
+  "hosted_race_observation": {
+    "exit_code": 1,
+    "log_sha256": "527172d6d14b84a369fb295061d289d7fb25356f77090f60988ee2174e4075cb",
+    "cold_seconds": 62.35654856998008,
+    "sampled_anon_peak_bytes": 292155392,
+    "process_peak_rss_mib": 336.015625,
+    "cgroup_memory_peak_bytes": 805306368,
+    "result": "Source evidence changed during attestation; source digest absent, both flags false, consumer retains reason and adds MissingEvidenceDigest. The warm-memo assertion failed; this batch is NOT passed or accepted. No memory.events collection for this attempt."
+  },
+  "candidate_card_budget_observation": {
+    "exit_code": 1,
+    "log_sha256": "ab24ba1996d455e9de894be2814115547bc630fd24077d2694cc899a2e530cc5",
+    "probe_loader_sha256": "d5c6bebc4f11406c1cedaddc1d07a68839f08fb167e804371a0416f821aae2a4",
+    "memory_limit_bytes": 805306368,
+    "sampled_anon_peak_bytes": 288423936,
+    "process_peak_rss_mib": 333.37890625,
+    "cgroup_memory_peak_bytes": 805306368,
+    "anon_headroom_card_bytes": 516882432,
+    "memory_events": {
+      "max": 1467,
+      "oom": 0,
+      "oom_kill": 0
+    },
+    "elapsed_seconds": 90.01724905398441,
+    "timeout_seconds": 90.0,
+    "result": "Cold read timed out, both flags false. Second adapter call was refused while first remained in flight (owner_calls=1). Not a warm memo hit and NOT passed/accepted. The loader printed identical_window_and_digest=true before asserting; that field was a hardcoded expectation in this failed diagnostic, NOT a verified digest match (digest was null). Corrected to actual comparison in subsequent loader."
+  },
+  "candidate_hosted_repeat_measurement": {
+    "status": "observed_only_not_deployed_or_accepted",
+    "exit_code": 0,
+    "image_id": "sha256:a72a39e984cb167c6a8087ddb6d6f19c38223ee4bea91fda7e5be0553a9e0574",
+    "method": "Fresh container of running research image; only candidate consumer loaded from stdin. Real governed dataset and public source owner come from deployed image/volume. Two adapter calls represent successive demand windows; focused tests separately exercise two real search runs. No demand or gate was created.",
+    "constraints": {
+      "network": "none",
+      "root_filesystem": "read-only",
+      "cpus": 1,
+      "memory_bytes": 1073741824,
+      "memory_swap_bytes": 1073741824,
+      "data_mount": "pantheon_source-ingest-data:/data/source-ingest:ro",
+      "bytecode_writes": false,
+      "cleanup": "docker run --rm"
+    },
+    "consumer_sha256": "89dbda3d2f792a5fced87314c58ac4bb3414f7056bcd5d92e8dca24e1a39eaf4",
+    "probe_loader_sha256": "333743c2bfef2383677f2dc2c77daa29b4f908ee40889f084631b647ea34182c",
+    "log_sha256": "76d488f315166f9403e13a9b4c71cdc9c3e23e80a3dbfba1babc980714dd7ebe",
+    "terminal_output": [
+      {
+        "stage": "imports_loaded",
+        "peak_rss_mib": 81.98828125,
+        "memory_peak_bytes": 64217088,
+        "anon_peak_bytes": 0,
+        "anon_sample_count": 0,
+        "consumer_sha256": "89dbda3d2f792a5fced87314c58ac4bb3414f7056bcd5d92e8dca24e1a39eaf4"
+      },
+      {
+        "stage": "dataset_loaded",
+        "peak_rss_mib": 289.8828125,
+        "memory_peak_bytes": 356741120,
+        "anon_peak_bytes": 243331072,
+        "anon_sample_count": 1022,
+        "seconds": 22.090611118997913,
+        "records": 21683,
+        "dataset_id": "gmd-2026-11-30-b7c76b5392343ab8c87adece8eec35f607de06cd"
+      },
+      {
+        "stage": "cold_consumer_read",
+        "peak_rss_mib": 337.21484375,
+        "memory_peak_bytes": 1073741824,
+        "anon_peak_bytes": 290963456,
+        "anon_sample_count": 2922,
+        "read": {
+          "elapsed_seconds": 48.11920562700834,
+          "timeout_seconds": 90.0,
+          "cgroup_memory_peak_bytes": 1073741824
+        },
+        "flags": {
+          "includes_delisted": false,
+          "includes_suspended": false
+        },
+        "window": {
+          "first": "2024-11-28",
+          "last": "2026-11-30",
+          "sessions": 486
+        },
+        "evidence_digest": "381fb1aa1f7e4291ea50d4b75ab528c9479b7f0c2e1cf0697555af9737f99dd1",
+        "reasons": {
+          "delisted": [
+            "71 session(s) lack an all-market capture for a venue",
+            "6 weekday(s) inside the window have no stored session (2025-01-23..): cannot be accounted for without the official TWSE/TPEx holiday schedule (https://www.twse.com.tw/zh/holidaySchedule/holidaySchedule) to account for weekdays without a session"
+          ],
+          "suspended": [
+            "477 session(s) lack a suspension capture for a venue",
+            "suspension evidence is only attested for a window without price-capture gaps"
+          ]
+        },
+        "gap_counts": {
+          "delisted": 77,
+          "suspended": 477
+        }
+      },
+      {
+        "stage": "warm_consumer_read",
+        "peak_rss_mib": 337.21484375,
+        "memory_peak_bytes": 1073741824,
+        "anon_peak_bytes": 290963456,
+        "anon_sample_count": 2947,
+        "read": {
+          "elapsed_seconds": 0.297036689997185,
+          "timeout_seconds": 90.0,
+          "cgroup_memory_peak_bytes": 1073741824
+        },
+        "owner_calls": 2,
+        "warm_parquet_reads": 0,
+        "identical_window_and_digest": true,
+        "memory_limit_bytes": 1073741824,
+        "anon_headroom_bytes": {
+          "search": 782778368,
+          "card": 514342912
+        },
+        "memory_events": "low 0\nhigh 0\nmax 241\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n"
+      }
+    ]
+  }
 }
