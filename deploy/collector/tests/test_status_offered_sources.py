@@ -46,3 +46,78 @@ def test_offering_checks_secret_file_and_preserves_legacy_status_fields(tmp_path
     entry = payload["sources"][policy.source_id]
     assert entry["status"] == "complete" and entry["last_run_id"] == "run1"
     assert entry["offered"] is False  # old success cannot override current capability
+
+
+# --- Compose transport of the optional timer inventory into the real worker -------------------------------
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+COLLECTOR_DIR = Path(__file__).resolve().parents[1]
+INVENTORY = "COLLECTOR_SCHEDULED_SOURCE_IDS"
+
+
+def _render(tmp_path, inventory_line):
+    """Render the real compose file offline (no containers, no build) with placeholder values only."""
+    if shutil.which("docker") is None or subprocess.run(
+        ["docker", "compose", "version"], capture_output=True, timeout=30
+    ).returncode != 0:
+        pytest.skip("docker compose CLI not available for offline render")
+    env_file = tmp_path / "render.env"
+    lines = ["COLLECTOR_BUNDLE_TOKEN=placeholder-not-a-token", f"COLLECTOR_DATA_ROOT={tmp_path}/data",
+             f"COLLECTOR_SECRETS_DIR={tmp_path}/secrets"]
+    if inventory_line is not None:
+        lines.append(inventory_line)
+    env_file.write_text("\n".join(lines) + "\n")
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("COLLECTOR_")}
+    result = subprocess.run(
+        ["docker", "compose", "--project-directory", str(COLLECTOR_DIR), "-f", str(COLLECTOR_DIR / "docker-compose.yml"),
+         "--env-file", str(env_file), "config", "--format", "json"],
+        env=clean_env, capture_output=True, text=True, timeout=60, check=True,
+    )
+    return json.loads(result.stdout)["services"]
+
+
+def _container_env(service):
+    # A null value is not set in the container (Compose pass-through of an unset variable).
+    return {k: v for k, v in service["environment"].items() if v is not None}
+
+
+def test_compose_passes_explicit_inventory_to_real_worker(tmp_path):
+    services = _render(tmp_path, f"{INVENTORY}=collector-tw-twse-t86")
+    worker_env = _container_env(services["collector-worker"])
+    assert worker_env[INVENTORY] == "collector-tw-twse-t86"
+    assert INVENTORY not in services["bundle-server"]["environment"]
+    assert INVENTORY not in services["rsshub"]["environment"]
+    config = load_collector_config(env={})
+    included = config.sources["collector-tw-twse-t86"].offering(worker_env)
+    assert included["timer_enabled"] is True and included["offered"] is True
+    for sid, policy in config.sources.items():
+        if sid != "collector-tw-twse-t86" and policy.enabled:
+            omitted = policy.offering(worker_env)
+            assert omitted["timer_enabled"] is False and "no_timer" in omitted["offered_reason"]
+    # Transport only: no privilege or command change on the worker.
+    worker = services["collector-worker"]
+    assert worker["security_opt"] == ["no-new-privileges:true"] and "ports" not in worker
+
+
+@pytest.mark.parametrize("inventory_line", [None, f"{INVENTORY}=", f"{INVENTORY}=  "])
+def test_unset_or_blank_inventory_keeps_legacy_unknown(tmp_path, inventory_line):
+    worker_env = _container_env(_render(tmp_path, inventory_line)["collector-worker"])
+    if inventory_line is None:
+        assert INVENTORY not in worker_env  # never defaulted to an authoritative empty inventory
+    config = load_collector_config(env={})
+    for policy in config.sources.values():
+        offering = policy.offering(worker_env)
+        assert offering["timer_enabled"] is None
+        assert "no_timer" not in (offering["offered_reason"] or "")
+    assert config.sources["collector-tw-twse-t86"].offering(worker_env)["offered"] is True
+
+
+def test_inventory_entries_are_trimmed():
+    policy = load_collector_config(env={}).sources["collector-tw-twse-t86"]
+    assert policy.offering({INVENTORY: " collector-tw-twse-t86 , other"})["timer_enabled"] is True
+    assert policy.offering({INVENTORY: "other"})["timer_enabled"] is False
