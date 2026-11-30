@@ -15,6 +15,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Protocol
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 from services.capital.risk_policy import (
@@ -187,6 +188,46 @@ class PersonaProvisioningCoordinationError(RuntimeError):
 
 class _TerminalSagaRejection(PersonaProvisioningCoordinationError):
     """Saga readback proves terminal rejection of the dispatched plan."""
+
+
+class PaperBookCapitalStatusRefusal(PersonaProvisioningCoordinationError):
+    """Public-safe diagnostic for the known Capital pool status PATCH boundary.
+
+    No URL, HTTP reason, arbitrary owner text or identifiers leave this boundary.
+    Only terminal rule codes emitted by Capital's risk-policy guard are allowed.
+    """
+
+    _PUBLIC_RULES = frozenset({
+        "risk_policy_missing", "risk_policy_invalid", "risk_policy_invalid_limit",
+        "risk_policy_inactive", "risk_policy_stage_not_allowed",
+        "risk_policy_missing_required_limit", "risk_policy_wrong_tenant",
+        "risk_policy_stale", "risk_policy_profile_mapping_ambiguous",
+        "risk_policy_profile_mapping_unapproved",
+    })
+
+    def __init__(self, exc: HTTPError) -> None:
+        self.owner = "capital"
+        self.owner_status = int(exc.code)
+        self.owner_rule = "unknown"
+        # Bound even malformed/oversized owner responses. The body is evidence
+        # for classification only, never the public message or its fallback.
+        try:
+            raw = exc.read(8193)
+            parsed = json.loads(raw) if len(raw) <= 8192 else None
+            detail = parsed.get("detail") if isinstance(parsed, dict) else None
+            match = re.fullmatch(r"Risk policy rejected: [^\r\n]* \(([a-z_]+)\)", detail) if isinstance(detail, str) else None
+            if self.owner_status == 403 and match and match[1] in self._PUBLIC_RULES:
+                self.owner_rule = match[1]
+        except Exception:  # noqa: BLE001 - diagnostic body parsing is best effort
+            pass
+        self.owner_message = f"Capital pool status update failed (HTTP {self.owner_status}; rule={self.owner_rule})"
+        code = (
+            "paper_book_owner_unavailable" if self.owner_status >= 500 else
+            "paper_book_owner_refused" if self.owner_status in {401, 403} else
+            "paper_book_owner_conflict" if self.owner_status == 409 else
+            "paper_book_owner_rejected"
+        )
+        super().__init__(self.owner_message, reason_code=code)
 
 
 @dataclass(frozen=True)
@@ -6481,6 +6522,7 @@ class PersonaProvisioningCoordinator:
         approval_decision_id: str | None = None,
         require_approved_profile_mapping: bool = True,
         dry_run: bool = False,
+        diagnose_capital_refusal: bool = False,
     ) -> dict[str, Any]:
         """Idempotent governed repair and authoritative readback for a dev paper pool's RiskPolicy.
 
@@ -7038,17 +7080,22 @@ class PersonaProvisioningCoordinator:
                 updated_meta["expected_risk_policy_version"] = str(target_policy.get("version") or "1.0")
             if has_authoritative_replacement and "expected_risk_policy_digest" in updated_meta:
                 updated_meta["expected_risk_policy_digest"] = target_validation.risk_policy_digest
-            self.transport.patch(
-                "capital",
-                f"{pool_path}/status",
-                {
-                    "actor_id": self.actor_id,
-                    "actor_role": "capital.admin",
-                    "status": str(pool.get("status") or "active"),
-                    "risk_policy_ref": clean_ref,
-                    "metadata": updated_meta,
-                },
-            )
+            try:
+                self.transport.patch(
+                    "capital",
+                    f"{pool_path}/status",
+                    {
+                        "actor_id": self.actor_id,
+                        "actor_role": "capital.admin",
+                        "status": str(pool.get("status") or "active"),
+                        "risk_policy_ref": clean_ref,
+                        "metadata": updated_meta,
+                    },
+                )
+            except HTTPError as exc:
+                if not diagnose_capital_refusal:
+                    raise
+                raise PaperBookCapitalStatusRefusal(exc) from exc
             re_read = self._owner_get("capital", pool_path)
             if re_read is None:
                 raise PersonaProvisioningCoordinationError(
