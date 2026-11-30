@@ -27,7 +27,26 @@
     "idempotency": "Both writes forward the caller header unchanged. Convene still requires a key. Legacy review without a key stays supported; a 504 echoes null and instructs reading the meeting before retrying.",
     "owner_conflicts": "Convene different-body replay keeps 409 idempotency_conflict. Actual Consultation review deduplicates by meeting/operator/note and keeps 409 meeting_already_reviewed for a changed operator/note; this task preserves that owner contract."
   },
+  "branch_refresh": {
+    "pr": 8126,
+    "previous_reviewed_head": "1ff78a0e4d157fa846c9975e1623e1c381e20c6b",
+    "base_dev_commit": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "merge_commit": "ead841ac280d62a315fc81069444a27d9b1e4073",
+    "reason": "Operator reopened the existing task to include Collector PR #8125 before relying on required CI shard 9.",
+    "scope_check": "git diff --exit-code 1ff78a0e4 HEAD -- services/control-plane/bff/meetings/client.py services/control-plane/bff/meetings/router.py services/control-plane/bff/tests/test_meetings_owner_writes.py services/control-plane/bff/BFF_API_CONTRACT.md exited 0 after the merge. Both Collector test files, Collector evidence and problem-register.md match base_dev_commit verbatim.",
+    "review": "Fresh exact-head handoff to Claude required; earlier head approval is historical evidence only. Hosted acceptance remains pending."
+  },
   "verification": [
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_owner_writes.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_agora_meetings.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/consultation/tests/test_persona_meeting_routes.py acceptance/test_meeting_review_disposition.py",
+      "exit_code": 0,
+      "result": "314 passed, 3 skipped, 3 dependency deprecation warnings in 90.22s on refresh merge ead841ac2. Checkout-scoped interpreter provisioned through scripts/dev/provision_python_distribution.py."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_collector_host_layout_build.py deploy/collector/tests/test_spiders_and_pollers.py",
+      "exit_code": 0,
+      "result": "91 passed in 5.29s on refresh merge ead841ac2; includes both Collector fixes carried from dev."
+    },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_owner_writes.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_agora_meetings.py services/consultation/tests/test_persona_meeting_routes.py acceptance/test_meeting_review_disposition.py",
       "exit_code": 0,
@@ -70,6 +89,10 @@
     "fallback": "This source review cannot prove a not-yet-deployed hosted write. The existing task retains the hosted acceptance obligation; no duplicate acceptance task is created."
   },
   "residual_findings": [
+    {
+      "finding": "Earlier independent review noted that a 2xx write response with an invalid JSON or undecodable body still maps to 503 through the ValueError path.",
+      "disposition": "Reviewer classified this as non-blocking. Preserved unchanged during the requested branch refresh; retain with the persona-loop / meetings class for coordinator disposition."
+    },
     {
       "finding": "The execute-plans MeetingsCenterPage handleConvene does not retain a caller key across clicks.",
       "disposition": "Already split by the task brief into a separate execute-plans task depending on this BFF task. Persona-loop/register coordinator retains that obligation; no frontend edits here."
