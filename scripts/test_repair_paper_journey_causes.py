@@ -2078,3 +2078,116 @@ def test_merges_original_proven_checks_with_reconstructed_booking_failures_and_r
 
 
 
+
+
+def _recorded_quantity_adjustment_backend():
+    fixture = json.loads((REPO_ROOT / 'services/control-plane/bff/tests/fixtures/trade_journey_quantity_adjustment_tj_e6eb7d82.json').read_text())
+    source = fixture['source_and_stages']
+    bodies = fixture['bff_bodies']
+    rows = [CandidateStageRow(
+        tenant_id='tenant-dev', environment='paper', journey_id=source['journey_id'],
+        source_event_id=stage['source_event_id'], stage_name=stage['stage_name'],
+        stage_status=stage['stage_status'], stage_ordinal=stage['stage_ordinal'],
+        source_ingested_seq=0, event_sequence=stage['event_sequence'],
+        occurred_at_iso=stage['occurred_at'], recorded_at_iso=stage['occurred_at'],
+        contract_fields=stage['contract_fields'], evidence_references=[],
+        projection_revision=bodies['list_row']['revision'], fingerprint=stage['source_event_id'],
+        journey_status=bodies['list_row']['status'], journey_projection_revision=bodies['list_row']['revision'],
+    ) for stage in source['journey_stages']]
+    return InMemoryCauseRepairBackend(stages=rows, telemetry_events={e['event_id']: e for e in source['telemetry_events']}), fixture
+
+
+def test_recorded_quantity_adjustment_dry_run_apply_repeat_and_rollback(tmp_path):
+    backend, fixture = _recorded_quantity_adjustment_backend()
+    originals = dict(backend.stages)
+    dry = run_cause_repair(backend, apply=False, work_dir=tmp_path)
+    assert dry.scanned_rows == dry.needs_update_rows == dry.quantity_adjustments == 6
+    assert dry.updated_rows == 0 and backend.stages == originals
+    report = run_cause_repair(backend, apply=True, work_dir=tmp_path)
+    assert report.updated_rows == report.before_image_records == 6
+    sources = {e['event_id']: e for e in fixture['source_and_stages']['telemetry_events']}
+    fields = ('resized_at_submission', 'resize_reason', 'original_quantity', 'resized_quantity')
+    for key, stage in backend.stages.items():
+        metadata = sources[stage.source_event_id]['payload']['metadata']
+        expected = {k: metadata[k] for k in fields if k in metadata}
+        assert stage.contract_fields == {**originals[key].contract_fields, **expected}
+        assert stage.stage_status == originals[key].stage_status
+        assert stage.journey_status == 'completed'
+    repeated = run_cause_repair(backend, apply=True, work_dir=tmp_path)
+    assert repeated.updated_rows == repeated.needs_update_rows == 0
+    assert repeated.already_repaired_rows == 6
+    records = [json.loads(line) for line in (tmp_path / BEFORE_IMAGE_FILENAME).read_text().splitlines()]
+    assert len(records) == 6
+    assert all(backend.rollback_stage_update(record=r) is not None for r in reversed(records))
+    assert {k:v.contract_fields for k,v in backend.stages.items()} == {k:v.contract_fields for k,v in originals.items()}
+
+
+@pytest.mark.parametrize('guard', ['fingerprint', 'projection_revision', 'journey_revision'])
+def test_resize_repair_respects_existing_optimistic_guards(tmp_path, guard):
+    from dataclasses import replace
+    backend, _ = _recorded_quantity_adjustment_backend()
+    def concurrent(row):
+        key = (row.tenant_id, row.environment, row.journey_id, row.source_event_id, row.stage_name)
+        if guard == 'journey_revision':
+            backend.journey_revisions[key[:3]] += 1
+        else:
+            backend.stages[key] = replace(backend.stages[key], **{guard: 'changed' if guard == 'fingerprint' else row.projection_revision + 1})
+    backend.on_before_apply = concurrent
+    report = run_cause_repair(backend, apply=True, work_dir=tmp_path)
+    assert report.updated_rows == 0
+    assert report.skipped_concurrent_revision == 6
+    assert all('resized_at_submission' not in row.contract_fields for row in backend.stages.values())
+
+
+def test_resize_repair_requires_exact_scoped_source_event(tmp_path):
+    backend, _ = _recorded_quantity_adjustment_backend()
+    for event in backend.telemetry_events.values():
+        if event['payload']['metadata'].get('resized_at_submission'):
+            event['payload']['correlation_envelope']['journey_id'] = 'different-journey'
+    report = run_cause_repair(backend, apply=True, work_dir=tmp_path)
+    assert report.updated_rows == 0
+
+
+# Reuse the repository's disposable PostgreSQL fixture; never connect to hosted.
+from services.trade_journey.test_projection_store import _ephemeral_pg_cluster  # noqa: E402,F401
+
+
+def test_recorded_resize_postgres_selector_repair_and_readback(_ephemeral_pg_cluster, tmp_path):
+    import psycopg
+    from uuid import uuid4
+    from services.trade_journey.projection_store import ProjectionStore
+    from services.trade_journey.lifecycle_projector import RelationalLifecycleProjector
+    from services.trade_journey.cause_repair import PostgresCauseRepairBackend
+    from services.control_plane.bff.trade_journey_projection_store import TradeJourneyProjectionStore
+
+    _, fixture = _recorded_quantity_adjustment_backend()
+    source = fixture['source_and_stages']
+    schema = 'test_quantity_' + uuid4().hex[:10]
+    dsn = _ephemeral_pg_cluster
+    try:
+        store = ProjectionStore(dsn, schema=schema, bootstrap=True)
+        RelationalLifecycleProjector(store).project_records(source['telemetry_events'], mode='live')
+        with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute(f'CREATE TABLE {schema}.telemetry_events (event_id text PRIMARY KEY, event_type text, created_at timestamptz, payload jsonb)')
+            for e in source['telemetry_events']:
+                cur.execute(f'INSERT INTO {schema}.telemetry_events VALUES (%s,%s,%s,%s::jsonb)', (e['event_id'],e['event_type'],e['created_at'],json.dumps(e['payload'])))
+            for stage in source['journey_stages']:
+                cur.execute(f'UPDATE {schema}.journey_stages SET contract_fields=%s::jsonb WHERE source_event_id=%s AND stage_name=%s', (json.dumps(stage['contract_fields']),stage['source_event_id'],stage['stage_name']))
+        backend = PostgresCauseRepairBackend(dsn, projection_schema=schema, source_schema=schema, read_only=False)
+        dry = run_cause_repair(backend, apply=False, work_dir=tmp_path, batch_size=2)
+        assert dry.scanned_rows == dry.needs_update_rows == 6 and dry.updated_rows == 0
+        report = run_cause_repair(backend, apply=True, work_dir=tmp_path, batch_size=2)
+        assert report.updated_rows == report.before_image_records == 6
+        assert run_cause_repair(backend, apply=True, work_dir=tmp_path).updated_rows == 0
+        reader = TradeJourneyProjectionStore(dsn, schema=schema, token_secret="quantity-adjustment-test-secret")
+        p = reader.get_journey(tenant_id='tenant-dev', environment='paper', journey_id=source['journey_id'])
+        for body in (_list_row(p, now=NOW), _detail(p, now=NOW)):
+            assert body['quantity_adjustment'] == {'requested_quantity':46, 'adjusted_quantity':45, 'reason_code':'max_single_name_weight'}
+            assert body['outcome'] == fixture['bff_bodies']['list_row']['outcome']
+        assert len(reader.page_journeys(tenant_id='tenant-dev', environment='paper').items) == 1
+        with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute(f"SELECT pg_column_size(contract_fields || '{{}}'::jsonb) - pg_column_size(contract_fields - ARRAY['resized_at_submission','resize_reason','original_quantity','resized_quantity']) FROM {schema}.journey_stages WHERE contract_fields->'resized_at_submission' = 'true'::jsonb")
+            print('quantity_adjustment_jsonb_bytes=' + json.dumps([row[0] for row in cur.fetchall()]))
+    finally:
+        with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute(f'DROP SCHEMA IF EXISTS {schema} CASCADE')

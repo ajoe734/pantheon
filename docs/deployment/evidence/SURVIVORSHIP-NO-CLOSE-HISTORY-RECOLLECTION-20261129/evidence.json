@@ -1,0 +1,360 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129",
+  "owner": "Codex",
+  "reviewer": "Codex2",
+  "updated_at": "2026-11-29T13:38:49.725205+00:00",
+  "claims": {
+    "source_ready_for_independent_review": true,
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "official_recollection_requests_executed": 0,
+    "hosted_price_writes": 0,
+    "hosted_bulk_intake_executed": false
+  },
+  "base_commit": "5e4a71edde789275dc39f3f913169b9c3fab1898",
+  "composition": {
+    "owned": "Opt-in status-only historical recollection, normal auxiliary intake and source-owned attestation overlay.",
+    "not_changed": "Price rows/run files, daily_bars manifests/lineage, hosted config, schedules and live collection.",
+    "dependencies": [
+      "SOURCE-SURVIVORSHIP-ATTESTATION-WINDOW-READ-20261129",
+      "SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129"
+    ],
+    "anchors": [
+      "9bc402ce6",
+      "433a1b829"
+    ]
+  },
+  "reproduction": {
+    "run_file_measurement": {
+      "reference": {
+        "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-market-data-acceptance/survivorship_attestation_hosted_20261129.json",
+        "bytes": 2249,
+        "sha256": "e54aafef261192ae34adafb5b7c8b457d4e77d9366d7867e15b62aae4987b621"
+      },
+      "summary": {
+        "elapsed_s": 79.6,
+        "rows_per_file": 50,
+        "files_with_mixed_status": 0,
+        "sessions_total": 498,
+        "window": {
+          "first": "2024-11-11",
+          "last": "2026-11-27",
+          "sessions": 498
+        },
+        "includes_delisted": false,
+        "includes_suspended": false,
+        "delisted": {
+          "sessions_covered": 498,
+          "weekday_gaps": {
+            "count": 6,
+            "first": "2025-01-23",
+            "last": "2026-10-23"
+          }
+        },
+        "suspended": {
+          "sessions_covered": 9,
+          "pre_intake_sessions": {
+            "count": 489,
+            "first": "2024-11-11",
+            "last": "2026-11-16"
+          },
+          "qualification": "Both venues lack no-close rows on these sessions; suspension attestation also requires no price-capture gaps."
+        },
+        "capture_status_by_venue": {
+          "TPEx:status_known": 9,
+          "TPEx:status_unknown": 489,
+          "TWSE:status_known": 9,
+          "TWSE:status_unknown": 489
+        },
+        "suspension_window_count": {
+          "TPEx": 3,
+          "TWSE": 9
+        },
+        "closed_days_both_venues": 56,
+        "noncapture_row_sources_sampled": {
+          "?": 6800
+        }
+      },
+      "qualification": "Existing coordinator read-only hosted evidence from 01:10Z, image 858dcf3a; sample of 50 rows per run file, zero mixed-status files sampled. Re-read on this worker; no claim of a new exhaustive scan of the 13 GB."
+    },
+    "daily_bars_measurement": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-market-data-acceptance/survivorship_attestation_daily_bars_hosted_20261129.json",
+      "bytes": 2075,
+      "sha256": "f7479d6a14414f55365bbc380b0c0f39d1d37e62a7a89d744cb71cad8cc6730d"
+    },
+    "collector_history": {
+      "source": "Canonical governed show SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115 (2026-11-29 next note)",
+      "reported": "Collector release 89b0b0695; both price backfill ledgers unchanged since 2026-11-11; README section 4 recovery never executed.",
+      "files_to_recheck_on_collector": [
+        "/var/lib/pantheon-collector/state/backfill/collector-tw-twse-price-history.json",
+        "/var/lib/pantheon-collector/state/backfill/collector-tw-tpex-price-history.json",
+        "/var/lib/pantheon-collector/bundles/collector-tw-twse-price-history/*/backfill-*/items.jsonl",
+        "/var/lib/pantheon-collector/bundles/collector-tw-tpex-price-history/*/backfill-*/items.jsonl"
+      ],
+      "qualification": "Reported prior collector-host inspection, not independently re-read by this worker; no collector host identity was supplied in this task context."
+    },
+    "holiday_readback": {
+      "method": "Direct SSH to current documented dev VM; ephemeral docker run --rm -i --network none --cpus 1 --memory 256m with pantheon_source-ingest-data read-only. Read only existing holiday partitions; no exchange requests.",
+      "image_id": "sha256:4e705146465a16ce81a17724cad7876e91c8382d5851cbb8f1823c8c0a7c2180",
+      "response_sha256": "a7660c49cc63bdd43c678f1fd6baf79577d434dc67e7f6fec3db37aff380ebbe",
+      "interpretation": "TPEx has no row on 2025-01-23 or 2026-02-12; 2025-01-24 and 2026-02-13 explicitly name the bond market last trading day and are open_session_marker. TWSE explicitly records no trading/settlement only on all four. No official TPEx statement of no trading was observed; parser unchanged.",
+      "stored_rows_summary": {
+        "TWSE": {
+          "dates": [
+            "2025-01-23",
+            "2025-01-24",
+            "2026-02-12",
+            "2026-02-13"
+          ],
+          "closed": true,
+          "holiday_name": "市場無交易，僅辦理結算交割作業"
+        },
+        "TPEx": {
+          "absent_dates": [
+            "2025-01-23",
+            "2026-02-12"
+          ],
+          "open_marker_dates": [
+            "2025-01-24",
+            "2026-02-13"
+          ],
+          "closed": false,
+          "holiday_name": "農曆春節前債券處所議價最後交易日"
+        },
+        "official_endpoint_templates": {
+          "TWSE": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=YYYY0101&response=json",
+          "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=YYYY&response=json"
+        },
+        "detail_reference": "prior_detail_reference: reproduction.holiday_readback.rows"
+      }
+    },
+    "fresh_read_only_inventory": {
+      "method": "Same isolated current source image, no network, 1 CPU, 256 MiB, read-only source volume. Directory names plus lineage status_known facts and existing holiday rows only; no price file body or exchange request.",
+      "output_sha256": "2d802d6179cb5ed39fff14782c488220b1f304b064411fd19d4c1a6b077c9a24",
+      "output": {
+        "sessions": 498,
+        "first": "2024-11-11",
+        "last": "2026-11-27",
+        "weekend_sessions": [],
+        "weekday_count": 535,
+        "closed_weekdays": 31,
+        "known": {
+          "TWSE": {
+            "count": 9,
+            "first": "2026-11-17",
+            "last": "2026-11-27"
+          },
+          "TPEx": {
+            "count": 9,
+            "first": "2026-11-17",
+            "last": "2026-11-27"
+          }
+        },
+        "requests": {
+          "TWSE": 495,
+          "TPEx": 495
+        }
+      }
+    }
+  },
+  "implementation": {
+    "shape": "One tw_market_status_capture record per date/venue, exact official dated URL, response hash and archived full response; status_known/no_data, page row count and non-traded codes. Normal provider-owned connector and MarketDataStorageWriter persist auxiliary summaries, not tw_price_daily.",
+    "attestation": "Overlay only on existing venue price captures; absence of price coverage remains a gap. Source suspension-window checks remain required. Both stores consume the same auxiliary evidence.",
+    "closure_rule": "Two verified complete observations with official HTTP-200 response hashes, one per venue, both no_data, on a weekday before both fetch day (Taipei) and read day. Single-venue, same-day, future and weekend no-data do not close a day. No schedule/page mixing. Nonempty observations prevent contradictory no-data closure.",
+    "resume": "Separate capped status-recollect ledgers, verified bundle recovery after publication-before-ledger crash, atomic ledger replacement with temp cleanup and one nonblocking batch lock.",
+    "priority": "status-recollect run ids excluded from newest-price selection. Successful continuing backlog with newest_session_pending=false yields normal due holiday/suspension turns; genuine newest continuation and an ordinary due price pull keep priority.",
+    "read_only_probe": "python -m services.source_ingestion.survivorship_attestation ROOT --require-complete",
+    "inventory_probe": "python -m services.source_ingestion.survivorship_attestation ROOT --recollection-inventory",
+    "memory": "Evidence-only window/inventory reads request include_symbols=False: retain known/unknown and response refs, without keeping a second set of every historical non-traded code. Normal market-feed reads retain their full symbol sets. Regression compares exact attestation blocks with the full-symbol helper on 6000 non-traded codes per venue/session."
+  },
+  "runtime_budget": {
+    "cadence": "Explicit operator-approved foreground batches only; default 10 dates, cap 50. Existing hosted source cadence 600 s plus successful continuation eligibility; no new timer.",
+    "baseline_window": {
+      "sessions": 498,
+      "first": "2024-11-11",
+      "last": "2026-11-27",
+      "status_unknown_sessions_per_venue": 489,
+      "known_sessions_per_venue": 9,
+      "weekday_gaps": 6
+    },
+    "baseline_requests": {
+      "TWSE": 495,
+      "TPEx": 495,
+      "total": 990,
+      "per_exchange_min_seconds": 2475,
+      "serial_total_min_seconds": 4950,
+      "rate": "one connection, >=5 seconds between requests including first-batch wait"
+    },
+    "hard_bounds": {
+      "completed_dates_per_venue": 600,
+      "batch_dates": 50,
+      "default_batch_dates": 10,
+      "response_bytes": 2097152,
+      "summary_bytes": 131072,
+      "page_rows": 60000,
+      "inventory_sessions": 800,
+      "inventory_span_days": 1600
+    },
+    "growth": "Baseline collector <=~2.3 GiB; hosted <=~2.6 GiB including raw cache and raw/normalized summaries if all drain in one day; hard 1200-observation mode <=~3.1 GiB hosted. Then 0 bytes/day from this mode. Ledgers and lock ~0.25 MiB. Existing tw_price_daily and daily_bars added bytes: 0.",
+    "local_fixture_bytes": {
+      "label": "recorded small TWSE fixture, not hosted scale",
+      "collector_bundle_bytes": 13512,
+      "hosted_cache_bytes": 2457,
+      "hosted_raw_summary_bytes": 3685,
+      "hosted_normalized_summary_bytes": 3583,
+      "daily_bars_bytes": 0,
+      "tw_price_daily_bytes": 0
+    },
+    "drain_projection": "Historical hosted evidence measured 16 ROWS/TPEx pull and ~480 rows/venue/hour with alternating source ticks, not 16 bundles/pull. 495 observations/venue at that row throughput projects ~1.03 h; each new observation has independent page metadata, so reserve ~16.5 h at one observation per venue/two-minute turn, plus fresh/daily source slots. If only one item/600-s cadence is possible, 82.5 h/venue. Actual status-bundle throughput remains unmeasured until approved execution.",
+    "throughput_reference": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-market-data-acceptance/tpex_backfill_16_per_pull_20261119.md",
+      "bytes": 1853,
+      "sha256": "38d92cc5da0cfcabe770bfc0465145186815e102ff0518958c14e3066ec6dbf7"
+    },
+    "cleanup": "Collector existing 90-day bundle prune; two capped ledgers and finite hosted raw response caches/normalized summaries retained as historical audit evidence, no automatic hosted raw-cache expiry claimed. Transfer inventory removed after evidence archived; transient ledger temp unlinked even on errors.",
+    "manifest": "docs/operations/storage-manifest.json: existing {result.run.ingest_run_id}.jsonl entry, scoped_budgets for this task; wider generic writer remains RC3 unreviewed."
+  },
+  "validation": [
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 240 .venv-pantheon/bin/python -m pytest deploy/collector/tests services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py -q",
+      "exit_code": 0,
+      "result": "717 passed, 7 skipped in 152.09s. Stable combined suite before the evidence-only symbol-memory refinement; that refinement is covered by the focused source suites below."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 240 .venv-pantheon/bin/python -m pytest deploy/collector/tests services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py -q",
+      "exit_code": 1,
+      "result": "714 passed, 7 skipped, 1 failed in 149.35s. Introspection test saw stale co_firstlineno after owner edited controller_worker.py during the running batch; replaced by stable full controller rerun below. This batch is not recorded as passed."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 180 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_controller_worker.py -q",
+      "exit_code": 0,
+      "result": "222 passed in 39.30s; no code editing during the batch. Covers updated selector and the formerly failing source-introspection test."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest deploy/collector/tests/test_backfill.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py -k \"status or recollect or two_dated_empty or newest_price_precedes\" -q",
+      "exit_code": 0,
+      "result": "29 passed, 177 deselected in 5.93s (prior focused batch)."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/recollection-storage-check.json",
+      "exit_code": 0,
+      "result": "passed=true; failures=[]; 382 entries; 4 waivers; bounded=28, unbounded=19, unreviewed=335. Detailed counts in prior_detail_reference."
+    },
+    {
+      "command": "python3 -m compileall -q deploy/collector/collector_stack services/source_ingestion/candidate_pool_market_feed.py services/source_ingestion/survivorship_attestation.py services/source_ingestion/connectors/collector_bundle.py services/source_ingestion/controller_worker.py",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 45 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -k configured_provider_entry_accepts_status_bundle -q",
+      "exit_code": 0,
+      "result": "1 passed, 129 deselected in 1.14s."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. .venv-pantheon/bin/python -m collector_stack.cli --root-dir /tmp/recollection-dry-root recollect-status --source collector-tw-twse-price-history --inventory-file /tmp/recollection-dry-inventory.json --dry-run; test ! -e /tmp/recollection-dry-root",
+      "exit_code": 0,
+      "result": "Three weekdays planned, including the absent interior session; no salt access, fetch, runner, root directory or state created."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 90 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py -q",
+      "exit_code": 0,
+      "result": "56 passed in 16.59s on the final evidence-only memory refinement, including exact attestation parity with 6000 codes/venue/session, cache invalidation, read-race rejection and inventory export."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 120 .venv-pantheon/bin/python -m pytest deploy/collector/tests/test_backfill.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py -k \"status or recollect or two_dated_empty or newest_price_precedes\" -q",
+      "exit_code": 0,
+      "result": "39 passed, 395 deselected in 8.53s on evidence-only review revision. Storage-manifest check and git diff --check also exit 0. Prior detail Git blob, byte count and SHA256 verified; claims, implementation, runtime bounds, negative controls, hosted hold and residuals unchanged."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 240 .venv-pantheon/bin/python -m pytest deploy/collector/tests services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py services/source_ingestion/tests/test_collector_paused_recovery.py -q",
+      "exit_code": 0,
+      "result": "745 passed, 7 skipped in 159.11s on merged dev refresh. Includes incoming paused-source recovery integration; no code changes during batch."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/recollection-refresh-storage.json; git diff --check origin/dev; python3 -m compileall -q deploy/collector/collector_stack services/source_ingestion/candidate_pool_market_feed.py services/source_ingestion/survivorship_attestation.py services/source_ingestion/connectors/collector_bundle.py services/source_ingestion/controller_worker.py",
+      "exit_code": 0,
+      "result": "Each check terminal exit 0; storage passed=true, 382 entries, no failures."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector:. timeout 240 .venv-pantheon/bin/python -m pytest deploy/collector/tests services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_controller_worker.py services/source_ingestion/tests/test_collector_paused_recovery.py -q",
+      "exit_code": 0,
+      "result": "745 passed, 7 skipped in 156.71s after composing current dev 7055a8c4f; no code changes during batch. Current-base storage manifest and git diff --check also terminal exit 0."
+    },
+    {
+      "command": "gh run view 46265628979 --json status,conclusion; gh run view 46265628911 --json status,conclusion",
+      "exit_code": 0,
+      "head": "9ac93096eedd7b0f7dca6faee57306dfe1af6583",
+      "result": "Both runs terminal completed/success on prior refreshed head. Current base subsequently advanced with unrelated Agora/BFF #8061; source changes are preserved and local 745/7 batch repeated on that composition. Fresh final-head CI must be collected before approval; these are not its results."
+    }
+  ],
+  "negative_control": {
+    "base": "7055a8c4f4fd05d19c66bb5645e13a467eaaddc1",
+    "method": "Independent shared-object clone at current origin/dev, copied only the three test modules; production implementation unchanged. Worker provisioned Python with clone cwd/PYTHONPATH.",
+    "command": "PYTHONPATH=deploy/collector:. timeout 60 /tmp/pantheon-worker-worktrees/pantheon/survivorship-no-close-history-recollection-20261129/.venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_survivorship_attestation.py::test_recollected_status_upgrades_preintake_without_touching_price_files services/source_ingestion/tests/test_candidate_pool_market_feed.py::test_two_dated_empty_responses_close_a_past_weekday_only services/source_ingestion/tests/test_controller_worker.py::test_recollection_backlog_yields_to_due_holidays_and_suspension_then_newest_price -q",
+    "exit_code": 1,
+    "expected_result": "3 failed in 5.92s on current dev 7055a8c4f: old capture remains suspension-unknown; old closure reader cannot consume dated observations; old selector prioritizes price backlog over holiday. Terminal exit 1 is the expected negative control."
+  },
+  "hosted_acceptance": {
+    "status": "external_wait",
+    "owner": "Human/Ops / market-data domain cb4f6795",
+    "reason": "Operator explicitly holds official re-collection and bulk intake until after 2026-11-30 full-day acceptance and a separate execution approval. No hosted completion is claimed.",
+    "required": [
+      "Rebuild collector from merged source without starting collection during deployment.",
+      "Verify current source image includes this change and venue-capture repair; execute approved bounded collection/intake only after the hold is lifted.",
+      "Record actual requests, time, bytes and drain throughput.",
+      "Measure cold/warm process peak and ensure the attestation probe fits the chosen bounded container memory after full historical statuses arrive.",
+      "Run read-only --require-complete in deployed source image and record zero pre-intake/weekday gaps, exact image, session count, first and last dates.",
+      "Copy approved-run proof into SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115 evidence as owned by Human/Ops."
+    ]
+  },
+  "residual_findings": [
+    {
+      "class": "RC2",
+      "owner": "cb4f6795 / Human/Ops",
+      "finding": "Hosted collection, intake, exact zero-gap proof and actual size/throughput are intentionally outstanding.",
+      "disposition": "Existing SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115 owns execution/hosted evidence after operator approval; this task must not be declared accepted from source tests."
+    },
+    {
+      "class": "RC2",
+      "owner": "cb4f6795",
+      "finding": "Collector backfill-ledger mtime/version statement is inherited from canonical coordinator notes, not independently re-read by this worker.",
+      "disposition": "Recheck named files on collector during existing authorized deployment/run; preserve the historical report qualification."
+    },
+    {
+      "class": "review independence",
+      "owner": "supervisor / task coordinator",
+      "finding": "Canonical owner Codex and assigned reviewer Codex2 are one model family. No current alternate-family capacity evidence was supplied or invented.",
+      "disposition": "Coordinator must verify current family capacity before approval, reassign reviewer if another family has capacity or record the capacity-based exception; no owner self-approval."
+    },
+    {
+      "class": "RC3",
+      "owner": "existing storage-manifest WP3.1 class owner",
+      "finding": "General MarketDataStorageWriter run-file retention is already unreviewed; this task bounds only its finite historical observations.",
+      "disposition": "Keep the existing unreviewed manifest entry and record this task as a scoped budget rather than claiming all generic writes are bounded."
+    }
+  ],
+  "prior_detail_reference": {
+    "git_commit": "338f12f148dffaceb50c173ea2f24edd2c8c5687",
+    "path": "docs/deployment/evidence/SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129/evidence.json",
+    "git_blob": "93a7256813956adbd5bb44a78922eeecf86ff920",
+    "bytes": 25673,
+    "sha256": "1edbf544325444ce0c6245881ae7d4f6a0b9bdeeecd49133044872204c9d97a3",
+    "scope": "Prior full measurement summaries, stored holiday rows and validation output; preserved in PR ancestry. This manifest condenses duplicated detail only."
+  },
+  "refresh": {
+    "prior_frozen_head": "441baccda6a4c9cdfa9bd388453e8f1b3f30237a",
+    "merge_anchor": "106dc296469f97de001b1ecea72071cb54e9bec8",
+    "reason": "PR #8073 conflicted after paused-source recovery #8017 merged to dev.",
+    "resolution": "Retain both README append sections. Automatic state/connector merges preserve both task layers; operator hold unchanged.",
+    "preservation": "All 13 task Python change sets compared against the prior frozen-base diff, excluding imports already provided by dev; identical.",
+    "review": "Prior Codex2 source review found no blocking code defect but canonical admission rejected the conflicted head. Fresh exact-head review and current reviewer-family capacity check remain required.",
+    "current_base_anchor": "e7cd9054d2982335967caa1f516c0639dfdad6d5",
+    "current_base_composition": "During CI dev advanced with unrelated Agora/BFF PR #8061. Merge imports its eight files unchanged to satisfy first-handoff current-base admission; all 13 task Python change sets remain identical (imports already on dev excluded). Fresh exact-head CI must finish before reviewer approval.",
+    "docs_only_admission_refresh": "First handoff was rejected because dev advanced again to 5e4a71edd with #7892: two management acceptance evidence files only. Imported unchanged; no Python or runtime configuration changed, so 745/7 current-source validation and 7055a8c4f negative controls still apply. Fresh final-head CI remains pending before approval."
+  }
+}

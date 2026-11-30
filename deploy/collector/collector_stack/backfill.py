@@ -26,6 +26,31 @@ BACKFILL_SOURCES = frozenset(
 )
 TWO_YEARS_DAYS = 731
 MONTHLY_SOURCE = "collector-tw-twse-taiex-history"
+STATUS_SOURCES = {"collector-tw-twse-price-history": "TWSE", "collector-tw-tpex-price-history": "TPEx"}
+STATUS_MAX_DATES = 600  # finite recovery ledger, never a new recurring history writer
+
+
+def recollection_dates(inventory: dict[str, Any], source_id: str) -> list[str]:
+    """Plan from a read-only hosted inventory, including every unexplained weekday.
+
+    ``closed_days`` contains ONLY both-venue schedule evidence; never the
+    collector's built-in holiday guesses. No fetch or writer during planning.
+    """
+    venue = STATUS_SOURCES[source_id]
+    sessions = inventory["sessions"]
+    if not isinstance(sessions, list) or not 1 <= len(sessions) <= 800 or sessions != sorted(set(sessions)):
+        raise ValueError("inventory sessions must be sorted unique, 1..800")
+    first, last = (date.fromisoformat(sessions[i]) for i in (0, -1))
+    if (last - first).days > 1600 or last >= datetime.now(timezone(timedelta(hours=8))).date():
+        raise ValueError("recollection requires a past window of at most 1600 days")
+    known = set(inventory["status_known"][venue])
+    closed = set(inventory["closed_days"])
+    if not known <= set(sessions) or closed & set(sessions):
+        raise ValueError("inventory status-known/closed dates contradict sessions")
+    planned = trading_dates(first.isoformat(), last.isoformat(), holidays=known | closed)
+    if len(planned) > STATUS_MAX_DATES:
+        raise ValueError("status recollection is limited to 600 dates per venue")
+    return planned
 
 
 def resolve_months(start_month: str, end_month: str) -> list[str]:
@@ -134,9 +159,13 @@ class BackfillLedger:
         self.done[trade_date] = {"outcome": outcome, "run_id": run_id}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"completed": self.done}, fh, indent=2, sort_keys=True)
-        os.replace(tmp, self.path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"completed": self.done}, fh, indent=2, sort_keys=True)
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 @dataclass
@@ -174,13 +203,18 @@ def run_backfill(
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], datetime] | None = None,
     ledger_path: Path | str | None = None,
+    status_only: bool = False,
 ) -> BackfillResult:
     """Fetch each date once (one request, one bundle), oldest first, resuming from the ledger."""
     if source_id not in BACKFILL_SOURCES:
         raise ValueError(f"{source_id!r} does not support backfill; use one of {sorted(BACKFILL_SOURCES)}")
+    if status_only and source_id not in STATUS_SOURCES:
+        raise ValueError("status recollection requires a TWSE/TPEx all-market price source")
     policy = runner.config.get_source(source_id)
-    interval = float(policy.min_interval_seconds)
-    ledger = BackfillLedger(ledger_path or runner.root_dir / "state" / "backfill" / f"{source_id}.json")
+    interval = max(5.0, float(policy.min_interval_seconds)) if status_only else float(policy.min_interval_seconds)
+    ledger = BackfillLedger(ledger_path or runner.root_dir / "state" / ("status-recollect" if status_only else "backfill") / f"{source_id}.json")
+    if status_only and len(set(dates) | set(ledger.done)) > STATUS_MAX_DATES:
+        raise ValueError("status recollection ledger is capped at 600 dates per venue")
     if source_id == MONTHLY_SOURCE:
         dates = sorted(set(d[:7] for d in dates))
         for month in dates:
@@ -191,15 +225,33 @@ def run_backfill(
         if ledger.is_done(trade_date):
             result.skipped_already_done.append(trade_date)
             continue
-        if requested_any and interval > 0:
+        if status_only:
+            # Recover a crash between durable bundle publication and ledger
+            # acknowledgement without requesting the exchange again.
+            from .bundle import verify_bundle_directory
+
+            published = False
+            for path in (runner.root_dir / "bundles" / source_id).glob(f"*/status-recollect-{trade_date}"):
+                manifest = verify_bundle_directory(path)
+                rows = [json.loads(line) for line in (path / "items.jsonl").read_text().splitlines()]
+                if (manifest.get("status") == "complete" and len(rows) == 1
+                        and rows[0].get("schema_version") == "tw_market_status_capture.v1"
+                        and rows[0].get("trade_date") == trade_date):
+                    ledger.mark(trade_date, outcome="fetched", run_id=f"status-recollect-{trade_date}")
+                    result.skipped_already_done.append(trade_date)
+                    published = True
+                    break
+            if published:
+                continue
+        if (requested_any or status_only) and interval > 0:
             sleep_fn(interval)  # one connection, >= min_interval between requests across per-date runs
         requested_any = True
-        run_id = f"backfill-{trade_date}"
+        run_id = f"{'status-recollect' if status_only else 'backfill'}-{trade_date}"
         stamp = now_fn() if now_fn else None
         try:
             outcome = runner.run_source(
                 source_id, run_id=run_id, started_at=stamp, finished_at=stamp,
-                collect_kwargs={"dates": [trade_date]},
+                collect_kwargs={"dates": [trade_date], **({"status_only": True, "symbols_filter": None} if status_only else {})},
             )
         except (SourcePausedError, FetchAccessBlockedError, FetchBackendUnavailableError) as exc:
             result.stopped_reason, result.stopped_at = f"{type(exc).__name__}: {exc}", trade_date

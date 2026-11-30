@@ -4638,3 +4638,31 @@ def test_latest_source_record_observes_non_tail_replacement_with_unchanged_lengt
 
 
 
+
+
+def test_recollection_backlog_yields_to_due_holidays_and_suspension_then_newest_price():
+    from services.source_ingestion.controller_worker import limit_collector_pull_batch
+    price = 'collector-tw-tpex-price-history'
+    holiday = 'collector-tw-trading-holidays'
+    suspension = 'collector-tw-trading-suspension'
+    backlog = _rc2_collector_item(price, is_due=True, continuation_pending=True,
+                                  newest_session_pending=False, last_success_at='2026-11-29T10:00:00Z')
+    h = _rc2_collector_item(holiday, last_success_at='2026-11-28T00:00:00Z')
+    s = _rc2_collector_item(suspension, last_success_at='2026-11-28T00:01:00Z')
+    actual = {'connectors': [backlog, h, s]}
+    selected = [price, holiday, suspension]
+    assert limit_collector_pull_batch(actual, selected, limit=1) == [holiday]
+    h['freshness']['last_success_at'] = '2026-11-29T10:01:00Z'
+    assert limit_collector_pull_batch(actual, selected, limit=1) == [suspension]
+    backlog['fetch_state']['collector_outcome']['observed']['newest_session_pending'] = True
+    assert limit_collector_pull_batch(actual, selected, limit=1) == [price]
+
+
+def test_regular_due_price_keeps_priority_after_previous_session_completed():
+    from services.source_ingestion.controller_worker import limit_collector_pull_batch
+    price = 'collector-tw-tpex-price-history'
+    holiday = 'collector-tw-trading-holidays'
+    p = _rc2_collector_item(price, is_due=True, continuation_pending=False,
+                           newest_session_pending=False, last_success_at='2026-11-29T10:00:00Z')
+    h = _rc2_collector_item(holiday, last_success_at='2026-11-28T00:00:00Z')
+    assert limit_collector_pull_batch({'connectors': [p, h]}, [price, holiday], limit=1) == [price]

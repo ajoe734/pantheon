@@ -297,3 +297,48 @@ def test_survivorship_attestation_in_daily_bars_mode_equals_the_run_file_read_wi
     shutil.rmtree(root / "normalized" / "tw_price_daily")  # the price run files are gone; the others stay
     new = feed.build_candidate_pool_market(root, INPUTS)["survivorship_attestation"]
     assert new == old
+
+
+def _status_observation(root, day, venue, *, empty=False, non_traded=(), run='r', observed='2026-11-29T01:00:00Z'):
+    source = 'collector-tw-twse-price-history' if venue == 'TWSE' else 'collector-tw-tpex-price-history'
+    sha = ('a' if venue == 'TWSE' else 'b') * 64
+    path = root / 'normalized' / 'tw_market_status_capture' / f'date={day}' / f'{run}-{venue}.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'metadata': {'content_hash': f'sha256:{sha}', 'available_time': observed,
+        'collector': {'source_id': source, 'bundle_sha256': sha, 'bundle_status': 'complete'},
+        'normalized_row': {'schema_version': 'tw_market_status_capture.v1', 'dataset': 'tw_market_status_capture',
+            'trade_date': day, 'exchange': venue, 'venue': venue,
+            'upstream_endpoint': 'MI_INDEX' if venue == 'TWSE' else 'dailyQuotes', 'response_sha256': sha,
+            'status_known': not empty, 'no_data': empty, 'row_count': 0 if empty else 2,
+            'non_traded': list(non_traded)}}}) + '\n')
+    return path
+
+
+def test_two_dated_empty_responses_close_a_past_weekday_only(tmp_path):
+    from datetime import date, timedelta
+
+    day = '2026-07-10'
+    one = _status_observation(tmp_path, day, 'TWSE', empty=True)
+    assert feed._read_closed_days([], [one]) == {}
+    two = _status_observation(tmp_path, day, 'TPEx', empty=True)
+    closed = feed._read_closed_days([], [one, two])
+    assert day in closed and 'a' * 64 in closed[day]['ref'] and 'b' * 64 in closed[day]['ref']
+    assert feed._read_closed_days([], [one, two], today=day) == {}
+    # Even later readers may not convert a same-day empty observation into a closure.
+    two = _status_observation(tmp_path, day, 'TPEx', empty=True, observed=day + 'T01:00:00Z')
+    assert feed._read_closed_days([], [one, two]) == {}
+    for other in ('2026-07-11', (date.today() + timedelta(days=50)).isoformat()):
+        ps = [_status_observation(tmp_path, other, v, empty=True) for v in ('TWSE', 'TPEx')]
+        assert feed._read_closed_days([], ps) == {}
+
+
+def test_status_observation_cannot_invent_missing_prices_or_use_an_unrelated_source(tmp_path):
+    p = _status_observation(tmp_path, '2026-10-12', 'TWSE', non_traded=['2330'])
+    captures = {}
+    feed._apply_status_captures(captures, [p])
+    assert captures == {}
+    captures[('2026-10-12', 'TWSE')] = {'ref': 'old'}
+    doc = json.loads(p.read_text()); doc['metadata']['collector']['source_id'] = 'untrusted'
+    p.write_text(json.dumps(doc))
+    feed._apply_status_captures(captures, [p])
+    assert 'non_traded' not in captures[('2026-10-12', 'TWSE')]

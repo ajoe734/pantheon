@@ -450,3 +450,39 @@ def test_a_day_over_the_limit_is_refused_by_enforce_budget(tmp_path, monkeypatch
     monkeypatch.setattr(dbs, "DAILY_BARS_DAY_ALARM_BYTES", size - 1)
     with pytest.raises(DailyBarsBudgetExceeded):
         store.enforce_budget()
+
+
+# -- SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129 -----------------------------------------------------------
+def _venue_record(symbol: str, venue: str, close: float, volume: float = 100.0):
+    collector_id, endpoint = {"TWSE": ("collector-tw-twse-price-history", "MI_INDEX"),
+                              "TPEx": ("collector-tw-tpex-price-history", "dailyQuotes")}[venue]
+    return record(symbol, DAY, close, exchange=venue.upper(), upstream_endpoint=endpoint, volume=volume,
+                  collector={"source_id": collector_id, "bundle_sha256": "cd" * 32})
+
+
+def test_repair_venue_captures_adds_missing_bars_and_capture_without_changing_stored_values(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_venue_record("6488", "TPEx", 500.0), _venue_record("2330", "TPEx", 9.0, volume=7.0)],
+                        ingest_run_id="ingest-tpex", default_market="TW")
+    stored = {k: dict(v) for k, v in store._read_day_rows(store.read_manifest(DAY)).items()}
+    rows, _, _ = store.extract_rows([_venue_record("2330", "TWSE", 9.0, volume=999.0), _venue_record("1101", "TWSE", 40.0)],
+                                    ingest_run_id="x", default_market="TW")
+    assert store.lineage_venues(DAY) == {"TPEx"}
+    out = store.repair_venue_captures(DAY, rows, ingest_run_id=f"capture-repair-{DAY}")
+    assert out["added_rows"] == 1 and out["kept_existing"] == 1 and out["venues_recorded"] == ["TWSE"] and out["written"]
+    after = store._read_day_rows(store.read_manifest(DAY))
+    for key, row in stored.items():
+        assert after[key] == row  # every stored row is byte for byte what it was
+    assert store.lineage_venues(DAY) == {"TWSE", "TPEx"} and store.verify_day(DAY)["verified"]
+    again = store.repair_venue_captures(DAY, rows, ingest_run_id=f"capture-repair-{DAY}")
+    assert again["written"] is False and again["added_rows"] == 0  # idempotent
+
+
+def test_repair_venue_captures_does_not_record_a_capture_that_has_no_bars_to_add(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_venue_record("2330", "TPEx", 9.0)], ingest_run_id="ingest-tpex", default_market="TW")
+    rows, _, _ = store.extract_rows([_venue_record("2330", "TWSE", 9.0)], ingest_run_id="x", default_market="TW")
+    manifest = store.read_manifest(DAY)
+    out = store.repair_venue_captures(DAY, rows, ingest_run_id="capture-repair")
+    assert out["written"] is False and out["venues_unrecorded"] == ["TWSE"] and store.read_manifest(DAY) == manifest
+    assert store.lineage_venues(DAY) == {"TPEx"}

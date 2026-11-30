@@ -1509,16 +1509,27 @@ def create_servant_router(
                 409,
                 ErrorCode.PRECONDITION_FAILED,
                 "Trader servant paper book readback failed",
-                str(exc)[:300],
+                exc.reason_code or "paper_book_readback_failed",
                 precondition_failed="paper_book_readback",
-                details_extra={"error": str(exc)[:300]},
+                details_extra={"reason_code": exc.reason_code or "paper_book_readback_failed", "error": str(exc)[:300]},
+            ) from exc
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+            reason = (
+                getattr(exc, "reason_code", None)
+                or getattr(exc, "error_code", None)
+                or "paper_book_readback_unavailable"
+            )
+            raise bff_error(
+                503, ErrorCode.DEPENDENCY_UNAVAILABLE, "Trader servant paper book readback unavailable", reason,
+                details_extra={"reason_code": reason},
             ) from exc
         if book is None:
             raise bff_error(
                 404,
                 ErrorCode.RESOURCE_NOT_FOUND,
                 "Trader servant paper book is not provisioned",
-                "Call POST /bff/agora/servant/paper-book/ensure on first paper use",
+                "paper_book_not_found",
+                suggestion="Call POST /bff/agora/servant/paper-book/ensure on first paper use",
                 precondition_failed="paper_book",
             )
         return AgoraEnvelope(

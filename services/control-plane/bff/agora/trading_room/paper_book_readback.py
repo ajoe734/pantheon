@@ -29,12 +29,18 @@ from services.agora.shadow_mode import DEFAULT_CONFIDENCE, DISPLAY_LABELS
 from services.control_plane.bff.agora.servant.router import _stable_servant_persona_id
 from services.control_plane.bff.personas.trader_paper_book import (
     DEFAULT_TRADER_PAPER_STARTING_CAPITAL,
+    PersonaProvisioningCoordinationError,
     read_trader_paper_book,
+    trader_paper_book_binding_state,
     trader_paper_book_ids,
     trader_paper_runtime_id,
 )
 
 _logger = logging.getLogger("agora.trading_room.paper_book_readback")
+
+class PaperBookNotFoundError(LookupError):
+    """An explicitly absent book or an owner-scoped lookup miss."""
+
 
 PAPER_PROXY_OBSERVATION_KIND = "pantheon_paper_proxy"
 PAPER_PROXY_DISPLAY_LABEL = DISPLAY_LABELS[PAPER_PROXY_OBSERVATION_KIND]
@@ -714,20 +720,20 @@ def build_trader_paper_book_readback(
 ) -> Dict[str, Any]:
     """Assemble the owner-scoped paper book readback for ``(tenant_id, user_id)``.
 
-    Raises ``LookupError`` with reason code (``"paper_book_not_found"`` or
+    Raises ``PaperBookNotFoundError`` with reason code (``"paper_book_not_found"`` or
     ``"intent_not_found"``) whenever a filter targets another trader's resource or
     when the caller has no paper book or matching intent.
     """
     clean_tenant = _clean(tenant_id)
     clean_user = _clean(user_id)
     if not clean_tenant or not clean_user:
-        raise LookupError("paper_book_not_found")
+        raise PaperBookNotFoundError("paper_book_not_found")
 
     # 1. Reject any explicit query filter targeting another tenant or user with 404.
     if _clean(requested_tenant_id) and _clean(requested_tenant_id) != clean_tenant:
-        raise LookupError("paper_book_not_found")
+        raise PaperBookNotFoundError("paper_book_not_found")
     if _clean(requested_user_id) and _clean(requested_user_id) != clean_user:
-        raise LookupError("paper_book_not_found")
+        raise PaperBookNotFoundError("paper_book_not_found")
 
     # 2. Compute deterministic trader paper book identifiers.
     expected_servant_persona_id = _stable_servant_persona_id(
@@ -741,21 +747,22 @@ def build_trader_paper_book_readback(
     # 3. Attempt to read provisioned paper book record (if persona store is available).
     provisioned_book: Optional[Dict[str, Any]] = None
     reader = paper_book_reader or read_trader_paper_book
-    try:
-        raw_book = reader(
-            clean_tenant,
-            expected_servant_persona_id,
-            agora_user_id=clean_user,
-        )
-        if isinstance(raw_book, Mapping):
-            book_user = _clean(raw_book.get("agora_user_id") or raw_book.get("owner_user_id"))
-            book_tenant = _clean(raw_book.get("tenant_id"))
-            if (not book_tenant or book_tenant == clean_tenant) and (
-                not book_user or book_user == clean_user
-            ):
-                provisioned_book = dict(raw_book)
-    except Exception:
-        provisioned_book = None
+    raw_book = reader(
+        clean_tenant,
+        expected_servant_persona_id,
+        agora_user_id=clean_user,
+    )
+    if raw_book is not None:
+        if not isinstance(raw_book, Mapping):
+            raise PersonaProvisioningCoordinationError(
+                "Trader paper book reader returned a non-object receipt",
+                reason_code="paper_book_readback_invalid",
+            )
+        book_user = _clean(raw_book.get("agora_user_id") or raw_book.get("owner_user_id"))
+        book_tenant = _clean(raw_book.get("tenant_id"))
+        if (book_tenant and book_tenant != clean_tenant) or (book_user and book_user != clean_user):
+            raise PaperBookNotFoundError("paper_book_not_found")
+        provisioned_book = dict(raw_book)
 
     # 4. Collect the caller's own intents, paper handoffs, and decision locks.
     owned_intents: List[Dict[str, Any]] = []
@@ -835,11 +842,11 @@ def build_trader_paper_book_readback(
     clean_intent_filter = _clean(intent_id_filter)
     if clean_intent_filter:
         if clean_intent_filter not in owned_intent_by_id:
-            raise LookupError("intent_not_found")
+            raise PaperBookNotFoundError("intent_not_found")
 
     clean_handoff_filter = _clean(handoff_id_filter)
     if clean_handoff_filter and clean_handoff_filter not in owned_handoff_by_id:
-        raise LookupError("intent_not_found")
+        raise PaperBookNotFoundError("intent_not_found")
 
     # Collect trader's decision locks.
     owned_locks_by_id: Dict[str, Dict[str, Any]] = {}
@@ -913,13 +920,13 @@ def build_trader_paper_book_readback(
     allowed_runtime_ids = {expected_runtime_id, active_runtime_id}
 
     if _clean(requested_servant_persona_id) and _clean(requested_servant_persona_id) not in allowed_persona_ids:
-        raise LookupError("paper_book_not_found")
+        raise PaperBookNotFoundError("paper_book_not_found")
     if _clean(requested_capital_pool_id) and _clean(requested_capital_pool_id) not in allowed_pool_ids:
-        raise LookupError("paper_book_not_found")
+        raise PaperBookNotFoundError("paper_book_not_found")
     if _clean(requested_runtime_binding_id) and _clean(requested_runtime_binding_id) not in allowed_binding_ids:
-        raise LookupError("paper_book_not_found")
+        raise PaperBookNotFoundError("paper_book_not_found")
     if _clean(requested_runtime_id) and _clean(requested_runtime_id) not in allowed_runtime_ids:
-        raise LookupError("paper_book_not_found")
+        raise PaperBookNotFoundError("paper_book_not_found")
 
     clean_event_filter = _clean(decision_event_id_filter)
     if clean_event_filter:
@@ -939,7 +946,7 @@ def build_trader_paper_book_readback(
                     matches_owned_event = True
                     break
         if not matches_owned_event:
-            raise LookupError("intent_not_found")
+            raise PaperBookNotFoundError("intent_not_found")
 
     # 6. Query broker paper orders for this trader's capital_pool_id.
     order_client = broker_order_client or BrokerPaperBookOrderClient()
@@ -976,7 +983,7 @@ def build_trader_paper_book_readback(
         or allow_unprovisioned_empty
     )
     if not has_paper_book_presence:
-        raise LookupError("paper_book_not_found")
+        raise PaperBookNotFoundError("paper_book_not_found")
 
     orders_by_client_id: Dict[str, Dict[str, Any]] = {}
     orders_by_order_id: Dict[str, Dict[str, Any]] = {}
@@ -1462,6 +1469,11 @@ def build_trader_paper_book_readback(
         "fill_count": len(fills),
     }
 
+    starting_capital = (provisioned_book or {}).get("starting_capital")
+    starting_receipt = starting_capital if isinstance(starting_capital, Mapping) else {}
+    binding = (provisioned_book or {}).get("runtime_binding")
+    binding = binding if isinstance(binding, Mapping) else {}
+
     paper_book_summary: Dict[str, Any] = {
         "tenant_id": clean_tenant,
         "agora_user_id": clean_user,
@@ -1473,9 +1485,11 @@ def build_trader_paper_book_readback(
         "runtime_id": active_runtime_id,
         "environment": "paper",
         "starting_capital": float(
-            (provisioned_book or {}).get("starting_capital") or DEFAULT_TRADER_PAPER_STARTING_CAPITAL
+            (starting_receipt.get("amount") if starting_receipt else starting_capital)
+            or DEFAULT_TRADER_PAPER_STARTING_CAPITAL
         ),
-        "currency": _clean((provisioned_book or {}).get("currency")) or "TWD",
+        "currency": _clean(starting_receipt.get("currency") or (provisioned_book or {}).get("currency")) or "TWD",
+        **trader_paper_book_binding_state(binding),
         "execution_observation_kind": PAPER_PROXY_OBSERVATION_KIND,
         "execution_display_label": PAPER_PROXY_DISPLAY_LABEL,
         "actual_fill_claimed": False,
