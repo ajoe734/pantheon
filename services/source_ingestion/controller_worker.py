@@ -1262,6 +1262,14 @@ def _validate_terminal_readback(
                 invalid.append(f"{connector_id}:freshness_not_accepted")
             staleness_seconds = freshness.get("staleness_seconds")
             interval_seconds = int(schedule_readback.get("interval_seconds") or 0)
+            if collector_cover_applies:
+                # TW-SAME-DAY-CLOSE-CADENCE: the official row for a collector-covered session
+                # publishes only next morning, so its own staleness is the prior session's age.
+                # Age the cover by the oldest verified per-venue completed receipt instead
+                # (receipt_at is never in the future: covered receipts are fail-closed).
+                cover_age = int((now_dt - collector_close_cover["receipt_at"]).total_seconds())
+                if cover_age >= 0:
+                    staleness_seconds = cover_age
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
             if not isinstance(record, Mapping) or record.get("status") != "normalized":

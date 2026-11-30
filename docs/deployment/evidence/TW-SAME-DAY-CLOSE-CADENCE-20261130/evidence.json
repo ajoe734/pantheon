@@ -1,0 +1,29 @@
+{
+  "task_id": "TW-SAME-DAY-CLOSE-CADENCE-20261130",
+  "delivery_state": "merged_pending",
+  "register_class": "RC2 same-day close (market-data owner cb4f6795); work package TW-SAME-DAY-CLOSE-VIA-COLLECTOR-20261112 #7236; hosted acceptance TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112 still open",
+  "base": "origin/dev 9e9b0154111f7b8c3f940368d6e0e4decc6002fb",
+  "hosted_reproduction": {
+    "source": "pantheon-acceptance-evidence/tw-20261130-46367971592.ZoofcV/same-day-close-cadence-readback-073102Z.json",
+    "sha256": "fcdf7ba9a96b590a5814794906ce3ba428f89ae6b8d94eb2500164fca1ec44d0",
+    "hosted_controller_source_sha256": "ab9b5a9bef24a19a79195fc80ce56d9c6e3f40e64a18081d27d83895266a3c8e",
+    "hosted_git_sha": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "receipt_ids": {"twse": "ingest-e477e3183d8a", "tpex": "ingest-fcfce5c78154"},
+    "official_staleness_seconds": 177204,
+    "official_cadence_seconds": 86400,
+    "terminal_error": "tw-twse-tpex-official-market:freshness_outside_cadence",
+    "note": "fixture (isolated exclusive-schedule response) and hosted read are recorded separately; hosted read is real readonly controller GET"
+  },
+  "diagnosed_conditional": "controller_worker._validate_terminal_readback: staleness_seconds > interval_seconds used the official connector's own prior-session staleness even when collector_cover_applies",
+  "fix": "when collector_cover_applies, staleness is now - cover.receipt_at (oldest verified per-venue completed receipt); negative age keeps official staleness (fail closed)",
+  "patched_controller_sha256": "4bbc2ccf2800e484839ac0d5c1b6b8b265211a5e6039682e69f6da03bc6f987b",
+  "tests": {
+    "new_in": "services/source_ingestion/tests/test_tw_close_reconcile.py",
+    "fail_on_origin_dev": "test_official_cadence_accepts_stale_official_row_with_both_fresh_verified_closes (freshness_outside_cadence)",
+    "pass_after_patch": "tests_tw_close_reconcile 21 passed; with test_controller_worker 242 passed, 1 skipped",
+    "negative_cases": ["one venue without receipt", "missing/foreign run receipt", "prior-session cover", "mismatched dates", "future receipt"]
+  },
+  "runtime_budget": "no new job, writer or emitter; predicate only",
+  "residual_findings": [],
+  "left_to_hosted_acceptance": "live next-morning official reconciliation and same-day natural readback after deploy"
+}
