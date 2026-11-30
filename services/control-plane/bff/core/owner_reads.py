@@ -33,14 +33,35 @@ _COCKPIT_READ_PATHS = frozenset(
 )
 
 
+_snapshot_pools = weakref.WeakSet()
+_snapshot_pools_lock = threading.Lock()
+
+
 def _snapshot_size(value: Any) -> int:
-    """Account retained JSON containers and keys once, without recursive calls."""
+    """Conservatively charge borrowed subtrees without walking them again.
+
+    An existing entry's charge includes its key and the complete value graph,
+    so using it for a nested root can overcount, never undercount. The local
+    references survive concurrent eviction; no sizing index is retained.
+    """
+    with _snapshot_pools_lock:
+        pools = list(_snapshot_pools)
+    roots = {}
+    for pool in pools:
+        with pool.lock:
+            for expires, root, charge in pool.entries.values():
+                if expires > pool.clock() and isinstance(root, (dict, list, tuple)):
+                    roots[id(root)] = (root, charge)
     size, seen, pending = 0, set(), [value]
     while pending:
         item = pending.pop()
         if id(item) in seen:
             continue
         seen.add(id(item))
+        known = roots.get(id(item))
+        if known is not None and known[0] is item:
+            size += known[1]
+            continue
         size += sys.getsizeof(item)
         if isinstance(item, dict):
             pending.extend(item.keys())
@@ -66,6 +87,8 @@ class ReadSnapshots:
         self.entries = OrderedDict()
         self.inflight = {}
         self.bytes = 0
+        with _snapshot_pools_lock:
+            _snapshot_pools.add(self)
 
     def clear(self):
         with self.lock:

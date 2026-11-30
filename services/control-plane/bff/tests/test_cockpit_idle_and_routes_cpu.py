@@ -258,6 +258,76 @@ def test_directory_wrapper_is_sized_only_at_its_owner_source(hosted_client, monk
     assert server.ledger.calls == 1
 
 
+def test_snapshot_sizing_skips_retained_subtree_and_charges_after_eviction(monkeypatch):
+    import weakref
+    monkeypatch.setattr(reads, "_snapshot_pools", weakref.WeakSet())
+    now = [100.0]
+    source_cache = reads.ReadSnapshots(clock=lambda: now[0])
+    dto_cache = reads.ReadSnapshots(clock=lambda: now[0])
+    child = [{"id": n, "values": list(range(100))} for n in range(100)]
+    dto = {"items": child, "status": "ok"}
+    exact = reads._snapshot_size(("dto", dto))
+    source_cache.read("source", lambda: child)
+    visited = Counter()
+    getsizeof = reads.sys.getsizeof
+    def count(value):
+        visited[id(value)] += 1
+        return getsizeof(value)
+    monkeypatch.setattr(reads.sys, "getsizeof", count)
+    assert dto_cache.read("dto", lambda: dto) is dto
+    assert not any(visited[id(row)] or visited[id(row["values"])] for row in child)
+    assert dto_cache.bytes >= exact  # charge remains safe if the source disappears
+    source_cache.clear()
+    assert dto_cache.bytes >= exact
+    dto_cache.clear()
+    visited.clear()
+    dto_cache.read("dto", lambda: dto)
+    assert all(visited[id(row)] == 1 for row in child)
+    assert dto_cache.bytes == exact
+    # Expired roots also cannot suppress validation or traversal.
+    dto_cache.clear()
+    source_cache.read("source", lambda: child)
+    now[0] += 11
+    visited.clear()
+    dto_cache.read("dto", lambda: dto)
+    assert all(visited[id(row)] == 1 for row in child)
+
+
+def test_port_copies_only_recurse_into_containers_and_keep_isolation(monkeypatch):
+    from services.control_plane.bff.ports import persona_capital_runtime as ports
+    raw = {"scalars": list(range(1000)), "metadata": {"flags": (True, None, "ok")}}
+    calls = []
+    original = ports._deep_copy
+    def count(value):
+        calls.append(type(value))
+        return original(value)
+    monkeypatch.setattr(ports, "_deep_copy", count)
+    copied = ports._deep_copy(raw)
+    assert calls == [dict, list, dict, tuple]
+    assert copied == {"scalars": list(range(1000)), "metadata": {"flags": [True, None, "ok"]}}
+    copied["scalars"].clear()
+    copied["metadata"]["flags"].append("changed")
+    assert raw["scalars"] == list(range(1000))
+    assert raw["metadata"]["flags"] == (True, None, "ok")
+
+
+def test_fleet_http_encodes_borrowed_payload_without_clone(hosted_client, monkeypatch):
+    client, _ = hosted_client
+    clones = []
+    original = ps._clone_json_value
+    def count(value):
+        if isinstance(value, dict) and isinstance(value.get("data"), dict) and "items" in value["data"]:
+            clones.append(1)
+        return original(value)
+    monkeypatch.setattr(ps, "_clone_json_value", count)
+    auth = {"Authorization": source._make_auth_header()}
+    first = client.get("/bff/management/persona-fleet", headers=auth)
+    second = client.get("/bff/management/persona-fleet", headers=auth)
+    assert first.status_code == second.status_code == 200
+    assert stable(first.json()) == stable(second.json())
+    assert clones == []
+
+
 def test_unchanged_health_registry_is_resolved_per_pass_not_per_target(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setenv("PANTHEON_BFF_HEALTH_TARGETS_JSON", json.dumps({

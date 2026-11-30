@@ -11863,6 +11863,7 @@ def _persona_fleet_shared_payload(
     read_cycle_health: Callable[[str, List[str]], Dict[str, Any]],
     now: Callable[[], str] = utc_now,
     slim_payload: Optional[Callable[..., Dict[str, Any]]] = None,
+    borrow: bool = False,
 ) -> Dict[str, Any]:
     import weakref
 
@@ -11904,7 +11905,8 @@ def _persona_fleet_shared_payload(
         archived, page_token, page_size, viewer_user_id,
     )
     _persona_fleet_snapshots.ttl = min(_PERSONA_FLEET_REUSE_SECONDS, 30.0)
-    return _clone_json_value(_persona_fleet_snapshots.read(key, compute))
+    value = _persona_fleet_snapshots.read(key, compute)
+    return value if borrow else _clone_json_value(value)
 
 
 # --- _persona_fleet_slim_list_payload ---
