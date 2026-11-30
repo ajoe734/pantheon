@@ -1,6 +1,6 @@
 {
   "task_id": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130",
-  "status": "implementation_validated_handoff_blocked",
+  "status": "implementation_validated_ready_for_review",
   "owner": "Codex2",
   "reviewer": "Claude2",
   "register": {
@@ -93,6 +93,7 @@
     }
   ],
   "governance_hold": {
+    "status": "resolved_by_human_ops_artifact_contract_add_2026-11-30",
     "failed_gate": "Canonical handoff rejects changed files outside declared task artifacts",
     "pr": "https://github.com/ajoe734/pantheon/pull/8101",
     "required_actor": "Human/Ops (artifact-contract is actor restricted and only allowed on todo/blocked)",
@@ -102,5 +103,18 @@
     ],
     "reason": "Repository rules require an executable read-only acceptance probe and attachment to the existing RC2 register class, but the original task artifact contract omits both supporting files.",
     "recovery": "After owner blocker transition, authorized coordinator uses governed artifact-contract add for each path, then reopens the existing task and repeats exact-head handoff to Claude2. Do not edit canonical JSON, impersonate Human/Ops or patch the guard."
+  },
+  "handoff_recovery": {
+    "authorization": "Canonical show confirms Human/Ops admitted both supporting artifact paths and reopened the existing task on 2026-11-30 at 12:22:50Z; owner and reviewer remain Codex2 / Claude2.",
+    "original_head": "2ea39c68e3284c1c7ece8b41a2f84c232ed52754",
+    "original_head_handoff_result": "Rejected without transition: PR #8101 did not contain current dev 291b55b194a523adf380c6d01afd0b74a37e1536, behind_by=18. No artifact-contract rejection remains.",
+    "base_refresh": "Merged origin/dev 291b55b194a523adf380c6d01afd0b74a37e1536 without conflicts in 8e331d7a8cb1ac2a185dbf4991e6860add42595b; incoming source daily-bar lineage and meeting observation work retained. All validated_source_sha256 entries remain unchanged.",
+    "validation_command": "timeout 90s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+    "validation_exit_code": 0,
+    "validation_result": "162 passed, 15 subtests passed, 3 existing deprecation warnings, 17.96 seconds",
+    "validation_log": "/tmp/paper-retire-base-refresh-pytest.log",
+    "validation_log_sha256": "d87524ce74c78b1ca067c4f9dc80f08ac9d6f94ae0179f8f0eb3eaab98ab1cd4",
+    "other_checks": "python3 scripts/check_storage_manifest.py passed (382 entries, 4 waivers); git diff --check passed; source/probe SHA256 verification passed.",
+    "delivery_boundary": "Same PR #8101; independent Claude2 review, supervisor integration and hosted proof remain pending. Historical hold and residual findings retained. No merge, deployment or acceptance claim."
   }
 }
