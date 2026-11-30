@@ -232,12 +232,15 @@ def test_measure_production_cold_fanout(production_profile_client):
 def test_directory_wrapper_is_sized_only_at_its_owner_source(hosted_client, monkeypatch):
     client, server = hosted_client
     sized = Counter()
+    transport_paths = set()
     original = reads._snapshot_size
 
     def count(value):
         key = value[0]
         if isinstance(key, tuple) and len(key) == 3 and isinstance(key[2], tuple):
             sized[key[2][0]] += 1
+            if key[2][0] == "http_records":
+                transport_paths.add(key[2][1].split("?", 1)[0])
         return original(value)
 
     monkeypatch.setattr(reads, "_snapshot_size", count)
@@ -248,6 +251,9 @@ def test_directory_wrapper_is_sized_only_at_its_owner_source(hosted_client, monk
     assert sized["persona_directory_list_shared"] == 0
     assert sized["pcr_personas"] == 1
     assert sized["persona_records_merged"] == 1
+    assert not transport_paths.intersection({
+        "/api/bindings", "/api/capital-pools", "/api/runtime-bindings", "/api/deployment/plans",
+    })
     assert server.snapshot_counts()["personas_collection"] == 1
     assert server.ledger.calls == 1
 

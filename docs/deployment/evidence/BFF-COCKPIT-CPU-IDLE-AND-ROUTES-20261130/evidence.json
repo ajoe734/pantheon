@@ -2890,6 +2890,14 @@
     {
       "command": "timeout 180 python -m pytest -q test_bff_downstream_health_monitor.py",
       "result": "89 passed, exit 0, 25.35 s"
+    },
+    {
+      "command": "timeout 60 python scripts/check_storage_manifest.py",
+      "result": "exit 0; passed=true, failures=[]; 382 writer entries, cache budget validated"
+    },
+    {
+      "command": "timeout 60 python -m pytest -q test_cockpit_idle_and_routes_cpu.py -k directory_wrapper",
+      "result": "exit 0; duplicate directory and all four nested pcr transport sizing paths absent; owner and ledger reads remain once"
     }
   ],
   "residual_findings": [
