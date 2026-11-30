@@ -866,4 +866,5 @@ def test_historical_placeholder_projects_only_saved_reason_without_mutation(
     assert not detail['synthesis']['proposals'] and not detail['actions']
     assert consultation_main.store.get_meeting('mtg-history') == before
     assert client.get('/api/consult/meetings/mtg-history', headers=_headers(tenant='other')).status_code == 404
-    assert client.get('/api/consult/meetings/mtg-history').status_code in {401, 403}
+    assert client.get('/api/consult/meetings/mtg-history', headers={
+        'X-Pantheon-Tenant-Id': TENANT}).status_code in {401, 403}

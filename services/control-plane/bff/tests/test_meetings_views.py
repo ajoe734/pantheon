@@ -1096,3 +1096,24 @@ def test_meetings_center_lists_gate_panels_beside_deliberative_meetings_newest_f
     assert {r["meeting_id"] for r in degraded.json()["data"]["items"]} == {"mtg-001", "mtg-002"}
     assert degraded.json()["meta"]["surfaces"]["gate_panels"]["status"] == "unavailable"
     assert client.get("/bff/management/meetings/consult-unknown", headers=hdrs).status_code == 404
+
+
+def test_historical_chair_reason_passes_through_bff_with_review_cause(meetings_stack):
+    client, calls, state = meetings_stack
+    raw = state['details']['mtg-002']
+    placeholder = 'Synthesis empty or unreadable (model_output_missing); recorded as REVIEW with no proposal.'
+    reason = 'Original diagnostic is open and unsubmitted; baseline evidence remains unavailable.'
+    projected = placeholder + ' Recorded no-action reason (historical REVIEW unchanged): ' + reason
+    raw.update(status='closed', outcome='REVIEW', synthesis_unreadable_reason='model_output_missing')
+    raw['synthesis'] = {'outcome': 'REVIEW', 'summary': projected, 'no_action_reason': reason,
+        'unreadable_reason': 'model_output_missing', 'proposals': [], 'actions': [], 'action_reviews': []}
+    for path in ('/bff/management/meetings/mtg-002', '/bff/meetings/mtg-002'):
+        response = client.get(path, headers=make_headers())
+        assert response.status_code == 200, response.text
+        body = response.json()['data']
+        assert body['synthesis']['summary'] == projected
+        assert body['synthesis']['no_action_reason'] == reason
+        assert body['synthesis']['outcome'] == body['outcome'] == 'REVIEW'
+        assert body['synthesis_unreadable_reason'] == 'model_output_missing'
+        assert not body['synthesis']['proposals'] and not body['actions']
+    assert all(call[0] == 'GET' for call in calls)

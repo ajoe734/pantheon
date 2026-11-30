@@ -92,6 +92,7 @@ class _AdapterModelDouble:
         self.custom_proposals: list[dict[str, Any]] | None = None
         self.custom_actions: list[dict[str, Any]] | None = None
         self.custom_synthesis: dict[str, Any] | None = None
+        self.custom_public_summary: str | None = None
 
     def _gateway_call(self, method: str, **kwargs: Any) -> Any:
         if method == "config.get":
@@ -292,6 +293,8 @@ class _AdapterModelDouble:
             ],
             "findings": [],
         }
+        if round_val == "synthesis" and self.custom_public_summary is not None:
+            body["summary"] = self.custom_public_summary
         return SimpleNamespace(
             status="completed",
             output={
@@ -2024,6 +2027,46 @@ def test_chair_synthesis_records_why_empty_or_unreadable_cause_on_meeting(
         assert m_http_timeout["outcome"] == "REVIEW"
         assert m_http_timeout["synthesis"]["unreadable_reason"] == "timeout"
         assert m_http_timeout["synthesis_unreadable_reason"] == "timeout"
+
+        # Untrusted or explicitly failed envelopes never gain authority from a
+        # substantive public summary. Exercise the real HTTP provider contract.
+        cases = [
+            ({'event_content': {'synthesis': {}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': 'invalid'}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': {}, 'outcome': 'completed_no_proposal'}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'summary': 17}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'unreadable': True}}}, 'REVIEW'),
+            ({'event_content': {'unreadable': True, 'synthesis': {'proposals': []}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'failure_reason': 'model_output_missing'}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'error': 'failed'}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'outcome': 'REVIEW',
+                 'actions': [_adopted_action()]}}}, 'REVIEW'),
+            ({'participant_ref': 'persona-other'}, 'REVIEW'),
+            ({'participant_type': 'committee'}, 'REVIEW'),
+            ({'tenant_id': 'tenant-other'}, 'REVIEW'),
+            ({'request_id': 'meeting-other'}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'outcome': 'completed_no_proposal',
+                 'action_reviews': 'malformed'}}}, 'completed_no_proposal'),
+        ]
+        for idx, (overrides, outcome) in enumerate(cases, 5):
+            def payload(mid, cid):
+                return json.dumps({
+                    'contribution_id': f'c-{mid}-synth', 'tenant_id': TENANT, 'request_id': mid,
+                    'participant_type': 'persona', 'participant_ref': 'persona-alpha',
+                    'summary': 'Qualified outer public summary', 'recommendation': 'request_more_research',
+                    'event_content': {'synthesis': {'proposals': [], 'outcome': 'completed_no_proposal'}},
+                    'evidence': [{'id': cid, 'evidence_type': 'meeting_evidence', 'link': f'artifact://{mid}/{cid}'}],
+                    **overrides,
+                }).encode()
+            closed = _run_with_http_provider(idx, payload, mp)
+            assert closed['synthesis']['outcome'] == outcome, overrides
+            assert not closed['synthesis']['proposals']
+            assert not closed['synthesis']['actions'] and not closed['synthesis']['action_reviews']
+            if outcome == 'completed_no_proposal':
+                assert {'reason': 'action_reviews_must_be_bounded_list'} in closed['synthesis']['rejected_actions']
+            nested = overrides.get('event_content', {}).get('synthesis')
+            if isinstance(nested, dict) and nested.get('outcome') == 'REVIEW':
+                assert closed['synthesis']['summary'] == 'Qualified outer public summary'
     finally:
         mp.undo()
 
@@ -3917,6 +3960,10 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
     if nested_summary is not None:
         synth['summary'] = nested_summary
     stack['double'].custom_synthesis = synth
+    public_summary = ('Chair synthesis: hold parameters and request more research. '
+                      'Pool health is unavailable; original diagnostic remains unsubmitted. '
+                      'No proposal or new action is justified.')
+    stack['double'].custom_public_summary = public_summary
     created = open_persona_meeting(
         base_url=stack['api_url'], token=SERVICE_TOKEN, tenant_id=TENANT,
         meeting_type='MT-2', topic='Review outstanding diagnostic',
@@ -3929,7 +3976,7 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
         saved = consultation_main.store.get_meeting(created['meeting_id'])
         detail = stack['client'].get_meeting(created['meeting_id'])
         assert _tick(stack)['completed'] == 0
-    expected = nested_summary if nested_summary and nested_summary.strip() else 'persona-alpha (chair) round=synthesis'
+    expected = nested_summary if nested_summary and nested_summary.strip() else public_summary
     assert saved['status'] == 'closed'
     assert saved['synthesis']['summary'] == expected
     assert saved['synthesis']['outcome'] == 'completed_no_proposal'
@@ -3944,6 +3991,5 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
     assert not [r for r in owner.requests if r[0] != 'GET']
     assert not stack['output_calls']
     assert consultation_main.store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-2')['next_due_at']
-    with pytest.raises(Exception):
-        ConsultationServiceClient(base_url=stack['api_url'], token=SERVICE_TOKEN,
-            tenant_id='tenant-other', service_actor=ACTOR).get_meeting(created['meeting_id'])
+    assert ConsultationServiceClient(base_url=stack['api_url'], token=SERVICE_TOKEN,
+        tenant_id='tenant-other', service_actor=ACTOR).get_meeting(created['meeting_id']) is None
