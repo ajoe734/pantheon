@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -49,6 +50,7 @@ class _ProviderDouble:
         self.event_content_override = event_content_override
         self.prompts: list[str] = []
         self.invoked_agents: list[str | None] = []
+        self.invocations: list[dict[str, Any]] = []
 
     def _gateway_call(self, method: str, **kwargs: Any) -> Any:
         assert method == "config.get"
@@ -73,6 +75,7 @@ class _ProviderDouble:
         agent_id = kwargs.get("agent_id")
         self.invoked_agents.append(agent_id)
         self.prompts.append(prompt)
+        self.invocations.append(kwargs)
         persona_id = next(
             (pid for pid in self.personas if consult_agent_id(TENANT, pid) == agent_id),
             self.personas[0],
@@ -123,7 +126,7 @@ def _post_turn(
     *,
     persona_id: str = "persona-alpha",
     role: str = "chair",
-    meeting: dict[str, Any],
+    meeting: dict[str, Any] | None,
     case_file: dict[str, Any] | None = None,
     memory_fetcher: Any = None,
     idem_key: str = "idem-1",
@@ -143,6 +146,19 @@ def _post_turn(
             }
         }
     }
+    context = {"meeting": meeting} if meeting is not None else {}
+    if meeting is None:
+        cf = {**cf, "subject": {"tenant_id": TENANT, "persona_id": persona_id},
+              "lesson_query": {"query": "Review the decision evidence"}}
+        digest = hashlib.sha256(json.dumps(cf, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=False).encode()).hexdigest()
+        cf = {**cf, "digest": digest, "case_file_id": f"casefile-{digest[:24]}"}
+        context = {
+            "metadata": {"panel": {"initiator_persona_id": persona_id, "gated_decision": "publish"}},
+            "case_file_binding": {"request_id": "mtg-1", "initiator_persona_id": persona_id,
+                                  "gated_decision": "publish", "digest": digest,
+                                  "case_file_id": cf["case_file_id"]},
+        }
     return TestClient(app).post(
         CONSULTATION_CONTRIBUTION_PATH,
         headers={
@@ -158,7 +174,7 @@ def _post_turn(
             "request": {
                 "tenant_id": TENANT,
                 "request_id": "mtg-1",
-                "consultation_type": "persona_meeting",
+                "consultation_type": "persona_meeting" if meeting is not None else "panel",
                 "case_file": cf,
                 "participant": {
                     "persona_id": persona_id,
@@ -166,7 +182,7 @@ def _post_turn(
                     "style": "momentum",
                     "agent": "persona_own_agent",
                 },
-                "meeting": meeting,
+                **context,
             },
         },
     )
