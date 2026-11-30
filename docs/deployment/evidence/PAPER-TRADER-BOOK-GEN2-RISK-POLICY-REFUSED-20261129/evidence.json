@@ -38,7 +38,7 @@
       "additional_owner_calls_per_ensure": 0
     },
     "6_hosted_proof": "PENDING: needs deploy, then one operator-approved ensure as admintest; read-only checks by the coordinator.",
-    "7_register": "PENDING: register row update belongs to f4c32790. Recovery changed owner to Codex2 while reviewer remains Codex; this is the same model family and does not meet AC7. No capacity exception is asserted. Human/Ops or Orchestrator must correct the assignment before exact-head review; this worker cannot perform that privileged reassignment."
+    "7_register": "PARTIAL: canonical generation 5 assigns Codex2 owner and Antigravity independent reviewer, correcting the former Codex reviewer hold and satisfying the different-family assignment requirement. No review decision is claimed. Register row update still belongs to f4c32790 and remains pending."
   },
   "tests": [
     "services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py",
@@ -60,7 +60,8 @@
       "protected_scope": "git diff --exit-code origin/dev HEAD -- services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/agora/trading_room/service.py: exit 0; both match the independently delivered dev implementation.",
       "trailers": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD: exit 0."
     },
-    "diagnostic_rollout_dependency": "PR #8072 cannot be merged or deployed separately yet: it has no canonical independent approval/proof, and recovered owner Codex2/reviewer Codex violates AC7. Authorized assignment correction, fresh handoff of the current PR head/evidence, independent diagnostic-source review and the normal integrator/deploy lane are required. AC1 and AC6 remain open after diagnostic source review/merge.",
+    "diagnostic_rollout_dependency": "Canonical generation 5 corrected the reviewer to Antigravity. PR #8072 still requires fresh exact-head handoff, independent review and the normal integrator/deploy lane. AC1 and AC6 remain open after any diagnostic source review/merge. If the full acceptance contract cannot admit diagnostic-only delivery, the reviewer/coordinator must identify a governed separate diagnostic path/dependency; this evidence does not waive acceptance or claim merge authority.",
+    "handoff_reviewer_correction": "The governed handoff of e34f7fa0e8b6a4166ca6ae54f89a565265c47f2c exited 1 because its Reviewer: Codex trailer names the audited replaced reviewer. A new evidence-only commit carries Reviewer: Antigravity without amending published history. Runtime code and the reused 108-passed terminal-exit-0 test receipt are unchanged. JSON parsing, protected readback diff, current-dev ancestry, diff check and commit trailers were verified with exit 0 before handoff.",
     "operator_replay_boundary": "Only Human/Ops may perform the single admintest paper ensure, after the coordinator verifies the exact diagnostic version in the hosted manifest and all expected services. No worker replay, second attempt, canary/live, manual pool change, credential change, or Capital/allowlist relaxation was performed.",
     "prior_read_only_observation_not_new_proof": "Canonical brief references run 46279698137: both book GETs 404, gen2 pool active with one capital binding; exact Capital 403 unknown. This resume did not probe or mutate hosted.",
     "residual_findings_for_coordinator": [
