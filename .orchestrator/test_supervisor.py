@@ -22612,6 +22612,23 @@ class ClaudeQuotaResetEnvelopeTests(unittest.TestCase):
                 "2026-11-30T18:00:00Z",
             )
 
+    def test_explicit_result_detail_is_not_replaced_by_rejected_event(self) -> None:
+        auth = json.dumps({"type": "result", "is_error": True, "error": "authentication invalid api key"})
+        quota = json.dumps(
+            {"type": "result", "is_error": True, "error": "quota exceeded; reset 2026-11-30 20:00:00 UTC"}
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for result in (auth, quota):
+                worker = self.worker(tmpdir, [self.rejected_event(), result])
+                self.assertEqual(supervisor.detect_worker_failure(worker), result)
+
+    def test_timestamped_annotation_cannot_supply_reset_evidence(self) -> None:
+        annotated = json.loads(self.rejected_event())
+        annotated["ts"] = "2026-11-30T17:00:00Z"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = self.worker(tmpdir, [json.dumps(annotated), self.GENERIC])
+            self.assertEqual(supervisor.detect_worker_failure(worker), self.GENERIC)
+
     def test_ordinary_and_reaped_endings_defer_account_until_reset(self) -> None:
         config = self.config()
         now = datetime(2026, 11, 30, 17, 0, tzinfo=timezone.utc)

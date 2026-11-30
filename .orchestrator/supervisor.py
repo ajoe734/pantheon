@@ -5099,13 +5099,32 @@ def rate_limit_info_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+GENERIC_RESULT_DETAIL_KEYS = (
+    "error",
+    "errors",
+    "result",
+    "message",
+    "detail",
+    "details",
+    "reason",
+    "error_message",
+)
+
+
 def is_generic_result_error_envelope(payload: dict[str, Any]) -> bool:
     """True for a terminal ``result`` error that names no quota detail itself."""
 
     payload = normalize_provider_stream_event(payload) or payload
     if str(payload.get("type") or "").strip().lower() != "result":
         return False
-    return rate_limit_info_payload(payload) is None
+    if rate_limit_info_payload(payload) is not None:
+        return False
+    # Any explicit error/detail text is authoritative; only a bare result is generic.
+    for key in GENERIC_RESULT_DETAIL_KEYS:
+        value = payload.get(key)
+        if value not in (None, "", [], {}):
+            return False
+    return True
 
 
 def is_rejected_rate_limit_event(payload: dict[str, Any]) -> bool:
@@ -5138,6 +5157,9 @@ def preceding_rejected_rate_limit_line(
     for idx in range(result_idx - 1, -1, -1):
         stripped = lines[idx].strip()
         if not stripped:
+            continue
+        # Same timestamped-annotation exclusion as detect_worker_failure's scan.
+        if '"ts":' in stripped and '"type":' in stripped:
             continue
         try:
             payload = json.loads(stripped)
