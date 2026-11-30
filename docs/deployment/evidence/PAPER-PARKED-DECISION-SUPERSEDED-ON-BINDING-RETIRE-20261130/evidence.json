@@ -1,0 +1,95 @@
+{
+  "task_id": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130",
+  "status": "ready_for_independent_review",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "register": {
+    "class": "RC2",
+    "domain_owner": "persona-loop 77b586b6",
+    "work_package": "Existing pool reweight / member-book admission row updated by PR #8010",
+    "path": "docs/operations/problem-register.md",
+    "instance_attached": true
+  },
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "implementation": {
+    "discovery": "Same desired-state GET now requests include_excluded=true. Active hydration stays unchanged. Retired paper summaries are hydrated once each, filtered by 0 <= now-retired_at < 45 days, then visited only for pending expiry. Servant books are skipped. A desired-state/detail error returns no bindings (runner raises before tick); no partial snapshot is acted upon.",
+    "replacement_identity": "Explicit metadata.replacement_kind=forward and replacement_parent_binding_id from that same desired-state snapshot. No pool-id inference. Null when not named. Production retired pass never opens the replacement store.",
+    "termination": "Existing #intraday-settlement wins, including a concurrent first writer. Otherwise copy immutable pending to a SET NX settlement with expired_no_price, fill=null, reason=superseded_by_publication, retired_at, retired_binding_id, replacement_binding_id and target_day (the day with no mark). Pending stays byte-identical. Target-open time never permits a retired fill.",
+    "event_time": "expired_at and lifecycle created_at equal the authoritative retired_at verbatim: termination takes effect at cutover, though first observed on the next producer pass. Processing time would fail the telemetry owner temporal admission guard. Test invokes the real TelemetryIngestService evidence contract for acceptance at cutover and rejection at later processing time.",
+    "lifecycle": "Existing #journey, deterministic per-decision/state event UUID and #lifecycle-sent:expired_no_price marker. Event reason is read from settlement. Ordinary expiry reason and payload remain unchanged. Park and expiry payloads retry unchanged until accepted; no sent marker on failure. Successful second pass performs no writes.",
+    "grading": "Same as ordinary expired_no_price: advance_decision does not write #intraday-grade for any non-settled record; grade() returns not_gradable with reason decision is expired_no_price, not settled. No new grading path, price read or grading_marks write. Existing _carrier_still_holds treats either expiry identically, releasing held counterfactual rows; no ledger or member-book write.",
+    "boundaries": "Active settlement/production retained; retired branches precede any price/strategy/queue operation, including direct settle_pending_intraday calls. Main filters retired bindings out of Agora intent consumption and active_binding_count. paper_runtime, member_virtual_book and publication cycle unchanged.",
+    "supporting_artifacts": [
+      "acceptance/probes/paper-parked-decision-superseded (required executable read-only hosted acceptance)",
+      "docs/operations/problem-register.md (required attachment to existing RC2 class)"
+    ]
+  },
+  "validation": [
+    {
+      "command": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+      "exit_code": 0,
+      "result": "162 passed, 15 subtests passed, 3 existing deprecation warnings, 23.75 seconds",
+      "log_path": "/tmp/paper-retire-final-pytest.log",
+      "log_sha256": "c47f62b401c79e5dca77893dfbaa51526e90fe99c92441b521a4ba3492242a2d"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed; 382 entries, 4 waivers, no failures"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 acceptance/probes/paper-parked-decision-superseded",
+      "exit_code": 77,
+      "result": "missing read-only hosted configuration; skipped, not passed"
+    },
+    {
+      "check": "rebase",
+      "result": "Rebased onto dd23f0f49 (current dev); incoming changes only consultation re-ask code/tests/evidence, no overlap with the tested source files."
+    }
+  ],
+  "validated_source_sha256": {
+    "services/execution/lean_runtime/paper_signal_producer.py": "96cdf58fe778e5fd4cece7379d08989501080f87c4c78f95fd45bebe0240207a",
+    "services/execution/lean_runtime/intraday_settlement.py": "a2107ccdc15b004e01b160fc8dc907fd8231c8f5706d797c65fa6c5895271562",
+    "services/execution/lean_runtime/test_paper_signal_producer.py": "431e41fb5afa53a8b9ee37173299d9842455479b46115d8db5336845f694b8e5",
+    "services/execution/lean_runtime/test_intraday_settlement.py": "3de72de5d92c8b231693ffe225b821167807815c5b20a1d75491a9c6610b366e",
+    "acceptance/probes/paper-parked-decision-superseded": "19129c9e7d86b3ef8cc85c3639ed6d79702b50c12220813e12c8e1dd52491bf1"
+  },
+  "runtime_budget": {
+    "cadence": "Existing producer pass, default 60 seconds; no new recurring job, emitter, key family, queue or temporary runtime directory.",
+    "hosted_scale": "Task brief reports 3 retired paper bindings from 2026-11-18 plus 3 expected from publication on 2026-12-01. Worker did not independently probe hosted.",
+    "reads": "One detail GET per retired paper summary per pass. Actual excluded summary omits retired_at, so historical summaries also need that detail GET before filtering; outside-window bindings never open a signal store. Inside window: 45 date-index walks, 45+N slot GETs for N indexed decisions (one empty sentinel per day), plus constant-count pending/settlement/journey/marker GETs per decision. No market reads.",
+    "writes_and_size": "At most 1 write-once settlement plus 1 existing expired sent marker per superseded decision and 1 distinct expiry lifecycle event. Recorded hosted-shaped pending fixture measured 18093 B settlement, 52 B marker, 3975 B event. If legacy journey is absent, existing park repair may additionally create 6399 B #journey, a park marker and a park event. Replays do not extend record TTL.",
+    "growth_per_day": "Event driven by retirement, zero incremental writes on unchanged passes. At current 3 daily decisions/day, up to about 54.4 KB Redis settlement+marker and 11.9 KB telemetry per day of decisions superseded; a publication may close several days at once. 90 retained decisions at this rate would be about 1.63 MB Redis settlement+marker and 0.36 MB telemetry once, plus existing legacy park repair only if absent. These are shape/rate estimates, not a new global admission cap.",
+    "cap_and_cleanup": "One terminal settlement per decision; 30-day Redis SET NX TTL via existing RedisPendingSignalStore, never refreshed on retry; decisions/slots expire through the same existing retention. Work bounded by decisions parked within 45-day discovery and current store retention. Telemetry deduplicates deterministic UUIDs and uses existing lifecycle/decision retention (canonical decision events are permanent); no new telemetry retention rule or global cap.",
+    "storage_manifest": "Existing docs/operations/storage-manifest.json entry task=TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127 already registers #journey, lifecycle sent markers and existing lifecycle ingest; settlement uses existing decision record writer. No new writer kind.",
+    "acceptance_wording_clarification": "AC7 says 45 index reads. Existing immutable slotted layout actually requires 45+N slot reads, not literally 45 Redis GETs. The implementation keeps that existing layout and no extra key family. Reviewer should assess this explicit cost rather than accept a false 45-GET claim."
+  },
+  "hosted_acceptance": {
+    "probe": "acceptance/probes/paper-parked-decision-superseded",
+    "mode": "Read-only runtime-manager desired-state/detail GET; signal-store decision-record GET; exact accepted lifecycle event GET from telemetry. Never runs producer, mutates Redis, consults queues or mints credentials.",
+    "configuration": "Existing producer service environment plus ACCEPTANCE_TELEMETRY_READ_TOKEN with existing tenant-scoped read authority. No new principal or gate. Default ACCEPTANCE_RETIREMENTS_SINCE=2026-12-01T00:00:00Z.",
+    "proof": "Lists retired binding, each decision id, unmarked target day, replacement identity; checks expiry settlement and exact owner-accepted lifecycle event, no enqueue marker; separately reads replacement indexes for normal settled fills. Settlements already terminal at cutover are exempt.",
+    "bounds": "45 date indexes and max 2000 indexed decisions per binding; excess fails. No output files or persistent probe writer.",
+    "outcome": "Pending deployment and first qualifying publication. Exit 77 waits for retirement/pending sample/normal replacement settlement. Missing or wrong retirement settlement/event fails (exit 1); pass is exit 0 only with all proof."
+  },
+  "residual_findings": [
+    {
+      "finding": "BFF trade_journeys._outcome hard-codes target_session_not_reconciled_by_expiry for every expired decision; the existing trade-journey-parked-expired probe also only accepts that reason. New raw lifecycle reason is correct, but the operator outcome would still misdescribe publication supersession and the old probe cannot validate it.",
+      "owner": "Trade journey chain fb22ff9f / RC6 WP6.1 and WP6.3 existing parked/expired work package",
+      "disposition": "Explicit handoff to owning coordinator for BFF outcome/probe compatibility follow-through; this task leaves BFF and UI untouched and uses exact raw telemetry event readback."
+    },
+    {
+      "finding": "Official target-open data may arrive after a binding is retired or expiry cutoff.",
+      "owner": "RC2 market-data cb4f6795, TW-REFRESH-OFFICIAL-MARKET-FIRST-20261127",
+      "disposition": "Existing root-cause owner. No price transfer, guessed fill, replacement mark or ledger repair is introduced."
+    }
+  ]
+}
