@@ -3,8 +3,19 @@
     {
       "change": "Replace old earlier_target_settlement_pending degraded assertion with empty degraded set and one explicit settlement_waits entry; require wait to clear after expiry. All other existing assertions and all intraday settlement tests remain unchanged.",
       "test": "test_r2_missing_open_waits_without_overtaking_then_expires_or_uses_timely_official_row"
+    },
+    {
+      "change": "Replace the stale degraded cache expectation after empty discovery with ok/empty diagnostics and a passing healthcheck. Capture tick 1 before discovery returns empty and explicitly retain active artifact failure, degraded status/count and failing healthcheck assertions; restart and replacement controls remain.",
+      "test": "scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle"
     }
   ],
+  "ci_repair": {
+    "cause": "The deployment recovery regression encoded the former skip-tick-on-empty behavior and expected an undiscovered binding failure to remain cached. The reviewed task intentionally ticks empty discovery to clear stale diagnostics.",
+    "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46505281268/job/142154404038",
+    "reproduction": "Focused original deployment recovery test: 1 failed at the old status=degraded assertion (actual ok), exit 1, 2.69s.",
+    "scope": "Update the existing producer integration regression in scripts/test_deploy_nonprod_vm.py and this evidence only; production code, deployment workflow and gates unchanged.",
+    "verification": "Pending bounded validation of the revised test and related suites."
+  },
   "delivery_state": "ready_for_review",
   "hosted_acceptance": {
     "read_only_steps": [
