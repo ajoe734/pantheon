@@ -271,17 +271,66 @@ after the operator acceptance task runs it against hosted.
 
 ## meeting-action-followthrough probe (`acceptance/probes/meeting-action-followthrough`)
 
-Task: MEETING-ACTION-TWO-MEETING-PROOF-20261123; the natural hosted observation stays owned by
-MEETING-HOSTED-ACCEPTANCE-20261115 (no second job or gate). Read-only (GET only) with the same viewer login as the
-other probes. `ACCEPTANCE_MEETING_ACTION_M1` / `ACCEPTANCE_MEETING_ACTION_M2` name the recorded meeting and the natural
-next meeting of the same series. Without them the observation is **pending**: it prints `pending` and exits 77, never 0.
-Fails on: the same meeting twice, legacy W47 (`mtg-0f7fa4993625ca47`) as proof, tenant/type/subject mismatch, an
-action without its canonical Research ticket or with another meeting/series origin, evidence that is nonexistent,
-checksum-drifted, or a non-owner reference (generic closed demand, inbox/membership ack), submitter equal to verifier
-or either missing, a prior action silently dropped at M2, and a submitted item M2 neither reviews nor cites. Bounded:
-two meeting reads plus at most 24 ticket reads, 8 MiB per response; no writer or storage. Pure checker and
-falsification tests: `acceptance/test_meeting_action_followthrough.py`. Real-owner regression (needs an isolated
-`RESEARCH_MEETING_TEST_DSN`, skipped otherwise): `services/consultation/tests/test_persona_meeting_action_loop.py`.
+Original task: MEETING-ACTION-TWO-MEETING-PROOF-20261123; owner-read repair:
+MEETING-ACTION-PROOF-OWNER-READ-20261130. This is an on-demand natural-event observation,
+outside release switching. The continuing hosted cycle observation belongs to
+PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112; original meeting evidence remains in
+MEETING-HOSTED-ACCEPTANCE-20261115. No second job, scheduler or release gate.
+
+Use the normal `/bff/auth/dev-login` exchange with existing dedicated operator and viewer credentials:
+`ACCEPTANCE_BFF_URL`, `ACCEPTANCE_OPERATOR_CLIENT_ID` / `_CLIENT_SECRET` (existing operator-A
+credential source), and `ACCEPTANCE_VIEWER_CLIENT_ID` / `_CLIENT_SECRET`. Login requests specify
+the existing `roles` and `tenant_id` options; tokens stay in memory, no browser session is requested.
+Every subsequent observation is GET-only. `/bff/me` must confirm distinct operator and viewer
+actors in the expected tenant. Operator reads canonical Research details; the unrelated viewer
+must still get 404 for each private ticket and an empty scoped ticket list. Product authorization
+is unchanged. Never put credentials in command arguments or evidence.
+
+Set `ACCEPTANCE_MEETING_ACTION_TENANT`, `_TYPE` and `_SUBJECT` explicitly (for example
+`tenant-dev`, `MT-1`, `pool:persona-6507750312870d03a241`). `_M1` names the recorded meeting;
+optional `_M2` names its natural next meeting; optional `_PACKETS` is a comma-separated list of
+recorded OODA packet IDs. No fixture input exists in the executable. Without M1, exit 77/pending.
+With M1 but no M2, authenticate and validate M1, report actual ticket IDs/states and recorded cycle
+decisions, and enumerate pending submission, independent acceptance, human handoff, cycle receipt
+and next-review obligations. A valid Persona-only M1 is valid evidence for its branch and leaves
+the human obligation pending. Submitted is distinct from accepted; a request for human input
+needs a recorded response and later owner submission on the same ticket, or a genuine submitted
+human assignment. No natural events are created by this probe.
+
+Minutes deliberately omit tenant_id and prior_action_evidence. Tenant comes from the authenticated
+reader plus expected scope and Research origins; series uses `series_subject_ref`, not participant
+`subject_ref`. Adopted actions join deterministic ticket IDs, assignee, criterion and recorded M1
+case-file citations. M2 uses frozen `prior_actions` evidence refs / `evidence_available`, bounded
+`action_read` owner-query receipts, and recorded reviews/citations, checked against Research
+submission/review history. Later live acceptance cannot excuse an omitted M1 action. Cycle proof
+joins the assigned Persona, tenant, ticket, packet, tool run, owner submission receipt and resolved
+case-file citations from the existing OODA detail UI route. Missing historical note bodies or
+owner receipts are reported with field and service owner; private evidence is never exposed to
+repair a missing read surface.
+
+A separate subsequent Persona decision must also use the independently reviewed result.
+`verified_results` must match the original ticket, tenant, series/subject, reviewed revision,
+Research review and submission evidence. The packet must start after the review and M2 close,
+and differ from the packet that submitted that ticket. Its decision must cite
+`facts:meeting_action_result:<ticket>` in its own resolved case-file ID and digest; an assignment
+item, chair review, timestamp or result observation alone cannot satisfy this obligation. The safe
+case projection omits raw subject fields and evidence refs, so those joins use the recorded
+Observe result row, without new read privileges. `result_use` distinguishes `not_yet_observed`,
+`observed_unreviewed`, `observed_but_not_used` and `used`. Missing natural events stay pending;
+scope/revision/evidence violations and unavailable named owner fields stay nonzero. Supply the
+later packet IDs along with the submission packet IDs in `_PACKETS` (same total bound of 12).
+
+Exit 0 requires the whole observed chain; 77 means natural observations pending or missing
+configuration; 1 means violation or denied/unavailable observation (safe HTTP codes and service/
+field names distinguish these). Same meeting twice, W47 `mtg-0f7fa4993625ca47`, changed tenant/series,
+unresolvable evidence, checksum drift, self-review, an incomplete owner scan, missing M2 opportunity,
+and invented fixture-only contracts cannot pass. Limits: 24 actions, 12 explicitly named packets,
+96 total requests including two logins, 8 MiB per response, 15s per request, 240s total admission
+budget plus at most one in-flight 15s request. The executable writes stdout only: zero recurring
+cadence, zero stored rows/files, zero daily growth, no retention or cleanup obligation. Test fixtures
+and task evidence are finite committed artifacts. Focused tests:
+`acceptance/test_meeting_action_followthrough.py`. The optional real-owner regression requires an
+isolated `RESEARCH_MEETING_TEST_DSN`: `services/consultation/tests/test_persona_meeting_action_loop.py`.
 
 ### trading-pulse-operator consistent read
 

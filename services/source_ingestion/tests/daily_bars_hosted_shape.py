@@ -59,7 +59,9 @@ def build_hosted_shaped(root: Path, dates: Sequence[str], symbols: int = HOSTED_
                     "content_digest": hashlib.sha256(digest_text.replace(d0, d).encode("utf-8")).hexdigest()}
         store._manifest_path(d).write_bytes(
             json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-        store._write_lineage(d, f"r-{d}", {}, None, None, [{"lineage_ref": "run-1"}])
+        refs = [{"lineage_ref": "run-1"}]
+        store._write_lineage(d, f"r-{d}", {}, None, None, refs)
+        store._write_lineage(d, None, {}, None, None, refs, retain_previous=False)  # committed trim, as write_day
     # arrow releases the GIL while encoding and compressing, so a few threads cut the wall time
     with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
         list(pool.map(write_one, dates[1:]))

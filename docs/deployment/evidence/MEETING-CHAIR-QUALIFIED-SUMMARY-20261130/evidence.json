@@ -1,0 +1,111 @@
+{
+  "task_id": "MEETING-CHAIR-QUALIFIED-SUMMARY-20261130",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "root_cause_class": "RC2 WP2.3; existing consultation meeting adoption/reading, register #8093",
+  "delivery": {
+    "source": "implementation awaiting independent exact-head review",
+    "hosted": "not deployed or accepted by this task",
+    "base_sha": "0b7825993e41c74215a352dff52e2927975ecf93",
+    "merge_owner": "canonical supervisor integrator",
+    "exact_dev_merge": "obtain from merged PR before hosted acceptance",
+    "base_sync": {
+      "previous_base": "b59160d0ba5f9054adbcd12392ab447c6ac65aa5",
+      "current_base": "0b7825993e41c74215a352dff52e2927975ecf93",
+      "method": "Non-force task branch merge of current dev; seven paths are inherited from merged PR #8090, no edits to that task. Task runtime/test source hashes unchanged.",
+      "sync_commit": "603198123390bbc6d79a8fdbac6a26d99c135b04"
+    }
+  },
+  "independent_review": {
+    "status": "pending",
+    "assigned_reviewer": "Antigravity2",
+    "family": "Antigravity; different from owner Codex",
+    "authority": "canonical frozen exact-head handoff; no owner approval claimed"
+  },
+  "implementation": {
+    "public_summary": "Bound tenant/request/participant type/chair; use qualified public summary only for nonempty nested decisions with absent/null/blank summary. Retain valid nested override.",
+    "fail_closed": "Empty/malformed output, explicit errors and REVIEW, cross-identity and invalid proposal/review structures cannot gain work authority from summary text.",
+    "historical": "Only exact closed REVIEW/model_output_missing placeholder plus independently saved substantive no_action_reason is explained at read time. Stored decision, placeholder, rejection, operator handling and tickets are unchanged.",
+    "bff": "Inspected existing shape_meeting_detail passthrough; runtime BFF edit unnecessary. Focused passthrough/auth tests included.",
+    "work": "Invalid accept/return of original unsubmitted ticket rejected; no owner mutations, duplicate ticket or human response; ordinary schedule progresses."
+  },
+  "validation": [
+    {
+      "command": "timeout 240s /home/chloe_ong_dev_cctech_support_com/code/pantheon/.venv/bin/python -m pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py services/control-plane/bff/tests/test_meetings_views.py -q --maxfail=1",
+      "exit_code": 0,
+      "terminal_summary": "153 passed, 3 warnings in 84.41s",
+      "notes": "Final runtime implementation tested; only additional persisted-store assertions added afterward and validated separately."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 docs/deployment/evidence/MEETING-CHAIR-QUALIFIED-SUMMARY-20261130/acceptance.py (via stdlib local HTTP fixture runner, historical and --future modes)",
+      "exit_code": 0,
+      "notes": "Both returned passed=true; local fixtures derived from sanitized evidence, not a hosted acceptance claim."
+    },
+    {
+      "command": "timeout 120s /home/chloe_ong_dev_cctech_support_com/code/pantheon/.venv/bin/python -m pytest services/consultation/tests/test_persona_meetings.py -q -k qualified_public_chair_summary_normal_http_close --maxfail=1",
+      "exit_code": 0,
+      "terminal_summary": "8 passed, 120 deselected, 1 warning in 10.75s",
+      "notes": "Final test assertions include original open revision-0 prior work in every participant context and independent ConsultationStore reload of persisted synthesis."
+    },
+    {
+      "command": "timeout 120s /home/chloe_ong_dev_cctech_support_com/code/pantheon/.venv/bin/python -m pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py services/control-plane/bff/tests/test_meetings_views.py -q -k 'qualified_public_chair_summary_normal_http_close or chair_synthesis_records_why_empty or historical_placeholder or test_meetings' --maxfail=1",
+      "exit_code": 0,
+      "terminal_summary": "27 passed, 126 deselected, 3 warnings in 27.24s",
+      "notes": "Post dev-sync confirmation: task source/test hashes unchanged; final persisted-store, historical, public-provider and BFF view regressions."
+    }
+  ],
+  "source_files_sha256": {
+    "services/consultation/meetings.py": "d5ff1ec20f4b860d45d278ced307acc752571d22fbdcbc7c398c1553749d4375",
+    "services/consultation/tests/test_persona_meetings.py": "fcb815cec299943a00f718af5191b27b066bff7e58342b0b239bf03bcd72788c",
+    "services/consultation/tests/test_persona_meeting_routes.py": "04cd27d1b7c1d38dc4b7af8b3dc601ac10aff580bc652d6c73ac5ad6f8a786be",
+    "services/control-plane/bff/tests/test_meetings_views.py": "c81ac47b8c916c93803e4a423f1af8fc35bf451d3b081abaa7a1b7a2a715a2bd"
+  },
+  "input_evidence": [
+    {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/monday-chair-original-provider.json",
+      "sha256": "dc28a65a578a00ed1cb8b6d1e809856fbfd4fffb78bdeb09dced9cd00ad77f1c"
+    },
+    {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/monday-chair-final-state.json",
+      "sha256": "bc326dd9ee5ab793fc674d5a7dcbbb5265910b73b5c99fcf3fabce50d3c58bc6"
+    },
+    {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/monday-mt2-closed.json",
+      "sha256": "79f4c2327c0e0d5ec8112984816a87d6c9d49f02bb475b26df5e67ed9a1c32a7"
+    }
+  ],
+  "acceptance": {
+    "executable": "docs/deployment/evidence/MEETING-CHAIR-QUALIFIED-SUMMARY-20261130/acceptance.py",
+    "instructions": "docs/deployment/evidence/MEETING-CHAIR-QUALIFIED-SUMMARY-20261130/README.md",
+    "contract": "One authenticated GET to existing /bff/management/meetings/{id}, timeout 15 s, response <=1 MiB, redirects disabled, no persisted output.",
+    "historical_id": "mtg-c7bc36c4e4522551",
+    "future": "Natural ordinary no-proposal/no-new-action closure using --future --meeting-id; no historical rerun.",
+    "local_smoke": "Historical and future sanitized local HTTP fixtures both exited 0; not hosted evidence.",
+    "hosted_owner": "existing meeting hosted acceptance owner; record exact dev merge and hosted manifest separately"
+  },
+  "runtime_budget": {
+    "cadence": "existing once per meeting closure; <=3 meetings/persona/ISO week, <=16 calls/meeting; no new job",
+    "hosted_count": "3 trading personas; <=9 scheduled meetings/week (~1.3/day); explicit human meetings retain existing budget",
+    "changed_field": "one existing synthesis.summary value, propagated into existing snapshot/memo/minutes/memory fields",
+    "incremental_rows": 0,
+    "incremental_calls": 0,
+    "observed_calls": 5,
+    "observed_public_summary_utf8_bytes": 1022,
+    "observed_reason_utf8_bytes": 459,
+    "growth_per_day": "Historical reads 0 persistent bytes/day. Future closure adds O(M*S) text in existing fixed-count copies (M affected meetings/day, S summary bytes); at observed W49 size S=1022 and hosted scheduled mean M<=9/7.",
+    "cap": "Existing no_action_reason cap 2000 characters unchanged. No verified public summary or whole-store byte/row retention cap; no fictitious bound claimed.",
+    "cleanup": "Existing Consultation retention/cleanup unchanged; historical projection writes nothing; probe creates no files.",
+    "storage_registration": "Existing consult_lifecycle_events.jsonl, consult_memo_publications.jsonl and consult_outbox.jsonl registered in docs/operations/storage-manifest.json under RC3 WP3.1; no new writer"
+  },
+  "residual_findings": [
+    {
+      "finding": "QualifiedContribution/ConsultMemo summary has min_length only; no verified summary maximum or whole-store retention cap.",
+      "disposition": "Coordinator must attach to existing RC3 WP3.1 writer-bound class; whole-writer measurement stays RC3 WP3.3. Existing registered writers remain unreviewed. No out-of-scope writer or retention change made.",
+      "impact": "Cannot claim hard worst-case summary bytes/day or cleanup bound; observed W49 size is measured, not a cap."
+    }
+  ]
+}

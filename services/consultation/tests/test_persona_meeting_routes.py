@@ -831,3 +831,41 @@ def test_mt3_with_enrolled_roster_convened_by_persona_is_convened_not_refused(cl
     )
     assert resp.status_code == 202, resp.text
     assert resp.json().get("status") == "convened", resp.text
+
+
+@pytest.mark.parametrize('reason,summary,cause,outcome,status,shown', [
+    ('Original diagnostic remains open; no baseline evidence was submitted.', None, 'model_output_missing', 'REVIEW', 'closed', True),
+    ('', None, 'model_output_missing', 'REVIEW', 'closed', False),
+    (None, None, 'model_output_missing', 'REVIEW', 'closed', False),
+    ('Synthesis empty or unreadable (model_output_missing); recorded as REVIEW with no proposal.', None, 'model_output_missing', 'REVIEW', 'closed', False),
+    ('Reason only', 'Deliberate chair REVIEW', 'model_output_missing', 'REVIEW', 'closed', False),
+    ('Reason only', '', 'model_output_missing', 'REVIEW', 'closed', False),
+    ('Reason only', None, 'timeout', 'REVIEW', 'closed', False),
+    ('Reason only', None, 'model_output_missing', 'completed_no_proposal', 'closed', False),
+    ('Reason only', None, 'model_output_missing', 'REVIEW', 'convened', False),
+])
+def test_historical_placeholder_projects_only_saved_reason_without_mutation(
+        client, reason, summary, cause, outcome, status, shown):
+    import copy
+    placeholder = 'Synthesis empty or unreadable (model_output_missing); recorded as REVIEW with no proposal.'
+    if summary is None:
+        summary = placeholder
+    record = {'meeting_id': 'mtg-history', 'tenant_id': TENANT, 'meeting_type': 'MT-2',
+        'status': status, 'outcome': outcome, 'participants': [], 'synthesis_unreadable_reason': cause,
+        'synthesis': {'outcome': outcome, 'summary': summary, 'no_action_reason': reason,
+                      'unreadable_reason': cause, 'proposals': [], 'actions': [], 'action_reviews': []}}
+    consultation_main.store.put_meeting(record)
+    before = copy.deepcopy(consultation_main.store.get_meeting('mtg-history'))
+    response = client.get('/api/consult/meetings/mtg-history', headers=_headers())
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    expected = placeholder + ' Recorded no-action reason (historical REVIEW unchanged): ' + reason if shown else summary
+    assert detail['synthesis']['summary'] == expected
+    assert detail['synthesis']['outcome'] == outcome
+    assert detail['synthesis_unreadable_reason'] == cause
+    assert detail['synthesis']['no_action_reason'] == reason
+    assert not detail['synthesis']['proposals'] and not detail['actions']
+    assert consultation_main.store.get_meeting('mtg-history') == before
+    assert client.get('/api/consult/meetings/mtg-history', headers=_headers(tenant='other')).status_code == 404
+    assert client.get('/api/consult/meetings/mtg-history', headers={
+        'X-Pantheon-Tenant-Id': TENANT}).status_code in {401, 403}

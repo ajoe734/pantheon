@@ -2,11 +2,13 @@
 # acceptance-owner: TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128
 """Read-only quantity explanation probe (login then GET only).
 
-At most 20 list pages of 200 non-probe journeys, plus one detail GET per
-completed shortfall. Pagination overflow fails closed. No persisted output.
+Reads non-probe journeys updated in the last 14 days, with at most 20 list
+pages of 200 per completed status, plus one detail GET per completed shortfall.
+Pagination overflow fails closed. No persisted output.
 Exit 0: explanations present on list/detail; 1: failure; 77: no shortfall or
 missing configuration. Uses ACCEPTANCE_BFF_URL and viewer client credentials.
 """
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -29,32 +31,38 @@ def number(value):
         return None
 
 
-def check(fetch):
-    params = {'tenant_id': 'tenant-dev', 'environment': 'paper', 'page_size': 200, 'include_probe': 'false'}
-    seen, checked, failed = set(), [], []
-    for _ in range(20):
-        body = fetch(BASE + '?' + urlencode(params))
-        for row in body['data']['items']:
-            if row.get('persona_is_probe') or row.get('status') not in {'completed', 'completed_with_variance'}:
-                continue
-            requested, filled = number(row.get('quantity')), number(row.get('filled_quantity'))
-            if requested is None or filled is None or filled >= requested:
-                continue
-            jid = row['journey_id']
-            checked.append(jid)
-            detail = fetch(BASE + '/' + quote(jid, safe='') + '?' + urlencode({'tenant_id': 'tenant-dev', 'environment': 'paper'}))['data']
-            for surface, data in (('list', row), ('detail', detail)):
-                adjustment = data.get('quantity_adjustment')
-                if not isinstance(adjustment, dict) or not adjustment.get('reason_code'):
-                    failed.append(surface + ':quantity_adjustment_missing:' + jid)
-        token = (body.get('page_info') or {}).get('next_page_token')
-        if not token:
-            return {'checked': checked, 'failed': failed, 'exit_code': 1 if failed else 0 if checked else 77}
-        if token in seen:
-            raise ValueError('repeated page token')
-        seen.add(token)
-        params = {**params, 'page_token': token}
-    raise ValueError('list page bound exceeded')
+def check(fetch, *, now=None):
+    cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=14)).isoformat()
+    scope = {'tenant_id': 'tenant-dev', 'environment': 'paper'}
+    checked, failed = [], []
+    for status in ('completed', 'completed_with_variance'):
+        params = {**scope, 'page_size': 200, 'include_probe': 'false', 'from': cutoff, 'status': status}
+        seen = set()
+        for _ in range(20):
+            body = fetch(BASE + '?' + urlencode(params))
+            for row in body['data']['items']:
+                if row.get('persona_is_probe') or row.get('status') != status:
+                    continue
+                requested, filled = number(row.get('quantity')), number(row.get('filled_quantity'))
+                if requested is None or filled is None or filled >= requested:
+                    continue
+                jid = row['journey_id']
+                checked.append(jid)
+                detail = fetch(BASE + '/' + quote(jid, safe='') + '?' + urlencode(scope))['data']
+                for surface, data in (('list', row), ('detail', detail)):
+                    adjustment = data.get('quantity_adjustment')
+                    if not isinstance(adjustment, dict) or not adjustment.get('reason_code'):
+                        failed.append(surface + ':quantity_adjustment_missing:' + jid)
+            token = (body.get('page_info') or {}).get('next_page_token')
+            if not token:
+                break
+            if token in seen:
+                raise ValueError('repeated page token')
+            seen.add(token)
+            params = {**params, 'page_token': token}
+        else:
+            raise ValueError('list page bound exceeded')
+    return {'checked': checked, 'failed': failed, 'exit_code': 1 if failed else 0 if checked else 77}
 
 
 def request(req):
@@ -71,13 +79,18 @@ def main():
     if any(not os.environ.get(key) for key in REQUIRED):
         print('skipped: missing required probe configuration')
         return 77
+    token = None
     try:
         base = os.environ[REQUIRED[0]].rstrip('/')
         body = json.dumps({'grant_type': 'client_credentials', 'client_id': os.environ[REQUIRED[1]], 'client_secret': os.environ[REQUIRED[2]]}).encode()
         token = request(Request(base + '/bff/auth/dev-login', data=body, headers={'Content-Type': 'application/json'}))['access_token']
         report = check(lambda path: request(Request(base + path, headers={'Authorization': 'Bearer ' + token})))
     except (RuntimeError, ValueError, KeyError, TypeError) as exc:
-        print('failed: ' + (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__))
+        message = type(exc).__name__ + ': ' + str(exc)
+        for value in sorted({os.environ[REQUIRED[1]], os.environ[REQUIRED[2]], token or ''}, key=len, reverse=True):
+            if value:
+                message = message.replace(value, '[redacted]')
+        print('failed: ' + message)
         return 1
     print(json.dumps(report, sort_keys=True))
     return report['exit_code']

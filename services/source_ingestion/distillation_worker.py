@@ -46,6 +46,8 @@ from services.source_ingestion.seed_materializer import (
 )
 from services.source_ingestion.hypothesis_card import (
     DAILY_CAP_REACHED,
+    COMPILER_CONTRACT_DEFECT,
+    ExtractionOutcome,
     FIXED_DEFECT_REATTEMPT_OUTCOMES,
     HOSTED_DEFECT_CLOSED_SOURCE_BACKLOG,
     HOSTED_DEFECT_REATTEMPT_EXPECTED_CALLS,
@@ -921,6 +923,8 @@ class DistillationJobQueue:
             "no_hypothesis:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_compiler_failed:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_rejected:%" not in str(defect_idx["sql"] or "")
+            or "hypothesis_not_expressible:%" not in str(defect_idx["sql"] or "")
+            or "priority_reason" not in str(defect_idx["sql"] or "")
         ):
             connection.execute("DROP INDEX IF EXISTS distillation_outbox_defect_reattempt_idx")
         # Indexes support the bounded claim, lease recovery, pruning and the
@@ -941,11 +945,14 @@ class DistillationJobQueue:
                ON distillation_outbox(status, processed_at) WHERE pruned_at IS NULL""",
             """CREATE INDEX IF NOT EXISTS distillation_outbox_defect_reattempt_idx
                ON distillation_outbox(enqueued_at)
-               WHERE status = 'skipped' AND defect_reattempted = 0
+               WHERE status = 'skipped' AND (defect_reattempted = 0
+                    OR (skip_reason LIKE 'hypothesis_not_expressible:%'
+                        AND COALESCE(priority_reason, '') NOT LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'))
                  AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                       OR skip_reason LIKE 'no_hypothesis:%'
                       OR skip_reason LIKE 'hypothesis_compiler_failed:%'
-                      OR skip_reason LIKE 'hypothesis_rejected:%')""",
+                      OR skip_reason LIKE 'hypothesis_rejected:%'
+                      OR skip_reason LIKE 'hypothesis_not_expressible:%')""",
             # Exact (source_id, source_digest) readbacks (get/claim/due_tenants)
             # would otherwise scan the whole outbox for every lookup.
             """CREATE INDEX IF NOT EXISTS distillation_outbox_source_version_idx
@@ -1756,7 +1763,10 @@ class DistillationJobQueue:
                                lease_token = ?,
                                lease_epoch = lease_epoch + 1,
                                lease_expires_at = ?,
-                               priority_reason = ?, demand_score = ?,
+                               priority_reason = CASE
+                                   WHEN priority_reason LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'
+                                   THEN priority_reason ELSE ? END,
+                               demand_score = ?,
                                updated_at = ?
                          WHERE job_id = ?
                            AND status IN ('pending', 'retry_wait')
@@ -2292,7 +2302,11 @@ class DistillationJobQueue:
                            registry_id = NULL, strategy_id = NULL,
                            version = NULL, checksum = NULL,
                            last_error = NULL, skip_reason = NULL,
-                           deferred_since = NULL, priority_reason = NULL, demand_score = 0,
+                           deferred_since = NULL,
+                           priority_reason = CASE
+                               WHEN priority_reason LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'
+                               THEN priority_reason ELSE NULL END,
+                           demand_score = 0,
                            lease_owner = NULL, lease_token = NULL,
                            lease_expires_at = NULL, lease_expiries = 0,
                            lease_started = 0, updated_at = ?
@@ -2981,12 +2995,14 @@ class DistillationJobQueue:
     ) -> list[str]:
         """Re-open at most once records whose newest version was closed by a fixed defect.
 
-        Only ``skipped`` rows with ``defect_reattempted = 0`` that are still the
+        Only ``skipped`` rows not retried for this fix that are still the
         newest outbox version of their source and whose ``skip_reason`` matches
         ``FIXED_DEFECT_REATTEMPT_OUTCOMES`` are eligible. Irrelevant,
         admission-denied (redaction) and genuine model-abstained records never match.
         Stamped with ``defect_reattempted = 1`` so ``claim_due`` orders them
-        after fresh records and they are never re-opened a second time.
+        after fresh records. Compiler defects additionally use the existing
+        ``priority_reason`` fix marker: a prior card/citation retry must not
+        consume the compiler repair, and this compiler fix never reopens twice.
         """
         tenant = str(tenant_id or "").strip() or None
         if tenant_id is not None and tenant is None:
@@ -3023,12 +3039,15 @@ class DistillationJobQueue:
                     SELECT job_id, source_id, source_digest, skip_reason
                       FROM distillation_outbox
                      WHERE status = 'skipped'
-                       AND defect_reattempted = 0
+                       AND (defect_reattempted = 0
+                            OR (skip_reason LIKE 'hypothesis_not_expressible:%'
+                                AND COALESCE(priority_reason, '') NOT LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'))
                        AND pruned_at IS NULL
                        AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                             OR skip_reason LIKE 'no_hypothesis:%'
                             OR skip_reason LIKE 'hypothesis_compiler_failed:%'
-                            OR skip_reason LIKE 'hypothesis_rejected:%')
+                            OR skip_reason LIKE 'hypothesis_rejected:%'
+                      OR skip_reason LIKE 'hypothesis_not_expressible:%')
                        {tenant_clause}
                        AND NOT EXISTS (
                            SELECT 1
@@ -3066,6 +3085,10 @@ class DistillationJobQueue:
                         ).fetchone()
                         if payload_row is None or str(payload_row["payload_json"]) == PRUNED_PAYLOAD_JSON:
                             continue
+                    if defect.code == COMPILER_CONTRACT_DEFECT:
+                        # Never spend another card call for a compiler-only defect.
+                        if ledger is None or ledger.get_card(source_id, digest) is None:
+                            continue
                     if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
                         continue
                     changed = connection.execute(
@@ -3092,7 +3115,10 @@ class DistillationJobQueue:
                                lease_started = 0,
                                defect_reattempted = 1,
                                updated_at = ?
-                         WHERE job_id = ? AND status = 'skipped' AND defect_reattempted = 0
+                         WHERE job_id = ? AND status = 'skipped'
+                           AND (defect_reattempted = 0
+                                OR (skip_reason LIKE 'hypothesis_not_expressible:%'
+                                    AND COALESCE(priority_reason, '') NOT LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'))
                         """,
                         (
                             effective_now,
@@ -4194,7 +4220,16 @@ class DistillationWorker:
                     return "deferred", DEFERRAL_EXTRACTION_TICK_BUDGET
                 started = time.monotonic()
                 try:
-                    if job.defect_reattempted:
+                    compiler_reattempt = job.defect_reattempted and str(job.priority_reason or "").startswith(
+                        f"fixed_defect_reattempt:{COMPILER_CONTRACT_DEFECT}:")
+                    if compiler_reattempt:
+                        saved_card = self._hypothesis_extractor.ledger.get_card(source.source_id, version_key or "")
+                        if saved_card is None:
+                            self._queue.mark_skipped(job.job_id, reason="compiler_reattempt_card_missing",
+                                                     processed_at=now, claim_token=job.lease_token)
+                            return "skipped", "compiler_reattempt_card_missing"
+                        outcome = ExtractionOutcome("card", card=saved_card, detail="cached")
+                    elif job.defect_reattempted:
                         # A fixed-defect re-attempt gets its one call even when
                         # an earlier answer exists for the same input.
                         outcome = self._hypothesis_extractor.extract(
@@ -4272,6 +4307,8 @@ class DistillationWorker:
                         )
                         return "skipped", CARD_REUSED_REASON
                 if self._hypothesis_compiler is not None:
+                    if compiler_reattempt:
+                        self._hypothesis_compiler.store.retire_fixed_shape_outcome(outcome.card)
                     compile_started = time.monotonic()
                     try:
                         compiled = self._hypothesis_compiler.compile(

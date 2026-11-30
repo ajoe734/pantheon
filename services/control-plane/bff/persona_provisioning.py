@@ -534,6 +534,19 @@ class PostgresPersonaProvisioningStore:
             rows = cur.fetchall()
             return [self._record(row) for row in rows]
 
+    def list_in_states(self, states: tuple[str, ...]) -> list[ProvisioningRecord]:
+        """Fresh background candidates, without decoding ineligible history.
+
+        The caller's existing state predicates remain authoritative. No reuse
+        window: a transition by any replica is visible on the next query.
+        """
+        with self._connect(self.dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {self._COLUMNS} FROM {self.table} WHERE state = ANY(%s) ORDER BY created_at ASC, persona_id ASC",
+                (list(states),),
+            )
+            return [self._record(row) for row in cur.fetchall()]
+
     # Retained objects only; temporary query results / response copies are not
     # cache entries. Oversized directories stay fresh but bypass retention.
     _DIRECTORY_MAX_ENTRIES = 8

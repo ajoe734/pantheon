@@ -1,0 +1,10 @@
+{
+  "fixture": "four returns; 2000 CJK character reasons; eight 800-byte prior excerpts each",
+  "meeting_envelope_bytes": 58793,
+  "meeting_case_items_bytes": 59396,
+  "turn_input_bytes": 133765,
+  "packet_bytes": 139702,
+  "prior_evidence_reads": 32,
+  "list_reads": 3,
+  "three_persona_daily_representation_bytes": 354567
+}

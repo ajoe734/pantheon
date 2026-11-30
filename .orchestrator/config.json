@@ -213,14 +213,14 @@
     },
     "reviewer_fallbacks": {
       "Claude": [
-        "Antigravity",
-        "Antigravity2",
+        "Claude2",
         "Codex",
         "Codex2"
       ],
       "Claude2": [
-        "Antigravity",
-        "Antigravity2"
+        "Claude",
+        "Codex",
+        "Codex2"
       ],
       "Antigravity": [
         "Claude",
@@ -238,21 +238,15 @@
       ],
       "Codex": [
         "Claude",
-        "Claude2",
-        "Antigravity",
-        "Antigravity2"
+        "Claude2"
       ],
       "Codex2": [
         "Claude",
-        "Claude2",
-        "Antigravity",
-        "Antigravity2"
+        "Claude2"
       ],
       "PiAstra": [
         "Claude",
-        "Claude2",
-        "Antigravity",
-        "Antigravity2"
+        "Claude2"
       ]
     },
     "max_reassignments_per_cycle": 4,
