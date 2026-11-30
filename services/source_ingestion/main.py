@@ -6,6 +6,10 @@ and mounts the five route family routers.
 
 from __future__ import annotations
 
+import time
+
+_MODULE_IMPORT_STARTED = time.monotonic()
+
 from typing import Any
 
 from fastapi import FastAPI
@@ -19,7 +23,7 @@ from .routers import (
     create_observability_router,
     create_proposals_router,
 )
-from .runtime import SourceIngestionRuntime, create_runtime
+from .runtime import SourceIngestionRuntime, StartupClock, create_runtime
 
 
 def create_app(runtime: SourceIngestionRuntime | None = None) -> FastAPI:
@@ -95,6 +99,11 @@ def create_app(runtime: SourceIngestionRuntime | None = None) -> FastAPI:
     return app
 
 
-# Default singleton runtime and application composition
+# Default singleton runtime and application composition.  The import clock covers everything from this module's
+# first line to the app object uvicorn serves; the runtime clock inside it logs one line per cold-start stage.
+_import_clock = StartupClock()
+_import_clock.started = _MODULE_IMPORT_STARTED
+_import_clock.record("module_import", time.monotonic() - _MODULE_IMPORT_STARTED, {})
 runtime = create_runtime()
 app = create_app(runtime)
+_import_clock.total("app_ready")

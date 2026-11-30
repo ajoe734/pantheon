@@ -153,6 +153,115 @@ _UNRESOLVED_DLQ_STATUSES = frozenset(
 )
 
 
+def _process_rss_mb() -> float | None:
+    """Current resident set size of this process (Linux /proc), or None where it cannot be read."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as handle:
+            resident_pages = int(handle.read().split()[1])
+        return round(resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024), 1)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _process_age_s() -> float | None:
+    """Seconds since this process started (the container start for the uvicorn entrypoint), or None."""
+    try:
+        with open("/proc/self/stat", encoding="ascii") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])
+        with open("/proc/uptime", encoding="ascii") as handle:
+            uptime_s = float(handle.read().split()[0])
+        return round(uptime_s - start_ticks / os.sysconf("SC_CLK_TCK"), 2)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _file_size(path: Path) -> int | None:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _safe_len(value: Any) -> int | None:
+    try:
+        return len(value)
+    except TypeError:
+        return None
+
+
+def _evidence_repository_startup_facts(repo: Any) -> dict[str, Any]:
+    facts: dict[str, Any] = {"backend": type(repo).__name__}
+    for attr, key in (("_source_records", "source_records"), ("_evidence_items", "evidence_items")):
+        facts[key] = _safe_len(getattr(repo, attr, None))
+    for key, value in dict(getattr(repo, "startup_facts", None) or {}).items():
+        facts[key] = value
+    return facts
+
+
+class StartupClock:
+    """Times each cold-start stage and writes one JSON line per stage to stderr (SOURCE-INGEST-COLD-START-BOUNDED-20261130).
+
+    Every Root and Taiwan refresh that recreates source-ingest then records where the cold start went in
+    ``docker logs``: ``{"event": "source_ingest_startup_stage", "stage": ..., "elapsed_s": ..., "rss_mb": ...}``
+    per stage and one ``source_ingest_startup_total`` line before the app serves.  ``facts`` carries counts a
+    stage read (rows, bytes) so a stage that grows with stored data shows it.
+    """
+
+    def __init__(self, *, emit: bool = True) -> None:
+        self.started = time.monotonic()
+        self.stages: dict[str, dict[str, Any]] = {}
+        self.emit = emit
+
+    def _write(self, payload: dict[str, Any]) -> None:
+        if not self.emit:
+            return
+        import sys
+
+        try:
+            print(json.dumps(payload, sort_keys=True, default=str), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def stage(self, name: str, **facts: Any) -> "_StartupStage":
+        return _StartupStage(self, name, facts)
+
+    def record(self, name: str, elapsed_s: float, facts: Mapping[str, Any]) -> None:
+        entry: dict[str, Any] = {"elapsed_s": round(elapsed_s, 3), "rss_mb": _process_rss_mb()}
+        entry.update({k: v for k, v in facts.items() if v is not None})
+        self.stages[name] = entry
+        self._write({"event": "source_ingest_startup_stage", "stage": name, **entry})
+
+    def total(self, name: str = "runtime") -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "event": "source_ingest_startup_total",
+            "scope": name,
+            "total_s": round(time.monotonic() - self.started, 3),
+            "process_age_s": _process_age_s(),
+            "rss_mb": _process_rss_mb(),
+            "stages_s": {k: v["elapsed_s"] for k, v in self.stages.items()},
+        }
+        self._write(payload)
+        return payload
+
+
+class _StartupStage:
+    def __init__(self, clock: StartupClock, name: str, facts: dict[str, Any]) -> None:
+        self.clock = clock
+        self.name = name
+        self.facts = facts
+
+    def __enter__(self) -> dict[str, Any]:
+        self._t0 = time.monotonic()
+        return self.facts
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if exc_type is not None:
+            self.facts["error"] = exc_type.__name__
+        self.clock.record(self.name, time.monotonic() - self._t0, self.facts)
+        return False
+
+
 def _ref_count(refs: Mapping[str, Any], listed_key: str, count_key: str) -> int:
     """Count from the receipt's count field (refs-only form) or its embedded list (older rows)."""
     value = refs.get(listed_key)
@@ -610,32 +719,50 @@ class SourceIngestionRuntime:
             int(os.getenv("SOURCE_INGEST_READINESS_MAX_CONTROLLER_AGE_SECONDS", "300")),
         )
 
+        startup = self.startup_clock = StartupClock(emit=os.getenv("SOURCE_INGEST_STARTUP_STAGE_LOG", "1") != "0")
         self.manager = IngestManager()
-        self.proposal_store = SourceChangeProposalStore.from_jsonl(self.PROPOSAL_STORE_PATH)
+        with startup.stage("proposal_store", bytes=_file_size(self.PROPOSAL_STORE_PATH)):
+            self.proposal_store = SourceChangeProposalStore.from_jsonl(self.PROPOSAL_STORE_PATH)
         self.llm_proposal_adapter = LLMSourceProposalAdapter(self.proposal_store)
         # Receipts that a gate proof or paper evidence references are kept past retention; when the evidence
         # cannot be read (or SOURCE_INGEST_PIN_EVIDENCE_PATHS is unset) retention drops nothing and health says why.
-        self.pin_source = PinSource.from_env(run_files_root=self.MARKET_DATA_STORAGE_ROOT)
-        self.store = JsonlIngestScheduleStore(self.SCHEDULE_STORE_PATH, pinned_run_ids=self.pin_source.run_ids)
-        self.connector_store = JsonlConfiguredConnectorStore(self.CONNECTOR_STORE_PATH)
-        self.schedule_config_store = _StatCachedConnectorScheduleStore(self.CONNECTOR_SCHEDULE_CONFIG_PATH)
+        with startup.stage("pin_source"):
+            self.pin_source = PinSource.from_env(run_files_root=self.MARKET_DATA_STORAGE_ROOT)
+        with startup.stage("schedule_store", bytes=_file_size(self.SCHEDULE_STORE_PATH)) as facts:
+            self.store = JsonlIngestScheduleStore(self.SCHEDULE_STORE_PATH, pinned_run_ids=self.pin_source.run_ids)
+            facts["runs"] = len(getattr(self.store, "_runs", ()) or ())
+            facts["receipts"] = len(getattr(self.store, "_receipts", ()) or ())
+        with startup.stage("connector_stores", bytes=_file_size(self.CONNECTOR_STORE_PATH)):
+            self.connector_store = JsonlConfiguredConnectorStore(self.CONNECTOR_STORE_PATH)
+            self.schedule_config_store = _StatCachedConnectorScheduleStore(self.CONNECTOR_SCHEDULE_CONFIG_PATH)
         self.configured_fetcher = ConfiguredConnectorFetcher(self.connector_store)
-        self.evidence_repository = build_source_evidence_repository(self.SOURCE_EVIDENCE_STORE_PATH)
+        with startup.stage("evidence_repository") as facts:
+            self.evidence_repository = build_source_evidence_repository(self.SOURCE_EVIDENCE_STORE_PATH)
+            facts.update(_evidence_repository_startup_facts(self.evidence_repository))
         self.evidence_builder = EvidenceBundleBuilder(self.evidence_repository)
-        self.dead_letter_queue = DeadLetterQueue(self.DLQ_STORE_PATH)
-        self.dead_letter_queue.load_from_spill()
+        with startup.stage("dlq_spill_load", bytes=_file_size(self.DLQ_STORE_PATH)) as facts:
+            self.dead_letter_queue = DeadLetterQueue(self.DLQ_STORE_PATH)
+            facts["entries"] = self.dead_letter_queue.load_from_spill()
         self.scheduler = IngestionScheduler(manager=self.manager, store=self.store, dead_letter_queue=self.dead_letter_queue)
         self.replay_processor = DeadLetterReplayProcessor(schema_registry=SchemaRegistry())
-        self.source_health_store = SourceHealthStore.from_jsonl(self.SOURCE_HEALTH_STORE_PATH)
-        self.source_usage_store = SourceUsageDailyStore.from_jsonl(self.SOURCE_USAGE_STORE_PATH)
-        self.requirement_snapshot_store = RequirementSnapshotStore(self.REQUIREMENT_STATE_PATH)
-        self.latest_market_snapshot_store = LatestMarketSnapshotStore(
-            self.LATEST_MARKET_SNAPSHOT_PATH,
-            max_closes=self.MARKET_SNAPSHOT_MAX_CLOSES,
-            # MARKET_SNAPSHOT_STORE (journal default | dual | sqlite) is read by the store itself.
-            # In sqlite mode the old-format export is rewritten at most once per interval (design 4.2 S2).
-            export_min_interval_seconds=float(os.getenv("MARKET_SNAPSHOT_EXPORT_INTERVAL_SECONDS", "3600")),
-        )
+        with startup.stage(
+            "health_usage_requirement_stores",
+            bytes=sum(
+                _file_size(p) or 0
+                for p in (self.SOURCE_HEALTH_STORE_PATH, self.SOURCE_USAGE_STORE_PATH, self.REQUIREMENT_STATE_PATH)
+            ),
+        ):
+            self.source_health_store = SourceHealthStore.from_jsonl(self.SOURCE_HEALTH_STORE_PATH)
+            self.source_usage_store = SourceUsageDailyStore.from_jsonl(self.SOURCE_USAGE_STORE_PATH)
+            self.requirement_snapshot_store = RequirementSnapshotStore(self.REQUIREMENT_STATE_PATH)
+        with startup.stage("latest_market_snapshot_store", bytes=_file_size(self.LATEST_MARKET_SNAPSHOT_PATH)):
+            self.latest_market_snapshot_store = LatestMarketSnapshotStore(
+                self.LATEST_MARKET_SNAPSHOT_PATH,
+                max_closes=self.MARKET_SNAPSHOT_MAX_CLOSES,
+                # MARKET_SNAPSHOT_STORE (journal default | dual | sqlite) is read by the store itself.
+                # In sqlite mode the old-format export is rewritten at most once per interval (design 4.2 S2).
+                export_min_interval_seconds=float(os.getenv("MARKET_SNAPSHOT_EXPORT_INTERVAL_SECONDS", "3600")),
+            )
         self.snapshot_universe = SnapshotUniverse(
             self.latest_market_snapshot_store,
             state_path=self.LATEST_MARKET_SNAPSHOT_PATH.with_name(self.LATEST_MARKET_SNAPSHOT_PATH.name + ".universe.json"),
@@ -647,7 +774,8 @@ class SourceIngestionRuntime:
         self.snapshot_lookup_ready = False
         self.snapshot_warm_start_count = 0
         try:
-            self._warm_snapshot_lookup()
+            with startup.stage("warm_snapshot_lookup"):
+                self._warm_snapshot_lookup()
         finally:
             self.snapshot_lookup_ready = True
         # The hourly sweep runs on this one background thread, never inside a lookup.
@@ -659,13 +787,15 @@ class SourceIngestionRuntime:
         self.source_execution_lock = threading.RLock()
         # The dated security listing: the collector host's state, read through the bundle transport (no provider
         # egress from hosted), kept as one file. Mode: SOURCE_INGEST_SECURITY_LISTING_MODE off|shadow|enforce.
-        self.hosted_listing = HostedListing(self.DATA_DIR / HOSTED_STATE_FILENAME, transport=self._listing_transport)
-        set_hosted_listing(self.hosted_listing)
-        self.market_data_storage_writer = MarketDataStorageWriter(
-            self.MARKET_DATA_STORAGE_ROOT, listing_provider=self.hosted_listing
-        )
-        self.distillation_job_queue = IngestDistillationJobQueue(self.DISTILLATION_JOB_QUEUE_PATH)
-        self.source_management_store = build_source_management_store(self.DATA_DIR)
+        with startup.stage("listing_storage_writer_distillation_queue"):
+            self.hosted_listing = HostedListing(self.DATA_DIR / HOSTED_STATE_FILENAME, transport=self._listing_transport)
+            set_hosted_listing(self.hosted_listing)
+            self.market_data_storage_writer = MarketDataStorageWriter(
+                self.MARKET_DATA_STORAGE_ROOT, listing_provider=self.hosted_listing
+            )
+            self.distillation_job_queue = IngestDistillationJobQueue(self.DISTILLATION_JOB_QUEUE_PATH)
+        with startup.stage("source_management_store"):
+            self.source_management_store = build_source_management_store(self.DATA_DIR)
         self._STRATEGY_SEED_STORE_PATH = Path(
             (os.getenv("STRATEGY_SPEC_SEED_STORE_PATH") or os.getenv("STRATEGY_SEED_STORE_PATH"))
             if data_dir is None and (os.getenv("STRATEGY_SPEC_SEED_STORE_PATH") or os.getenv("STRATEGY_SEED_STORE_PATH"))
@@ -697,11 +827,14 @@ class SourceIngestionRuntime:
         self._last_import_report: Any | None = None
 
         self.pipeline = IngestPipelineService(self)
-        self.import_configured_connectors_if_changed()
+        with startup.stage("import_configured_connectors"):
+            self.import_configured_connectors_if_changed()
         self.controller_readback_ready = False
         self.controller_warm_start_count = 0
         self.controller_readback_warm_error: str | None = None
-        self._warm_controller_readback()
+        with startup.stage("warm_controller_readback"):
+            self._warm_controller_readback(clock=startup)
+        startup.total("runtime")
 
     def import_configured_connectors_if_changed(self, *, force: bool = False) -> Any | None:
         """Guarded startup/change import of configured connectors into SourceManagementStore (SD-SRCM § 10.1)."""
@@ -1294,22 +1427,30 @@ class SourceIngestionRuntime:
             except (MarketSnapshotStateError, OSError):
                 pass
 
-    def _warm_controller_readback(self) -> bool:
+    def _warm_controller_readback(self, clock: StartupClock | None = None) -> bool:
         """Warm controller-stage readback and instrument authority caches before /readyz turns 200."""
         self.controller_warm_start_count += 1
         self.controller_readback_ready = False
+        clock = clock or StartupClock(emit=False)
         try:
-            grouped = self._grouped_freshness_snapshot()
-            self._latest_source_record_by_connector(
-                receipts_by_connector=grouped["ordered_receipts_by_connector"],
-                runs_by_connector=grouped["runs_by_connector"],
-                _precomputed_latest_run_by_connector=grouped["latest_completed_run_id_by_connector"],
-            )
-            self._dlq_readback_summary()
+            with clock.stage("warm_grouped_freshness") as facts:
+                grouped = self._grouped_freshness_snapshot()
+                facts["connectors"] = len(grouped["runs_by_connector"])
+            with clock.stage("warm_latest_record") as facts:
+                latest = self._latest_source_record_by_connector(
+                    receipts_by_connector=grouped["ordered_receipts_by_connector"],
+                    runs_by_connector=grouped["runs_by_connector"],
+                    _precomputed_latest_run_by_connector=grouped["latest_completed_run_id_by_connector"],
+                )
+                facts["connectors"] = len(latest)
+                facts["source_records_scanned"] = getattr(self, "_latest_record_scan_count", None)
+            with clock.stage("warm_dlq_summary"):
+                self._dlq_readback_summary()
             if (self.MARKET_DATA_STORAGE_ROOT / "daily_bars" / "_manifest").is_dir() or (
                 self.MARKET_DATA_STORAGE_ROOT / "normalized"
             ).is_dir():
-                _cached_stored_instrument_authority(self.MARKET_DATA_STORAGE_ROOT)
+                with clock.stage("warm_instrument_authority") as facts:
+                    facts["tickers"] = len(_cached_stored_instrument_authority(self.MARKET_DATA_STORAGE_ROOT))
             if self._latest_record_cache_key is None or self._cached_dlq_summary_key is None:
                 raise RuntimeError("controller readback caches remained unset after warm-up")
         except Exception as exc:
@@ -2055,6 +2196,7 @@ class SourceIngestionRuntime:
                         latest_run_by_connector[cid] = str(latest_completed.ingest_run_id)
 
         records = self._sync_and_list_source_records()
+        self._latest_record_scan_count = len(records)
         record_ids_key = tuple(id(record) for record in records)
         all_runs_key = tuple(sorted(latest_run_by_connector.items()))
         full_cache_key = (
