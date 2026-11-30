@@ -254,6 +254,7 @@
     {
       "class": "RC3 worker temporary-directory lifecycle (routing proposed; root cause unconfirmed)",
       "owner": "development-tooling / worker runtime coordinator",
+      "current_dispatch_observation": "The AC6 source/evidence head a1026ddd5 was pushed successfully by task_finalize.sh, but the helper then exited 1: mktemp could not create its default PR-body file because inherited TMPDIR=/tmp/pantheon-worker-temp/2277037-codex-20261130T175921Z-96795950 no longer existed. No review handoff or merge occurred from that invocation. Continue with an independent mktemp root and explicit --body-file; no cleanup policy or tooling source changes are in this task.",
       "finding": "Two refreshed local batches lost directories beneath inherited TMPDIR=/tmp/pantheon-worker-temp/2228930-codex-20261130T174251Z-e6c93b4a during execution: pytest fixture setup first, then ordinary tempfile.TemporaryDirectory. The deleting actor was not captured. An independent mktemp root used for TMPDIR/TMP/TEMP and pytest --basetemp allowed all 352 tests to pass. No repository runtime or cleanup policy was modified. Coordinator must attach this residual to the existing worker-temp storage/lifetime owner before chain closeout; do not infer a product defect or treat the failed batches as passing evidence."
     },
     {
