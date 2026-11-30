@@ -21,6 +21,7 @@ selected_tenant: ContextVar[Optional[str]] = ContextVar("owner_read_selected_ten
 request_read_cache: ContextVar[Optional[dict[Any, Any]]] = ContextVar("owner_read_request_cache", default=None)
 management_read_deadline: ContextVar[Optional[float]] = ContextVar("management_read_deadline", default=None)
 cockpit_read_reuse: ContextVar[bool] = ContextVar("cockpit_read_reuse", default=False)
+fresh_telemetry_reads: ContextVar[bool] = ContextVar("fresh_telemetry_reads", default=False)
 
 _COCKPIT_READ_PATHS = frozenset(
     "/bff/management/" + suffix for suffix in (
@@ -305,6 +306,13 @@ def cached_owner_call(key: Any, fn: Any) -> Any:
                         "rsp_sessions", "rsp_cap_snaps", "rsp_paper_monitoring",
                         "rsp_strategy_persona_binding_counts", "persona_records_merged",
                     }
+                    # Pulse DTOs are rebuilt from the current owner summaries.
+                    # Other cockpit routes retain their existing source reuse.
+                    if (fresh_telemetry_reads.get() and key[0] == "http_records"
+                            and key[1].split("?", 1)[0] in {
+                                "/api/telemetry/runtime-summaries", "/api/telemetry/summaries",
+                            }):
+                        reusable = False
                     cache[key] = (True, reusable_read_snapshot(key, fn) if reusable else fn())
                 except Exception as exc:
                     cache[key] = (False, exc)
@@ -410,9 +418,15 @@ class OwnerReadContextMiddleware:
         reuse_token = cockpit_read_reuse.set(
             scope.get("method") == "GET" and scope.get("path") in _COCKPIT_READ_PATHS
         )
+        telemetry_token = fresh_telemetry_reads.set(
+            scope.get("method") == "GET" and scope.get("path") in {
+                "/bff/management/trading-pulse", "/bff/management/trading-pulse/rankings",
+            }
+        )
         try:
             await self.app(scope, receive, send)
         finally:
+            fresh_telemetry_reads.reset(telemetry_token)
             cockpit_read_reuse.reset(reuse_token)
             request_read_cache.reset(cache_token)
             selected_tenant.reset(tenant_token)

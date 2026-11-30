@@ -4442,26 +4442,24 @@ class ManagementService:
     # -----------------------------------------------------------------------
     @request_read_scope()
     @read_model_snapshot
-    def get_trading_pulse(self, snapshot_at: Optional[str] = None, *, include_outcomes: bool = True) -> Dict[str, Any]:
+    def _get_trading_pulse_sources(self, snapshot_at: Optional[str] = None, *, include_outcomes: bool = True) -> Dict[str, Any]:
+        # Borrow only inputs independent of telemetry heartbeats. No runtime
+        # row, metric, health, freshness or aggregate is retained here.
         snap = snapshot_at or self._utc_now()
         store = self._resolve_store()
 
         runtime_bindings: List[Dict[str, Any]] = []
-        telemetry_summaries: List[Dict[str, Any]] = []
-        drift_reports: List[Dict[str, Any]] = []
         monitoring_sessions: List[Dict[str, Any]] = []
 
         binding_read_ok = False
         reads = _pulse_read_batch({
             name: getattr(store, name)
-            for name in ("list_runtime_bindings", "list_telemetry_summaries",
-                         "list_paper_runtime_monitoring_sessions")
+            for name in ("list_runtime_bindings", "list_paper_runtime_monitoring_sessions")
             if store is not None and hasattr(store, name)
         })
         binding_read_ok, bindings_result = reads.get("list_runtime_bindings", (False, None))
         runtime_bindings = bindings_result or []
-        for name, target in (("list_telemetry_summaries", telemetry_summaries),
-                             ("list_paper_runtime_monitoring_sessions", monitoring_sessions)):
+        for name, target in (("list_paper_runtime_monitoring_sessions", monitoring_sessions),):
             _, value = reads.get(name, (False, None))
             if isinstance(value, dict):
                 target.extend(value.values())
@@ -4472,9 +4470,6 @@ class ManagementService:
         if not binding_read_ok:
             operator_scope.update(status="unavailable", persona_count=None, runtime_count=None,
                                   reason="runtime_bindings_unavailable")
-        # Excluded identities never contribute even to diagnostic counters.
-        retired_runtime_count = 0
-        telemetry_by_binding = _pulse_telemetry_index(telemetry_summaries)
         _, monitoring_by_binding_id = _trading_pulse_monitoring_indexes([r for r in monitoring_sessions if r.get("tenant_id") == operator_scope.get("tenant_id")])
         # Only admitted bindings may identify a strategy. Reuse each bounded
         # owner read (including failures) within this snapshot; artifact IDs
@@ -4516,6 +4511,41 @@ class ManagementService:
             _, rollbacks = enriched[("rollbacks", None)]
             for rollback in rollbacks or []:
                 rollbacks_by_runtime.setdefault(rollback.get("runtime_id"), []).append(rollback)
+
+        return {
+            "runtime_bindings": runtime_bindings, "personas": personas,
+            "operator_scope": operator_scope, "monitoring_by_binding_id": monitoring_by_binding_id,
+            "strategies": strategies, "enriched": enriched, "batch_rollbacks": batch_rollbacks,
+            "rollbacks_by_runtime": rollbacks_by_runtime,
+        }
+
+    @request_read_scope()
+    def get_trading_pulse(self, snapshot_at: Optional[str] = None, *, include_outcomes: bool = True) -> Dict[str, Any]:
+        snap = snapshot_at or self._utc_now()
+        store = self._resolve_store()
+        # Run source enrichment on the request thread: it submits its own
+        # bounded owner batches, so nesting it in that pool could starve it.
+        sources = self._get_trading_pulse_sources(
+            snapshot_at=snap, include_outcomes=include_outcomes)
+        reads = _pulse_read_batch(
+            {"telemetry": store.list_telemetry_summaries}
+            if store is not None and hasattr(store, "list_telemetry_summaries") else {}
+        )
+        runtime_bindings = sources["runtime_bindings"]
+        personas = sources["personas"]
+        operator_scope = sources["operator_scope"]
+        monitoring_by_binding_id = sources["monitoring_by_binding_id"]
+        strategies = sources["strategies"]
+        enriched = sources["enriched"]
+        batch_rollbacks = sources["batch_rollbacks"]
+        rollbacks_by_runtime = sources["rollbacks_by_runtime"]
+        _, telemetry_summaries = reads.get("telemetry", (False, None))
+        if isinstance(telemetry_summaries, dict):
+            telemetry_summaries = list(telemetry_summaries.values())
+        telemetry_by_binding = _pulse_telemetry_index(telemetry_summaries or [])
+        drift_reports: List[Dict[str, Any]] = []
+        # Excluded identities never contribute even to diagnostic counters.
+        retired_runtime_count = 0
 
         runtime_rows = []
         for index, binding in enumerate(runtime_bindings):
@@ -4936,7 +4966,6 @@ class ManagementService:
             "meta": meta,
         }
 
-    @read_model_snapshot
     def get_trading_pulse_rankings(self, limit: int = 20, snapshot_at: Optional[str] = None) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         trading_pulse = self.get_trading_pulse(snapshot_at=snap, include_outcomes=False)
