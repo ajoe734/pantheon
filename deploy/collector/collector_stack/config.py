@@ -170,10 +170,7 @@ class SourceFetchPolicy:
             if not available:
                 reasons.append(f"missing_credential:{credential}")
         scheduled = env.get("COLLECTOR_SCHEDULED_SOURCE_IDS")
-        # Blank (e.g. an empty .env line passed through by Compose) is not an authoritative
-        # empty inventory; it keeps the legacy unknown semantics.
-        inventory = {s.strip() for s in scheduled.split(",") if s.strip()} if scheduled and scheduled.strip() else None
-        timer_enabled = None if inventory is None else self.source_id in inventory
+        timer_enabled = None if scheduled is None else self.source_id in scheduled.split(",")
         if timer_enabled is False:
             reasons.append("no_timer")
         return {"offered": not reasons, "offered_reason": "; ".join(reasons) or None,

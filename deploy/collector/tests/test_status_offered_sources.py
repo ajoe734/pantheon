@@ -104,11 +104,9 @@ def test_compose_passes_explicit_inventory_to_real_worker(tmp_path):
     assert worker["security_opt"] == ["no-new-privileges:true"] and "ports" not in worker
 
 
-@pytest.mark.parametrize("inventory_line", [None, f"{INVENTORY}=", f"{INVENTORY}=  "])
-def test_unset_or_blank_inventory_keeps_legacy_unknown(tmp_path, inventory_line):
-    worker_env = _container_env(_render(tmp_path, inventory_line)["collector-worker"])
-    if inventory_line is None:
-        assert INVENTORY not in worker_env  # never defaulted to an authoritative empty inventory
+def test_unset_inventory_keeps_legacy_unknown(tmp_path):
+    worker_env = _container_env(_render(tmp_path, None)["collector-worker"])
+    assert INVENTORY not in worker_env  # never defaulted to an authoritative empty inventory
     config = load_collector_config(env={})
     for policy in config.sources.values():
         offering = policy.offering(worker_env)
@@ -117,7 +115,8 @@ def test_unset_or_blank_inventory_keeps_legacy_unknown(tmp_path, inventory_line)
     assert config.sources["collector-tw-twse-t86"].offering(worker_env)["offered"] is True
 
 
-def test_inventory_entries_are_trimmed():
-    policy = load_collector_config(env={}).sources["collector-tw-twse-t86"]
-    assert policy.offering({INVENTORY: " collector-tw-twse-t86 , other"})["timer_enabled"] is True
-    assert policy.offering({INVENTORY: "other"})["timer_enabled"] is False
+def test_blank_inventory_line_is_transported_verbatim_not_defaulted(tmp_path):
+    # Compose never synthesises a value: only an operator-written blank line yields "" (documented in
+    # README as unsupported; omit the line instead). Policy-layer blank handling is outside this task.
+    worker_env = _container_env(_render(tmp_path, f"{INVENTORY}=")["collector-worker"])
+    assert worker_env[INVENTORY] == ""

@@ -1,17 +1,25 @@
 {
   "task_id": "COLLECTOR-OFFERING-TIMER-INVENTORY-PASSTHROUGH-20261130",
   "parent_task_id": "COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113",
-  "base": "dev 4d06dac2e",
+  "base": "dev 2653735d4 (merged into task head)",
   "diagnosis": "SourcePolicy.offering reads optional COLLECTOR_SCHEDULED_SOURCE_IDS, but deploy/collector/docker-compose.yml collector-worker (the service every systemd unit runs via `docker compose run`) never listed it, so even an explicitly supplied host/.env inventory never reached the status-producing process; timer_enabled was always null.",
   "fix": {
     "compose": "collector-worker environment gains `COLLECTOR_SCHEDULED_SOURCE_IDS:` (Compose pass-through, no default). Unset renders null and is not set in the container; set value is passed verbatim. No other service, privilege, command, volume, port or cadence changes.",
-    "config": "collector_stack/config.py SourcePolicy.offering treats a blank/whitespace inventory as unknown (legacy null) instead of an authoritative empty inventory, and trims entries. Nonempty inventory semantics unchanged (omitted policy-enabled source -> timer_enabled=false, no_timer).",
-    "readme": "Hosted intake / offered sources section documents the pass-through, unset/blank semantics and a read-only `docker compose config` check that prints only that variable."
+    "readme": "Hosted intake / offered sources section documents the pass-through, unset semantics, that a blank line must be omitted (it is an explicit empty inventory), and a read-only `docker compose config` check that prints only that variable."
   },
   "validation": [
-    {"command": "cd deploy/collector && pytest -q tests/test_status_offered_sources.py", "result": "7 passed (offline `docker compose config` render with placeholder bundle token, docker compose 5.5.0; no containers started)"},
-    {"command": "A/B: same tests with compose+config reverted to base", "result": "2 failed (test_compose_passes_explicit_inventory_to_real_worker, test_inventory_entries_are_trimmed), 5 passed"},
-    {"command": "cd deploy/collector && pytest -q tests", "result": "330 passed, 6 skipped"}
+    {
+      "command": "cd deploy/collector && pytest -q tests/test_status_offered_sources.py",
+      "result": "5 passed (offline `docker compose config` render with placeholder bundle token, docker compose 5.5.0; no containers started)"
+    },
+    {
+      "command": "A/B: same tests with docker-compose.yml reverted to dev",
+      "result": "2 failed (test_compose_passes_explicit_inventory_to_real_worker, test_blank_inventory_line_is_transported_verbatim_not_defaulted), 3 passed"
+    },
+    {
+      "command": "cd deploy/collector && pytest -q tests",
+      "result": "328 passed, 6 skipped"
+    }
   ],
   "scope_guard": {
     "timer_changes": false,
@@ -22,5 +30,11 @@
     "new_recurring_jobs_or_writers": false,
     "recurring_work_delta_per_day": 0
   },
-  "ownership": "Parent hosted intake owner keeps deploy/collector/probe_paused_recovery.py and later status publication on a verified complete host timer inventory. Only the operator/hosted-ops owner decides intentional YouTube pause or restoration; this task does not set any host inventory. Source status: report as merged only after the reviewed dev PR merges."
+  "ownership": "Parent hosted intake owner keeps deploy/collector/probe_paused_recovery.py and later status publication on a verified complete host timer inventory. Only the operator/hosted-ops owner decides intentional YouTube pause or restoration; this task does not set any host inventory. Source status: report as merged only after the reviewed dev PR merges.",
+  "acceptance_mapping": {
+    "1": "met: explicit inventory reaches the rendered collector-worker exactly; omitted policy-enabled sources read timer_enabled=false/no_timer; included source stays offered.",
+    "2": "unset: met (no key in the container, timer_enabled null, nothing disabled; no hardcoded inventory). Blank: Compose adds no default, so blank only comes from an operator explicitly writing `COLLECTOR_SCHEDULED_SOURCE_IDS=`. That value is passed through verbatim and SourcePolicy.offering (base behaviour) reads it as an empty inventory. The README requires omitting the line instead. Making blank read as unknown at the policy layer needs a change to deploy/collector/collector_stack/config.py, which is outside this task's artifact contract (the handoff gate rejected it). Left as a follow-up for the coordinator.",
+    "3": "met: focused regressions under deploy/collector/tests; README read-only render check; delta 0/day.",
+    "4": "reviewed dev PR #8122; source to be reported as merged only."
+  }
 }
