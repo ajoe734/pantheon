@@ -83,6 +83,8 @@ RELATIONAL_CONTROLLER_ID = "canonical-lifecycle-projector"
 RELATIONAL_CONTROLLER_TENANT_SCOPE = "*"
 RELATIONAL_CONTROLLER_ENVIRONMENT_SCOPE = "*"
 CONTROLLER_HEARTBEAT_SECONDS = 30.0
+CONTAINER_HEALTH_FILE = Path("/tmp/lifecycle-projector.health")
+CONTAINER_HEALTH_WRITE_SECONDS = 5.0
 
 LIFECYCLE_EVENT_TYPES = frozenset(
     {
@@ -2257,6 +2259,59 @@ def _configured_receipt_pruner(
     )
 
 
+def _controller_ready(controller: Mapping[str, Any]) -> bool:
+    return (
+        controller.get("status") == "ready"
+        and bool(controller.get("accepted_live"))
+        and controller.get("mode") == "live"
+        and int(controller.get("backlog", 0)) == 0
+        and int(controller.get("quarantine_count", controller.get("unresolved_quarantine_count", 0))) == 0
+    )
+
+
+class ContainerHealthFile:
+    """Process-local heartbeat, separate from durable projection truth.
+
+    One tiny file, atomically replaced with a same-directory temporary file.
+    Throttling uses monotonic time; the shell reader compares the wall epoch.
+    """
+
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.path = path if path is not None else Path(
+            os.getenv("LIFECYCLE_PROJECTOR_HEALTH_FILE", str(CONTAINER_HEALTH_FILE))
+        )
+        self.temporary = self.path.with_name(self.path.name + ".tmp")
+        self.monotonic_clock = monotonic_clock
+        self.wall_clock = wall_clock
+        self.last_write: float | None = None
+
+    def reset(self) -> None:
+        # A process restart must not inherit the previous process's ready bit.
+        self.path.unlink(missing_ok=True)
+        self.temporary.unlink(missing_ok=True)
+
+    def maybe_write(self, controller: Mapping[str, Any]) -> bool:
+        now = self.monotonic_clock()
+        if self.last_write is not None and now - self.last_write < CONTAINER_HEALTH_WRITE_SECONDS:
+            return False
+        try:
+            self.temporary.write_text(
+                f"{int(self.wall_clock())} {int(_controller_ready(controller))}\n",
+                encoding="ascii",
+            )
+            self.temporary.replace(self.path)
+        finally:
+            self.temporary.unlink(missing_ok=True)
+        self.last_write = now
+        return True
+
+
 async def run_worker(*, include_non_lifecycle: bool | None = None) -> int:
     dsn = os.getenv("TELEMETRY_DB_DSN", "").strip()
     if not dsn:
@@ -2292,7 +2347,7 @@ async def run_worker(*, include_non_lifecycle: bool | None = None) -> int:
         startup_timeout_seconds=startup_timeout,
         reuse_connections=True,
     )
-    interval = max(0.1, float(os.getenv("LIFECYCLE_PROJECTOR_POLL_SECONDS", "1")))
+    interval = min(30.0, max(0.1, float(os.getenv("LIFECYCLE_PROJECTOR_POLL_SECONDS", "1"))))
     batch_size = max(1, int(os.getenv("LIFECYCLE_PROJECTOR_BATCH_SIZE", "500")))
     max_ticks = max(0, int(os.getenv("LIFECYCLE_PROJECTOR_MAX_TICKS", "0")))
     tick = 0
@@ -2302,9 +2357,12 @@ async def run_worker(*, include_non_lifecycle: bool | None = None) -> int:
     sweeper: StaleOpenSweeper | None = None
     receipt_pruner: NonLifecycleReceiptPruneJob | None = None
     sweep_configured = False
+    health_file = ContainerHealthFile()
+    health_file.reset()
     try:
         while True:
             tick += 1
+            poll_succeeded = False
             try:
                 if projector is None:
                     projector = _configured_relational_projector()
@@ -2360,12 +2418,16 @@ async def run_worker(*, include_non_lifecycle: bool | None = None) -> int:
                     await sweeper.maybe_sweep()
                 if receipt_pruner is not None:
                     await receipt_pruner.maybe_prune()
+                poll_succeeded = True
             except (RuntimeError, ValueError):
                 raise
             except Exception as exc:  # noqa: BLE001 - durable controller records failure
                 _record_worker_failure(projector, exc)
                 if not source_ready:
                     await source.close()
+            # Read the in-process controller snapshot, without another DB read.
+            # Failed polls publish not-ready even if the failure DB write failed.
+            health_file.maybe_write(projector.controller if poll_succeeded else {})
             if max_ticks and tick >= max_ticks:
                 return 0
             await source.wait(interval)
@@ -2380,13 +2442,7 @@ async def run_worker(*, include_non_lifecycle: bool | None = None) -> int:
 def healthcheck() -> int:
     relational_projector = _configured_relational_projector()
     controller = relational_projector.controller
-    ready = (
-        controller.get("status") == "ready"
-        and bool(controller.get("accepted_live"))
-        and controller.get("mode") == "live"
-        and int(controller.get("backlog", 0)) == 0
-        and int(controller.get("quarantine_count", controller.get("unresolved_quarantine_count", 0))) == 0
-    )
+    ready = _controller_ready(controller)
     payload = {
         "schema_version": "pantheon.lifecycle-projector-relational-health.v1",
         "writer_backend": RELATIONAL_WRITER_BACKEND_SHADOW,
