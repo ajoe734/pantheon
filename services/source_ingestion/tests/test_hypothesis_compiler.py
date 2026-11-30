@@ -130,6 +130,7 @@ from services.source_ingestion.tests.test_hypothesis_extraction import (  # noqa
 
 
 def test_split_compiles_ordered_screen_and_entry_and_fingerprints():
+    # Hand-authored deterministic fixture; this is not a live model capture.
     r = _screen_entry_recording()
     card = r["response"]["output"]["structured_data"]["hypothesis_card"]
     out = _compiler(r["proposal"]).compile(card)
@@ -656,3 +657,182 @@ def test_compiler_reserves_compile_step_alongside_card_call(tmp_path):
             summary["distinct_sources"], summary["extraction_calls_per_source"]) == (2, 1, 1, 1, 1.0)
     compiler.compile(_card(), source_id="src-1")
     assert ledger.summary() == summary  # cached compile is free
+
+
+# L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130
+
+def test_model_receives_one_validated_contract_and_generated_recursive_example():
+    import jsonschema
+    from services.source_ingestion import hypothesis_compiler as hc
+
+    captured = []
+    example = hc.proposal_contract_example()
+    assert hc.validate_proposal(example)[0] == COMPILED
+    assert hc.validate_proposal(example, card=_card())[0] == COMPILED
+    from services.source_ingestion.semantic_extraction import estimate_prompt_tokens
+    assert estimate_prompt_tokens(json.dumps(example, ensure_ascii=False, separators=(",", ":"))) == (
+        hc.MEASURED_PROPOSAL_OUTPUT_TOKENS["contract_example_compact"])
+    jsonschema.validate(example, hc._PROPOSAL_SCHEMA)
+    assert "$ref" not in json.dumps(hc._PROPOSAL_SCHEMA)
+    assert "$defs" not in json.dumps(hc._PROPOSAL_SCHEMA)
+    client = SemanticExtractionClient(transport_fn=lambda payload: (
+        captured.append(payload), {"output": {"structured_data": example}})[1])
+    hc.client_proposer(client)(_card(), hc.catalogue_summary())
+    assert captured[0]["extraction_schema"] == hc._PROPOSAL_SCHEMA
+    lines = captured[0]["prompt"].splitlines()
+    shown_schema = json.loads(next(s for s in lines if s.startswith("CONTRACT: ")).split(": ", 1)[1])
+    shown_example = json.loads(next(s for s in lines if s.startswith("EXAMPLE ")).split(": ", 1)[1])
+    assert shown_schema == hc._PROPOSAL_SCHEMA
+    assert shown_example == example
+    jsonschema.validate(shown_example, shown_schema)
+    assert hc.validate_proposal(shown_example)[0] == COMPILED
+    for refusal in ({"outcome": NOT_EXPRESSIBLE, "reason": "event-driven"},
+                    {"outcome": NEEDS_DATA, "dataset": "missing_events"}):
+        jsonschema.validate(refusal, shown_schema)
+
+
+def test_code_owns_discriminators_and_rejects_conflicting_values_without_mutating_answer():
+    from services.source_ingestion import hypothesis_compiler as hc
+
+    proposal = hc.proposal_contract_example()
+    del proposal["strategy_logic"]["kind"]
+    del proposal["strategy_logic"]["screen"]["version"]
+    original = copy.deepcopy(proposal)
+    kind, _, _, artifact = hc.validate_proposal(proposal)
+    assert kind == COMPILED
+    assert artifact["strategy_logic"]["kind"] == "factor_rule_v1"
+    assert artifact["strategy_logic"]["screen"]["version"] == "candidate_screen.v1"
+    assert proposal == original
+    for key, reason in (("kind", "conflicting_strategy_logic_kind"),
+                        ("version", "conflicting_screen_version")):
+        bad = copy.deepcopy(proposal)
+        target = bad["strategy_logic"] if key == "kind" else bad["strategy_logic"]["screen"]
+        target[key] = "invented.v2"
+        assert hc.validate_proposal(bad)[1].startswith(reason)
+
+
+def test_live_captured_ab_answers_have_provenance_and_fail_with_named_reasons():
+    from pathlib import Path
+    from services.source_ingestion.hypothesis_compiler import validate_proposal
+
+    recording = json.loads(Path(__file__).with_name("fixtures").joinpath(
+        "hypothesis_compile_live_recorded.json").read_text())
+    assert "Live answers captured 2026-11-30" in recording["provenance"]
+    assert {a["model"] for a in recording["answers"]} == {
+        "anthropic/claude-opus-4-8", "openai-api-2/gpt-6.2-sol"}
+    assert len(recording["answers"]) == 20
+    rules = []
+    for answer in recording["answers"]:
+        card = recording["cards"][answer["sid"]][0]["card"]
+        assert card["testability"] == "testable"
+        kind, reason, _, _ = validate_proposal(answer["proposal"], card=card)
+        assert "invalid_pairing:'inputs'" not in reason
+        assert "got None" not in reason
+        assert "KeyError" not in reason and "TypeError" not in reason
+        if answer["model_outcome"] == "factor_rule":
+            # These old answers also omit semantic inputs / invent ASTs. Do not
+            # fabricate trading content to make a historical answer compile.
+            assert kind == NOT_EXPRESSIBLE and reason.startswith("missing_inputs")
+            rules.append(answer)
+        elif answer["status"] == NEEDS_DATA:
+            assert kind == NEEDS_DATA
+    assert len(rules) == 6
+
+
+def test_malformed_content_and_controls_are_named_not_python_exceptions():
+    from services.source_ingestion.hypothesis_compiler import validate_proposal
+
+    mutations = [
+        lambda p: p["strategy_logic"].pop("inputs"),
+        lambda p: p["strategy_logic"].update(signal={"expression": {"ref": "x"}}),
+        lambda p: p["strategy_logic"].update(signal={"ref": []}),
+        lambda p: p["mutation_surface"].update(controls={"w": 4}),
+        lambda p: p["mutation_surface"].update(controls=[{"key": "w", "type": "int", "default": 4}]),
+    ]
+    for mutate in mutations:
+        proposal = _proposal()
+        mutate(proposal)
+        kind, reason, _, _ = validate_proposal(proposal, card=_card())
+        assert kind == NOT_EXPRESSIBLE
+        assert reason.startswith(("missing_inputs", "invalid_proposal_shape"))
+        assert not any(x in reason for x in ("KeyError", "TypeError", "invalid_pairing:'"))
+
+
+def test_retire_cache_only_for_fixed_machine_shape_reason():
+    from services.source_ingestion.hypothesis_compiler import card_key
+
+    store = CompilerStore()
+    card = _card()
+    reasons = ["invalid_factor_rule:expected strategy_logic.kind == 'factor_rule_v1', got None",
+               "invalid_pairing:mutation_controls_must_be_list", "invalid_pairing:'inputs'"]
+    for reason in reasons:
+        store.record_outcome(card_key(card), NOT_EXPRESSIBLE, reason)
+        assert store.retire_fixed_shape_outcome(card)
+        assert store.get_outcome(card_key(card)) is None
+        assert not store.retire_fixed_shape_outcome(card)
+    for status, reason in ((NEEDS_DATA, reasons[0]), (NOT_EXPRESSIBLE, "model_declared_not_expressible"),
+                           (NOT_EXPRESSIBLE, "event driven; reason=" + reasons[0]), (COMPILED, "")):
+        store.record_outcome(card_key(card), status, reason)
+        assert not store.retire_fixed_shape_outcome(card)
+        assert store.get_outcome(card_key(card))["status"] == status
+
+
+def test_compile_contract_matches_adapter_validator(monkeypatch):
+    from pathlib import Path
+    from services.source_ingestion.hypothesis_compiler import _PROPOSAL_SCHEMA, proposal_contract_example
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "openclaw-gateway-adapter"))
+    from assistant_openclaw_provider import _validate_extraction_arguments, unsupported_schema_keyword_paths
+
+    assert unsupported_schema_keyword_paths(_PROPOSAL_SCHEMA) == []
+    _validate_extraction_arguments(proposal_contract_example(), _PROPOSAL_SCHEMA)
+    _validate_extraction_arguments({"outcome": NOT_EXPRESSIBLE, "reason": "event-driven"}, _PROPOSAL_SCHEMA)
+    _validate_extraction_arguments({"outcome": NEEDS_DATA, "dataset": "missing_events"}, _PROPOSAL_SCHEMA)
+
+
+def test_compiler_contract_acceptance_probe_is_read_only_and_reports_draft_sources(tmp_path, monkeypatch, capsys):
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    evidence = Path(__file__).resolve().parents[3] / "docs/deployment/evidence/L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130/evidence.json"
+    script = json.loads(evidence.read_text())["hosted_acceptance"]["read_only_python"]
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    store = CompilerStore(tmp_path / "c.sqlite")
+    compiler = HypothesisCompiler(lambda *_: _proposal(), store, ledger)
+    seeds = StrategySpecSeedStore(tmp_path / "s.jsonl")
+    # A normal worker round produces a real seed in the existing store format.
+    transport = _Transport({"is_abstained": False, "abstention_reason": None,
+                            "hypothesis_card": _ext_card(testability="testable")})
+    worker = DistillationWorker(queue, seeds,
+        hypothesis_extractor=HypothesisExtractor(SemanticExtractionClient(transport_fn=transport), ledger),
+        hypothesis_compiler=compiler)
+    result = _run(worker, _source())
+    assert result.created == 1
+    ledger.record("shape-source", NOT_EXPRESSIBLE, "missing_inputs; dataset=; reason=")
+    ledger.record("ast-source", NOT_EXPRESSIBLE, "invalid_factor_rule:factor expression node must be a JSON object")
+    ledger.record("content-source", NOT_EXPRESSIBLE, "event-driven; dataset=; reason=event-driven")
+    ledger.record("data-source", NEEDS_DATA, "missing event data")
+    ledger.record("failed-source", "proposer_failed", "transport_error")
+    with queue._connect() as c:
+        c.execute("UPDATE distillation_outbox SET defect_reattempted=1,priority_reason=? WHERE source_id=?",
+                  ("fixed_defect_reattempt:compiler_contract_shape:ctl", "src-1"))
+    now = datetime.now(timezone.utc)
+    paths = [ledger._path, str(tmp_path / "c.sqlite"), str(queue.path), str(seeds.path)]
+    for k,v in {"SWITCH_AT":(now-timedelta(minutes=1)).isoformat(),
+                "END_AT":(now+timedelta(minutes=1)).isoformat(),
+                **dict(zip(("L2_LEDGER","COMPILER_DB","QUEUE_DB","SEED_STORE"),paths))}.items():
+        monkeypatch.setenv(k,v)
+    before = [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths]
+    exec(compile(script, str(evidence), "exec"), {})
+    output = json.loads(capsys.readouterr().out)
+    assert output["completed_compile_calls"] == 6
+    assert output["outcomes"] == {"compiled":1,"shape_defect":2,"model_declared_not_expressible":1,
+                                   NEEDS_DATA:1,"proposer_failed":1}
+    assert output["rule_drafts_created"] == 1 and output["drafts"][0]["support_count"] == 1
+    assert output["drafts"][0]["card_sources"][0]["source_id"] == "src-1"
+    assert output["reopened_rows_observed"] == 1
+    assert output["recompiles"][0]["compile_outcome"]["status"] == COMPILED
+    assert len(output["strategy_seed_matches"]) == 1
+    assert output["stage_passed"] is False  # A remaining shape defect cannot pass.
+    assert before == [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths]

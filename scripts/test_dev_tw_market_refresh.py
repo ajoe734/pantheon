@@ -914,7 +914,9 @@ def _run_exact_restore_helper(tmp_path: Path, *, root_value=None, compose_defaul
     script = tmp_path / "restore.sh"
     script.write_text(
         "set -euo pipefail\n"
+        + "info() { echo \"[remote-deploy] $*\"; }\n"
         + injected_clock
+        + "source_ingest_readyz_failure_summary() {" + function("source_ingest_readyz_failure_summary") + "\n}\n"
         + "wait_for_source_ingest_restore_readiness() {" + function("wait_for_source_ingest_restore_readiness") + "\n}\n"
         + "manage_source_ingest_refresh_runtime() {" + function("manage_source_ingest_refresh_runtime") + "\n}\n"
         + 'manage_source_ingest_refresh_runtime "$1" restore "$2" || exit $?\n'
@@ -952,7 +954,7 @@ def test_exact_restore_waits_for_api_before_next_connector_readback(tmp_path):
 def test_exact_restore_readiness_timeout_prevents_success_and_next_connector(tmp_path):
     proc, _, events, _ = _run_exact_restore_helper(tmp_path, compose_defaults_match_capture=True, readiness_always_fails=True)
     assert proc.returncode != 0
-    assert len([e for e in events if e["event"] == "readyz"]) == 60  # injected 300s deadline / 5s polling
+    assert len([e for e in events if e["event"] == "readyz"]) == 85  # 420s deadline / 5s polling + one diagnostic read
     assert not any(e["event"] == "connector_readback" for e in events)
 
 
@@ -1007,7 +1009,8 @@ def test_exact_restore_readiness_failure_is_not_nonblocking_connector_success(tm
     assert proc.returncode != 0
     assert json.loads(output.read_text())["status"] == "failed"
     events = [json.loads(line) for line in events_file.read_text().splitlines()]
-    assert [e["status"] for e in events if e["event"] == "readyz"] == [200, 200] + [503] * 60
+    # 420s restore deadline / 5s polling plus one diagnostic read after it.
+    assert [e["status"] for e in events if e["event"] == "readyz"] == [200, 200] + [503] * 85
     assert any(e["event"] == "docker_start" for e in events)  # steady scheduler restored
 
 

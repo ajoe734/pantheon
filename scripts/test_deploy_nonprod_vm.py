@@ -4199,7 +4199,12 @@ def _run_manage_refresh_runtime_shell(
 ) -> tuple[subprocess.CompletedProcess[str], list[str], list[str]]:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     curl_fn = _prune_shell_function("curl_with_retry")
-    manage_fn = "\n".join(_prune_shell_function(n) for n in ("source_ingest_restore_clock", "wait_for_source_ingest_restore_readiness", "manage_source_ingest_refresh_runtime"))
+    manage_fn = "\n".join(_prune_shell_function(n) for n in (
+        "source_ingest_restore_clock", "wait_for_source_ingest_restore_readiness",
+        "source_ingest_readyz_failure_summary", "source_ingest_bounded_ready_verdict",
+        "wait_for_bounded_source_ingest_readiness",
+        "manage_source_ingest_refresh_runtime",
+    ))
 
     fake = tmp_path / "bin"
     fake.mkdir(parents=True, exist_ok=True)
@@ -4232,8 +4237,10 @@ attempts_path = pathlib.Path({str(attempt_file)!r})
 n = int(attempts_path.read_text(encoding="utf-8")) + 1
 attempts_path.write_text(str(n), encoding="utf-8")
 with log.open("a", encoding="utf-8") as fh:
-    fh.write(" ".join(sys.argv[1:]) + "\\n")
-sys.exit(1 if n <= {fail_attempts} else 0)
+    fh.write(" ".join(a.replace("\\n", "\\\\n") for a in sys.argv[1:]) + "\\n")
+if n <= {fail_attempts}:
+    sys.exit(56)
+print('{{"status": "ok", "live": true, "dependencies": {{}}}}')
 """,
         encoding="utf-8",
     )
@@ -4253,6 +4260,7 @@ sys.exit(1 if n <= {fail_attempts} else 0)
     )
     harness = (
         "set -euo pipefail\n"
+        + "info() { :; }\n"
         + curl_fn
         + "\n"
         + manage_fn
@@ -4276,29 +4284,26 @@ sys.exit(1 if n <= {fail_attempts} else 0)
 
 
 @pytest.mark.parametrize("action", ["bounded"])
-def test_manage_source_ingest_refresh_runtime_waits_for_readyz_36x5_on_bounded(
+def test_manage_source_ingest_refresh_runtime_waits_on_a_600s_deadline_on_bounded(
     tmp_path: Path, action: str
 ) -> None:
-    # 18 failures (= 90s warmup, exceeding the old 12x5=60s restore cap and previously
-    # skipped entirely on bounded) must still succeed within the 36x5s (180s) budget.
+    # 56 failed answers (280s, the cold start of run 46323645365) exceeded the old 36x5s (180s)
+    # budget; they now succeed inside the 600s monotonic deadline.
     warm_dir = tmp_path / f"warm-{action}"
     warm_dir.mkdir()
-    ok_proc, ok_curls, ok_sleeps = _run_manage_refresh_runtime_shell(warm_dir, action, fail_attempts=18)
+    ok_proc, ok_curls, ok_sleeps = _run_manage_refresh_runtime_shell(warm_dir, action, fail_attempts=56)
     assert ok_proc.returncode == 0, ok_proc.stderr
-    assert len(ok_curls) == 19
-    assert all(
-        c == "-fsS --max-time 5 --connect-timeout 5 http://127.0.0.1:18097/readyz"
-        for c in ok_curls
-    )
-    assert ok_sleeps == ["5"] * 18
+    assert len(ok_curls) == 57
+    assert all(c == "-sS -w \\n%{http_code} --max-time 5 --connect-timeout 5 http://127.0.0.1:18097/readyz" for c in ok_curls)
+    assert ok_sleeps == ["5"] * 56
 
-    # Persistent failure exhausts all 36 retry loops + 1 final curl attempt and fails closed.
+    # Persistent failure ends at the deadline with status 75 and fails closed.
     fail_dir = tmp_path / f"fail-{action}"
     fail_dir.mkdir()
-    fail_proc, fail_curls, fail_sleeps = _run_manage_refresh_runtime_shell(fail_dir, action, fail_attempts=100)
-    assert fail_proc.returncode != 0
-    assert len(fail_curls) == 37
-    assert fail_sleeps == ["5"] * 36
+    fail_proc, fail_curls, fail_sleeps = _run_manage_refresh_runtime_shell(fail_dir, action, fail_attempts=1000)
+    assert fail_proc.returncode == 75
+    assert len(fail_curls) == 120
+    assert fail_sleeps == ["5"] * 120
 
 
 
@@ -6602,6 +6607,7 @@ error() {{ LAST_REMOTE_DEPLOY_ERROR="$*"; echo "[remote-deploy] ERROR: $*" >&2; 
 sleep() {{ command sleep "${{REAL_SLEEP:-0}}"; }}
 validate_source_refresh_profile() {{ :; }}
 curl_with_retry() {{ echo "readyz-wait" >> "$CALLS"; }}
+wait_for_bounded_source_ingest_readiness() {{ echo "bounded-readyz-wait" >> "$CALLS"; }}
 wait_for_source_ingest_restore_readiness() {{ echo "restore-ready-wait" >> "$CALLS"; return 0; }}
 resolve_bounded_source_refresh_active_symbols() {{ SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS=2330.TW; }}
 check_taiwan_refresh_preflight() {{ echo '{{"status":"proceed"}}'; }}
@@ -6794,8 +6800,10 @@ def test_full_run_with_timed_out_and_failed_profile_recreates_source_ingest_twic
     # The memory peak of the window is recorded against its 6 GiB limit and nothing was killed for memory.
     assert steady["bounded_runtime"]["memory_peak_bytes"] == 3_000_000_000
     assert steady["bounded_runtime"]["memory_limit_bytes"] == 6 * 1024**3 and steady["bounded_runtime"]["oom_killed"] is False
-    # Profiles wait for source-ingest health after the single warm-up instead of one short call.
-    assert calls.count("readyz-wait") >= len(_FULL_RUN_PROFILES)
+    # Profiles wait for source-ingest health after the single warm-up instead of one short call. Once the
+    # run's bounded runtime is recorded, they use the bounded wait that tolerates the stale controller.
+    assert calls.count("readyz-wait") + calls.count("bounded-readyz-wait") >= len(_FULL_RUN_PROFILES)
+    assert calls.count("bounded-readyz-wait") >= len(_FULL_RUN_PROFILES) - 1
     # No profile leaves one-shot containers or created leftovers behind.
     assert not any(c.startswith("docker rm -f") and ("steady-" in c or "cid-src" in c) for c in calls)
 
@@ -7215,20 +7223,25 @@ bounded_runtime_matches_steady_record "{record}" cid-src "{image}"
 
 def test_manage_restore_uses_the_longer_deadline_and_preserves_timeout_status(tmp_path: Path) -> None:
     # Exercise the actual Python recreate/env validation plus shell wait routing.
-    for failures, expected in [(40, 0), (100, 75)]:
+    for failures, expected in [(40, 0), (1000, 75)]:
         run_dir = tmp_path / str(failures)
         run_dir.mkdir()
         proc, curls, sleeps = _run_manage_refresh_runtime_shell(run_dir, "restore", fail_attempts=failures)
         assert proc.returncode == expected, proc.stderr
-        assert len(curls) == (41 if failures == 40 else 60)
-        assert sleeps == ["5"] * (40 if failures == 40 else 60)
+        # A timed-out restore makes one extra diagnostic read after its deadline.
+        assert len(curls) == (41 if failures == 40 else 85)
+        assert sleeps == ["5"] * (40 if failures == 40 else 84)
 
 def test_restore_ready_wait_uses_an_injected_monotonic_deadline(tmp_path: Path) -> None:
     # Curl time counts too: simulate a 193-second cold start, then a wait that never becomes ready.
     for ready_at, expected in [(193, 0), (9999, 75)]:
         clock = tmp_path / f"clock-{ready_at}"
         clock.write_text("0")
-        script = _prune_shell_function("wait_for_source_ingest_restore_readiness") + f"""
+        script = (
+            "info() { echo \"[info] $*\"; }\n"
+            + _prune_shell_function("source_ingest_readyz_failure_summary")
+            + _prune_shell_function("wait_for_source_ingest_restore_readiness")
+        ) + f"""
 source_ingest_restore_clock() {{ cat "{clock}"; }}
 sleep() {{ echo $(( $(cat "{clock}") + $1 )) > "{clock}"; }}
 curl() {{
@@ -7240,7 +7253,148 @@ wait_for_source_ingest_restore_readiness
 """
         proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
         assert proc.returncode == expected, proc.stderr
-        assert int(clock.read_text()) == (205 if expected == 0 else 300)
+        # 420s deadline, then one diagnostic read (5s) that names why it was not ready.
+        assert int(clock.read_text()) == (205 if expected == 0 else 425)
+        if expected == 75:
+            assert "source-ingest restore not ready after 420s: no_answer" in proc.stderr
+
+def _readyz_payload(**freshness: object) -> dict:
+    """A source-ingest /readyz body as services/foundation/health.py builds it."""
+    deps = {
+        "source_search_posture": {"status": "ok"},
+        "source_freshness": {"status": "ok", "controller_stale": False, **freshness},
+        "snapshot_lookup": {"status": "ok", "warm": True},
+    }
+    failing = any(d["status"] in {"degraded", "error", "unavailable", "failed"} for d in deps.values())
+    return {"status": "degraded" if failing else "ok", "live": True, "ready": not failing, "dependencies": deps}
+
+
+def _bounded_verdict(body: str) -> tuple[int, str]:
+    script = _prune_shell_function("source_ingest_bounded_ready_verdict") + "\nsource_ingest_bounded_ready_verdict\n"
+    proc = subprocess.run(["bash", "-c", script], input=body, capture_output=True, text=True, timeout=10)
+    return proc.returncode, proc.stdout.strip()
+
+
+def test_bounded_ready_verdict_accepts_only_a_stale_controller_heartbeat() -> None:
+    # TW-REFRESH-BOUNDED-ENTER-READINESS-20261130: the window stopped the steady controller itself.
+    assert _bounded_verdict(json.dumps(_readyz_payload())) == (0, "ready")
+    stale_only = _readyz_payload(status="degraded", controller_stale=True, reason="controller_stale", controller_heartbeat_age_seconds=420)
+    assert _bounded_verdict(json.dumps(stale_only)) == (0, "controller_stale")
+    # Stale connectors alone never flip readiness: still ready.
+    assert _bounded_verdict(json.dumps(_readyz_payload(status="stale"))) == (0, "ready")
+
+    rejected = []
+    # Controller readback still warming, or its warm-up failed: not ready.
+    warming = _readyz_payload(status="degraded", controller_readback_ready=False, reason="controller_readback_warming")
+    warming["dependencies"]["source_freshness"].pop("controller_stale")
+    rejected.append(warming)
+    warm_error = dict(warming)
+    warm_error["dependencies"] = {**warming["dependencies"], "source_freshness": {**warming["dependencies"]["source_freshness"], "warm_error": "OSError: x"}}
+    rejected.append(warm_error)
+    # A stale controller plus any other failing dependency: not ready.
+    plus_lookup = json.loads(json.dumps(stale_only))
+    plus_lookup["dependencies"]["snapshot_lookup"] = {"status": "degraded", "warm": False}
+    rejected.append(plus_lookup)
+    plus_posture = json.loads(json.dumps(stale_only))
+    plus_posture["dependencies"]["source_search_posture"] = {"status": "error"}
+    rejected.append(plus_posture)
+    # A claimed stale controller whose readback is not ready, a dead process, or an unknown overall status.
+    not_warm = json.loads(json.dumps(stale_only))
+    not_warm["dependencies"]["source_freshness"]["controller_readback_ready"] = False
+    rejected.append(not_warm)
+    not_live = json.loads(json.dumps(stale_only))
+    not_live["live"] = False
+    not_live["status"] = "error"
+    rejected.append(not_live)
+    degraded_without_stale = _readyz_payload(status="degraded")
+    rejected.append(degraded_without_stale)
+    for payload in rejected:
+        assert _bounded_verdict(json.dumps(payload))[0] == 1, payload
+    for body in ("", "not json", "[]", '{"status": "degraded"}', "<html>502</html>"):
+        assert _bounded_verdict(body)[0] == 1, body
+
+
+def _run_bounded_wait(tmp_path: Path, answers: list[tuple[int, str]]) -> tuple[subprocess.CompletedProcess[str], int, int]:
+    """answers: (from_second, body); an empty body is a refused or reset connection."""
+    clock = tmp_path / "clock"
+    clock.write_text("0")
+    calls = tmp_path / "calls"
+    table = tmp_path / "answers.json"
+    table.write_text(json.dumps(answers))
+    script = (
+        "set -euo pipefail\ninfo() { echo \"[info] $*\"; }\n"
+        + _prune_shell_function("source_ingest_readyz_failure_summary")
+        + _prune_shell_function("source_ingest_bounded_ready_verdict")
+        + _prune_shell_function("wait_for_bounded_source_ingest_readiness")
+        + f"""
+source_ingest_restore_clock() {{ cat "{clock}"; }}
+sleep() {{ echo $(( $(cat "{clock}") + $1 )) > "{clock}"; }}
+curl() {{
+  local now; now=$(cat "{clock}")
+  echo x >> "{calls}"
+  echo $((now + 5)) > "{clock}"
+  python3 -c 'import json,sys
+now=int(sys.argv[1]); body=""
+for start, text in json.load(open(sys.argv[2])):
+    if now >= start: body = text
+if not body: sys.exit(56)
+print(body)' "$now" "{table}"
+}}
+wait_for_bounded_source_ingest_readiness
+"""
+    )
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+    return proc, int(clock.read_text()), len(calls.read_text().splitlines()) if calls.exists() else 0
+
+
+def test_bounded_wait_survives_the_280s_cold_start_of_run_46323645365(tmp_path: Path) -> None:
+    # Connection resets until 280s, then 503 only for the stale controller the window stopped.
+    stale = json.dumps(_readyz_payload(status="degraded", controller_stale=True, reason="controller_stale"))
+    proc, clock, _ = _run_bounded_wait(tmp_path, [(0, ""), (280, stale)])
+    assert proc.returncode == 0, proc.stderr
+    assert 280 <= clock <= 290
+    assert "source-ingest ready for the bounded runtime after" in proc.stderr and "(controller_stale)" in proc.stderr
+
+
+def test_bounded_wait_fails_closed_at_its_deadline_on_any_other_503(tmp_path: Path) -> None:
+    warming = _readyz_payload(status="degraded", controller_readback_ready=False, reason="controller_readback_warming")
+    warming["dependencies"]["source_freshness"].pop("controller_stale")
+    proc, clock, calls = _run_bounded_wait(tmp_path, [(0, ""), (200, json.dumps(warming))])
+    assert proc.returncode == 75, proc.stderr
+    assert clock == 600 and calls == 60
+    # The run log names the failing dependency and why.
+    assert (
+        "source-ingest not ready for the bounded runtime after 600s: status=degraded live=True "
+        "failing=source_freshness:degraded(reason=controller_readback_warming,controller_readback_ready=False)"
+    ) in proc.stderr, proc.stderr
+    # The deadline is configurable and the old 180s budget is gone.
+    env_script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "${SOURCE_INGEST_BOUNDED_READY_SECONDS:-600}" in env_script
+
+
+def test_bounded_window_readiness_call_sites_tolerate_the_stale_controller() -> None:
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    manage = _prune_shell_function("manage_source_ingest_refresh_runtime")
+    assert 'elif [[ "${action}" == "bounded" ]]; then\n    wait_for_bounded_source_ingest_readiness\n' in manage
+    assert "readyz\" 36 5" not in manage
+    start = script.index("execute_bounded_source_refresh_entrypoint() {")
+    body = script[start : script.index("\n}\n", start)]
+    # Before the preflight: the bounded wait only when a bounded runtime record exists in run mode,
+    # otherwise the strict wait (the steady controller must be running).
+    guarded = body.index('if [[ "${BOUNDED_RUN_MODE}" == "true" && -n "$(bounded_runtime_list_state_dirs)" ]]; then\n    # A bounded runtime record exists')
+    bounded_pre = body.index("wait_for_bounded_source_ingest_readiness", guarded)
+    strict_pre = body.index('curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5', guarded)
+    assert guarded < bounded_pre < strict_pre < body.index("resolve_bounded_source_refresh_active_symbols")
+    # Re-entering the run's bounded runtime uses the bounded wait.
+    reuse = body.index("# Already inside the run's bounded runtime")
+    assert body.index("wait_for_bounded_source_ingest_readiness", reuse) < body.index("bounded_runtime_not_ready", reuse)
+    # The broker backfill window too.
+    backfill = script[script.index('"reason": "bounded_runtime_container_missing"') :]
+    assert backfill.index("if ! wait_for_bounded_source_ingest_readiness; then") < backfill.index('"reason": "bounded_runtime_not_ready"')
+    # The restore wait stays strict (the steady controller must tick) with a 420s deadline.
+    restore = _prune_shell_function("wait_for_source_ingest_restore_readiness")
+    assert "+ 420 ))" in restore and "curl -fsS" in restore
+
 
 def test_preflight_waits_for_a_warming_up_source_ingest_instead_of_failing_on_one_short_call() -> None:
     snapshot = {"snapshot_id": "s", "event_time": "2026-10-02T06:00:00Z", "calendar_evidence": {"market": "TWSE"}}
@@ -7531,6 +7685,7 @@ sys.exit(1)
         "set -euo pipefail\n"
         "info() { :; }\n"
         "curl_with_retry() { :; }\n"
+        "wait_for_bounded_source_ingest_readiness() { :; }\n"
         f'EVENTS_FILE={str(events_file)!r}\n'
         'manage_source_ingest_refresh_runtime() {\n'
         '  echo "$2 hosts=${PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS:-} finmind=${PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN:-false}" >> "${EVENTS_FILE}"\n'
