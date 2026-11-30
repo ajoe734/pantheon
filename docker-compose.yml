@@ -408,7 +408,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 120s
+      # The process answers only after its pre-readiness warm-up (#8021): 160-280s measured on
+      # 2026-11-30, and Root 46425958296 was marked unhealthy at 220s (120s + 10 retries). A start
+      # period only stops early failures from counting; the first success still marks it healthy.
+      start_period: 420s
 
   source-ingest-controller-migrate:
     profiles: ["root", "workers"]
