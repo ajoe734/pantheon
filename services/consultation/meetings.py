@@ -3808,6 +3808,8 @@ def execute_persona_meeting(
                 "outcome": ev_content.get("outcome"),
                 "unreadable": ev_content.get("unreadable", False),
             }
+        if str(ev_content.get("outcome") or "").strip().upper() == "REVIEW":
+            raw_synthesis["outcome"] = "REVIEW"
         # A public summary cannot hide an explicit failure at either level.
         for content in (ev_content, raw_synthesis):
             if (content.get("unreadable") is True or content.get("timeout") is True

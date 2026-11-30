@@ -837,6 +837,7 @@ def test_mt3_with_enrolled_roster_convened_by_persona_is_convened_not_refused(cl
     ('Original diagnostic remains open; no baseline evidence was submitted.', None, 'model_output_missing', 'REVIEW', 'closed', True),
     ('', None, 'model_output_missing', 'REVIEW', 'closed', False),
     (None, None, 'model_output_missing', 'REVIEW', 'closed', False),
+    ('Synthesis empty or unreadable (model_output_missing); recorded as REVIEW with no proposal.', None, 'model_output_missing', 'REVIEW', 'closed', False),
     ('Reason only', 'Deliberate chair REVIEW', 'model_output_missing', 'REVIEW', 'closed', False),
     ('Reason only', '', 'model_output_missing', 'REVIEW', 'closed', False),
     ('Reason only', None, 'timeout', 'REVIEW', 'closed', False),

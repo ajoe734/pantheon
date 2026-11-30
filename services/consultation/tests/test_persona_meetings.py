@@ -2039,6 +2039,8 @@ def test_chair_synthesis_records_why_empty_or_unreadable_cause_on_meeting(
             ({'event_content': {'unreadable': True, 'synthesis': {'proposals': []}}}, 'REVIEW'),
             ({'event_content': {'synthesis': {'proposals': [], 'failure_reason': 'model_output_missing'}}}, 'REVIEW'),
             ({'event_content': {'synthesis': {'proposals': [], 'error': 'failed'}}}, 'REVIEW'),
+            ({'event_content': {'outcome': 'REVIEW', 'synthesis': {'proposals': [],
+                 'outcome': 'completed_no_proposal', 'actions': [_adopted_action()]}}}, 'REVIEW'),
             ({'event_content': {'synthesis': {'proposals': [], 'outcome': 'REVIEW',
                  'actions': [_adopted_action()]}}}, 'REVIEW'),
             ({'participant_ref': 'persona-other'}, 'REVIEW'),
@@ -3985,7 +3987,16 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
     assert saved['synthesis']['proposals'] == saved['synthesis']['actions'] == saved['synthesis']['action_reviews'] == []
     assert saved['synthesis']['rejected_actions'] == [
         {'action_id': 'rt-original', 'reason': 'invalid_review_criterion_or_evidence'}]
+    assert len(saved['prior_actions']) == 1
+    assert saved['prior_actions'][0]['action_id'] == 'rt-original'
+    assert saved['prior_actions'][0]['state'] == 'open'
+    assert saved['prior_actions'][0]['revision'] == 0
+    assert saved['prior_actions'][0]['acceptance_criterion'] == original['meeting_action']['acceptance_criterion']
+    assert all(c['meeting']['prior_actions'][0]['action_id'] == 'rt-original'
+               for c in stack['double'].calls)
     assert detail['synthesis'] == saved['synthesis']
+    reloaded = ConsultationStore(str(tmp_path / 'domain')).get_meeting(created['meeting_id'])
+    assert reloaded['synthesis'] == saved['synthesis']
     assert len(stack['double'].calls) == saved['usage']['calls'] == 5
     assert owner.tickets == {'rt-original': original}
     assert not [r for r in owner.requests if r[0] != 'GET']
