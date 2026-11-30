@@ -95,3 +95,14 @@ suppressed. No hosted deployment, natural return or review approval is claimed.
 Final repository checks: git diff --check; check_commit_trailers.py over
 origin/dev..HEAD with this Task-ID; merge-base confirms current origin/dev is
 contained. Exit 0 before publication. No caller of the deleted docs probe remains.
+
+Re-handoff base refresh:
+The first new-head handoff was refused because dev advanced to 2e2a5f527
+(TW-REFRESH deployment script/test/evidence only). Merge 46737e806 includes that
+base. The tested acceptance, Persona, Consultation and Research trees are
+unchanged from b03c07913. After the merge, the existing acceptance suite was
+rerun with the same timeout 90s / provisioned interpreter:
+  .venv-pantheon/bin/python -m pytest acceptance/test_meeting_action_followthrough.py \
+    -q --disable-warnings
+Terminal output: 97 passed in 3.02s; exit 0, zero skips. Diff/trailer/base checks
+also pass. Full product-suite evidence remains the 308-pass run above.
