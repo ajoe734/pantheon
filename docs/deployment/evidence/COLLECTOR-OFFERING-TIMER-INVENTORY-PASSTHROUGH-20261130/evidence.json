@@ -1,7 +1,7 @@
 {
   "task_id": "COLLECTOR-OFFERING-TIMER-INVENTORY-PASSTHROUGH-20261130",
   "parent_task_id": "COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113",
-  "base": "dev ee2459581 (merged into task head 01065495a)",
+  "base": "dev 9a6ad75a5 (includes #8125 COLLECTOR-CI-FIXTURE-DETERMINISM; merged into task head e97abaeea)",
   "diagnosis": "SourcePolicy.offering reads optional COLLECTOR_SCHEDULED_SOURCE_IDS, but deploy/collector/docker-compose.yml collector-worker (the service every systemd unit runs via `docker compose run`) never listed it, so even an explicitly supplied host/.env inventory never reached the status-producing process; timer_enabled was always null.",
   "fix": {
     "compose": "collector-worker environment gains `COLLECTOR_SCHEDULED_SOURCE_IDS:` (Compose pass-through, no default). Unset renders null and is not set in the container; set value is passed verbatim. No other service, privilege, command, volume, port or cadence changes.",
@@ -11,7 +11,7 @@
   "validation": [
     {
       "command": "cd deploy/collector && pytest -q tests/test_status_offered_sources.py",
-      "result": "8 passed (offline `docker compose config` render with placeholder bundle token, docker compose 5.5.0; no containers started). Covers effective SourcePolicy.offering after real render for unset, blank '', whitespace '   ', comma-only ' , ,' (all timer_enabled=null, equal to unset; T86 offered=true) and explicit trimmed ids (included T86/TPEx timer_enabled=true, omitted enabled sources no_timer)."
+      "result": "8 passed (rerun after dev 9a6ad75a5 merge) (offline `docker compose config` render with placeholder bundle token, docker compose 5.5.0; no containers started). Covers effective SourcePolicy.offering after real render for unset, blank '', whitespace '   ', comma-only ' , ,' (all timer_enabled=null, equal to unset; T86 offered=true) and explicit trimmed ids (included T86/TPEx timer_enabled=true, omitted enabled sources no_timer)."
     },
     {
       "command": "A/B: same tests with collector_stack/config.py reverted to origin/dev",
@@ -19,11 +19,11 @@
     },
     {
       "command": "cd deploy/collector && pytest -q tests",
-      "result": "331 passed, 6 skipped"
+      "result": "331 passed, 6 skipped (after dev 9a6ad75a5 merge)"
     },
     {
       "command": "CI return: Test sweep shard 9 test_taifex_vix_is_incremental_and_idempotent",
-      "result": "Pre-existing on dev ee2459581, unrelated to this diff (Taipei wall-clock month rollover at 2026-11-30T16:00Z vs fixed 202611 fixture). A local clock pin (d6524a645) was reverted because deploy/collector/tests/test_spiders_and_pollers.py is outside this task's artifact contract; the owning repair is COLLECTOR-CI-FIXTURE-DETERMINISM-20261130 / PR #8125. After #8125 merges: refresh this branch from dev, rerun CI, re-handoff exact head."
+      "result": "Pre-existing dev failure (Taipei month rollover vs fixed 202611 fixture), unrelated to this diff; resolved on dev by COLLECTOR-CI-FIXTURE-DETERMINISM-20261130 / PR #8125 (merge 9a6ad75a5), now merged into this branch. No out-of-contract test edits remain in this PR."
     }
   ],
   "scope_guard": {
