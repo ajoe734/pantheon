@@ -6,6 +6,22 @@
   "runtime_source_anchor": "3a1dcc1e086f013552743fde93513722dab140d4",
   "source_state": "Functional implementation ready for independent exact-head review; merge pending. No deployed/accepted claim.",
   "hosted_state": "Pending operator acceptance after deployment; no VM/SSH access, key reads or hosted probes performed.",
+  "source_refresh": {
+    "reason": "PR #8090 returned to its source owner because mergeStateStatus was DIRTY; previous approval is historical and does not authorize the refreshed head.",
+    "previous_reviewed_head": "3ae1e80246d5e7a8d26c43fa709155b64031f162",
+    "integrated_dev": "b2e3772eeddd9fb7a7c074d0bc1b8209ead8980b",
+    "anchor": "04f51bb9b",
+    "method": "Merged current dev into the original task branch, as permitted by GIT_WORKFLOW.md, preserving published history for a normal non-force push.",
+    "resolution": "Only docs/operations/problem-register.md conflicted. Kept the current dev deployed/not-accepted cockpit state and reference to its hosted measurements, and retained this task's telemetry freshness instance and pending hosted obligations. All other incoming dev files are byte-identical to dev.",
+    "unchanged": "Runtime source hashes, unmodified release probe hashes and the nine archived baseline payload hashes above still match. No product implementation, assertion or acceptance threshold changed during refresh.",
+    "validation": [
+      {"command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_management_read_models_router.py acceptance/test_trading_pulse_operator.py", "exit_code": 0, "result": "198 passed, 3 warnings in 135.48s; combined with the separate 39-test architecture batch, all 237 focused tests passed with normal terminal exit statuses."},
+      {"command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_management_read_models_router.py services/control-plane/bff/tests/test_bff_test_architecture.py acceptance/test_trading_pulse_operator.py", "exit_code": 124, "result": "Timed out; pytest printed 237 passed in 289.08s, but the command did not exit normally within its bound. This batch is not counted as passed; split terminal results follow."},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py", "exit_code": 0, "result": "39 passed, 3 warnings in 44.39s"},
+      {"command": "COCKPIT_BASELINE_PAYLOADS=/tmp/pulse-before-profile.json timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_fanout_cpu.py::test_profile_hosted_shape", "exit_code": 0, "result": "1 passed, 3 warnings in 17.51s; nine-route field parity with the archived baseline whose hashes match payload_parity above."},
+      {"command": "python3 scripts/check_storage_manifest.py --output /tmp/pulse-refresh-storage.json; git diff --check origin/dev...HEAD; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0, "result": "Storage passed with no failures; whitespace and diff budget passed."}
+    ]
+  },
   "root_cause": {
     "class": "RC3 WP3.4 (cockpit), probe RC1 WP1.2",
     "repair_of": "BFF-COCKPIT-FANOUT-CPU-20261128 / PR #8058 / 4031b05b7",
