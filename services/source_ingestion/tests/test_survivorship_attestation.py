@@ -285,6 +285,9 @@ def test_recollected_status_upgrades_preintake_without_touching_price_files(wind
     for path in (window_store / 'daily_bars' / '_manifest').glob('*.json'):
         doc = json.loads(path.read_text())
         doc['files'] = [f for f in doc['files'] if f.get('kind') != 'status_only']
+        for caps in (doc.get('lineage_captures') or {}).values():  # the manifest binds status with the capture
+            for cap in caps:
+                cap['status_known'] = False
         path.write_text(json.dumps(doc))
     before = {str(p): p.read_bytes() for d in ('daily_bars', 'lineage') for p in (window_store / d).rglob('*') if p.is_file()}
     assert att.attest_daily_bars_window(window_store, S)['includes_suspended'] is False
