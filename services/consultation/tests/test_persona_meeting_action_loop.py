@@ -8,14 +8,17 @@ validation on local owners, not hosted acceptance.
 from __future__ import annotations
 
 import copy
+import json
 import urllib.parse
 
 import pytest
 
 from services.consultation import meeting_outputs as mo
 from services.research.tests.test_meeting_action_tickets import (  # noqa: F401  (world is a pytest fixture)
-    URL, advance, command, headers, note, world,
+    URL, advance, assignment, command, create, headers, note, world,
 )
+from services.persona.test_meeting_action_execution import action_system, propose  # noqa: F401
+from services.persona.test_persona_cycle_controller import system, memory_service, run  # noqa: F401
 
 TENANT = "tenant-a"
 SERIES = {"meeting_type": "MT-1", "subject_ref": "pool-1"}  # tenant is the authenticated scope, not a series field
@@ -95,3 +98,75 @@ def test_two_meeting_loop_real_owner_idempotent_and_series_scoped(world, tmp_pat
                                       fetch_owner, unavailable)
     assert not fails and summary["state"] == "submitted" and summary["submitter"]
     assert unavailable == []
+
+
+def test_returned_correction_reaches_ordinary_persona_and_corrects_original_ticket(
+        world, action_system, monkeypatch):
+    """Real Research list/return/note/submit; real cycle and broker-record gates."""
+    controller, gateway, owner, cap, _ = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    original = create(world, assignment(owner=pid, subject="pool:" + pid))
+    first_ref = note(world, original, actor=pid, body="Prior comparison lacks baseline drawdown evidence.")
+    submitted = advance(command(world, original, "submit", actor=pid, evidence_refs=[first_ref]))
+    reason = "Add revision-matched drawdown evidence for the exact baseline."
+    returned = advance(command(world, submitted, "return", actor="consultation-svc", roles=("service",),
+                               reason=reason, review_source="mtg-review-next"))
+    calls = []
+
+    def research_http(p, path, *, method="GET", body=None):
+        calls.append((method, path))
+        response = world[1].request(method, path, json=body,
+                                    headers=headers("persona-pool-cycle", ("service",), p["tenant_id"]))
+        response.raise_for_status()
+        return response.json()
+
+    monkeypatch.setattr(controller.owners, "_action_http", research_http)
+    tid = original["ticket_id"]
+    propose(gateway, tid, analysis="Corrected comparison: the revision-matched baseline still requires observation.")
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    observed = cycle["observe_bundle"]["meeting_actions"]
+    assert observed["unavailable"] == []
+    row, = observed["runnable"]
+    assert row["ticket_id"] == row["action_id"] == tid
+    assert row["owner"] == row["accountable_persona_id"] == pid
+    assert row["acceptance_criterion"] == original["meeting_action"]["acceptance_criterion"]
+    assert row["review_decision"] == returned["review_decision"]
+    assert row["review_decision"]["submission_revision"] == submitted["revision"]
+    assert not row["accepted"] and observed["verified_results"] == []
+    prior = row["prior_submission"]
+    assert prior["status"] == "returned_prior_work" and prior["revision"] == submitted["revision"]
+    assert prior["evidence_refs"][0]["artifact_id"] == first_ref["artifact_id"]
+    assert prior["evidence_refs"][0]["checksum"] == submitted["evidence_refs"][0]["checksum"]
+    assert "lacks baseline" in prior["evidence_refs"][0]["excerpt"]
+    assert row["evidence_refs"] == []  # prior work cannot become approved source support
+    prompt = gateway["prompts"][pid]
+    assert reason in prompt and "consultation-svc" in prompt and "mtg-review-next" in prompt
+    case = json.loads(prompt.rsplit("\n", 1)[1])
+    fact = next(i for i in case["groups"]["facts"]["items"] if i["item_id"] == f"facts:meeting_action_ticket:{tid}")
+    assert fact["subject_fields"]["review_decision"] == returned["review_decision"]
+    assert fact["subject_fields"]["prior_submission"] == prior
+    assert fact["evidence_refs"] == []
+    decision, = cycle["decisions"]
+    assert decision["status"] == "submitted" and decision["delivered_by"] == pid
+    corrected = advance(world[1].get(f"{URL}/{tid}", headers=headers(pid, ("persona",))))
+    assert corrected["ticket_id"] == tid and corrected["owner"] == pid
+    assert corrected["revision"] == returned["revision"] + 1
+    assert corrected["action_state"] == "submitted"
+    assert corrected["evidence_refs"][0]["artifact_id"] != first_ref["artifact_id"]
+    assert corrected["lifecycle_history"][-1]["accountable_owner"] == pid
+    before = list(calls)
+    assert controller.consume_run(persona, "job-1", run(1)) == packet
+    assert calls == before and gateway["turns"] == 1
+
+    # A corrected submission does not inherit the old return as a new correction.
+    gateway["answer"] = {"proposals": [{"kind": "no_action", "reason": "Await independent review",
+        "case_file_item_ids": [f"facts:meeting_action_result:{tid}"], "evidence_refs": []}]}
+    next_packet = controller.consume_run(persona, "job-1", run(2))
+    next_observe = next_packet["persona_cycle"]["observe_bundle"]["meeting_actions"]
+    result, = next_observe["verified_results"]
+    assert next_observe["runnable"] == [] and result["state"] == "submitted" and not result["accepted"]
+    assert "review_decision" not in result and "prior_submission" not in result
+    assert reason not in gateway["prompts"][pid]
+    assert len([c for c in calls if c[0] == "POST"]) == len([c for c in calls if c[0] == "PATCH"]) == 1
