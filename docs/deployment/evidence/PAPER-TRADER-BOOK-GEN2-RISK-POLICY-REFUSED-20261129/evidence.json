@@ -1,6 +1,6 @@
 {
   "task_id": "PAPER-TRADER-BOOK-GEN2-RISK-POLICY-REFUSED-20261129",
-  "owner": "Claude2",
+  "owner": "Codex2",
   "source_changes": {
     "services/control-plane/bff/personas/trader_paper_book.py": "ensure_trader_paper_book is wrapped so any owner HTTPError/URLError/timeout becomes PersonaProvisioningCoordinationError with reason_code paper_book_owner_refused (401/403), paper_book_owner_conflict (409), paper_book_owner_rejected (other 4xx) or paper_book_owner_unavailable (5xx/unreachable), plus owner_status and the owner's own detail text. RuntimeManagerClientError (status_code, or error_code RUNTIME_MANAGER_UNAVAILABLE -> 503) is typed the same way, including at the Runtime-Manager read and deploy wrap sites, so owner status/message survive instead of becoming runtime_manager_unavailable/runtime_binding_deploy_failed 409.",
     "services/control-plane/bff/persona_provisioning_coordinator.py": "PersonaProvisioningCoordinationError gains optional owner_status, owner_message, owner (default None; no existing caller changes).",
@@ -34,14 +34,38 @@
       "new_recurring_job": false,
       "owner_calls_per_ensure": "unchanged before and after: the change adds no owner call; it only converts an exception already raised.",
       "replay_wait_bound": "Each owner HTTP call is bounded by PANTHEON_COMMAND_TIMEOUT_SECONDS (default 30 s); a replay is GET-first plus the generation-2 risk policy step (two repair_paper_pool_risk_policy passes, each a few Capital GET/PATCH plus Governance propose/review/decide). The 118 s hosted wait is dominated by the risk-officer drafting and Governance gate inside that step, not by Capital. This task does not bound the total ensure wait.",
-      "residual_finding": "A hosted ensure can hold one BFF worker for about 2 minutes; bounding the total (per-call timeout x calls, or moving the gate off the request path) is not done here and should be a separate task coordinated with BFF-COCKPIT-FANOUT-CPU."
+      "residual_finding": "A hosted ensure can hold one BFF worker for about 2 minutes; bounding the total (per-call timeout x calls, or moving the gate off the request path) is not done here and should be a separate task coordinated with BFF-COCKPIT-FANOUT-CPU.",
+      "additional_owner_calls_per_ensure": 0
     },
     "6_hosted_proof": "PENDING: needs deploy, then one operator-approved ensure as admintest; read-only checks by the coordinator.",
-    "7_register": "Register row update belongs to the register owner."
+    "7_register": "PENDING: register row update belongs to f4c32790. Recovery changed owner to Codex2 while reviewer remains Codex; this is the same model family and does not meet AC7. No capacity exception is asserted. Human/Ops or Orchestrator must correct the assignment before exact-head review; this worker cannot perform that privileged reassignment."
   },
   "tests": [
     "services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py",
     "services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py (USD, after-gen-1-retired, and hosted TWD 10M shape)",
     "existing: test_trader_paper_book_legacy_book_repair.py, test_trader_paper_book_provisioning.py, test_trader_paper_book_enrollment_skip_and_refusal_cap.py, test_agora_paper_book_readback.py (73 passed together)"
-  ]
+  ],
+  "original_implementation_owner": "Claude2",
+  "resume_20261130": {
+    "authorization": "Operator option B, chat 01a229f1-d7d6-75b1-9835-f25960ca5d62 as recorded in canonical task next: advance diagnostic delivery under independent review and allowed dev deployment; retain all original acceptance criteria.",
+    "delivery_pr": "https://github.com/ajoe734/pantheon/pull/8072",
+    "original_head_preserved_as_ancestor": "ed397d23ea737b501363d251d8833bcf4718b3fb",
+    "integrated_base": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "validated_source_merge": "1df8ca74b8812c4815a537a563d97ce1f1b3999d",
+    "runtime_change_in_this_resume": "None; retained the original diagnostic change, merged current dev, removed a trailing blank line in its test and updated this evidence.",
+    "validation": {
+      "command": "timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py",
+      "result": "108 passed, 3 dependency deprecation warnings in 69.54s; terminal exit 0.",
+      "superseded_batch": "An earlier batch overlapped the dev merge and loaded mixed readback modules: 81 passed, 4 ImportErrors, exit 1. It is not passing evidence. The fixed-snapshot rerun above includes those suites and passed.",
+      "protected_scope": "git diff --exit-code origin/dev HEAD -- services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/agora/trading_room/service.py: exit 0; both match the independently delivered dev implementation.",
+      "trailers": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD: exit 0."
+    },
+    "diagnostic_rollout_dependency": "PR #8072 cannot be merged or deployed separately yet: it has no canonical independent approval/proof, and recovered owner Codex2/reviewer Codex violates AC7. Authorized assignment correction, fresh handoff of the current PR head/evidence, independent diagnostic-source review and the normal integrator/deploy lane are required. AC1 and AC6 remain open after diagnostic source review/merge.",
+    "operator_replay_boundary": "Only Human/Ops may perform the single admintest paper ensure, after the coordinator verifies the exact diagnostic version in the hosted manifest and all expected services. No worker replay, second attempt, canary/live, manual pool change, credential change, or Capital/allowlist relaxation was performed.",
+    "prior_read_only_observation_not_new_proof": "Canonical brief references run 46279698137: both book GETs 404, gen2 pool active with one capital binding; exact Capital 403 unknown. This resume did not probe or mutate hosted.",
+    "residual_findings_for_coordinator": [
+      "Existing source evidence: an ensure can hold a BFF worker for approximately two minutes. The Agora coordinator must attach the request-duration bound to the BFF-COCKPIT-FANOUT-CPU owning class; no timeout architecture change is included here.",
+      "The register owner f4c32790 still needs to attach this incident and diagnostic delivery status to the RC4 Agora servant row; this worker did not edit the register."
+    ]
+  }
 }

@@ -260,4 +260,3 @@ def test_runtime_manager_client_refusal_keeps_owner_status_through_route(
         assert details["owner_message"] == "runtime owner detail"
     else:
         assert "runtime-manager unavailable" in details["owner_message"]
-
