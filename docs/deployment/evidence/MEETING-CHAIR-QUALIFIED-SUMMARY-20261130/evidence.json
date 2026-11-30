@@ -6,9 +6,15 @@
   "delivery": {
     "source": "implementation awaiting independent exact-head review",
     "hosted": "not deployed or accepted by this task",
-    "base_sha": "b59160d0ba5f9054adbcd12392ab447c6ac65aa5",
+    "base_sha": "0b7825993e41c74215a352dff52e2927975ecf93",
     "merge_owner": "canonical supervisor integrator",
-    "exact_dev_merge": "obtain from merged PR before hosted acceptance"
+    "exact_dev_merge": "obtain from merged PR before hosted acceptance",
+    "base_sync": {
+      "previous_base": "b59160d0ba5f9054adbcd12392ab447c6ac65aa5",
+      "current_base": "0b7825993e41c74215a352dff52e2927975ecf93",
+      "method": "Non-force task branch merge of current dev; seven paths are inherited from merged PR #8090, no edits to that task. Task runtime/test source hashes unchanged.",
+      "sync_commit": "603198123390bbc6d79a8fdbac6a26d99c135b04"
+    }
   },
   "independent_review": {
     "status": "pending",
@@ -44,6 +50,12 @@
       "exit_code": 0,
       "terminal_summary": "8 passed, 120 deselected, 1 warning in 10.75s",
       "notes": "Final test assertions include original open revision-0 prior work in every participant context and independent ConsultationStore reload of persisted synthesis."
+    },
+    {
+      "command": "timeout 120s /home/chloe_ong_dev_cctech_support_com/code/pantheon/.venv/bin/python -m pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py services/control-plane/bff/tests/test_meetings_views.py -q -k 'qualified_public_chair_summary_normal_http_close or chair_synthesis_records_why_empty or historical_placeholder or test_meetings' --maxfail=1",
+      "exit_code": 0,
+      "terminal_summary": "27 passed, 126 deselected, 3 warnings in 27.24s",
+      "notes": "Post dev-sync confirmation: task source/test hashes unchanged; final persisted-store, historical, public-provider and BFF view regressions."
     }
   ],
   "source_files_sha256": {
