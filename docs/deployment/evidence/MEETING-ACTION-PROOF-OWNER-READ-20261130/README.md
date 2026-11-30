@@ -151,3 +151,13 @@ aggregate rejecting skipped legs after Runtime mirror guard failed, not a failin
 Before re-handoff, dev advanced to `b6d1e1aa4` (PR #8079). Merge `3626a3fef` refreshed
 the branch without overlapping task files; the 111 focused tests and diff budget passed again.
 The prior head passed Runtime mirror guard and Commit trailers; final-head CI remains required.
+
+Source-owned CI return at 05:31Z: the PostgreSQL leg reached the original real-owner
+two-meeting integration test and failed at its obsolete `check_ticket(meeting_id=..., series=...)`
+call (326 other Consultation tests passed). All Python callers were inspected. The affected
+caller now supplies the actual dispatched action receipt, M1 with its frozen cited case item,
+the explicit tenant/series scope and a normal Research GET reader to the single shared validator.
+Its original submitted/submitter assertion remains, with an additional empty-unavailable check;
+no compatibility branch or proof requirement was removed. The later result-use tests and hosted
+pending observations remain separate. Real temporary PostgreSQL validation is required before
+re-handoff; a skipped integration test is not evidence.

@@ -48,6 +48,9 @@ def test_two_meeting_loop_real_owner_idempotent_and_series_scoped(world, tmp_pat
     transport, calls = _bridge(world[1])
     ledger = tmp_path / "dispatch.json"
     m1 = {"tenant_id": TENANT, "meeting_id": "mtg-m1", "meeting_series": dict(SERIES),
+          "meeting_type": SERIES["meeting_type"], "series_subject_ref": SERIES["subject_ref"],
+          "case_file_items": [{"item_id": "facts:source", "kind": "strategy_pool",
+                               "status": "resolved", "excerpt": "Frozen pool alternatives A and B"}],
           "synthesis": {"actions": [_adopted("p1", "persona-1", "persona"),
                                     _adopted("h1", "operator", "human", human_requirement="Supply licensed excerpt")]}}
     first = mo.dispatch_meeting_actions(m1, transport=transport, store_path=ledger)
@@ -82,6 +85,13 @@ def test_two_meeting_loop_real_owner_idempotent_and_series_scoped(world, tmp_pat
 
     # The same-series read agrees with the acceptance proof's ticket checks.
     from acceptance import meeting_action_followthrough as maf
-    summary, fails = maf.check_ticket({"action_id": pid}, advance(world[1].get(f"{URL}/{pid}", headers=headers())),
-                                      meeting_id="mtg-m1", series=(TENANT, "MT-1", "pool-1"))
+
+    def fetch_owner(path):
+        return advance(world[1].get(path.replace("/api/v1/research/", "/api/research/", 1), headers=headers()))
+
+    unavailable = []
+    summary, fails = maf.check_ticket(first[0], fetch_owner(maf.TICKET_PATH.format(pid)), m1,
+                                      (TENANT, SERIES["meeting_type"], SERIES["subject_ref"]),
+                                      fetch_owner, unavailable)
     assert not fails and summary["state"] == "submitted" and summary["submitter"]
+    assert unavailable == []
