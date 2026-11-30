@@ -1,0 +1,112 @@
+{
+  "task_id": "PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "evidence_kind": "local_synthetic_regression_not_hosted_acceptance",
+  "register_association": {
+    "file": "docs/operations/problem-register.md",
+    "work_package": "WP6.1/WP6.3 submission quantities and reasons",
+    "existing_class_task": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128",
+    "domain_owner": "persona-loop conversation 77b586b6",
+    "instance": "Same-direction buy at its target and above the single-name limit was incorrectly labelled a rejected order. This is an instance of the existing submission-reason class."
+  },
+  "implementation": {
+    "anchor_commit": "55b1f9150",
+    "behavior": "A buy with same-direction exposure at or above its positive target_notional binds to already_at_target even if another sizing cap is zero. Existing submission handling emits paper_order_simulated / no_trade_at_submission, releases its reservation and deduplicates retries without a broker order or order_rejection.",
+    "diagnostics": "metadata.no_trade_sizing_evidence preserves target_notional, existing_same_direction_exposure, existing_same_direction_weight and also_zero_caps. The list contains every zero risk/cash/margin unit cap, including ties that do not win the original reason ordering.",
+    "diagnostic_exposure_basis": "The existing submission-sizing same-direction notional at the submission price, including competing reservations. The current signal's reservation is excluded by the existing gate. Weight uses pre-order equity; no hypothetical order fees are deducted for this zero-order outcome.",
+    "unchanged": [
+      "Below-target buys whose remainder cannot buy one whole unit retain the old risk/cash priority.",
+      "Sells retain the old reason priority; reducing exits, reversals, unrelated safety gates and recheck opt-out are unchanged.",
+      "allow_pyramiding continues to use the existing target-notional sizing semantics; this change does not add pyramiding behavior.",
+      "The existing 320-byte compact submission_sizing_evidence schema and limit remain unchanged.",
+      "No historical rejection or stored decision is rewritten."
+    ]
+  },
+  "hosted_case_replay": {
+    "fixture": "Synthetic local capital-owner approval; not evidence of hosted policy approval or a replayed hosted write.",
+    "symbol": "2317.TW",
+    "side": "buy",
+    "existing_shares": 45,
+    "requested_shares": 45,
+    "submission_price": 225,
+    "equity_before": 100309.1246875,
+    "target_notional": 10000,
+    "max_single_name_weight": 0.1,
+    "outcome": "no_trade_at_submission",
+    "binding_limit": "already_at_target",
+    "existing_same_direction_exposure": 10125,
+    "existing_same_direction_weight": 0.100938,
+    "also_zero_caps": ["max_single_name_weight"],
+    "orders": 0,
+    "rejections": 0,
+    "reservation_cleanup": "Signal's own reservation released; retry emits only the existing duplicate_retry diagnostic, never a second order.",
+    "compact_sizing_bytes": 223,
+    "no_trade_diagnostic_bytes": 156
+  },
+  "acceptance_arithmetic_clarification": {
+    "brief_criterion": 4,
+    "at_217_5": "45 x 217.5 = 9787.5, leaving 212.5 to target 10000. floor(212.5 / 217.5) = 0, so the existing outcome at equity 100309.1246875 is already_at_target no-trade, not a positive resize. This result remains unchanged.",
+    "positive_resize_control": "At 217, 45 shares = 9765 and remaining target = 235. One share is permitted, fills, and holdings become 46; the existing tie priority names max_single_name_weight.",
+    "zero_risk_control": "At 225 with target 20000 and max_single_name_weight 0.1, and at 217.5 with target 10000 and max_single_name_weight 0.09, holdings remain below target and single_name_limit rejection is preserved."
+  },
+  "validation": [
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_daily_settlement_integration.py",
+      "exit_code": 0,
+      "result": "162 passed, 50 subtests passed, 45 existing deprecation warnings in 28.31s",
+      "coverage": [
+        "Exact 2317 target/price/holding case, reservation release and duplicate retry",
+        "All zero sizing caps: single name, sector, gross, net, leverage, fee-inclusive cash and futures margin",
+        "Buy/sell and allow_pyramiding false/true sizing matrix",
+        "Below-target no-trade, positive resize and risk-rejection controls",
+        "Next-session official-open settlement: 363 shares drift to 40474.5 against target 40000 and single-name limit 0.38, without a second fill or rejection",
+        "Existing reducing-exit, reversal, rejection, reservation and daily-settlement tests"
+      ]
+    },
+    {
+      "check": "Regression sensitivity against origin/dev d1a21275a",
+      "method": "In an isolated Python process, compile only the original _compute_submission_sizing_evidence method from git show via AST into the original module globals; substitute that method in memory, then run the two new end-to-end reached-target tests. Repository files remain unchanged.",
+      "exit_code": 1,
+      "result": "Both new regressions fail as expected; baseline logs single_name_limit rejection for both the 2317 case and the next-open integration case."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "event_count_change": "One existing no-trade event replaces one existing rejection event for the same signal; no added event per initial submission. The existing duplicate_retry event behavior is unchanged.",
+    "registered_writer": "Existing public.telemetry_events entry in docs/operations/storage-manifest.json; the lifecycle outbox and projections retain their existing paths and bounds.",
+    "cadence_and_hosted_count": "Existing signal submission cadence only. At three enrolled paper personas, approximately 3-15 decisions and 0-9 submission outcomes/day; only reached-target no-trades receive this diagnostic.",
+    "size": "Measured diagnostic 156 B for the incident fixture, plus 28 B JSON field overhead. Bounded fixed schema: four fields, three floats, and at most seven fixed cap names; diagnostic <=384 B (covered by sizing matrix), <=412 B including field overhead. Original compact sizing remains <=320 B.",
+    "growth_per_day": "0 additional rows/files/day. Approximately <=3708 B/day additional telemetry payload at nine affected outcomes/day; actual growth depends on natural signal count. No new recurring file or queue writer.",
+    "cap": "Fixed diagnostic fields and cap vocabulary, existing submission deduplication (2048 in-memory outcomes), existing lifecycle outbox MAX_CHAINS=64. No new retention policy or unbounded collection.",
+    "cleanup": "Existing telemetry retention: unreferenced non-permanent events older than 14 days are pruned by HeartbeatRetentionJob; canonical/reference exemptions remain unchanged. Existing outbox acknowledgement/cleanup is unchanged; signal reservations are released on the no-trade terminal path."
+  },
+  "hosted_acceptance": {
+    "status": "pending_deploy_and_natural_signal",
+    "deploy_run": null,
+    "journey_id": null,
+    "switch_timestamp": null,
+    "required_read_only_checks": [
+      "Verify the hosted manifest and every expected service version/health identify a release containing this PR; record its deploy run and switch timestamp.",
+      "Read paper runtime events since the switch for the three trading personas. Check every single_name_limit order_rejection against the signal target and same-direction exposure at its submission price. No rejection may have exposure at or above target; missing exposure evidence is unproven, not a pass.",
+      "Wait for the first natural same-direction buy at or above target. Record its journey id, raw paper_order_simulated/no_trade_at_submission event, already_at_target reason, no_trade_sizing_evidence, zero orders and absence of a paired rejection/fill. Confirm the same outcome in the trade journey read API.",
+      "Use existing bounded read-only paper-risk journey acceptance transport; no order injection, history repair or trading write is authorized by this task. An empty post-switch sample is pending, never accepted."
+    ]
+  },
+  "residual_findings": [
+    {
+      "finding": "The original decision repeated BUY because book_before did not contain the earlier 11/26 fill.",
+      "disposition": "Outside submission-reason scope; already recorded by persona-loop owner 77b586b6 per the task brief. This patch does not repair the decision book or stored 11/30 rejection."
+    },
+    {
+      "finding": "Hosted deployment and the first natural reached-target journey have not been observed for this source change.",
+      "disposition": "Outstanding acceptance criterion 6 for the persona-loop/delivery chain; reviewer/source merge cannot satisfy it. Record deploy run and journey id before reporting accepted."
+    }
+  ]
+}
