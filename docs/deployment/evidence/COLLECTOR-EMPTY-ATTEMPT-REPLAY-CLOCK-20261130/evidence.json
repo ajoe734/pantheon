@@ -1,0 +1,77 @@
+{
+  "task_id": "COLLECTOR-EMPTY-ATTEMPT-REPLAY-CLOCK-20261130",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "scope": "Test-only captured collector recovery clock; no runtime, capture, deployment, hosted or collector changes.",
+  "root_cause_class": {
+    "register": "docs/operations/problem-register.md:111",
+    "class": "RC1 market-data required-check calendar fixture",
+    "prior_repairs": [
+      7353,
+      7593,
+      8017
+    ]
+  },
+  "incident": {
+    "parent_pr": "https://github.com/ajoe734/pantheon/pull/8076",
+    "parent_head_unchanged": "982a753ca98d4571135e68a69462490430d797f6",
+    "ci_job": "https://github.com/ajoe734/pantheon/actions/runs/46343701665/job/141601170700",
+    "failure": "test_configured_scheduler_recovers_and_resumes_capped_delivery[collector-tw-threads]: final empty.run.status failed instead of completed after the 2026-11-28T00:16:28Z poll aged past 48h"
+  },
+  "baseline": {
+    "commit": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "initial_command": "/tmp/agy2venv/bin/python -m pytest services/source_ingestion/tests/test_collector_empty_attempt_recovery.py -q",
+    "initial_result": "exit 1; 1 failed, 18 passed in 4.32s; Threads failure matches CI",
+    "provisioned_control_command": ".venv-pantheon/bin/python3 -m pytest -q /tmp/collector-empty-attempt-baseline-20261130/test_collector_empty_attempt_recovery.py -k configured_scheduler",
+    "provisioned_control_setup": "git show baseline:path copied unchanged outside repo; fixtures symlink points at the original captured fixtures. Checkout-scoped interpreter provisioned by scripts/dev/provision_python_distribution.py.",
+    "provisioned_control_result": "exit 1; 1 failed (Threads), 1 passed (PTT), 17 deselected in 3.10s"
+  },
+  "implementation": {
+    "clock": "Explicit now passed only to the real observed_from_collector_status, scoped by pytest monkeypatch to this test; newest captured finished_at plus poll_age.",
+    "ages": [
+      "1h: fresh",
+      "48h: accepted boundary",
+      "48h + 1s: stale refusal"
+    ],
+    "preserved": [
+      "captured bytes, ordering, run IDs, hashes and cursors unchanged",
+      "real scheduler positive ingest, capped continuation and per-bundle item uniqueness",
+      "real PTT symbol 2026 refusal and consumed-boundary failure",
+      "production 86400-second adapter cadence and twice-cadence freshness check unchanged",
+      "scheduler clock and system clock unchanged"
+    ],
+    "test_sha256": "64c6132be95c17b3ffd495eca958f58f09830a7f610f22a1bdada7bd1aa18dfe",
+    "unchanged_capture_sha256": "f5ee540c79ccba23e108475f4f4922f1456ef828e08a840a3f1e2cf864913ad7"
+  },
+  "validation": {
+    "full_suite_command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_bundle_connector.py",
+    "full_suite_result": "running; not counted as passed",
+    "calendar_check": {
+      "driver_source": "import sys\nfrom datetime import datetime, timezone\nfrom unittest.mock import patch\n\nimport pytest\nfrom services.source_ingestion.connectors import collector_bundle\n\n\nclass CalendarDateTime(datetime):\n    @classmethod\n    def now(cls, tz=None):\n        value = datetime(int(sys.argv[1]), 1, 1, tzinfo=timezone.utc)\n        return value.astimezone(tz) if tz else value.replace(tzinfo=None)\n\n\nwith patch.object(collector_bundle, \"datetime\", CalendarDateTime):\n    raise SystemExit(pytest.main([\n        \"-q\", \"services/source_ingestion/tests/test_collector_empty_attempt_recovery.py\",\n        \"-k\", \"configured_scheduler\",\n    ]))\n",
+      "commands": [
+        ".venv-pantheon/bin/python3 /tmp/collector-replay-calendar-20261130.py 2000",
+        ".venv-pantheon/bin/python3 /tmp/collector-replay-calendar-20261130.py 2100"
+      ],
+      "results": [
+        "exit 0; 6 passed, 17 deselected in 4.12s",
+        "exit 0; 6 passed, 17 deselected in 4.13s"
+      ],
+      "method": "Patch only collector_bundle.datetime ambient now to dates before and far after capture. Explicit replay health clock produces identical positive, boundary, stale and PTT refusal outcomes on both calendars. No OS clock mutation."
+    }
+  },
+  "runtime_budget": {
+    "cadence": "none; on-demand tests only",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "hosted_growth_bytes_per_day": 0,
+    "hosted_cap_bytes": 0,
+    "cleanup": "No new hosted writer, job or dependency. Existing pytest tmp_path storage/cleanup only."
+  },
+  "residual_findings": [
+    {
+      "finding": "Captured PTT post year is interpreted as symbol 2026 by existing social symbol mapper, so a consumed boundary remains unverified even when fresh.",
+      "disposition": "Existing diagnostic/hosted obligation retained with the COLLECTOR-INTAKE-COMPLETE-BUNDLES-NOT-CONSUMED-20261128 market-data chain (RC2 register row); unchanged negative control; no one-off runtime repair here."
+    }
+  ],
+  "review": "Owner evidence only; pending independent Antigravity2 exact-head review through governed handoff. No merged/deployed/accepted claim."
+}
