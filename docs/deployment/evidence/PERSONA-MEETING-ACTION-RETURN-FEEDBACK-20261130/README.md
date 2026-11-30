@@ -182,10 +182,14 @@ packet and Research owner budgets above.
 ## Resumed-route review handoff
 
 The latest validation appended to `validation.txt` supersedes the earlier
-direct-path-only final-source statements. PR #8084 and this task remain the
-single delivery. Reviewer Codex2 is the existing canonical assignment from the
-operator's resumed dispatch; the owner has not substituted a reviewer or issued
-approval. Source review and merge remain pending at handoff. Hosted verification
+direct-path-only final-source statements: full affected batch **331 passed,
+zero skips**, then final focused regressions **203 passed, zero skips** after
+preserving direct-return prompts and binding the request decision state.
+PR #8084 and this task remain the
+single delivery. Reviewer Codex2 is the existing canonical assignment, per the
+audited 2026-11-30 06:48:10Z reassignment and recorded capacity exception already
+carried by PR #8084; the owner has not substituted a reviewer or issued approval.
+Source review and merge remain pending at handoff. Hosted verification
 remains with the original acceptance task; no hosted rejection was arranged.
 
 Residual findings outside scope: none newly identified in this revision.

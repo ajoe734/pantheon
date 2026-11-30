@@ -627,6 +627,7 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                 anchor = "facts:meeting_action_ticket:" + aid
                 cases = _rows((p.get("case_file_view") or {}).get("case_files"))
                 cited = False
+                cited_states = set()
                 for decision in _rows(cycle.get("decisions")):
                     if decision.get("kind") != "meeting_action" or anchor not in (decision.get("cited_case_file_item_ids") or []):
                         continue
@@ -642,6 +643,7 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                         unavailable.append(f"Persona:case_file_view.return_decision_anchor:{aid}:{pid}")
                         continue
                     cited = True
+                    cited_states.add(decision.get("status"))
                 if not cited:
                     if not cases:
                         unavailable.append(f"Persona:case_file_view.return_decision_case:{aid}:{pid}")
@@ -656,6 +658,7 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     request = event.get("input_request") or {}
                     tool = cycle.get("tool_use") or {}
                     if (event.get("action") != "request_input"
+                            or "waiting_for_input" not in cited_states
                             or event.get("transitioned_by") != "persona-pool-cycle"
                             or event.get("idempotency_key") != command.get("idempotency_key")
                             or command.get("expected_revision") != row["revision"]

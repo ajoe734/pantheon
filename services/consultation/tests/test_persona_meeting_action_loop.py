@@ -236,6 +236,9 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
         public_preceding[request_id]["persona_cycle"]["meeting_action_attempts"][0]["command"]["human_actor_id"] = "other-human"
         assert any(f.startswith("return_request_receipt_unbound:") for f in verify(receipt_only)[1])
         public_preceding[request_id]["persona_cycle"]["meeting_action_attempts"][0]["command"]["human_actor_id"] = "human-1"
+        public_preceding[request_id]["persona_cycle"]["decisions"][0]["status"] = "rejected"
+        assert any(f.startswith("return_request_receipt_unbound:") for f in verify(receipt_only)[1])
+        public_preceding[request_id]["persona_cycle"]["decisions"][0]["status"] = "waiting_for_input"
         final_row["revision"] = returned["revision"]
         assert any(f.startswith("return_corrected_receipt_unbound:") for f in verify(receipt_only)[1])
     stale_packet = copy.deepcopy(public_packet)

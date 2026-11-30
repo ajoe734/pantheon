@@ -83,7 +83,7 @@ def _action_case_file(case, observe):
                     excerpt += f" — {ev_text}"
             else:
                 excerpt = row["deliverable"] + (f" — {ev_text}" if ev_text else "")
-                if row.get("prior_submission"):
+                if row["state"] == "returned" or row.get("prior_submission"):
                     excerpt = "[returned; prior work requires correction] " + excerpt
             items.append({"item_id": f"facts:{kind}:{row['ticket_id']}", "group": "facts",
                 "kind": kind, "source_owner": "research-svc", "source_id": row["ticket_id"],
@@ -152,7 +152,8 @@ def build_case_file_prompt(persona: Mapping[str, Any], observe: Mapping[str, Any
         "For returned meeting actions, review_decision describes the correction to the same ticket. "
         "prior_submission is returned work to correct, never an accepted result or approved source. "
         "Use only the ticket's evidence_refs as supplied source support.\n"
-        if any(r.get("prior_submission") for r in (observe.get("meeting_actions") or {}).get("runnable", []))
+        if any(r.get("state") == "returned" or r.get("prior_submission")
+               for r in (observe.get("meeting_actions") or {}).get("runnable", []))
         else "")
     return (build_brokered_cycle_prompt(persona, observe)
             + "\nCaseFile (retrieved for this cycle's pool shortfall, strategy families and underlyings; "

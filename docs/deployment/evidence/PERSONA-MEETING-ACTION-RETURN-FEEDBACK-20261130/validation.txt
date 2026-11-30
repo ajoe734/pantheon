@@ -132,3 +132,46 @@ Expanded bounded batch:
 Terminal output: 202 passed, 49 warnings in 85.71s (0:01:25); exit 0, zero skips.
 Subsequent tenant-ref guards and their public regression require the final full
 batch below; this intermediate run is not claimed as their verification.
+
+Final focused batch after preserving direct-return prompt/labels and binding
+request decision state (same bounded command as expanded batch above):
+  timeout 120s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/persona/test_meeting_action_execution.py -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 35%]
+........................................................................ [ 70%]
+...........................................................              [100%]
+203 passed, 49 warnings in 99.66s (0:01:39)
+Exit 0; zero skips. Includes tenant-ref corruption, separate request/receipt
+packets, wrong requested human, wrong request decision status and stale final
+receipt counterexamples through the actual BFF projection and shared validator.
+
+Full affected batch on anchor 53b9ada80 (including tenant-ref guards):
+  timeout 300s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/persona/test_meeting_action_execution.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/research/tests/test_meeting_action_tickets.py \
+    services/persona/test_persona_cycle_controller.py -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 21%]
+........................................................................ [ 43%]
+........................................................................ [ 65%]
+........................................................................ [ 87%]
+...........................................                              [100%]
+331 passed, 493 warnings in 216.50s (0:03:36)
+Exit 0; zero skips. The later prompt/label preservation and request decision
+state check are covered by the final 203-pass focused batch above; unchanged
+Research and Persona cycle suites retain this full-batch result.
+
+Repository checks before publication:
+  git diff --check
+  python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD \
+    --task-id PERSONA-MEETING-ACTION-RETURN-FEEDBACK-20261130
+  git merge-base --is-ancestor origin/dev HEAD
+All exit 0 against freshly fetched dev 2e2a5f527. Independent review, GitHub
+checks, merge and hosted acceptance are subsequent gates, not local test claims.
