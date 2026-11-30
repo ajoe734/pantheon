@@ -794,3 +794,22 @@ def test_chained_failure_failed_bundle_digest_does_not_survive_next_successful_w
     store.write_records([_real_record('1101', 'TWSE', status='traded')], ingest_run_id='later', default_market='TW')
     actual = _feed_read(tmp_path, [DAY], include_symbols=False)
     assert actual[(DAY, 'TPEx')]['ref'].endswith('#' + 'cc' * 6), actual
+
+
+@pytest.mark.parametrize("step", ["after_lineage", "before_manifest_rename"])
+def test_first_generation_failure_does_not_authorize_later_uncaptured_row(tmp_path, step):
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(tmp_path, fault=_kill_at(step)).write_records(
+            [_real_record("6488", "TPEx", bundle="aa", status="traded"),
+             _real_record("6489", "TPEx", bundle="bb", status="traded")],
+            ingest_run_id="r", default_market="TW")
+    store = DailyBarsStore(tmp_path)
+    assert store.read_manifest(DAY) is None
+    bare = _real_record("6488", "TPEx", bundle="aa", status="traded")
+    del bare.metadata["upstream_endpoint"]
+    rows, _, _ = store.extract_rows([bare], ingest_run_id="r", default_market="TW")
+    assert not rows[0].get("_capture")
+    store.write_records([bare], ingest_run_id="r", default_market="TW")
+    assert store.read_manifest(DAY)["lineage_captures"] == {}
+    assert store.lineage_venues(DAY) == set()
+    assert _feed_read(tmp_path, [DAY], include_symbols=False) == {}

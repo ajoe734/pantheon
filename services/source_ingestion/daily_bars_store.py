@@ -856,12 +856,14 @@ class DailyBarsStore:
         if retain_previous:
             # capture claims a write left in the shared lineage but never committed (interrupted after the lineage
             # write) are stale: the old captures come from the committed manifest, only incoming evidence composes
+            # an absent manifest (first generation never committed) means zero committed captures
             bound = (self.read_manifest(trade_date) or {}).get("lineage_captures")
-            if isinstance(bound, dict):
-                for rid, held_run in doc["runs"].items():
-                    held_run["captures"] = [dict(c) for c in bound.get(rid) or ()]
-                    if not held_run["captures"]:
-                        held_run.pop("captures")
+            if not isinstance(bound, dict):
+                bound = {}
+            for rid, held_run in doc["runs"].items():
+                held_run["captures"] = [dict(c) for c in bound.get(rid) or ()]
+                if not held_run["captures"]:
+                    held_run.pop("captures")
         for rid, held_run in doc["runs"].items():
             if retain_previous and held_run.get("captures"):
                 held_run["captures"] = expand_prefix_captures(held_run["captures"], previous.get(rid, set()))
