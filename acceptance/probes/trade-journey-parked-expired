@@ -5,7 +5,10 @@
 Uses the existing viewer login, then GET only. Scans at most 20 journey pages
 each for new decisions and existing open non-probe decisions, and 5 timeline
 pages per new journey (200 rows/page); exceeding either bound fails.
-Exit 77 means no new parked decision (or missing configuration); 0 passes, 1 fails.
+Exit 0 when no check fails and at least one journey parked after deployment or
+one live (unexpired) open non-probe parked journey exists; 77 when neither exists
+or configuration is missing; 1 when any check fails. Failures print the exception
+type and message with the viewer client ID, client secret and access token redacted.
 Required env: ACCEPTANCE_BFF_URL, ACCEPTANCE_FE_URL,
 ACCEPTANCE_VIEWER_CLIENT_ID, ACCEPTANCE_VIEWER_CLIENT_SECRET.
 """
@@ -112,6 +115,7 @@ def main():
     if any(not os.environ.get(key) for key in REQUIRED):
         print("skipped: missing required probe configuration")
         return 77
+    token = None
     try:
         body = json.dumps({"grant_type": "client_credentials", "client_id": os.environ[REQUIRED[2]], "client_secret": os.environ[REQUIRED[3]]}).encode()
         base = os.environ[REQUIRED[0]].rstrip("/")
@@ -119,7 +123,14 @@ def main():
         manifest = request(Request(os.environ[REQUIRED[1]].rstrip("/") + "/deployment.json"))
         report = check(lambda path: request(Request(base + path, headers={"Authorization": "Bearer " + token})), manifest)
     except (RuntimeError, ValueError, KeyError, TypeError) as exc:
-        print("failed: " + (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__))
+        if isinstance(exc, RuntimeError):
+            print("failed: " + str(exc))
+            return 1
+        message = type(exc).__name__ + ": " + str(exc)
+        for value in sorted({os.environ[REQUIRED[2]], os.environ[REQUIRED[3]], token or ""}, key=len, reverse=True):
+            if value:
+                message = message.replace(value, "[redacted]")
+        print("failed: " + message)
         return 1
     print(json.dumps(report, sort_keys=True))
     return report["exit_code"]
