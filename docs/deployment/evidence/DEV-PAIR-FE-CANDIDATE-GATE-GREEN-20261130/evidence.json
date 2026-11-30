@@ -1,0 +1,47 @@
+{
+  "task": "DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "coordinator_decision_verbatim": "2026-11-30 23:4xZ COORDINATOR DECISION on the stop finding (deploy pipeline owner f4c32790; the release coordinator 6b39a12c agreed at 23:3xZ). Acceptance item 1 stands as written. The selector qualifies a frontend commit by the conclusion of its newest dev push run of pantheon-integration-gate.yml only, read as GitHub reports it (the latest attempt), and never reads job or step names. The hard hosted BFF identity steps (Resolve exact live BFF release identity; Verify live BFF release identity remained stable, release_identity_final) are part of that conclusion on purpose: a gate run that failed because the hosted BFF changed while it ran is skipped like any other failure (instance: d5951851 push gate 46509484250 failed at release_identity_final after Root 46501513532 restored 18ebbbf6d). Reason: a false skip only holds that frontend commit back (the backend still moves alone with the served frontend or an older green one) while a false pick spends a 148 minute Root slot and rolls back. Recovery for a false skip is a rerun of that gate run: its conclusion becomes the latest attempt's, so the next selection picks the commit. Additions inside the existing acceptance items: (a) one test where a gate run's first attempt failed and its latest attempt succeeded and the commit is picked; (b) one test for the d5951851 shape (Branch CI green, gate failed, older commit with both green picked) may reuse the 446f2c974 case fixture; (c) each skip line in the summary output carries the skipped frontend commit, the gate run id, its status or conclusion, and the frontend commit selected instead (the served one when that applies), so a false skip reads as newest frontend held back, older frontend used; (d) docs/deployment/dev-release-trigger.md states that the gate includes a hosted BFF identity stability check, so a gate run that overlapped a deploy is skipped, and that rerunning that gate run makes the commit eligible. The Branch CI versus gate difference on 446f2c974 (the same npm run test passed in Branch CI 46484194450 and failed in the push gate and in Admit) is a timing-dependent test repaired by execute-plans #1148 and recorded on the register's frontend unit test row; it does not change this task. Implementation Claude, review Codex2. No workflow file, deploy script or register change. Evidence and handoff quote this decision verbatim.",
+  "problem": "Root 46501513532 (2026-11-30, backend 2e0a4b73e, frontend 446f2c974) was dispatched although 446f2c974's own dev push integration gate 46484194606 had failed at 18:25Z; newest_green_candidate read only branch-ci.yml for both repositories and never pantheon-integration-gate.yml.",
+  "rule": {
+    "where": "scripts/auto_deploy_dev_pair.py: FRONTEND_GATE, newest_gate_runs(), gate_skip(), newest_green_candidate(gate=, skips=), select_pair(frontend_gate_skips=), frontend_gate_skip_lines()",
+    "frontend": "candidate only when newest dev push Branch CI run succeeded AND the newest (highest run id) dev push run of pantheon-integration-gate.yml for that head_sha has status completed and conclusion success, read from the run object as GitHub reports it (latest attempt). Missing, not completed, or any other conclusion -> skipped; selection continues with the next older commit. Job and step names are never read.",
+    "backend": "unchanged; select_pair passes gate=None for the backend so the backend path never lists gate runs (test_backend_path_never_reads_the_gate asserts backend.gate_reads == 0)",
+    "served_fallback": "unchanged; when no newer frontend commit qualifies, the served frontend commit is used while on dev, so the backend moves alone",
+    "gate_check_order": "the gate is checked after the existing served/on-dev/ahead-of-served checks, so only commits that would otherwise have been selected are skipped and reported"
+  },
+  "summary_output": "result.frontend_gate_skips[] = {frontend_sha, gate_run_id, gate_status, gate_conclusion, gate_run_url, selected_instead, selected_instead_is_served}; summary_lines() prints, whatever the state, one line per skip: '- frontend gate skip: frontend <sha> held back (`pantheon-integration-gate.yml` run <id> <status>/<conclusion> | no dev push run); older frontend <sha> used | served frontend <sha> used | no frontend commit selected; rerun that gate run to make the commit eligible'",
+  "acceptance": {
+    "1_frontend_gate_green_required": "implemented; tests test_gate_failed_frontend_is_skipped_and_older_both_green_is_picked_replay_20261130, test_gate_not_completed_or_not_success_is_skipped[7 cases], test_missing_gate_run_is_skipped, test_both_green_frontend_tip_is_picked_without_skips, test_only_newest_gate_run_for_the_commit_decides",
+    "2_backend_unchanged_and_served_fallback": "test_backend_path_never_reads_the_gate, test_served_frontend_fallback_still_applies_so_backend_moves_alone; all existing backend selection tests pass unchanged",
+    "3_no_workflow_or_deploy_change": "git diff origin/dev merge-base touches only scripts/auto_deploy_dev_pair.py, scripts/test_auto_deploy_dev_pair.py, docs/deployment/dev-release-trigger.md and this evidence file; no .github/ file, deploy script, workflow input or register change",
+    "4_skips_in_summary": "summary_lines prints commit, gate run id, status/conclusion and the frontend commit selected instead (served when that applies); test_skip_is_reported_even_when_nothing_is_dispatched covers a non-dispatch state",
+    "5_tests": "see tests_added and existing_test_changes",
+    "6_docs": "docs/deployment/dev-release-trigger.md section 'A frontend candidate also needs a green dev push integration gate': frontend rule, backend unchanged, hosted BFF identity stability check inside the gate (overlap with a deploy is skipped), rerun recovery",
+    "7_runtime_budget": "no new recurring job, writer or file read at runtime; per selection (newest_green_candidate call for the frontend) at most one extra GitHub list call GET /repos/ajoe734/execute-plans/actions/workflows/pantheon-integration-gate.yml/runs?branch=dev&per_page=100&event=push, made only when a frontend commit reaches the gate check; reconcile(apply) selects twice (inspection + pre-dispatch re-selection) as before, so at most two such reads per run (asserted frontend.gate_reads == 2); selection cadence unchanged",
+    "8_hosted_acceptance": "pending after merge: the next scheduled pair selection whose frontend tip has a non-green gate run must show the skip line in the publish cut summary and select an older or the served frontend; until then the chain is reported as merged",
+    "9_no_test_weakened": "no existing test deleted or its assertions changed; see existing_test_changes"
+  },
+  "tests_added": [
+    "test_gate_failed_frontend_is_skipped_and_older_both_green_is_picked_replay_20261130 (446f2c974 case: Branch CI green, gate 46484194606 failed, older 87b5571f both green picked; summary line content)",
+    "test_d5951851_shape_gate_failed_at_bff_identity_step_is_skipped_like_any_failure (decision addition b; reuses the 446f2c974 fixture with gate 46509484250; asserts no /jobs or /attempts read)",
+    "test_gate_not_completed_or_not_success_is_skipped (in_progress, queued, cancelled, timed_out, skipped, neutral, action_required)",
+    "test_missing_gate_run_is_skipped",
+    "test_both_green_frontend_tip_is_picked_without_skips",
+    "test_gate_rerun_latest_attempt_success_is_picked (decision addition a: first attempt failure, latest attempt success on the same run id -> picked)",
+    "test_only_newest_gate_run_for_the_commit_decides",
+    "test_backend_path_never_reads_the_gate",
+    "test_served_frontend_fallback_still_applies_so_backend_moves_alone (decision addition c: 'served frontend <sha> used')",
+    "test_skip_is_reported_even_when_nothing_is_dispatched"
+  ],
+  "existing_test_changes": [
+    "Client test double: new attributes gate (list of (run_id, sha, status, conclusion)) and gate_reads, and a response for pantheon-integration-gate.yml list reads; other responses unchanged",
+    "setup_pair(): frontend.gate = [(1, F, 'completed', 'success')] (the frontend tip F gets a green dev push gate run). This is the only change affecting existing tests; it adds a gate run to the shared frontend fixture and leaves every existing assertion unchanged. Without it 26 existing tests failed only because the frontend tip had no gate run (missing gate -> skipped)."
+  ],
+  "verification": {
+    "command": "~/code/pantheon/.venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py scripts/test_dev_green_commit_deploy_trigger.py scripts/test_loop_prod_tel_002_hosted_workflow.py scripts/test_nonprod_dev_artifact_workflow.py",
+    "result": "388 passed"
+  },
+  "not_in_scope": "Branch CI versus gate difference on 446f2c974 (timing-dependent test repaired by execute-plans #1148, recorded on the register's frontend unit test row) does not change this task, per the coordinator decision."
+}
