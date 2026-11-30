@@ -12,234 +12,126 @@
     {
       "m1": "mtg-9857b34f04dac356",
       "exit_status": 77,
-      "report": {
-        "cycles": [
-          {
-            "decision_states": [
-              "rejected"
-            ],
-            "packet_id": "ooda-persona-4abbfbdd50fe623b5cf988bb25dd21529bc688e489986af7a7c1deb715fa14b0",
-            "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc"
-          }
-        ],
-        "denied": [],
-        "failed": [],
-        "m1": "mtg-9857b34f04dac356",
-        "m1_valid": true,
-        "m2": null,
-        "passed": false,
-        "pending": true,
-        "pending_observations": [
-          "owner_submission:rt-action-2062525f1f69efb40a3dee02571203bc",
-          "independent_acceptance:rt-action-2062525f1f69efb40a3dee02571203bc",
-          "human_assignment_submission_or_request_input_resume_same_ticket",
-          "persona_cycle_submission_receipt_and_citations:rt-action-2062525f1f69efb40a3dee02571203bc",
-          "subsequent_persona_decision_using_reviewed_result:rt-action-2062525f1f69efb40a3dee02571203bc",
-          "m2_same_series_natural_review"
-        ],
-        "reader": {
-          "actor_id": "pantheon-dev-operator-a",
-          "role": "operator",
-          "tenant_id": "tenant-dev"
-        },
-        "result_use": [
-          {
-            "observed_packets": [],
-            "status": "not_yet_observed",
-            "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
-            "used_packets": []
-          }
-        ],
-        "tickets": [
-          {
-            "accepted": false,
-            "assignee_kind": "persona",
-            "owner": "persona-6507750312870d03a241",
-            "revision": 0,
-            "state": "open",
-            "submitted": false,
-            "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc"
-          }
-        ],
-        "unavailable": [],
-        "verdict": "pending",
-        "viewer_negative": {
-          "actor_id": "pantheon-dev-viewer",
-          "denied_ticket_ids": [
-            "rt-action-2062525f1f69efb40a3dee02571203bc"
-          ],
-          "role": "viewer"
+      "stderr_empty": true,
+      "report_sha256": "bb6739b4bd97b6ba7803cadafc63728d8e1c220b9233cbbb63540c3d00bad68c",
+      "tickets": [
+        {
+          "accepted": false,
+          "assignee_kind": "persona",
+          "owner": "persona-6507750312870d03a241",
+          "revision": 0,
+          "state": "open",
+          "submitted": false,
+          "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc"
         }
-      },
-      "stderr_empty": true
+      ],
+      "cycles": [
+        {
+          "decision_states": [
+            "rejected"
+          ],
+          "packet_id": "ooda-persona-4abbfbdd50fe623b5cf988bb25dd21529bc688e489986af7a7c1deb715fa14b0",
+          "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc"
+        }
+      ],
+      "result_use": [
+        {
+          "observed_packets": [],
+          "status": "not_yet_observed",
+          "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+          "used_packets": []
+        }
+      ],
+      "viewer_denied_ticket_ids": [
+        "rt-action-2062525f1f69efb40a3dee02571203bc"
+      ]
     },
     {
       "m1": "mtg-34ee6bcfe9cf8d22",
       "exit_status": 77,
-      "report": {
-        "cycles": [],
-        "denied": [],
-        "failed": [],
-        "m1": "mtg-34ee6bcfe9cf8d22",
-        "m1_valid": true,
-        "m2": null,
-        "passed": false,
-        "pending": true,
-        "pending_observations": [
-          "owner_submission:rt-action-16f4b51de06f6629684a6ab4402dbc5a",
-          "independent_acceptance:rt-action-16f4b51de06f6629684a6ab4402dbc5a",
-          "human_assignment_submission_or_request_input_resume_same_ticket",
-          "persona_cycle_submission_receipt_and_citations:rt-action-16f4b51de06f6629684a6ab4402dbc5a",
-          "subsequent_persona_decision_using_reviewed_result:rt-action-16f4b51de06f6629684a6ab4402dbc5a",
-          "m2_same_series_natural_review"
-        ],
-        "reader": {
-          "actor_id": "pantheon-dev-operator-a",
-          "role": "operator",
-          "tenant_id": "tenant-dev"
-        },
-        "result_use": [
-          {
-            "observed_packets": [],
-            "status": "not_yet_observed",
-            "ticket_id": "rt-action-16f4b51de06f6629684a6ab4402dbc5a",
-            "used_packets": []
-          }
-        ],
-        "tickets": [
-          {
-            "accepted": false,
-            "assignee_kind": "persona",
-            "owner": "persona-ee7112a829d38b9135ac",
-            "revision": 0,
-            "state": "open",
-            "submitted": false,
-            "ticket_id": "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
-          }
-        ],
-        "unavailable": [],
-        "verdict": "pending",
-        "viewer_negative": {
-          "actor_id": "pantheon-dev-viewer",
-          "denied_ticket_ids": [
-            "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
-          ],
-          "role": "viewer"
+      "stderr_empty": true,
+      "report_sha256": "7c8d88bca651f72676adc437a172a91c060d254d495dd1309d7f8de2e6837f03",
+      "tickets": [
+        {
+          "accepted": false,
+          "assignee_kind": "persona",
+          "owner": "persona-ee7112a829d38b9135ac",
+          "revision": 0,
+          "state": "open",
+          "submitted": false,
+          "ticket_id": "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
         }
-      },
-      "stderr_empty": true
+      ],
+      "cycles": [],
+      "result_use": [
+        {
+          "observed_packets": [],
+          "status": "not_yet_observed",
+          "ticket_id": "rt-action-16f4b51de06f6629684a6ab4402dbc5a",
+          "used_packets": []
+        }
+      ],
+      "viewer_denied_ticket_ids": [
+        "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+      ]
     },
     {
       "m1": "mtg-dab680d691cfab61",
       "exit_status": 77,
-      "report": {
-        "cycles": [],
-        "denied": [],
-        "failed": [],
-        "m1": "mtg-dab680d691cfab61",
-        "m1_valid": true,
-        "m2": null,
-        "passed": false,
-        "pending": true,
-        "pending_observations": [
-          "owner_submission:rt-action-978778a2e816de5292558b64c31fb79e",
-          "independent_acceptance:rt-action-978778a2e816de5292558b64c31fb79e",
-          "human_assignment_submission_or_request_input_resume_same_ticket",
-          "persona_cycle_submission_receipt_and_citations:rt-action-978778a2e816de5292558b64c31fb79e",
-          "subsequent_persona_decision_using_reviewed_result:rt-action-978778a2e816de5292558b64c31fb79e",
-          "m2_same_series_natural_review"
-        ],
-        "reader": {
-          "actor_id": "pantheon-dev-operator-a",
-          "role": "operator",
-          "tenant_id": "tenant-dev"
-        },
-        "result_use": [
-          {
-            "observed_packets": [],
-            "status": "not_yet_observed",
-            "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
-            "used_packets": []
-          }
-        ],
-        "tickets": [
-          {
-            "accepted": false,
-            "assignee_kind": "persona",
-            "owner": "persona-2448c7053e33ea48da47",
-            "revision": 0,
-            "state": "open",
-            "submitted": false,
-            "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e"
-          }
-        ],
-        "unavailable": [],
-        "verdict": "pending",
-        "viewer_negative": {
-          "actor_id": "pantheon-dev-viewer",
-          "denied_ticket_ids": [
-            "rt-action-978778a2e816de5292558b64c31fb79e"
-          ],
-          "role": "viewer"
+      "stderr_empty": true,
+      "report_sha256": "e6ea42f0940f50de1190b69ca180445585509de3fcaac78e3b028c74d23026d4",
+      "tickets": [
+        {
+          "accepted": false,
+          "assignee_kind": "persona",
+          "owner": "persona-2448c7053e33ea48da47",
+          "revision": 0,
+          "state": "open",
+          "submitted": false,
+          "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e"
         }
-      },
-      "stderr_empty": true
+      ],
+      "cycles": [],
+      "result_use": [
+        {
+          "observed_packets": [],
+          "status": "not_yet_observed",
+          "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "used_packets": []
+        }
+      ],
+      "viewer_denied_ticket_ids": [
+        "rt-action-978778a2e816de5292558b64c31fb79e"
+      ]
     },
     {
       "m1": "mtg-e585f6a827ede4d4",
       "exit_status": 77,
-      "report": {
-        "cycles": [],
-        "denied": [],
-        "failed": [],
-        "m1": "mtg-e585f6a827ede4d4",
-        "m1_valid": true,
-        "m2": null,
-        "passed": false,
-        "pending": true,
-        "pending_observations": [
-          "owner_submission:rt-action-ac71eba28b4007b1941a4c4adceab910",
-          "independent_acceptance:rt-action-ac71eba28b4007b1941a4c4adceab910",
-          "human_assignment_submission_or_request_input_resume_same_ticket",
-          "persona_cycle_submission_receipt_and_citations:rt-action-ac71eba28b4007b1941a4c4adceab910",
-          "subsequent_persona_decision_using_reviewed_result:rt-action-ac71eba28b4007b1941a4c4adceab910",
-          "m2_same_series_natural_review"
-        ],
-        "reader": {
-          "actor_id": "pantheon-dev-operator-a",
-          "role": "operator",
-          "tenant_id": "tenant-dev"
-        },
-        "result_use": [
-          {
-            "observed_packets": [],
-            "status": "not_yet_observed",
-            "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910",
-            "used_packets": []
-          }
-        ],
-        "tickets": [
-          {
-            "accepted": false,
-            "assignee_kind": "persona",
-            "owner": "persona-6507750312870d03a241",
-            "revision": 0,
-            "state": "open",
-            "submitted": false,
-            "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910"
-          }
-        ],
-        "unavailable": [],
-        "verdict": "pending",
-        "viewer_negative": {
-          "actor_id": "pantheon-dev-viewer",
-          "denied_ticket_ids": [
-            "rt-action-ac71eba28b4007b1941a4c4adceab910"
-          ],
-          "role": "viewer"
+      "stderr_empty": true,
+      "report_sha256": "7b9561a5c78c87b7c33c59a30d85549d83e9cbf20c1461cec0d5640ffb47e0ca",
+      "tickets": [
+        {
+          "accepted": false,
+          "assignee_kind": "persona",
+          "owner": "persona-6507750312870d03a241",
+          "revision": 0,
+          "state": "open",
+          "submitted": false,
+          "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910"
         }
-      },
-      "stderr_empty": true
+      ],
+      "cycles": [],
+      "result_use": [
+        {
+          "observed_packets": [],
+          "status": "not_yet_observed",
+          "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910",
+          "used_packets": []
+        }
+      ],
+      "viewer_denied_ticket_ids": [
+        "rt-action-ac71eba28b4007b1941a4c4adceab910"
+      ]
     }
   ],
   "deployed_executable": {
@@ -258,5 +150,31 @@
     "root": "46279698137",
     "profile": "operator-live"
   },
-  "pair_stable": true
+  "pair_stable": true,
+  "source_snapshot": {
+    "commit": "bbb34573178f9387fe3a6a70b6623db36cab00e1",
+    "path": "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-observation.json",
+    "sha256": "4ce42796488bd33c8d757c48965a5dfef284dbd9ff2420415d58aa9df991e4a2"
+  },
+  "summary_format": "Common report fields are factored out; each row retains ticket, cycle, result-use and viewer denial facts. Full sanitized reports remain in source_snapshot; report_sha256 uses sorted-key compact JSON.",
+  "common_report": {
+    "denied": [],
+    "failed": [],
+    "m1_valid": true,
+    "m2": null,
+    "passed": false,
+    "pending": true,
+    "reader": {
+      "actor_id": "pantheon-dev-operator-a",
+      "role": "operator",
+      "tenant_id": "tenant-dev"
+    },
+    "unavailable": [],
+    "verdict": "pending"
+  },
+  "viewer": {
+    "actor_id": "pantheon-dev-viewer",
+    "role": "viewer"
+  },
+  "pending_obligations_reference": "evidence.json:pending_obligations (same six obligations on each observed ticket)"
 }
