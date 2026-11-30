@@ -461,6 +461,31 @@ def grade(
 BarReader = Callable[[str, str, str], Sequence[Any]]
 
 
+def supersede_pending_decision(
+    store: Any, decision_id: str, *, binding_id: str, retired_at: str,
+    replacement_binding_id: str | None = None,
+) -> Mapping[str, Any] | None:
+    """Close a retired binding's pending decision without a price, queue or grade.
+
+    Retirement is the terminal event time, even when discovered later. Existing
+    settlements always win, including a fill recorded before the cutover.
+    """
+    existing = store.get_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX)
+    if existing is not None:
+        return existing
+    pending = store.get_decision_record(decision_id + PENDING_RECORD_SUFFIX)
+    if not isinstance(pending, Mapping):
+        return None
+    parse_ts(retired_at, field="retired_at")
+    return store.put_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX, {
+        **pending, "status": STATUS_EXPIRED, "fill": None,
+        "reason": "superseded_by_publication", "expired_at": retired_at,
+        "retired_at": retired_at, "retired_binding_id": binding_id,
+        "replacement_binding_id": replacement_binding_id,
+        "target_day": pending["plan"]["target_day"],
+    })
+
+
 def advance_decision(
     store: Any,
     decision_id: str,
@@ -503,6 +528,7 @@ __all__ = [
     "ExecutionPlan",
     "IntradayWindowError",
     "advance_decision",
+    "supersede_pending_decision",
     "index_slot_id",
     "PENDING_DISCOVERY_DAYS",
     "bars_per_session",
