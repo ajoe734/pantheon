@@ -101,8 +101,9 @@ def test_two_meeting_loop_real_owner_idempotent_and_series_scoped(world, tmp_pat
     assert unavailable == []
 
 
+@pytest.mark.parametrize("resume", ["direct", "start", "human"])
 def test_returned_correction_reaches_ordinary_persona_and_corrects_original_ticket(
-        world, action_system, monkeypatch):
+        world, action_system, monkeypatch, resume):
     """Real Research list/return/note/submit; real cycle and broker-record gates."""
     controller, gateway, owner, cap, _ = action_system
     persona = owner.list_json()[0]
@@ -125,8 +126,27 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
 
     monkeypatch.setattr(controller.owners, "_action_http", research_http)
     tid = original["ticket_id"]
+    preceding_packets = []
+    resumed = returned
+    if resume == "start":
+        resumed = advance(command(world, returned, "start", actor=pid))
+    elif resume == "human":
+        propose(gateway, tid, "request_input", human_actor_id="human-1",
+                missing_requirement="Supply the signed revision-specific baseline observations")
+        requested_packet = controller.consume_run(persona, "job-1", run(1))
+        assert reason in gateway["prompts"][pid]
+        request_decision, = requested_packet["persona_cycle"]["decisions"]
+        assert request_decision["status"] == "waiting_for_input", request_decision
+        waiting = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+        assert waiting["revision"] == returned["revision"] + 1
+        resumed = advance(command(world, waiting, "provide_input", actor="human-1", roles=("human",),
+            evidence_note={"title": "Signed baseline", "body": "The exact baseline drawdown is 0.12.",
+                           "source_refs": []}))
+        assert resumed["required_actor"] == pid and resumed["review_decision"] == returned["review_decision"]
+        preceding_packets.append(requested_packet)
+    cycle_number = 2 if resume == "human" else 1
     propose(gateway, tid, analysis="Corrected comparison: the revision-matched baseline still requires observation.")
-    packet = controller.consume_run(persona, "job-1", run(1))
+    packet = controller.consume_run(persona, "job-1", run(cycle_number))
     cycle = packet["persona_cycle"]
     observed = cycle["observe_bundle"]["meeting_actions"]
     assert observed["unavailable"] == []
@@ -142,19 +162,24 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
     assert prior["evidence_refs"][0]["artifact_id"] == first_ref["artifact_id"]
     assert prior["evidence_refs"][0]["checksum"] == submitted["evidence_refs"][0]["checksum"]
     assert "lacks baseline" in prior["evidence_refs"][0]["excerpt"]
-    assert row["evidence_refs"] == []  # prior work cannot become approved source support
+    if resume == "human":
+        assert row["human_input"] and row["state"] == "in_progress"
+        assert row["evidence_refs"][0]["artifact_id"] == resumed["human_input"]["evidence_refs"][0]["artifact_id"]
+        assert "0.12" in row["evidence_refs"][0]["excerpt"]
+    else:
+        assert row["evidence_refs"] == []  # prior work cannot become approved source support
     prompt = gateway["prompts"][pid]
     assert reason in prompt and "consultation-svc" in prompt and "mtg-review-next" in prompt
     case = json.loads(prompt.rsplit("\n", 1)[1])
     fact = next(i for i in case["groups"]["facts"]["items"] if i["item_id"] == f"facts:meeting_action_ticket:{tid}")
     assert fact["subject_fields"]["review_decision"] == returned["review_decision"]
     assert fact["subject_fields"]["prior_submission"] == prior
-    assert fact["evidence_refs"] == []
+    assert {r["artifact_id"] for r in fact["evidence_refs"]} == {r["artifact_id"] for r in row["evidence_refs"]}
     decision, = cycle["decisions"]
     assert decision["status"] == "submitted" and decision["delivered_by"] == pid, decision
     corrected = advance(world[1].get(f"{URL}/{tid}", headers=headers(pid, ("persona",))))
     assert corrected["ticket_id"] == tid and corrected["owner"] == pid
-    assert corrected["revision"] == returned["revision"] + 1
+    assert corrected["revision"] == resumed["revision"] + 1
     assert corrected["action_state"] == "submitted"
     assert corrected["evidence_refs"][0]["artifact_id"] != first_ref["artifact_id"]
     assert corrected["lifecycle_history"][-1]["accountable_owner"] == pid
@@ -165,16 +190,25 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
     public_packet = copy.deepcopy(packet)
     public_packet["case_file_view"] = project_packet(packet)
     public_packet["persona_cycle"].pop("case_files")
+    public_preceding = {}
+    for previous in preceding_packets:
+        public = copy.deepcopy(previous)
+        public["case_file_view"] = project_packet(previous)
+        public["persona_cycle"].pop("case_files")
+        public_preceding[public["packet_id"]] = public
 
     def verify(p):
         def fetch_owner(path):
             if path == maf.PACKET_PATH.format(packet["packet_id"]):
                 return p
+            for previous_id, previous in public_preceding.items():
+                if path == maf.PACKET_PATH.format(previous_id):
+                    return previous
             return advance(world[1].get(path.replace("/api/v1/research/", "/api/research/", 1), headers=headers()))
 
         scope = (TENANT, "MT-1", "pool:" + pid)
         fails, unavailable = [], []
-        _, _, packets, receipts = maf._cycles(fetch_owner, [packet["packet_id"]], [corrected],
+        _, _, packets, receipts = maf._cycles(fetch_owner, [packet["packet_id"], *public_preceding], [corrected],
                                               scope, fails, unavailable)
         result = maf.check_return_feedback(packets, receipts, [corrected], scope, fails, unavailable)
         return result, fails, unavailable
@@ -183,20 +217,35 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
     assert not fails and not unavailable, (fails, unavailable)
     assert result[0]["status"] == "resubmitted"
     assert result[0]["returns"][0]["resubmitted_packets"] == [packet["packet_id"]]
+    if resume == "human":
+        assert set(result[0]["returns"][0]["seen_packets"]) == {packet["packet_id"], *public_preceding}
+        # Earlier request cycle may provide the correction proof independently
+        # of the final cycle's receipt. The final row still binds _cycles.
+        receipt_only = copy.deepcopy(public_packet)
+        final_row = receipt_only["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]
+        final_row.pop("review_decision")
+        final_row.pop("prior_submission")
+        # No correction claim in this receipt packet: the preceding request
+        # packet supplies that proof, while its real resumed revision binds
+        # the final same-ticket command through the actual owner transitions.
+        split, split_fails, split_unavailable = verify(receipt_only)
+        assert not split_fails and not split_unavailable, (split_fails, split_unavailable)
+        assert split[0]["status"] == "resubmitted"
     stale_packet = copy.deepcopy(public_packet)
     stale_packet["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["review_decision"]["reason"] = "stale"
     assert any(f.startswith("return_feedback_unbound:") for f in verify(stale_packet)[1])
     before = list(calls)
-    assert controller.consume_run(persona, "job-1", run(1)) == packet
-    assert calls == before and gateway["turns"] == 1
+    assert controller.consume_run(persona, "job-1", run(cycle_number)) == packet
+    assert calls == before and gateway["turns"] == cycle_number
 
     # A corrected submission does not inherit the old return as a new correction.
     gateway["answer"] = {"proposals": [{"kind": "no_action", "reason": "Await independent review",
         "case_file_item_ids": [f"facts:meeting_action_result:{tid}"], "evidence_refs": []}]}
-    next_packet = controller.consume_run(persona, "job-1", run(2))
+    next_packet = controller.consume_run(persona, "job-1", run(cycle_number + 1))
     next_observe = next_packet["persona_cycle"]["observe_bundle"]["meeting_actions"]
     result, = next_observe["verified_results"]
     assert next_observe["runnable"] == [] and result["state"] == "submitted" and not result["accepted"]
     assert "review_decision" not in result and "prior_submission" not in result
     assert reason not in gateway["prompts"][pid]
-    assert len([c for c in calls if c[0] == "POST"]) == len([c for c in calls if c[0] == "PATCH"]) == 1
+    assert len([c for c in calls if c[0] == "POST"]) == 1
+    assert len([c for c in calls if c[0] == "PATCH"]) == cycle_number

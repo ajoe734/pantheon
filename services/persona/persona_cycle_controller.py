@@ -83,7 +83,7 @@ def _action_case_file(case, observe):
                     excerpt += f" — {ev_text}"
             else:
                 excerpt = row["deliverable"] + (f" — {ev_text}" if ev_text else "")
-                if row["state"] == "returned":
+                if row.get("prior_submission"):
                     excerpt = "[returned; prior work requires correction] " + excerpt
             items.append({"item_id": f"facts:{kind}:{row['ticket_id']}", "group": "facts",
                 "kind": kind, "source_owner": "research-svc", "source_id": row["ticket_id"],
@@ -152,7 +152,7 @@ def build_case_file_prompt(persona: Mapping[str, Any], observe: Mapping[str, Any
         "For returned meeting actions, review_decision describes the correction to the same ticket. "
         "prior_submission is returned work to correct, never an accepted result or approved source. "
         "Use only the ticket's evidence_refs as supplied source support.\n"
-        if any(r.get("state") == "returned" for r in (observe.get("meeting_actions") or {}).get("runnable", []))
+        if any(r.get("prior_submission") for r in (observe.get("meeting_actions") or {}).get("runnable", []))
         else "")
     return (build_brokered_cycle_prompt(persona, observe)
             + "\nCaseFile (retrieved for this cycle's pool shortfall, strategy families and underlyings; "
@@ -1374,7 +1374,9 @@ class CycleOwners:
                            "evidence_refs": evidence, "human_input": bool(raw.get("human_input"))}
                     if state == "accepted" and isinstance(raw.get("review_decision"), Mapping):
                         row["review_decision"] = dict(raw["review_decision"])
-                    if state == "returned":
+                    if state == "returned" or (state == "in_progress"
+                            and isinstance(raw.get("review_decision"), Mapping)
+                            and raw["review_decision"].get("decision") == "return"):
                         try:
                             row.update(self._returned_action_context(persona, raw, action, source_cases))
                         except Exception as exc:
@@ -1440,8 +1442,15 @@ class CycleOwners:
             if review["reviewed_by"] == raw["owner"]:
                 raise ValueError("return_feedback_self_review")
             revision = review.get("submission_revision")
+            # The scoped list carries the current review and submission refs,
+            # not history. Research preserves both across start/request_input/
+            # provide_input, which can advance the revision repeatedly. A new
+            # submit leaves the runnable states; a later review replaces this
+            # metadata. Do not mistake the resumed revision for the reviewed one.
             if (type(revision) is not int or revision < 1 or type(raw.get("revision")) is not int
-                    or revision != raw["revision"] - 1):
+                    or revision >= raw["revision"]
+                    or (raw["action_state"] == "returned" and revision != raw["revision"] - 1)
+                    or (raw["action_state"] == "in_progress" and revision >= raw["revision"] - 1)):
                 raise ValueError("return_feedback_stale")
             context["review_decision"] = {k: review[k] for k in (
                 "decision", "reason", "review_source", "reviewed_by", "reviewed_at", "submission_revision")}
