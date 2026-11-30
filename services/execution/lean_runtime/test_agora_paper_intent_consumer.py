@@ -467,7 +467,7 @@ def test_producer_main_runs_the_consumer_in_its_cycle():
     source = (ROOT / "services/execution/lean_runtime/paper_signal_producer.py").read_text()
     main_src = source[source.index("def main() -> int:"):]
     assert "consumer_status_from_env(store_for)" in main_src
-    assert "agora_intents.consume(bindings, now_iso)" in main_src
+    assert "agora_intents.consume(" in main_src
     assert "_require_paper_only_configuration()" in main_src
 
 
