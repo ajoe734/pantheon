@@ -1,9 +1,10 @@
 """List/detail and release probe checks against verbatim hosted source and BFF bodies."""
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import runpy
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -90,7 +91,8 @@ PROBE = runpy.run_path(str(Path(__file__).resolve().parents[4] / 'acceptance/pro
 def probe_fetch(rows, *, detail=None, next_token=None):
     def fetch(path):
         if '?' in path and path.split('?')[0] == PROBE['BASE']:
-            return {'data': {'items': rows}, 'page_info': {'next_page_token': next_token}}
+            status = parse_qs(urlsplit(path).query)['status'][0]
+            return {'data': {'items': [r for r in rows if r.get('status') == status]}, 'page_info': {'next_page_token': next_token}}
         return {'data': detail or rows[0]}
     return fetch
 
@@ -113,16 +115,18 @@ def test_release_probe_bounded_pagination_and_auth_errors(capsys, monkeypatch):
         PROBE['check'](probe_fetch([], next_token='again'))
     for key in PROBE['REQUIRED']:
         monkeypatch.setenv(key, 'not-to-be-logged')
-    PROBE['main'].__globals__['request'] = lambda req: (_ for _ in ()).throw(RuntimeError('http_401'))
+    monkeypatch.setitem(PROBE['main'].__globals__, 'request', lambda req: (_ for _ in ()).throw(RuntimeError('http_401')))
     assert PROBE['main']() == 1
     assert 'not-to-be-logged' not in capsys.readouterr().out
 
 
-def test_release_probe_fails_when_page_bound_is_exceeded():
+@pytest.mark.parametrize('overflow_status', ['completed', 'completed_with_variance'])
+def test_release_probe_fails_when_page_bound_is_exceeded(overflow_status):
     calls = []
     def fetch(path):
         calls.append(path)
-        return {'data': {'items': []}, 'page_info': {'next_page_token': str(len(calls))}}
+        status = parse_qs(urlsplit(path).query)['status'][0]
+        return {'data': {'items': []}, 'page_info': {'next_page_token': str(len(calls)) if status == overflow_status else None}}
     with pytest.raises(ValueError, match='list page bound exceeded'):
         PROBE['check'](fetch)
-    assert len(calls) == 20
+    assert len(calls) == (20 if overflow_status == 'completed' else 21)
