@@ -11,19 +11,34 @@
       "OPENCLAW_TOOL_ARGS_INVALID_JSON"
     ],
     "history": "Existing #8121 priority_reason per-code history; scheduling flag reused, separate run counter. BEGIN IMMEDIATE selection; same prompt/schema, reuse_answers=False. Historical adapter anyOf refusal remains a fixed defect, not this class.",
-    "limits": "After fresh work and existing fixed-defect retries; daily 400 shared paid calls; 3/day and 6/total per source version; existing reservation rechecks limits atomically.",
+    "limits": "After fresh work and existing fixed-defect retries; daily 400 shared paid calls; existing 3/day and 6/total limits per source summed across versions; one answer-shape selection per source version. Reservation rechecks limits atomically.",
     "outcome_audit": "Prefix existing paid-outcome event detail with model_answer_shape_retry:<job_id>: ; outcome, usage and 500-character detail cap preserved. No extra event/table."
   },
   "validation": {
-    "focused": "15 passed (answer_shape or http_validation), final full suite pending",
+    "focused": "15 passed (answer_shape or http_validation); includes event annotation assertions",
     "full_command": "timeout 300s /tmp/l2-answer-shape-venv/bin/python -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py",
     "earlier_runs": [
       "60s full-suite batch timed out (exit 124), not passed.",
-      "Next full batch: 366 passed, 1 skipped, 1 failure: controller fixture expected live schema row to remain closed. Updated to assert one named retry and done; final rerun pending."
+      "Next full batch: 366 passed, 1 skipped, 1 failure: controller fixture expected live schema row to remain closed. Updated to assert one named retry and done; final rerun passed."
     ],
     "register_awk_command": "awk -F '|' '/^\\|/ && NF != 5 {print NR, NF}' docs/operations/problem-register.md",
     "register_awk_output": "144 7\n331 6\n332 6\n809 6",
-    "register_disposition": "Exactly the requested residual clause replaced; discovery row NF=5. Four pre-existing rows have NF !=5, identical on origin/dev and this head; not changed because acceptance restricts edits to the one clause. NF counts include the empty leading/trailing Markdown fields."
+    "register_disposition": "Exactly the requested residual clause replaced; discovery row NF=5. Four pre-existing rows have NF !=5, identical on origin/dev and this head; not changed because acceptance restricts edits to the one clause. NF counts include the empty leading/trailing Markdown fields.",
+    "full_result": {
+      "exit_code": 0,
+      "passed": 369,
+      "skipped": 1,
+      "seconds": 99.14,
+      "log_sha256": "c52a23206bcde9d34773cc432bfa541620875eb6838ec78e8613d973bc8d375b"
+    },
+    "semantic_client_regression": {
+      "command": "timeout 60s /tmp/l2-answer-shape-venv/bin/python -m pytest -q services/source_ingestion/tests/test_semantic_extraction.py",
+      "exit_code": 0,
+      "passed": 40,
+      "seconds": 4.54
+    },
+    "rebase": "git fetch --no-tags origin dev; git rebase origin/dev: up to date on d1a21275ae3acb8ab38feac63a91d67623f09136",
+    "whitespace": "git diff --check: exit 0"
   },
   "hosted_baseline": {
     "captured_at": "2026-11-30T23:46:55.509348+00:00",
@@ -121,6 +136,10 @@
       "measured_20261130_schema_mismatch": 15,
       "measured_20261130_invalid_json": 1,
       "measured_20261130_failure_events_with_usage": 0
+    },
+    "record_budget_status": {
+      "record_limits_allow": 36,
+      "total_exhausted": 2
     }
   },
   "token_usage": {
@@ -138,11 +157,6 @@
     "expected_extra_calls_per_day": 16,
     "share_of_daily_cap": 0.04,
     "hard_shared_daily_cap": 400,
-    "per_source_version_limits": {
-      "per_day": 3,
-      "total": 6,
-      "answer_shape_retry_selections": 1
-    },
     "history_bytes": {
       "new_carrier_logical_utf8_bytes": 103,
       "additional_key_when_carrier_exists_bytes": 45,
@@ -151,7 +165,12 @@
     },
     "growth_per_day": "At 16 new retries/day: at most about 1648 logical history bytes/day (103/row); worst shared-cap bound about 41200 bytes/day. Each retry adds one existing bounded-detail outcome event, not an extra audit event; detail prefix does not increase the 500-character field cap.",
     "cleanup": "History remains in the existing compact outbox idempotency row indefinitely, one key/row for this class. Existing payload retention is 7 days and inbox rows are removed with payload pruning; existing record_attempts retention is 30 days. Existing paid outcome events have no retention/total count cap.",
-    "storage_manifest": "Existing writers are registered in docs/operations/storage-manifest.json (source_ingestion distillation queue and l2_extraction_ledger.sqlite); no new writer. Unbounded compact-row/event retention remains with existing RC3 WP3.1/WP3.3 owners."
+    "storage_manifest": "Existing writers are registered in docs/operations/storage-manifest.json (source_ingestion distillation queue and l2_extraction_ledger.sqlite); no new writer. Unbounded compact-row/event retention remains with existing RC3 WP3.1/WP3.3 owners.",
+    "per_source_limits": {
+      "per_day": 3,
+      "total": 6
+    },
+    "retry_selections_per_source_version": 1
   },
   "hosted_acceptance": {
     "status": "pending_source_review_merge_deploy_and_first_24h",
