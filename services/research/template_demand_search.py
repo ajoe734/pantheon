@@ -56,9 +56,9 @@ CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
 MAX_EVALUATION_SYMBOL_DAYS = 5200
 _UNSET = object()
-# Provisional bound: >2x the owner's candidate-on-hosted-data cold read
-# (42.583 s, 2026-11-29). Deployed cold p95 is still an acceptance obligation;
-# this is not a measured p95. Never extend this deadline per template.
+# Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
+# hosted combined cold read took 64.399 s; allow 25.601 s margin (39.8%). No
+# deployed p95 is available. Timeouts fail closed; never extend per template.
 SURVIVORSHIP_READ_TIMEOUT_SECONDS = 90.0
 SURVIVORSHIP_REFUSAL_MAX_CHARS = 2048
 # At most one outstanding evidence read per process, including after timeout.

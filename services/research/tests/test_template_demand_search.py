@@ -24,6 +24,7 @@ from services.research.template_demand_search import (
     TemplateDemandSearch, compile_template, inputs_available, usable_symbols, market_from_dataset,
 )
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
+from services.source_ingestion.tests.test_survivorship_attestation import window_store
 
 FIXTURE = Path(__file__).with_name('fixtures') / 'template_demand_tw_bars.json'
 BODY = dict(persona_id='persona-template', mandate='TW equity', missing_datasets=[], tried_families=[],
@@ -195,6 +196,36 @@ def test_attested_owner_read_is_shared_by_multiple_template_gate_attempts(tmp_pa
     assert all(gate is gates[0] for gate in gates)
     assert gates[0]['includes_delisted'] is gates[0]['includes_suspended'] is True
     assert result['survivorship']['evidence_digest'] == 'evidence-one'
+
+
+def test_second_demand_reuses_source_memo_with_one_owner_call_per_search(tmp_path, window_store, monkeypatch):
+    import pyarrow.parquet as pq
+    import services.research.template_demand_search as module
+    search, store, first, context = setup_search(tmp_path)
+    days = ['2026-10-12', '2026-10-13', '2026-10-14']
+    dataset = governed_view()
+    dataset.pop('candidate_pool_market', None)
+    dataset['records'] = [{**dataset['records'][0], 'date': day,
+                           'available_time': day + 'T08:00:00Z'} for day in days]
+    context['dataset'] = dataset
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(window_store))
+    owner, calls = module.attest_daily_bars_window, []
+    def read(root, sessions):
+        calls.append((root, list(sessions)))
+        return owner(root, sessions)
+    monkeypatch.setattr(module, 'attest_daily_bars_window', read)
+    cold = search.run(first)['discovery']['template_search']
+    def refuse_parquet(*args, **kwargs):
+        raise AssertionError('second demand must use the source evidence memo')
+    monkeypatch.setattr(pq, 'ParquetFile', refuse_parquet)
+    monkeypatch.setattr(pq, 'read_table', refuse_parquet)
+    second = store.open('tenant-a', {**BODY, 'persona_id': 'persona-second'})
+    warm = search.run(second)['discovery']['template_search']
+    assert calls == [(window_store, days), (window_store, days)]
+    for receipt in (cold, warm):
+        assert receipt['survivorship']['includes_delisted'] is True
+        assert receipt['survivorship']['includes_suspended'] is True
+    assert cold['survivorship']['evidence_digest'] == warm['survivorship']['evidence_digest']
 
 
 def test_owner_exception_and_missing_digest_preserve_fail_closed_diagnostics(monkeypatch):
