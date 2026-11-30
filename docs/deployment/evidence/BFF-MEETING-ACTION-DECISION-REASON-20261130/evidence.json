@@ -1,0 +1,43 @@
+{
+  "task_id": "BFF-MEETING-ACTION-DECISION-REASON-20261130",
+  "title": "Preserve the authorized meeting-action decision reason in its existing case-file projection",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "register_work_package": "RC6 WP6.3 (Pantheon #8132), linked to RC2 WP2.3 and PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+  "incident_context": {
+    "symptom": "Tenant-dev daily packet ooda-persona-dfc47af9d05548f74c45aaa59605a5b9233c69a520cc1822773fa9814e51502e (persona-6507750312870d03a241): both declined meeting_action decisions (rt-action-2062525f1f69efb40a3dee02571203bc, rt-action-ac71eba28b4007b1941a4c4adceab910) carried distinct persisted reasons, but GET /bff/ooda/packets/{id} case_file_view.decisions omitted them.",
+    "root_cause": "PersonaCycleController._execute_meeting_action persists {status: declined, reason: proposal.reason, ticket_id} on the decision, redact_ooda_packet keeps it, and project_packet (services/control-plane/bff/agora/committee/owner.py) built each projected decision from a fixed key list that did not include reason."
+  },
+  "owned_layer": "BFF OODA packet case_file_view projection (project_packet) and its route-level tests",
+  "not_changed": [
+    "GET /bff/ooda/packets/{id} route, redact_ooda_packet, tenant scoping and private-memory withholding",
+    "Persona cycle producer, ticket owners and persisted/historical packets",
+    "Frontend decision row / drawer (separate FE task; paired acceptance requires both)",
+    "Projection of non-meeting_action decisions (no reason key added; none_applicable_reason unchanged)"
+  ],
+  "changes": [
+    "services/control-plane/bff/agora/committee/owner.py: _decision_reason() adds optional 'reason' to each projected meeting_action decision, taken verbatim from that same record; non-string, blank, or over the existing CycleProposal.reason limit (4000 chars) projects reason=null; no truncation, no derivation from other records",
+    "services/control-plane/bff/tests/test_case_file_views.py: test_declined_meeting_action_decisions_publish_their_own_recorded_reason exercises the real route with the two original W48 ticket ids as two separately cited declined actions with distinct reasons (one >500 chars, verbatim), a no_action decision with none_applicable_reason, legacy missing / non-text / blank / oversize reasons, a same-status same-citation decision keeping its own reason and order, another persona's view (private items still withheld), and the tenant boundary (404 cross-tenant; case_file_invalid fail-closed)"
+  ],
+  "contract": {
+    "location": "data.case_file_view.decisions[i].reason",
+    "present_when": "decision.kind == 'meeting_action'",
+    "value": "the record's own nonempty string reason (<=4000 chars) or null"
+  },
+  "verification": {
+    "commands": [
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_case_file_views.py -k declined_meeting_action",
+      ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py services/consultation/tests/test_persona_meeting_action_loop.py services/control-plane/bff/tests/test_agora_meetings.py services/control-plane/bff/tests/test_case_file_views.py services/control-plane/bff/tests/test_meetings_views.py"
+    ],
+    "results": [
+      "1 passed, 13 deselected",
+      "169 passed, 6 skipped (test_persona_meeting_action_loop DB cases require RESEARCH_MEETING_TEST_DSN)"
+    ]
+  },
+  "residuals": [
+    "Hosted verification of both original W48 reasons on the exact FE/BFF belongs to the hosted observation owner; not claimed here.",
+    "The FE decision row must render the new optional reason (separate FE task).",
+    "The private local browser receipt was not read or copied; the test uses the two original ticket ids with synthetic reason text."
+  ],
+  "independent_review": "pending (Codex2)"
+}
