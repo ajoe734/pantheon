@@ -327,6 +327,26 @@ inventory of enabled source timers. An omitted source is then not offered with
 inventory describes installed timers and must not be used to enable any timer.
 DGBAS remains disabled for its recorded 403; this change does not enable YouTube.
 
+`docker-compose.yml` passes `COLLECTOR_SCHEDULED_SOURCE_IDS` from the host
+environment or `/opt/pantheon-collector/.env` through to `collector-worker`
+only (the service every systemd unit runs); it has no default. Unset stays unset
+in the container (`timer_enabled: null`, no source disabled). A blank or
+whitespace/comma-only value (e.g. `COLLECTOR_SCHEDULED_SOURCE_IDS=`) is passed
+through verbatim but is not an authoritative inventory: the worker treats it
+exactly like unset (`timer_enabled: null`), never as an empty inventory that
+marks every source `no_timer`. A non-empty list is authoritative; ids are
+trimmed and empty entries ignored. Setting it does not create, enable or
+disable a timer. Read-only verification of the rendered
+value (prints only that one variable, no secrets, no containers started):
+
+```bash
+cd /opt/pantheon-collector
+sudo docker compose config --format json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["collector-worker"]["environment"].get("COLLECTOR_SCHEDULED_SOURCE_IDS"))'
+```
+
+`None` or a blank string means no inventory (legacy `timer_enabled: null`).
+
 Hosted readback exposes `collector_offering`. An explicit `offered: false`
 prevents enqueue/claim and controller selection, without creating a failed run
 or DLQ entry. Polling a later `offered: true` automatically restores selection.
