@@ -1,9 +1,27 @@
 {
-  "delivery_state": "implementation",
+  "changed_existing_assertions": [
+    {
+      "change": "Replace old earlier_target_settlement_pending degraded assertion with empty degraded set and one explicit settlement_waits entry; require wait to clear after expiry. All other existing assertions and all intraday settlement tests remain unchanged.",
+      "test": "test_r2_missing_open_waits_without_overtaking_then_expires_or_uses_timely_official_row"
+    }
+  ],
+  "delivery_state": "ready_for_review",
   "hosted_acceptance": {
+    "read_only_steps": [
+      "Verify next Root manifest includes this PR merge and paper-signal-producer stack health at exact version.",
+      "Read /data/health/paper-signal-producer-health.json: status ok; retired_binding_issues and settlement_waits present (possibly empty if issues have cleared).",
+      "Read runtime-manager discovery to confirm the three trading-persona bindings retired on 2026-12-01 are returned within the 45-day horizon.",
+      "Read the four pending sent markers and canonical telemetry events to confirm repair accepted without touching settlement bytes."
+    ],
     "requires": "Next Root carrying this change, followed by read-only worker health and December 1 retired-binding discovery evidence.",
     "status": "pending"
   },
+  "implementation": [
+    "Partition binding failures by current discovered binding status. Only non-retired failures and startup_gap degrade a successful tick; tick exceptions remain degraded. Recently retired issues remain visible separately.",
+    "Reset settlement_waits each tick; record the blocked earlier decision with binding_id, decision_id, target_open and reason; continue to hold later releases. Settlement exceptions remain failure reasons.",
+    "Compare each diagnostic collection with the previous successful health snapshot: WARNING for changed degraded/retired sets, INFO for changed waits, including recovery; remove duplicate per-tick binding warnings.",
+    "For an unsent park with an existing superseded_by_publication settlement, correct created_at only if its string sorts after retired_at but its parsed instant is before or equal and its UTC representation passes that upper bound. Preserve all other fields, IDs, the frozen park payload, immutable settlement, existing expiry marker, and normal sent-marker deduplication. No new lifecycle event is invented."
+  ],
   "incident_source": {
     "backend": "9a6ad75a5",
     "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/paper-producer-root33-unhealthy-20261130/superseded_by_root33.json",
@@ -481,9 +499,86 @@
       }
     }
   ],
+  "residual_findings": [
+    {
+      "disposition": "Coordinator should attach to the telemetry admission owning class; telemetry source is outside this task scope.",
+      "finding": "The general telemetry E-4 timestamp comparator remains lexical; this producer repair only handles the provably refused superseded park case. Other timezone-bearing callers could hit the same class."
+    },
+    {
+      "disposition": "Known persona-loop residual (77b586b6), preserved intentionally; no settlement rewritten, no replay or order fabricated.",
+      "finding": "The four Root 33 superseded settlement records remain terminal and #8124 cannot settle/release them."
+    },
+    {
+      "disposition": "Coordinator should reconcile its live register with this task/PR; do not broaden this worker commit to register-owned files.",
+      "finding": "The worktree problem-register WP1.3 producer row still says no task yet; task-scoped dispatch explicitly assigns this incident to that row and PR #8130."
+    }
+  ],
   "reviewer": "Claude",
+  "root_cause": {
+    "health": "Runner treated all binding-scoped diagnostics, including retired lifecycle failures and shared-runtime settlement waits, as container failures.",
+    "refused_pending": "services/telemetry/ingest_svc.py TelemetryIngestService._validate_evidence_contract E-4 compares created_at and retired_at as strings. All four recorded +08:00 created_at values sort after the UTC retired_at although the parsed instant precedes retirement. Expiry was emitted at the UTC retired_at and passed. No NaN, event-ID conflict or tick exception is needed to reproduce the rejection.",
+    "timestamp_cases": [
+      {
+        "created_at": "2026-11-16T15:05:57+08:00",
+        "decision_id": "dec-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
+        "retired_at": "2026-11-16T07:14:58Z"
+      },
+      {
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
+        "retired_at": "2026-11-18T06:59:58Z"
+      },
+      {
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
+        "retired_at": "2026-11-18T07:00:00Z"
+      },
+      {
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
+        "retired_at": "2026-11-18T07:00:02Z"
+      }
+    ]
+  },
+  "runtime_budget": {
+    "cadence": "Existing 60-second producer tick: 1,440 health replacements/day. Existing Redis marker and telemetry writers only.",
+    "cleanup": "Health fields replaced each successful tick; expired/undiscovered bindings pruned; waits reset each tick. Existing Redis put_decision_record SET NX/30-day TTL remains; no TTL refresh. Telemetry uses its existing retention; no new files, table, queue or cache.",
+    "growth_per_day": "0 net health-file history growth/day; current snapshot changes with discovered fleet. Repair of the four incident parks adds at most four existing sent markers (<100 B each) and four genuine pre-existing park events (~3.9 KB each), once; after successful markers, retries do not emit or write again.",
+    "hosted_scale": "114 discovered bindings during Root 33. Retired diagnostics <= one entry per discovered retired paper binding whose retirement is within PENDING_DISCOVERY_DAYS=45. Waits <= one blocked decision per shared successor queue (therefore <= waiting decisions and <= discovered bindings).",
+    "logging": "New diagnostic lines only when each collection changes, maximum three lines per tick (4,320/day if all three change on every tick); unchanged ticks add zero diagnostic lines. Existing discovery/startup logging is unchanged.",
+    "new_jobs_or_persistent_writers": 0,
+    "projected_size_at_hosted_scale": {
+      "method": "Conservative independent 114-entry snapshots using 35-character binding IDs, 64-character decision IDs, and the actual refused-park reason. Actual cardinality is lower: four incident retired issues and at most one wait per shared successor queue. Failure reason strings inherit existing exception sizes, so this is a projection, not a fixed byte cap.",
+      "retired_diagnostics_114_bytes": 13480,
+      "waiting_diagnostics_114_bytes": 26128
+    },
+    "size_and_cap": "Single health snapshot, O(discovered bindings + blocked shared queues), replacing the existing file rather than appending. No accumulated health history. New diagnostic records contain only IDs, target_open and reason. No independent fixed byte or fleet-size cap is introduced; existing fleet cardinality bounds apply.",
+    "storage_manifest": "Already registered in docs/operations/storage-manifest.json: /data/health/paper-signal-producer-health.json and TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127 lifecycle marker/event writers. No writer/key type or retention added."
+  },
   "task_id": "PAPER-PRODUCER-HEALTH-RETIRED-AND-WAITING-NOT-DEGRADED-20261130",
   "verification": {
-    "status": "pending"
+    "environment": "System python3 lacks pytest (exit 1); use supervisor-provided PANTHEON_DEPENDENCY_PYTHON.",
+    "final_suite": {
+      "command": "timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+      "exit_code": 0,
+      "output_sha256": "4105676e6ae27ddd08c6509a2a60931e4748481f797697febc8e7d03d5050d4b",
+      "result": "175 passed, 3 warnings, 15 subtests passed in 17.37s",
+      "warnings": "Existing Starlette/httpx and jsonschema.RefResolver deprecation warnings."
+    },
+    "first_suite": {
+      "command": "timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+      "exit_code": 0,
+      "result": "174 passed, 3 warnings, 15 subtests passed in 28.53s"
+    },
+    "focused_regressions": [
+      "test_root33_retired_refused_lifecycle_is_diagnostic_and_logs_only_changes",
+      "test_shared_runtime_wait_health_and_info_log_clear_after_settlement",
+      "test_shared_settlement_exception_is_still_failure_and_startup_gap_degrades",
+      "test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_utc_instant",
+      "test_runner_healthcheck_preserves_tick_startup_and_active_failure_gates"
+    ],
+    "recorded_payload_proof": "Four original park_event objects are preserved verbatim in recorded_root33_cases (source SHA-256 above). Regression tests exercise actual telemetry JSON schema and _validate_evidence_contract with matching binding identities, recorded retirement, and a reconstructed pre-decision effective_at; no hosted POST performed.",
+    "status": "passed",
+    "unchanged_worker_health": true
   }
 }

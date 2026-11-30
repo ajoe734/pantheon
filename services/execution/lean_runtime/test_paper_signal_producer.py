@@ -5987,3 +5987,36 @@ def test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_ut
         assert {**corrected, "created_at": event["created_at"]} == event == original_event
         assert store.get_decision_record(did + "#intraday-settlement") == original_settlement
         assert store.get_decision_record(did + "#lifecycle-sent:pending_settlement") == {"event_id": event["event_id"]}
+
+
+def test_runner_healthcheck_preserves_tick_startup_and_active_failure_gates(tmp_path):
+    from datetime import timedelta
+    for mode in ("retired", "active", "startup_gap", "tick_failure"):
+        retired_at = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        binding = {"binding_id": "rb-health", "status": "retired" if mode == "retired" else "active",
+                   "deployment_mode": "paper", "retired_at": retired_at}
+        producer = MagicMock()
+        producer.tick.return_value = {binding["binding_id"]: 0}
+        producer.degraded_bindings = ({binding["binding_id"]: "decision_lifecycle_unavailable: refused"}
+                                      if mode in ("retired", "active") else {})
+        producer.settlement_waits = []
+        if mode == "tick_failure":
+            producer.tick.side_effect = OSError("discovery pass failed")
+        health = tmp_path / (mode + ".json")
+        with patch.dict(os.environ, {"SIGNAL_STORE_URL": "redis://unused", "PANTHEON_RUNTIME_MANAGER_URL": "http://unused",
+                "PAPER_PRODUCER_MAX_TICKS": "1", "PAPER_PRODUCER_HEALTH_FILE": str(health)}, clear=False), \
+             patch.object(_psp, "_require_paper_only_configuration"), \
+             patch.object(_psp, "_runner_strategy"), patch.object(_psp, "_redis_store_factory"), \
+             patch.object(_psp, "expression_startup_report", return_value=("test", "missing capital reader" if mode == "startup_gap" else None)), \
+             patch.object(_psp, "PaperSignalProducer", return_value=producer), \
+             patch.object(_psp, "fetch_eligible_paper_bindings", return_value=[binding]), \
+             patch("services.execution.lean_runtime.agora_paper_intent_consumer.consumer_status_from_env",
+                   return_value=(None, {"state": "not_configured"})):
+            assert main() == 0
+            assert healthcheck() == (0 if mode == "retired" else 1)
+        result = json.loads(health.read_text())
+        assert result["status"] == ("ok" if mode == "retired" else "degraded")
+        if mode == "retired":
+            assert result["retired_binding_issues"] == producer.degraded_bindings
+        elif mode == "tick_failure":
+            assert result["last_failure_reason"] == "discovery pass failed"
