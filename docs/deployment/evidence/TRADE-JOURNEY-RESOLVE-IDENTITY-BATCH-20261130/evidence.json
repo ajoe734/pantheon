@@ -4,9 +4,9 @@
   "owner": "Codex2",
   "reviewer": "Claude",
   "register_class": "RC3 / WP3.4; trade-journey coordinator fb22ff9f",
-  "base_commit": "2a4f0788613f0aecc45bc6ff1d2451cb7faf5fe6",
+  "base_commit": "9a6ad75a501e461fa244a91214dddc2b982bb805",
   "delivery": {
-    "source": "PR #8119 open; source-owned integration CI return repaired after Human/Ops extended the artifact contract and reopened the task. The recording store gains only resolve_identities returning explicit None bindings. Fresh exact-head Claude review, required CI and supervisor integration remain outstanding; prior approval does not cover this repair.",
+    "source": "PR #8119 refreshed with current dev including Collector fixture determinism fix #8125. Fresh six-suite validation passed 291 tests. Fresh exact-head Claude review, required CI and supervisor integration remain outstanding; prior approval does not cover the refreshed head.",
     "hosted": "pending coordinator deployment and read-only check; no hosted acceptance claim"
   },
   "implementation": {
@@ -118,10 +118,16 @@
       "reproduction_command": "PYTHONPATH=deploy/collector:. /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent",
       "exit_status": 1,
       "result": "1 failed, 85 deselected in 0.49s; ids2 is empty. Shard 9 CI: 70 test files passed, this one failed.",
-      "disposition": "Human/Ops recorded the CI job 141962376674 instance against the existing RC1 market-data CI class on COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113 in the 2026-11-30 artifact-contract/reopen instruction. That owner carries the deterministic fixture-clock repair. No collector edits or CI bypass in this task."
+      "disposition": "Resolved by COLLECTOR-CI-FIXTURE-DETERMINISM-20261130, merged as PR #8125 at 9a6ad75a501e461fa244a91214dddc2b982bb805 and included by the base refresh. The previously failing test passes unchanged by this task (1 passed, 85 deselected). No Collector edits or CI bypass in this task."
+    },
+    {
+      "scope": "Outside product identity batching; worker pytest temporary-directory lifetime",
+      "finding": "The first refreshed validation terminated with 278 passed and 13 setup errors because the inherited worker TMPDIR pytest base directory disappeared during execution. FileNotFoundError named /tmp/pantheon-worker-temp/2230356-codex-20261130T174317Z-eca00e71/pytest-of-chloe_ong_dev_cctech_support_com/pytest-0. The deleting actor is unknown.",
+      "exit_status": 1,
+      "disposition": "Reran all six suites with TMPDIR=/tmp and a unique explicit --basetemp; all 291 tests passed. Reported to coordinator for development-tooling register classification; no repository harness or runtime edits in this scope."
     }
   ],
-  "handoff": "The admitted three-line canonical paper integration test-double repair is applied with unchanged assertions. Current dev 2a4f0788613f0aecc45bc6ff1d2451cb7faf5fe6 is merged without rewriting prior PR commits. Request fresh exact-head Claude review of PR #8119 and this updated evidence; do not reuse prior approval or mark done. The collector month-boundary residual is assigned to the existing RC1 market-data CI class. Hosted track remains external_wait with coordinator fb22ff9f.",
+  "handoff": "Current dev 9a6ad75a501e461fa244a91214dddc2b982bb805 is merged without rewriting prior PR commits, and the Collector CI fixture residual is resolved by #8125. All 291 focused tests pass with isolated PostgreSQL and a unique pytest base directory. Request fresh exact-head Claude review of PR #8119 and this evidence. Required CI must pass before the supervisor integrator merges. Do not reuse prior approval or mark done. Hosted external_wait remains with coordinator fb22ff9f. The worker temporary-directory lifetime finding is recorded above for the coordinator; no tooling changes were made.",
   "ci_repair_20261130": {
     "scope": "Only the admitted integration recording store interface and this task evidence; no production change beyond the previously submitted identity batching implementation.",
     "base_refresh": "Merged origin/dev 2a4f0788613f0aecc45bc6ff1d2451cb7faf5fe6 before validation; no force push or rewritten prior PR commits.",
@@ -178,5 +184,31 @@
         "result": "193 passed, 1 existing StarletteDeprecationWarning in 18.65s. All foreground batches reached terminal status and output was collected."
       }
     ]
+  },
+  "collector_fix_revalidation_20261130": {
+    "base_commit": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "base_refresh_commit": "faf1c51d4",
+    "scope": "Merge current dev, then refresh only the existing task evidence. No new production changes or changed assertions in this dispatch.",
+    "verification": [
+      {
+        "command": "TMPDIR=/tmp TMP=/tmp TEMP=/tmp PYTHONPATH=. TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32856/postgres timeout 180 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q -s --basetemp /tmp/codex2-identity-pytest-zo5vy5i7 services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_projection_store.py services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector_capacity.py services/trade_journey/test_resolve_identity_batch.py services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+        "exit_status": 0,
+        "result": "291 passed, 1 warning in 91.04s (0:01:31) All terminal output collected; isolated postgres:16-alpine container removed with exit 0. No hosted connection."
+      },
+      {
+        "command": "PYTHONPATH=deploy/collector:. timeout 90 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent",
+        "exit_status": 0,
+        "result": "1 passed, 85 deselected in 0.42s; previous shared shard-9 failure resolved."
+      },
+      {
+        "command": "git diff origin/dev...HEAD --check",
+        "exit_status": 0,
+        "result": "passed"
+      }
+    ],
+    "capacity_output": "capacity small-scale measurements: batch_latency_p95_s=2.184 batch_latency_s=[1.933, 2.184, 2.179, 2.137] steady_rss_bytes=124297216 peak_rss_bytes=124297216 identity_queries_per_500_event_batch=[1, 1, 1, 1] identity_keys_per_query=[216, 216, 225, 252] connect_calls_including_bootstrap=3",
+    "changed_assertions": "None in this refresh. The earlier changed_assertions list remains exhaustive.",
+    "required_ci": "Pending fresh GitHub required checks on the refreshed PR head; prior-head results are not reused.",
+    "hosted": "Original external_wait retained: coordinator fb22ff9f checks a deployed release containing the merged delivery, fresh natural lifecycle source events, checkpoint at high watermark, backlog zero and no new unresolved quarantine rows."
   }
 }
