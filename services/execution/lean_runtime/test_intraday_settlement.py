@@ -115,6 +115,8 @@ def test_publication_supersedes_before_or_after_target_open_without_grade(retire
     assert outcome["target_day"] == "2026-11-16"
     assert outcome["replacement_binding_id"] is None
     assert outcome["expired_at"] == outcome["retired_at"] == retired_at
+    from services.execution.lean_runtime.intraday_settlement import parse_ts
+    assert outcome["target_open_before_retirement"] == (parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(retired_at))
     before = dict(store.records)
     assert supersede_pending_decision(store, "d1", binding_id="old", retired_at=retired_at,
                                       replacement_binding_id="new") == outcome

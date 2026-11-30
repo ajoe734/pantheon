@@ -1,0 +1,145 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "TRADE-JOURNEY-PROJECTOR-HEALTHCHECK-NO-PROCESS-20261130",
+  "prepared_on": "2026-11-30",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC3",
+  "work_package": "WP3.4",
+  "source_status": "validated_against_collector_fix_pending_fresh_required_ci_and_independent_review",
+  "review_decision": "pending_assigned_reviewer",
+  "implementation": {
+    "health_file": "/tmp/lifecycle-projector.health",
+    "format": "ASCII epoch seconds, space, 0/1 readiness, newline",
+    "readiness": "Shared predicate with the unchanged manual relational healthcheck: status ready, accepted_live truthy, mode live, backlog zero and quarantine_count (or unresolved_quarantine_count fallback) zero",
+    "writer": "run_worker reads its in-memory controller after completed polls and atomically replaces the file through one same-directory .tmp sibling. Monotonic five-second throttle; existing idle wait capped at 30 seconds. Failed source polls publish not-ready even if their DB failure publication also fails. Startup discards the previous process heartbeat and any temporary sibling",
+    "reader": "Compose CMD-SHELL uses read, shell builtins and date +%s only; no Python interpreter or PostgreSQL access. Checks ready=1 and nonnegative file age <= LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS (default 120)",
+    "unchanged": [
+      "Healthcheck interval 15s, timeout 10s, retries 20 and start_period 600s",
+      "Manual python -m services.trade_journey.lifecycle_projector healthcheck JSON, readiness rules and relational reads",
+      "BFF controller last_poll_at readiness and PostgreSQL controller heartbeat cadence",
+      "Staging and production Compose files"
+    ]
+  },
+  "validation": [
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_lifecycle_projector_healthcheck_file.py services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector_compose.py services/control-plane/bff/test_lifecycle_projector_readiness.py",
+      "exit_code": 0,
+      "result": "Resumption after integrating dev 9a6ad75a5: 230 passed, 95 existing warnings in 44.23s; terminal process exit 0 collected. No source or assertion changes in this redispatch."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent scripts/test_check_storage_manifest.py --disable-warnings",
+      "exit_code": 0,
+      "result": "12 passed in 4.12s; terminal process exit collected. Original collector failure now passes with the merged upstream fixture correction and the real clock; no task-local collector changes."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-local editable distribution provisioned from supervisor-provided dependency interpreter; verified imports from a foreign cwd without PYTHONPATH"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_lifecycle_projector_healthcheck_file.py services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector_compose.py services/control-plane/bff/test_lifecycle_projector_readiness.py",
+      "exit_code": 0,
+      "result": "230 passed, 95 existing deprecation warnings in 50.45s; terminal process exit collected",
+      "coverage": "Actual Compose shell command (Compose $$ unescaped) executed with only a deterministic date stub on PATH, for fresh/missing/stale/future files, each readiness rule including quarantine alias, explicit/default age settings and malformed input; fake-clock throttling, atomic replace and failed rename cleanup, process restart, failed source polls and recovery, manual healthcheck parity; no elapsed wall-clock assertions"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/tj-health-storage-check.json",
+      "exit_code": 0,
+      "result": "passed=true, failures=[]; heartbeat registered under runtime_budgets because the inventory's discovered entries cover only JSONL, SQLite, /data paths and tables"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py --disable-warnings",
+      "exit_code": 0,
+      "result": "11 passed in 3.85s; terminal process exit collected"
+    },
+    {
+      "command": "docker compose --profile root config --format json",
+      "exit_code": 0,
+      "result": "Rendered health command is CMD-SHELL; health path /tmp/lifecycle-projector.health; interval 15s, timeout 10s, retries 20, start_period 10m0s"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "No whitespace errors"
+    },
+    {
+      "command": "git diff --quiet origin/dev HEAD -- deploy/collector",
+      "exit_code": 0,
+      "result": "Collector tree identical to dev 9a6ad75a501e461fa244a91214dddc2b982bb805"
+    }
+  ],
+  "changed_existing_assertions": [
+    {
+      "file": "services/trade_journey/test_lifecycle_projector_compose.py",
+      "test": "test_canonical_lifecycle_projector_is_default_and_owns_both_read_models",
+      "change": "Replaced the exact Python healthcheck argv assertion with CMD-SHELL, health-file reference and absence-of-Python assertions",
+      "required_by_acceptance": [
+        1,
+        7
+      ],
+      "preserved_checks": "All existing BFF and projector environment/ownership checks; unchanged timing contract is asserted in the new health-file test module"
+    }
+  ],
+  "runtime_budget": {
+    "writers_added": 1,
+    "cadence": "At most one rewrite every five seconds, <=17280 rewrites/day; every 5 to 30 seconds as completed poll ticks permit; blocked polling stops refreshing and expires readiness",
+    "count_at_hosted_scale": "One file per projector container, one projector on hosted dev; at most one transient .tmp sibling during atomic replacement",
+    "size": "Normally 13 bytes, under 2 KB per file",
+    "growth_per_day": "0 net bytes/files; replacement only",
+    "cap": "One steady file and one bounded transient replacement; no history",
+    "cleanup": "Rename/finally removes .tmp; startup resets both files; container recreation on each deploy discards the container filesystem",
+    "manifest": "docs/operations/storage-manifest.json runtime_budgets[/tmp/lifecycle-projector.health]"
+  },
+  "hosted_acceptance": {
+    "status": "pending_coordinator_after_merge_and_deploy",
+    "acceptance_item": 8,
+    "coordinator": "fb22ff9f",
+    "measurement_script": "~/claude-evidence/trade-journey-readable-20261120/projector-cost-20261128/healthcheck_time.sh",
+    "required_evidence": "At the expected deployed image revision, loop-run-projector-scheduler healthy and every sampled Docker health-log End-Start under 500 ms; collect read-only with the existing coordinator script",
+    "baseline_from_task_brief": "Hosted dev 2026-11-30 15:07Z, Root 46403156841 and BFF b2e3772ee: Docker probes 1.48 to 1.67 seconds, manual probes 1.6 to 2.0 seconds",
+    "claim": "No deployment or hosted performance acceptance claimed by this source handoff"
+  },
+  "residual_findings": [
+    {
+      "finding": "Required Test sweep shard 9 fails outside this task: collector VIX idempotency test assumes its fixed November 2026 fixture is the current Taipei month",
+      "class": "RC1 existing required-check calendar-clock class (same shape as SOURCE-RETENTION-TEST-WEEKEND-CLOCK-20261121, PR #7710)",
+      "responsible_domain": "Market data and source storage, coordinator cb4f6795; remediation mechanisms coordinator to attach this instance to the existing class",
+      "disposition": "Resolved by owning-domain COLLECTOR-CI-FIXTURE-DETERMINISM-20261130 PR #8125 merged as 9a6ad75a501e461fa244a91214dddc2b982bb805, integrated unchanged. Original failing test passes locally with real clock (12-test bounded batch below). Historical failure retained; fresh required CI and independent review still required.",
+      "ci_job": "https://github.com/ajoe734/pantheon/actions/runs/46449585082/job/141981986998",
+      "ci_result": "2026-11-30T16:18:15Z: deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent failed, 85 passed; shard total 70 files passed, one failed",
+      "cause": "At 2026-11-30 16:00 UTC, Taipei entered December. TaifexVixSpider.collect correctly marks 202611 as closed (month < current_month), so the second run skips it and ids2 is empty. The test expects exactly one current-month 202611 daily item without injecting finished_at.",
+      "base_comparison": "git diff --quiet origin/dev HEAD -- deploy/collector exited 0 against origin/dev ee2459581502353545047f6cac8d00e68ea073ea; collector tree unchanged by this task",
+      "reproduction": {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent --tb=short",
+        "exit_code": 1,
+        "result": "1 failed in 0.38s; ids2 empty, same assertion as CI"
+      },
+      "diagnostic_control": {
+        "command": ".venv-pantheon/bin/python3 -c 'import sys; sys.path.insert(0,\"deploy/collector\"); import pytest; from collector_stack.runner import CollectorRunner; original=CollectorRunner.run_source; CollectorRunner.run_source=lambda self,*a,**kw: original(self,*a,**dict(kw,finished_at=\"2026-11-30T15:59:59Z\")); raise SystemExit(pytest.main([\"-q\",\"deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent\",\"--tb=short\"]))'",
+        "exit_code": 0,
+        "result": "1 passed in 0.34s with in-process time injection only; no repository file changed and no live network access. Diagnostic proof of calendar dependence, not a passing required CI result."
+      },
+      "status": "resolved_by_declared_dependency"
+    }
+  ],
+  "review_admission": {
+    "status": "artifact_contract_corrected_fresh_exact_head_handoff_required",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8120",
+    "attempted_head": "27a05f304ca7b4172e37d2d71db777263fc3d549",
+    "exit_code": 1,
+    "reason": "changed file services/trade_journey/test_lifecycle_projector_compose.py is outside the task artifact contract",
+    "required_correction": "Governed task show confirms services/trade_journey/test_lifecycle_projector_compose.py is now declared and task is in_progress assigned to Codex/Claude2. Owner must publish this manifest with the refreshed delivery and hand off exact head to Claude2.",
+    "authority": "scripts/ai_status.py command_artifact_contract permits only Human/Ops, only in todo/blocked; owner does not impersonate Human/Ops or edit canonical JSON",
+    "validation_impact": "No runtime or test changes after the passing validations; this follow-up commit records admission failure only"
+  },
+  "resumption": {
+    "base_sha": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "integrated_by": "71a69a29afdfabfdbd8b3b0a7219b6e538d0d993",
+    "dependency": "COLLECTOR-CI-FIXTURE-DETERMINISM-20261130",
+    "dependency_pr": "https://github.com/ajoe734/pantheon/pull/8125",
+    "scope": "Existing PR #8120 resumed; original six artifacts only relative to current dev; no projector source/test/assertion changes during resumption. Collector files are identical to the dev base.",
+    "required_ci": "Fresh Branch CI Gate will run on the published head; previous-head checks do not satisfy the new delivery.",
+    "hosted": "AC8 and completion_tracks.hosted external_wait remain unchanged; source review/merge are insufficient for acceptance."
+  }
+}

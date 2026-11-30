@@ -6236,6 +6236,28 @@
  ],
  "runtime_budgets": [
   {
+   "name": "/tmp/lifecycle-projector.health",
+   "kind": "ephemeral_health_file",
+   "owner": "trade_journey / RC3 WP3.4",
+   "task": "TRADE-JOURNEY-PROJECTOR-HEALTHCHECK-NO-PROCESS-20261130",
+   "register_class": "RC3",
+   "writer": "services/trade_journey/lifecycle_projector.py ContainerHealthFile.maybe_write, called by run_worker after polling",
+   "bound_status": "bounded",
+   "cadence": "At most once per 5 seconds (17280 rewrites/day); every 5 to 30 seconds as completed poll ticks permit, with idle wait capped at 30 seconds; blocked polling stops refresh and expires readiness",
+   "count_at_hosted_scale": "One steady file on the single projector container filesystem, plus one transient same-directory .tmp sibling during atomic replace; outside all volumes",
+   "size": "Epoch seconds plus a 0/1 readiness bit and newline, normally 13 bytes and always under 2 KB; transient replacement has the same bound",
+   "growth_per_day": "0 net bytes and 0 net files; overwrite only, no history",
+   "cap": "One health file under 2 KB, plus at most one transient .tmp replacement; no append or unbounded names",
+   "cleanup": "Atomic rename consumes .tmp; finally removes a failed temporary write; startup removes any old health and .tmp files; container recreation on every deploy discards both",
+   "readers": [
+    "docker-compose.yml loop-run-projector-scheduler CMD-SHELL healthcheck"
+   ],
+   "bound_proof": {
+    "file": "services/trade_journey/lifecycle_projector.py",
+    "contains": "CONTAINER_HEALTH_WRITE_SECONDS = 5.0"
+   }
+  },
+  {
    "bound_proof": {
     "contains": "MAX_PARTITIONS",
     "file": "services/source_ingestion/daily_bars_completion.py"
@@ -6774,6 +6796,31 @@
    "bound_proof": {
     "file": "services/source_ingestion/runtime.py",
     "contains": "summary.retain({name for name, _ in scan_dirs})"
+   }
+  },
+  {
+   "task": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+   "register_class": "RC2",
+   "owner": "paper execution / persona-loop",
+   "writers": [
+    "existing binding-scoped #intraday-settlement and #intraday-enqueued records",
+    "existing replacement signal queue and normal lifecycle emitter",
+    "existing persona-scoped MemberVirtualBooks JSON atomic replacement"
+   ],
+   "cadence": "Existing PAPER_PRODUCER_INTERVAL_SECONDS=60 tick. No new job, emitter, queue or key family. Retired discovery is limited to PENDING_DISCOVERY_DAYS=45; decision records retain the existing 30-day TTL.",
+   "count_at_hosted_scale": "Three paper personas, one member/symbol and one daily decision each: at most three newly released retired-binding decisions per trading day. Release is once per parked decision; existing signal-id fences cover transport replay.",
+   "size": "Recorded hosted-shape synthetic-retimed fixture: settlement 18263 B including 687 B retirement context, pending 17378 B unchanged, release marker 90 B, queued signal 21436 B including the existing imported park payload. Variable payload size follows the existing decision/artifact shape; these are measurements, not enforced byte caps.",
+   "growth_per_day": "At the current three-decision daily scale: about 2.07 KB/day added settlement context, <=270 B/day release markers and <=64.4 KB/day transient queued signals. Existing normal order lifecycle event families are reused, at most one execution chain per decision; no new emitter. Member observations remain one mark/member/symbol/session; key migration removes superseded envelope copies.",
+   "cap": "One settlement and enqueue marker per original decision via SET NX; approximately 90 retained decisions / 30 days at current scale (context about 61.9 KB, markers <=8.1 KB). No new aggregate Redis/queue byte cap. One current book key per observed member/symbol; existing per-book observations have no retention/count cap (RC3 residual, not introduced by R2).",
+   "cleanup": "Redis SET NX uses the existing 30-day TTL without refresh on reads; queues drain through existing ack/fences. Member JSON replaces atomically and removes obsolete observed-member scope keys after successful validation. Existing atomic temp cleanup and lifecycle/telemetry retention are unchanged.",
+   "readers": [
+    "services/execution/lean_runtime/paper_signal_producer.py",
+    "services/execution/lean_runtime/member_virtual_book.py",
+    "services/execution/lean_runtime/paper_runtime.py"
+   ],
+   "bound_proof": {
+    "file": "services/execution/lean_runtime/intraday_settlement.py",
+    "contains": "PENDING_DISCOVERY_DAYS = 45"
    }
   }
  ]

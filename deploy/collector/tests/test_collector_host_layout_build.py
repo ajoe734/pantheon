@@ -67,8 +67,11 @@ def test_drift_is_detected(tmp_path: Path) -> None:
 
 
 def test_flat_star_copy_would_miss_vendor_only_if_not_dot_copy(tmp_path: Path) -> None:
-    # `cp -a deploy/collector/.` copies subdirectories (vendor/) recursively
+    # `cp -a deploy/collector/.` copies subdirectories (vendor/) recursively. Copy from an isolated
+    # cache-free staging copy: concurrent test processes create and remove __pycache__ entries in
+    # the live checkout, which made the dot-copy fail on a vanished file.
+    src = _host(tmp_path / "src")
     out = tmp_path / "dest"
     out.mkdir()
-    subprocess.run(["cp", "-a", f"{COLLECTOR_DIR}/.", str(out)], check=True)
+    subprocess.run(["cp", "-a", f"{src}/.", str(out)], check=True)
     assert (out / "vendor" / "security_listing.py").is_file()

@@ -985,6 +985,40 @@ class ProjectionStore:
             row = cur.fetchone()
             return row[0] if row else None
 
+    def resolve_identities(
+        self, keys: Sequence[tuple[str, str, str, str]],
+    ) -> dict[tuple[str, str, str, str], str | None]:
+        """Load scoped identity bindings, including misses, in chunks of 1000.
+
+        All chunks share one connection. The caller owns the batch-local map
+        and may replace misses as earlier source events establish bindings.
+        """
+        requested = tuple(sorted(set(keys)))
+        bindings = dict.fromkeys(requested)
+        if not requested:
+            return bindings
+        with self._connect_db() as conn, conn.cursor() as cur:
+            for start in range(0, len(requested), 1000):
+                chunk = requested[start:start + 1000]
+                placeholders = ", ".join(["(%s, %s, %s, %s)"] * len(chunk))
+                cur.execute(
+                    f"""
+                    SELECT link.tenant_id, link.environment, link.identifier_type,
+                           link.identifier_value, link.journey_id
+                    FROM {self.schema}.identity_links AS link
+                    JOIN (VALUES {placeholders}) AS requested
+                        (tenant_id, environment, identifier_type, identifier_value)
+                      ON link.tenant_id = requested.tenant_id
+                     AND link.environment = requested.environment
+                     AND link.identifier_type = requested.identifier_type
+                     AND link.identifier_value = requested.identifier_value
+                    """,
+                    tuple(value for key in chunk for value in key),
+                )
+                for row in cur.fetchall():
+                    bindings[tuple(row[:4])] = row[4]
+        return bindings
+
     def get_receipt(self, event_id: str) -> Optional[EventReceiptRow]:
         """Gets an event receipt by event_id."""
         return self.get_receipts((event_id,)).get(event_id)
