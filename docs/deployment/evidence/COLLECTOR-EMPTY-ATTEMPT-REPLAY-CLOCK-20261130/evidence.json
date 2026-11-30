@@ -45,7 +45,7 @@
   },
   "validation": {
     "full_suite_command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_bundle_connector.py",
-    "full_suite_result": "running; not counted as passed",
+    "full_suite_result": "exit 0; 256 passed, 1 skipped, 1 warning in 127.52s; all terminal output collected",
     "calendar_check": {
       "driver_source": "import sys\nfrom datetime import datetime, timezone\nfrom unittest.mock import patch\n\nimport pytest\nfrom services.source_ingestion.connectors import collector_bundle\n\n\nclass CalendarDateTime(datetime):\n    @classmethod\n    def now(cls, tz=None):\n        value = datetime(int(sys.argv[1]), 1, 1, tzinfo=timezone.utc)\n        return value.astimezone(tz) if tz else value.replace(tzinfo=None)\n\n\nwith patch.object(collector_bundle, \"datetime\", CalendarDateTime):\n    raise SystemExit(pytest.main([\n        \"-q\", \"services/source_ingestion/tests/test_collector_empty_attempt_recovery.py\",\n        \"-k\", \"configured_scheduler\",\n    ]))\n",
       "commands": [
@@ -57,7 +57,13 @@
         "exit 0; 6 passed, 17 deselected in 4.13s"
       ],
       "method": "Patch only collector_bundle.datetime ambient now to dates before and far after capture. Explicit replay health clock produces identical positive, boundary, stale and PTT refusal outcomes on both calendars. No OS clock mutation."
-    }
+    },
+    "skip": "Existing test requiring private native RSS pack (_NATIVE_PACK not provided); no skip added or changed.",
+    "checks": [
+      "git diff --check: exit 0",
+      "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD: exit 0 for anchor",
+      "Diff from origin/dev contains only the two declared artifacts; captured fixture SHA-256 unchanged; no runtime code diff."
+    ]
   },
   "runtime_budget": {
     "cadence": "none; on-demand tests only",
