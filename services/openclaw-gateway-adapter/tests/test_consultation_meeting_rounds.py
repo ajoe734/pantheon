@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -186,6 +186,142 @@ def _post_turn(
             },
         },
     )
+
+
+class _AnswerSequenceProvider(_ProviderDouble):
+    _timeout = 20
+
+    def __init__(self, *answers: str) -> None:
+        super().__init__()
+        self.answers = answers
+
+    def invoke(self, prompt: str, **kwargs: Any) -> Any:
+        result = super().invoke(prompt, **kwargs)
+        answer = self.answers[len(self.prompts) - 1]
+        item = result.output["json_events"][0]["item"]
+        if answer == "extra_brace":
+            item["text"] += "}"
+        elif answer == "two_objects":
+            item["text"] += item["text"]
+        elif answer == "fenced":
+            item["text"] = "```json\n" + item["text"] + "\n```"
+        elif answer == "schema_invalid":
+            data = json.loads(item["text"])
+            del data["summary"]
+            item["text"] = json.dumps(data)
+        elif answer == "attribution_mismatch":
+            data = json.loads(item["text"])
+            data["participant_ref"] = "persona-stranger"
+            item["text"] = json.dumps(data)
+        elif answer == "tool_calls":
+            result.output["function_calls"] = [{"name": "unauthorized_tool"}]
+            item["text"] += "}"  # Identity/tool checks must precede parsing.
+        elif answer == "wrong_agent":
+            result.output["agent_id"] = "main"
+            item["text"] += "}"
+        elif answer == "not_completed":
+            result.status = "failed"
+            item["text"] += "}"
+        elif answer == "non_object_output":
+            result.output = []
+        elif answer == "non_object":
+            item["text"] = "[]"
+        elif answer == "spoofed_provenance":
+            data = json.loads(item["text"])
+            data["event_content"]["answer_format_reask"] = {"count": 99}
+            item["text"] = json.dumps(data)
+        elif answer != "valid":
+            item["text"] = answer
+        return result
+
+
+_ROUND_2 = {
+    "meeting_id": "mtg-1", "meeting_type": "MT-2", "round": 2,
+    "prior_round_positions": [{"label": "role:chair|style:momentum#1", "role": "chair", "style": "momentum",
+                               "stance": "approve_with_conditions", "confidence": 0.82,
+                               "citations": ["facts:item:1"], "summary": "Check sizing"}],
+}
+
+
+@pytest.mark.parametrize("meeting", [_ROUND_2, None], ids=["meeting-round-2", "panel"])
+@pytest.mark.parametrize("corrected", ["valid", "fenced"])
+def test_extra_closing_brace_reasks_once_and_records_provenance(tmp_path, meeting, corrected):
+    provider = _AnswerSequenceProvider("extra_brace", corrected)
+    reply = _post_turn(provider, tmp_path, meeting=meeting, memory_fetcher=lambda *a: {"hits": []})
+    assert reply.status_code == 200, reply.text
+    assert len(provider.prompts) == 2
+    assert provider.invoked_agents == [consult_agent_id(TENANT, "persona-alpha")] * 2
+    first, second = provider.invocations
+    assert {k: v for k, v in second.items() if k != "timeout_seconds"} == first
+    assert 0 < second["timeout_seconds"] <= provider._timeout
+    assert "JSONDecodeError: Extra data at character position " in provider.prompts[1]
+    assert "exactly one JSON object" in provider.prompts[1]
+    provenance = reply.json()["contribution"]["event_content"]["answer_format_reask"]
+    assert provenance == {"count": 1, "message": "Extra data", "position": provenance["position"]}
+    assert f"position {provenance['position']}" in provider.prompts[1]
+    # Durable replay returns the corrected contribution, without another ask.
+    replay = _post_turn(provider, tmp_path, meeting=meeting, memory_fetcher=lambda *a: {"hits": []})
+    assert replay.json() == reply.json()
+    assert len(provider.prompts) == 2
+
+
+@pytest.mark.parametrize("meeting", [_ROUND_2, None], ids=["meeting-round-2", "panel"])
+@pytest.mark.parametrize("malformed", ["extra_brace", "two_objects", "{\"unterminated\":"])
+def test_two_malformed_answers_keep_existing_json_error(tmp_path, meeting, malformed):
+    provider = _AnswerSequenceProvider(malformed, malformed)
+    reply = _post_turn(provider, tmp_path, meeting=meeting, memory_fetcher=lambda *a: {"hits": []})
+    assert reply.status_code == 502
+    assert reply.json()["reason"] == "persona agent answer is not valid JSON"
+    assert reply.json()["retryable"] is True
+    assert len(provider.prompts) == 2
+
+
+@pytest.mark.parametrize("answer, error", [
+    ("valid", None), ("spoofed_provenance", None),
+    ("schema_invalid", "provider response is missing summary"),
+    ("non_object", "persona agent answer must be a JSON object"),
+    ("attribution_mismatch", "persona agent attribution must be the asked persona"),
+    ("tool_calls", "persona consultation must not emit tool calls"),
+    ("wrong_agent", "persona consultation output did not come from the persona's consultation agent"),
+    ("not_completed", "OpenClaw persona agent did not complete"),
+    ("non_object_output", "OpenClaw provider output must be an object"),
+])
+@pytest.mark.parametrize("after_reask", [False, True])
+def test_only_parse_failure_reasks_and_corrected_answer_keeps_all_checks(tmp_path, answer, error, after_reask):
+    provider = _AnswerSequenceProvider(*(["extra_brace"] if after_reask else []), answer)
+    reply = _post_turn(provider, tmp_path, meeting=_ROUND_2)
+    assert len(provider.prompts) == (2 if after_reask else 1)
+    if error:
+        assert reply.status_code == 502
+        assert reply.json()["reason"] == error
+    else:
+        assert reply.status_code == 200, reply.text
+        event = reply.json()["contribution"]["event_content"]
+        assert ("answer_format_reask" in event) is after_reask
+        if after_reask:
+            assert event["answer_format_reask"]["count"] == 1
+
+
+@pytest.mark.parametrize("elapsed", [19.0, 20.0, 21.0])
+def test_no_time_for_reask_keeps_existing_error(tmp_path, monkeypatch, elapsed):
+    import consultation_provider as cp
+    clock = iter([100.0, 100.0 + elapsed])
+    monkeypatch.setattr(cp, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    provider = _AnswerSequenceProvider("extra_brace")
+    reply = _post_turn(provider, tmp_path, meeting=_ROUND_2)
+    assert reply.status_code == 502
+    assert reply.json()["reason"] == "persona agent answer is not valid JSON"
+    assert len(provider.prompts) == 1
+
+
+def test_reask_receives_only_remaining_original_budget(tmp_path, monkeypatch):
+    import consultation_provider as cp
+    clock = iter([100.0, 112.0])
+    monkeypatch.setattr(cp, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    provider = _AnswerSequenceProvider("extra_brace", "valid")
+    reply = _post_turn(provider, tmp_path, meeting=_ROUND_2)
+    assert reply.status_code == 200, reply.text
+    assert provider.invocations[1]["timeout_seconds"] == 8.0
 
 
 def test_round_1_independent_position_and_12_committee_memory_limit(tmp_path: Path) -> None:
