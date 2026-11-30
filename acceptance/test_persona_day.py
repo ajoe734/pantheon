@@ -219,6 +219,55 @@ def test_hosted_replay_evaluates_exactly_the_three_trading_personas():
     assert report["left_out_count"] == len(_hosted_1118()) - 3 == len(report["left_out"])
 
 
+@pytest.mark.parametrize("run_day,phase,expected", [
+    (27, "terminal", "failed"),
+    (30, "terminal", "passed"),
+    (30, "observing", "passed"),
+])
+def test_hosted_rows_infer_cron_only_from_judged_day(run_day, phase, expected):
+    # Replay the captured list/detail shapes; packet timestamps and phase are
+    # controlled inputs, not a claim of a fresh hosted capture.
+    from pathlib import Path
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "hosted_persona_day_20261118.json").read_text())
+    now = datetime(2026, 11, 30, 11, 30, tzinfo=timezone.utc)
+    packets = []
+    for pid in TRADING:
+        pkt = packet(phase=phase, failure_reason="tool_record_unavailable:tool_record_no_calls",
+                     tool_use={}, output=None)
+        pkt["persona_ids"] = [pid]
+        pkt["packet_id"] = f"cron-{pid}-{run_day}"
+        pkt["producer"]["cron_run_at_ms"] = int(datetime(2026, 11, run_day, 10, 1, tzinfo=timezone.utc).timestamp() * 1000)
+        packets.append(pkt)
+
+    results = []
+
+    def fetch(path):
+        if path.startswith("/bff/personas?"):
+            return {"items": fixture["list_rows"]}
+        pid = path.rsplit("/", 1)[1]
+        detail = fixture["details"][pid]
+        result = pd.evaluate_persona_day(pid, lifecycle_state=detail["lifecycleStatus"],
+                                         cron_jobs=None, packets=packets, now=now)
+        results.append(result)
+        return {"data": {**detail, "personaCycle": {**detail["personaCycle"], "dayStatus": result}}}
+
+    report = pd.run(fetch, now)
+    assert [r["persona_id"] for r in results] == TRADING
+    assert report["verdict"] == "failed"  # captured cycles lack successful broker calls
+    assert report["left_out"] == pd.partition_personas(fixture["list_rows"])[1]
+    for result in results:
+        cron = next(c for c in result["preconditions"] if c["name"] == "daily_cycle_cron_job")
+        assert cron["status"] == expected
+        assert cron["reason"] == ("inferred_from_consumed_cron_run" if expected == "passed"
+                                  else "no_cron_run_consumed_for_2026-11-30")
+        assert result["first_failed_precondition"] == ("daily_cycle_cron_job" if expected == "failed"
+                                                       else "terminal_packet_today")
+        assert [c["name"] for c in result["preconditions"]] == list(pd.PRECONDITIONS)
+        if phase == "terminal" and expected == "passed":
+            captured = fixture["details"][result["persona_id"]]["personaCycle"]["dayStatus"]
+            assert [{k: c[k] for k in ("name", "status", "reason")} for c in result["preconditions"]] == captured["preconditions"]
+
+
 def test_selected_persona_without_cron_or_packet_still_fails_verdict():
     def fetch(path):
         if path.startswith("/bff/personas?"):
