@@ -1100,7 +1100,7 @@ class FixedDefectOutcome:
     """A terminal extraction failure caused by our own defect that a deployed fix removed.
 
     Records whose newest outbox version was closed ``skipped`` with a matching
-    ``skip_reason`` are eligible for at most one re-attempt, ordered after fresh
+    ``skip_reason`` are eligible for at most one re-attempt per fix code, ordered after fresh
     relevant records and within the 400-call daily cap and the existing
     per-record attempt limits (3 a day, 6 in total).
     """
@@ -1201,12 +1201,7 @@ FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
             "OpenClaw adapter structured validator rejected hypothesis_card_model_schema() "
             "with OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH for unsupported keyword anyOf"
         ),
-        required_substrings=("anyOf",),
-        any_substrings=(
-            "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",
-            "unsupported schema keyword",
-            "invalid_schema",
-        ),
+        required_substrings=("unsupported schema keyword(s) ['anyOf']",),
     ),
     FixedDefectOutcome(
         code="prompt_unstated_abstention_max_length",

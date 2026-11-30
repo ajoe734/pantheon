@@ -2083,6 +2083,24 @@ def test_controller_and_discovery_probe_report_only_actionable_dead_letters_and_
         )
     assert queue.dead_letter_count() == 60
 
+    # The hosted citation backlog already spent the old boolean on an earlier
+    # repair and demand ranking replaced its marker. This is not a new source.
+    from services.source_ingestion.tests.test_distillation_worker import CITATION_DEFECT_REASON, LIVE_ANYOF_REASON
+    citation_jobs = [queue.enqueue_source_record(
+        _normalized_source(f"legacy-citation-{i}", source_type="news", tenant_id="test"),
+        enqueued_at=base_ts + 260 + i,
+    ) for i in range(29)]
+    live_job = queue.enqueue_source_record(
+        _normalized_source("live-schema", source_type="news", tenant_id="test"), enqueued_at=base_ts + 290,
+    )
+    with sqlite3.connect(queue.path) as conn:
+        for job in citation_jobs:
+            conn.execute("""UPDATE distillation_outbox SET status='skipped',skip_reason=?,
+                         defect_reattempted=1,priority_reason='open_demand',processed_at=? WHERE job_id=?""",
+                         (CITATION_DEFECT_REASON, base_ts + 300, job.job_id))
+        conn.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                     (LIVE_ANYOF_REASON, live_job.job_id))
+
     ledger = ExtractionLedger(tmp_path / "l2_ledger.sqlite", daily_cap=400)
     extractor_state = {"fail": True, "order": []}
 
@@ -2176,7 +2194,11 @@ def test_controller_and_discovery_probe_report_only_actionable_dead_letters_and_
     assert extractor_state["order"][0] == "fresh-news-1"
     assert "timeout-newest" in extractor_state["order"]
     assert "budget-closed" in extractor_state["order"]
-    assert len(extractor_state["order"]) == 1 + 1 + 44 + 1  # fresh + 1 dl + 44 anyOf + 1 budget_breach
+    assert len(extractor_state["order"]) == 1 + 1 + 44 + 1 + 29
+    assert "live-schema" not in extractor_state["order"]
+    assert queue.get("live-schema").status == "skipped"
+    for job in citation_jobs:
+        assert queue.get(job.source_id).defect_reattempts.keys() == {"citation_verbatim_offsets_untrusted"}
     verdict2 = probe_verdict()
     assert verdict2["status"] == "passed"
     assert verdict2["reason"] == "no_unresolved_dead_letters"
@@ -2188,3 +2210,53 @@ def test_controller_and_discovery_probe_report_only_actionable_dead_letters_and_
     assert tick3["status"] == "success"
     assert extractor_state["order"] == []
 
+
+
+@pytest.mark.parametrize("bad_history", [False, True])
+def test_per_fix_hosted_probe_reads_durable_history_and_limits_without_writes(tmp_path, monkeypatch, capsys, bad_history):
+    import sqlite3
+    import hashlib
+    from services.source_ingestion import hypothesis_card as hc
+    from services.source_ingestion.distillation_worker import _FIX_HISTORY_PREFIX
+    from services.source_ingestion.tests.test_distillation_worker import CITATION_DEFECT_REASON
+
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "ledger.sqlite")
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-30")
+    jobs = [queue.enqueue_source_record(_normalized_source(sid), enqueued_at=100)
+            for sid in ("retry", "limit")]
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=?,defect_reattempted=1,priority_reason='open_demand'", (CITATION_DEFECT_REASON,))
+    for day in ("2026-11-29", "2026-11-30"):
+        for _ in range(3):
+            assert ledger.reserve_attempt("limit", day=day) == hc.RESERVED
+    start = datetime(2026, 11, 30, tzinfo=timezone.utc).timestamp()
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=start+10) == [jobs[0].job_id]
+    with sqlite3.connect(ledger._path) as c:
+        c.execute("INSERT INTO events(ts,source_id,outcome,detail) VALUES(?,?,?,?)",
+                  ("2026-11-30T00:00:11Z", "retry", "card", "testable; reanchored_spans=1"))
+    if bad_history:
+        # A map with duplicate keys must fail closed, not silently hide a
+        # second selection under the same code in acceptance evidence.
+        duplicate = _FIX_HISTORY_PREFIX + '{"fixes":{"citation_verbatim_offsets_untrusted":1,"citation_verbatim_offsets_untrusted":2},"priority":null}'
+        with sqlite3.connect(queue.path) as c:
+            c.execute("UPDATE distillation_outbox SET priority_reason=? WHERE job_id=?", (duplicate,jobs[0].job_id))
+    evidence = Path(__file__).resolve().parents[3] / "docs/deployment/evidence/DISTILLATION-REATTEMPT-ONCE-PER-FIX-20261130/evidence.json"
+    script = json.loads(evidence.read_text())["hosted_acceptance"]["read_only_python"]
+    for key, value in dict(QUEUE_DB=str(queue.path),L2_LEDGER=str(ledger._path),SWITCH_AT="2026-11-30T00:00:00Z",END_AT="2026-11-30T01:00:00Z").items():
+        monkeypatch.setenv(key,value)
+    before = {p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (queue.path,Path(ledger._path))}
+    context = {"BASELINE_CITATION_JOBS":[j.job_id for j in jobs]}
+    if bad_history:
+        with pytest.raises(AssertionError, match="duplicate fix/history key"):
+            exec(script,context)
+    else:
+        exec(script,context)
+        result = json.loads(capsys.readouterr().out)
+        assert result["rows_reopened_per_fix"] == {"citation_verbatim_offsets_untrusted":1}
+        assert result["citation_cards_by_testability"] == {"testable":1}
+        assert result["baseline_not_reopened_by_limit"] == {"record_total_limit_6":1}
+        assert result["duplicate_fix_keys"] == 0
+        assert result["live_schema_mismatches_reopened_as_adapter_anyof"] == []
+        assert result["source_invariants_passed"]
+    assert {p:hashlib.sha256(p.read_bytes()).hexdigest() for p in before} == before
