@@ -418,7 +418,8 @@ def test_a_session_whose_run_files_hold_a_venue_capture_the_lineage_lacks_is_rep
     assert store.read_manifest(DAY)["generation"] == generation + 1 and store.verify_day(DAY)["verified"]
     runs = store.read_manifest(DAY) and __import__("json").loads((store.lineage_dir / f"date={DAY}.json").read_text())["runs"]
     caps = runs[f"capture-repair-{DAY}"]["captures"]
-    assert sorted((c["venue"], c["collector_source_id"], c["upstream_endpoint"], c["row_source_id"]) for c in caps) == [
+    assert sorted((c["venue"], c["collector_source_id"], c["upstream_endpoint"], i) for c in caps
+                  for i in c["row_source_ids"]) == [
         ("TWSE", "collector-tw-twse-price-history", "MI_INDEX", "s-1101"),
         ("TWSE", "collector-tw-twse-price-history", "MI_INDEX", "s-2330")]  # the shape write_day records
 

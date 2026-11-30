@@ -242,6 +242,10 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
     try:
         for session in sessions:
             runs = (reader.read_lineage(session).get("runs") or {})
+            try:  # only the committed manifest generation backs a capture: lineage is written before the manifest swap
+                refs = reader._manifest(session).get("lineage_refs")  # absent in an older manifest: no run is excluded
+            except FileNotFoundError:
+                refs = None
 
             def valid(cap: Mapping[str, Any]) -> bool:
                 venue = str(cap.get("venue") or "")
@@ -254,7 +258,7 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
             prefix_venues: dict[str, list[tuple[str, str]]] = {}
             for run_id in sorted(runs):
                 for cap in runs[run_id].get("captures", ()):
-                    if not valid(cap):
+                    if not valid(cap) or (refs is not None and run_id not in refs):
                         continue
                     ids = [cap.get("row_source_id")] if "row_source_id" in cap or "row_source_ids" not in cap else []
                     ids += list(cap.get("row_source_ids") or ())

@@ -290,54 +290,75 @@ def capture_row_matcher(cap: Mapping[str, Any]) -> Callable[[str], bool] | None:
     return lambda sid: sid in exact or bool(prefix and sid.startswith(prefix))
 
 
+def committed_source_ids(bars_dir: Path, manifest: Mapping[str, Any] | None) -> dict[str, set[str]]:
+    """``lineage_ref`` -> row ``source_id`` set of one committed manifest generation (empty without a manifest)."""
+    _, pq = _require_pyarrow()
+    committed: dict[str, set[str]] = {}
+    if manifest is None:
+        return committed
+    for entry in manifest.get("files", ()):
+        path = Path(bars_dir) / entry["path"]
+        if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
+            raise DailyBarsCorrupt(f"daily bars file {entry['path']} is missing or has a different size")
+        for batch in pq.ParquetFile(path).iter_batches(batch_size=SLICE_ROWS, columns=["lineage_ref", "source_id"]):
+            for r in batch.to_pylist():
+                committed.setdefault(str(r["lineage_ref"]), set()).add(str(r["source_id"] or ""))
+    return committed
+
+
+def capture_backed(cap: Mapping[str, Any], run_ids: set[str] | None) -> bool:
+    """Whether a stored capture is backed by the committed generation: its run holds committed rows and, when the
+    capture names row evidence, a committed row of the run matches it."""
+    if not run_ids:
+        return False
+    matcher = capture_row_matcher(cap)
+    return matcher is None or any(matcher(sid) for sid in run_ids)
+
+
+def expand_prefix_captures(captures: Sequence[Mapping[str, Any]], run_ids: set[str]) -> list[dict[str, Any]]:
+    """Rewrite every ``row_source_prefix`` entry as the explicit ids it covers among ``run_ids`` (the rows committed
+    before the incoming ones). A prefix is exact only while every row under it belongs to that capture; once a row
+    without a capture fact joins the run, the old claim must be pinned to the rows it was made for."""
+    out: list[dict[str, Any]] = []
+    for cap in captures:
+        item = dict(cap)
+        prefix = str(item.pop("row_source_prefix", "") or "")
+        if prefix:
+            ids = {str(i) for i in item.get("row_source_ids") or ()} | {sid for sid in run_ids if sid.startswith(prefix)}
+            item["row_source_ids"] = sorted(ids)
+        out.append(item)
+    return out
+
+
 def compact_captures(captures: Sequence[Mapping[str, Any]], committed_ids: set[str]) -> list[dict[str, Any]]:
     """One active representation of a run's captures: one entry per capture fact (venue, collector source id,
-    upstream endpoint, bundle sha), not per row. The exact row join is kept as ``row_source_prefix`` when every
-    row id of the collector is minted under ``collector:<id>:`` and the collector feeds one venue only, and as the
-    explicit ``row_source_ids`` list otherwise. Only evidence a committed row of the run backs is kept; an entry
-    with no row evidence at all keeps its older meaning (the run being committed is enough)."""
+    upstream endpoint, bundle sha), not per row. The exact row join is kept as ``row_source_prefix`` only when the
+    collector has one capture fact in the run and EVERY committed row under ``collector:<id>:`` belongs to it
+    (a row without a capture fact keeps the explicit form), and as the explicit ``row_source_ids`` list otherwise.
+    Only evidence a committed row of the run backs is kept; an entry with no row evidence at all keeps its older
+    meaning (the run being committed is enough)."""
     facts = ("venue", "collector_source_id", "upstream_endpoint", "bundle_sha12")
-    venues_of: dict[str, set[str]] = {}  # collector -> distinct capture facts; a prefix is exact only for one
-    for cap in captures:
-        venues_of.setdefault(str(cap.get("collector_source_id") or ""), set()).add(_canonical({k: cap.get(k) for k in facts}))
-    claimed: dict[str, set[str]] = {}  # collector -> row ids named exactly (by a group), per capture fact key
-    for cap in captures:
-        if "row_source_id" in cap or cap.get("row_source_ids"):
-            ckey = _canonical({k: cap.get(k) for k in facts})
-            for i in ([str(cap["row_source_id"])] if "row_source_id" in cap else []) + [str(i) for i in cap.get("row_source_ids") or ()]:
-                claimed.setdefault(i, set()).add(ckey)
+    keyed = [(_canonical({k: cap.get(k) for k in facts}), cap) for cap in captures]
+    per_collector: dict[str, set[str]] = {}
+    for key, cap in keyed:
+        per_collector.setdefault(str(cap.get("collector_source_id") or ""), set()).add(key)
     groups: dict[str, dict[str, Any]] = {}
-    for cap in captures:
-        matcher = capture_row_matcher(cap)
-        cid = str(cap.get("collector_source_id") or "")
-        prefix = f"collector:{cid}:"
-        key = _canonical({k: cap.get(k) for k in facts})
-        group = groups.setdefault(key, {**{k: cap.get(k) for k in facts}, "status_known": False,
-                                        "_ids": set(), "_prefix": False, "_plain": False})
+    for key, cap in keyed:
+        group = groups.setdefault(key, {**{k: cap.get(k) for k in facts}, "status_known": False, "_ids": set(), "_plain": False})
         group["status_known"] = bool(group["status_known"] or cap.get("status_known"))
+        matcher = capture_row_matcher(cap)
         if matcher is None:
             group["_plain"] = True
-            continue
-        ids = {str(cap["row_source_id"])} if "row_source_id" in cap else set()
-        ids.update(str(i) for i in cap.get("row_source_ids") or ())
-        if cap.get("row_source_prefix"):
-            if cap["row_source_prefix"] == prefix and len(venues_of[cid]) == 1:
-                group["_prefix"] = True
-            else:  # not the exact single fact form: list what the run committed under it, minus rows another fact claims
-                ids.update(sid for sid in committed_ids if matcher(sid) and not (claimed.get(sid, set()) - {key}))
-        group["_ids"].update(ids)
+        else:
+            group["_ids"].update(sid for sid in committed_ids if matcher(sid))
     out: list[dict[str, Any]] = []
-    for group in groups.values():
+    for key, group in groups.items():
         cid = str(group["collector_source_id"] or "")
         prefix = f"collector:{cid}:"
-        ids = {i for i in group.pop("_ids") if i in committed_ids}
-        use_prefix = group.pop("_prefix")
+        ids = group.pop("_ids")
         plain = group.pop("_plain")
-        if not use_prefix and len(venues_of.get(cid, ())) == 1 and ids and all(i.startswith(prefix) for i in ids):
-            use_prefix = True  # the per-row entries of one single venue collector fold into its prefix
-        if use_prefix:
-            if not any(i.startswith(prefix) for i in committed_ids):
-                continue
+        under = {i for i in committed_ids if i.startswith(prefix)}
+        if ids and len(per_collector[cid]) == 1 and under <= ids:
             group["row_source_prefix"] = prefix
             ids = {i for i in ids if not i.startswith(prefix)}
         elif not ids and not plain:
@@ -759,6 +780,7 @@ class DailyBarsStore:
             "generation": generation, "columns": [f.name for f in schema], "files": files, "row_count": len(ordered),
             "symbol_count": len({r["symbol"] for r in ordered}),
             "bytes": sum(f["bytes"] for f in files), "content_digest": digest,
+            "lineage_refs": sorted({str(r["lineage_ref"]) for r in ordered}),  # the runs this generation's rows refer to
         }
         manifest_path = self._manifest_path(trade_date)
         tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
@@ -770,6 +792,7 @@ class DailyBarsStore:
         os.replace(tmp_manifest, manifest_path)  # LAST: this makes the new set visible
         _fsync_dir(self.manifest_dir)
         self._hit("after_manifest_rename")
+        self._write_lineage(trade_date, None, {}, None, None, merged.values(), retain_previous=False)  # swapped: trim to the new generation
         keep = {p.resolve() for p in new_paths}
         for stale in self.bars_dir.glob(f"market=*/date={trade_date}/*"):
             if stale.resolve() not in keep:
@@ -787,6 +810,7 @@ class DailyBarsStore:
         observed_at: str | None,
         rows: Iterable[Mapping[str, Any]],
         captures: Sequence[Mapping[str, Any]] = (),
+        retain_previous: bool = True,
     ) -> None:
         path = self.lineage_dir / f"date={trade_date}.json"
         try:
@@ -794,8 +818,14 @@ class DailyBarsStore:
         except (FileNotFoundError, ValueError):
             doc = {"trade_date": trade_date, "calendar_evidence": {}, "runs": {}}
         doc["calendar_evidence"].update({k: dict(v) for k, v in calendar_evidence.items()})
-        referenced = {r["lineage_ref"] for r in rows}
+        rows = list(rows)
+        # the manifest swap comes after this write: the still committed generation keeps its runs and evidence until it swaps
+        previous = self._committed_ids(trade_date) if retain_previous else {}
+        referenced = {r["lineage_ref"] for r in rows} | set(previous)
         doc["runs"] = {k: v for k, v in doc["runs"].items() if k in referenced}  # drop runs no row refers to
+        for rid, held_run in doc["runs"].items():
+            if retain_previous and held_run.get("captures"):
+                held_run["captures"] = expand_prefix_captures(held_run["captures"], previous.get(rid, set()))
         run = None
         if ingest_run_id is not None:  # None: a removal rewrite adds no run, it only drops runs no remaining row refers to
             run = doc["runs"].setdefault(ingest_run_id, {"connector_id": connector_id, "observed_at": observed_at})
@@ -804,8 +834,7 @@ class DailyBarsStore:
         committed: dict[str, set[str]] = {}
         for r in rows:
             committed.setdefault(str(r["lineage_ref"]), set()).add(str(r.get("source_id") or ""))
-        # the manifest swap comes after this write: evidence the still committed generation needs stays until it swaps
-        for rid, ids in self._committed_ids(trade_date).items():
+        for rid, ids in previous.items():
             committed.setdefault(rid, set()).update(ids)
         for rid, held_run in doc["runs"].items():
             if held_run.get("captures"):
@@ -831,19 +860,8 @@ class DailyBarsStore:
     # -- venue capture repair (SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129) ---------------
     def _committed_ids(self, trade_date: str, manifest: Mapping[str, Any] | None = None) -> dict[str, set[str]]:
         """``lineage_ref`` -> row ``source_id`` set of the committed manifest generation (empty without a manifest)."""
-        _, pq = _require_pyarrow()
         manifest = manifest if manifest is not None else self.read_manifest(trade_date)
-        committed: dict[str, set[str]] = {}
-        if manifest is None:
-            return committed
-        for entry in manifest.get("files", ()):
-            path = self.bars_dir / entry["path"]
-            if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
-                raise DailyBarsCorrupt(f"daily bars file {entry['path']} is missing or has a different size")
-            for batch in pq.ParquetFile(path).iter_batches(batch_size=SLICE_ROWS, columns=["lineage_ref", "source_id"]):
-                for r in batch.to_pylist():
-                    committed.setdefault(str(r["lineage_ref"]), set()).add(str(r["source_id"] or ""))
-        return committed
+        return committed_source_ids(self.bars_dir, manifest)
 
     def lineage_venues(self, trade_date: str) -> set[str]:
         """Venues (TWSE, TPEx) whose all-market capture the day's lineage records AND the committed manifest backs.
@@ -866,15 +884,9 @@ class DailyBarsStore:
         committed = self._committed_ids(trade_date, manifest)
         out: set[str] = set()
         for rid, run in runs.items():
-            if rid not in committed:
-                continue
             for cap in run["captures"]:
-                if not cap.get("venue"):
-                    continue
-                matcher = capture_row_matcher(cap)
-                if matcher is not None and not any(matcher(sid) for sid in committed[rid]):
-                    continue
-                out.add(str(cap["venue"]))
+                if cap.get("venue") and capture_backed(cap, committed.get(rid)):
+                    out.add(str(cap["venue"]))
         return out
 
     def repair_venue_captures(
@@ -1040,6 +1052,7 @@ class DailyBarsStore:
                     "generation": generation, "columns": [f.name for f in _schema(_require_pyarrow()[0])], "files": files,
                     "row_count": len(ordered), "symbol_count": len({r["symbol"] for r in ordered}),
                     "bytes": sum(f["bytes"] for f in files), "content_digest": self.day_digest(ordered, yield_gil=True),
+                    "lineage_refs": sorted({str(r["lineage_ref"]) for r in ordered}),
                 }
                 manifest_path = self._manifest_path(trade_date)
                 tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
@@ -1051,6 +1064,7 @@ class DailyBarsStore:
                 os.replace(tmp_manifest, manifest_path)  # LAST: this makes the smaller set visible
                 _fsync_dir(self.manifest_dir)
                 self._hit("after_manifest_rename")
+                self._write_lineage(trade_date, None, {}, None, None, ordered, retain_previous=False)  # swapped: trim
                 keep = {p.resolve() for p in new_paths}
                 for stale in self.bars_dir.glob(f"market=*/date={trade_date}/*"):
                     if stale.resolve() not in keep:

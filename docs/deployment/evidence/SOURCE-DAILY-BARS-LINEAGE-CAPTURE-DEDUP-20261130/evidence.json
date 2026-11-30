@@ -85,5 +85,18 @@
     "Hosted historical rewrite of 487 lineage dates needs its own authorized task under the RC3 market-data owner",
     "scripts/check_market_data_budget.py lineage row measures a run without captures; it does not exercise the capture shape (covered by the new store test); extending the script is left to the market-data owner",
     "candidate_pool_market_feed.py reader was edited though outside the listed scoped artifacts; required to read the new form"
-  ]
+  ],
+  "review_fixes_c6a3ce845": {
+    "R1": "prefix form only when every committed row under collector:<id>: belongs to the capture fact; existing prefix entries are pinned to explicit ids before a new write adds rows (expand_prefix_captures)",
+    "R2": "manifest records lineage_refs (runs the generation's rows refer to); lineage is trimmed to the committed generation after the manifest swap in both writers (publish and remove_rows); the attestation reader ignores captures of runs absent from lineage_refs and still opens no price file",
+    "R3": "runs and evidence of the still committed generation are kept until the manifest swap",
+    "manifest_growth": "lineage_refs: one short run id per ingest run, ~60 ids per hosted day, a few KB per day manifest, replaced with the generation (no extra file)",
+    "validation": {
+      "store_tests": "41 passed",
+      "attestation+feed+completion": "95 passed",
+      "budget_lineage": "exit 0, 2889500 B / 500 days",
+      "git_diff_check": "pass",
+      "earlier_budget_run_timeout_40s": "exit 124 not counted; rerun with 170s bound passed"
+    }
+  }
 }

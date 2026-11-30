@@ -619,3 +619,61 @@ def test_same_run_replacement_interrupted_before_manifest_keeps_committed_genera
         assert _bundle_ids(tmp_path).get("aa" * 6) == {old.source_id}
     store.write_records([new], ingest_run_id="r", default_market="TW")
     assert store.lineage_venues(DAY) == {"TWSE"} and _bundle_ids(tmp_path) == {"bb" * 6: {new.source_id}}
+
+
+def _feed_venues(tmp_path):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    return {venue for (_, venue) in feed._read_captures_from_daily_bars(tmp_path, [DAY])}
+
+
+def _kill_at(step):
+    def fault(s):
+        if s == step:
+            raise KeyboardInterrupt()
+    return fault
+
+
+def test_an_uncaptured_row_is_not_claimed_by_another_rows_capture(tmp_path):
+    """Review R1: one capture fact must not stand for every committed row under the collector prefix."""
+    store = DailyBarsStore(tmp_path)
+    bare = _real_record("1102", "TWSE", "bb")
+    del bare.metadata["upstream_endpoint"]  # accepted row, no capture fact
+    store.write_records([_real_record("1101", "TWSE", "aa"), bare], ingest_run_id="r", default_market="TW")
+    cap = _lineage(tmp_path)["runs"]["r"]["captures"][0]
+    assert "row_source_prefix" not in cap and len(cap["row_source_ids"]) == 1
+    store.remove_rows(DAY, lambda row: row["symbol"].startswith("1101"))
+    assert store.lineage_venues(DAY) == set()
+    store.write_records([_real_record("1103", "TWSE", "aa")], ingest_run_id="r", default_market="TW")
+    store.remove_rows(DAY, lambda row: row["symbol"].startswith("1103"))
+    assert store.lineage_venues(DAY) == set()
+
+
+def test_attestation_reader_counts_only_committed_captures(tmp_path):
+    """Review R2: the survivorship capture reader agrees with lineage_venues after removals and interrupted runs."""
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE", status="traded"), _real_record("6488", "TPEx", status="traded")],
+                        ingest_run_id="r", default_market="TW")
+    assert _feed_venues(tmp_path) == store.lineage_venues(DAY) == {"TWSE", "TPEx"}
+    store.remove_rows(DAY, lambda row: row["symbol"].startswith("1101"))
+    assert _feed_venues(tmp_path) == store.lineage_venues(DAY) == {"TPEx"}
+
+    other = tmp_path / "other"
+    DailyBarsStore(other).write_records([_real_record("1101", "TWSE", status="traded")], ingest_run_id="r1", default_market="TW")
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(other, fault=_kill_at("after_lineage")).write_records(
+            [_real_record("6488", "TPEx", status="traded")], ingest_run_id="r2", default_market="TW")
+    assert DailyBarsStore(other).lineage_venues(DAY) == {"TWSE"}
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    assert {v for (_, v) in feed._read_captures_from_daily_bars(other, [DAY])} == {"TWSE"}
+
+
+def test_interrupted_replacement_keeps_the_committed_generations_run_facts(tmp_path):
+    """Review R3: the old run stays in lineage until the manifest swap publishes its replacement."""
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE", "aa")], ingest_run_id="old", default_market="TW")
+    changed = _real_record("1101", "TWSE", "bb")
+    changed.metadata["close"] = 11.0
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(tmp_path, fault=_kill_at("after_lineage")).write_records([changed], ingest_run_id="new", default_market="TW")
+    assert DailyBarsStore(tmp_path).lineage_venues(DAY) == {"TWSE"}
+    assert _feed_venues(tmp_path) == {"TWSE"}
