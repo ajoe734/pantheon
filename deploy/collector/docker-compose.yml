@@ -40,6 +40,9 @@ services:
       GEMINI_API_KEY_FILE: "/run/secrets/gemini_api_key"
       # Must be a model listed for the configured key (GET /v1beta/models); default gemini-2.5-flash
       COLLECTOR_GEMINI_MODEL: "${COLLECTOR_GEMINI_MODEL:-gemini-2.5-flash}"
+      # Optional installed-timer inventory (comma-separated source ids), passed through only when the
+      # host sets it. Unset stays unset in the container (timer_enabled unknown); never defaulted here.
+      COLLECTOR_SCHEDULED_SOURCE_IDS:
     volumes:
       - ./fetch-policy.json:/app/fetch-policy.json:ro
       # The whole data root is mounted at /data: status.json, bundles/ and state/ must all be
