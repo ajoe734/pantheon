@@ -12,7 +12,11 @@
       "73163d5471e4b2579c210d066e674e3f173d2dbd",
       "7e6cc8d9349272bffcda32d9c2694a24284b09d2"
     ],
-    "anchor": "539262941"
+    "anchor": "539262941",
+    "validation_source_anchor_before_rebase": "021ecd959",
+    "source_anchor_after_rebase": "dcbd74b64f5ad13c1d6faacecc7b0559a6226246",
+    "current_base": "f5ac1848cea773b18bd97c9ddf898e96c80cabd7",
+    "rebase_notes": "Rebased cleanly onto f5ac1848c after full-file verification. The five intervening commits touch only BFF meeting display and an advisory recovery packet; no change to the three reviewed script/test files, health contract or source-ingest runtime. Scoped file bytes match pre-rebase 021ecd959."
   },
   "contract_review": {
     "sources": [
@@ -118,7 +122,9 @@
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 /tmp/tw-review-regression-merged.py",
       "exit_code": 1,
-      "result": "18 failed, 277 deselected in 6.86s. The pytest collection plugin points only DEPLOY_SCRIPT to git show e73888f8f:scripts/deploy_nonprod_vm.sh; final negative tests and all other helpers are unchanged. All negative regressions fail on the merged source."
+      "result": "18 failed, 277 deselected in 6.86s. The pytest collection plugin points only DEPLOY_SCRIPT to git show e73888f8f:scripts/deploy_nonprod_vm.sh; final negative tests and all other helpers are unchanged. All negative regressions fail on the merged source.",
+      "replay_plugin": "import pytest\nfrom pathlib import Path\nclass Merged:\n    def pytest_collection_modifyitems(self, items):\n        for item in items:\n            item.module.DEPLOY_SCRIPT = Path(\"/tmp/tw-review-merged-deploy.sh\")\nraise SystemExit(pytest.main([\"scripts/test_deploy_nonprod_vm.py\", \"-q\", \"-k\", \"wrong_http_status or ok_body_on_503 or another_freshness_failure or never_echoes_free_text or shares_120_seconds or invalid_or_unready_200_body or malformed_other_dependency\"], plugins=[Merged()]))\n",
+      "replay_setup": "git show e73888f8f:scripts/deploy_nonprod_vm.sh > /tmp/tw-review-merged-deploy.sh; save replay_plugin above as /tmp/tw-review-regression-merged.py and run it with the provisioned checkout interpreter."
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'wrong_http_status or ok_body_on_503 or another_freshness_failure or malformed_other_dependency or never_echoes_free_text or shares_120_seconds or bounded_ready_verdict or bounded_wait or restore_ready_wait or manage_restore or runtime_waits_on_a_600s or readiness_call_sites or market_open_guard or readiness_timeout_rechecks'",
@@ -134,6 +140,16 @@
       "command": ".venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py -q (exploratory); timeout 600 ... (superseded mixed batch)",
       "exit_code": 143,
       "result": "Both exploratory batches were deliberately terminated and terminal exit status collected after finding old mocks that omitted the real HTTP/JSON contract. Neither is counted as passing. Initial focused batch also had 1 failure/16 passes before the curl status fixture was corrected; it is superseded by the 38-pass focused batch. Final verification reruns each complete file with timeout --kill-after=10 600 after fixture corrections."
+    },
+    {
+      "command": "timeout --kill-after=10 600 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q",
+      "exit_code": 0,
+      "result": "290 passed, 2 skipped in 534.77s (0:08:54). Full-file collection began before the last three malformed-peer-dependency cases were added; those three are included in the final 41-pass focused batch against the final guard. All terminal output and exit status collected."
+    },
+    {
+      "command": "timeout --kill-after=10 600 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q",
+      "exit_code": 0,
+      "result": "153 passed in 342.13s (0:05:42). Corrected HTTP fixture matches the service health contract. All terminal output and exit status collected."
     }
   ],
   "hosted_acceptance": {
