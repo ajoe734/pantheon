@@ -6602,6 +6602,7 @@ error() {{ LAST_REMOTE_DEPLOY_ERROR="$*"; echo "[remote-deploy] ERROR: $*" >&2; 
 sleep() {{ command sleep "${{REAL_SLEEP:-0}}"; }}
 validate_source_refresh_profile() {{ :; }}
 curl_with_retry() {{ echo "readyz-wait" >> "$CALLS"; }}
+wait_for_source_ingest_restore_readiness() {{ echo "restore-ready-wait" >> "$CALLS"; return 0; }}
 resolve_bounded_source_refresh_active_symbols() {{ SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS=2330.TW; }}
 check_taiwan_refresh_preflight() {{ echo '{{"status":"proceed"}}'; }}
 redact_bounded_refresh_log() {{ cat; }}
@@ -7164,6 +7165,40 @@ bounded_runtime_restore_from_state "{record}"
     assert record.exists() == bool(expected)
 
 
+
+
+@pytest.mark.parametrize("case", ["steady_start_fails", "wait_unexpected_exit"])
+def test_restore_error_branches_fail_closed_and_keep_the_record(tmp_path: Path, case: str) -> None:
+    host = _BoundedRuntimeHost(tmp_path)
+    record = _write_stale_record(host, "9001", phase="entered", enter_count=1, image=_SHA_A,
+                                 steady_ids="steady-sched steady-proj")
+    order = tmp_path / "order"
+    script = host._prelude() + host.fns + f"""
+bounded_runtime_retire_if_not_in_place() {{ return 1; }}
+wait_for_source_ingest_restore_readiness() {{ echo wait >> "{order}"; return 127; }}
+steady_posture_problem() {{ reason=""; }}
+eval "$(declare -f docker | sed '1s/docker/docker_base/')"
+docker() {{
+  case "$*" in
+    "start steady-sched"*) [[ "$CASE" != steady_start_fails ]] || return 1 ;;
+  esac
+  docker_base "$@"
+}}
+bounded_runtime_restore_from_state "{record}"; rc=$?
+echo "PART=$BOUNDED_RUNTIME_RESTORE_FAILED_PART"
+exit $rc
+"""
+    proc = subprocess.run(["bash", "-c", script], env={**host._env("", "", ""), "CASE": case},
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert record.exists(), "a failed restore keeps the record"
+    waited = order.exists()
+    if case == "steady_start_fails":
+        assert not waited, "no readiness wait after a known prerequisite failure"
+        assert "PART=steady_container_start" in proc.stdout
+    else:
+        assert waited
+        assert "PART=source_ingest_restore" in proc.stdout
 
 
 @pytest.mark.parametrize("image", ["", _SHA_OLD])
