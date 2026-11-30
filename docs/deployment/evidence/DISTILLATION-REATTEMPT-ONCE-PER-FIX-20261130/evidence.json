@@ -297,12 +297,16 @@
     {
       "owner": "RC2 discovery coordinator 2dc972b7 / #8062 and #8106 acceptance owners",
       "finding": "Historical evidence scripts selecting priority_reason LIKE fixed_defect_reattempt:<single-code>:% do not parse the new multi-fix carrier. Use this task's committed read-only first-24h probe for per-fix selection counts, including citation and compiler codes; historical evidence manifests remain unchanged."
+    },
+    {
+      "owner": "Development-tooling worker temporary-directory lifecycle owner",
+      "finding": "During this dispatch the inherited pytest-1 basetemp disappeared mid-run, yielding 166 fixture errors and one failure (exit 1). Cause of removal not established. Separate worker-only run passes 115; full regression repeated with a distinct explicit basetemp. Controller-only 30s diagnostic timed out (exit 124) and is not counted as passing. No tooling change or duplicate fix task opened here."
     }
   ],
   "base_refresh": {
-    "base": "2653735d43610fafa90ce4cdb1a120442cc2347c",
-    "command": "git fetch --no-tags origin dev && git rebase origin/dev",
-    "result": "Clean worktree before refresh; rebase completed with terminal exit 0. Rejected previous head retained in raw_measurement_reference."
+    "base": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "command": "git fetch origin dev; git rebase origin/dev; git merge --no-commit --no-ff -s ours 299724ddfc46a66e01c3b3db417f60c280a49238",
+    "result": "Rebased task patches on current dev including Collector fixture repair #8125. Skipped duplicate pre-rebase patch ancestors. Retained previously published PR head as merge parent for normal non-force publication; restored historical ci_return_triage evidence. No collector source or tests changed by this task."
   },
   "raw_measurement_reference": {
     "commit": "ba5cf38c3bf30e5742dda523bde4761c48f138de",
@@ -312,5 +316,65 @@
     "read_command": "git show ba5cf38c3bf30e5742dda523bde4761c48f138de:docs/deployment/evidence/DISTILLATION-REATTEMPT-ONCE-PER-FIX-20261130/evidence.json",
     "digest_encoding": "UTF-8 JSON, ensure_ascii=False, sort_keys=True, separators=(comma,colon); no trailing newline",
     "purpose": "Previously published immutable evidence holds full citation rows and raw event details. This manifest keeps counts, every retry outcome, and the unchanged executable hosted probe."
+  },
+  "ci_return_triage": {
+    "observed_at": "2026-11-30T16:35:00Z",
+    "returned_pr": 8121,
+    "returned_head": "0d1717b31dc71b97953a7e2691013bcf5ca2419c",
+    "failed_check": "Test sweep (shard 9)",
+    "job_url": "https://github.com/ajoe734/pantheon/actions/runs/46453220921/job/141989760310",
+    "ci_result": "deploy/collector/tests/test_spiders_and_pollers.py: 1 failed, 85 passed in 3.59s; shard 9: 70 files passed, 1 failed; terminal exit 1",
+    "failed_node": "deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent",
+    "root_cause": "Fixed November 2026 fixture uses the real runner clock. At 2026-11-30T16:00:00Z Taipei enters December; TaifexVixSpider.collect correctly records daily:202611 as a completed historical month on the first run. The second run returns zero items, contradicting the test's fixed current-month expectation of one. No distillation source/test change causes this failure.",
+    "local_real_clock_command": "timeout 60 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent -q --tb=short",
+    "local_real_clock_result": "1 failed in 0.46s; terminal exit 1; identical empty second-run item set",
+    "base_reproduction": {
+      "base": "ee2459581502353545047f6cac8d00e68ea073ea",
+      "method": "git archive origin/dev deploy/collector into TemporaryDirectory; execute the same pytest node against the extracted test with the provisioned Python, cwd=scratch and timeout=30. Scratch tree automatically removed after terminal output collection.",
+      "result": "1 failed in 0.38s; pytest and enclosing batch terminal exit 1; identical assertion",
+      "identical_base_and_task_blobs": {
+        "deploy/collector/collector_stack/spiders.py": "1d1b0c598c9681d127d4ef61b8ec022605cbb83e",
+        "deploy/collector/collector_stack/runner.py": "b7583325801d30697a621a03cd2ba0e8cc2bfd48",
+        "deploy/collector/tests/test_spiders_and_pollers.py": "18a960611ce3364783d833c923a2ea33d1c2574b"
+      }
+    },
+    "clock_boundary_reproduction": {
+      "method": "Separate bounded pytest subprocesses; unittest.mock.patch only collector_stack.runner.utc_iso(None) to the stated timestamp; preserve original utc_iso(value) for explicit values. No repository test, runtime clock or source modified.",
+      "2026-11-30T15:59:59Z": "1 passed in 0.33s; terminal exit 0",
+      "2026-11-30T16:00:00Z": "1 failed in 0.37s; terminal exit 1",
+      "enclosing_batch": "Both expected exit statuses asserted; terminal exit 0"
+    },
+    "source_regression": {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_demand_priority.py -q --tb=short",
+      "result": "413 passed, 15 existing deprecation warnings in 108.12s; terminal exit 0",
+      "register_awk": "table_rows=317, invalid_rows=4, expected_awk_fields=5; terminal exit 1. Same four pre-existing malformed rows (111,293,294,731); only assigned class row 253 edited, five fields preserved.",
+      "json_and_diff_check": "python3 -m json.tool evidence.json and git diff --check: terminal exit 0"
+    },
+    "latest_base_refresh": "Rebased on dev ee2459581502353545047f6cac8d00e68ea073ea; retained the previously published task head as a merge parent for normal non-force publication. No collector source or tests changed.",
+    "disposition": "External source-class hold, not a distillation regression or a tooling repair. Existing RC1 required-check timing class / market-data coordinator cb4f6795 owns the dated-fixture instance; original VIX task REGIME-DATA-COLLECTOR-TAIWAN-VIX-20261114 is done (owner Claude2, reviewer Claude). No collector files changed in this task and no duplicate task opened. Required CI, fresh independent exact-head review and merge remain pending."
+  },
+  "ci_fixture_recovery": {
+    "collector_repair_pr": 8125,
+    "collector_repair_merge": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "collector_validation": {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_spiders_and_pollers.py -q --tb=short",
+      "result": "86 passed in 5.21s",
+      "terminal_exit_status": 0
+    },
+    "source_validation": {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_demand_priority.py --basetemp=/tmp/distillation-reattempt-validation-20261130-1747 -q --tb=short",
+      "result": "413 passed, 15 existing deprecation warnings in 132.20s (0:02:12)",
+      "terminal_exit_status": 0
+    },
+    "required_ci": "pending new published head; historical failure above retained for audit",
+    "hosted_acceptance": "Unchanged: exact dev switch and read-only first <=24h per-fix/outcome proof still required; no source merge/deployment/acceptance claim.",
+    "initial_validation_anomaly": {
+      "full_regression": "1 failed, 246 passed, 166 errors in 150.43s; terminal exit 1. Pytest basetemp vanished while running, causing FileNotFoundError in fixture creation. This run is not counted as passing.",
+      "controller_diagnostic": "timeout 30 controller-only diagnostic: terminal exit 124; not passed.",
+      "worker_diagnostic": "worker-only fail-fast: 115 passed, 2 warnings in 33.34s; terminal exit 0.",
+      "resolution": "Repeat full original suite with a distinct explicit --basetemp outside the disappearing inherited pytest parent; no product or test code change."
+    },
+    "evidence_integrity": "PASS: archived file SHA-256 and Git blob, all three collection digests, executable hosted probe byte-identical to published prior head; exit 0.",
+    "register_awk": "Target line 253 fields=5, exit 0. Whole file: table_rows=317, invalid_rows=4, expected_awk_fields=5; exit 1. Current dev has identical malformed rows at 111,293,294,731; residual unchanged."
   }
 }
