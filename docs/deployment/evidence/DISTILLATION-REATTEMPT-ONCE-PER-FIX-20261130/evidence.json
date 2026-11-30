@@ -1003,7 +1003,10 @@
           "note": "Only live event is the retry of a pre-11/28 historical adapter refusal"
         }
       ],
-      "attribution": "Reconstructed from a live error followed by a later extraction result on a source with one defect-reattempted queue row. Old code matches the live error; no durable original fix label survives demand writes. The 18 sequences are evidence-based inference, not fabricated historic labels. Seven other sources were retried from historical adapter refusals and their retry itself produced the only live error; one source has no retry flag."
+      "attribution": "Reconstructed from a live error followed by a later extraction result on a source with one defect-reattempted queue row. Old code matches the live error; no durable original fix label survives demand writes. The 18 sequences are evidence-based inference, not fabricated historic labels. Seven other sources were retried from historical adapter refusals and their retry itself produced the only live error; one source has no retry flag.",
+      "sources_with_existing_defect_reattempt_flag": 25,
+      "live_error_sources_without_any_retry_flag": 1,
+      "already_historical_refusal_retries_that_produced_live_error": 7
     }
   },
   "runtime_budget": {
@@ -1030,7 +1033,12 @@
       "target_row": "target_line=253, fields=5; exit 0",
       "disposition": "All four malformed rows predate this task and match origin/dev. Only the assigned class row was edited; its five fields are preserved. Residual recorded for register owner."
     },
-    "final_regression": "pending final bounded batch",
+    "final_regression": {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_demand_priority.py -q --tb=short",
+      "result": "413 passed, 15 warnings in 148.22s (0:02:28)",
+      "terminal_exit_status": 0,
+      "warnings": "Existing jsonschema.RefResolver, httpx/Starlette and FastAPI on_event deprecations."
+    },
     "diff_check": "passed"
   },
   "hosted_acceptance": {
@@ -1061,6 +1069,15 @@
     {
       "owner": "Problem-register documentation owner / RC2 coordinator 2dc972b7",
       "finding": "Whole-register awk finds pre-existing malformed rows at lines 111 (7 fields), 293, 294 and 731 (6 fields each); origin/dev has the exact same four. Task-scoped class row line 253 has five fields and is the only row edited, as instructed. Global format check remains failed until owning lanes repair their rows."
+    },
+    {
+      "owner": "RC2 discovery coordinator 2dc972b7 / #8062 and #8106 acceptance owners",
+      "finding": "Historical evidence scripts selecting priority_reason LIKE fixed_defect_reattempt:<single-code>:% do not parse the new multi-fix carrier. Use this task's committed read-only first-24h probe for per-fix selection counts, including citation and compiler codes; historical evidence manifests remain unchanged."
     }
-  ]
+  ],
+  "base_refresh": {
+    "base": "4d06dac2efd466970af8aed2fc22b638f519588d",
+    "command": "git fetch --no-tags origin dev; git rebase origin/dev",
+    "result": "Task branch is up to date with current dev; clean before refresh. Rebase terminal exit 0."
+  }
 }
