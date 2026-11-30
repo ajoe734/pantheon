@@ -128,6 +128,11 @@
       "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 -m json.tool <evidence.json>",
       "exit_code": 0,
       "result": "Shell syntax, whitespace and evidence JSON parsing pass."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py -q (exploratory); timeout 600 ... (superseded mixed batch)",
+      "exit_code": 143,
+      "result": "Both exploratory batches were deliberately terminated and terminal exit status collected after finding old mocks that omitted the real HTTP/JSON contract. Neither is counted as passing. Initial focused batch also had 1 failure/16 passes before the curl status fixture was corrected; it is superseded by the 38-pass focused batch. Final verification reruns each complete file with timeout --kill-after=10 600 after fixture corrections."
     }
   ],
   "hosted_acceptance": {
