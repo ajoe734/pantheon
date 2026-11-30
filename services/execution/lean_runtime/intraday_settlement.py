@@ -483,6 +483,7 @@ def supersede_pending_decision(
         "retired_at": retired_at, "retired_binding_id": binding_id,
         "replacement_binding_id": replacement_binding_id,
         "target_day": pending["plan"]["target_day"],
+        "target_open_before_retirement": parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(retired_at),
     })
 
 
@@ -492,6 +493,7 @@ def advance_decision(
     bar_reader: BarReader,
     *,
     now: Any,
+    settlement_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Move one decision through steps 5 and 6 using immutable first-write records.
 
@@ -509,7 +511,8 @@ def advance_decision(
         outcome = settle(pending, bars, now=now)
         if outcome["status"] == STATUS_PENDING:
             return outcome
-        settled = store.put_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX, outcome)
+        settled = store.put_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX,
+                                            {**outcome, **dict(settlement_context or {})})
     if settled["status"] != STATUS_SETTLED:
         return dict(settled)
     if plan["bar_frequency"] == DAILY_FREQUENCY:

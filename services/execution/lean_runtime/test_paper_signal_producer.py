@@ -5685,3 +5685,189 @@ def test_runner_keeps_retired_bindings_out_of_agora_consumer_and_active_count(tm
     assert consumer.consume.call_args.args[0] == [active]
     assert producer.tick.call_args.args[0] == [active, retired]
     assert json.loads(health.read_text())["active_binding_count"] == 1
+
+
+def retirement_r2_case(*, with_replacement_decision=True):
+    """Recorded hosted order shape, retimed to the December 1 publication."""
+    from copy import deepcopy
+    from services.execution.lean_runtime.intraday_settlement import index_slot_id
+    raw, old = recorded_parked_decision()
+    old.update(status="retired", deployment_mode="paper", retired_at="2026-12-01T10:00:00Z",
+               replacement_binding_id="rb-r2-new")
+    new = {**old, "binding_id": "rb-r2-new", "status": "active", "artifact_version": "1.3.0",
+           "artifact_id": "artifact-pool-v3", "effective_at": old["retired_at"],
+           "metadata": {"replacement_kind": "forward", "replacement_parent_binding_id": old["binding_id"]}}
+    new.pop("retired_at")
+    new.pop("replacement_binding_id")
+    stores = {old["binding_id"]: InMemoryPendingSignalStore(), new["binding_id"]: InMemoryPendingSignalStore()}
+    pendings = []
+    for binding, day, target, expiry, checksum in (
+        (old, "2026-11-30", "2026-12-01", "2026-12-02", "sha256:old-envelope"),
+        (new, "2026-12-01", "2026-12-02", "2026-12-03", "sha256:new-envelope"),
+    ):
+        if binding is new and not with_replacement_decision:
+            continue
+        pending = deepcopy(raw["#intraday-pending"])
+        did = "dec-r2-" + day
+        pending.update(decision_id=did, binding_id=binding["binding_id"])
+        pending.pop("grading_marks", None)
+        pending["plan"].update(decision_day=day, target_day=target, decision_time=day + "T10:01:00Z",
+            execution_target_bar_start=target + "T01:00:00Z", expires_at=expiry + "T00:55:00Z")
+        out = pending["decision_out"]
+        out.update(decision_id=did, signal_id="sig-r2-" + day, run_id="run-r2-" + day,
+                   timestamp=day + "T10:01:00Z", binding_id=binding["binding_id"])
+        out["metadata"].update(decision_id=did, artifact_checksum=checksum, artifact_version=binding["artifact_version"],
+                               artifact_id=binding["artifact_id"])
+        for member in out["metadata"]["portfolio_member_views"].values():
+            member.pop("joined_at", None)
+            if binding is new:
+                member["joined_at"] = "2026-11-18T07:00:00Z"
+        store = stores[binding["binding_id"]]
+        store.put_decision_record(index_slot_id(binding["binding_id"], day, 0), {"decision_id": did})
+        store.put_decision_record(did + "#intraday-pending", pending)
+        pendings.append(pending)
+    emitter = RecordedDecisionTelemetry(old)
+    def store_for(binding):
+        return stores[binding if isinstance(binding, str) else binding["binding_id"]]
+    def price_reader(symbol, day, now):
+        return [{"symbol": symbol, "bar_frequency": "1d", "bar_start": day + "T01:00:00Z",
+                 "bar_availability_ts": day + "T08:00:00Z", "open": 220.0}]
+    emitters = {b["binding_id"]: RecordedDecisionTelemetry(b) for b in (old, new)}
+    producer = _RealPaperSignalProducer(store_for, lambda *_: [], daily_bar_reader=price_reader,
+                                      telemetry_for=lambda b: emitters[b["binding_id"]])
+    return producer, stores, old, new, pendings
+
+
+def test_r2_shared_runtime_routes_original_identity_once_in_target_open_order():
+    producer, stores, old, new, pending = retirement_r2_case()
+    now = "2026-12-02T09:00:00Z"
+    new["metadata"]["private_configuration"] = {"opaque": "do-not-copy-to-settlement"}
+    assert producer.tick([new, old], now) == {old["binding_id"]: 1, new["binding_id"]: 1}
+    assert producer.tick([old, new], now) == {old["binding_id"]: 0, new["binding_id"]: 0}
+    assert stores[old["binding_id"]].queue_depth() == 0
+    signals = stores[new["binding_id"]].get_pending()
+    assert [s["signal_id"] for s in signals] == [p["decision_out"]["signal_id"] for p in pending]
+    first = signals[0]
+    origin = first["metadata"]["decision_origin"]
+    assert origin["binding_id"] == old["binding_id"] and origin["artifact_version"] == old["artifact_version"]
+    assert first["binding_id"] == new["binding_id"] and first["timestamp"] == now
+    assert first["metadata"]["market_price"] == 220
+    saved = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
+    assert saved["release_binding"]["metadata"] == {}
+    for signal, p in zip(signals, pending):
+        store = stores[p["binding_id"]]
+        did = p["decision_id"]
+        assert signal["metadata"]["decision_id"] == did
+        assert signal["journey_id"] == store.get_decision_record(did + "#journey")["journey_id"]
+        assert store.get_decision_record(did + "#intraday-pending") == p
+        assert store.get_decision_record(did + "#intraday-enqueued")["released_to_binding_id"] == new["binding_id"]
+
+
+def test_r2_replacement_pending_next_open_preserves_healthy_binding():
+    producer, stores, old, new, pending = retirement_r2_case()
+    assert producer.tick([new, old], "2026-12-01T23:30:00Z") == {
+        old["binding_id"]: 1, new["binding_id"]: 0,
+    }
+    assert producer.degraded_bindings == {}
+    assert producer.tick([new, old], "2026-12-01T23:45:00Z") == {
+        old["binding_id"]: 0, new["binding_id"]: 0,
+    }
+    assert producer.degraded_bindings == {}
+    assert stores[new["binding_id"]].queue_depth() == 1
+    assert stores[new["binding_id"]].get_decision_record(
+        pending[1]["decision_id"] + "#intraday-settlement",
+    ) is None
+
+
+def test_r2_missing_open_without_later_target_is_ordinary_pending():
+    producer, stores, old, new, pending = retirement_r2_case(with_replacement_decision=False)
+    producer._daily_bar_reader = lambda *args: []
+    assert sum(producer.tick([new, old], "2026-12-01T23:30:00Z").values()) == 0
+    assert producer.degraded_bindings == {}
+    assert stores[old["binding_id"]].get_decision_record(
+        pending[0]["decision_id"] + "#intraday-settlement",
+    ) is None
+
+
+def test_r2_incompatible_or_absent_successor_and_post_cutover_keep_supersession():
+    for field, value in (("runtime_id", "different"), ("capital_pool_id", "different"),
+                         ("tenant_id", "other-tenant"), ("status", "paused"), ("binding_id", "absent")):
+        producer, stores, old, new, pending = retirement_r2_case(with_replacement_decision=False)
+        new[field] = value
+        producer.tick([old] if field == "binding_id" else [new, old], "2026-12-01T23:30:00Z")
+        outcome = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
+        assert outcome["reason"] == "superseded_by_publication"
+        assert outcome["target_open_before_retirement"] is True
+        assert all(s.queue_depth() == 0 for s in stores.values())
+    for cutover in ("2026-12-01T01:00:00Z", "2026-12-01T00:59:00Z"):
+        producer, stores, old, new, pending = retirement_r2_case(with_replacement_decision=False)
+        old["retired_at"] = cutover
+        producer.tick([new, old], "2026-12-01T23:30:00Z")
+        outcome = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
+        assert outcome["reason"] == "superseded_by_publication" and not outcome["target_open_before_retirement"]
+        assert stores[new["binding_id"]].queue_depth() == 0
+
+
+def test_r2_missing_open_waits_without_overtaking_then_expires_or_uses_timely_official_row():
+    producer, stores, old, new, pending = retirement_r2_case()
+    original_reader = producer._daily_bar_reader
+    producer._daily_bar_reader = lambda *args: [] if args[1] == "2026-12-01" else original_reader(*args)
+    assert sum(producer.tick([new, old], "2026-12-01T23:30:00Z").values()) == 0
+    assert producer.degraded_bindings == {old["binding_id"]: "earlier_target_settlement_pending"}
+    assert stores[new["binding_id"]].get_decision_record(pending[1]["decision_id"] + "#intraday-settlement") is None
+    assert producer.tick([new, old], "2026-12-02T09:00:00Z")[new["binding_id"]] == 1
+    assert producer.degraded_bindings == {}
+    outcome = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
+    assert outcome["reason"] == "target_session_not_reconciled_by_expiry" and outcome["fill"] is None
+    [expiry] = [e for e in producer._telemetry_for(new).events if e["metadata"].get("decision_status") == "expired_no_price"]
+    assert expiry["binding_id"] == new["binding_id"]
+    assert expiry["metadata"]["decision_origin"]["binding_id"] == old["binding_id"]
+    assert expiry["metadata"]["reason_code"] == "target_session_not_reconciled_by_expiry"
+    assert stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-enqueued") is None
+
+
+def test_r2_preserves_preexisting_settlement_and_deduplicates_destination_processed_signal():
+    for preexisting in (False, True):
+        producer, stores, old, new, pending = retirement_r2_case(with_replacement_decision=False)
+        store = stores[old["binding_id"]]
+        did = pending[0]["decision_id"]
+        if preexisting:
+            store.put_decision_record(did + "#intraday-settlement", {"status": "settled", "fill": {"price": 219}})
+        else:
+            stores[new["binding_id"]].mark_processed(pending[0]["decision_out"]["signal_id"])
+        assert sum(producer.tick([new, old], "2026-12-01T23:30:00Z").values()) == 0
+        assert stores[new["binding_id"]].queue_depth() == 0
+        if preexisting:
+            assert store.get_decision_record(did + "#intraday-settlement") == {"status": "settled", "fill": {"price": 219}}
+
+
+def test_r2_failed_retired_index_holds_shared_queue_but_preserves_current_and_unrelated_production():
+    producer, stores, old, new, _ = retirement_r2_case()
+    original_get = stores[old["binding_id"]].get_decision_record
+    def fail_index(key):
+        if key.startswith("intraday-pending-index"):
+            raise OSError("unreadable old index")
+        return original_get(key)
+    stores[old["binding_id"]].get_decision_record = fail_index
+    producer._produce_current = MagicMock(return_value=3)
+    other = {"binding_id": "unrelated", "status": "active"}
+    # An unrelated binding keeps the ordinary produce path and its isolation.
+    original_produce = producer.produce
+    producer.produce = lambda binding, now: 4 if binding is other else original_produce(binding, now)
+    counts = producer.tick([old, new, other], "2026-12-02T09:00:00Z")
+    assert counts == {old["binding_id"]: 0, new["binding_id"]: 3, "unrelated": 4}
+    producer._produce_current.assert_called_once_with(new, new["binding_id"], "2026-12-02T09:00:00Z")
+    assert old["binding_id"] in producer.degraded_bindings
+    assert stores[new["binding_id"]].queue_depth() == 0
+
+
+def test_r2_chained_publications_follow_explicit_lineage_and_reject_cycles_or_pool_changes():
+    producer, stores, old, new, _ = retirement_r2_case(with_replacement_decision=False)
+    final = {**new, "binding_id": "rb-r2-final"}
+    new.update(status="retired", retired_at="2026-12-02T10:00:00Z", replacement_binding_id=final["binding_id"])
+    stores[final["binding_id"]] = InMemoryPendingSignalStore()
+    assert producer._shared_successor(old, {b["binding_id"]: b for b in (old, new, final)}) == final
+    final["capital_pool_id"] = "other"
+    assert producer._shared_successor(old, {b["binding_id"]: b for b in (old, new, final)}) is None
+    new["replacement_binding_id"] = old["binding_id"]
+    assert producer._shared_successor(old, {b["binding_id"]: b for b in (old, new)}) is None
