@@ -6236,6 +6236,28 @@
  ],
  "runtime_budgets": [
   {
+   "name": "/tmp/lifecycle-projector.health",
+   "kind": "ephemeral_health_file",
+   "owner": "trade_journey / RC3 WP3.4",
+   "task": "TRADE-JOURNEY-PROJECTOR-HEALTHCHECK-NO-PROCESS-20261130",
+   "register_class": "RC3",
+   "writer": "services/trade_journey/lifecycle_projector.py ContainerHealthFile.maybe_write, called by run_worker after polling",
+   "bound_status": "bounded",
+   "cadence": "At most once per 5 seconds (17280 rewrites/day); every 5 to 30 seconds as completed poll ticks permit, with idle wait capped at 30 seconds; blocked polling stops refresh and expires readiness",
+   "count_at_hosted_scale": "One steady file on the single projector container filesystem, plus one transient same-directory .tmp sibling during atomic replace; outside all volumes",
+   "size": "Epoch seconds plus a 0/1 readiness bit and newline, normally 13 bytes and always under 2 KB; transient replacement has the same bound",
+   "growth_per_day": "0 net bytes and 0 net files; overwrite only, no history",
+   "cap": "One health file under 2 KB, plus at most one transient .tmp replacement; no append or unbounded names",
+   "cleanup": "Atomic rename consumes .tmp; finally removes a failed temporary write; startup removes any old health and .tmp files; container recreation on every deploy discards both",
+   "readers": [
+    "docker-compose.yml loop-run-projector-scheduler CMD-SHELL healthcheck"
+   ],
+   "bound_proof": {
+    "file": "services/trade_journey/lifecycle_projector.py",
+    "contains": "CONTAINER_HEALTH_WRITE_SECONDS = 5.0"
+   }
+  },
+  {
    "bound_proof": {
     "contains": "MAX_PARTITIONS",
     "file": "services/source_ingestion/daily_bars_completion.py"

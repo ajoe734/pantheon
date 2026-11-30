@@ -48,13 +48,10 @@ def test_canonical_lifecycle_projector_is_default_and_owns_both_read_models():
     assert projector["depends_on"]["telemetry"]["condition"] == "service_healthy"
     assert "operator-bff" not in projector["depends_on"]
     healthcheck = projector["healthcheck"]["test"]
-    assert healthcheck == [
-        "CMD",
-        "python",
-        "-m",
-        "services.trade_journey.lifecycle_projector",
-        "healthcheck",
-    ]
+    # AC1 replaces the former Python/DB probe; AC3 preserves its cadence.
+    assert healthcheck[0] == "CMD-SHELL"
+    assert "LIFECYCLE_PROJECTOR_HEALTH_FILE" in healthcheck[1]
+    assert "python" not in healthcheck[1]
 
     bff = services["operator-bff"]
     bff_environment = bff["environment"]
