@@ -765,3 +765,32 @@ def test_removing_the_only_row_with_a_status_makes_the_capture_status_unknown(tm
     assert "non_traded" in _feed_captures(tmp_path)[(DAY, "TWSE")]
     store.remove_rows(DAY, lambda row: row["symbol"].startswith("1102"))
     assert "non_traded" not in _feed_captures(tmp_path)[(DAY, "TWSE")]
+
+from services.source_ingestion.candidate_pool_market_feed import _read_captures_from_daily_bars as _feed_read  # noqa: E402
+
+def test_chained_failure_interrupted_capture_is_not_adopted_by_later_uncaptured_row(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record('1101', 'TWSE', status='traded')], ingest_run_id='r', default_market='TW')
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(tmp_path, fault=_kill_at('after_lineage')).write_records(
+            [_real_record('6488', 'TPEx', bundle='bb', status='traded'),
+             _real_record('6489', 'TPEx', bundle='cc', status='traded')], ingest_run_id='r', default_market='TW')
+    assert store.lineage_venues(DAY) == {'TWSE'}
+    bare = _real_record('6488', 'TPEx', bundle='bb', status='traded')
+    del bare.metadata['upstream_endpoint']
+    store.write_records([bare], ingest_run_id='r', default_market='TW')
+    actual = _feed_read(tmp_path, [DAY])
+    assert store.lineage_venues(DAY) == {v for _, v in actual} == {'TWSE'}, actual
+
+
+def test_chained_failure_failed_bundle_digest_does_not_survive_next_successful_write(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record('6488', 'TPEx', bundle='cc', status='traded')], ingest_run_id='r', default_market='TW')
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(tmp_path, fault=_kill_at('after_lineage')).write_records(
+            [_real_record('6488', 'TPEx', bundle='aa', status='traded'),
+             _real_record('6489', 'TPEx', bundle='aa', status='traded')], ingest_run_id='r', default_market='TW')
+    assert {c['bundle_sha12'] for c in store.read_manifest(DAY)['lineage_captures']['r']} == {'cc' * 6}
+    store.write_records([_real_record('1101', 'TWSE', status='traded')], ingest_run_id='later', default_market='TW')
+    actual = _feed_read(tmp_path, [DAY], include_symbols=False)
+    assert actual[(DAY, 'TPEx')]['ref'].endswith('#' + 'cc' * 6), actual

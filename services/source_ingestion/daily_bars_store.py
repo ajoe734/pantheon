@@ -853,6 +853,15 @@ class DailyBarsStore:
         previous = self._committed_ids(trade_date) if retain_previous else {}
         referenced = {r["lineage_ref"] for r in rows} | set(previous)
         doc["runs"] = {k: v for k, v in doc["runs"].items() if k in referenced}  # drop runs no row refers to
+        if retain_previous:
+            # capture claims a write left in the shared lineage but never committed (interrupted after the lineage
+            # write) are stale: the old captures come from the committed manifest, only incoming evidence composes
+            bound = (self.read_manifest(trade_date) or {}).get("lineage_captures")
+            if isinstance(bound, dict):
+                for rid, held_run in doc["runs"].items():
+                    held_run["captures"] = [dict(c) for c in bound.get(rid) or ()]
+                    if not held_run["captures"]:
+                        held_run.pop("captures")
         for rid, held_run in doc["runs"].items():
             if retain_previous and held_run.get("captures"):
                 held_run["captures"] = expand_prefix_captures(held_run["captures"], previous.get(rid, set()))
