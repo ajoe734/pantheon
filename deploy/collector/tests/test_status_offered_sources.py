@@ -115,8 +115,32 @@ def test_unset_inventory_keeps_legacy_unknown(tmp_path):
     assert config.sources["collector-tw-twse-t86"].offering(worker_env)["offered"] is True
 
 
-def test_blank_inventory_line_is_transported_verbatim_not_defaulted(tmp_path):
-    # Compose never synthesises a value: only an operator-written blank line yields "" (documented in
-    # README as unsupported; omit the line instead). Policy-layer blank handling is outside this task.
-    worker_env = _container_env(_render(tmp_path, f"{INVENTORY}=")["collector-worker"])
-    assert worker_env[INVENTORY] == ""
+@pytest.mark.parametrize("inventory_value", ["", "   ", " , ,"])
+def test_blank_inventory_keeps_legacy_unknown_offering(tmp_path, inventory_value):
+    # An operator-written blank/whitespace line is transported verbatim but is not an authoritative
+    # inventory: the effective offering must equal the unset case, never no_timer for every source.
+    worker_env = _container_env(_render(tmp_path, f"{INVENTORY}={inventory_value}")["collector-worker"])
+    assert INVENTORY in worker_env and worker_env[INVENTORY].strip(" ,") == ""
+    config = load_collector_config(env={})
+    for sid, policy in config.sources.items():
+        offering = policy.offering(worker_env)
+        assert offering["timer_enabled"] is None, sid
+        assert "no_timer" not in (offering["offered_reason"] or ""), sid
+        assert offering == policy.offering({k: v for k, v in worker_env.items() if k != INVENTORY}), sid
+    t86 = config.sources["collector-tw-twse-t86"].offering(worker_env)
+    assert t86 == {"offered": True, "offered_reason": None, "policy_enabled": True, "timer_enabled": None}
+
+
+def test_explicit_inventory_ids_are_trimmed_and_authoritative(tmp_path):
+    raw = " collector-tw-twse-t86 , ,collector-tw-tpex-price-history "
+    worker_env = _container_env(_render(tmp_path, f"{INVENTORY}={raw}")["collector-worker"])
+    config = load_collector_config(env={})
+    t86 = config.sources["collector-tw-twse-t86"].offering(worker_env)
+    assert t86 == {"offered": True, "offered_reason": None, "policy_enabled": True, "timer_enabled": True}
+    assert config.sources["collector-tw-tpex-price-history"].offering(worker_env)["timer_enabled"] is True
+    for sid, policy in config.sources.items():
+        if sid in {"collector-tw-twse-t86", "collector-tw-tpex-price-history"} or not policy.enabled:
+            continue
+        omitted = policy.offering(worker_env)
+        assert omitted["offered"] is False and omitted["timer_enabled"] is False
+        assert "no_timer" in omitted["offered_reason"], sid
