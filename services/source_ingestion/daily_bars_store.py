@@ -275,6 +275,73 @@ def _capture_of(sources: Sequence[Mapping[str, Any]], metadata: Mapping[str, Any
             "bundle_sha12": str(collector.get("bundle_sha256") or "")[:12]}
 
 
+def capture_row_matcher(cap: Mapping[str, Any]) -> Callable[[str], bool] | None:
+    """Row ``source_id`` predicate of one stored capture, or None when the capture names no row evidence (an older
+    capture without ``row_source_id``: it counts when its run is committed). Three stored forms are read: the legacy
+    one entry per row (``row_source_id``), the explicit list (``row_source_ids``) and the collector prefix
+    (``row_source_prefix``: every row id the collector minted as ``collector:<id>:...``)."""
+    exact: set[str] = set()
+    if "row_source_id" in cap:
+        exact.add(str(cap["row_source_id"]))
+    exact.update(str(i) for i in cap.get("row_source_ids") or ())
+    prefix = str(cap.get("row_source_prefix") or "")
+    if not exact and not prefix and "row_source_ids" not in cap:
+        return None
+    return lambda sid: sid in exact or bool(prefix and sid.startswith(prefix))
+
+
+def compact_captures(captures: Sequence[Mapping[str, Any]], committed_ids: set[str]) -> list[dict[str, Any]]:
+    """One active representation of a run's captures: one entry per capture fact (venue, collector source id,
+    upstream endpoint, bundle sha), not per row. The exact row join is kept as ``row_source_prefix`` when every
+    row id of the collector is minted under ``collector:<id>:`` and the collector feeds one venue only, and as the
+    explicit ``row_source_ids`` list otherwise. Only evidence a committed row of the run backs is kept; an entry
+    with no row evidence at all keeps its older meaning (the run being committed is enough)."""
+    facts = ("venue", "collector_source_id", "upstream_endpoint", "bundle_sha12")
+    venues_of: dict[str, set[str]] = {}
+    for cap in captures:
+        venues_of.setdefault(str(cap.get("collector_source_id") or ""), set()).add(str(cap.get("venue") or ""))
+    groups: dict[str, dict[str, Any]] = {}
+    for cap in captures:
+        matcher = capture_row_matcher(cap)
+        cid = str(cap.get("collector_source_id") or "")
+        prefix = f"collector:{cid}:"
+        key = _canonical({k: cap.get(k) for k in facts})
+        group = groups.setdefault(key, {**{k: cap.get(k) for k in facts}, "status_known": False,
+                                        "_ids": set(), "_prefix": False, "_plain": False})
+        group["status_known"] = bool(group["status_known"] or cap.get("status_known"))
+        if matcher is None:
+            group["_plain"] = True
+            continue
+        ids = {str(cap["row_source_id"])} if "row_source_id" in cap else set()
+        ids.update(str(i) for i in cap.get("row_source_ids") or ())
+        if cap.get("row_source_prefix"):
+            if cap["row_source_prefix"] == prefix and len(venues_of[cid]) == 1:
+                group["_prefix"] = True
+            else:  # not the plain collector form: list what the run committed under it
+                ids.update(sid for sid in committed_ids if matcher(sid))
+        group["_ids"].update(ids)
+    out: list[dict[str, Any]] = []
+    for group in groups.values():
+        cid = str(group["collector_source_id"] or "")
+        prefix = f"collector:{cid}:"
+        ids = {i for i in group.pop("_ids") if i in committed_ids}
+        use_prefix = group.pop("_prefix")
+        plain = group.pop("_plain")
+        if not use_prefix and len(venues_of.get(cid, ())) == 1 and ids and all(i.startswith(prefix) for i in ids):
+            use_prefix = True  # the per-row entries of one single venue collector fold into its prefix
+        if use_prefix:
+            if not any(i.startswith(prefix) for i in committed_ids):
+                continue
+            group["row_source_prefix"] = prefix
+            ids = {i for i in ids if not i.startswith(prefix)}
+        elif not ids and not plain:
+            continue  # row evidence named only rows that are no longer committed
+        if ids:
+            group["row_source_ids"] = sorted(ids)
+        out.append(group)
+    return sorted(out, key=_canonical)
+
+
 class DailyBarsStore:
     """Writer and manifest owner of the daily bars store."""
 
@@ -727,14 +794,13 @@ class DailyBarsStore:
         if ingest_run_id is not None:  # None: a removal rewrite adds no run, it only drops runs no remaining row refers to
             run = doc["runs"].setdefault(ingest_run_id, {"connector_id": connector_id, "observed_at": observed_at})
         if captures and run is not None:  # once per run, not per row: the survivorship attestation rebuilds its capture ref from these
-            held = {_canonical({k: v for k, v in c.items() if k != "status_known"}): c for c in run.get("captures", [])}
-            for cap in captures:
-                key = _canonical({k: v for k, v in cap.items() if k != "status_known"})
-                if key in held:
-                    held[key]["status_known"] = bool(held[key].get("status_known") or cap.get("status_known"))
-                else:
-                    held[key] = dict(cap)
-            run["captures"] = sorted(held.values(), key=_canonical)
+            run["captures"] = list(run.get("captures", [])) + [dict(c) for c in captures]
+        committed: dict[str, set[str]] = {}
+        for r in rows:
+            committed.setdefault(str(r["lineage_ref"]), set()).add(str(r.get("source_id") or ""))
+        for rid, held_run in doc["runs"].items():
+            if held_run.get("captures"):
+                held_run["captures"] = compact_captures(held_run["captures"], committed.get(rid, set()))
         _atomic_write_bytes(path, json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
     @staticmethod
@@ -773,20 +839,23 @@ class DailyBarsStore:
         runs = {rid: run for rid, run in (doc.get("runs") or {}).items() if run.get("captures")}
         if not runs:
             return set()
-        committed: set[tuple[str, str]] = set()
+        committed: dict[str, set[str]] = {}
         for entry in manifest.get("files", ()):
             path = self.bars_dir / entry["path"]
             if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
                 raise DailyBarsCorrupt(f"daily bars file {entry['path']} is missing or has a different size")
             for batch in pq.ParquetFile(path).iter_batches(batch_size=SLICE_ROWS, columns=["lineage_ref", "source_id"]):
-                committed.update((str(r["lineage_ref"]), str(r["source_id"] or "")) for r in batch.to_pylist())
-        refs = {ref for ref, _ in committed}
+                for r in batch.to_pylist():
+                    committed.setdefault(str(r["lineage_ref"]), set()).add(str(r["source_id"] or ""))
         out: set[str] = set()
         for rid, run in runs.items():
+            if rid not in committed:
+                continue
             for cap in run["captures"]:
-                if not cap.get("venue") or rid not in refs:
+                if not cap.get("venue"):
                     continue
-                if "row_source_id" in cap and (rid, str(cap["row_source_id"])) not in committed:
+                matcher = capture_row_matcher(cap)
+                if matcher is not None and not any(matcher(sid) for sid in committed[rid]):
                     continue
                 out.add(str(cap["venue"]))
         return out

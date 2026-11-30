@@ -411,7 +411,8 @@ def test_lineage_keeps_source_endpoint_venue_and_bundle_once_per_run(tmp_path):
     ], ingest_run_id="run-a", default_market="TW")
     lineage = json.loads((tmp_path / "lineage" / f"date={DAY}.json").read_text())
     caps = lineage["runs"]["run-a"]["captures"]
-    assert len(caps) == 2  # one per row source id (the join key with the row's source_id column), not per row
+    assert len(caps) == 1  # one per capture fact, not per row; the ids outside the collector form are listed exactly
+    assert caps[0]["row_source_ids"] == ["s-1101", "s-2330"]
     assert {c["venue"] for c in caps} == {"TWSE"} and {c["upstream_endpoint"] for c in caps} == {"MI_INDEX"}
     assert {c["collector_source_id"] for c in caps} == {"collector-tw-twse-price-history"}
     assert {c["bundle_sha12"] for c in caps} == {"ab" * 6} and all(c["status_known"] for c in caps)
@@ -486,3 +487,92 @@ def test_repair_venue_captures_does_not_record_a_capture_that_has_no_bars_to_add
     out = store.repair_venue_captures(DAY, rows, ingest_run_id="capture-repair")
     assert out["written"] is False and out["venues_unrecorded"] == ["TWSE"] and store.read_manifest(DAY) == manifest
     assert store.lineage_venues(DAY) == {"TPEx"}
+
+
+# -- SOURCE-DAILY-BARS-LINEAGE-CAPTURE-DEDUP-20261130 ----------------------------------------------------------
+_COLLECTORS = {"TWSE": ("collector-tw-twse-price-history", "MI_INDEX"), "TPEx": ("collector-tw-tpex-price-history", "dailyQuotes")}
+
+
+def _real_record(symbol: str, venue: str, bundle: str = "cd", status: str | None = None):
+    """A record as the collector connector mints it: ``collector:<collector id>:<item>:<sha12>`` is the source id."""
+    cid, endpoint = _COLLECTORS[venue]
+    meta = {"symbol": symbol, "close": 10.0, "market": "TW", "dataset": "tw_price_daily", "trade_date": DAY,
+            "exchange": venue.upper(), "upstream_endpoint": endpoint, "volume": 100.0,
+            "collector": {"source_id": cid, "bundle_sha256": bundle * 32}}
+    if status:
+        meta["trading_status"] = status
+    return SourceRecord(source_id=f"collector:{cid}:{symbol}.{venue}:{'0123456789ab'}", connector_id="c", source_type="market",
+                        title="t", content_ref=f"ref-{symbol}", metadata=meta)
+
+
+def _lineage(tmp_path):
+    return json.loads((tmp_path / "lineage" / f"date={DAY}.json").read_text())
+
+
+def test_shared_capture_facts_scale_with_runs_not_rows_for_the_two_bundle_day(tmp_path):
+    """The measured hosted shape (2026-11-30): two collector bundles, 60 ingest runs, ~15,000 capture rows."""
+    store = DailyBarsStore(tmp_path)
+    n = 0
+    for run in range(60):
+        batch = []
+        for _ in range(125):
+            batch.append(_real_record(f"{1000 + n:04d}", "TWSE", status="traded"))
+            batch.append(_real_record(f"{9000 + n:04d}", "TPEx", status="traded"))
+            n += 1
+        store.write_records(batch, ingest_run_id=f"run-{run}", default_market="TW")
+    doc = _lineage(tmp_path)
+    caps = [c for run in doc["runs"].values() for c in run["captures"]]
+    assert len(doc["runs"]) == 60 and len(caps) == 120  # two per run, however many rows the run carried
+    assert all("row_source_id" not in c and "row_source_ids" not in c for c in caps)
+    size = (tmp_path / "lineage" / f"date={DAY}.json").stat().st_size
+    assert size <= dbs.LINEAGE_DAY_TARGET_BYTES, size
+    assert store.lineage_venues(DAY) == {"TWSE", "TPEx"}
+
+
+def test_overlapping_ingest_of_the_same_run_keeps_one_entry_per_capture(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE"), _real_record("6488", "TPEx")], ingest_run_id="r", default_market="TW")
+    store.write_records([_real_record("1102", "TWSE", status="traded"), _real_record("6488", "TPEx")], ingest_run_id="r", default_market="TW")
+    caps = _lineage(tmp_path)["runs"]["r"]["captures"]
+    assert sorted(c["venue"] for c in caps) == ["TPEx", "TWSE"]
+    twse = next(c for c in caps if c["venue"] == "TWSE")
+    assert twse["status_known"] is True and twse["row_source_prefix"] == "collector:collector-tw-twse-price-history:"
+
+
+def test_legacy_per_row_captures_stay_readable_and_fold_on_the_next_write(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE")], ingest_run_id="r", default_market="TW")
+    path = tmp_path / "lineage" / f"date={DAY}.json"
+    doc = _lineage(tmp_path)
+    cid = _COLLECTORS["TWSE"][0]
+    base = {k: v for k, v in doc["runs"]["r"]["captures"][0].items() if not k.startswith("row_source")}
+    doc["runs"]["r"]["captures"] = [{**base, "row_source_id": f"collector:{cid}:{i}:x"} for i in range(5)] + [
+        {**base, "row_source_id": f"collector:{cid}:1101.TWSE:0123456789ab"}]
+    path.write_text(json.dumps(doc))
+    assert store.lineage_venues(DAY) == {"TWSE"}
+    store.write_records([_real_record("1102", "TWSE")], ingest_run_id="r2", default_market="TW")
+    folded = _lineage(tmp_path)["runs"]["r"]["captures"]
+    assert len(folded) == 1 and folded[0]["row_source_prefix"] == f"collector:{cid}:" and "row_source_id" not in folded[0]
+
+
+def test_uncommitted_generation_capture_is_not_counted(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE")], ingest_run_id="r", default_market="TW")
+    path = tmp_path / "lineage" / f"date={DAY}.json"
+    doc = _lineage(tmp_path)
+    doc["runs"]["partial"] = {"connector_id": "c", "observed_at": None, "captures": [
+        {"venue": "TPEx", "collector_source_id": _COLLECTORS["TPEx"][0], "upstream_endpoint": "dailyQuotes",
+         "bundle_sha12": "cd" * 6, "status_known": False, "row_source_prefix": f"collector:{_COLLECTORS['TPEx'][0]}:"}]}
+    path.write_text(json.dumps(doc))  # lineage written, manifest swap never happened
+    assert store.lineage_venues(DAY) == {"TWSE"}
+
+
+def test_removing_a_row_keeps_the_capture_while_other_captured_rows_remain(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE"), _real_record("1102", "TWSE"), _real_record("6488", "TPEx")],
+                        ingest_run_id="r", default_market="TW")
+    store.remove_rows(DAY, lambda row: row["symbol"].startswith("1101"))
+    assert store.lineage_venues(DAY) == {"TWSE", "TPEx"}
+    store.remove_rows(DAY, lambda row: row["symbol"].startswith("6488"))
+    caps = _lineage(tmp_path)["runs"]["r"]["captures"]
+    assert [c["venue"] for c in caps] == ["TWSE"] and store.lineage_venues(DAY) == {"TWSE"}
