@@ -1167,7 +1167,22 @@ HOSTED_DEFECT_CLOSED_SOURCE_BACKLOG = 190
 HOSTED_DEFECT_REATTEMPT_EXPECTED_CALLS = 190
 HOSTED_DEFECT_REATTEMPT_EXPECTED_DAYS = 1
 
+# Historical machine reasons only, anchored before model-provided context.
+COMPILER_CONTRACT_DEFECT = "compiler_contract_shape"
+COMPILER_CONTRACT_SHAPE_PREFIXES = (
+    "hypothesis_not_expressible: invalid_factor_rule:expected strategy_logic.kind == 'factor_rule_v1', got None",
+    "hypothesis_not_expressible: invalid_pairing:mutation_controls_must_be_list",
+    "hypothesis_not_expressible: invalid_pairing:'inputs'",
+)
+
+
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
+    FixedDefectOutcome(
+        code=COMPILER_CONTRACT_DEFECT,
+        fix="L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130",
+        description="Compile prompt did not state the validated proposal contract; reuse the existing card",
+        skip_reason_prefixes=COMPILER_CONTRACT_SHAPE_PREFIXES,
+    ),
     FixedDefectOutcome(
         code="citation_verbatim_offsets_untrusted",
         fix="L2-CITATION-OFFSETS-ANCHORED-BY-EXACT-QUOTE-20261129",

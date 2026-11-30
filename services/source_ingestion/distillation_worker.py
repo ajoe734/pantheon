@@ -46,6 +46,8 @@ from services.source_ingestion.seed_materializer import (
 )
 from services.source_ingestion.hypothesis_card import (
     DAILY_CAP_REACHED,
+    COMPILER_CONTRACT_DEFECT,
+    ExtractionOutcome,
     FIXED_DEFECT_REATTEMPT_OUTCOMES,
     HOSTED_DEFECT_CLOSED_SOURCE_BACKLOG,
     HOSTED_DEFECT_REATTEMPT_EXPECTED_CALLS,
@@ -921,6 +923,7 @@ class DistillationJobQueue:
             "no_hypothesis:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_compiler_failed:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_rejected:%" not in str(defect_idx["sql"] or "")
+            or "hypothesis_not_expressible:%" not in str(defect_idx["sql"] or "")
         ):
             connection.execute("DROP INDEX IF EXISTS distillation_outbox_defect_reattempt_idx")
         # Indexes support the bounded claim, lease recovery, pruning and the
@@ -945,7 +948,8 @@ class DistillationJobQueue:
                  AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                       OR skip_reason LIKE 'no_hypothesis:%'
                       OR skip_reason LIKE 'hypothesis_compiler_failed:%'
-                      OR skip_reason LIKE 'hypothesis_rejected:%')""",
+                      OR skip_reason LIKE 'hypothesis_rejected:%'
+                      OR skip_reason LIKE 'hypothesis_not_expressible:%')""",
             # Exact (source_id, source_digest) readbacks (get/claim/due_tenants)
             # would otherwise scan the whole outbox for every lookup.
             """CREATE INDEX IF NOT EXISTS distillation_outbox_source_version_idx
@@ -2946,6 +2950,10 @@ class DistillationJobQueue:
                     if remaining_daily is not None and len(redriven) >= remaining_daily:
                         continue
                     digest = str(latest["source_digest"] or row["source_digest"] or "")
+                    if defect.code == COMPILER_CONTRACT_DEFECT:
+                        # Never spend another card call for a compiler-only defect.
+                        if ledger is None or ledger.get_card(source_id, digest) is None:
+                            continue
                     if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
                         continue
                     redrive_note = (
@@ -3028,7 +3036,8 @@ class DistillationJobQueue:
                        AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                             OR skip_reason LIKE 'no_hypothesis:%'
                             OR skip_reason LIKE 'hypothesis_compiler_failed:%'
-                            OR skip_reason LIKE 'hypothesis_rejected:%')
+                            OR skip_reason LIKE 'hypothesis_rejected:%'
+                      OR skip_reason LIKE 'hypothesis_not_expressible:%')
                        {tenant_clause}
                        AND NOT EXISTS (
                            SELECT 1
@@ -3065,6 +3074,10 @@ class DistillationJobQueue:
                             (source_id, digest),
                         ).fetchone()
                         if payload_row is None or str(payload_row["payload_json"]) == PRUNED_PAYLOAD_JSON:
+                            continue
+                    if defect.code == COMPILER_CONTRACT_DEFECT:
+                        # Never spend another card call for a compiler-only defect.
+                        if ledger is None or ledger.get_card(source_id, digest) is None:
                             continue
                     if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
                         continue
@@ -4194,7 +4207,16 @@ class DistillationWorker:
                     return "deferred", DEFERRAL_EXTRACTION_TICK_BUDGET
                 started = time.monotonic()
                 try:
-                    if job.defect_reattempted:
+                    compiler_reattempt = job.defect_reattempted and str(job.priority_reason or "").startswith(
+                        f"fixed_defect_reattempt:{COMPILER_CONTRACT_DEFECT}:")
+                    if compiler_reattempt:
+                        saved_card = self._hypothesis_extractor.ledger.get_card(source.source_id, version_key or "")
+                        if saved_card is None:
+                            self._queue.mark_skipped(job.job_id, reason="compiler_reattempt_card_missing",
+                                                     processed_at=now, claim_token=job.lease_token)
+                            return "skipped", "compiler_reattempt_card_missing"
+                        outcome = ExtractionOutcome("card", card=saved_card, detail="cached")
+                    elif job.defect_reattempted:
                         # A fixed-defect re-attempt gets its one call even when
                         # an earlier answer exists for the same input.
                         outcome = self._hypothesis_extractor.extract(
@@ -4272,6 +4294,8 @@ class DistillationWorker:
                         )
                         return "skipped", CARD_REUSED_REASON
                 if self._hypothesis_compiler is not None:
+                    if compiler_reattempt:
+                        self._hypothesis_compiler.store.retire_fixed_shape_outcome(outcome.card)
                     compile_started = time.monotonic()
                     try:
                         compiled = self._hypothesis_compiler.compile(
