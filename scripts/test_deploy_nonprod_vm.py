@@ -7382,6 +7382,13 @@ def test_bounded_verdict_rejects_stale_with_another_freshness_failure(extra: dic
     assert _bounded_verdict(json.dumps(payload))[0] == 1
 
 
+@pytest.mark.parametrize("value", [False, None, []])
+def test_bounded_verdict_rejects_malformed_other_dependency(value: object) -> None:
+    payload = _readyz_payload(status="degraded", controller_stale=True, reason="controller_stale")
+    payload["dependencies"]["snapshot_lookup"] = value
+    assert _bounded_verdict(json.dumps(payload))[0] == 1
+
+
 def test_readyz_timeout_summary_never_echoes_free_text_or_environment() -> None:
     secret = "synthetic-private-value"
     payload = _readyz_payload(status="degraded", controller_readback_ready=False, reason="controller_readback_warming",

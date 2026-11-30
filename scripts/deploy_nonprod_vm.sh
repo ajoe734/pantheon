@@ -3264,7 +3264,8 @@ except ValueError:
 if not isinstance(payload, dict):
     sys.exit(1)
 deps = payload.get("dependencies")
-deps = deps if isinstance(deps, dict) else {}
+if not isinstance(deps, dict) or any(not isinstance(dep, dict) for dep in deps.values()):
+    sys.exit(1)
 failing = sorted(
     name for name, dep in deps.items()
     if str((dep if isinstance(dep, dict) else {}).get("status") or "ok").lower() in {"degraded", "error", "unavailable", "failed"}

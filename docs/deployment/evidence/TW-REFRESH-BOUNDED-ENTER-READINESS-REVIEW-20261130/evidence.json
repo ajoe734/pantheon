@@ -21,7 +21,7 @@
       "services/foundation/health.py:_overall_status/readiness_status_code"
     ],
     "healthy": "The service emits HTTP 200 exactly for overall status=ok, live=true and no failing dependencies. Connector-level stale/degraded_data/not_observed do not themselves fail readiness.",
-    "bounded_exception": "Only a successful, complete HTTP 503 with overall degraded, live=true, source_freshness as the only failing dependency, freshness status=degraded, controller_stale=true, reason=controller_stale, no warm_error and readback not false. The healthy projection omits controller_readback_ready; omission remains compatible.",
+    "bounded_exception": "Only a successful, complete HTTP 503 with overall degraded, live=true, source_freshness as the only failing dependency, freshness status=degraded, controller_stale=true, reason=controller_stale, no warm_error and readback not false. The healthy projection omits controller_readback_ready; omission remains compatible. Malformed dependency entries are rejected rather than defaulting to healthy.",
     "strict_preflight": "execute_bounded_source_refresh_entrypoint retains curl_with_retry -fsS when BOUNDED_RUN_MODE is false or bounded_runtime_list_state_dirs is empty. Its bounded exception requires both run mode and a runtime record. Existing full-run and call-site tests cover this boundary.",
     "restore": "Restore continues using strict curl -fsS; stale-heartbeat tolerance never applies to the restored steady runtime."
   },
@@ -35,7 +35,8 @@
         "wrong_http_status_and_incomplete_transfer",
         "ok_body_on_503",
         "invalid_or_unready_200_body",
-        "stale_with_another_freshness_failure"
+        "stale_with_another_freshness_failure",
+        "malformed_other_dependency"
       ],
       "positive_controls": [
         "complete_healthy_200",
@@ -117,12 +118,12 @@
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 /tmp/tw-review-regression-merged.py",
       "exit_code": 1,
-      "result": "15 failed, 277 deselected in 6.19s. The pytest collection plugin points only DEPLOY_SCRIPT to git show e73888f8f:scripts/deploy_nonprod_vm.sh; final negative tests and all other helpers are unchanged. All negative regressions fail on the merged source."
+      "result": "18 failed, 277 deselected in 6.86s. The pytest collection plugin points only DEPLOY_SCRIPT to git show e73888f8f:scripts/deploy_nonprod_vm.sh; final negative tests and all other helpers are unchanged. All negative regressions fail on the merged source."
     },
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'wrong_http_status or ok_body_on_503 or another_freshness_failure or never_echoes_free_text or shares_120_seconds or bounded_ready_verdict or bounded_wait or restore_ready_wait or manage_restore or runtime_waits_on_a_600s or readiness_call_sites or market_open_guard or readiness_timeout_rechecks'",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'wrong_http_status or ok_body_on_503 or another_freshness_failure or malformed_other_dependency or never_echoes_free_text or shares_120_seconds or bounded_ready_verdict or bounded_wait or restore_ready_wait or manage_restore or runtime_waits_on_a_600s or readiness_call_sites or market_open_guard or readiness_timeout_rechecks'",
       "exit_code": 0,
-      "result": "38 passed, 254 deselected in 69.72s; both stale-only 503 and healthy 200 positive controls pass; strict restore and guard boundary tests pass."
+      "result": "41 passed, 254 deselected in 67.13s; stale-only 503 and healthy 200 positive controls pass; malformed peer dependencies fail closed; strict restore and guard boundary tests pass."
     },
     {
       "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 -m json.tool <evidence.json>",
