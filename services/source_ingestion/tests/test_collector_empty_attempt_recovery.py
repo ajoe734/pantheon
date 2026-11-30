@@ -1,6 +1,7 @@
 """Real collector files: an empty failed poll must not strand later complete polls."""
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -132,13 +133,25 @@ def test_instagram_control_consumes_complete_files_with_same_modes(tmp_path):
 
 
 @pytest.mark.parametrize("source", [THREADS, PTT])
-def test_configured_scheduler_recovers_and_resumes_capped_delivery(tmp_path, monkeypatch, source):
+@pytest.mark.parametrize("poll_age", [timedelta(hours=1), timedelta(hours=48),
+                                     timedelta(hours=48, seconds=1)],
+                         ids=["fresh", "freshness_boundary", "stale"])
+def test_configured_scheduler_recovers_and_resumes_capped_delivery(tmp_path, monkeypatch, source, poll_age):
+    from services.source_ingestion.connectors import collector_bundle
     from services.source_ingestion.configured import JsonlConfiguredConnectorStore
     from services.source_ingestion.connectors.collector_bundle import COLLECTOR_BUNDLE_ADAPTER_TOKEN
     from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
 
     monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
     adapter, root, entries = captured(tmp_path, source)
+    # Replay the captured poll on its own timeline. Only the collector health
+    # observation clock is fixed; scheduler timestamps and all captured bytes,
+    # ordering, run identities, hashes and production freshness rules stay real.
+    latest_poll = datetime.fromisoformat(entries[-1]["finished_at"].replace("Z", "+00:00"))
+    replay_now = latest_poll + poll_age
+    real_observed = collector_bundle.observed_from_collector_status
+    monkeypatch.setattr(collector_bundle, "observed_from_collector_status",
+                        lambda *a, **kw: real_observed(*a, **{**kw, "now": replay_now}))
     adapter = replace(adapter, connector_id="conn-truth")
     monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: LocalDirectoryBundleTransport(root))
     store = JsonlConfiguredConnectorStore(tmp_path / "configured.jsonl")
@@ -179,9 +192,17 @@ def test_configured_scheduler_recovers_and_resumes_capped_delivery(tmp_path, mon
         assert empty.run.status.value == "failed"
         assert state["collector_outcome"]["no_new_data"] is False
         assert "collector_consumed_boundary_unverified" in state["last_error"]
+    elif poll_age > timedelta(hours=48):
+        assert empty.run.status.value == "failed"
+        assert state["collector_outcome"]["no_new_data"] is False
+        assert "newest_bundle_older_than_twice_cadence" in state["last_error"]
     else:
         assert empty.run.status.value == "completed"
         assert state["collector_outcome"]["no_new_data"] is True
+    observed = state["collector_outcome"]["observed"]
+    assert observed["freshness"]["cadence_seconds"] == 86400
+    assert ("newest_bundle_older_than_twice_cadence" in observed["reasons"]) is (
+        poll_age > timedelta(hours=48))
 
 
 @pytest.mark.parametrize("missing_proof", [None, "old_ingest", "zero_raw", "stale_cursor", "failed_latest"])

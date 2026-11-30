@@ -181,7 +181,8 @@ def evaluate_persona_day(persona_id: str, *, lifecycle_state: Optional[str], cro
     (the BFF has no cron reader); then a consumed cron run for the day is the evidence the job exists."""
     day = trading_day(now)
     mine = [p for p in packets if persona_id in (p.get("persona_ids") or [])]
-    todays = [p for p in mine if _packet_day(p) == day and (p.get("persona_cycle") or {}).get("phase") == "terminal"]
+    day_packets = [p for p in mine if _packet_day(p) == day]
+    todays = [p for p in day_packets if (p.get("persona_cycle") or {}).get("phase") == "terminal"]
     packet = _latest(todays)
     cycle = (packet or {}).get("persona_cycle") or {}
     pid_ref = f"persona:{persona_id}"
@@ -192,9 +193,9 @@ def evaluate_persona_day(persona_id: str, *, lifecycle_state: Optional[str], cro
                           None if lifecycle_state is None else lifecycle_state in DAILY_CYCLE_STATES,
                           pid_ref + "#lifecycle_state", f"lifecycle_state={lifecycle_state}"))
     if cron_jobs is None:
-        inferred = any((p.get("producer") or {}).get("cron_run_at_ms") for p in mine)
+        inferred = bool(day_packets)
         checks.append(_result("daily_cycle_cron_job", inferred, pid_ref + "#cron",
-                              "inferred_from_consumed_cron_run" if inferred else "no_cron_run_consumed"))
+                              "inferred_from_consumed_cron_run" if inferred else f"no_cron_run_consumed_for_{day}"))
     else:
         checks.append(_result("daily_cycle_cron_job", cron_jobs == 1, pid_ref + "#cron", f"jobs={cron_jobs}"))
     if packet is None:

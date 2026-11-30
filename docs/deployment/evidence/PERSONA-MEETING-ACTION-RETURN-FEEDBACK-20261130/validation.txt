@@ -1,0 +1,177 @@
+Local validation, 2026-11-30 UTC. No hosted mutation or acceptance.
+
+Provisioning:
+  timeout 90s python3 scripts/dev/provision_python_distribution.py --quiet
+  python3 scripts/dev/provision_python_distribution.py --check-only --quiet
+Both exit 0. Dependency interpreter supplied by PANTHEON_DEPENDENCY_PYTHON;
+worktree-specific .venv-pantheon import path verified against this checkout.
+
+Affected batch (RESEARCH_MEETING_TEST_DSN = disposable local PostgreSQL 16):
+  timeout 300s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    PERSONA_RETURN_MEASUREMENT_PATH=/tmp/return-feedback-provisioned-budget.json \
+    .venv-pantheon/bin/python -m pytest \
+    services/persona/test_meeting_action_execution.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/research/tests/test_meeting_action_tickets.py \
+    services/persona/test_persona_cycle_controller.py -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 34%]
+........................................................................ [ 68%]
+..................................................................       [100%]
+210 passed, 469 warnings in 174.90s (0:02:54)
+
+Exit 0. All PostgreSQL tests ran; no skips. Existing warning output is suppressed.
+
+Final guard batch, after preserving feedback-error priority over missing sources:
+  timeout 120s .venv-pantheon/bin/python -m pytest \
+    services/persona/test_meeting_action_execution.py \
+    -k 'return_feedback_and_prior_submission or legacy_return or returned_prior_work' \
+    -q --disable-warnings
+Terminal output:
+................                                                         [100%]
+16 passed, 65 deselected, 1 warning in 14.51s
+
+Exit 0. Includes stale feedback + missing original source + request_input regression.
+
+Other collected bounded batches, exit 0:
+  Real PostgreSQL loop: 2 passed (also tests read-only probe and corrupt reason rejection).
+  Full-page measurement + returned scope: 5 passed.
+  Earlier expanded ad hoc environment run: 206 passed, 4 skips (missing NumPy).
+  That environment's skips are not acceptance; the provisioned full run covers them.
+
+Repository checks:
+  git diff --check
+  python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD \
+    --task-id PERSONA-MEETING-ACTION-RETURN-FEEDBACK-20261130
+  git merge-base --is-ancestor origin/dev HEAD
+All exit 0 before final publication. Independent review and GitHub checks are
+subsequent gates, not claimed by these local results.
+
+Public-projection re-handoff revision, 2026-11-30 UTC:
+  timeout 120s python3 scripts/dev/provision_python_distribution.py --quiet
+Exit 0; same governed checkout-specific dependency environment.
+
+Final focused batch (actual PostgreSQL Research owner and BFF public projection):
+  timeout 120s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 72%]
+...........................                                              [100%]
+99 passed, 25 warnings in 11.41s
+Exit 0; zero skips. The PG caller uses the production project_packet function,
+strips raw cycle.case_files, then calls the existing validator's cycle/return
+joins. The private prompt assertions remain separate local integration evidence.
+
+Intermediate failures were collected and corrected, not counted as passes:
+- Historical note bodies are intentionally absent after corrected submission;
+  use owner history refs/checksums without adding privileged reads or queries.
+- Same-second return/submission/packet stamps cannot prove a stale read; compare
+  strict ordering and bind exact revisions, command, run and owner receipts.
+The intermediate full batch exited 1: 1 failed, 303 passed (173.16s). The final
+focused batch above verifies both corrections; the final full batch follows.
+
+Final full affected batch, after both corrections:
+  timeout 300s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/persona/test_meeting_action_execution.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/research/tests/test_meeting_action_tickets.py \
+    services/persona/test_persona_cycle_controller.py -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 23%]
+........................................................................ [ 46%]
+........................................................................ [ 70%]
+........................................................................ [ 93%]
+....................                                                     [100%]
+308 passed, 469 warnings in 193.68s (0:03:13)
+Exit 0. All PostgreSQL tests ran; zero skips. This is the final source state;
+only evidence documentation changed after this run. Existing warning output is
+suppressed. No hosted deployment, natural return or review approval is claimed.
+
+Final repository checks: git diff --check; check_commit_trailers.py over
+origin/dev..HEAD with this Task-ID; merge-base confirms current origin/dev is
+contained. Exit 0 before publication. No caller of the deleted docs probe remains.
+
+Re-handoff base refresh:
+The first new-head handoff was refused because dev advanced to 2e2a5f527
+(TW-REFRESH deployment script/test/evidence only). Merge 46737e806 includes that
+base. The tested acceptance, Persona, Consultation and Research trees are
+unchanged from b03c07913. After the merge, the existing acceptance suite was
+rerun with the same timeout 90s / provisioned interpreter:
+  .venv-pantheon/bin/python -m pytest acceptance/test_meeting_action_followthrough.py \
+    -q --disable-warnings
+Terminal output: 97 passed in 3.02s; exit 0, zero skips. Diff/trailer/base checks
+also pass. Full product-suite evidence remains the 308-pass run above.
+
+Resumed-route revision (owned_in_progress_dispatch, 2026-11-30):
+  timeout 90s python3 scripts/dev/provision_python_distribution.py --quiet
+Exit 0; supervisor-supplied dependency interpreter and checkout-scoped venv.
+
+Local PostgreSQL 16 available on loopback (container pantheon-hb-ret-20d807e5f6);
+each Research fixture creates a fresh UUID schema and drops it in teardown.
+No hosted routes or data were used. All batches below reached terminal exit.
+
+Intermediate focused batches, same timeout 120s and isolated local test DSN:
+- acceptance + real Consultation/Persona loop: 2 failed, 99 passed, exit 1.
+  Corrections: an absent observation stays pending; a human-supported submit
+  must cite the approved supplied evidence using the existing execution rule.
+- Same focused batch after correction: 101 passed, 49 warnings, 15.11s, exit 0.
+- With public transition-falsification and request-receipt binding regressions:
+  115 passed, 49 warnings, 15.80s, exit 0.
+
+Expanded bounded batch:
+  timeout 120s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/persona/test_meeting_action_execution.py -q -rs --disable-warnings
+Terminal output: 202 passed, 49 warnings in 85.71s (0:01:25); exit 0, zero skips.
+Subsequent tenant-ref guards and their public regression require the final full
+batch below; this intermediate run is not claimed as their verification.
+
+Final focused batch after preserving direct-return prompt/labels and binding
+request decision state (same bounded command as expanded batch above):
+  timeout 120s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/persona/test_meeting_action_execution.py -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 35%]
+........................................................................ [ 70%]
+...........................................................              [100%]
+203 passed, 49 warnings in 99.66s (0:01:39)
+Exit 0; zero skips. Includes tenant-ref corruption, separate request/receipt
+packets, wrong requested human, wrong request decision status and stale final
+receipt counterexamples through the actual BFF projection and shared validator.
+
+Full affected batch on anchor 53b9ada80 (including tenant-ref guards):
+  timeout 300s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/persona/test_meeting_action_execution.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/research/tests/test_meeting_action_tickets.py \
+    services/persona/test_persona_cycle_controller.py -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 21%]
+........................................................................ [ 43%]
+........................................................................ [ 65%]
+........................................................................ [ 87%]
+...........................................                              [100%]
+331 passed, 493 warnings in 216.50s (0:03:36)
+Exit 0; zero skips. The later prompt/label preservation and request decision
+state check are covered by the final 203-pass focused batch above; unchanged
+Research and Persona cycle suites retain this full-batch result.
+
+Repository checks before publication:
+  git diff --check
+  python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD \
+    --task-id PERSONA-MEETING-ACTION-RETURN-FEEDBACK-20261130
+  git merge-base --is-ancestor origin/dev HEAD
+All exit 0 against freshly fetched dev 2e2a5f527. Independent review, GitHub
+checks, merge and hosted acceptance are subsequent gates, not local test claims.

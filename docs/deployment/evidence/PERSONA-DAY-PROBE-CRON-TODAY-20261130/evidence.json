@@ -1,0 +1,72 @@
+{
+  "task_id": "PERSONA-DAY-PROBE-CRON-TODAY-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause_class": "WP2.3 daily probe a persona's day",
+  "evidence_level": "local_functional_only",
+  "baseline_commit": "f763748ea",
+  "implementation_anchor": "e68b52176be2ec8c93567bcf8435cc3f7b9428bc",
+  "change": {
+    "inference": "When cron_jobs is null, only this persona's packets whose _packet_day equals trading_day(now) prove a consumed cron run. Terminal selection uses the same day_packets collection; a nonterminal run still proves cron consumption.",
+    "missing_run_reason": "no_cron_run_consumed_for_<judged cycle day>",
+    "unchanged": [
+      "Explicit cron_jobs count check requires exactly one job",
+      "Terminal packet selection, remaining six checks, verdict and first_failed_precondition rules",
+      "Persona selection and left_out rules",
+      "BFF cycle view source, workflows and problem register"
+    ]
+  },
+  "fixture_provenance": {
+    "path": "acceptance/fixtures/hosted_persona_day_20261118.json",
+    "source": "Existing reduced hosted list/detail capture; owner lifecycle and tenant facts have the fixture's documented provenance.",
+    "coverage": "The regression replays all 177 list rows and the three trading personas' detail envelopes. It retains the captured no-tool-call failure and compares all seven precondition name/status/reason triples for the same-day terminal case.",
+    "controlled_inputs": "The fixture contains list/detail rows, not raw packets. Packet inputs use the existing packet helper with the real fixture persona IDs, controlled cron timestamps (2026-11-27 or 2026-11-30), phase, and the captured tool_record_unavailable:tool_record_no_calls outcome. These are functional inputs, not newly captured hosted packets."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_persona_day.py",
+      "stage": "Implementation before adding regression cases",
+      "exit_code": 0,
+      "result": "43 existing tests passed in 9.30s; all existing tests and assertions remain unchanged"
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_persona_day.py",
+      "exit_code": 0,
+      "result": "46 passed in 9.32s",
+      "new_cases": [
+        "Only 11/27 cron packets, judging 11/30: cron fails with the judged day in the reason and becomes the first failed precondition",
+        "11/30 terminal cron packets, judging 11/30: cron passes and captured downstream failures remain unchanged",
+        "11/30 nonterminal cron packets: cron passes while terminal_packet_today remains failed"
+      ]
+    },
+    {
+      "kind": "Supplemental local differential evaluation against baseline evaluate_persona_day",
+      "exit_code": 0,
+      "cases": 144,
+      "inputs": "3 fixture trading persona IDs x 3 run dates (11/27, 11/29, 11/30) x 2 phases (terminal, observing) x 4 cron counts (null, 0, 1, 2) x 2 judgment times (11/30 10:44Z and 11:30Z)",
+      "result": "Explicit cron counts yield identical complete results; inferred cron uses the judged day including the pre-settle previous day; all other precondition dictionaries and report fields remain identical except the expected passed/first_failed_precondition consequences. Partitioning all 177 fixture rows is identical."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    }
+  ],
+  "runtime_budget": {
+    "new_runtime_files": 0,
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_workflows_or_inputs": 0,
+    "hosted_cadence_change": "none",
+    "hosted_size_and_count_change": "0 bytes and 0 objects",
+    "growth_per_day": "0 bytes and 0 objects",
+    "cap_and_cleanup": "No new runtime storage; existing retention remains unchanged. This one static, version-controlled evidence manifest is not a recurring writer."
+  },
+  "hosted_verification": {
+    "status": "not_run",
+    "disposition": "Deferred by the task contract to the later operator acceptance task; no deployed or accepted claim.",
+    "vm_or_ssh_access": false,
+    "operator_keys_read": false
+  },
+  "residual_findings": []
+}

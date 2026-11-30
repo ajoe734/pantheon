@@ -3170,21 +3170,132 @@ source_ingest_restore_clock() {
   python3 -c 'import time; print(int(time.monotonic()))'
 }
 
-# Run 46114700528: restore start 06:21:15Z, first ready 06:24:27Z (193s rounded up).
-# 300s leaves about 107s margin. Curl time counts against the deadline; each call is capped at 5s.
-# Status 75 distinguishes readiness exhaustion from image/env/recreate failures.
+# Run 46114700528: restore start 06:21:15Z, first ready 06:24:27Z (193s rounded up). Run 46323645365
+# (2026-11-30): source-ingest first answered 280s after its recreate, and the restored steady
+# controller still needs one tick before /readyz turns 200; its 300s restore wait ended at 302s
+# without one. 420s keeps the restore (recreate, this wait, one starting-posture recheck of at
+# most 120s) inside the 600s restore reserve of the market-open guard. Curl time counts against
+# the deadline; each call is capped at 5s. Status 75 distinguishes readiness exhaustion from
+# image/env/recreate failures.
 wait_for_source_ingest_restore_readiness() {
-  local deadline now remaining call_bound pause
-  deadline=$(( $(source_ingest_restore_clock) + 300 ))
+  local deadline now remaining call_bound pause started
+  started="$(source_ingest_restore_clock)"
+  deadline=$(( started + 420 ))
   while :; do
     now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
-    (( remaining > 0 )) || return 75
+    if (( remaining > 0 )); then
+      call_bound=5; (( remaining >= call_bound )) || call_bound="${remaining}"
+      if curl -fsS --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
+        info "source-ingest restore readiness after $(( $(source_ingest_restore_clock) - started ))s" >&2
+        return 0
+      fi
+      now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
+    fi
+    if (( remaining <= 0 )); then
+      # One diagnostic read so a failed restore names the failing /readyz dependency in the run log.
+      info "source-ingest restore not ready after $(( now - started ))s: $(curl -sS --max-time 5 --connect-timeout 5 "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 2>/dev/null | source_ingest_readyz_failure_summary)" >&2
+      return 75
+    fi
+    pause=5; (( remaining >= pause )) || pause="${remaining}"
+    sleep "${pause}"
+  done
+}
+
+# TW-REFRESH-BOUNDED-ENTER-READINESS-20261130 (run 46323645365): a bounded runtime stops the steady
+# controller before it recreates source-ingest, so the controller heartbeat /readyz requires (at
+# most 300s old) goes stale while source-ingest still cold-starts (first answer 177s, about 200s
+# and 280s after a recreate on 2026-11-30). Inside a bounded window that stale heartbeat is caused
+# by the window itself: a 503 whose only failing dependency is source_freshness with
+# controller_stale=true counts as ready. Every other 503 (controller readback warm-up or its error,
+# snapshot lookup, search posture) and every non-JSON answer still fails. The bounded scheduler's
+# own tick refreshes the heartbeat. Prints "ready" or "controller_stale" when ready.
+# One log line naming each failing /readyz dependency and why (reason, controller_stale, heartbeat age,
+# readback readiness, warm error type and first 160 characters); "no_answer" when nothing came back.
+source_ingest_readyz_failure_summary() {
+  python3 -c 'import json, sys
+raw = sys.stdin.read()
+try:
+    payload = json.loads(raw)
+except ValueError:
+    print("no_answer" if not raw.strip() else "non_json_answer")
+    sys.exit(0)
+if not isinstance(payload, dict):
+    print("non_json_answer")
+    sys.exit(0)
+parts = []
+deps = payload.get("dependencies") if isinstance(payload.get("dependencies"), dict) else {}
+for name, dep in sorted(deps.items()):
+    dep = dep if isinstance(dep, dict) else {}
+    status = str(dep.get("status") or "ok").lower()
+    if status not in {"degraded", "error", "unavailable", "failed"}:
+        continue
+    keys = ("reason", "controller_stale", "controller_heartbeat_age_seconds", "controller_readback_ready", "warm", "warm_error")
+    extra = ",".join(f"{k}={str(dep[k])[:160]}" for k in keys if k in dep)
+    parts.append(f"{name}:{status}" + (f"({extra})" if extra else ""))
+print("status=" + str(payload.get("status")) + " live=" + str(payload.get("live")) + " failing=" + (";".join(parts) or "none"))'
+}
+
+source_ingest_bounded_ready_verdict() {
+  python3 -c 'import json, sys
+try:
+    payload = json.loads(sys.stdin.read())
+except ValueError:
+    sys.exit(1)
+if not isinstance(payload, dict):
+    sys.exit(1)
+if str(payload.get("status") or "").lower() == "ok":
+    print("ready")
+    sys.exit(0)
+deps = payload.get("dependencies")
+deps = deps if isinstance(deps, dict) else {}
+failing = sorted(
+    name for name, dep in deps.items()
+    if str((dep if isinstance(dep, dict) else {}).get("status") or "ok").lower() in {"degraded", "error", "unavailable", "failed"}
+)
+freshness = deps.get("source_freshness") if isinstance(deps.get("source_freshness"), dict) else {}
+if (
+    payload.get("live") is True
+    and str(payload.get("status") or "").lower() == "degraded"
+    and failing == ["source_freshness"]
+    and freshness.get("controller_stale") is True
+    and freshness.get("controller_readback_ready", True) is not False
+):
+    print("controller_stale")
+    sys.exit(0)
+sys.exit(1)'
+}
+
+# Waits on a monotonic deadline (SOURCE_INGEST_BOUNDED_READY_SECONDS, default 600s: more than twice
+# the slowest cold start seen) for source-ingest inside a bounded window; status 75 when it ends.
+wait_for_bounded_source_ingest_readiness() {
+  local deadline now remaining call_bound pause answer code body="" verdict started
+  started="$(source_ingest_restore_clock)"
+  deadline=$(( started + ${SOURCE_INGEST_BOUNDED_READY_SECONDS:-600} ))
+  while :; do
+    now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
+    if (( remaining <= 0 )); then
+      info "source-ingest not ready for the bounded runtime after $(( now - started ))s: $(printf '%s' "${body}" | source_ingest_readyz_failure_summary)" >&2
+      return 75
+    fi
     call_bound=5; (( remaining >= call_bound )) || call_bound="${remaining}"
-    if curl -fsS --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
+    answer="$(curl -sS -w '\n%{http_code}' --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 2>/dev/null || true)"
+    code="${answer##*$'\n'}"; body="${answer%$'\n'*}"
+    verdict=""
+    # 200 is exactly status=ok; any other answer is judged by its body.
+    if [[ "${code}" == "200" ]]; then
+      verdict="ready"
+    elif [[ -n "${body}" ]]; then
+      verdict="$(printf '%s' "${body}" | source_ingest_bounded_ready_verdict)" || verdict=""
+    fi
+    if [[ -n "${verdict}" ]]; then
+      info "source-ingest ready for the bounded runtime after $(( $(source_ingest_restore_clock) - started ))s (${verdict})" >&2
       return 0
     fi
     now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
-    (( remaining > 0 )) || return 75
+    if (( remaining <= 0 )); then
+      info "source-ingest not ready for the bounded runtime after $(( now - started ))s: $(printf '%s' "${body}" | source_ingest_readyz_failure_summary)" >&2
+      return 75
+    fi
     pause=5; (( remaining >= pause )) || pause="${remaining}"
     sleep "${pause}"
   done
@@ -3301,9 +3412,10 @@ PY
   local runtime_rc=$?
   (( runtime_rc == 0 )) || return "${runtime_rc}"
   if [[ "${action}" == "restore" ]]; then
-    wait_for_source_ingest_restore_readiness
+    # "defer_ready": the caller starts the recorded steady scheduler first, then waits itself.
+    [[ "${arg}" == "defer_ready" ]] || wait_for_source_ingest_restore_readiness
   elif [[ "${action}" == "bounded" ]]; then
-    curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5
+    wait_for_bounded_source_ingest_readiness
   fi
 }
 
@@ -4128,7 +4240,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       bounded_runtime_state_set "${br_dir}" BR_PHASE entered
       info "bounded runtime of run ${PANTHEON_REFRESH_RUN_ID} entered once for broker backfill: hosts=${PANTHEON_BOUNDED_RUNTIME_HOSTS} finmind_token=true"
     fi
-    if ! curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5; then
+    if ! wait_for_bounded_source_ingest_readiness; then
       bounded_runtime_restore_all_states || true
       trap - INT TERM HUP PIPE
       BROKER_BACKFILL_JSON='{"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "mode": "two_year_backfill", "reason": "bounded_runtime_not_ready", "requests_made": 0, "status": "failed"}'
@@ -4614,12 +4726,19 @@ bounded_runtime_restore_from_state() {
     restore_rc=1; parts+=("recorded_image_missing")
   else
     SOURCE_INGEST_RESTORE_CONTROLLER_MODE="${BR_CONTROLLER_MODE:-reconcile_only}" \
-      manage_source_ingest_refresh_runtime "${dir}/pre_env.json" restore "${BR_IMAGE_ID}" || readiness_rc=$?
-    # Only readiness exhaustion may be reconsidered after starting the steady containers.
-    if (( readiness_rc != 0 && readiness_rc != 75 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
+      manage_source_ingest_refresh_runtime "${dir}/pre_env.json" restore "${BR_IMAGE_ID}" defer_ready || readiness_rc=$?
+    # Image/env/recreate failures are final; readiness is awaited only after the steady scheduler is up.
+    if (( readiness_rc != 0 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
   fi
   # shellcheck disable=SC2086
   if [[ -n "${BR_STEADY_IDS}" ]]; then docker start ${BR_STEADY_IDS} >/dev/null 2>&1 || { restore_rc=1; parts+=("steady_container_start"); }; fi
+  # The steady scheduler is running now, so the API can become ready: wait for it (process liveness is not readiness).
+  # Only after every prerequisite (image, env recreate, steady start) succeeded; otherwise the known failure stands.
+  if (( restore_rc == 0 && readiness_rc == 0 )); then
+    wait_for_source_ingest_restore_readiness || readiness_rc=$?
+    # Deadline exit 75 gets one recheck below; any other nonzero wait exit fails closed with the record kept.
+    if (( readiness_rc != 0 && readiness_rc != 75 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
+  fi
   remove_source_ingest_compose_leftovers
   verify_source_ingest_container_counts || { restore_rc=1; parts+=("container_counts"); LAST_REMOTE_DEPLOY_ERROR="source_ingest_container_count"; }
   if [[ "${BR_CONTROLLER_MODE}" == "collector_steady_pull" ]]; then
@@ -4635,8 +4754,8 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' 2>/dev/null || 
   if (( readiness_rc == 75 )); then
     cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
     reason="source_ingest_readiness_timeout"
-    if [[ -n "${cid}" && "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "${cid}" 2>/dev/null)" == starting ]]; then
-      info "restore readiness deadline ended during startup; rechecking steady posture once"
+    if [[ -n "${cid}" ]]; then
+      info "restore readiness deadline ended; rechecking steady posture and API readiness once"
       steady_posture_problem
       # A healthy Docker liveness check alone does not establish application readiness.
       if [[ -z "${reason}" ]] && ! curl -fsS --max-time 5 --connect-timeout 5 "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
@@ -4948,8 +5067,15 @@ OUTCOME_PY
     rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
     return 0
   fi
-  curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5 \
-    || error "source-ingest /readyz did not become ready before bounded refresh preflight"
+  if [[ "${BOUNDED_RUN_MODE}" == "true" && -n "$(bounded_runtime_list_state_dirs)" ]]; then
+    # A bounded runtime record exists, so a refresh run stopped the steady controller: a stale
+    # controller heartbeat is expected until that runtime is restored (run 46323645365).
+    wait_for_bounded_source_ingest_readiness \
+      || error "source-ingest /readyz did not become ready before bounded refresh preflight"
+  else
+    curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5 \
+      || error "source-ingest /readyz did not become ready before bounded refresh preflight"
+  fi
   resolve_bounded_source_refresh_active_symbols
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-broker-daily-report" && "${BROKER_WHOLE_MARKET_DISABLED:-false}" != "true" ]]; then
     # SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127: whole market first, from one whole-day file. Only a
@@ -5258,7 +5384,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     fi
   else
     # Already inside the run's bounded runtime: no stop, no recreate, no lease wait. Wait for its health.
-    curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5 \
+    wait_for_bounded_source_ingest_readiness \
       || error "source-ingest of the bounded runtime did not report ready (bounded_runtime_not_ready)"
     cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null || true)"
     [[ -n "${cid}" ]] || error "running source-ingest container not found inside the bounded runtime"

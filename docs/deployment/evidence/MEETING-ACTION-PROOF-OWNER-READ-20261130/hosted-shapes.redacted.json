@@ -1,0 +1,337 @@
+{
+  "provenance": {
+    "observed_at": "2026-11-30",
+    "source": "normal BFF dev-login and GET routes",
+    "redaction": "Private prose replaced; unrelated packet content and auth session metadata omitted.",
+    "bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "fe": "14c5441fe09d57f30cd089f7512811bb9b72f431",
+    "root": "46279698137",
+    "deployed_probe_sha256": "ac537280bb1371a4ff3c96a54421212226dcb63c5f68e89295fa1cc2b58e3e97",
+    "source_snapshot": {
+      "commit": "bbb34573178f9387fe3a6a70b6623db36cab00e1",
+      "path": "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-shapes.redacted.json",
+      "sha256": "dbb4d55f726d1e24782460c17b2220e2ae03344e7ac38b40d415b39fbb97f6fc"
+    },
+    "selection": "Contract subset: primary ticket and its recorded citations; omit duplicate viewer minutes, unrelated ticket rows, unused source diagnostics and UI presentation fields. Values and nesting retained; prose remains redacted."
+  },
+  "operator": {
+    "/bff/me": {
+      "data": {
+        "operator_id": "pantheon-dev-operator-a",
+        "roles": [
+          "operator"
+        ],
+        "tenant_id": "tenant-dev"
+      }
+    },
+    "/bff/management/meetings/mtg-9857b34f04dac356": {
+      "data": {
+        "meeting_id": "mtg-9857b34f04dac356",
+        "meeting_type": "MT-1",
+        "status": "closed",
+        "outcome": "actions_adopted",
+        "series_subject_ref": "pool:persona-6507750312870d03a241",
+        "subject_ref": "persona:persona-6507750312870d03a241",
+        "created_at": "2026-11-25T10:05:00Z",
+        "closed_at": "2026-11-25T10:09:25Z",
+        "actions": [
+          {
+            "acceptance_criterion": "[redacted]",
+            "action_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+            "assignee": "persona-6507750312870d03a241",
+            "assignee_kind": "persona",
+            "deliverable": "[redacted]",
+            "next_review": "[redacted]",
+            "source_action_id": "mtg-9857b34f04dac356:paper-pool-v7:read-only-evidence-note",
+            "source_refs": [
+              "facts:strategy_pool:persona-6507750312870d03a241@7",
+              "facts:member_virtual_book:artifact-persona-paper-039ad01f8bcd2b4aa466",
+              "facts:registry_entry:artifact-persona-paper-039ad01f8bcd2b4aa466",
+              "evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+              "evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+              "evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814"
+            ],
+            "state": "open",
+            "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc"
+          }
+        ],
+        "prior_actions": [],
+        "prior_action_reviews": [],
+        "action_read": {
+          "pages": {
+            "outstanding": {
+              "has_more": false,
+              "next_page_token": null,
+              "owner_query": {
+                "action_state": "open,in_progress,waiting_for_input,returned",
+                "meeting_linked": "[redacted]",
+                "meeting_type": "MT-1",
+                "page_size": 1,
+                "subject_ref": "pool:persona-6507750312870d03a241"
+              },
+              "returned": 0,
+              "status": "ok"
+            },
+            "reviewed": {
+              "has_more": false,
+              "next_page_token": null,
+              "owner_query": {
+                "action_state": "accepted",
+                "meeting_linked": "[redacted]",
+                "meeting_type": "MT-1",
+                "page_size": 1,
+                "subject_ref": "pool:persona-6507750312870d03a241"
+              },
+              "returned": 0,
+              "status": "ok"
+            },
+            "submitted": {
+              "has_more": false,
+              "next_page_token": null,
+              "owner_query": {
+                "action_state": "submitted",
+                "meeting_linked": "[redacted]",
+                "meeting_type": "MT-1",
+                "page_size": 1,
+                "subject_ref": "pool:persona-6507750312870d03a241"
+              },
+              "returned": 0,
+              "status": "ok"
+            }
+          },
+          "scan": {
+            "evidence_failed": false
+          },
+          "status": "ok"
+        },
+        "case_file_items": [
+          {
+            "item_id": "facts:registry_entry:artifact-persona-paper-039ad01f8bcd2b4aa466",
+            "source_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+            "kind": "registry_entry",
+            "excerpt": "[redacted]"
+          },
+          {
+            "item_id": "facts:strategy_pool:persona-6507750312870d03a241@7",
+            "source_id": "persona-6507750312870d03a241@7",
+            "kind": "strategy_pool",
+            "excerpt": "[redacted]"
+          },
+          {
+            "item_id": "facts:member_virtual_book:artifact-persona-paper-039ad01f8bcd2b4aa466",
+            "source_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+            "kind": "member_virtual_book",
+            "excerpt": "[redacted]"
+          },
+          {
+            "item_id": "evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+            "source_id": "ko-evi-7cc5f89d925599f2-8a53b61dd533",
+            "kind": "search_excerpt",
+            "excerpt": "[redacted]"
+          },
+          {
+            "item_id": "evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+            "source_id": "ko-evi-04275e27f59d0886-15f6d52a7ec6",
+            "kind": "search_excerpt",
+            "excerpt": "[redacted]"
+          },
+          {
+            "item_id": "evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+            "source_id": "ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+            "kind": "search_excerpt",
+            "excerpt": "[redacted]"
+          }
+        ]
+      }
+    },
+    "/api/v1/research/tickets/rt-action-2062525f1f69efb40a3dee02571203bc": {
+      "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+      "action_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+      "tenant_id": "tenant-dev",
+      "owner": "persona-6507750312870d03a241",
+      "assignee": "persona-6507750312870d03a241",
+      "action_state": "open",
+      "revision": 0,
+      "meeting_action": {
+        "meeting_id": "mtg-9857b34f04dac356",
+        "deliverable": "[redacted]",
+        "next_review": "[redacted]",
+        "reviewer_id": "consultation-svc",
+        "source_refs": [
+          "facts:strategy_pool:persona-6507750312870d03a241@7",
+          "facts:member_virtual_book:artifact-persona-paper-039ad01f8bcd2b4aa466",
+          "facts:registry_entry:artifact-persona-paper-039ad01f8bcd2b4aa466",
+          "evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+          "evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+          "evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814"
+        ],
+        "subject_ref": "pool:persona-6507750312870d03a241",
+        "meeting_type": "MT-1",
+        "assignee_kind": "persona",
+        "source_action_id": "mtg-9857b34f04dac356:paper-pool-v7:read-only-evidence-note",
+        "acceptance_criterion": "[redacted]"
+      },
+      "evidence_refs": [],
+      "evidence_notes": [],
+      "lifecycle_history": [
+        {
+          "to_status": "[redacted]",
+          "from_status": null,
+          "transitioned_at": "2026-11-25T10:09:25Z",
+          "transitioned_by": "consultation-svc"
+        }
+      ],
+      "submitted_at": null,
+      "reviewed_at": null,
+      "reviewer_id": "consultation-svc",
+      "required_actor": "persona-6507750312870d03a241",
+      "input_request": null,
+      "human_input": null,
+      "review_decision": null
+    },
+    "/bff/ooda/packets/ooda-persona-4abbfbdd50fe623b5cf988bb25dd21529bc688e489986af7a7c1deb715fa14b0": {
+      "data": {
+        "packet_id": "ooda-persona-4abbfbdd50fe623b5cf988bb25dd21529bc688e489986af7a7c1deb715fa14b0",
+        "tenant_id": "tenant-dev",
+        "persona_ids": [
+          "persona-6507750312870d03a241"
+        ],
+        "created_at": "2026-11-27T10:05:47Z",
+        "status": "closed",
+        "persona_cycle": {
+          "phase": "terminal",
+          "meeting_action_attempts": [],
+          "tool_use": {
+            "run_ref": "ptr-a739a6602e294c13842ca9fb86184009",
+            "run_id": "resp_1d815e46-7e58-47da-b01f-9e9dbda12b21"
+          },
+          "observe_bundle": {
+            "persona_id": "persona-6507750312870d03a241",
+            "tenant_id": "tenant-dev",
+            "meeting_actions": {
+              "status": "partial",
+              "runnable": [
+                {
+                  "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+                  "action_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+                  "revision": 0,
+                  "state": "open",
+                  "accepted": false,
+                  "owner": "persona-6507750312870d03a241",
+                  "assignee": "persona-6507750312870d03a241",
+                  "assignee_kind": "persona",
+                  "meeting_id": "mtg-9857b34f04dac356",
+                  "meeting_type": "MT-1",
+                  "subject_ref": "pool:persona-6507750312870d03a241",
+                  "deliverable": "[redacted]",
+                  "acceptance_criterion": "[redacted]",
+                  "evidence_refs": []
+                }
+              ],
+              "verified_results": []
+            }
+          },
+          "decisions": [
+            {
+              "kind": "meeting_action",
+              "status": "rejected",
+              "cited_case_file_item_ids": [
+                "facts:meeting_action_ticket:rt-action-2062525f1f69efb40a3dee02571203bc",
+                "facts:registry_entry:artifact-persona-paper-039ad01f8bcd2b4aa466",
+                "facts:strategy_pool:persona-6507750312870d03a241@9",
+                "evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+                "evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+                "evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814"
+              ],
+              "case_file_id": "[redacted]",
+              "case_file_digest": "[redacted]"
+            }
+          ]
+        },
+        "case_file_view": {
+          "status": "ok",
+          "case_files": [
+            {
+              "case_file_id": "[redacted]",
+              "digest": "[redacted]",
+              "persona_id": "persona-6507750312870d03a241",
+              "groups": {
+                "facts": {
+                  "items": [
+                    {
+                      "item_id": "facts:registry_entry:artifact-persona-paper-039ad01f8bcd2b4aa466",
+                      "kind": "registry_entry",
+                      "excerpt": "[redacted]",
+                      "source_owner": "[redacted]",
+                      "source_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+                      "retrieval_mode": "[redacted]"
+                    },
+                    {
+                      "item_id": "facts:strategy_pool:persona-6507750312870d03a241@9",
+                      "kind": "strategy_pool",
+                      "excerpt": "[redacted]",
+                      "source_owner": "[redacted]",
+                      "source_id": "persona-6507750312870d03a241@9",
+                      "retrieval_mode": "[redacted]"
+                    },
+                    {
+                      "item_id": "facts:meeting_action_ticket:rt-action-2062525f1f69efb40a3dee02571203bc",
+                      "kind": "meeting_action_ticket",
+                      "excerpt": "[redacted]",
+                      "source_owner": "[redacted]",
+                      "source_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+                      "retrieval_mode": "[redacted]"
+                    }
+                  ]
+                },
+                "evidence": {
+                  "items": [
+                    {
+                      "item_id": "evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+                      "kind": "search_excerpt",
+                      "excerpt": "[redacted]",
+                      "source_owner": "[redacted]",
+                      "source_id": "ko-evi-7cc5f89d925599f2-8a53b61dd533",
+                      "retrieval_mode": "[redacted]"
+                    },
+                    {
+                      "item_id": "evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+                      "kind": "search_excerpt",
+                      "excerpt": "[redacted]",
+                      "source_owner": "[redacted]",
+                      "source_id": "ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+                      "retrieval_mode": "[redacted]"
+                    },
+                    {
+                      "item_id": "evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+                      "kind": "search_excerpt",
+                      "excerpt": "[redacted]",
+                      "source_owner": "[redacted]",
+                      "source_id": "ko-evi-04275e27f59d0886-15f6d52a7ec6",
+                      "retrieval_mode": "[redacted]"
+                    }
+                  ]
+                }
+              },
+              "private_items_withheld": 0
+            }
+          ]
+        }
+      }
+    }
+  },
+  "viewer": {
+    "/bff/me": {
+      "data": {
+        "operator_id": "pantheon-dev-viewer",
+        "roles": [
+          "viewer"
+        ],
+        "tenant_id": "tenant-dev"
+      }
+    },
+    "/api/v1/research/tickets/rt-action-2062525f1f69efb40a3dee02571203bc": {
+      "http_error": 404
+    }
+  }
+}

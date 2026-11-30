@@ -348,3 +348,29 @@ def test_whole_market_binding_gets_the_unattested_pool_market_of_the_same_bars(t
     legacy = resolve({"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "symbols": ["2330.TW"],
                       "binding": "governed_reference"})
     assert "candidate_pool_market" not in legacy
+
+
+@pytest.mark.parametrize('flag', [True, False])
+def test_card_uses_shared_owner_read_for_exact_sessions_and_configured_root(tmp_path, monkeypatch, flag):
+    from services.research import template_demand_search as consumer
+    from services.research.tests.test_governed_market_dataset import NOW, build_store
+    from services.research.tests.test_template_demand_search import _owner_window
+
+    build_store(tmp_path / 'market_data_store', days=70)
+    env = _env(tmp_path)
+    # A process default must never override the card wiring's explicit source root.
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(tmp_path / 'wrong-store'))
+    calls = []
+    def attest(root, sessions):
+        calls.append((root, list(sessions)))
+        return _owner_window(sessions, flag=flag)
+    monkeypatch.setattr(consumer, 'attest_daily_bars_window', attest)
+    resolve = build_dataset_resolver(env, now=lambda: NOW)
+    plain = resolve({'dataset_id': wiring.GOVERNED_MARKET_DATASET_ID, 'symbols': ['2330.TW', '2317.TW']})
+    bound = resolve({'dataset_id': plain['snapshot_id'], 'symbols': ['2330.TW', '2317.TW'],
+                     'binding': 'governed_reference',
+                     'source_dataset_refs': [f"daily_bars:{plain['snapshot_id']}"]})
+    market = bound['candidate_pool_market']
+    assert calls == [(Path(env['GOVERNED_MARKET_STORE_ROOT']), market['trading_sessions'])]
+    assert market['includes_delisted'] is market['includes_suspended'] is flag
+    assert market['survivorship_attestation'] == _owner_window(calls[0][1], flag=flag)

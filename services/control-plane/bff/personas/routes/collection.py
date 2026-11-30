@@ -501,6 +501,7 @@ def build_collection_router(ctx: PersonaRouteContext) -> APIRouter:
                 read_cycle_health=_service.read_persona_cycle_health,
                 now=utc_now,
                 slim_payload=_persona_fleet_slim_list_payload,
+                borrow=True,  # json_read_response only encodes this read-only DTO
             )
         except ValueError as exc:
             raise _bff_error(
