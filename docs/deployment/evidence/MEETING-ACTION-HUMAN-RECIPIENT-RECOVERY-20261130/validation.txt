@@ -161,3 +161,14 @@ Correction final guards and cleanup (all exit 0):
 The task-owned --rm PostgreSQL container has been removed; every required
 validation batch above has a collected terminal exit status. Other tasks'
 containers were left alone. Independent exact-head review must be repeated.
+
+Before publication dev advanced to 151fde231 (#8093 coordinator incident
+register only). Normal merge includes that base; no product-source difference
+from the already tested tree, so the successful suites were not repeated.
+
+Environment residual: git fetch/commit triggered automatic housekeeping against
+read-only shared .git refs/reflogs and printed gc errors. Fetch refs and the
+scoped commit were verified present; subsequent delivery Git invocations disable
+automatic housekeeping only for that process (gc.auto=0, maintenance.auto=false).
+No repository config, command runtime, shared refs or filesystem permissions
+were changed as a repair. Coordinator development-tooling disposition required.
