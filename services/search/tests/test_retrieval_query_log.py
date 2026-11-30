@@ -189,3 +189,110 @@ def test_pg_eval_reads_private_rows_only_in_authorized_persona_scope():
         rows, labels = load_recorded(dsn, tenant, personas)
         assert len(rows) == expected, personas
         assert len(labels) == expected, personas
+
+
+# ---- RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130 -------------------------
+# The shared decision case-file composer is the production caller of
+# POST /api/search/v2/query. These fixtures drive the real composer into the
+# real authenticated Search route and assert what the existing query logger
+# receives. No new writer, store, endpoint or query mode is involved.
+
+_CF_JWT_SECRET = "case-file-attribution-test-secret"
+
+
+def _case_file_bridge(client):
+    """Route the composer's Search POST into the Search app; other owners answer empty."""
+    from services.knowledge import case_file as cf
+
+    sent = []
+
+    def http_json(endpoint, path, *, tenant_id, params=None, method="GET", body=None, timeout=None):
+        if path == "/api/search/v2/query":
+            sent.append(body)
+            headers = {"X-Tenant-Id": tenant_id}
+            if endpoint is not None and endpoint.token:
+                headers["Authorization"] = f"Bearer {endpoint.token}"
+            response = client.post(path, json=body, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+        if path.startswith("/api/registry/entries/"):
+            return {"entry": {"registry_id": path.rsplit("/", 1)[-1], "strategy_id": "fam-a"}}
+        return {} if path != "/api/memory/retrieve" else {"hits": []}
+
+    return cf, http_json, sent
+
+
+def _case_file_owners(cf):
+    import time
+    from services.runtime_auth_inbound import encode_jwt_hs256
+    token = encode_jwt_hs256({"sub": "svc-case-file", "roles": ["researcher"], "tenant_id": "t1",
+                              "exp": int(time.time()) + 600}, secret=_CF_JWT_SECRET)
+    ep = cf.OwnerEndpoint("http://owner")
+    return cf.Owners(registry=ep, research=ep, pool=ep, telemetry=ep, memory=ep,
+                     search=cf.OwnerEndpoint("http://search", token=token))
+
+
+@pytest.mark.parametrize("decision_type,source_event_id,expected_event,expected_reason", [
+    ("weight_change", "ooda-persona-" + "a" * 64, "ooda-persona-" + "a" * 64, None),
+    ("consult", "mtg-20261130-0001", "mtg-20261130-0001", None),
+    ("research_demand", "rd-" + "b" * 64, "rd-" + "b" * 64, None),
+    ("evolution_proposal", "evo-dec-42", "evo-dec-42", None),
+    ("trial_admission", "", None, "missing:source_event_id"),
+    ("consult", "  ", None, "missing:source_event_id"),
+    ("consult", "bad id\nwith-newline", None, "missing:source_event_id"),
+    ("consult", "x" * 257, None, "missing:source_event_id"),
+])
+def test_case_file_composer_attribution_reaches_existing_query_logger(
+        client_factory, monkeypatch, decision_type, source_event_id, expected_event, expected_reason):
+    from unittest import mock
+    monkeypatch.setenv("PANTHEON_SEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_SEARCH_JWT_SECRET", _CF_JWT_SECRET)
+    backend = _backend()
+    with client_factory(backend) as client:
+        cf, bridge, sent = _case_file_bridge(client)
+        subject = cf.Subject(decision_type=decision_type, persona_id="p1", tenant_id="t1",
+                             strategy_family="fam-a", member_artifact_refs=("reg-1",))
+        caller = cf.Caller(actor_id="svc-case-file", actor_roles=("researcher",), session_id="s-1",
+                           source_event_id=source_event_id)
+        with mock.patch.object(cf, "http_json", bridge):
+            cf.compose_case_file(subject, caller, _case_file_owners(cf))
+    assert len(sent) == 1 and sent[0]["retrieval_mode"] == "hybrid"
+    assert sent[0]["caller_decision_type"] == decision_type
+    assert sent[0]["source_event_id"] == expected_event
+    kwargs = backend.record_query.call_args.kwargs
+    assert kwargs["caller_decision_type"] == decision_type
+    assert kwargs["source_event_id"] == expected_event
+    assert kwargs["request_id"] == "case-file-s-1" and kwargs["retrieval_mode"] == "hybrid"
+    # The existing logger derives the attribution reason; mirror its rule exactly.
+    missing = [n for n, v in (("caller_decision_type", kwargs["caller_decision_type"]),
+                              ("source_event_id", kwargs["source_event_id"])) if not v]
+    assert (("missing:" + ",".join(missing)) if missing else None) == expected_reason
+
+
+def test_pg_case_file_attribution_row_and_private_scope():
+    """Real PostgreSQL: attributed case-file rows keep both fields and persona-private RLS; missing stays named."""
+    import os, uuid
+    from services.search.filters import SearchAccessContext
+    from services.search.pg_retrieval import PostgresRetrievalBackend
+
+    dsn = os.getenv("PANTHEON_RETRIEVAL_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("Set PANTHEON_RETRIEVAL_INTEGRATION_DSN for isolated pgvector integration")
+    engine = Mock(dimension=1024, model_name="test-model")
+    engine.is_ready.return_value = True
+    backend = PostgresRetrievalBackend(dsn, embedding_engine=engine)
+    backend.setup_schema()
+    tenant = f"cf-attr-{uuid.uuid4().hex[:8]}"
+    owner = SearchAccessContext(tenant_id=tenant, persona_id="owner")
+    ok, gap = f"case-file-{uuid.uuid4().hex}", f"case-file-{uuid.uuid4().hex}"
+    backend.record_query(context=owner, request_id=ok, query="q", retrieval_mode="hybrid", hits=[],
+                         latency_ms=1.0, caller_decision_type="weight_change",
+                         source_event_id="ooda-persona-" + "c" * 64)
+    backend.record_query(context=owner, request_id=gap, query="q", retrieval_mode="hybrid", hits=[],
+                         latency_ms=1.0, caller_decision_type="consult", source_event_id=None)
+    rows = {r["request_id"]: r for r in backend.list_query_log(owner)}
+    assert rows[ok]["attribution_missing_reason"] is None
+    assert rows[ok]["source_event_id"] == "ooda-persona-" + "c" * 64
+    assert rows[gap]["attribution_missing_reason"] == "missing:source_event_id"
+    other = {r["request_id"] for r in backend.list_query_log(SearchAccessContext(tenant_id=tenant, persona_id="other"))}
+    assert ok not in other and gap not in other

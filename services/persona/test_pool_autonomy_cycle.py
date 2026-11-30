@@ -1354,3 +1354,48 @@ def test_hosted_scale_three_cycle_reads_stay_far_below_registry_memory_limit(mon
                         "registry_request_python_peak_bytes_median": sorted(request_peaks)[len(request_peaks) // 2],
                         "response_bytes_max": max(response_bytes), "persona_held_bytes_max": held,
                         "three_reads_seconds": round(elapsed, 3)}, fh, indent=2, sort_keys=True)
+
+
+def test_cycle_case_file_search_carries_decision_type_and_owned_packet_id(tmp_path, monkeypatch):
+    """RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130: consume_run -> CycleOwners.case_file -> Search body."""
+    from types import SimpleNamespace
+    from services.knowledge import case_file as cf
+    from services.persona.persona_cycle_controller import CycleOwners, PersonaCycleController, packet_identity
+
+    searched = []
+
+    def http_json(endpoint, path, *, tenant_id, params=None, method="GET", body=None, timeout=None):
+        if path == "/api/search/v2/query":
+            searched.append(body)
+            return {"retrieval_mode": "hybrid", "results": []}
+        return {"hits": []} if path == "/api/memory/retrieve" else {}
+
+    monkeypatch.setattr(cf, "http_json", http_json)
+    env = {"PANTHEON_SEARCH_API_URL": "http://search", "PANTHEON_MEMORY_API_URL": "http://memory",
+           "PANTHEON_REGISTRY_API_URL": "http://registry", "PANTHEON_PERSONA_API_URL": "http://persona"}
+    real = CycleOwners(None, None, env)
+    composed = []
+    observed = {"unavailable": [], "telemetry_refs": [], "incident_refs": [], "human_feedback_refs": [],
+                "harness_version": 1, "cycle_subject": {"families": ["momentum"], "underlyings": ["AAPL"],
+                                                        "member_refs": [], "shortfall": ["low_risk_budget_utilisation"]}}
+    owners = SimpleNamespace(
+        case_file=lambda *args: composed.append(args) or real.case_file(*args),
+        observe=lambda persona, since=None: dict(observed),
+        risk=lambda persona, observe, packet_id: {"status": "no_change"})
+    controller = PersonaCycleController(None, owners, store_path=tmp_path / "packets.jsonl",
+        tool_broker=SimpleNamespace(register_run=lambda pid, purpose, user: {"run_ref": "ptr-1"},
+                                    run_record=lambda ref: {"run_ref": ref, "proposals": [], "calls": []}),
+        turn_runner=lambda pid, prompt, session_user=None: SimpleNamespace(
+            status="completed", persona_id=pid, decision="", to_dict=lambda: {}),
+        pool_cycle=SimpleNamespace(run=lambda persona, observe, packet_id: {"status": "no_change"}))
+    persona = {**PERSONA, "lifecycle_state": "paper_owner"}
+    run = {"runId": "run-attr-1", "runAtMs": 1794477600000, "jobId": "job-1", "status": "ok"}
+    packet = controller.consume_run(persona, "job-1", run)
+    owned_packet_id = packet_identity(persona, "job-1", run)
+    assert packet["packet_id"] == owned_packet_id and composed and composed[0][2] == owned_packet_id
+    assert searched, "the cycle case file must issue its Search query"
+    assert searched[0]["caller_decision_type"] == "research_demand"
+    assert searched[0]["source_event_id"] == owned_packet_id
+    # Query and private-scope inputs are unchanged by attribution.
+    assert searched[0]["retrieval_mode"] == "hybrid" and searched[0]["persona_id"] == "p1"
+    assert searched[0]["request_id"] == f"case-file-{owned_packet_id}"

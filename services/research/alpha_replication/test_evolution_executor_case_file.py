@@ -341,3 +341,15 @@ def test_evolution_refusal_reasons_are_unchanged_when_a_credential_is_missing(re
     assert run["outcome_reason"].startswith("case_file_unavailable:")  # same refusal shape as an unreadable memory owner
     assert run["evolution_case_file"]["groups"]["lessons"]["status"] == "unavailable"
     assert not world.registered
+
+
+def test_evolution_case_file_search_carries_decision_type_and_owned_decision_id(research, world, owners, monkeypatch):
+    """RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130: real dispatch -> composer -> Search body over owner HTTP."""
+    run, _ = dispatch(research, world, monkeypatch, {"lesson_ids": [LESSON]}, decision="evd-attr-1")
+    assert run["status"] == "completed", run
+    searches = [c for c in owners.calls if c[0] == "POST" and c[1].startswith("/api/search/v2/query")]
+    assert len(searches) == 1 and searches[0][2] == TENANT
+    body = searches[0][3]
+    assert body["caller_decision_type"] == "evolution_proposal"
+    assert body["source_event_id"] == "evd-attr-1"
+    assert body["request_id"] == "case-file-evd-attr-1" and body["retrieval_mode"] == "hybrid"

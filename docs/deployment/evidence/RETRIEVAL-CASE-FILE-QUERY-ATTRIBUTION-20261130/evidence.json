@@ -1,0 +1,218 @@
+{
+  "task_id": "RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "recorded_utc": "2026-11-30",
+  "scope": "RC2 case-file work package; continues MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113. Source change + deterministic fixtures only; no hosted mutation, no deploy.",
+  "reproduction_on_dev": {
+    "dev_source": "b2e3772eeddd9fb7a7c074d0bc1b8209ead8980b (identical bytes at c4efa8b62)",
+    "served_source": "7a71cef60ddde06310ca479e5b2e7843a23965fc (bff, deployed 20261129T172035Z)",
+    "composer": {
+      "path": "services/knowledge/case_file.py",
+      "request_line": 943,
+      "sha256": "424fbd0dc6df69e0a1fa8fa613acfc79d74c764b78a22fe022016d8247ce6d6a",
+      "verified_here": "git show b2e3772ee and c4efa8b62 hash equal to the packet"
+    },
+    "search_logger": {
+      "path": "services/search/main.py",
+      "record_query_call_line": 629,
+      "sha256": "7e6a42f586de93314209c818e7fbc0b988bdf63a73790894280102abcc64123e",
+      "accepts": [
+        "caller_decision_type",
+        "source_event_id"
+      ],
+      "unchanged_by_this_task": true
+    },
+    "request_keys_before": [
+      "actor_ref",
+      "persona_id",
+      "purpose",
+      "query",
+      "request_id",
+      "require_citations",
+      "retrieval_mode",
+      "role_refs",
+      "source_types",
+      "top_k",
+      "trace_id",
+      "workspace_id"
+    ],
+    "missing_from_request": [
+      "caller_decision_type",
+      "source_event_id"
+    ],
+    "method": "real compose_case_file from the pre-change commit with owner reads stubbed at http_json; Search POST body captured",
+    "hosted_readonly_cited": {
+      "source": "retrieval-health-and-coverage.json / scoped-native-readback.jsonl / case-file-query-contract.json, sampled 2026-11-30T09:30:57Z",
+      "scope": "tenant-dev",
+      "mode": "on",
+      "hybrid": 47,
+      "hybrid_pinned": 47,
+      "live_requests": 47,
+      "attributed": 0,
+      "labelled": 0,
+      "attributed_labelled": 0,
+      "first_at": "2026-11-17T05:54:26Z",
+      "latest_at": "2026-11-27T10:10:41Z",
+      "ranker_version": "postgres-hybrid-v1"
+    }
+  },
+  "change": {
+    "shared_composer": "Caller gains optional source_event_id (default ''); _evidence adds caller_decision_type=Subject.decision_type and source_event_id=source_event_ref(Caller.source_event_id) to the existing Search v2 body. source_event_ref returns None for non-str, empty, whitespace-containing, non-printable or >256-char values, so Search records its existing 'missing:source_event_id' reason. Case-file body and digest are unchanged.",
+    "not_changed": [
+      "services/search/*",
+      "query text",
+      "ranking",
+      "retrieval_mode",
+      "tenant/persona-private RLS",
+      "request_id/trace_id",
+      "query-log writer, schema, cadence, cleanup"
+    ],
+    "callers": {
+      "persona_cycle": {
+        "file": "services/persona/persona_cycle_controller.py",
+        "decision_types": [
+          "weight_change",
+          "research_demand",
+          "trial_admission",
+          "member_removal",
+          "evolution_proposal"
+        ],
+        "source_event_id": "packet_id from packet_identity(): 'ooda-persona-'+sha256(tenant,persona,workflow,cron job,run identity)",
+        "provenance": "controller-owned OODA packet, persisted via append_ooda_packet before the case file is composed"
+      },
+      "panel": {
+        "file": "services/consultation/workflow_executor.py",
+        "decision_types": [
+          "trial_admission",
+          "consult"
+        ],
+        "source_event_id": "request['request_id'] ('cr-'+12 hex from services/consultation/main.py)",
+        "provenance": "consultation-owned request record the panel is run for"
+      },
+      "meeting": {
+        "file": "services/consultation/meetings.py",
+        "decision_types": [
+          "consult"
+        ],
+        "source_event_id": "meeting_id ('mtg-'+16 hex idempotent, or 12 hex)",
+        "provenance": "consultation-owned meeting record created by convene_persona_meeting"
+      },
+      "research_demand": {
+        "file": "services/research/research_demand.py",
+        "decision_types": [
+          "research_demand"
+        ],
+        "source_event_id": "record['demand_id'] ('rd-'+20 hex of sha256(tenant,persona,measure,opened_at))",
+        "provenance": "research-owned demand record being persisted"
+      },
+      "evolution_child": {
+        "file": "services/research/alpha_replication/evolution_executor.py",
+        "decision_types": [
+          "evolution_proposal"
+        ],
+        "source_event_id": "decision_id ('evd-pool-'+24 hex from services/evolution/pool_evolution_scheduler.py)",
+        "provenance": "evolution-owned decision the child is executed for"
+      }
+    },
+    "missing_owner_evidence": "No id is derived, defaulted or substituted (session_id is not reused). An absent or invalid ref leaves the field null and Search logs attribution_missing_reason='missing:source_event_id'. services/research/main.py needed no change: the demand route reaches the composer through ResearchDemandStore.open."
+  },
+  "tests": {
+    "end_to_end_search_logger": "services/search/tests/test_retrieval_query_log.py::test_case_file_composer_attribution_reaches_existing_query_logger (8 cases: 4 decision types with ids, empty, whitespace, newline, 257 chars) drives the real composer into the real authenticated /api/search/v2/query and asserts backend.record_query kwargs and the derived attribution reason; PG-only test_pg_case_file_attribution_row_and_private_scope skipped without PANTHEON_RETRIEVAL_INTEGRATION_DSN",
+    "production_entry_points": [
+      "services/persona/test_pool_autonomy_cycle.py::test_cycle_case_file_search_carries_decision_type_and_owned_packet_id (consume_run)",
+      "services/consultation/tests/test_panel_case_file.py::test_panel_case_file_search_carries_decision_type_and_owned_request_id (run_tick)",
+      "services/consultation/tests/test_panel_case_file.py::test_meeting_case_file_search_carries_consult_and_owned_meeting_id (convene_persona_meeting)",
+      "services/research/tests/test_research_demand.py::test_demand_case_file_search_carries_decision_type_and_owned_demand_id (ResearchDemandStore.open)",
+      "services/research/alpha_replication/test_evolution_executor_case_file.py::test_evolution_case_file_search_carries_decision_type_and_owned_decision_id (real dispatch over owner HTTP)",
+      "services/knowledge/test_case_file.py::CaseFileQueryAttributionTests (invalid refs, unchanged scope and digest)"
+    ],
+    "result": "198 passed, 6 skipped, 1 failed across knowledge, persona pool cycle, consultation panel, research demand/influence/evolution, search query log and governed search v2. The one failure, test_governed_search_v2.py::test_http_api_v2_search_and_capabilities (501), is unrelated and fails identically on the pre-change commit c4efa8b62.",
+    "preserved": "existing case-file policy, citation and influence tests pass unchanged (test_case_file.py, test_case_file_integration.py, test_retrieval_influence_case_file.py, test_pool_evolution_integration.py)"
+  },
+  "overhead": {
+    "method": "computed from real composer output per caller with representative owner id formats; row bytes = utf-8 bytes + 1-byte short varlena header per TEXT value; the columns previously held NULL (null bitmap only). Not a hosted measurement.",
+    "per_caller": {
+      "persona_cycle": {
+        "decision_type": "weight_change",
+        "decision_type_chars": 13,
+        "source_event_id_example": "ooda-persona-8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a",
+        "source_event_id_chars": 77,
+        "request_body_bytes_before": 377,
+        "request_body_bytes_after": 518,
+        "request_body_delta_bytes": 141,
+        "row_text_metadata_bytes_added": 92
+      },
+      "panel_consult": {
+        "decision_type": "trial_admission",
+        "decision_type_chars": 15,
+        "source_event_id_example": "cr-0123456789ab",
+        "source_event_id_chars": 15,
+        "request_body_bytes_before": 379,
+        "request_body_bytes_after": 460,
+        "request_body_delta_bytes": 81,
+        "row_text_metadata_bytes_added": 32
+      },
+      "meeting": {
+        "decision_type": "consult",
+        "decision_type_chars": 7,
+        "source_event_id_example": "mtg-0123456789abcdef",
+        "source_event_id_chars": 20,
+        "request_body_bytes_before": 371,
+        "request_body_bytes_after": 449,
+        "request_body_delta_bytes": 78,
+        "row_text_metadata_bytes_added": 29
+      },
+      "research_demand": {
+        "decision_type": "research_demand",
+        "decision_type_chars": 15,
+        "source_event_id_example": "rd-0123456789abcdef0123",
+        "source_event_id_chars": 23,
+        "request_body_bytes_before": 379,
+        "request_body_bytes_after": 468,
+        "request_body_delta_bytes": 89,
+        "row_text_metadata_bytes_added": 40
+      },
+      "evolution_child": {
+        "decision_type": "evolution_proposal",
+        "decision_type_chars": 18,
+        "source_event_id_example": "evd-pool-0123456789abcdef01234567",
+        "source_event_id_chars": 33,
+        "request_body_bytes_before": 382,
+        "request_body_bytes_after": 484,
+        "request_body_delta_bytes": 102,
+        "row_text_metadata_bytes_added": 53
+      }
+    },
+    "request_delta_bytes_range": [
+      78,
+      141
+    ],
+    "row_added_bytes_range": [
+      29,
+      92
+    ],
+    "identifier_chars_range": [
+      15,
+      77
+    ],
+    "case_file_digest_unchanged": true,
+    "no_new_writer_job_store_endpoint_or_query_mode": true,
+    "row_count_unchanged": "one retrieval_query_log row per served query, as before; no extra queries are issued"
+  },
+  "retention": {
+    "disposition": "unchanged (RC3-registered, unreviewed): retrieval_query_log is append-only for pantheon_retrieval (GRANT SELECT, INSERT only; no DELETE grant, prune job or TTL anywhere in the repository). Hosted rows retained 2026-11-17 to 2026-11-27 (47). Two nullable columns add 29-92 bytes per row; no cleanup is added here.",
+    "follow_through_owner": "Search service owner under the existing RC3 WP3.1 'remaining writers' item: docs/operations/storage-manifest.json already lists retrieval_query_log (owner search, bound_status unreviewed, cap/cleanup none found, task to_be_opened). Volume acceptance stays with MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113."
+  },
+  "residual_evidence": {
+    "left_open_under_existing_work": [
+      "genuine query volume",
+      "citation/usefulness labelling",
+      "threshold and the 150-query comparison (RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113, separately authorized)",
+      "natural hosted proof after deploy: new case-file rows must show attributed>0 with attributed_labelled still 0 until labelled"
+    ],
+    "label_entrypoint_gap": "PostgresRetrievalBackend.record_label has no production caller: it is referenced only by services/search/pg_retrieval.py and tests, and no Search route, script or job writes retrieval_query_labels, while run_retrieval_eval.py reads them. Hosted labelled=0 therefore cannot change by operating the product. Recorded only; this task adds no label writer, route or alternate evaluation path and claims no labelled rows.",
+    "pre_existing_rows": "the 47 retained rows stay unattributed (null columns, 'missing:...' reason); no backfill",
+    "hosted_proof": "none claimed; source and deterministic fixtures only"
+  }
+}

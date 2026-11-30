@@ -827,3 +827,50 @@ def test_http_json_names_timeouts_and_keeps_other_transport_errors():
             cf.http_json(endpoint, "/x", tenant_id="t1")
         except cf.OwnerUnavailable as err:
             assert err.reason == "owner_unreachable:ConnectionRefusedError"
+
+
+class CaseFileQueryAttributionTests(unittest.TestCase):
+    """RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130: Search request carries caller attribution only."""
+
+    def _search_body(self, caller, sub=None):
+        bodies = []
+        base = fake()
+
+        def call(endpoint, path, **kw):
+            if path == "/api/search/v2/query":
+                bodies.append(kw.get("body"))
+            return base(endpoint, path, **kw)
+
+        with mock.patch.object(cf, "http_json", call):
+            out = cf.compose_case_file(sub or subject(), caller, OWNERS,
+                                       now=lambda: __import__("datetime").datetime(2026, 11, 30, tzinfo=__import__("datetime").timezone.utc))
+        self.assertEqual(len(bodies), 1)
+        return bodies[0], out
+
+    def test_decision_type_and_owned_event_are_forwarded(self):
+        caller = cf.Caller("op-1", ("operator",), "sess-1", source_event_id="ooda-persona-" + "a" * 64)
+        body, _ = self._search_body(caller)
+        self.assertEqual(body["caller_decision_type"], subject().decision_type)
+        self.assertEqual(body["source_event_id"], "ooda-persona-" + "a" * 64)
+
+    def test_missing_or_invalid_event_is_sent_as_missing_not_invented(self):
+        for bad in ("", "   ", "a b", "evt\n1", "x" * 257, None, 42):
+            with self.subTest(bad=bad):
+                body, _ = self._search_body(cf.Caller("op-1", ("operator",), "sess-1", source_event_id=bad))
+                self.assertIsNone(body["source_event_id"])
+                self.assertEqual(body["caller_decision_type"], subject().decision_type)
+                self.assertEqual(body["request_id"], "case-file-sess-1")  # never substituted
+
+    def test_attribution_does_not_change_query_scope_or_case_file_digest(self):
+        plain, out_plain = self._search_body(OP)
+        attributed, out_attr = self._search_body(
+            cf.Caller("op-1", ("operator",), "sess-1", source_event_id="evt-1"))
+        strip = lambda b: {k: v for k, v in b.items() if k not in {"caller_decision_type", "source_event_id"}}
+        self.assertEqual(strip(plain), strip(attributed))
+        self.assertEqual(out_plain["digest"], out_attr["digest"])
+        self.assertNotIn("evt-1", json.dumps(out_attr))
+
+    def test_source_event_ref_bounds(self):
+        self.assertEqual(cf.source_event_ref("  rd-abc  "), "rd-abc")
+        self.assertEqual(cf.source_event_ref("x" * 256), "x" * 256)
+        self.assertIsNone(cf.source_event_ref("x" * 257))

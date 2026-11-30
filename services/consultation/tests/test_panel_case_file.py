@@ -276,3 +276,71 @@ def test_case_composition_requires_explicit_caller_context(stack, monkeypatch, k
             "request_id": "missing-context", "from_persona_id": INITIATOR,
             "metadata": {"panel": {"touches": []}},
         }, {"type": "trial_admission", "id": "reg-trial"})
+
+
+# ---- RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130 -------------------------
+
+def _capture_search(monkeypatch):
+    """Intercept only the composer's Search POST; every other owner read stays real."""
+    real, searched = wf.decision_case.http_json, []
+
+    def capturing(endpoint, path, **kwargs):
+        if path == "/api/search/v2/query":
+            searched.append(kwargs.get("body"))
+            return {"retrieval_mode": "hybrid", "results": []}
+        return real(endpoint, path, **kwargs)
+
+    monkeypatch.setenv("PANTHEON_SEARCH_API_URL", "http://search.invalid")
+    monkeypatch.setattr(wf.decision_case, "http_json", capturing)
+    return searched
+
+
+def test_panel_case_file_search_carries_decision_type_and_owned_request_id(stack, monkeypatch):
+    searched = _capture_search(monkeypatch)
+    _bootstrap(stack)
+    requirement = triggers.required_consultation(
+        "trial_admission", "reg-trial", initiator_persona_id=INITIATOR, target_version="1")
+    answers = {p.persona_id: "approve" for p in requirement.participants}
+    with _provider_fake(answers) as fake:
+        config = _config(stack, f"http://127.0.0.1:{fake.server_address[1]}/contribute")
+        created = ConsultationServiceClient(
+            base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT
+        ).open_persona_panel(requirement, persona_id=INITIATOR, trace_id="trace-attr")
+        wf.run_tick(config=config, state=WorkflowStateStore(config.state_path), provider=_provider(config))
+    assert searched, "the panel case file must issue its Search query"
+    for body in searched:
+        assert body["caller_decision_type"] == "trial_admission"
+        assert body["source_event_id"] == created["request_id"]
+        assert body["request_id"] == f"case-file-consult-{created['request_id']}"
+        assert body["persona_id"] == INITIATOR and body["retrieval_mode"] == "hybrid"
+
+
+def test_meeting_case_file_search_carries_consult_and_owned_meeting_id(tmp_path, monkeypatch):
+    from services.consultation import meetings as meetings_mod
+    from services.consultation.store import ConsultationStore
+
+    searched = []
+
+    def owners_http(endpoint, path, **kwargs):
+        if path == "/api/search/v2/query":
+            searched.append(kwargs.get("body"))
+            return {"retrieval_mode": "hybrid", "results": []}
+        if path.endswith("/strategy-pool"):
+            return {"pool_version": 1, "members": []}
+        return {}
+
+    monkeypatch.setattr(wf.decision_case, "http_json", owners_http)
+    monkeypatch.setenv("PANTHEON_SEARCH_API_URL", "http://search.invalid")
+    created, _ = meetings_mod.convene_persona_meeting(
+        store=ConsultationStore(str(tmp_path / "attr")), workflow_state=WorkflowStateStore(tmp_path / "attr.sqlite3"),
+        tenant_id=TENANT, persona_directory={},
+        payload={"meeting_type": "MT-1", "topic": "Attribution review",
+                 "convened_by": {"kind": "persona", "id": "persona-alpha"},
+                 "participants": ["persona-alpha", "persona-risk-officer"],
+                 "evidence_refs": [{"item_id": "m-1", "excerpt": "Observed drawdown is 0.12"}],
+                 "iso_week": "2026-W48"})
+    assert created["meeting_id"].startswith("mtg-")
+    assert len(searched) == 1
+    assert searched[0]["caller_decision_type"] == "consult"
+    assert searched[0]["source_event_id"] == created["meeting_id"]
+    assert searched[0]["request_id"] == f"case-file-meeting-{created['meeting_id']}"
