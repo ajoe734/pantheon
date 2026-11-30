@@ -1001,9 +1001,9 @@ from services.research.tests.test_meeting_action_tickets import (  # noqa: E402,
 )
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy,resolution", [(False, None), (True, "operator_input"), (True, "retry_persona")])
 def test_operator_inbox_real_research_recipient_recovery_and_response(
-        world, human_delivery_stack, research_stack, monkeypatch, legacy):
+        world, human_delivery_stack, research_stack, monkeypatch, legacy, resolution):
     client, _ = human_delivery_stack
     real = world[1]
     payload = assignment(owner="persona-alpha")
@@ -1025,14 +1025,34 @@ def test_operator_inbox_real_research_recipient_recovery_and_response(
     auth = _auth_headers()
     if legacy:
         recovery = {"action": "recover_input_recipient", "expected_revision": 1,
-            "resolution": "operator_input", "reason": "Verified source reads recovered; licensed excerpt is absent",
-            "missing_requirement": "Supply the licensed dated excerpt"}
-        recovered = client.patch("/api/v1/research/tickets/" + original["ticket_id"],
-            headers={**auth, "Idempotency-Key": "recover-original-rev1"}, json=recovery)
+            "resolution": resolution, "reason": "Verified source reads recovered"}
+        if resolution == "operator_input":
+            recovery["missing_requirement"] = "Supply the licensed dated excerpt"
+        path = "/api/v1/research/tickets/" + original["ticket_id"]
+        recovery_auth = {**auth, "Idempotency-Key": "recover-original-rev1"}
+        recovered = client.patch(path, headers=recovery_auth, json=recovery)
         assert recovered.status_code == 200, recovered.text
         waiting = recovered.json()
         assert waiting["lifecycle_history"][:2] == original["lifecycle_history"]
         assert waiting["lifecycle_history"][-1]["transitioned_by"] == "op-inbox"
+        if resolution == "retry_persona":
+            assert waiting["input_request"] is None and waiting["human_input"] is None
+            assert waiting["required_actor"] == "persona-alpha" and waiting["action_state"] == "in_progress"
+            assert client.patch(path, headers=recovery_auth, json=recovery).json() == waiting
+            detail = client.get(path, headers=auth)
+            page = client.get("/api/v1/research/tickets", headers=auth,
+                              params={"meeting_linked": True, "owner": "persona-alpha"})
+            assert detail.status_code == page.status_code == 200
+            # These current fields drive the action card's Persona next step:
+            # the old reason/recipient belong only to immutable history.
+            for row in (detail.json(), page.json()["data"][0]):
+                assert row["input_request"] is None
+                assert row["required_actor"] == "persona-alpha" and row["action_state"] == "in_progress"
+            inbox = client.get("/bff/management/human-inbox", headers=auth)
+            assert inbox.status_code == 200
+            assert not any(r.get("ticket_id") == original["ticket_id"] for r in inbox.json()["data"]["items"])
+            assert waiting["lifecycle_history"][1]["input_request"] == original["input_request"]
+            return
     inbox = client.get("/bff/management/human-inbox", headers=auth)
     assert inbox.status_code == 200, inbox.text
     items = [r for r in inbox.json()["data"]["items"] if r.get("ticket_id") == original["ticket_id"]]

@@ -653,6 +653,9 @@ class ResearchWriteOwner:
                     self._action_error("Source retry cannot include a human requirement", 400)
                 target = "in_progress"
                 updated["required_actor"] = ticket["owner"]
+                # The resolved technical barrier remains in the immutable
+                # request event, not in the current Persona next step.
+                updated["input_request"] = None
             elif resolution == "operator_input":
                 updated["input_request"].update(human_actor_id="operator",
                     reason=self._action_text(patch.get("missing_requirement"), "missing_requirement"))

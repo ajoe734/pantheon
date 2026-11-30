@@ -811,16 +811,40 @@ def test_recovery_leaves_unverified_and_named_human_history_untouched(world, rec
 
 def test_recovery_source_retry_is_not_human_evidence_or_acceptance(world):
     ticket = legacy_internal_request(world)
-    repaired = advance(command(world, ticket, "recover_input_recipient", actor="operator", roles=("operator",),
-        resolution="retry_persona", reason="Verified the exact three owner reads now return resolved evidence"))
+    def recover():
+        return command(world, ticket, "recover_input_recipient", actor="operator", roles=("operator",),
+            resolution="retry_persona", reason="Verified the exact three owner reads now return resolved evidence")
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        responses = list(pool.map(lambda _: recover(), range(6)))
+    repaired = advance(responses[0])
+    assert all(advance(response) == repaired for response in responses)
     assert repaired["action_state"] == "in_progress" and repaired["required_actor"] == ticket["owner"]
-    assert repaired["input_request"] == ticket["input_request"]
+    assert repaired["input_request"] is None
     assert repaired["human_input"] is None and repaired["review_decision"] is None
     assert repaired["evidence_refs"] == [] and repaired["reviewed_at"] is None
     assert repaired["lifecycle_history"][:2] == ticket["lifecycle_history"]
+    event = repaired["lifecycle_history"][-1]
+    assert event["input_request"] is None and event["transitioned_by"] == "operator"
+    assert event["recipient_recovery"]["from_actor"] == ticket["input_request"]["human_actor_id"]
+    assert len(repaired["lifecycle_history"]) == 3 and repaired["revision"] == 2
+    assert advance(recover()) == repaired
+    for actor, roles in (("operator", ("operator",)), (ticket["owner"], ("persona",))):
+        auth = headers(actor, roles)
+        detail = advance(world[1].get(f"{URL}/{ticket['ticket_id']}", headers=auth))
+        page = advance(world[1].get(URL, params={"meeting_linked": True, "owner": ticket["owner"]}, headers=auth))
+        assert detail == repaired
+        assert len(page["data"]) == 1 and page["data"][0]["input_request"] is None
+        assert page["data"][0]["required_actor"] == ticket["owner"]
+    inbox = advance(world[1].get(URL, params={"meeting_linked": True, "human_actionable": True},
+                               headers=headers("operator", ("operator",))))
+    assert inbox["data"] == []
+    assert world[2]._tickets_store.get(ticket["ticket_id"])["input_request"] is None
     assert note_count(world) == 0
     assert command(world, repaired, "recover_input_recipient", actor="operator", roles=("operator",),
                    resolution="retry_persona", reason="Again").status_code == 409
+    submitted = advance(command(world, repaired, "submit", evidence_note=inline_report("Retried owner analysis")))
+    assert submitted["input_request"] is None and submitted["human_input"] is None
+    assert advance(recover()) == submitted  # Replay cannot restore the obsolete request after progress.
 
 
 @pytest.mark.parametrize("resolution", ["retry_persona", "operator_input"])
