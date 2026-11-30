@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import sys
 from types import SimpleNamespace
 
 
@@ -142,8 +143,11 @@ def test_profile_cold_concurrent_routes(production_profile_client):
     auth = {"Authorization": source._make_auth_header()}
     local = threading.local()
     rows = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))
+    sizing_nodes = Counter()
 
     def trace(frame, event, arg):
+        if event == "c_call" and arg is sys.getsizeof and frame.f_code.co_name == "_snapshot_size":
+            sizing_nodes[_profile_route.get()] += 1
         if event not in ("call", "return"):
             return
         stack = getattr(local, "stack", None)
@@ -185,6 +189,7 @@ def test_profile_cold_concurrent_routes(production_profile_client):
         threading.setprofile_all_threads(None)
     cpu = time.process_time() - started
     for route, counts in rows.items():
+        results[route]["sizing_nodes"] = sizing_nodes[route]
         results[route]["attributed_self_cpu_seconds"] = sum(v[1] for v in counts.values())
         results[route]["functions"] = sorted(
             ({"function": k, "calls": v[0], "self_cpu_seconds": v[1]} for k, v in counts.items()),
