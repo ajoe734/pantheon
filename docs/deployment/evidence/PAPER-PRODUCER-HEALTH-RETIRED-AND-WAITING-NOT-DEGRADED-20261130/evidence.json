@@ -11,10 +11,31 @@
   ],
   "ci_repair": {
     "cause": "The deployment recovery regression encoded the former skip-tick-on-empty behavior and expected an undiscovered binding failure to remain cached. The reviewed task intentionally ticks empty discovery to clear stale diagnostics.",
+    "environment": "Checkout-scoped .venv-pantheon provisioned through scripts/dev/provision_python_distribution.py using supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd import checks passed.",
     "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46505281268/job/142154404038",
     "reproduction": "Focused original deployment recovery test: 1 failed at the old status=degraded assertion (actual ok), exit 1, 2.69s.",
     "scope": "Update the existing producer integration regression in scripts/test_deploy_nonprod_vm.py and this evidence only; production code, deployment workflow and gates unchanged.",
-    "verification": "Pending bounded validation of the revised test and related suites."
+    "source_binding": "The producer, intraday_settlement.py and worker_health.py are byte-identical to prior reviewed head d3780d1e4. No recurring job, writer or runtime budget change.",
+    "verification": [
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+        "exit_code": 0,
+        "output_sha256": "b6c122430a874f03f2a1d056323e859dc3cca120ad8932a4c3933338863b0d48",
+        "result": "175 passed, 3 warnings, 15 subtests passed in 17.73s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py -k paper_signal_producer",
+        "exit_code": 0,
+        "output_sha256": "128ec0afa2ad1b22d2a1ac4aff7483175c52455f9d816a98941960bfcd7628d5",
+        "result": "3 passed, 292 deselected in 7.62s"
+      },
+      {
+        "command": "timeout 480 .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+        "exit_code": 124,
+        "output_sha256": "bbd42011222aa439a4447d58cf200a544db26d25ce5545dce4d6aa96f9cf5533",
+        "result": "Timed out without a final pytest result; not passed. Split focused batches above completed; complete deployment suite remains for CI."
+      }
+    ]
   },
   "delivery_state": "ready_for_review",
   "hosted_acceptance": {
