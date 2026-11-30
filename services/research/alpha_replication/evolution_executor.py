@@ -410,6 +410,8 @@ def compose_member_case_file(parent, *, params, tenant_id, decision_id, parent_r
         actor_id=os.getenv("RESEARCH_CASE_FILE_ACTOR_ID", ""),
         actor_roles=tuple(r.strip() for r in os.getenv("RESEARCH_CASE_FILE_ACTOR_ROLES", "").split(",") if r.strip()),
         session_id=decision_id,
+        # The evolution decision this child is executed for.
+        source_event_id=str(decision_id or ""),
     )
     try:
         return compose_case_file(subject, caller, Owners.from_env())

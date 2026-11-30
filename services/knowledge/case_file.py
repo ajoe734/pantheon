@@ -79,6 +79,11 @@ class Caller:
     actor_roles: tuple
     session_id: str
     persona_id: str = ""  # the persona the caller IS; "" for operators/services
+    # Durable id of the caller-owned event that triggered this decision (OODA
+    # packet, meeting, consult request, research demand, evolution decision).
+    # Forwarded to Search as query-log attribution only; never part of the case
+    # file body or digest. "" or an invalid ref is logged as missing by Search.
+    source_event_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -937,6 +942,23 @@ def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -
     return caller.actor_id, list(caller.actor_roles)
 
 
+_MAX_SOURCE_EVENT_CHARS = 256
+
+
+def source_event_ref(value: Any) -> Optional[str]:
+    """A caller-owned durable event id, or None when absent or not a usable reference.
+
+    None leaves the existing Search attribution reason (``missing:source_event_id``)
+    in place instead of inventing or defaulting an id.
+    """
+    if not isinstance(value, str):
+        return None
+    ref = value.strip()
+    if not ref or len(ref) > _MAX_SOURCE_EVENT_CHARS or not ref.isprintable() or any(c.isspace() for c in ref):
+        return None
+    return ref
+
+
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group) -> None:
     query, _tags = lesson_query(subject)
     actor_ref, role_refs = _search_caller_identity(owners.search, caller)
@@ -945,7 +967,10 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
             "persona_id": subject.persona_id, "workspace_id": subject.tenant_id,
             "request_id": f"case-file-{caller.session_id}", "trace_id": f"case-file-{caller.session_id}",
             "top_k": budgets.max_items_per_group, "require_citations": True,
-            "source_types": ["internal_note", "research_finding", "source_document"]}
+            "source_types": ["internal_note", "research_finding", "source_document"],
+            # Existing nullable Search query-log attribution fields.
+            "caller_decision_type": subject.decision_type,
+            "source_event_id": source_event_ref(caller.source_event_id)}
     try:
         resp = http_json(owners.search, "/api/search/v2/query", tenant_id=subject.tenant_id,
                          method="POST", body=body, timeout=search_timeout_seconds()) or {}

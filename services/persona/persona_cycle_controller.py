@@ -1807,7 +1807,9 @@ class CycleOwners:
             persona_capital_binding_id=observe.get("persona_capital_binding_id") or "",
             regime_tag=(observe.get("regime") or {}).get("regime_tag") or "")
         caller = case_files.Caller(actor_id=self.env.get("PANTHEON_CYCLE_ACTOR_ID", CONTROLLER_NAME),
-                                   actor_roles=roles, session_id=packet_id, persona_id=persona["persona_id"])
+                                   actor_roles=roles, session_id=packet_id, persona_id=persona["persona_id"],
+                                   # The controller-owned OODA packet persisted for this cron run.
+                                   source_event_id=packet_id)
         return _action_case_file(
             case_files.compose_case_file(case_subject, caller, case_files.Owners.from_env(self.env)), observe)
 

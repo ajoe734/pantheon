@@ -77,7 +77,9 @@ class ResearchDemandStore:
                         strategy_families=tuple(families), missing_datasets=tuple(record["missing_datasets"])),
                 Caller(actor_id=os.getenv("RESEARCH_CASE_FILE_ACTOR_ID", ""),
                        actor_roles=tuple(r.strip() for r in os.getenv("RESEARCH_CASE_FILE_ACTOR_ROLES", "").split(",")
-                                         if r.strip()), session_id=record["demand_id"]),
+                                         if r.strip()), session_id=record["demand_id"],
+                       # The research-owned demand record being persisted.
+                       source_event_id=record["demand_id"]),
                 Owners.from_env(), now=self._now,
             )
             influence = demand_case_file_influence(record, case_file)

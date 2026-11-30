@@ -1087,6 +1087,8 @@ def compose_meeting_case_file(
         actor_id=read_actor_id or "consultation-svc",
         actor_roles=tuple(read_actor_roles) or ("consultation_session",),
         session_id=f"meeting-{meeting_id}",
+        # The consultation-owned meeting record this shared case file is for.
+        source_event_id=str(meeting_id or ""),
         # Shared meeting case file: never a private persona caller (AC3)
         persona_id="",
     )
