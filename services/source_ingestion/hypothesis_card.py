@@ -1279,6 +1279,28 @@ def is_fixed_defect_input_answer(outcome: str | None, detail: str | None) -> boo
     return fixed_defect_for_skip_reason(skip_reason) is not None
 
 
+# Model-answer variability, deliberately separate from repaired software defects.
+MODEL_ANSWER_SHAPE_RETRY = "model_answer_shape_retry"
+MODEL_ANSWER_SHAPE_ERROR_CODES = frozenset({
+    "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH", "OPENCLAW_TOOL_ARGS_INVALID_JSON",
+})
+
+
+def is_model_answer_shape_failure(reason: str | None) -> bool:
+    prefix = "hypothesis_extraction_failed: invalid_schema: "
+    text = str(reason or "")
+    if not text.startswith(prefix) or fixed_defect_for_skip_reason(text) is not None:
+        return False
+    detail = text[len(prefix):].strip()
+    if detail.startswith("{"):
+        try:
+            return json.loads(detail).get("error_code") in MODEL_ANSWER_SHAPE_ERROR_CODES
+        except (ValueError, AttributeError, TypeError):
+            return False
+    # Direct provider errors carry CODE: message instead of the HTTP JSON body.
+    return detail.split(":", 1)[0] in MODEL_ANSWER_SHAPE_ERROR_CODES
+
+
 def call_usage(result: Any) -> Optional[dict[str, Optional[int]]]:
     """Input/output tokens the provider reported for this call (None: unknown)."""
     usage = getattr(result, "usage", None)
