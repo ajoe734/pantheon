@@ -1,0 +1,48 @@
+Local validation, 2026-11-30 UTC. No hosted mutation or acceptance.
+
+Provisioning:
+  timeout 90s python3 scripts/dev/provision_python_distribution.py --quiet
+  python3 scripts/dev/provision_python_distribution.py --check-only --quiet
+Both exit 0. Dependency interpreter supplied by PANTHEON_DEPENDENCY_PYTHON;
+worktree-specific .venv-pantheon import path verified against this checkout.
+
+Affected batch (RESEARCH_MEETING_TEST_DSN = disposable local PostgreSQL 16):
+  timeout 300s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    PERSONA_RETURN_MEASUREMENT_PATH=/tmp/return-feedback-provisioned-budget.json \
+    .venv-pantheon/bin/python -m pytest \
+    services/persona/test_meeting_action_execution.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/research/tests/test_meeting_action_tickets.py \
+    services/persona/test_persona_cycle_controller.py -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 34%]
+........................................................................ [ 68%]
+..................................................................       [100%]
+210 passed, 469 warnings in 174.90s (0:02:54)
+
+Exit 0. All PostgreSQL tests ran; no skips. Existing warning output is suppressed.
+
+Final guard batch, after preserving feedback-error priority over missing sources:
+  timeout 120s .venv-pantheon/bin/python -m pytest \
+    services/persona/test_meeting_action_execution.py \
+    -k 'return_feedback_and_prior_submission or legacy_return or returned_prior_work' \
+    -q --disable-warnings
+Terminal output:
+................                                                         [100%]
+16 passed, 65 deselected, 1 warning in 14.51s
+
+Exit 0. Includes stale feedback + missing original source + request_input regression.
+
+Other collected bounded batches, exit 0:
+  Real PostgreSQL loop: 2 passed (also tests read-only probe and corrupt reason rejection).
+  Full-page measurement + returned scope: 5 passed.
+  Earlier expanded ad hoc environment run: 206 passed, 4 skips (missing NumPy).
+  That environment's skips are not acceptance; the provisioned full run covers them.
+
+Repository checks:
+  git diff --check
+  python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD \
+    --task-id PERSONA-MEETING-ACTION-RETURN-FEEDBACK-20261130
+  git merge-base --is-ancestor origin/dev HEAD
+All exit 0 before final publication. Independent review and GitHub checks are
+subsequent gates, not claimed by these local results.

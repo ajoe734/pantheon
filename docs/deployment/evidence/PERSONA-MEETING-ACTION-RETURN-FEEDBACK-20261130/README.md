@@ -52,9 +52,11 @@ permissions, same-ticket return/correction/acceptance and command idempotency.
 
 Final suite results and commands are recorded in `validation.txt`. Tests use an
 isolated disposable PostgreSQL 16 container named
-`pantheon-return-feedback-codex-20261130`; no hosted data is changed. The four
-optional environment skips in the Persona controller suite are recorded as
-skips, never passes.
+`pantheon-return-feedback-codex-20261130`; no hosted data is changed. The checkout was provisioned with `scripts/dev/provision_python_distribution.py`
+and the supervisor-supplied dependency interpreter. The provisioned affected
+suites report 210 passed, zero skips; final guard regressions report 16 passed.
+The earlier ad hoc environment skipped four optional registry tests for missing
+NumPy; those skips are not counted as passes and the provisioned run covers them.
 
 ## Read-only acceptance probe
 

@@ -1399,7 +1399,7 @@ class CycleOwners:
                             for r in human_evidence
                         ]
                     if source_unavailable:
-                        row["source_unavailable"] = source_unavailable
+                        row.setdefault("source_unavailable", source_unavailable)
                     if len(json.dumps({**out, lane: out[lane] + [row]}, ensure_ascii=False).encode()) > MEETING_ACTION_ENVELOPE_BYTES:
                         raise ValueError("action_envelope_budget_exceeded")
                     out[lane].append(row)

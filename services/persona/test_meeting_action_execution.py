@@ -225,6 +225,7 @@ def returned_ticket(research, persona_id, *, reason="Compare both alternatives a
 
 @pytest.mark.parametrize("fault,expected", [
     ("self", "return_feedback_self_review"), ("stale", "return_feedback_stale"),
+    ("stale_missing_source", "return_feedback_stale"),
     ("revision_type", "return_feedback_stale"), ("wrong_decision", "return_feedback_invalid"),
     ("missing_reason", "return_feedback_invalid"), ("long_reason", "return_feedback_invalid"),
     ("long_reviewer", "return_feedback_invalid"), ("missing_reviewer", "return_feedback_invalid"),
@@ -239,8 +240,10 @@ def test_return_feedback_and_prior_submission_fail_closed(action_system, fault, 
     review = row["review_decision"]
     if fault == "self":
         review["reviewed_by"] = persona["persona_id"]
-    elif fault == "stale":
+    elif fault in {"stale", "stale_missing_source"}:
         review["submission_revision"] = 0
+        if fault == "stale_missing_source":
+            row["meeting_action"]["source_refs"] = ["facts:missing-source"]
     elif fault == "revision_type":
         review["submission_revision"] = True
     elif fault == "wrong_decision":
@@ -262,6 +265,9 @@ def test_return_feedback_and_prior_submission_fail_closed(action_system, fault, 
     else:
         row["evidence_refs"] *= 9
     propose(gateway, row["ticket_id"])
+    if fault == "stale_missing_source":
+        propose(gateway, row["ticket_id"], "request_input", missing_requirement="Missing original source",
+                human_actor_id="operator")
     packet = controller.consume_run(persona, "job-1", run(1))
     observed = packet["persona_cycle"]["observe_bundle"]["meeting_actions"]
     runnable, = observed["runnable"]
