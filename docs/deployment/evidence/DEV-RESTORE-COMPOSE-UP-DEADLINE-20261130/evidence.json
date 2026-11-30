@@ -149,7 +149,7 @@
   "test_changes": {
     "existing_tests_deleted": false,
     "assertions_weakened": false,
-    "fixture_plumbing": "Fake Docker and forwarding wrappers accept/forward the timeout_seconds keyword.",
+    "fixture_plumbing": "Fake Docker and forwarding wrappers accept/forward the timeout_seconds keyword. The downstream original-chain GuardedModel now also accepts/forwards call keywords; all 209 assertions in that file are unchanged.",
     "new_coverage": [
       "selected-service deadline formula, compound duration units, defaults, disabled healthchecks and 900 second cap",
       "actual guarded timeout on image inspect/load, stop/start/tag and trio/stack up; safe failure metadata, elapsed time and pre-call deadline logging",
@@ -240,7 +240,8 @@
       "scripts/dev_release_artifact_driver.py",
       "scripts/test_dev_release_artifacts.py",
       "scripts/test_dev_release_artifact_driver.py",
-      "docs/deployment/evidence/DEV-RESTORE-COMPOSE-UP-DEADLINE-20261130/evidence.json"
+      "docs/deployment/evidence/DEV-RESTORE-COMPOSE-UP-DEADLINE-20261130/evidence.json",
+      "scripts/test_deploy_nonprod_artifact_restore.py"
     ],
     "compose_product_services_and_workflows_unchanged": true
   },
@@ -256,5 +257,46 @@
       "finding": "Historical timeout cannot be assigned to a specific Docker invocation; original untraced automatic restore remains unprovable. Later sealed compensation is separately proven.",
       "disposition": "Accepted evidence limitation in coordinator amendment; prospective per-call diagnostics repaired by this task; owning class RC1 WP1.3/WP1.5."
     }
-  ]
+  ],
+  "ci_recovery": {
+    "cause": "CI run 46488278882 had 3 failed, 2610 passed, 3 skipped. All failures were original-chain CLI tests whose GuardedModel.call accepted only positional args. Restore now passes timeout_seconds through _RestoreCAS.call at driver line 711; the isolated harness raised TypeError before reaching readback.",
+    "failed_ci": "https://github.com/ajoe734/pantheon/actions/runs/46488278882/job/142093611908",
+    "repair": "scripts/test_deploy_nonprod_artifact_restore.py: GuardedModel.call accepts **kwargs and forwards them to the existing fake Docker. Two lines changed; no production code, existing test, or assertion changed in this recovery.",
+    "scope_reason": "This additional downstream test harness must compose with the new Docker call signature; it is necessary source-task CI fixture plumbing, not an unrelated Persona or tooling repair.",
+    "validated_base_sha": "d2eb251b649c5579c213505bac068d6965ef7cd2",
+    "integration_commit": "cd288b9c5",
+    "anchor_commit": "a211ecd8c4eb08ccfddd045d7b0e0ebdcf2a099f",
+    "pre_fix_reproduction": {
+      "command": "umask 022 && timeout 180 /tmp/dev-restore-deadline-py312/bin/python -m pytest -q scripts/test_deploy_nonprod_artifact_restore.py -k 'full_cli_restore_final or original_chain_rejects_tampered_final_fe_seal_after_driver_readback'",
+      "exit_code": 1,
+      "result": "3 failed, 72 deselected in 10.97s; same invalid-data failure at dev_release_artifact_driver.py:711 as CI",
+      "output_sha256": "2b3f2850aa6ee15ea0fbbbe64dd933f6adbb226a2d7d9967daa41eade6d4dc56"
+    },
+    "post_fix_focused": {
+      "command": "umask 022 && timeout 180 /tmp/dev-restore-deadline-py312/bin/python -m pytest -q scripts/test_deploy_nonprod_artifact_restore.py -k 'full_cli_restore_final or original_chain_rejects_tampered_final_fe_seal_after_driver_readback'",
+      "exit_code": 0,
+      "result": "3 passed, 72 deselected in 11.58s",
+      "output_sha256": "b5715d3a98f1da0acdd974d81942b557f98a7a7750c7a47968a66cd06171fbfd"
+    },
+    "environment": "Final full batches use the checkout-scoped .venv-pantheon provisioned by python3 scripts/dev/provision_python_distribution.py from supervisor-provided PANTHEON_DEPENDENCY_PYTHON; no dependency or package file changed.",
+    "discarded_batches": "An initial unprovisioned temporary Python environment core batch showed setup errors; SIGINT ended that batch with exit 1 and a pytest teardown traceback. It is not a pass. Final full verification uses the prescribed provisioned interpreter. An earlier pre-fix batch hit the local group-writable SSH/watchdog file guard; only filesystem permissions were normalized, with no tracked content/mode change, then pre-fix reproduction was repeated under umask 022.",
+    "full_batches": [
+      {
+        "command": "umask 022 && timeout 900 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifacts.py scripts/test_dev_release_artifact_driver.py",
+        "exit_code": 0,
+        "result": "518 passed, 2 skipped in 379.10s (0:06:19)",
+        "output_sha256": "5676aba8cc57ac571e9d019e78c6f1ef9cbe8ba7227c015201fcdb7a4e218e45"
+      },
+      {
+        "command": "umask 022 && timeout 900 .venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_artifact_restore.py scripts/test_capture_dev_artifact_baseline.py scripts/test_dev_candidate_receipt.py scripts/test_dev_remote_guarded_exec.py scripts/test_fetch_dev_artifact_evidence.py scripts/test_dev_artifact_compensation_evidence.py scripts/test_nonprod_dev_artifact_workflow.py",
+        "exit_code": 0,
+        "result": "909 passed in 109.04s (0:01:49)",
+        "output_sha256": "6a8ceda7f76b0182ec106d8cad3929fb141e12a94239a5e0f862cc408d59562b"
+      }
+    ],
+    "assertions": "AST comparison against PR head 38025afb29095f81af2bc26e65c213099cfe14c3 preserves all 209 assertions in scripts/test_deploy_nonprod_artifact_restore.py; no existing test removed or weakened.",
+    "historical_reproducer": "Rerun from embedded evidence Python using .venv-pantheon/bin/python3; all three records retain line 142 / exit 75; exit 0.",
+    "runtime": "No runtime change in this CI repair; the existing runtime_budget remains applicable.",
+    "status": "passed; ready for renewed exact-head independent review, not merged or hosted accepted"
+  }
 }
