@@ -6,7 +6,7 @@
   "reviewer": "Claude2",
   "register_class": "RC3",
   "work_package": "WP3.4",
-  "source_status": "ready_for_independent_review",
+  "source_status": "validated_published_review_admission_blocked",
   "review_decision": "pending_assigned_reviewer",
   "implementation": {
     "health_file": "/tmp/lifecycle-projector.health",
@@ -59,7 +59,10 @@
       "file": "services/trade_journey/test_lifecycle_projector_compose.py",
       "test": "test_canonical_lifecycle_projector_is_default_and_owns_both_read_models",
       "change": "Replaced the exact Python healthcheck argv assertion with CMD-SHELL, health-file reference and absence-of-Python assertions",
-      "required_by_acceptance": [1, 7],
+      "required_by_acceptance": [
+        1,
+        7
+      ],
       "preserved_checks": "All existing BFF and projector environment/ownership checks; unchanged timing contract is asserted in the new health-file test module"
     }
   ],
@@ -82,5 +85,14 @@
     "baseline_from_task_brief": "Hosted dev 2026-11-30 15:07Z, Root 46403156841 and BFF b2e3772ee: Docker probes 1.48 to 1.67 seconds, manual probes 1.6 to 2.0 seconds",
     "claim": "No deployment or hosted performance acceptance claimed by this source handoff"
   },
-  "residual_findings": []
+  "residual_findings": [],
+  "review_admission": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8120",
+    "attempted_head": "27a05f304ca7b4172e37d2d71db777263fc3d549",
+    "exit_code": 1,
+    "reason": "changed file services/trade_journey/test_lifecycle_projector_compose.py is outside the task artifact contract",
+    "required_correction": "Human/Ops adds services/trade_journey/test_lifecycle_projector_compose.py through the governed artifact-contract command while blocked, then reopens/redispatches the same task for exact-head handoff to Claude2",
+    "authority": "scripts/ai_status.py command_artifact_contract permits only Human/Ops, only in todo/blocked; owner does not impersonate Human/Ops or edit canonical JSON",
+    "validation_impact": "No runtime or test changes after the passing validations; this follow-up commit records admission failure only"
+  }
 }
