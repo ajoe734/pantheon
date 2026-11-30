@@ -7535,6 +7535,7 @@ sys.exit(1)
         'manage_source_ingest_refresh_runtime() {\n'
         '  echo "$2 hosts=${PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS:-} finmind=${PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN:-false}" >> "${EVENTS_FILE}"\n'
         '}\n'
+        'wait_for_source_ingest_restore_readiness() { return 0; }\n'
         + _extract_broker_backfill_funcs()
         + f'\nrun_finmind_broker_backfill "{out_file}"\n'
     )
