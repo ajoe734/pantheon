@@ -4622,8 +4622,11 @@ bounded_runtime_restore_from_state() {
   # shellcheck disable=SC2086
   if [[ -n "${BR_STEADY_IDS}" ]]; then docker start ${BR_STEADY_IDS} >/dev/null 2>&1 || { restore_rc=1; parts+=("steady_container_start"); }; fi
   # The steady scheduler is running now, so the API can become ready: wait for it (process liveness is not readiness).
-  if (( readiness_rc == 0 )) && [[ ! " ${parts[*]:-} " =~ " recorded_image_missing " ]]; then
+  # Only after every prerequisite (image, env recreate, steady start) succeeded; otherwise the known failure stands.
+  if (( restore_rc == 0 && readiness_rc == 0 )); then
     wait_for_source_ingest_restore_readiness || readiness_rc=$?
+    # Deadline exit 75 gets one recheck below; any other nonzero wait exit fails closed with the record kept.
+    if (( readiness_rc != 0 && readiness_rc != 75 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
   fi
   remove_source_ingest_compose_leftovers
   verify_source_ingest_container_counts || { restore_rc=1; parts+=("container_counts"); LAST_REMOTE_DEPLOY_ERROR="source_ingest_container_count"; }
