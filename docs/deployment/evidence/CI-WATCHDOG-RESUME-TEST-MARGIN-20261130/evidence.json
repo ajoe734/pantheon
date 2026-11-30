@@ -1,7 +1,7 @@
 {
   "task_id": "CI-WATCHDOG-RESUME-TEST-MARGIN-20261130",
   "owner": "Codex",
-  "reviewer": "Claude2",
+  "reviewer": "Claude",
   "root_cause_class": "Required check that fails under CI load",
   "scope": [
     "scripts/test_dev_remote_watchdog.py",
@@ -272,6 +272,13 @@
       "evidence": "scripts/dev_remote_watchdog.py run_watchdog: result = child.poll() and child exited without fresh channel check precede if fresh: last_heartbeat update.",
       "disposition": "Coordinator must attach to the watchdog/runtime owner under the registered timing-failure class. Production semantics are outside this test-only scope; watchdog and guarded sender are unchanged.",
       "proof_level": "source inspection; not a claim of reproducing the original CI scheduling"
+    },
+    {
+      "finding": "PR #8104 shard 11 failed in RecoveryCurrentbaseDeliveryTests.test_prepare_worker_workspace_adopts_versioned_branch at .orchestrator/rewrite/test_worker_workspace.py:1377 because a base git fetch timed out after 30 seconds.",
+      "evidence": "Branch CI Gate run 46417285767 job 141846080507; 1 failed, 67 passed, 15 subtests passed in the workspace file; scoped watchdog file passed 5/5 in 5.56s.",
+      "root_cause_class": "Required check that fails under CI load",
+      "disposition": "Coordinator must attach this instance to the registered CI-load class and its worker-workspace owner. No worker-workspace implementation or tests changed in this test-only task. A new-head CI run will check whether the fetch timeout recurs.",
+      "proof_level": "retrieved GitHub Actions job log; network/scheduling root cause beyond the observed timeout is not established"
     }
   ],
   "long_child_validation": {
@@ -286,5 +293,22 @@
     },
     "method": "Run the changed test with the same 1.5-second child used for the pre-change failure. All existing pause/resume/exit assertions pass; more than the old 22-frame budget is exercised.",
     "harness_python": "import json\nimport unittest\nfrom unittest import mock\nfrom scripts import test_dev_remote_watchdog as tests\n\noriginal_envelope = tests._envelope_bytes\noriginal_frame = tests.sender._frame\nsequences = []\ndef slow_child(script, seconds=5):\n    assert 'sleep 0.9\\n' in script\n    return original_envelope(script.replace('sleep 0.9\\n', 'sleep 1.5\\n'), seconds)\ndef frame(nonce, sequence):\n    sequences.append(sequence)\n    return original_frame(nonce, sequence)\ncase = tests.TestDevRemoteWatchdog('test_runtime_pause_still_triggers_at_pause_after_launch')\nresult = unittest.TestResult()\nwith mock.patch.object(tests, '_envelope_bytes', side_effect=slow_child), mock.patch.object(tests.sender, '_frame', side_effect=frame):\n    case.run(result)\nrow = {'test_successful': result.wasSuccessful(), 'errors': result.errors, 'failures': result.failures, 'last_heartbeat_sequence': max(sequences), 'post_resume_frames': max(sequences)-2}\nprint(json.dumps(row), flush=True)\nassert result.wasSuccessful() and max(sequences) > 24\n"
+  },
+  "resume_ci_diagnosis": {
+    "dispatch_reason": "owned_in_progress_dispatch after auto-integrator source-owned ci-red return",
+    "previous_head": "5c172fe5ddc721983a173d20247b6581e507f980",
+    "previous_reviewer": "Claude2",
+    "pr": 8104,
+    "run": 46417285767,
+    "job": 141846080507,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/46417285767/job/141846080507",
+    "retrieval": "gh api repos/ajoe734/pantheon/actions/jobs/141846080507/logs",
+    "verified_log_excerpt": "2026-11-30T12:44:40.5550127Z E   AssertionError: False is not true : Cannot lease isolated worker worktree for TEST-REDIS-CONTAINER-LEAK-20261010: base_fetch_failed:git fetch timed out after 30s.\n2026-11-30T12:44:40.5566844Z ok      5.9s scripts/test_dev_remote_watchdog.py  5 passed in 5.56s",
+    "conclusion": "The scoped watchdog file passed on this exact CI head. The red shard failed in an unrelated worker-workspace test; no additional watchdog test change is supported by this log. Preserve the existing test fix and its 20-run CPU-load evidence, refresh dev ancestry and submit updated residual evidence for a new exact-head review.",
+    "local_recheck": {
+      "command": "timeout 45 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_watchdog.py",
+      "exit_code": 0,
+      "result": "5 passed in 5.48s"
+    }
   }
 }
