@@ -46,3 +46,52 @@ Repository checks:
   git merge-base --is-ancestor origin/dev HEAD
 All exit 0 before final publication. Independent review and GitHub checks are
 subsequent gates, not claimed by these local results.
+
+Public-projection re-handoff revision, 2026-11-30 UTC:
+  timeout 120s python3 scripts/dev/provision_python_distribution.py --quiet
+Exit 0; same governed checkout-specific dependency environment.
+
+Final focused batch (actual PostgreSQL Research owner and BFF public projection):
+  timeout 120s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 72%]
+...........................                                              [100%]
+99 passed, 25 warnings in 11.41s
+Exit 0; zero skips. The PG caller uses the production project_packet function,
+strips raw cycle.case_files, then calls the existing validator's cycle/return
+joins. The private prompt assertions remain separate local integration evidence.
+
+Intermediate failures were collected and corrected, not counted as passes:
+- Historical note bodies are intentionally absent after corrected submission;
+  use owner history refs/checksums without adding privileged reads or queries.
+- Same-second return/submission/packet stamps cannot prove a stale read; compare
+  strict ordering and bind exact revisions, command, run and owner receipts.
+The intermediate full batch exited 1: 1 failed, 303 passed (173.16s). The final
+focused batch above verifies both corrections; the final full batch follows.
+
+Final full affected batch, after both corrections:
+  timeout 300s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/persona/test_meeting_action_execution.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/research/tests/test_meeting_action_tickets.py \
+    services/persona/test_persona_cycle_controller.py -q -rs --disable-warnings
+Terminal output:
+........................................................................ [ 23%]
+........................................................................ [ 46%]
+........................................................................ [ 70%]
+........................................................................ [ 93%]
+....................                                                     [100%]
+308 passed, 469 warnings in 193.68s (0:03:13)
+Exit 0. All PostgreSQL tests ran; zero skips. This is the final source state;
+only evidence documentation changed after this run. Existing warning output is
+suppressed. No hosted deployment, natural return or review approval is claimed.
+
+Final repository checks: git diff --check; check_commit_trailers.py over
+origin/dev..HEAD with this Task-ID; merge-base confirms current origin/dev is
+contained. Exit 0 before publication. No caller of the deleted docs probe remains.

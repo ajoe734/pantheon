@@ -58,6 +58,13 @@ suites report 210 passed, zero skips; final guard regressions report 16 passed.
 The earlier ad hoc environment skipped four optional registry tests for missing
 NumPy; those skips are not counted as passes and the provisioned run covers them.
 
+The public-projection revision's final full batch reports **308 passed, zero
+skips** across the existing follow-through acceptance tests, Persona action and
+cycle suites, real PostgreSQL Research ticket suite and Consultation/Persona
+loop. The final focused public acceptance plus real PostgreSQL loop batch reports
+99 passed. Intermediate failures and their corrections are recorded explicitly
+in `validation.txt`; they are not counted as passes.
+
 ## Read-only acceptance probe
 
 The single existing `acceptance/probes/meeting-action-followthrough` probe uses
