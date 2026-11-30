@@ -62,7 +62,27 @@
         "stage": "schedule_store, dlq_spill_load, connector_stores, health_usage_requirement_stores, warm_grouped_freshness, warm_latest_record, warm_dlq_summary, source_management_store, import_configured_connectors",
         "status": "not measured on hosted; each now logs elapsed seconds and the bytes or rows it read (schedule_store bytes/runs/receipts, dlq_spill_load bytes/entries, warm_latest_record source_records_scanned), so the next Root states them"
       }
-    ]
+    ],
+    "owner_hosted_measurement_20261130": {
+      "source": "domain owner cb4f6795 disposition 2026-11-30 20:25Z (owner-run, read-only)",
+      "method": "deployed image sha256:120530c9f8ec (backend 18ebbbf6d) in an isolated container on the dev host: network none, hosted volume mounted read-only with small state files copied to tmpfs, 7g cap, 2 CPUs, evidence repository on an empty JSONL so the Postgres replay is excluded; per stage by main-thread sampling every 0.5 s",
+      "runtime_construction_seconds": 124.7,
+      "maxrss_mb": 805,
+      "stages": {
+        "_warm_snapshot_lookup": "about 77 s = three static members x about 27 s; each seed read 3,392 of the 8,949 raw tw_price_daily run files (14.3 GB raw, 505 dates 2024-11-11..2026-11-30)",
+        "JsonlIngestScheduleStore": "17 s (ingest_schedule.jsonl 172 MB)",
+        "_warm_controller_readback": "17 s; run-file instrument authority about 6 s (12 uncovered dates / 541 files / 258 MB; 487 daily_bars manifests cover the rest; isolated authority call 18.2 s cold, 0.5 s cached, 482 MB maxrss); daily_bars list_symbols about 4.5 s",
+        "module import": "3.5 s",
+        "connector config, DLQ spill, requirement snapshots": "about 1 s each"
+      },
+      "aggregates": {
+        "Root 46438111175": "206 s",
+        "Root 46486694825": "256 s",
+        "rollback recreate 2026-11-30 19:45:06Z to uvicorn bind 19:48:17Z": "191 s (Root starts every service at once)"
+      },
+      "note": "the 15 GB authority estimate predates the manifests and no longer holds",
+      "raw_outputs": "coordination host ~/pantheon-market-data-acceptance/cold_start_stage_measure_20261130/ stage_sampling_hosted.txt sha256 def7c255721469cc93798a3f12902fb305f3381905f0bf9602cad959edf504e5; seed_repeat_hosted.txt c9972f49152da7c9aca42def3a87bb8d98cc01de281e138c9faa79ef4268ea56; authority_stage_hosted.txt a9726495110981764fca36fe0be2a5981ac6805757537cad66b2dce7a8b62aba"
+    }
   },
   "acceptance_2_stage_logs": {
     "format": "one JSON line on stderr per stage: {\"event\":\"source_ingest_startup_stage\",\"stage\":...,\"elapsed_s\":...,\"rss_mb\":...,<facts>}; then {\"event\":\"source_ingest_startup_total\",\"scope\":\"runtime\",\"total_s\":...,\"process_age_s\":...,\"stages_s\":{...}} at the end of SourceIngestionRuntime construction, and a module_import stage plus scope app_ready total in main.py once the app object exists (before uvicorn binds). SOURCE_INGEST_STARTUP_STAGE_LOG=0 silences them.",
@@ -73,7 +93,13 @@
     "change": "services/source_ingestion/runtime.py: _InstrumentAuthoritySummary persists, per normalized/tw_price_daily date directory the run-file scan reads, the run-file signatures (name, inode, mtime_ns, size) and the canonical symbols (indices into one symbol table); _single_root_instrument_authority reuses an entry only when the directory's files are exactly the recorded ones and reads every other directory as before; the result is the same union a full read gives (tests compare against a full read after add, change and removal).",
     "unchanged": "daily_bars authority path (PANTHEON_DAILY_PRICE_READER=daily_bars), manifest coverage logic, /readyz payload and gating, readback answers, warm-up order; the warm-up still runs inside SourceIngestionRuntime construction, before the app exists, so /readyz cannot answer 200 before it completes (SOURCE-INGEST-SCHEDULER-STARTUP-CONTROLLER-TIMEOUT-20261128 stays satisfied)",
     "config": "SOURCE_INGEST_INSTRUMENT_AUTHORITY_SUMMARY_PATH (default <SOURCE_INGEST_DATA_DIR>/instrument_authority_summary.json; off|0|false|no disables)",
-    "scope_of_bound": "Bounded by this change: the run-file instrument authority stage only. NOT bounded: the Postgres evidence replay (8.96 s -> 17.19 s at doubled rows, linear); this change does not claim the whole cold start is bounded. Disposition requested from domain owner cb4f6795: either accept A3 scoped to the authority stage with the replay as a registered residual, or repair the replay in this class (changes pg_store.py write-time dedupe, outside this task's scoped artifacts)."
+    "scope_of_bound": "Bounded by this change: the run-file instrument authority stage only. NOT bounded: the Postgres evidence replay (8.96 s -> 17.19 s at doubled rows, linear); this change does not claim the whole cold start is bounded. Disposition requested from domain owner cb4f6795: either accept A3 scoped to the authority stage with the replay as a registered residual, or repair the replay in this class (changes pg_store.py write-time dedupe, outside this task's scoped artifacts).",
+    "static_member_presence_fix": {
+      "defect": "SnapshotUniverse.sweep tested static members with store.get(bare persona code) (2330, 0050, 2317) while the store holds 2330.TWSE etc.; store.get('2330') is None, so every sweep (startup warm-up before readiness and every hourly sweep under the universe lock) re-seeded all three from run files, and seed() returned the same failing get so nothing stuck; measured second and third sweep 76.5 s and 77.8 s with seeded_static []",
+      "repair": "services/source_ingestion/snapshot_universe.py: sweep builds a member_key -> stored symbol map from store.live_symbols() once and _static_stored() treats a static member stored under its canonical or venue key as present; a seed that appended records counts as seeded. seed() and snapshot_for_request() behaviour is unchanged (readback answers the same).",
+      "tests": "test_cold_start_stage_bounds.py: test_sweep_after_static_members_are_stored_reads_no_run_file (startup and two hourly sweeps read no run file), test_static_members_are_seeded_once_and_then_stick, test_static_member_without_any_run_file_is_still_retried; the first two fail without the repair, all pass with it; related suites 48 passed",
+      "expected_effect": "removes about 77 s of the 124.7 s measured construction; not yet measured on hosted after the change (A6)"
+    }
   },
   "acceptance_4_target": {
     "target": "container start to first /livez answer at most 90 s at the 2026-11-30 volume",
@@ -102,15 +128,17 @@
   "residuals": [
     "Postgres evidence replay at construction still grows with source_ingest.source_evidence rows (measured slope above); owner cb4f6795; needs its own task because write-time dedupe and reference validation depend on the in-memory replay",
     "hosted per-stage numbers for every other stage come from the stage lines of the next Root",
-    "first start after deploy pays one full authority read before the summary exists"
+    "first start after deploy pays one full authority read before the summary exists",
+    "Postgres evidence replay (estimated 18 to 20 s, +0.7 s a day): accepted by owner cb4f6795 as a registered residual of the cold-start class row with the measured slope; owner opens its own task",
+    "JsonlIngestScheduleStore load 17 s (ingest_schedule.jsonl 42 MB on 2026-11-16, 172 MB on 2026-11-30) grows because hosted receipt retention drops nothing (SOURCE_INGEST_PIN_EVIDENCE_PATHS unset, retention-last-run blocked pins_unresolved, mode dry_run); owner attaches it to the WP3.1 market data retention sweeper row; recorded here only"
   ],
   "local_measurement_hygiene": "throwaway container sicold-pg-20261130 (postgres:16-alpine, tmpfs data, 127.0.0.1 only) and synthetic stores under /tmp/sicold; no hosted data copied, no hosted service touched",
   "acceptance_status": {
-    "A1": "not met: requires a hosted read-only per-stage measurement on the deployed image; the worker VM has no read path to the hosted data (see acceptance_1_measurement.hosted_access). Needs an operator/deploy-key holder to run it or grant read-only access.",
+    "A1": "met by the owner measurement (acceptance_1_measurement.owner_hosted_measurement_20261130) plus the Root aggregates",
     "A2": "met (stage lines + totals, test-covered)",
-    "A3": "partially met: authority stage bounded; evidence replay still linear, awaiting cb4f6795 scoped disposition",
-    "A4": "estimate only, not accepted until hosted measurement",
-    "A5": "met (tests fail on origin/dev and on a323d24a5 for the review cases, pass on this head)",
+    "A3": "met for the scoped stages per owner disposition: authority summary kept (6 to 18 s on hosted, grows when manifests lag) and the static-member re-seed removed; evidence replay and schedule store load are registered residuals, not claimed bounded",
+    "A4": "estimate only until the A6 stage lines; expected about 125 s - 77 s = about 48 s construction plus import and bind, not measured after the change",
+    "A5": "met (tests fail on origin/dev and on a323d24a5 for the review cases; the static-member tests fail without the repair, pass on this head)",
     "A6": "pending after deploy; not reported accepted",
     "A7": "met (problem-register class row instance)"
   }

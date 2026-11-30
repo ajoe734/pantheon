@@ -258,6 +258,64 @@ def test_warm_up_raises_readiness_only_after_it_completes_and_logs_each_stage(tm
         runtime.snapshot_universe.stop_background_sweeps()
         _new_process()
 
+# ----- static members stored under their venue key are not re-seeded (dominant hosted stage, 77 s of 125 s) -----
+# The persona static members are bare codes (``2330``) and the store holds ``2330.TWSE``; ``store.get("2330")`` is
+# None, so every sweep (startup warm-up and each hourly one) re-read thousands of run files per member.
+def _static_universe(tmp_path, monkeypatch, *, stored: bool):
+    from services.source_ingestion.snapshot_universe import SnapshotUniverse, static_member_symbols
+    from services.source_ingestion.tests import test_snapshot_universe as tsu
+    from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+
+    monkeypatch.delenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", raising=False)
+    monkeypatch.delenv("PANTHEON_DAILY_PRICE_READER", raising=False)  # hosted: run_files
+    statics = [f"{code}.TWSE" for code in static_member_symbols()]
+    ref = LatestMarketSnapshotStore(tmp_path / "live.jsonl")
+    for i, day in enumerate(tsu._days(12)):
+        tsu._ingest(tmp_path / "store", ref if stored else None, statics, day, i)
+    reads: list[str] = []
+    original = SnapshotUniverse._lines
+
+    def counting(path, code):
+        reads.append(path.name)
+        return original(path, code)
+
+    monkeypatch.setattr(SnapshotUniverse, "_lines", staticmethod(counting))
+    universe = SnapshotUniverse(ref, state_path=tmp_path / "universe.json", storage_root=tmp_path / "store",
+                                connector_market=lambda _c: "TW", clock=lambda: tsu.datetime(2026, 11, 16, 2, 0, tzinfo=tsu.timezone.utc))
+    return ref, universe, reads, statics
+
+
+def test_sweep_after_static_members_are_stored_reads_no_run_file(tmp_path, monkeypatch):
+    store, universe, reads, statics = _static_universe(tmp_path, monkeypatch, stored=True)
+    assert all(store.get(s) is not None for s in statics) and all(store.get(s.split(".")[0]) is None for s in statics)
+    result = universe.initialize()  # the startup sweep (runtime warm-up)
+    assert reads == [] and result["seeded_static"] == []
+    for _ in range(2):  # the hourly background sweeps
+        assert universe.sweep(force=True)["seeded_static"] == []
+    assert reads == []
+
+
+def test_static_members_are_seeded_once_and_then_stick(tmp_path, monkeypatch):
+    store, universe, reads, statics = _static_universe(tmp_path, monkeypatch, stored=False)
+    assert store.live_symbols() == []
+    first = universe.initialize()
+    assert sorted(first["seeded_static"]) == sorted(s.split(".")[0] for s in statics)  # records > 0 counts as seeded
+    assert sorted(store.live_symbols()) == sorted(statics) and reads
+    reads.clear()
+    for _ in range(2):
+        assert universe.sweep(force=True)["seeded_static"] == []
+    assert reads == []
+
+
+def test_static_member_without_any_run_file_is_still_retried(tmp_path, monkeypatch):
+    store, universe, reads, statics = _static_universe(tmp_path, monkeypatch, stored=False)
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "9999.TWSE")  # no rows anywhere: stays unseeded
+    universe.initialize()
+    assert store.get("9999.TWSE") is None
+    reads.clear()
+    assert universe.sweep(force=True)["seeded_static"] == [] and reads  # a miss is read again, as before
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Manual measurements (not tests; pytest collects only test_* functions).  Numbers are in the evidence file.
 #
