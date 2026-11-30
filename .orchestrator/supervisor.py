@@ -480,6 +480,7 @@ NONTHROTTLING_RATE_LIMIT_LINE_PATTERN = re.compile(
     r'"status"\s*:\s*"(?:allowed|allowed_warning)"',
     re.IGNORECASE,
 )
+RATE_LIMIT_FIRST_STATUS_PATTERN = re.compile(r'"status"\s*:\s*"([^"]*)"', re.IGNORECASE)
 RUNNER_FAILURE_STATUSES = frozenset({"error", "failed"})
 PROVIDER_STREAM_FAILURE_STATUSES = frozenset(
     {"blocked", "denied", "error", "failed", "rate_limited", "rejected"}
@@ -5048,6 +5049,10 @@ def detect_worker_failure(worker: dict[str, Any]) -> str | None:
             stream_payload = None
         if isinstance(stream_payload, dict):
             if is_authoritative_provider_failure_envelope(worker, stream_payload):
+                if is_generic_result_error_envelope(stream_payload):
+                    rejected_line = preceding_rejected_rate_limit_line(worker, lines, idx)
+                    if rejected_line:
+                        return rejected_line
                 return stripped
             if runner_failed and not is_sigterm and is_runner_gated_provider_error_envelope(worker, stream_payload):
                 return stripped
@@ -5094,6 +5099,113 @@ def rate_limit_info_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+GENERIC_RESULT_DETAIL_KEYS = (
+    "error",
+    "errors",
+    "result",
+    "message",
+    "detail",
+    "details",
+    "reason",
+    "error_message",
+)
+
+
+def is_generic_result_error_envelope(payload: dict[str, Any]) -> bool:
+    """True for a terminal ``result`` error that names no quota detail itself."""
+
+    payload = normalize_provider_stream_event(payload) or payload
+    if str(payload.get("type") or "").strip().lower() != "result":
+        return False
+    if rate_limit_info_payload(payload) is not None:
+        return False
+    # A result is "reset-less" when it carries no quota horizon of its own and
+    # is not an explicit non-quota failure (auth, non-429 status).  The real
+    # Claude CLI ending carries api_error=usage_limit_reached / 429 plus human
+    # text but no reset, so the preceding trusted rejection supplies it.
+    status = payload.get("api_error_status")
+    if status not in (None, "", 429, "429"):
+        return False
+    error_type = str(payload.get("api_error_type") or "").strip().lower()
+    if error_type and error_type not in ("rate_limit_error", "usage_limit_reached"):
+        return False
+    texts: list[str] = []
+    for key in GENERIC_RESULT_DETAIL_KEYS + ("api_error",):
+        value = payload.get(key)
+        if value not in (None, "", [], {}):
+            texts.append(value if isinstance(value, str) else json.dumps(value, default=str))
+    joined = " ".join(texts)
+    if re.search(
+        r"\b(?:401|403|unauthori[sz]ed|authenticat\w*|invalid[ _-]?api[ _-]?key|forbidden|credential\w*|login)\b",
+        joined,
+        re.IGNORECASE,
+    ):
+        return False
+    if rewrite_provider_health._extract_reset_timestamp(joined):
+        return False
+    return True
+
+
+def is_rejected_rate_limit_event(payload: dict[str, Any]) -> bool:
+    """True when the top-level rate-limit status is ``rejected``.
+
+    Only the envelope's own status decides; a nested window or overage status
+    never promotes or demotes the top-level verdict.
+    """
+
+    info = rate_limit_info_payload(payload)
+    if info is None:
+        return False
+    return str(info.get("status") or "").strip().lower() == "rejected"
+
+
+def preceding_rejected_rate_limit_line(
+    worker: dict[str, Any], lines: list[str], result_idx: int
+) -> str | None:
+    """Return the rejected rate-limit event that preceded a generic error result.
+
+    The CLI reports ``resetsAt`` on the structured ``rate_limit_event`` and then
+    ends with a generic error ``result``.  Scanning only newest-first loses the
+    reset.  The scan stops at an earlier ``result`` so that a prior attempt's
+    outcome is never attributed to this one, and it only trusts top-level
+    provider stream records of a structured provider stream.
+    """
+
+    if not worker_uses_structured_provider_stream(worker):
+        return None
+    for idx in range(result_idx - 1, -1, -1):
+        stripped = lines[idx].strip()
+        if not stripped:
+            continue
+        # Same timestamped-annotation exclusion as detect_worker_failure's scan.
+        if '"ts":' in stripped and '"type":' in stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict) or is_captured_orchestrator_record(payload):
+            continue
+        payload = normalize_provider_stream_event(payload) or payload
+        message = payload.get("message")
+        role = message.get("role") if isinstance(message, dict) else None
+        if payload.get("type") == "user" or role == "user":
+            continue
+        if str(payload.get("type") or "").strip().lower() == "result":
+            return None
+        if is_rejected_rate_limit_event(payload):
+            return stripped
+    return None
+
+
+def failure_reset_retry_at(failure_kind: str | None, reason: str | None) -> str | None:
+    """Reset time carried by a terminal quota reason, lost by the short summary."""
+
+    if not is_terminal_quota_failure_kind(failure_kind) or not reason:
+        return None
+    return rewrite_provider_health._extract_reset_timestamp(str(reason))
+
+
 def is_allowed_rate_limit_event(payload: dict[str, Any]) -> bool:
     """True for a quota *notice* the CLI emits while still serving the request.
 
@@ -5117,10 +5229,35 @@ def is_allowed_rate_limit_line(line: str) -> bool:
     Worker logs can carry a truncated or wrapped stream record that no longer
     parses as JSON. The failure regexes still match its ``rate_limit_event``
     substring, so the same nonterminal notice must be recognised textually.
+    A parseable record is decided by its top-level status alone, so a nested
+    window or overage status never changes the verdict.
     """
     if not RATE_LIMIT_EVENT_LINE_PATTERN.search(line):
         return False
-    return bool(NONTHROTTLING_RATE_LIMIT_LINE_PATTERN.search(line))
+    try:
+        parsed = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict) and rate_limit_info_payload(parsed) is not None:
+        return is_allowed_rate_limit_event(parsed)
+    first_status = RATE_LIMIT_FIRST_STATUS_PATTERN.search(line)
+    if first_status is None:
+        return False
+    return bool(NONTHROTTLING_RATE_LIMIT_LINE_PATTERN.fullmatch(first_status.group(0)))
+
+
+def is_rejected_rate_limit_line(line: str) -> bool:
+    """True for a stored rate-limit event whose top-level status is rejected."""
+    if not RATE_LIMIT_EVENT_LINE_PATTERN.search(line):
+        return False
+    try:
+        parsed = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict) and rate_limit_info_payload(parsed) is not None:
+        return is_rejected_rate_limit_event(parsed)
+    first_status = RATE_LIMIT_FIRST_STATUS_PATTERN.search(line)
+    return bool(first_status and first_status.group(1).strip().lower() == "rejected")
 
 
 def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> dict[str, Any] | None:
@@ -5180,6 +5317,8 @@ def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reas
     # pausing the provider or reassigning the task.
     if is_allowed_rate_limit_line(str(reason or "")):
         return {"kind": "transient", "transient": True, "label": "allowed rate-limit notice"}
+    if is_rejected_rate_limit_line(str(reason or "")):
+        return {"kind": "quota_terminal", "transient": False, "label": "quota terminal"}
     if is_github_cli_auth_failure(reason):
         return {"kind": "tool_auth", "transient": False, "label": "tool auth"}
     if re.search(r"\b(?:you(?:'ve| have)\s+)?hit your(?:\s+\w+){0,3}\s+limit\b", normalized):
@@ -12400,6 +12539,7 @@ def poll_worker_failure_stage(
         agent_id=str(worker.get("agent_id") or ""),
         failure_kind=failure_kind,
         detail=summarized_reason,
+        retry_at=failure_reset_retry_at(failure_kind, failure_reason),
     )
     if (
         is_terminal_quota_failure_kind(failure_kind)
