@@ -5959,7 +5959,8 @@ def test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_ut
     ingest = TelemetryIngestService(schema=schema, storage_dir=str(tmp_path))
     evidence = Path(__file__).resolve().parents[3] / "docs/deployment/evidence/PAPER-PRODUCER-HEALTH-RETIRED-AND-WAITING-NOT-DEGRADED-20261130/evidence.json"
     for case in json.loads(evidence.read_text())["recorded_root33_cases"]:
-        event, settlement = case["park_event"], case["settlement"]
+        # Captured schema-required fields; full payloads are referenced by digest.
+        event, settlement = case["park_event_projection"], case["settlement"]
         original_event, original_settlement = deepcopy(event), deepcopy(settlement)
         binding = {k: event[k] for k in ("binding_id", "runtime_id", "capital_pool_id", "artifact_id", "artifact_version", "plan_id", "persona_capital_binding_id")}
         canonical = SimpleNamespace(**binding, effective_at="2026-11-01T00:00:00Z",

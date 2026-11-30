@@ -24,7 +24,10 @@
   ],
   "incident_source": {
     "backend": "9a6ad75a5",
+    "full_payload_git_file_sha256": "1faba8d904455f6d6f79e4d80f50860df895f5f21cc17ba4eaecb4d236b74215",
+    "full_payload_git_reference": "6363adea915c3e2bede08a1efd7310ec379190ec:docs/deployment/evidence/PAPER-PRODUCER-HEALTH-RETIRED-AND-WAITING-NOT-DEGRADED-20261130/evidence.json",
     "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/paper-producer-root33-unhealthy-20261130/superseded_by_root33.json",
+    "payload_digest_encoding": "UTF-8 json.dumps(park_event, sort_keys=True, separators=(comma, colon))",
     "root_run": "46486694825",
     "sha256": "fc7836a5081733d465ed2aa18548069ce8e06208a449fab941b7aaea2b184d97"
   },
@@ -37,107 +40,32 @@
         "expired_no_price": "{\"event_id\": \"e12588bf-c44b-56c2-af8e-6b49997c5c80\"}",
         "pending_settlement": null
       },
-      "park_event": {
-        "aggregate_id": "tj_108a8dea-5db2-56ec-8a77-0e84fe4e7f0f",
-        "aggregate_type": "trade_journey",
+      "park_event_projection": {
         "artifact_id": "artifact-persona-paper-715f5875971f2e342d8f",
         "artifact_version": "1.0.0",
-        "authority_refs": {
-          "authority_source": "runtime_binding",
-          "persona_id": "persona-5f5ebb0c72c8a76c5340",
-          "runtime_mode": "paper",
-          "runtime_role": "paper-signal-producer",
-          "write_owner": "runtime-manager"
-        },
         "binding_id": "rb-2b5fa2fcf86547c78bbac51a06e77394",
         "capital_pool_id": "pool-persona-paper-715f5875971f2e342d8f",
-        "causal_parent_id": "32b5efe2-9e31-5e1e-acce-c85d1c598934",
-        "correlation_envelope": {
-          "causation_event_id": "32b5efe2-9e31-5e1e-acce-c85d1c598934",
-          "correlation_id": "108a8dea-5db2-56ec-8a77-0e84fe4e7f0f",
-          "environment": "paper",
-          "event_id": "b0da5481-1830-5467-bd29-2e98adc264c1",
-          "event_time": "2026-11-16T15:05:57+08:00",
-          "journey_id": "tj_108a8dea-5db2-56ec-8a77-0e84fe4e7f0f",
-          "producer": "execution.paper_runtime",
-          "producer_revision": 1,
-          "received_at": "2026-11-16T15:05:57+08:00",
-          "schema_version": "trade-journey-envelope/1",
-          "tenant_id": "tenant-dev",
-          "trace_id": "108a8dea-5db2-56ec-8a77-0e84fe4e7f0f"
-        },
         "created_at": "2026-11-16T15:05:57+08:00",
         "decision_id": "dec-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
         "deployment_stage": "paper",
-        "environment": "paper",
         "event_id": "b0da5481-1830-5467-bd29-2e98adc264c1",
         "event_type": "trade_decision",
         "execution_mode": "paper",
-        "journey_id": "tj_108a8dea-5db2-56ec-8a77-0e84fe4e7f0f",
-        "loop_run_id": "lr-run-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
-        "metadata": {
-          "causal_parent_id": "32b5efe2-9e31-5e1e-acce-c85d1c598934",
-          "correlation_envelope": {
-            "causation_event_id": "108a8dea-5db2-56ec-8a77-0e84fe4e7f0f",
-            "correlation_id": "108a8dea-5db2-56ec-8a77-0e84fe4e7f0f",
-            "environment": "paper",
-            "event_id": "32b5efe2-9e31-5e1e-acce-c85d1c598934",
-            "event_time": "2026-11-16T15:05:57+08:00",
-            "journey_id": "tj_108a8dea-5db2-56ec-8a77-0e84fe4e7f0f",
-            "producer": "execution.paper-signal-producer",
-            "producer_revision": 1,
-            "received_at": "2026-11-16T15:05:57+08:00",
-            "schema_version": "trade-journey-envelope/1",
-            "tenant_id": "tenant-dev",
-            "trace_id": "108a8dea-5db2-56ec-8a77-0e84fe4e7f0f"
-          },
-          "decision_day": "2026-11-16",
-          "decision_id": "dec-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
-          "decision_status": "pending_settlement",
-          "execution_target_bar_start": "2026-11-17T09:00:00+08:00",
-          "expires_at": "2026-11-18T08:55:00+08:00",
-          "journey_id": "tj_108a8dea-5db2-56ec-8a77-0e84fe4e7f0f",
-          "loop_run_id": "lr-run-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
-          "persona_id": "persona-5f5ebb0c72c8a76c5340",
-          "quantity": 1,
-          "reason_code": "pending_settlement",
-          "reason_detail": {
-            "decision_day": "2026-11-16",
-            "expires_at": "2026-11-18T08:55:00+08:00",
-            "target_day": "2026-11-17"
-          },
-          "run_id": "run-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
-          "runtime_binding_effective_at": "2026-11-16T07:05:24Z",
-          "runtime_role": "paper-signal-producer",
-          "sequence_no": 1,
-          "side": "hold",
-          "signal_id": "sig-5a1e04fac2729fd14a98d98eae03aa34",
-          "source_mode": "live",
-          "strategy_id": "strategy-persona-715f5875971f2e342d8f",
-          "symbol": "2330.TW",
-          "target_day": "2026-11-17"
-        },
         "metrics": {
           "action": "trade_decision_recorded"
         },
         "persona_capital_binding_id": "pcb-persona-paper-715f5875971f2e342d8f",
         "plan_id": "plan-persona-paper-715f5875971f2e342d8f",
-        "run_id": "run-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
         "runtime_id": "rt-645ea5f9",
-        "sequence_no": 1,
-        "signal_id": "sig-5a1e04fac2729fd14a98d98eae03aa34",
-        "source_mode": "live",
-        "symbol": "2330.TW",
         "target": {
           "artifact_type": "execution_bundle",
           "artifact_version": "1.0.0",
           "promotion_state": "paper",
           "registry_id": "artifact-persona-paper-715f5875971f2e342d8f",
           "strategy_id": "strategy-persona-715f5875971f2e342d8f"
-        },
-        "tenant_id": "tenant-dev",
-        "trace_id": "108a8dea-5db2-56ec-8a77-0e84fe4e7f0f"
+        }
       },
+      "park_event_sha256": "47c93a8badd82e5a7c52ead25bc415789b69595e1a53e692b5eda3f03033d994",
       "settlement": {
         "binding_id": "rb-2b5fa2fcf86547c78bbac51a06e77394",
         "decision_id": "dec-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
@@ -154,107 +82,32 @@
         "expired_no_price": "{\"event_id\": \"fe31aa66-df04-5692-91ab-23cd0e9d1480\"}",
         "pending_settlement": null
       },
-      "park_event": {
-        "aggregate_id": "tj_8d12a7bc-d86a-5afd-8f0a-1efc153299c8",
-        "aggregate_type": "trade_journey",
+      "park_event_projection": {
         "artifact_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
         "artifact_version": "1.0.0",
-        "authority_refs": {
-          "authority_source": "runtime_binding",
-          "persona_id": "persona-6507750312870d03a241",
-          "runtime_mode": "paper",
-          "runtime_role": "paper-signal-producer",
-          "write_owner": "runtime-manager"
-        },
         "binding_id": "rb-7f3c1be55a224fdaa36bbdd7a7532b4b",
         "capital_pool_id": "pool-persona-paper-039ad01f8bcd2b4aa466",
-        "causal_parent_id": "4755801b-947c-55db-bd28-02c6b6a4e082",
-        "correlation_envelope": {
-          "causation_event_id": "4755801b-947c-55db-bd28-02c6b6a4e082",
-          "correlation_id": "8d12a7bc-d86a-5afd-8f0a-1efc153299c8",
-          "environment": "paper",
-          "event_id": "676cbb8a-e32e-5879-aa30-c70eca48c6b3",
-          "event_time": "2026-11-18T07:47:14+08:00",
-          "journey_id": "tj_8d12a7bc-d86a-5afd-8f0a-1efc153299c8",
-          "producer": "execution.paper_runtime",
-          "producer_revision": 1,
-          "received_at": "2026-11-18T07:47:14+08:00",
-          "schema_version": "trade-journey-envelope/1",
-          "tenant_id": "tenant-dev",
-          "trace_id": "8d12a7bc-d86a-5afd-8f0a-1efc153299c8"
-        },
         "created_at": "2026-11-18T07:47:14+08:00",
         "decision_id": "dec-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
         "deployment_stage": "paper",
-        "environment": "paper",
         "event_id": "676cbb8a-e32e-5879-aa30-c70eca48c6b3",
         "event_type": "trade_decision",
         "execution_mode": "paper",
-        "journey_id": "tj_8d12a7bc-d86a-5afd-8f0a-1efc153299c8",
-        "loop_run_id": "lr-run-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
-        "metadata": {
-          "causal_parent_id": "4755801b-947c-55db-bd28-02c6b6a4e082",
-          "correlation_envelope": {
-            "causation_event_id": "8d12a7bc-d86a-5afd-8f0a-1efc153299c8",
-            "correlation_id": "8d12a7bc-d86a-5afd-8f0a-1efc153299c8",
-            "environment": "paper",
-            "event_id": "4755801b-947c-55db-bd28-02c6b6a4e082",
-            "event_time": "2026-11-18T07:47:14+08:00",
-            "journey_id": "tj_8d12a7bc-d86a-5afd-8f0a-1efc153299c8",
-            "producer": "execution.paper-signal-producer",
-            "producer_revision": 1,
-            "received_at": "2026-11-18T07:47:14+08:00",
-            "schema_version": "trade-journey-envelope/1",
-            "tenant_id": "tenant-dev",
-            "trace_id": "8d12a7bc-d86a-5afd-8f0a-1efc153299c8"
-          },
-          "decision_day": "2026-11-17",
-          "decision_id": "dec-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
-          "decision_status": "pending_settlement",
-          "execution_target_bar_start": "2026-11-18T09:00:00+08:00",
-          "expires_at": "2026-11-19T08:55:00+08:00",
-          "journey_id": "tj_8d12a7bc-d86a-5afd-8f0a-1efc153299c8",
-          "loop_run_id": "lr-run-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
-          "persona_id": "persona-6507750312870d03a241",
-          "quantity": 1,
-          "reason_code": "pending_settlement",
-          "reason_detail": {
-            "decision_day": "2026-11-17",
-            "expires_at": "2026-11-19T08:55:00+08:00",
-            "target_day": "2026-11-18"
-          },
-          "run_id": "run-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
-          "runtime_binding_effective_at": "2026-11-08T18:11:07Z",
-          "runtime_role": "paper-signal-producer",
-          "sequence_no": 1,
-          "side": "buy",
-          "signal_id": "sig-6998b27f5f33cd9ae3830213c03abf67",
-          "source_mode": "live",
-          "strategy_id": "strategy-persona-039ad01f8bcd2b4aa466",
-          "symbol": "2317.TWSE",
-          "target_day": "2026-11-18"
-        },
         "metrics": {
           "action": "trade_decision_recorded"
         },
         "persona_capital_binding_id": "pcb-persona-paper-039ad01f8bcd2b4aa466",
         "plan_id": "plan-persona-paper-039ad01f8bcd2b4aa466",
-        "run_id": "run-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
         "runtime_id": "rt-3252fa75",
-        "sequence_no": 1,
-        "signal_id": "sig-6998b27f5f33cd9ae3830213c03abf67",
-        "source_mode": "live",
-        "symbol": "2317.TWSE",
         "target": {
           "artifact_type": "execution_bundle",
           "artifact_version": "1.0.0",
           "promotion_state": "paper",
           "registry_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
           "strategy_id": "strategy-persona-039ad01f8bcd2b4aa466"
-        },
-        "tenant_id": "tenant-dev",
-        "trace_id": "8d12a7bc-d86a-5afd-8f0a-1efc153299c8"
+        }
       },
+      "park_event_sha256": "53c270c09fc0abb31929ecbd176cf3e3f316c23116437fe171427c2de161d3c7",
       "settlement": {
         "binding_id": "rb-7f3c1be55a224fdaa36bbdd7a7532b4b",
         "decision_id": "dec-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
@@ -271,107 +124,32 @@
         "expired_no_price": "{\"event_id\": \"6e8c2529-2c4f-5d83-aa00-9e04d9071d8a\"}",
         "pending_settlement": null
       },
-      "park_event": {
-        "aggregate_id": "tj_4b3e023a-d86a-5060-b7de-63f67a6fd016",
-        "aggregate_type": "trade_journey",
+      "park_event_projection": {
         "artifact_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
         "artifact_version": "1.0.0",
-        "authority_refs": {
-          "authority_source": "runtime_binding",
-          "persona_id": "persona-2448c7053e33ea48da47",
-          "runtime_mode": "paper",
-          "runtime_role": "paper-signal-producer",
-          "write_owner": "runtime-manager"
-        },
         "binding_id": "rb-3823397e125e4579ba5f4174067087ed",
         "capital_pool_id": "pool-persona-paper-06d4775a9b6a8f63b311",
-        "causal_parent_id": "f2dd44b4-7daf-5234-b53a-bc6731247c37",
-        "correlation_envelope": {
-          "causation_event_id": "f2dd44b4-7daf-5234-b53a-bc6731247c37",
-          "correlation_id": "4b3e023a-d86a-5060-b7de-63f67a6fd016",
-          "environment": "paper",
-          "event_id": "7eb76ecf-91c1-5671-8e82-3527493b24c5",
-          "event_time": "2026-11-18T07:47:14+08:00",
-          "journey_id": "tj_4b3e023a-d86a-5060-b7de-63f67a6fd016",
-          "producer": "execution.paper_runtime",
-          "producer_revision": 1,
-          "received_at": "2026-11-18T07:47:14+08:00",
-          "schema_version": "trade-journey-envelope/1",
-          "tenant_id": "tenant-dev",
-          "trace_id": "4b3e023a-d86a-5060-b7de-63f67a6fd016"
-        },
         "created_at": "2026-11-18T07:47:14+08:00",
         "decision_id": "dec-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
         "deployment_stage": "paper",
-        "environment": "paper",
         "event_id": "7eb76ecf-91c1-5671-8e82-3527493b24c5",
         "event_type": "trade_decision",
         "execution_mode": "paper",
-        "journey_id": "tj_4b3e023a-d86a-5060-b7de-63f67a6fd016",
-        "loop_run_id": "lr-run-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
-        "metadata": {
-          "causal_parent_id": "f2dd44b4-7daf-5234-b53a-bc6731247c37",
-          "correlation_envelope": {
-            "causation_event_id": "4b3e023a-d86a-5060-b7de-63f67a6fd016",
-            "correlation_id": "4b3e023a-d86a-5060-b7de-63f67a6fd016",
-            "environment": "paper",
-            "event_id": "f2dd44b4-7daf-5234-b53a-bc6731247c37",
-            "event_time": "2026-11-18T07:47:14+08:00",
-            "journey_id": "tj_4b3e023a-d86a-5060-b7de-63f67a6fd016",
-            "producer": "execution.paper-signal-producer",
-            "producer_revision": 1,
-            "received_at": "2026-11-18T07:47:14+08:00",
-            "schema_version": "trade-journey-envelope/1",
-            "tenant_id": "tenant-dev",
-            "trace_id": "4b3e023a-d86a-5060-b7de-63f67a6fd016"
-          },
-          "decision_day": "2026-11-17",
-          "decision_id": "dec-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
-          "decision_status": "pending_settlement",
-          "execution_target_bar_start": "2026-11-18T09:00:00+08:00",
-          "expires_at": "2026-11-19T08:55:00+08:00",
-          "journey_id": "tj_4b3e023a-d86a-5060-b7de-63f67a6fd016",
-          "loop_run_id": "lr-run-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
-          "persona_id": "persona-2448c7053e33ea48da47",
-          "quantity": 1,
-          "reason_code": "pending_settlement",
-          "reason_detail": {
-            "decision_day": "2026-11-17",
-            "expires_at": "2026-11-19T08:55:00+08:00",
-            "target_day": "2026-11-18"
-          },
-          "run_id": "run-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
-          "runtime_binding_effective_at": "2026-11-08T12:19:53Z",
-          "runtime_role": "paper-signal-producer",
-          "sequence_no": 1,
-          "side": "hold",
-          "signal_id": "sig-c85ecce00ed5c74ed911a9aaf2358a40",
-          "source_mode": "live",
-          "strategy_id": "strategy-persona-06d4775a9b6a8f63b311",
-          "symbol": "2330.TWSE",
-          "target_day": "2026-11-18"
-        },
         "metrics": {
           "action": "trade_decision_recorded"
         },
         "persona_capital_binding_id": "pcb-persona-paper-06d4775a9b6a8f63b311",
         "plan_id": "plan-persona-paper-06d4775a9b6a8f63b311",
-        "run_id": "run-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
         "runtime_id": "rt-ad81501b",
-        "sequence_no": 1,
-        "signal_id": "sig-c85ecce00ed5c74ed911a9aaf2358a40",
-        "source_mode": "live",
-        "symbol": "2330.TWSE",
         "target": {
           "artifact_type": "execution_bundle",
           "artifact_version": "1.0.0",
           "promotion_state": "paper",
           "registry_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
           "strategy_id": "strategy-persona-06d4775a9b6a8f63b311"
-        },
-        "tenant_id": "tenant-dev",
-        "trace_id": "4b3e023a-d86a-5060-b7de-63f67a6fd016"
+        }
       },
+      "park_event_sha256": "825738e9c7500672e9915ce65d11baf526e5e6b97b61f05819c581c3d5a540ca",
       "settlement": {
         "binding_id": "rb-3823397e125e4579ba5f4174067087ed",
         "decision_id": "dec-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
@@ -388,107 +166,32 @@
         "expired_no_price": "{\"event_id\": \"047250a6-1349-5730-a5f3-54b33d8c5197\"}",
         "pending_settlement": null
       },
-      "park_event": {
-        "aggregate_id": "tj_b0db57f0-ccd6-5202-ae94-8c7a4fca94f1",
-        "aggregate_type": "trade_journey",
+      "park_event_projection": {
         "artifact_id": "artifact-persona-paper-a81b4fd15944698341aa",
         "artifact_version": "1.0.0",
-        "authority_refs": {
-          "authority_source": "runtime_binding",
-          "persona_id": "persona-ee7112a829d38b9135ac",
-          "runtime_mode": "paper",
-          "runtime_role": "paper-signal-producer",
-          "write_owner": "runtime-manager"
-        },
         "binding_id": "rb-3516fc86e6f84649a499fc89f3c562b3",
         "capital_pool_id": "pool-persona-paper-a81b4fd15944698341aa",
-        "causal_parent_id": "ee04473a-158f-575d-b8d4-22bafc30465d",
-        "correlation_envelope": {
-          "causation_event_id": "ee04473a-158f-575d-b8d4-22bafc30465d",
-          "correlation_id": "b0db57f0-ccd6-5202-ae94-8c7a4fca94f1",
-          "environment": "paper",
-          "event_id": "413ea485-6432-5599-869b-ecfe0205ae7b",
-          "event_time": "2026-11-18T07:47:14+08:00",
-          "journey_id": "tj_b0db57f0-ccd6-5202-ae94-8c7a4fca94f1",
-          "producer": "execution.paper_runtime",
-          "producer_revision": 1,
-          "received_at": "2026-11-18T07:47:14+08:00",
-          "schema_version": "trade-journey-envelope/1",
-          "tenant_id": "tenant-dev",
-          "trace_id": "b0db57f0-ccd6-5202-ae94-8c7a4fca94f1"
-        },
         "created_at": "2026-11-18T07:47:14+08:00",
         "decision_id": "dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
         "deployment_stage": "paper",
-        "environment": "paper",
         "event_id": "413ea485-6432-5599-869b-ecfe0205ae7b",
         "event_type": "trade_decision",
         "execution_mode": "paper",
-        "journey_id": "tj_b0db57f0-ccd6-5202-ae94-8c7a4fca94f1",
-        "loop_run_id": "lr-run-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
-        "metadata": {
-          "causal_parent_id": "ee04473a-158f-575d-b8d4-22bafc30465d",
-          "correlation_envelope": {
-            "causation_event_id": "b0db57f0-ccd6-5202-ae94-8c7a4fca94f1",
-            "correlation_id": "b0db57f0-ccd6-5202-ae94-8c7a4fca94f1",
-            "environment": "paper",
-            "event_id": "ee04473a-158f-575d-b8d4-22bafc30465d",
-            "event_time": "2026-11-18T07:47:14+08:00",
-            "journey_id": "tj_b0db57f0-ccd6-5202-ae94-8c7a4fca94f1",
-            "producer": "execution.paper-signal-producer",
-            "producer_revision": 1,
-            "received_at": "2026-11-18T07:47:14+08:00",
-            "schema_version": "trade-journey-envelope/1",
-            "tenant_id": "tenant-dev",
-            "trace_id": "b0db57f0-ccd6-5202-ae94-8c7a4fca94f1"
-          },
-          "decision_day": "2026-11-17",
-          "decision_id": "dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
-          "decision_status": "pending_settlement",
-          "execution_target_bar_start": "2026-11-18T09:00:00+08:00",
-          "expires_at": "2026-11-19T08:55:00+08:00",
-          "journey_id": "tj_b0db57f0-ccd6-5202-ae94-8c7a4fca94f1",
-          "loop_run_id": "lr-run-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
-          "persona_id": "persona-ee7112a829d38b9135ac",
-          "quantity": 2,
-          "reason_code": "pending_settlement",
-          "reason_detail": {
-            "decision_day": "2026-11-17",
-            "expires_at": "2026-11-19T08:55:00+08:00",
-            "target_day": "2026-11-18"
-          },
-          "run_id": "run-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
-          "runtime_binding_effective_at": "2026-11-08T18:10:08Z",
-          "runtime_role": "paper-signal-producer",
-          "sequence_no": 1,
-          "side": "sell",
-          "signal_id": "sig-4fa7e6314d0fb12dbbe9f8e26ec6362e",
-          "source_mode": "live",
-          "strategy_id": "strategy-persona-a81b4fd15944698341aa",
-          "symbol": "0050.TWSE",
-          "target_day": "2026-11-18"
-        },
         "metrics": {
           "action": "trade_decision_recorded"
         },
         "persona_capital_binding_id": "pcb-persona-paper-a81b4fd15944698341aa",
         "plan_id": "plan-persona-paper-a81b4fd15944698341aa",
-        "run_id": "run-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
         "runtime_id": "rt-3b65a843",
-        "sequence_no": 1,
-        "signal_id": "sig-4fa7e6314d0fb12dbbe9f8e26ec6362e",
-        "source_mode": "live",
-        "symbol": "0050.TWSE",
         "target": {
           "artifact_type": "execution_bundle",
           "artifact_version": "1.0.0",
           "promotion_state": "paper",
           "registry_id": "artifact-persona-paper-a81b4fd15944698341aa",
           "strategy_id": "strategy-persona-a81b4fd15944698341aa"
-        },
-        "tenant_id": "tenant-dev",
-        "trace_id": "b0db57f0-ccd6-5202-ae94-8c7a4fca94f1"
+        }
       },
+      "park_event_sha256": "7570322258d8676c80808a48f820bfeb191bde2ed6a31c590372b2637f2d831c",
       "settlement": {
         "binding_id": "rb-3516fc86e6f84649a499fc89f3c562b3",
         "decision_id": "dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
@@ -511,8 +214,18 @@
     {
       "disposition": "Coordinator should reconcile its live register with this task/PR; do not broaden this worker commit to register-owned files.",
       "finding": "The worktree problem-register WP1.3 producer row still says no task yet; task-scoped dispatch explicitly assigns this incident to that row and PR #8130."
+    },
+    {
+      "disposition": "Non-blocking per Claude; unchanged in this evidence-size revision. Coordinator should attach diagnostic snapshot freshness to the persona-loop owning class.",
+      "finding": "Reviewer nit: a tick exception preserves the prior successful degraded_bindings, retired_binding_issues and settlement_waits snapshot while marking status degraded with the current exception."
     }
   ],
+  "review_revision": {
+    "change": "Replace full telemetry payload dumps with schema-required captured-field projections and immutable Git/source digest references; adapt only the newly added Root 33 regression to read those projections. Production code unchanged.",
+    "empty_binding_tick": "Intentional: tick([]) prunes stale binding failures and resets settlement_waits on empty discovery; no groups or produce calls run and the result is empty.",
+    "request": "Claude reopened PR #8131 at 6363adea9 because evidence.json added 584 lines above the 400-line limit.",
+    "verification": "Focused suites: 175 passed, 15 subtests, exit 0; 4/4 captured projections, full-payload digests and unchanged settlements verified against the original Git evidence; git diff --check passed. Run scripts/git/diff_budget.py against the committed head before handoff."
+  },
   "reviewer": "Claude",
   "root_cause": {
     "health": "Runner treated all binding-scoped diagnostics, including retired lifecycle failures and shared-runtime settlement waits, as container failures.",
@@ -561,8 +274,8 @@
     "final_suite": {
       "command": "timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
       "exit_code": 0,
-      "output_sha256": "4105676e6ae27ddd08c6509a2a60931e4748481f797697febc8e7d03d5050d4b",
-      "result": "175 passed, 3 warnings, 15 subtests passed in 17.37s",
+      "output_sha256": "744f29eadb982d04ed2978755bcec44a18860b1fd876d81302c1adcaae881c61",
+      "result": "175 passed, 3 warnings, 15 subtests passed in 17.39s",
       "warnings": "Existing Starlette/httpx and jsonschema.RefResolver deprecation warnings."
     },
     "first_suite": {
@@ -577,7 +290,7 @@
       "test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_utc_instant",
       "test_runner_healthcheck_preserves_tick_startup_and_active_failure_gates"
     ],
-    "recorded_payload_proof": "Four original park_event objects are preserved verbatim in recorded_root33_cases (source SHA-256 above). Regression tests exercise actual telemetry JSON schema and _validate_evidence_contract with matching binding identities, recorded retirement, and a reconstructed pre-decision effective_at; no hosted POST performed.",
+    "recorded_payload_proof": "Each case retains the captured schema-required identity, timestamp, target and metrics fields plus decision_id as park_event_projection. The regression uses that projection with the real JSON schema and _validate_evidence_contract, matching binding identities and recorded retirement, and a reconstructed pre-decision effective_at. Full original payloads remain recoverable from incident_source.full_payload_git_reference with file and per-event SHA-256 digests; no hosted POST performed.",
     "status": "passed",
     "unchanged_worker_health": true
   }
