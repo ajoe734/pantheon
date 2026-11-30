@@ -574,5 +574,48 @@ def test_removing_a_row_keeps_the_capture_while_other_captured_rows_remain(tmp_p
     store.remove_rows(DAY, lambda row: row["symbol"].startswith("1101"))
     assert store.lineage_venues(DAY) == {"TWSE", "TPEx"}
     store.remove_rows(DAY, lambda row: row["symbol"].startswith("6488"))
+    # the removed row's evidence stays one generation (it backs the committed generation until the swap); reads only count committed rows
+    assert store.lineage_venues(DAY) == {"TWSE"}
+    store.write_records([_real_record("1103", "TWSE")], ingest_run_id="r2", default_market="TW")
     caps = _lineage(tmp_path)["runs"]["r"]["captures"]
     assert [c["venue"] for c in caps] == ["TWSE"] and store.lineage_venues(DAY) == {"TWSE"}
+
+
+def _bundle_ids(tmp_path, run="r"):
+    """bundle_sha12 -> row source ids the stored captures of the run attribute to that bundle (committed rows only)."""
+    store = DailyBarsStore(tmp_path)
+    committed = store._committed_ids(DAY)[run]
+    held = {c["bundle_sha12"]: {s for s in committed if dbs.capture_row_matcher(c)(s)}
+            for c in _lineage(tmp_path)["runs"][run]["captures"]}
+    return {k: v for k, v in held.items() if v}  # an entry with no committed row backing counts for nothing (it ages out)
+
+
+def test_two_bundles_of_one_collector_keep_exact_per_capture_membership(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    a, b = _real_record("1101", "TWSE", bundle="aa"), _real_record("1102", "TWSE", bundle="bb")
+    store.write_records([a, b], ingest_run_id="r", default_market="TW")
+    assert _bundle_ids(tmp_path) == {"aa" * 6: {a.source_id}, "bb" * 6: {b.source_id}}
+    store.remove_rows(DAY, lambda row: row["symbol"].startswith("1101"))
+    assert _bundle_ids(tmp_path) == {"bb" * 6: {b.source_id}}
+    # a later overlapping write of the same run under yet another bundle leaves the earlier attribution intact
+    c3 = _real_record("1103", "TWSE", bundle="cc")
+    store.write_records([c3], ingest_run_id="r", default_market="TW")
+    assert _bundle_ids(tmp_path) == {"bb" * 6: {b.source_id}, "cc" * 6: {c3.source_id}}
+
+
+def test_same_run_replacement_interrupted_before_manifest_keeps_committed_generation_evidence(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    old = _real_record("1101", "TWSE", bundle="aa")
+    store.write_records([old], ingest_run_id="r", default_market="TW")
+    assert store.lineage_venues(DAY) == {"TWSE"}
+    new = _real_record("1101", "TWSE", bundle="bb")
+    new = SourceRecord(source_id=new.source_id.replace("0123456789ab", "ba9876543210"), connector_id="c", source_type="market",
+                       title="t", content_ref="ref-1101", metadata={**new.metadata, "close": 11.0})
+    for step in ("after_lineage", "before_manifest_rename"):
+        killed = DailyBarsStore(tmp_path, fault=lambda s, step=step: (_ for _ in ()).throw(KeyboardInterrupt()) if s == step else None)
+        with pytest.raises(KeyboardInterrupt):
+            killed.write_records([new], ingest_run_id="r", default_market="TW")
+        assert store.lineage_venues(DAY) == {"TWSE"}
+        assert _bundle_ids(tmp_path).get("aa" * 6) == {old.source_id}
+    store.write_records([new], ingest_run_id="r", default_market="TW")
+    assert store.lineage_venues(DAY) == {"TWSE"} and _bundle_ids(tmp_path) == {"bb" * 6: {new.source_id}}
