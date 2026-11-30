@@ -22612,6 +22612,34 @@ class ClaudeQuotaResetEnvelopeTests(unittest.TestCase):
                 "2026-11-30T18:00:00Z",
             )
 
+    def test_observed_result_shape_keeps_preceding_reset(self) -> None:
+        observed = json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": True,
+                "stop_reason": "stop_sequence",
+                "api_error": "usage_limit_reached",
+                "api_error_status": 429,
+                "api_error_type": "rate_limit_error",
+                "result": "You've hit your limit",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = self.worker(tmpdir, [self.rejected_event(), observed])
+            reason = supervisor.detect_worker_failure(worker)
+            self.assertEqual(reason, self.rejected_event())
+            self.assertEqual(
+                supervisor.classify_worker_failure(self.config(), worker, reason)["kind"],
+                "quota_terminal",
+            )
+            auth = json.dumps(
+                {"type": "result", "is_error": True, "api_error_status": 401, "result": "Invalid API key"}
+            )
+            self.assertEqual(
+                supervisor.detect_worker_failure(self.worker(tmpdir, [self.rejected_event(), auth])), auth
+            )
+
     def test_explicit_result_detail_is_not_replaced_by_rejected_event(self) -> None:
         auth = json.dumps({"type": "result", "is_error": True, "error": "authentication invalid api key"})
         quota = json.dumps(

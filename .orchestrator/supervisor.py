@@ -5119,11 +5119,30 @@ def is_generic_result_error_envelope(payload: dict[str, Any]) -> bool:
         return False
     if rate_limit_info_payload(payload) is not None:
         return False
-    # Any explicit error/detail text is authoritative; only a bare result is generic.
-    for key in GENERIC_RESULT_DETAIL_KEYS:
+    # A result is "reset-less" when it carries no quota horizon of its own and
+    # is not an explicit non-quota failure (auth, non-429 status).  The real
+    # Claude CLI ending carries api_error=usage_limit_reached / 429 plus human
+    # text but no reset, so the preceding trusted rejection supplies it.
+    status = payload.get("api_error_status")
+    if status not in (None, "", 429, "429"):
+        return False
+    error_type = str(payload.get("api_error_type") or "").strip().lower()
+    if error_type and error_type not in ("rate_limit_error", "usage_limit_reached"):
+        return False
+    texts: list[str] = []
+    for key in GENERIC_RESULT_DETAIL_KEYS + ("api_error",):
         value = payload.get(key)
         if value not in (None, "", [], {}):
-            return False
+            texts.append(value if isinstance(value, str) else json.dumps(value, default=str))
+    joined = " ".join(texts)
+    if re.search(
+        r"\b(?:401|403|unauthori[sz]ed|authenticat\w*|invalid[ _-]?api[ _-]?key|forbidden|credential\w*|login)\b",
+        joined,
+        re.IGNORECASE,
+    ):
+        return False
+    if rewrite_provider_health._extract_reset_timestamp(joined):
+        return False
     return True
 
 
