@@ -30,7 +30,7 @@ class FakeDocker:
         self.fail_save = self.fail_load = self.fail_up = self.drift = False
         self.override = None
 
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         self.calls.append(args)
         # Whole-stack primitives: project-wide listing, stack rows, env, tag.
         if args[0] == "ps" and len(args) == 5:
@@ -212,7 +212,7 @@ def test_restore_loads_retained_ids_without_build_pull_or_owner_commands(image_c
     docker.calls.clear()
     result = restore(image_case)
     assert result == {"image_readback_verified": True, "services": dict(zip(artifacts.SERVICES, IDS))}
-    command = next(call for call in docker.calls if call[0] == "compose")
+    command = next(call for call in docker.calls if call[0] == "compose" and "up" in call)
     assert command[-3:] == artifacts.SERVICES
     assert "--no-build" in command and "--no-deps" in command
     assert command[command.index("--pull") + 1] == "never"
@@ -516,11 +516,11 @@ def test_save_image_persists_archive_and_rejects_empty_or_differing_overwrite(tm
         artifacts.save_image(docker=docker, archive_root=root, image_id=IDS[0], check_lease=lease)
 
     class EmptyDocker(FakeDocker):
-        def call(self, *args):
+        def call(self, *args, **kwargs):
             if args[:2] == ("image", "save"):
                 Path(args[3]).touch()
                 return ""
-            return super().call(*args)
+            return super().call(*args, **kwargs)
 
     with pytest.raises(artifacts.ArtifactError, match="empty image archive"):
         artifacts.save_image(docker=EmptyDocker(), archive_root=root, image_id="sha256:" + "9" * 64, check_lease=lease)
@@ -635,7 +635,7 @@ class StackDocker:
             "health_test": ["CMD", "true"], "health": "healthy", "env": {"PANTHEON_TENANT_ID": "x", "GIT_SHA": "f" * 40}}
         self.add_image(_sid("c", 99))
 
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         self.calls.append(args)
         if args[0] == "run":
             return run_local_source_probe(self, args)
@@ -1127,7 +1127,7 @@ def test_readback_names_service_whose_compose_image_still_resolves_to_candidate(
     docker.mutate_to_candidate()
     real = docker.call
 
-    def call(*args):
+    def call(*args, **kwargs):
         result = real(*args)
         if args[0] == "tag" and args[2] == "pantheon-svc-03":
             docker.tags["pantheon-svc-03"] = _sid("c", 3)   # tag did not stick
@@ -1672,7 +1672,7 @@ class _ProbeDocker:
     def __init__(self, exc=None, out=""):
         self.exc, self.out = exc, out
 
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         if self.exc is not None:
             raise artifacts.ArtifactError("Docker artifact operation failed") from self.exc
         return self.out
@@ -1832,7 +1832,7 @@ class LeftoverDocker:
         self.removed = []
         self.image = _sid("d", 1)
 
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         if args[0] == "ps":
             return "".join(cid + "\n" for cid in self.containers)
         if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:

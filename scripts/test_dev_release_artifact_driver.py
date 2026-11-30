@@ -63,7 +63,7 @@ class Docker(FakeDocker):
         self.http = None
         self.build_contract_drift = None
 
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         source = getattr(self, "source_row", None)
         if source and args[0] == "run":
             self.calls.append(args)
@@ -167,7 +167,7 @@ class Docker(FakeDocker):
             elif self.build_contract_drift == "context": row["build"]["context"] = "/unrelated/source"
             return json.dumps(model)
         try:
-            result = super().call(*args)
+            result = super().call(*args, **kwargs)
         except primitive.ArtifactError as error:
             raise d.a.ArtifactError(str(error)) from None
         if args[0] == "compose":
@@ -710,7 +710,7 @@ def test_real_compose_auth_defaults_require_representable_baseline(case, monkeyp
     if not legacy_fields:
         expected.update(dict.fromkeys(d.a.BASELINE_AUTH_FLAGS[1:], None))
     class RenderOnly:
-        def call(self, *args):
+        def call(self, *args, **kwargs):
             assert args[0] == "compose" and "config" in args
             environment = {"PATH": os.environ["PATH"], **{key: os.environ[key] for key in d.BASELINE_CONFIG if key in os.environ}}
             result = subprocess.run(["docker", *args], env=environment, capture_output=True, text=True, timeout=20)
@@ -737,7 +737,7 @@ def test_real_compose_literal_empty_or_omitted_auth_fields_can_be_represented(ca
     compose.write_text(json.dumps({"services": {service: {"image": "fixture-never-run", "environment": block["services"][service]["environment"]}
                                                 for block in [split_services(fields)] for service in d.CONFIG_SERVICES}}))
     class RenderOnly:
-        def call(self, *args):
+        def call(self, *args, **kwargs):
             assert args[0] == "compose" and "config" in args
             result = subprocess.run(["docker", *args], env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=20)
             if result.returncode:

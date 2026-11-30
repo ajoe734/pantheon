@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import base64
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -117,6 +118,17 @@ class ArtifactError(RuntimeError):
     pass
 
 
+class DockerOperationError(ArtifactError):
+    """A failed CLI dispatch, distinct from guard/admission cancellation."""
+
+    def __init__(self, message, args, elapsed, deadline):
+        super().__init__(message)
+        operation, services = docker_call_identity(args)
+        self.docker_call = {"operation": operation, "services": services,
+                            "elapsed_seconds": round(max(0, elapsed), 3),
+                            "deadline_seconds": deadline}
+
+
 class StackError(ArtifactError):
     """A whole-stack failure that may name services (never exception text)."""
 
@@ -164,8 +176,12 @@ def failure_record(error: Exception, stage: str) -> dict:
     location = "unknown"
     cause = error
     seen = set()
+    docker_call = None
+    compose_failures = None
     while id(cause) not in seen:
         seen.add(id(cause))
+        docker_call = getattr(cause, "docker_call", docker_call)
+        compose_failures = getattr(cause, "compose_failures", compose_failures)
         trace = cause.__traceback__
         while trace is not None:
             candidate = f"{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}"
@@ -197,6 +213,10 @@ def failure_record(error: Exception, stage: str) -> dict:
     docker_detail = docker_failure_detail(cause)
     if docker_detail:
         record["docker"] = docker_detail
+    if docker_call:
+        record["docker_call"] = docker_call
+    if compose_failures:
+        record["restore_compose_failures"] = [failure_record(e, stage) for e in compose_failures]
     if isinstance(error, SourceCompatibilityError):
         record["source_compatibility"] = {"reason": error.reason, "line": error.line}
     if isinstance(error, StackError) and error.services:
@@ -213,10 +233,18 @@ def remote_failure_record(raw: bytes) -> dict | None:
             value = _json(line)
         except (ArtifactError, ValueError, TypeError, RecursionError):
             continue
-        if not isinstance(value, dict) or set(value) - {"source_compatibility", "services", "docker"} != {
+        if not isinstance(value, dict) or set(value) - {"source_compatibility", "services", "docker", "docker_call", "restore_compose_failures"} != {
             "status", "error_code", "failure_stage", "failure_kind", "failure_location", "exit_code"
         }:
             continue
+        if "docker_call" in value and not valid_docker_call(value["docker_call"]):
+            continue
+        if "restore_compose_failures" in value:
+            failures = value["restore_compose_failures"]
+            if (not isinstance(failures, list) or not 1 <= len(failures) <= 3 or
+                    any(not isinstance(row, dict) or "restore_compose_failures" in row or
+                        remote_failure_record(manifest_bytes(row)) != row for row in failures)):
+                continue
         if "source_compatibility" in value:
             detail = value["source_compatibility"]
             if not isinstance(detail, dict) or set(detail) != {"reason", "line"} or \
@@ -244,29 +272,111 @@ def remote_failure_record(raw: bytes) -> dict | None:
 
 
 class Docker:
-    def call(self, *args: str) -> str:
+    def call(self, *args: str, timeout_seconds=300) -> str:
         # The eventual runner selects the approved VM. Never let an ambient
         # workstation Docker context redirect this primitive to another daemon.
         environment = {key: value for key, value in os.environ.items()
                        if key not in {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"}}
+        timeout_seconds = docker_deadline(args, timeout_seconds)
+        started = time.monotonic()
         try:
             result = subprocess.run(
                 ["docker", "--host", "unix:///var/run/docker.sock", *args],
-                capture_output=True, text=True, timeout=300, check=True,
+                capture_output=True, text=True, timeout=timeout_seconds, check=True,
                 env=environment,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise ArtifactError("Docker artifact operation failed") from exc
+            raise DockerOperationError("Docker artifact operation failed", args,
+                                       time.monotonic() - started, timeout_seconds) from exc
         return result.stdout
 
 
 DOCKER_STDERR_LIMIT = 4096
-_DOCKER_VERBS = frozenset({"image", "compose", "inspect", "tag", "stop", "start", "rm", "ps", "load"})
-_DOCKER_SUBVERBS = frozenset({"load", "inspect", "up", "config"})
+_DOCKER_VERBS = frozenset({"image", "compose", "inspect", "tag", "stop", "start", "rm", "ps", "load", "run"})
+_DOCKER_SUBVERBS = frozenset({"load", "save", "inspect", "up", "config"})
 _DOCKER_REF = re.compile(r"(?:sha256:[0-9a-f]{64}|[A-Za-z0-9][A-Za-z0-9_.\-/]{0,127}(?::[A-Za-z0-9_.\-]{1,128})?(?:@sha256:[0-9a-f]{64})?)")
 _SECRET_ASSIGN = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*=\S+")
 _SECRET_TOKEN = re.compile(r"(?i)\b(?:bearer|basic)\s+\S+|\b(?:gh[pousr]_|github_pat_|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_\-]{8,}")
 _LONG_BLOB = re.compile(r"(?<![0-9a-f:])[A-Za-z0-9+/_\-]{40,}={0,2}")
+
+
+def docker_call_identity(args):
+    """Allowlisted verbs and service names only; never arbitrary argv or paths."""
+    verb = args[0] if args and args[0] in _DOCKER_VERBS else "unknown"
+    subcommand, services = None, []
+    if verb == "image" and len(args) > 1 and args[1] in _DOCKER_SUBVERBS:
+        subcommand = args[1]
+    if verb == "compose":
+        index = 1
+        while index < len(args):
+            word = args[index]
+            if word in ("-f", "-p", "--profile", "--env-file", "--project-directory"):
+                index += 2
+                continue
+            if word in ("up", "config"):
+                subcommand = word
+                break
+            index += 1
+        if subcommand == "up":
+            index += 1
+            while index < len(args):
+                word = args[index]
+                if word in ("--pull", "--wait-timeout", "--timeout", "--scale"):
+                    index += 2
+                    continue
+                if not word.startswith("-") and SERVICE_NAME.fullmatch(word):
+                    services.append(word)
+                index += 1
+    return " ".join(filter(None, (verb, subcommand))), sorted(set(services))
+
+
+def valid_docker_call(value):
+    return (isinstance(value, dict) and set(value) == {
+        "operation", "services", "elapsed_seconds", "deadline_seconds"} and
+        value["operation"] in (_DOCKER_VERBS | {"unknown"} |
+                               {"image " + s for s in _DOCKER_SUBVERBS} | {"compose up", "compose config"}) and
+        isinstance(value["services"], list) and len(value["services"]) <= 64 and
+        all(isinstance(s, str) and SERVICE_NAME.fullmatch(s) for s in value["services"]) and
+        type(value["elapsed_seconds"]) in (int, float) and math.isfinite(value["elapsed_seconds"]) and
+        value["elapsed_seconds"] >= 0 and type(value["deadline_seconds"]) in (int, float) and
+        0 < value["deadline_seconds"] <= 900)
+
+
+def docker_deadline(args, seconds):
+    # Only restore compose up callers may extend the fixed Docker budget.
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or not 300 <= seconds <= 900:
+        raise ArtifactError("invalid Docker deadline")
+    return seconds if docker_call_identity(args)[0] == "compose up" else 300
+
+
+def _duration_seconds(value):
+    # Compose's rendered JSON uses Go duration strings (including compounds).
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return value
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+", value):
+        raise ArtifactError("invalid Compose healthcheck duration")
+    units = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": .001, "s": 1, "m": 60, "h": 3600}
+    return sum(float(n) * units[u] for n, u in re.findall(r"([0-9]+(?:\.[0-9]+)?)(ns|us|µs|ms|s|m|h)", value))
+
+
+def restore_up_deadline(model, names):
+    """Largest selected-service health budget + 120 s margin, 300..900 s."""
+    declared = model.get("services") if isinstance(model, dict) else None
+    if not isinstance(declared, dict):
+        raise ArtifactError("Compose configuration has no services")
+    budgets = [0]
+    for name in names:
+        row = declared.get(name, {})
+        health = row.get("healthcheck", {})
+        if not health or health.get("disable") or health.get("test") == ["NONE"]:
+            continue
+        retries = health.get("retries", 3)
+        if type(retries) is not int or retries < 0:
+            raise ArtifactError("invalid Compose healthcheck retries")
+        budgets.append(_duration_seconds(health.get("start_period", "0s")) +
+                       _duration_seconds(health.get("interval", "30s")) * retries +
+                       _duration_seconds(health.get("timeout", "30s")))
+    return min(900, max(300, math.ceil(max(budgets) + 120)))
 
 
 def redact_docker_stderr(raw, limit: int = DOCKER_STDERR_LIMIT) -> str:
@@ -1149,6 +1259,7 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
         return out
 
     wait_failed: list[str] = []
+    compose_failures = []
 
     def compose_up(stage: str, services: dict[str, dict], tail: tuple[str, ...], names: list[str]) -> None:
         override = Path(stage) / "images.json"
@@ -1160,10 +1271,17 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
             if _file_digest(path)[0] != digest:
                 raise ArtifactError("Compose configuration changed before restore")
             command.extend(("-f", str(path)))
-        command.extend(("-f", str(override), "up", "-d", "--no-build", "--pull", "never", *tail, *names))
+        command.extend(("-f", str(override)))
+        check_lease()
+        model = _json(docker.call(*command, "config", "--format", "json").encode())
+        seconds = restore_up_deadline(model, names)
+        # Only service names and a number cross stdout; rendered config never does.
+        print(json.dumps({"operation": "restore-compose-up", "services": sorted(names),
+                          "deadline_seconds": seconds}, sort_keys=True), flush=True)
+        command.extend(("up", "-d", "--no-build", "--pull", "never", *tail, *names))
         check_lease()
         try:
-            docker.call(*command)
+            docker.call(*command, timeout_seconds=seconds)
         except ArtifactError as error:
             # "--wait" exits 1 when a recreated container is not healthy inside
             # its budget (OOM/restart churn). That does not undo the recreate:
@@ -1171,9 +1289,14 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
             # proven by the readback below, which still fails hard on a wrong
             # image or missing container; health is polled and, if it stays
             # bad, reported as a named residual.
-            if "--wait" not in tail or not isinstance(error.__cause__, subprocess.CalledProcessError):
+            if not isinstance(error, DockerOperationError) and not isinstance(
+                    error.__cause__, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                # Guard cancellation, admission, and other non-CLI errors are hard.
                 raise
-            wait_failed.extend(names)
+            if "--wait" in tail and isinstance(error.__cause__, subprocess.CalledProcessError):
+                wait_failed.extend(names)
+            else:
+                compose_failures.append(error)
         override.unlink()
 
     recreated, started = [], []
@@ -1223,9 +1346,6 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
                                ("--no-deps", "--force-recreate"), wanted[state])
                     recreated.extend(wanted[state])
     check_lease()
-    observed = {service: _current(docker, service)["image_id"] for service in SERVICES}
-    if any(observed[service] != bundle["services"][service]["image_id"] for service in SERVICES):
-        raise ArtifactError("restored image readback mismatch")
     # Point each Compose image name back at the restored image so a later plain
     # "compose up" cannot start the rejected candidate. Protect tags are kept.
     restored_ids = ({service: row["image_id"] for service, row in stack["services"].items()}
@@ -1240,12 +1360,24 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
             docker.call("tag", restored_ids[service], ref)
         except ArtifactError as error:
             raise StackError(f"{service}: failed to re-point the Compose image name", [service]) from error
-    result = {"image_readback_verified": True, "services": observed}
+    # Re-point names before any container readback can fail. A timed-out up may
+    # leave even the sealed trio in created, missing, or on a rejected image.
+    result = {}
     if stack is not None:
-        proof = readback_stack(stack, docker=docker, check_lease=check_lease,
+        try:
+            proof = readback_stack(stack, docker=docker, check_lease=check_lease,
                                          recreated=recreated, sleep=sleep, monotonic=monotonic,
                                          budget_seconds=readback_seconds, compose_refs=refs,
                                          tolerate_residual=True)
+        except ArtifactError as error:
+            if compose_failures:
+                error.compose_failures = compose_failures
+            raise
+        if compose_failures:
+            error = StackError("restore Compose up failed after stack readback",
+                               proof.get("residual_unhealthy", {}))
+            error.compose_failures = compose_failures
+            raise error from compose_failures[0]
         # Reported beside (not inside) the strict stack proof: health is not a restore requirement here.
         unhealthy = proof.pop("unhealthy_at_capture", None)
         result["stack"] = proof
@@ -1260,6 +1392,22 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
             result["restore_wait_failed"] = sorted(wait_failed)
         result["recreated_services"] = sorted(recreated)
         result["started_services"] = sorted(started)
+    elif compose_failures:
+        # Image-only restores still perform readback before reporting CLI failure.
+        problems = {}
+        for service in SERVICES:
+            try:
+                if _current(docker, service)["image_id"] != restored_ids[service]:
+                    problems[service] = "image-mismatch"
+            except ArtifactError:
+                problems[service] = "not-running"
+        error = StackError("restore Compose up failed after image readback", problems)
+        error.compose_failures = compose_failures
+        raise error from compose_failures[0]
+    observed = {service: _current(docker, service)["image_id"] for service in SERVICES}
+    if any(observed[service] != bundle["services"][service]["image_id"] for service in SERVICES):
+        raise ArtifactError("restored image readback mismatch")
+    result.update(image_readback_verified=True, services=observed)
     check_lease()
     return result
 
