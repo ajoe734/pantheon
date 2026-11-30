@@ -38,7 +38,10 @@ MEETING_OWNER_WRITE_TIMEOUT_SECONDS = 30.0
 
 def _meeting_owner_write_timeout_seconds() -> float:
     try:
-        value = float(os.getenv("PANTHEON_BFF_MEETING_OWNER_WRITE_TIMEOUT_SECONDS", "30"))
+        value = float(os.getenv(
+            "PANTHEON_BFF_MEETING_OWNER_WRITE_TIMEOUT_SECONDS",
+            str(MEETING_OWNER_WRITE_TIMEOUT_SECONDS),
+        ))
     except ValueError:
         return MEETING_OWNER_WRITE_TIMEOUT_SECONDS
     return value if math.isfinite(value) and value > 0 else MEETING_OWNER_WRITE_TIMEOUT_SECONDS
@@ -1430,7 +1433,7 @@ def unavailable_meetings_envelope(
 
 
 class MeetingsOwnerClient:
-    """Thin BFF adapter forwarding meetings reads and operator convening to Consultation."""
+    """Forward owner reads and operator writes with independent timeout budgets."""
 
     def __init__(
         self,
@@ -1536,7 +1539,7 @@ class MeetingsOwnerClient:
                     errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH,
                 }
             )
-            if owner_write and not not_sent:
+            if owner_write and not not_sent and isinstance(cause, (OSError, http.client.HTTPException)):
                 raise MeetingsOwnerWriteOutcomeUnknownError(
                     (extra_headers or {}).get("Idempotency-Key"),
                 ) from exc

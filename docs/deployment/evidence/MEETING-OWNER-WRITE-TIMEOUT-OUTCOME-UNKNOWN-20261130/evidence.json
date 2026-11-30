@@ -1,0 +1,81 @@
+{
+  "task_id": "MEETING-OWNER-WRITE-TIMEOUT-OUTCOME-UNKNOWN-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "source_status": "ready_for_independent_review",
+  "hosted_status": "pending_deployment_and_acceptance",
+  "problem_class": {
+    "register": "docs/operations/problem-register.md",
+    "domain": "persona-loop / meetings",
+    "instance": "Operator meeting convene answers 503 although the consultation owner created and ran the meeting",
+    "incident": "2026-11-30T16:53:38Z: MT-2 mtg-b6daec0bc86b1651 returned 503 after 5.09s on Root 46438111175 / backend 18ebbbf6d; the owner completed it at 16:59:40Z with memo mem-e1bfdb8c376a91f2666b.",
+    "authority": "Task-scoped supervisor brief, opened by persona-loop owner 77b586b6 at register coordinator f4c32790 request. This task repairs that existing class and opens no new feature."
+  },
+  "implementation": {
+    "write_routes": [
+      "POST /bff/management/meetings -> POST /api/consult/meetings",
+      "POST /bff/management/meetings/{meeting_id}/review -> POST /api/consult/meetings/{meeting_id}/review",
+      "Existing /bff/meetings aliases and /convene action aliases share these handlers."
+    ],
+    "default_timeout_seconds": 30.0,
+    "constant": "MEETING_OWNER_WRITE_TIMEOUT_SECONDS",
+    "override": "PANTHEON_BFF_MEETING_OWNER_WRITE_TIMEOUT_SECONDS",
+    "override_validation": "Only finite positive seconds are accepted; otherwise the named default applies.",
+    "read_compatibility": "Owner reads retain constructor budget and _ensure_ready deadline enforcement. Writes skip read deadline enforcement and use a separately stored timeout, including legacy review requests without a key.",
+    "unknown_outcome": "HTTP 504 detail.reason=owner_write_outcome_unknown; detail.idempotency_key echoes the caller key and detail.message instructs retrying with the same key and body to get the original meeting or review. No automatic retry or replacement key.",
+    "transport_errors": "Timeouts, connection reset/close and incomplete response bodies are ambiguous. Definite pre-connection refusal, DNS and unreachable-network errors retain 503 consultation_owner_unavailable. Owner/credential configuration failures keep existing 503 reasons. Owner HTTP rejection mapping is unchanged.",
+    "idempotency": "Both writes forward the caller header unchanged. Convene still requires a key. Legacy review without a key stays supported; a 504 echoes null and instructs reading the meeting before retrying.",
+    "owner_conflicts": "Convene different-body replay keeps 409 idempotency_conflict. Actual Consultation review deduplicates by meeting/operator/note and keeps 409 meeting_already_reviewed for a changed operator/note; this task preserves that owner contract."
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_owner_writes.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_agora_meetings.py services/consultation/tests/test_persona_meeting_routes.py acceptance/test_meeting_review_disposition.py",
+      "exit_code": 0,
+      "result": "127 passed, 3 dependency deprecation warnings in 33.43s",
+      "coverage": [
+        "New local fake-owner HTTP tests: convene/review exceed active 10ms read deadline but finish inside independent 500ms write timeout.",
+        "Both writes: 40ms timeout after owner commit, dropped connection and truncated response return 504 with the original key; replay returns mtg-original and the original review; changed bodies preserve owner-specific 409 reasons.",
+        "Both writes: real refused TCP connection and unconfigured owner return existing 503 reasons; service credentials, tenant and actor reach owner unchanged.",
+        "Legacy review without a key uses write timeout; expired read deadline is still enforced for GET; invalid timeout overrides fall back to finite 30s default.",
+        "Existing read, auth, tenant, inbox, Agora, owner persistence/restart and review-disposition acceptance tests pass without changing their files."
+      ]
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Operator initiated requests only; no recurring job added or changed.",
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "new_background_workers_or_queues": 0,
+    "new_stored_bytes_per_day": 0,
+    "new_stored_records_per_day": 0,
+    "storage_cap_bytes": 0,
+    "hosted_scale": "Each active write occupies one existing BFF request thread and one HTTP connection until response or the configured write timeout (default 30s); no BFF retry, queue, cache, file or meeting store is added. Existing Consultation persistence and idempotent replay are unchanged.",
+    "cleanup": "HTTP response context closes connections; request payload/error data are released with the request. No storage cleanup or manifest registration is needed because no writer is added."
+  },
+  "hosted_acceptance": {
+    "status": "not_run_source_not_deployed",
+    "meeting_id": "mtg-dev-acceptance-review-disposition-20261121",
+    "meeting_source": "Existing isolated dev review acceptance record used by acceptance/test_meeting_review_disposition.py; verify its hosted existence and closed REVIEW state with GET before any POST. Do not create it if absent.",
+    "idempotency_key": "meeting-owner-write-timeout-review-20261130-01",
+    "request_body": "If this record is already reviewed, use the same reviewed_by operator and exact existing note; otherwise use note: Operator acceptance of independent BFF review write timeout and same-key replay (MEETING-OWNER-WRITE-TIMEOUT-OUTCOME-UNKNOWN-20261130). Keep the two POST bodies identical.",
+    "steps": [
+      "After canonical review and merge, use the existing governed dev release flow; record exact served FE/BFF identities from the hosted manifest and every expected service health/version.",
+      "Using the authorized dev operator, GET the named existing meeting and verify closed REVIEW with zero proposals. If absent/ineligible or a different operator already reviewed it, record the actual blocker instead of convening a meeting or overwriting a review.",
+      "POST /bff/management/meetings/mtg-dev-acceptance-review-disposition-20261121/review twice with the recorded Idempotency-Key and identical body. Record both 2xx statuses, request timestamps and identical meeting_id/operator_review; the second has replayed=true.",
+      "Inspect BFF logs for both request windows: neither has consultation_owner_unavailable. Save sanitized HTTP and log evidence with the exact served release identity.",
+      "Run existing executable read-only acceptance/probes/meeting-review-disposition with ACCEPTANCE_BFF_URL, ACCEPTANCE_VIEWER_CLIENT_ID and ACCEPTANCE_VIEWER_CLIENT_SECRET; keep credentials out of evidence. This checks surrounding read/inbox state; it does not replace the two POST proof."
+    ],
+    "safety_boundary": "No hosted meeting convene, cycle tick, queue replay or weekly meeting-budget consumption is authorized for testing this task.",
+    "fallback": "This source review cannot prove a not-yet-deployed hosted write. The existing task retains the hosted acceptance obligation; no duplicate acceptance task is created."
+  },
+  "residual_findings": [
+    {
+      "finding": "The execute-plans MeetingsCenterPage handleConvene does not retain a caller key across clicks.",
+      "disposition": "Already split by the task brief into a separate execute-plans task depending on this BFF task. Persona-loop/register coordinator retains that obligation; no frontend edits here."
+    },
+    {
+      "finding": "The acceptance text calls both changed-body conflicts idempotency_conflict; the existing review owner actually returns meeting_already_reviewed and deduplicates by operator/note rather than key alone.",
+      "disposition": "Clarified in the API contract and local fake-owner tests. Preserve the existing 409 reason and owner behavior; no Consultation writer change. Reviewer/coordinator should retain this distinction in hosted validation."
+    }
+  ]
+}

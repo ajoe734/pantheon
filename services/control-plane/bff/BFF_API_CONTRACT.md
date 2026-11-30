@@ -1391,3 +1391,40 @@ paper-only validation still applies to every readable binding.
 Runtime budget: no new writer, job, retry, or extra Capital/Runtime-Manager read;
 a provisioned book uses the existing two Capital GETs and one Runtime-Manager
 pool-binding list. State/reason projection uses those in-memory receipts.
+
+## Operator meeting owner writes
+
+`POST /bff/management/meetings` (convene, HTTP 202) and
+`POST /bff/management/meetings/{meeting_id}/review` (operator review, HTTP 200),
+including their `/bff/meetings` aliases, forward to the Consultation owner.
+Both use the independent `MEETING_OWNER_WRITE_TIMEOUT_SECONDS` default of
+30 seconds. `PANTHEON_BFF_MEETING_OWNER_WRITE_TIMEOUT_SECONDS` overrides this
+with a finite positive number of seconds; absent, invalid, non-positive or
+non-finite settings use the default. The active management read deadline and
+read timeout do not shorten either write. Owner GET budgets are unchanged.
+
+Convene requires `Idempotency-Key`; review accepts it and callers should always
+supply it to make retries safe. The BFF forwards the supplied key unchanged
+and never generates a replacement. On a timeout, connection loss or truncated
+response after a possible send, both routes answer HTTP **504**, for example:
+
+```json
+{
+  "detail": {
+    "reason": "owner_write_outcome_unknown",
+    "idempotency_key": "operator-supplied-key",
+    "message": "The consultation owner may have accepted this write. Retry with the same Idempotency-Key and body to return the original meeting or review."
+  }
+}
+```
+
+The owner may already have committed the write. Retry the same route with
+**the same Idempotency-Key and body** to obtain the original meeting or review;
+changing the body under the same key preserves the owner's HTTP 409
+(`idempotency_conflict` for convene; the existing review owner uses
+`meeting_already_reviewed` for a changed note or operator). Never interpret this 504 as proof that convening
+failed or retry with a fresh key. A legacy review without a key returns a null
+`idempotency_key` on an unknown outcome and asks the caller to read the meeting
+before retrying. Connection refused before sending remains HTTP 503
+`consultation_owner_unavailable`; an unconfigured owner retains HTTP 503
+`consultation_owner_unconfigured` (or its credential configuration reason).
