@@ -175,6 +175,7 @@ class ExcludedBinding:
     # Kill-switch safe mode of capital_pool_id as read by the runtime-manager
     # service; "" when not resolved (consumers keep their legacy behaviour).
     safe_mode: str = ""
+    retired_at: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -191,6 +192,7 @@ class ExcludedBinding:
             "persona_capital_binding_id": self.persona_capital_binding_id,
             "effective_at": self.effective_at,
             "safe_mode": self.safe_mode,
+            "retired_at": self.retired_at,
         }
 
 
@@ -558,6 +560,7 @@ def build_fleet_desired_state(
                     persona_capital_binding_id=str(b.get("persona_capital_binding_id") or ""),
                     effective_at=str(b.get("effective_at") or ""),
                     safe_mode=_safe_mode_for(str(b.get("capital_pool_id") or "")),
+                    retired_at=b.get("retired_at"),
                 )
             )
 
