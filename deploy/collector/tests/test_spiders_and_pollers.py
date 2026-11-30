@@ -1064,6 +1064,8 @@ _VIX_DAY_PAGE = "<input onClick=\"window.open('getVixData?filesname=20261113')\"
 _VIX_ZIP_NAME = "202610歷史紀錄波動率指數_新VIX.zip"
 _VIX_ZIP_PAGE = ("<input onClick=\"window.open('https://www.taifex.com.tw/file/taifex/Dailydownload/vix/logdata/"
                  + _VIX_ZIP_NAME + "')\">")
+# Recorded instant (2026-11-14 10:00 Asia/Taipei): 202611 is still the current month, as on the live site.
+_VIX_RECORDED_AT = '2026-11-14T02:00:00Z'
 
 
 def _vix_transport(fixtures_dir, *, daily=None, day=None, member='tvix_20261001', zip_body=None):
@@ -1112,10 +1114,11 @@ def test_taifex_vix_archives_raw_files_and_parsed_rows(tmp_path, fixtures_dir, t
 
 def test_taifex_vix_is_incremental_and_idempotent(tmp_path, fixtures_dir, test_hasher):
     runner = _vix_runner(tmp_path, test_hasher, _vix_transport(fixtures_dir))
-    first = runner.run_source('collector-tw-taifex-vix', run_id='vix1')
+    at = dict(started_at=_VIX_RECORDED_AT, finished_at=_VIX_RECORDED_AT)
+    first = runner.run_source('collector-tw-taifex-vix', run_id='vix1', **at)
     second_transport = _vix_transport(fixtures_dir)
     runner2 = _vix_runner(tmp_path, test_hasher, second_transport)
-    second = runner2.run_source('collector-tw-taifex-vix', run_id='vix2')
+    second = runner2.run_source('collector-tw-taifex-vix', run_id='vix2', **at)
     ids1 = {json.loads(l)['id'] for l in first.bundle.items_path.read_text().splitlines()}
     ids2 = {json.loads(l)['id'] for l in second.bundle.items_path.read_text().splitlines()}
     # Only the still-growing current-month daily file is fetched again, with an unchanged content-derived id.

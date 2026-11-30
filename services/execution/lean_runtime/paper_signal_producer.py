@@ -55,6 +55,7 @@ from services.execution.lean_runtime.intraday_settlement import (
     STATUS_EXPIRED,
     PENDING_RECORD_SUFFIX,
     advance_decision,
+    supersede_pending_decision,
     PENDING_DISCOVERY_DAYS,
     index_slot_id,
     parse_ts,
@@ -2063,6 +2064,13 @@ def _is_trader_servant_paper_book_binding(binding: Any) -> bool:
     )
 
 
+def _recently_retired_paper_binding(binding: Mapping[str, Any], now: datetime) -> bool:
+    if binding.get("status") != "retired" or binding.get("deployment_mode") != "paper":
+        return False
+    retired_at = parse_ts(binding.get("retired_at"), field="retired_at")
+    return timedelta(0) <= now - retired_at < timedelta(days=PENDING_DISCOVERY_DAYS)
+
+
 def _paper_signal_identity(
     signal: dict[str, Any],
     binding: Mapping[str, Any],
@@ -2612,8 +2620,13 @@ class PaperSignalProducer:
                 metadata = payload["metadata"]
                 metadata.update({
                     "decision_status": STATUS_EXPIRED,
-                    "reason_code": "target_session_not_reconciled_by_expiry",
-                    "reason_detail": {**metadata["reason_detail"], "expired_at": settled["expired_at"]},
+                    "reason_code": settled.get("reason", "target_session_not_reconciled_by_expiry"),
+                    "reason_detail": {
+                        **metadata["reason_detail"], "expired_at": settled["expired_at"],
+                        **{key: settled[key] for key in (
+                            "retired_at", "retired_binding_id", "replacement_binding_id", "target_day",
+                        ) if key in settled},
+                    },
                     "sequence_no": 2, "causal_parent_id": payload["event_id"],
                     "correlation_envelope": payload["correlation_envelope"],
                 })
@@ -2708,6 +2721,38 @@ class PaperSignalProducer:
         log.info("intraday decision %s parked as pending_settlement for %s", decision_id, binding_id)
         return 0
 
+    def supersede_retired_pending(self, binding: Mapping[str, Any], now_iso: str) -> int:
+        """Visit only this retired binding's index; never consult a price or queue."""
+        now = parse_ts(now_iso, field="now")
+        if _is_trader_servant_paper_book_binding(binding) or not _recently_retired_paper_binding(binding, now):
+            return 0
+        store = self._store_for(binding)
+        today = now.astimezone(TAIPEI_TZ).date()
+        for back in range(PENDING_DISCOVERY_DAYS):
+            day = (today - timedelta(days=back)).isoformat()
+            slot = 0
+            while True:
+                entry = store.get_decision_record(index_slot_id(binding["binding_id"], day, slot))
+                if entry is None:
+                    break
+                slot += 1
+                decision_id = str(entry["decision_id"])
+                settled = supersede_pending_decision(
+                    store, decision_id, binding_id=binding["binding_id"],
+                    retired_at=binding["retired_at"],
+                    replacement_binding_id=binding.get("replacement_binding_id"),
+                )
+                # Existing settlements are immutable. Only retry the lifecycle
+                # for this termination, never re-observe a previously filled order.
+                if not isinstance(settled, Mapping) or settled.get("reason") != "superseded_by_publication":
+                    continue
+                pending = store.get_decision_record(decision_id + PENDING_RECORD_SUFFIX)
+                if isinstance(pending, Mapping) and isinstance(pending.get("decision_out"), Mapping):
+                    journey = self._decision_journey(store, binding, pending)
+                    self._emit_decision_state(store, decision_id, journey)
+                    self._emit_decision_state(store, decision_id, journey, settled)
+        return 0
+
     def settle_pending_intraday(self, binding: Any, now_iso: str) -> int:
         """Advance parked intraday decisions; enqueue only those whose fill is real.
 
@@ -2722,6 +2767,8 @@ class PaperSignalProducer:
         if _is_trader_servant_paper_book_binding(binding):
             self._degraded_by_binding.pop(binding_id, None)
             return 0
+        if b_dict.get("status") == "retired":
+            return self.supersede_retired_pending(b_dict, now_iso)
         store = self._store_for(binding)
         getter = getattr(store, "get_decision_record", None)
         if not callable(getter) or not callable(getattr(store, "put_decision_record", None)):
@@ -2828,6 +2875,8 @@ class PaperSignalProducer:
         self._degraded_by_binding.pop(binding_id, None)
         if _is_trader_servant_paper_book_binding(binding):
             return 0
+        if b_dict.get("status") == "retired":
+            return self.supersede_retired_pending(b_dict, now_iso)
         try:
             released = self.settle_pending_intraday(binding, now_iso)
         except Exception as exc:  # noqa: BLE001 - a settlement-index fault must not block daily production
@@ -3150,8 +3199,14 @@ def fetch_eligible_paper_bindings(
     *,
     auth: RuntimeManagerAuthConfig | None = None,
     raise_on_error: bool = False,
+    now_iso: str | None = None,
+    require_retired_complete: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch active paper bindings from runtime-manager desired state."""
+    """Fetch active paper bindings plus recent retired ones for pending expiry only.
+
+    Production isolates retired read failures. Read-only acceptance may require
+    complete retirement discovery so a partial read cannot become a false pass.
+    """
     import urllib.parse
     import urllib.request
     import json
@@ -3174,8 +3229,26 @@ def fetch_eligible_paper_bindings(
             hdrs.update(resolved_auth.headers())
         return hdrs
 
-    url = f"{runtime_manager_url.rstrip('/')}/api/runtime-fleet/desired-state?stage=paper"
+    def _hydrate(binding: Mapping[str, Any]) -> dict[str, Any]:
+        binding_id = str(binding.get("binding_id") or "").strip()
+        if not binding_id:
+            raise ValueError("desired-state binding_id is required")
+        detail_url = (
+            f"{runtime_manager_url.rstrip('/')}/api/runtime-bindings/"
+            f"{urllib.parse.quote(binding_id, safe='')}"
+        )
+        detail_req = urllib.request.Request(detail_url, headers=_request_headers(), method="GET")
+        with urllib.request.urlopen(detail_req, timeout=10) as detail_resp:
+            detail = json.loads(detail_resp.read().decode("utf-8"))
+        if detail.get("binding_id") != binding_id or detail.get("status") != binding["status"]:
+            raise ValueError(
+                f"authoritative RuntimeBinding {binding_id!r} changed identity or status"
+            )
+        return detail
+
+    url = f"{runtime_manager_url.rstrip('/')}/api/runtime-fleet/desired-state?stage=paper&include_excluded=true"
     try:
+        now = parse_ts(now_iso, field="now") if now_iso else datetime.now(timezone.utc)
         req = urllib.request.Request(url, headers=_request_headers(), method="GET")
         with urllib.request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
@@ -3184,33 +3257,39 @@ def fetch_eligible_paper_bindings(
             for binding in payload.get("bindings", [])
             if binding.get("status") == "active"
         ]
-        hydrated: list[dict[str, Any]] = []
-        for binding in bindings:
-            binding_id = str(binding.get("binding_id") or "").strip()
-            if not binding_id:
-                raise ValueError("desired-state binding_id is required")
-            detail_url = (
-                f"{runtime_manager_url.rstrip('/')}/api/runtime-bindings/"
-                f"{urllib.parse.quote(binding_id, safe='')}"
-            )
-            detail_req = urllib.request.Request(
-                detail_url,
-                headers=_request_headers(),
-                method="GET",
-            )
-            with urllib.request.urlopen(detail_req, timeout=10) as detail_resp:
-                detail = json.loads(detail_resp.read().decode("utf-8"))
-            if detail.get("binding_id") != binding_id or detail.get("status") != "active":
-                raise ValueError(
-                    f"authoritative RuntimeBinding {binding_id!r} is not active"
-                )
-            hydrated.append(detail)
-        return hydrated
+        # Preserve the active snapshot's existing all-or-nothing admission.
+        hydrated = [_hydrate(binding) for binding in bindings]
     except Exception as e:
-        log.warning("Failed to fetch active bindings from runtime-manager: %s", e)
+        log.warning("Failed to fetch paper bindings from runtime-manager: %s", e)
         if raise_on_error:
             raise
         return []
+
+    # Retirement is independent of active production. A stale or unreadable
+    # retired record must never discard the successfully admitted active set.
+    for binding in payload.get("excluded", []):
+        try:
+            if _is_trader_servant_paper_book_binding(binding) or not _recently_retired_paper_binding(binding, now):
+                continue
+            # The summary must expose retired_at before any detail request;
+            # missing/invalid timestamps are skipped, never probed unboundedly.
+            detail = _hydrate(binding)
+            if _is_trader_servant_paper_book_binding(detail) or not _recently_retired_paper_binding(detail, now):
+                continue
+            # Use explicit forward lineage from this desired-state snapshot.
+            # Never infer by pool id or read a successor's records.
+            detail["replacement_binding_id"] = next((
+                successor["binding_id"]
+                for successor in [*payload.get("bindings", []), *payload.get("excluded", [])]
+                if (successor.get("metadata") or {}).get("replacement_kind") == "forward"
+                and (successor.get("metadata") or {}).get("replacement_parent_binding_id") == detail["binding_id"]
+            ), None)
+            hydrated.append(detail)
+        except Exception as exc:
+            log.warning("Skipping retired paper binding %s: %s", binding.get("binding_id"), exc)
+            if require_retired_complete:
+                raise ValueError("retired paper binding discovery incomplete") from exc
+    return hydrated
 
 
 def parse_bindings_env(raw: str) -> list[BindingRef]:
@@ -3424,7 +3503,7 @@ def main() -> int:  # pragma: no cover
                     raise_on_error=True,
                 )
                 log.info(
-                    "Discovered %d active paper bindings from runtime-manager",
+                    "Discovered %d paper bindings for production or retired pending expiry",
                     len(bindings),
                 )
             else:
@@ -3440,7 +3519,9 @@ def main() -> int:  # pragma: no cover
             counts = producer.tick(bindings, now_iso) if bindings else {}
             if agora_intents is not None:
                 try:
-                    health["agora_paper_intents"] = agora_intents.consume(bindings, now_iso)
+                    health["agora_paper_intents"] = agora_intents.consume(
+                        [b for b in bindings if _binding_dict_from_obj(b).get("status") != "retired"], now_iso,
+                    )
                 except Exception as exc:  # noqa: BLE001 - never stop strategy production
                     log.warning("agora paper intent consumer failed: %s", exc)
                     health["agora_paper_intents"] = {"errors": 1}
@@ -3461,7 +3542,9 @@ def main() -> int:  # pragma: no cover
                     health["status"] = "ok"
                     health["last_success_at"] = now_iso
                     health["last_failure_reason"] = None
-            health["active_binding_count"] = len(bindings)
+            health["active_binding_count"] = sum(
+                _binding_dict_from_obj(b).get("status") != "retired" for b in bindings
+            )
             health["enqueued_signal_count"] = sum(counts.values())
             health["degraded_binding_count"] = len(degraded_bindings)
             health["degraded_bindings"] = degraded_bindings
