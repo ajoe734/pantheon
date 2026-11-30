@@ -13,8 +13,22 @@
     "cause": "The deployment recovery regression encoded the former skip-tick-on-empty behavior and expected an undiscovered binding failure to remain cached. The reviewed task intentionally ticks empty discovery to clear stale diagnostics.",
     "environment": "Checkout-scoped .venv-pantheon provisioned through scripts/dev/provision_python_distribution.py using supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd import checks passed.",
     "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46505281268/job/142154404038",
+    "final_verification": [
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+        "exit_code": 0,
+        "output_sha256": "3afcde0fc6267dff8af33cd3b14ae6450fb0cf2cf0d2810c0250ceffa0dd35e3",
+        "result": "176 passed, 3 warnings, 15 subtests passed in 17.55s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py -k paper_signal_producer",
+        "exit_code": 0,
+        "output_sha256": "243ca1c29e1ccfd8f621c8ebfe678f783381cc7a25d012c953a428fd4d888058",
+        "result": "3 passed, 292 deselected in 7.76s"
+      }
+    ],
     "handoff_admission": "Handoff at 6ab1ba79b rejected scripts/test_deploy_nonprod_vm.py outside the declared artifact contract. scripts/ai_status.py command_artifact_contract permits only Human/Ops in todo/blocked; contract revision and reopen required before a new exact-head handoff.",
-    "inventory_shape_regression": "Two-tick runner with real discovery: active artifact failure first; then valid empty, missing/null/object bindings, non-object payload, desired-state I/O failure or active-detail I/O failure. Only valid empty recovers; malformed and failed reads preserve degraded diagnostics and skip the producer tick. Focused runner controls passed; full focused suites pending.",
+    "inventory_shape_regression": "Two-tick runner with real discovery: active artifact failure first; then valid empty, missing/null/object bindings, non-object payload, desired-state I/O failure or active-detail I/O failure. Only valid empty recovers; malformed and failed reads preserve degraded diagnostics and skip the producer tick. Focused runner controls passed; final producer/settlement and producer deployment-health suites passed.",
     "reproduction": "Focused original deployment recovery test: 1 failed at the old status=degraded assertion (actual ok), exit 1, 2.69s.",
     "scope": "Existing producer deployment regression, desired-state inventory shape admission and runner regressions, plus task evidence. Deployment workflow, healthcheck implementation and paper-only controls unchanged.",
     "source_binding": "Follow-up canonical review instruction requires distinguishing authoritative empty discovery from malformed/failed inventory. Missing/non-array bindings now raises through the existing tick-failure path; explicit bindings=[] still recovers. Runtime budget unchanged.",
@@ -306,10 +320,10 @@
   "verification": {
     "environment": "System python3 lacks pytest (exit 1); use supervisor-provided PANTHEON_DEPENDENCY_PYTHON.",
     "final_suite": {
-      "command": "timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+      "command": "timeout 240 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
       "exit_code": 0,
-      "output_sha256": "744f29eadb982d04ed2978755bcec44a18860b1fd876d81302c1adcaae881c61",
-      "result": "175 passed, 3 warnings, 15 subtests passed in 17.39s",
+      "output_sha256": "3afcde0fc6267dff8af33cd3b14ae6450fb0cf2cf0d2810c0250ceffa0dd35e3",
+      "result": "176 passed, 3 warnings, 15 subtests passed in 17.55s",
       "warnings": "Existing Starlette/httpx and jsonschema.RefResolver deprecation warnings."
     },
     "first_suite": {
