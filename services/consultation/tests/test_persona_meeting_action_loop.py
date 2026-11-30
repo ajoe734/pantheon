@@ -158,15 +158,34 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
     assert corrected["action_state"] == "submitted"
     assert corrected["evidence_refs"][0]["artifact_id"] != first_ref["artifact_id"]
     assert corrected["lifecycle_history"][-1]["accountable_owner"] == pid
-    import runpy
-    from pathlib import Path
-    verify = runpy.run_path(str(Path(__file__).parents[3] / "docs/deployment/evidence/"
-        "PERSONA-MEETING-ACTION-RETURN-FEEDBACK-20261130/probe.py"))["verify"]
-    assert verify(corrected, packet)["status"] == "passed"
-    stale_packet = copy.deepcopy(packet)
+    import importlib
+    from acceptance import meeting_action_followthrough as maf
+    project_packet = importlib.import_module("services.control-plane.bff.agora.committee.owner").project_packet
+    # Exactly the normal BFF projection: no raw cases or protected fact fields.
+    public_packet = copy.deepcopy(packet)
+    public_packet["case_file_view"] = project_packet(packet)
+    public_packet["persona_cycle"].pop("case_files")
+
+    def verify(p):
+        def fetch_owner(path):
+            if path == maf.PACKET_PATH.format(packet["packet_id"]):
+                return p
+            return advance(world[1].get(path.replace("/api/v1/research/", "/api/research/", 1), headers=headers()))
+
+        scope = (TENANT, "MT-1", "pool:" + pid)
+        fails, unavailable = [], []
+        _, _, packets, receipts = maf._cycles(fetch_owner, [packet["packet_id"]], [corrected],
+                                              scope, fails, unavailable)
+        result = maf.check_return_feedback(packets, receipts, [corrected], scope, fails, unavailable)
+        return result, fails, unavailable
+
+    result, fails, unavailable = verify(public_packet)
+    assert not fails and not unavailable, (fails, unavailable)
+    assert result[0]["status"] == "resubmitted"
+    assert result[0]["returns"][0]["resubmitted_packets"] == [packet["packet_id"]]
+    stale_packet = copy.deepcopy(public_packet)
     stale_packet["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["review_decision"]["reason"] = "stale"
-    with pytest.raises(AssertionError):
-        verify(corrected, stale_packet)
+    assert any(f.startswith("return_feedback_unbound:") for f in verify(stale_packet)[1])
     before = list(calls)
     assert controller.consume_run(persona, "job-1", run(1)) == packet
     assert calls == before and gateway["turns"] == 1

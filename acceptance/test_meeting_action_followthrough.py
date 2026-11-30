@@ -484,3 +484,125 @@ def test_unreadable_frozen_inputs_identify_owners_without_fabricating_violations
     m2["action_read"]["pages"]["outstanding"]["has_more"] = True
     r = run(d, M2)
     assert not r["failed"] and any(s.endswith(":scan_incomplete") for s in r["unavailable"])
+
+
+def returned_chain():
+    """Real public field contracts; synthetic events explicitly remain component proof."""
+    d = component_chain()
+    t, p = d[TP], d[PP]["data"]
+    prior = copy.deepcopy(t["evidence_refs"])
+    correction = note(t, "note-corrected", "persona-pool-cycle")
+    review = {"decision": "return", "reason": "Add the exact baseline drawdown",
+              "review_source": "mtg-return", "reviewed_by": "consultation-svc",
+              "submission_revision": 3, "reviewed_at": "2026-11-26T09:04:00Z"}
+    t["lifecycle_history"][-1] = {"action": "return", "transitioned_by": "consultation-svc", "revision": 4,
+        "review_decision": review, "evidence_refs": prior, "transitioned_at": review["reviewed_at"]}
+    t["lifecycle_history"].append({"action": "submit", "transitioned_by": "persona-pool-cycle",
+        "accountable_owner": t["owner"], "revision": 5, "evidence_refs": [correction],
+        "idempotency_key": "component-correction", "transitioned_at": "2026-11-26T09:06:00Z"})
+    accepted = copy.deepcopy(t["review_decision"])
+    accepted["submission_revision"] = 5
+    t["lifecycle_history"].append({"action": "accept", "transitioned_by": "consultation-svc", "revision": 6,
+        "review_decision": accepted, "evidence_refs": [correction], "transitioned_at": accepted["reviewed_at"]})
+    t.update(revision=6, evidence_refs=[correction], review_decision=accepted)
+    p["created_at"] = "2026-11-26T09:05:00Z"
+    fact = next(i for i in p["case_file_view"]["case_files"][0]["groups"]["facts"]["items"]
+                if i["item_id"] == "facts:meeting_action_ticket:" + TID)
+    fact.update(source_owner="research-svc", excerpt="[returned; prior work requires correction] Component task")
+    row = p["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]
+    row.update(action_id=TID, revision=4, state="returned", accepted=False,
+        accountable_persona_id=t["owner"], assignee=t["owner"], assignee_kind="persona", review_decision=review,
+        evidence_refs=[], prior_submission={"status": "returned_prior_work", "revision": 3, "evidence_refs": prior})
+    plan = p["persona_cycle"]["meeting_action_attempts"][0]
+    plan["command"].update(expected_revision=4, idempotency_key="component-correction")
+    plan["result"].update(revision=5, evidence_refs=[correction])
+    m2 = d[maf.MEETING_PATH.format(M2)]["data"]
+    m2["prior_actions"][0].update(revision=5, evidence_refs=[correction])
+    later = d[RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0]
+    later.update(revision=6, review_decision=accepted, evidence_refs=[correction])
+    return d
+
+
+def test_return_is_conditional_and_does_not_require_a_rejection_on_accept_first():
+    r = run(component_chain(), M2)
+    assert r["passed"] and r["return_feedback"] == [{"ticket_id": TID, "status": "not_applicable", "returns": []}]
+    r = run(returned_chain(), M2)
+    assert r["passed"], r
+    assert r["return_feedback"] == [{"ticket_id": TID, "status": "resubmitted", "returns": [
+        {"returned_revision": 4, "status": "resubmitted", "seen_packets": [PID], "resubmitted_packets": [PID]}]}]
+    # Reports are receipts only, not correction text, private notes or prompts.
+    assert "Add the exact baseline" not in json.dumps(r)
+    assert "Measured component result" not in json.dumps(r)
+
+
+def test_real_return_without_correction_packet_is_pending_then_seen_without_receipt():
+    d = returned_chain()
+    d[PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"] = []
+    r = run(d, M2)
+    assert r["pending"] and r["return_feedback"][0]["status"] == "pending", r
+    d = returned_chain()
+    d[PP]["data"]["persona_cycle"]["meeting_action_attempts"] = []
+    d[PP]["data"]["persona_cycle"]["decisions"][0]["status"] = "rejected"
+    r = run(d, M2)
+    assert r["pending"] and r["return_feedback"][0]["status"] == "seen", r
+
+
+@pytest.mark.parametrize("change,expected", [
+    (lambda row: row["review_decision"].update(reason="substituted"), "return_feedback_unbound"),
+    (lambda row: row["review_decision"].update(reviewed_by="other"), "return_feedback_unbound"),
+    (lambda row: row["review_decision"].update(review_source="other"), "return_feedback_unbound"),
+    (lambda row: row["review_decision"].update(submission_revision=2), "return_feedback_unbound"),
+    (lambda row: row["prior_submission"].update(revision=1), "return_feedback_unbound"),
+    (lambda row: row["prior_submission"]["evidence_refs"][0].update(checksum="changed"), "return_feedback_unbound"),
+    (lambda row: row.update(evidence_refs=copy.deepcopy(row["prior_submission"]["evidence_refs"])), "return_feedback_unbound"),
+    (lambda row: row.update(accepted=True), "return_feedback_unbound"),
+    (lambda row: row.update(accountable_persona_id="foreign"), "return_scope_mismatch"),
+    (lambda row: row.update(assignee="foreign"), "return_scope_mismatch"),
+    (lambda row: row.update(acceptance_criterion="different"), "return_scope_mismatch"),
+])
+def test_return_observe_must_match_owner_correction_and_prior_work(change, expected):
+    d = returned_chain()
+    # Break shared component references so the Research event remains authoritative.
+    d[PP] = copy.deepcopy(d[PP])
+    change(d[PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0])
+    r = run(d, M2)
+    assert not r["passed"] and any(s.startswith(expected) for s in r["failed"]), r
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p["persona_cycle"]["decisions"][0].update(case_file_digest="wrong"),
+    lambda p: p["persona_cycle"]["decisions"][0].update(case_file_id="another"),
+    lambda p: p["case_file_view"]["case_files"][0]["groups"]["facts"].update(items=[]),
+    lambda p: p["case_file_view"]["case_files"][0]["groups"]["facts"]["items"][2].update(source_id="another"),
+])
+def test_return_must_resolve_anchor_in_the_specific_public_case_cited(change):
+    d = returned_chain()
+    change(d[PP]["data"])
+    r = run(d, M2)
+    assert not r["passed"] and any(s.startswith("Persona:case_file_view.return_") for s in r["unavailable"]), r
+
+
+@pytest.mark.parametrize("change,expected", [
+    (lambda d: d[TP]["lifecycle_history"][4]["review_decision"].update(reviewed_by=d[TP]["owner"]), "return_review_unbound"),
+    (lambda d: d[TP]["lifecycle_history"][4]["review_decision"].update(submission_revision=2), "return_review_unbound"),
+    (lambda d: d[PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]["result"].update(revision=3), "return_corrected_receipt_unbound"),
+    (lambda d: d[TP]["lifecycle_history"][5].update(accountable_owner="foreign"), "return_corrected_receipt_unbound"),
+    (lambda d: d[PP]["data"].update(created_at="2026-11-26T09:03:00Z"), "return_packet_before_review"),
+])
+def test_return_review_and_corrected_receipt_falsifications(change, expected):
+    d = returned_chain()
+    change(d)
+    r = run(d, M2)
+    assert not r["passed"] and any(s.startswith(expected) for s in r["failed"]), r
+
+
+def test_legacy_return_or_withheld_prior_evidence_is_unavailable_never_invented():
+    d = returned_chain()
+    d[TP]["lifecycle_history"][4]["review_decision"] = None
+    r = run(d, M2)
+    assert not r["passed"] and f"Research:lifecycle_history.return.review_decision:{TID}" in r["unavailable"]
+    d = returned_chain()
+    row = d[PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]
+    row.update(return_feedback_unavailable="evidence_not_visible", prior_submission={"status": "returned_prior_work"})
+    r = run(d, M2)
+    assert not r["passed"] and f"Persona:observe_bundle.return_feedback:{TID}:{PID}" in r["unavailable"]

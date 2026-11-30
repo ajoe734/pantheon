@@ -461,6 +461,152 @@ def _result_use(packets, submission_packets, tickets, scope, m2, fails, unavaila
     return outcomes
 
 
+def check_return_feedback(packets, submission_packets, tickets, scope, fails, unavailable):
+    """Conditionally join each real return to Observe, its cited public case and receipt.
+
+    Public cases intentionally omit subject_fields. Validate correction contents
+    against recorded Observe and only claim the public anchor/case citation here;
+    actual broker prompt contents are covered by the normal-cycle PG test.
+    No return is required for tickets accepted on their first submission.
+    """
+    outcomes = []
+    for t in tickets:
+        if t["meeting_action"].get("assignee_kind") != "persona":
+            continue
+        aid, owner = t["ticket_id"], t.get("owner")
+        events = _rows(t.get("lifecycle_history"))
+        returns = [e for e in events if e.get("action") == "return"]
+        if t.get("action_state") == "returned" and not returns:
+            unavailable.append(f"Research:lifecycle_history.return:{aid}")
+        if not returns:
+            outcomes.append({"ticket_id": aid, "status": "pending" if t.get("action_state") == "returned"
+                             else "not_applicable", "returns": []})
+            continue
+        outcome = {"ticket_id": aid, "status": "pending", "returns": []}
+        for returned in returns:
+            rev, review = returned.get("revision"), returned.get("review_decision") or {}
+            item = {"returned_revision": rev, "status": "pending", "seen_packets": [], "resubmitted_packets": []}
+            outcome["returns"].append(item)
+            prior = next((e for e in events if e.get("action") == "submit"
+                          and e.get("revision") == review.get("submission_revision")), {})
+            if not review:
+                unavailable.append(f"Research:lifecycle_history.return.review_decision:{aid}")
+                continue
+            if (type(rev) is not int or type(review.get("submission_revision")) is not int
+                    or review["submission_revision"] != rev - 1 or not prior
+                    or review.get("decision") != "return"
+                    or any(not isinstance(review.get(k), str) or not review[k].strip() or len(review[k]) > cap
+                           for k, cap in (("reason", 2000), ("review_source", 256),
+                                          ("reviewed_by", 256), ("reviewed_at", 256)))
+                    or review.get("reviewed_by") != returned.get("transitioned_by")
+                    or review.get("reviewed_by") in {owner, prior.get("transitioned_by")}
+                    or prior.get("accountable_owner") != owner
+                    or not _refs(prior.get("evidence_refs"))
+                    or _refs(returned.get("evidence_refs")) != _refs(prior.get("evidence_refs"))):
+                fails.append(f"return_review_unbound:{aid}:{rev}")
+                continue
+            # Research detail resolves only current notes, not historical bodies.
+            # Bind prior work through owner-recorded refs/checksums without adding
+            # a privileged historical read. The PG test checks the broker content.
+            refs = prior.get("evidence_refs")
+            if (not isinstance(refs, list) or not 1 <= len(refs) <= 8 or len(_rows(refs)) != len(refs)
+                    or any(r.get("kind") not in {"research_note", "research_artifact"}
+                           or not r.get("artifact_id") or not r.get("checksum")
+                           or r.get("tenant_id") != scope[0] for r in _rows(refs))):
+                fails.append(f"return_prior_evidence_unbound:{aid}:{rev}")
+                continue
+            for pid, p in packets.items():
+                cycle = p.get("persona_cycle") or {}
+                obs = cycle.get("observe_bundle") or {}
+                rows = [r for r in _rows((obs.get("meeting_actions") or {}).get("runnable"))
+                        if r.get("ticket_id") == aid and r.get("state") == "returned"
+                        and r.get("revision") == rev]
+                if not rows:
+                    continue
+                if len(rows) != 1:
+                    fails.append(f"return_duplicate_records:{aid}:{pid}")
+                    continue
+                row = rows[0]
+                previous = row.get("prior_submission") or {}
+                if (p.get("packet_id") != pid or p.get("tenant_id") != scope[0]
+                        or obs.get("tenant_id") != scope[0] or obs.get("persona_id") != owner
+                        or p.get("persona_ids") != [owner]
+                        or row.get("action_id") != aid or row.get("owner") != owner
+                        or row.get("accountable_persona_id") != owner
+                        or row.get("assignee") != owner or row.get("assignee_kind") != "persona"
+                        or row.get("meeting_id") != t["meeting_action"].get("meeting_id")
+                        or (row.get("meeting_type"), row.get("subject_ref")) != scope[1:]
+                        or any(row.get(k) != t["meeting_action"].get(k)
+                               for k in ("deliverable", "acceptance_criterion"))):
+                    fails.append(f"return_scope_mismatch:{aid}:{pid}")
+                    continue
+                if (row.get("review_decision") != review or row.get("accepted") is not False
+                        or previous.get("status") != "returned_prior_work"
+                        or previous.get("revision") != review["submission_revision"]
+                        or _refs(previous.get("evidence_refs")) != _refs(prior.get("evidence_refs"))
+                        or _refs(row.get("evidence_refs")) & _refs(previous.get("evidence_refs"))):
+                    if row.get("return_feedback_unavailable") or row.get("source_unavailable"):
+                        unavailable.append(f"Persona:observe_bundle.return_feedback:{aid}:{pid}")
+                    else:
+                        fails.append(f"return_feedback_unbound:{aid}:{pid}")
+                    continue
+                returned_at, started_at = _time(returned.get("transitioned_at")), _time(p.get("created_at"))
+                if not returned_at or not started_at:
+                    unavailable.append(f"Research/Persona:return_event_order:{aid}:{pid}")
+                    continue
+                if started_at < returned_at:
+                    fails.append(f"return_packet_before_review:{aid}:{pid}")
+                    continue
+                anchor = "facts:meeting_action_ticket:" + aid
+                cases = _rows((p.get("case_file_view") or {}).get("case_files"))
+                cited = False
+                for decision in _rows(cycle.get("decisions")):
+                    if decision.get("kind") != "meeting_action" or anchor not in (decision.get("cited_case_file_item_ids") or []):
+                        continue
+                    case = next((c for c in cases if c.get("case_file_id") == decision.get("case_file_id")
+                                 and c.get("digest") and c["digest"] == decision.get("case_file_digest")
+                                 and c.get("persona_id") == owner), {})
+                    items = {i.get("item_id"): i for g in (case.get("groups") or {}).values()
+                             for i in _rows(g.get("items")) if i.get("excerpt")}
+                    fact = items.get(anchor) or {}
+                    if (fact.get("kind") != "meeting_action_ticket" or fact.get("source_id") != aid
+                            or fact.get("source_owner") != "research-svc"
+                            or any(cid not in items for cid in decision.get("cited_case_file_item_ids") or [])):
+                        unavailable.append(f"Persona:case_file_view.return_decision_anchor:{aid}:{pid}")
+                        continue
+                    cited = True
+                if not cited:
+                    if not cases:
+                        unavailable.append(f"Persona:case_file_view.return_decision_case:{aid}:{pid}")
+                    continue
+                item["seen_packets"].append(pid)
+                item["status"] = "seen"
+                for plan in _rows(cycle.get("meeting_action_attempts")):
+                    command, result = plan.get("command") or {}, plan.get("result") or {}
+                    if plan.get("ticket_id") != aid or result.get("status") != "submitted":
+                        continue
+                    corrected = next((e for e in events if e.get("action") == "submit"
+                                      and e.get("idempotency_key") == command.get("idempotency_key")), {})
+                    if (pid not in submission_packets.get(aid, set())
+                            or command.get("expected_revision") != rev
+                            or corrected.get("revision") != rev + 1 or result.get("revision") != rev + 1
+                            or corrected.get("accountable_owner") != owner
+                            or not _refs(corrected.get("evidence_refs"))
+                            or _refs(corrected.get("evidence_refs")) == _refs(prior.get("evidence_refs"))):
+                        fails.append(f"return_corrected_receipt_unbound:{aid}:{pid}")
+                        continue
+                    item["resubmitted_packets"].append(pid)
+                if item["resubmitted_packets"]:
+                    item["status"] = "resubmitted"
+            # Multiple packets can be supplied in either order.
+            if item["resubmitted_packets"]:
+                item["status"] = "resubmitted"
+        statuses = {item["status"] for item in outcome["returns"]}
+        outcome["status"] = "pending" if "pending" in statuses else "seen" if "seen" in statuses else "resubmitted"
+        outcomes.append(outcome)
+    return outcomes
+
+
 def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_scope: tuple | None = None,
                 packet_ids: list[str] | None = None) -> dict:
     report = {"passed": False, "pending": False, "failed": [], "unavailable": [],
@@ -537,6 +683,11 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
         return finish()
     report["cycles"], submitted, packets, submission_packets = _cycles(
         fetch, packet_ids, tickets, expected_scope, fails, unavailable)
+    report["return_feedback"] = check_return_feedback(
+        packets, submission_packets, tickets, expected_scope, fails, unavailable)
+    for outcome in report["return_feedback"]:
+        if outcome["status"] in {"pending", "seen"}:
+            pending.append(f"persona_return_correction:{outcome['ticket_id']}:{outcome['status']}")
     persona = [t for t in tickets if t["meeting_action"].get("assignee_kind") == "persona"]
     if not persona:
         pending.append("persona_assignment_and_cycle_submission")
