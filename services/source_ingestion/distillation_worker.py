@@ -3072,12 +3072,11 @@ class DistillationJobQueue:
         now: str | datetime | float | None, ledger: ExtractionLedger | None,
         exclude_job_ids: Sequence[str] | set[str] | frozenset[str], answer_shape: bool,
     ) -> list[str]:
-        """Re-open once per fix records whose newest version was closed by that defect.
+        """Re-open newest closed versions once per named retry or fixed-defect code.
 
-        Only ``skipped`` rows not retried for this fix that are still the
-        newest outbox version of their source and whose ``skip_reason`` matches
-        ``FIXED_DEFECT_REATTEMPT_OUTCOMES`` are eligible. Irrelevant,
-        admission-denied (redaction) and genuine model-abstained records never match.
+        Only unpruned ``skipped`` rows matching the selected retry class qualify.
+        Answer-shape variability is separate from FIXED_DEFECT_REATTEMPT_OUTCOMES.
+        Irrelevant, admission-denied and genuine abstained records never match.
         Stamped with ``defect_reattempted = 1`` so ``claim_due`` orders them
         after fresh records. The structured ``priority_reason`` carrier retains
         every fix code and selection time across priority writes, reset and deferral.
@@ -3987,7 +3986,7 @@ class DistillationWorker:
 
         # Phase 2: after all due fresh records have run, redrive newest-version
         # extraction-unavailable dead letters and re-attempt newest-version
-        # fixed-defect records once, within the daily call cap, per-record
+        # fixed-defect/answer-shape records once, within the daily call cap, per-record
         # attempt limits (3/day, 6/total) and the tick extraction time budget.
         while (
             self._hypothesis_extractor is not None
