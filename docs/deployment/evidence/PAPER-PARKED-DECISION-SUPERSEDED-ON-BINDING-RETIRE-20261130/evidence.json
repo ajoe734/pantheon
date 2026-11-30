@@ -1,6 +1,6 @@
 {
   "task_id": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130",
-  "status": "source_ready_for_fresh_exact_head_review",
+  "status": "blocked_pending_human_ops_test_artifact_contract_additions",
   "owner": "Codex2",
   "reviewer": "Claude",
   "register": {
@@ -211,5 +211,69 @@
     "original_acceptance": "All eight original acceptance items, read-only hosted probe and downstream R2 dependency remain in force. No canonical dependency or downstream task was modified. R2 still requires qualifying retirement and normal replacement settlement proof after deploy.",
     "residual_findings": "Existing BFF journey reason/probe compatibility (RC6) and official target-open lateness (RC2 market-data) remain assigned as listed in residual_findings.",
     "runtime_budget": "Projection copies one existing nullable timestamp into each requested excluded summary. No new storage, API reads, job, emitter, key family or cleanup. Original cadence/size/growth/cap/retention budget remains unchanged."
+  },
+  "ci_return_20261130": {
+    "returned_head": "f565e1aae8b42f6ae4eb8f68b9bd45d6e33de12b",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8101",
+    "source_ready": false,
+    "failures": [
+      {
+        "check": "Service suites (misc)",
+        "job": "https://github.com/ajoe734/pantheon/actions/runs/46426541111/job/141896953033",
+        "test": "services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_producer_main_runs_the_consumer_in_its_cycle",
+        "cause": "Source-text test still demands the old single-line consume(bindings, now_iso). The task intentionally filters retired bindings before Agora consume, preserving AC1 no queue access. The existing executable test_runner_keeps_retired_bindings_out_of_agora_consumer_and_active_count proves active-only consumer behavior and passed again. Keep that behavior and relax only the legacy source-text call-shape assertion."
+      },
+      {
+        "check": "Test sweep (shard 11)",
+        "job": "https://github.com/ajoe734/pantheon/actions/runs/46426541111/job/141896953431",
+        "test": "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+        "cause": "The fixed repository probe inventory omits the new required executable paper-parked-decision-superseded probe. Add its discovered id and check its unconfigured exit-77/skipped result. Preserve discovery, execution, executable bit and acceptance behavior."
+      }
+    ],
+    "scope_hold": {
+      "required_actor": "Human/Ops",
+      "required_artifacts": [
+        "services/execution/lean_runtime/test_agora_paper_intent_consumer.py",
+        "scripts/test_dev_acceptance_stage.py"
+      ],
+      "authority": "AI_COLLABORATION_GUIDE.md artifact-contract rule; bound scripts/ai_status.py command_artifact_contract: only Human/Ops, task must be todo/blocked. Canonical show at this dispatch lists neither required test path. No impersonation or canonical JSON edits.",
+      "recovery": "Human/Ops adds both test paths to THIS existing task with governed artifact-contract add while blocked, then reopens it, preserving Codex2 / Claude and PR #8101. Owner applies the embedded proposed patch, refreshes current dev, runs both full affected test files plus focused regression, pushes and repeats exact-head handoff. Prior approval does not carry. No replacement task or tooling repair is needed."
+    },
+    "proposed_changes_not_applied": [
+      {
+        "path": "services/execution/lean_runtime/test_agora_paper_intent_consumer.py",
+        "unified_diff": "--- a/services/execution/lean_runtime/test_agora_paper_intent_consumer.py\n+++ b/services/execution/lean_runtime/test_agora_paper_intent_consumer.py\n@@ -467,7 +467,7 @@\n     source = (ROOT / \"services/execution/lean_runtime/paper_signal_producer.py\").read_text()\n     main_src = source[source.index(\"def main() -> int:\"):]\n     assert \"consumer_status_from_env(store_for)\" in main_src\n-    assert \"agora_intents.consume(bindings, now_iso)\" in main_src\n+    assert \"agora_intents.consume(\" in main_src\n     assert \"_require_paper_only_configuration()\" in main_src\n \n \n"
+      },
+      {
+        "path": "scripts/test_dev_acceptance_stage.py",
+        "unified_diff": "--- a/scripts/test_dev_acceptance_stage.py\n+++ b/scripts/test_dev_acceptance_stage.py\n@@ -158,6 +158,7 @@\n         \"probe:mgmt-evolution-pages-readable\",\n         \"probe:mgmt-registry-pages-readable\",\n         \"probe:mgmt-strategy-meeting-research-readable\",\n+        \"probe:paper-parked-decision-superseded\",\n         \"probe:paper-risk-journey\",\n         \"probe:paper-risk-policy-binding\",\n         \"probe:persona-member-book-admission\",\n@@ -168,7 +169,8 @@\n         \"probe:trade-journey-readable\",\n         \"probe:trading-pulse-operator\",\n     ]\n-    for probe_id in (\"probe:paper-risk-journey\", \"probe:paper-risk-policy-binding\",\n+    for probe_id in (\"probe:paper-parked-decision-superseded\",\n+                     \"probe:paper-risk-journey\", \"probe:paper-risk-policy-binding\",\n                      \"probe:persona-risk-profile-change\", \"probe:trade-journey-parked-expired\",\n                      \"probe:trade-journey-quantity-adjustment\"):\n         risk_probe = next(r for r in results if r[\"id\"] == probe_id)\n"
+      }
+    ],
+    "validation": [
+      {
+        "command": "timeout 60s .venv-pantheon/bin/python -m pytest services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_producer_main_runs_the_consumer_in_its_cycle scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release -q",
+        "exit_code": 1,
+        "result": "Both CI failures reproduced locally: 2 failed, 1 warning in 4.89s; expected reproduction, not a pass.",
+        "log_path": "/tmp/paper-retire-ci-return-repro.log",
+        "log_sha256": "7b52dee619e22ee302c197a6a60cc7bd2608387ffe480037eed1056bd63b3482"
+      },
+      {
+        "command": "timeout 45s .venv-pantheon/bin/python /tmp/paper-retire-ci-test-proposal.py",
+        "exit_code": 0,
+        "result": "Both proposed test bodies pass when compiled/executed in memory with original __file__ paths. Repository test files untouched. This validates the narrow proposal only; not the repaired PR or full test files.",
+        "log_path": "/tmp/paper-retire-ci-proposal-validation.log",
+        "log_sha256": "c263e104a45d315477e2c7cfa1e02f62770beb63d8b061ff527fad80872ba8d2"
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python -m pytest services/runtime-manager/test_fleet_desired_state.py scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+        "exit_code": 0,
+        "result": "210 passed, 3 warnings, 15 subtests passed in 32.32s. All terminal output and exit codes collected.",
+        "log_path": "/tmp/paper-retire-ci-return-focused.log",
+        "log_sha256": "e9c00be948d453875f2f20f63d260eef8b09af4874a089200f03729c35853842"
+      }
+    ],
+    "delivery_boundary": "Diagnosis/proposed patch evidence only. Neither test file changed. No runtime changes, new writers, jobs, emitters or retention changes. No merged/deployed/accepted/done claim; CI remains red until the admitted patch is committed and reviewed.",
+    "base_refresh_pending": "Fetched origin/dev 62fa999ff; no tested source changes in that advance. Refresh is required before fresh review handoff after scope admission; not performed solely for this blocked diagnostic evidence update.",
+    "residual_findings": "Existing RC6 BFF journey reason/probe compatibility and RC2 market-data lateness remain assigned in residual_findings above; no additional out-of-scope product defect found."
   }
 }
