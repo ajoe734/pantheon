@@ -546,6 +546,8 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                 if (action not in {"start", "request_input", "provide_input"}
                         or type(event.get("revision")) is not int or event["revision"] != max(active) + 1
                         or event.get("accountable_owner") != owner or not valid_actor
+                        or not _time(event.get("transitioned_at")) or not _time(previous_event.get("transitioned_at"))
+                        or _time(event["transitioned_at"]) < _time(previous_event["transitioned_at"])
                         or event.get("review_decision") != review
                         or _refs(event.get("evidence_refs")) != _refs(refs)
                         or event.get("from_action_state") != previous_state
@@ -602,7 +604,8 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     continue
                 human_refs = (snapshot.get("human_input") or {}).get("evidence_refs")
                 if human_refs and (row.get("human_input") is not True
-                        or not _refs(human_refs) <= _refs(row.get("evidence_refs"))):
+                        or not _refs(human_refs) <= _refs(row.get("evidence_refs"))
+                        or any(r.get("tenant_id", scope[0]) != scope[0] for r in _rows(row.get("evidence_refs")))):
                     fails.append(f"return_human_evidence_unbound:{aid}:{pid}")
                     continue
                 returned_at, started_at = _time(returned.get("transitioned_at")), _time(p.get("created_at"))
@@ -643,6 +646,32 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     if not cases:
                         unavailable.append(f"Persona:case_file_view.return_decision_case:{aid}:{pid}")
                     continue
+                request_bound = True
+                for plan in _rows(cycle.get("meeting_action_attempts")):
+                    command, result = plan.get("command") or {}, plan.get("result") or {}
+                    if (plan.get("ticket_id") != aid or command.get("action") != "request_input"
+                            or result.get("status") != "waiting_for_input"):
+                        continue
+                    event = active.get(row["revision"] + 1, {})
+                    request = event.get("input_request") or {}
+                    tool = cycle.get("tool_use") or {}
+                    if (event.get("action") != "request_input"
+                            or event.get("transitioned_by") != "persona-pool-cycle"
+                            or event.get("idempotency_key") != command.get("idempotency_key")
+                            or command.get("expected_revision") != row["revision"]
+                            or command.get("reason") != request.get("reason")
+                            or command.get("human_actor_id") != request.get("human_actor_id")
+                            or plan.get("tenant_id") != scope[0] or plan.get("persona_id") != owner
+                            or plan.get("packet_id") != pid or result.get("packet_id") != pid
+                            or result.get("ticket_id") != aid or result.get("delivered_by") != owner
+                            or result.get("revision") != event.get("revision")
+                            or not plan.get("run_id") or not plan.get("run_ref")
+                            or any(plan.get(k) != tool.get(k) or plan.get(k) != result.get(k)
+                                   for k in ("run_id", "run_ref"))):
+                        fails.append(f"return_request_receipt_unbound:{aid}:{pid}")
+                        request_bound = False
+                if not request_bound:
+                    continue
                 item["seen_packets"].append(pid)
                 item["status"] = "seen"
             # A request and the eventual corrected receipt may be in different
@@ -660,10 +689,23 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     submitted_at = _time(corrected.get("transitioned_at"))
                     assigned = [r for r in _rows(((cycle.get("observe_bundle") or {}).get("meeting_actions") or {}).get("runnable"))
                                 if r.get("ticket_id") == aid]
+                    if not assigned:
+                        continue  # no owner observation/receipt proof supplied yet
                     if (pid not in submission_packets.get(aid, set())
+                            or p.get("persona_ids") != [owner]
                             or len(assigned) != 1 or assigned[0].get("revision") != max(active)
                             or assigned[0].get("owner") != owner
+                            or assigned[0].get("action_id") != aid
+                            or assigned[0].get("accountable_persona_id") != owner
+                            or assigned[0].get("assignee") != owner or assigned[0].get("assignee_kind") != "persona"
+                            or assigned[0].get("accepted") is not False
+                            or any(assigned[0].get(k) != t["meeting_action"].get(k)
+                                   for k in ("meeting_id", "meeting_type", "subject_ref", "deliverable", "acceptance_criterion"))
                             or assigned[0].get("state") != active[max(active)].get("to_action_state", "returned")
+                            or _refs(assigned[0].get("evidence_refs")) & _refs(refs)
+                            or any(r.get("tenant_id", scope[0]) != scope[0] for r in _rows(assigned[0].get("evidence_refs")))
+                            or not _refs((active[max(active)].get("human_input") or {}).get("evidence_refs"))
+                                   <= _refs(assigned[0].get("evidence_refs"))
                             or command.get("expected_revision") != max(active)
                             or corrected.get("revision") != max(active) + 1
                             or result.get("revision") != corrected.get("revision")

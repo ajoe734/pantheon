@@ -223,6 +223,32 @@ def returned_ticket(research, persona_id, *, reason="Compare both alternatives a
     return row, note
 
 
+@pytest.mark.parametrize("revision", [3, 4, 20])
+def test_current_return_is_not_tied_to_the_resumed_revision(action_system, revision):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, _ = returned_ticket(research, persona["persona_id"])
+    review = copy.deepcopy(row["review_decision"])
+    row.update(action_state="in_progress", revision=revision)
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    current, = observed["runnable"]
+    assert current["review_decision"] == review
+    assert current["prior_submission"]["revision"] == 1
+    assert current["prior_submission"]["evidence_refs"][0]["artifact_id"] == "prior-note"
+    assert current["evidence_refs"] == [] and observed["unavailable"] == []
+
+
+@pytest.mark.parametrize("decision", ["accept", "unrelated", None])
+def test_unrelated_review_does_not_become_a_resumed_correction(action_system, decision):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, _ = returned_ticket(research, persona["persona_id"])
+    row.update(action_state="in_progress", revision=4)
+    row["review_decision"]["decision"] = decision
+    current, = controller.owners.observe_meeting_actions(persona, {})["runnable"]
+    assert "review_decision" not in current and "prior_submission" not in current
+
+
 @pytest.mark.parametrize("fault,expected", [
     ("self", "return_feedback_self_review"), ("stale", "return_feedback_stale"),
     ("stale_missing_source", "return_feedback_stale"),

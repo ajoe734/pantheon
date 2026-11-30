@@ -145,7 +145,8 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
         assert resumed["required_actor"] == pid and resumed["review_decision"] == returned["review_decision"]
         preceding_packets.append(requested_packet)
     cycle_number = 2 if resume == "human" else 1
-    propose(gateway, tid, analysis="Corrected comparison: the revision-matched baseline still requires observation.")
+    propose(gateway, tid, analysis="Corrected comparison: the revision-matched baseline still requires observation.",
+            evidence_refs=(resumed.get("human_input") or {}).get("evidence_refs", []))
     packet = controller.consume_run(persona, "job-1", run(cycle_number))
     cycle = packet["persona_cycle"]
     observed = cycle["observe_bundle"]["meeting_actions"]
@@ -231,6 +232,12 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
         split, split_fails, split_unavailable = verify(receipt_only)
         assert not split_fails and not split_unavailable, (split_fails, split_unavailable)
         assert split[0]["status"] == "resubmitted"
+        request_id = requested_packet["packet_id"]
+        public_preceding[request_id]["persona_cycle"]["meeting_action_attempts"][0]["command"]["human_actor_id"] = "other-human"
+        assert any(f.startswith("return_request_receipt_unbound:") for f in verify(receipt_only)[1])
+        public_preceding[request_id]["persona_cycle"]["meeting_action_attempts"][0]["command"]["human_actor_id"] = "human-1"
+        final_row["revision"] = returned["revision"]
+        assert any(f.startswith("return_corrected_receipt_unbound:") for f in verify(receipt_only)[1])
     stale_packet = copy.deepcopy(public_packet)
     stale_packet["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["review_decision"]["reason"] = "stale"
     assert any(f.startswith("return_feedback_unbound:") for f in verify(stale_packet)[1])

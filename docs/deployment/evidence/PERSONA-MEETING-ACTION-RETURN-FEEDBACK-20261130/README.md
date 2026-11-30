@@ -13,6 +13,15 @@ review time and submission revision into Observe and the ticket's existing
 `facts:meeting_action_ticket:<id>` decision anchor. The original action ID,
 owner and acceptance criterion remain attached to that same work order.
 
+The correction also survives Research's existing `return -> start` and
+`return -> request_input -> provide_input` routes. An `in_progress` row uses
+the still-current return's `submission_revision` and original submission refs,
+independently of the newer runnable revision. The scoped list does not expose
+history: Research's transition contract preserves these fields until a new
+submit or review. Submitted/accepted rows do not inherit the old correction;
+an unrelated review does not become a correction. Human-supplied evidence uses
+the existing approved-source reader and stays separate from returned prior work.
+
 Prior submission notes/artifacts go through the existing bounded evidence reader,
 including ticket/tenant binding, visibility and checksum checks. Their excerpts
 and references are labeled `prior_submission.status=returned_prior_work` in
@@ -90,6 +99,17 @@ returns keep the probe nonzero without inventing missing natural events.
 The existing independent acceptance, human response, next meeting and later
 reviewed-result use checks from #8080 remain required.
 
+The resumed-route revision joins the contiguous owner history from each return
+through legitimate start/request/provide-input transitions to the first corrected
+submission. Every transition keeps the original review and evidence, owner,
+state/revision sequence and timestamps; human input binds the requested actor
+and tenant-scoped evidence. A recorded Persona request receipt binds its actual
+command, case citation, run, human and owner event. The correction observation
+and final submission receipt may come from separate normal cycles, in either
+input order. The final receipt binds the actual resumed revision, rather than
+requiring an immediate return-revision-plus-one submission. Another return starts
+its own chain; gaps, stale packets and another owner's work cannot complete it.
+
 The exact reason/reviewer/source/submission revision binds Research history to
 Observe, with prior refs/checksums marked `returned_prior_work`, outside approved
 source support. Public case items omit `subject_fields` and evidence refs: the
@@ -112,7 +132,8 @@ this repair. No hosted acceptance is claimed here.
 No new cadence: three enrolled trading Personas, one existing ordinary daily
 cycle each per trading day. Scheduler, page/cursor limits and journal are
 unchanged. The existing three scoped list reads remain three; no list query,
-history scan or separate feedback read is added. Each returned runnable row can
+history scan or separate feedback read is added. Each returned or resumed
+`in_progress` row with a still-current return can
 resolve at most eight prior evidence references through the existing reader,
 with at most 800 UTF-8 bytes of excerpt each. Four runnable rows mean at most
 32 additional bounded evidence reads per Persona cycle (96/day across three
@@ -147,6 +168,27 @@ note/event. No writer is added; existing packet/note owners and cleanup are
 already registered in `docs/operations/storage-manifest.json` under the OODA
 packet and meeting-action follow-through entries. This task adds only bounded
 fields to those existing snapshots.
+
+The resumed route has these same caps and cadence, including when a Human
+supplies up to eight evidence refs via the existing input route. Its original
+submission adds at most eight prior reads per row (32/cycle, 96/day), replacing
+the direct-return context rather than accumulating reviews. Existing aggregate
+byte guards fail closed when combined original/human/prior content exceeds a
+cap. Neither intermediate history nor a feedback log is copied into Observe;
+the read-only acceptance probe uses already-fetched owner history and packets
+without additional requests or persistence. Growth and cleanup remain the
+packet and Research owner budgets above.
+
+## Resumed-route review handoff
+
+The latest validation appended to `validation.txt` supersedes the earlier
+direct-path-only final-source statements. PR #8084 and this task remain the
+single delivery. Reviewer Codex2 is the existing canonical assignment from the
+operator's resumed dispatch; the owner has not substituted a reviewer or issued
+approval. Source review and merge remain pending at handoff. Hosted verification
+remains with the original acceptance task; no hosted rejection was arranged.
+
+Residual findings outside scope: none newly identified in this revision.
 
 ## Handoff and residuals
 

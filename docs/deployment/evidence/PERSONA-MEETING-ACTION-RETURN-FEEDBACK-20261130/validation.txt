@@ -106,3 +106,29 @@ rerun with the same timeout 90s / provisioned interpreter:
     -q --disable-warnings
 Terminal output: 97 passed in 3.02s; exit 0, zero skips. Diff/trailer/base checks
 also pass. Full product-suite evidence remains the 308-pass run above.
+
+Resumed-route revision (owned_in_progress_dispatch, 2026-11-30):
+  timeout 90s python3 scripts/dev/provision_python_distribution.py --quiet
+Exit 0; supervisor-supplied dependency interpreter and checkout-scoped venv.
+
+Local PostgreSQL 16 available on loopback (container pantheon-hb-ret-20d807e5f6);
+each Research fixture creates a fresh UUID schema and drops it in teardown.
+No hosted routes or data were used. All batches below reached terminal exit.
+
+Intermediate focused batches, same timeout 120s and isolated local test DSN:
+- acceptance + real Consultation/Persona loop: 2 failed, 99 passed, exit 1.
+  Corrections: an absent observation stays pending; a human-supported submit
+  must cite the approved supplied evidence using the existing execution rule.
+- Same focused batch after correction: 101 passed, 49 warnings, 15.11s, exit 0.
+- With public transition-falsification and request-receipt binding regressions:
+  115 passed, 49 warnings, 15.80s, exit 0.
+
+Expanded bounded batch:
+  timeout 120s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+    .venv-pantheon/bin/python -m pytest \
+    acceptance/test_meeting_action_followthrough.py \
+    services/consultation/tests/test_persona_meeting_action_loop.py \
+    services/persona/test_meeting_action_execution.py -q -rs --disable-warnings
+Terminal output: 202 passed, 49 warnings in 85.71s (0:01:25); exit 0, zero skips.
+Subsequent tenant-ref guards and their public regression require the final full
+batch below; this intermediate run is not claimed as their verification.

@@ -626,3 +626,71 @@ def test_legacy_return_or_withheld_prior_evidence_is_unavailable_never_invented(
     row.update(return_feedback_unavailable="evidence_not_visible", prior_submission={"status": "returned_prior_work"})
     r = run(d, M2)
     assert not r["passed"] and f"Persona:observe_bundle.return_feedback:{TID}:{PID}" in r["unavailable"]
+
+
+def resumed_return_chain(human=True):
+    d = returned_chain()
+    t, p = d[TP], d[PP]["data"]
+    returned = t["lifecycle_history"][4]
+    review, refs = returned["review_decision"], returned["evidence_refs"]
+    intermediates = [{"action": "request_input" if human else "start", "revision": 5,
+        "from_action_state": "returned", "to_action_state": "waiting_for_input" if human else "in_progress",
+        "transitioned_by": "persona-pool-cycle", "accountable_owner": t["owner"],
+        "transitioned_at": "2026-11-26T09:05:00Z", "review_decision": copy.deepcopy(review),
+        "evidence_refs": copy.deepcopy(refs), "idempotency_key": "component-request",
+        "input_request": {"human_actor_id": "human-1", "reason": "Supply the baseline"}}]
+    if human:
+        human_ref = note(t, "note-signed-input", "human-1")
+        intermediates.append({**copy.deepcopy(intermediates[0]), "action": "provide_input", "revision": 6,
+            "from_action_state": "waiting_for_input", "to_action_state": "in_progress",
+            "transitioned_by": "human-1", "transitioned_at": "2026-11-26T09:05:15Z",
+            "idempotency_key": "component-provide",
+            "human_input": {"provided_by": "human-1", "evidence_refs": [human_ref]}})
+    added = len(intermediates)
+    t["lifecycle_history"][5:5] = intermediates
+    for event in t["lifecycle_history"][5 + added:]:
+        event["revision"] += added
+    t["revision"] += added
+    t["review_decision"]["submission_revision"] += added
+    p["created_at"] = "2026-11-26T09:05:30Z"
+    row = p["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]
+    row.update(state="in_progress", revision=4 + added, human_input=human,
+               evidence_refs=[copy.deepcopy(human_ref)] if human else [])
+    plan = p["persona_cycle"]["meeting_action_attempts"][0]
+    plan["command"]["expected_revision"] += added
+    plan["result"]["revision"] += added
+    d[maf.MEETING_PATH.format(M2)]["data"]["prior_actions"][0]["revision"] += added
+    later = d[RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0]
+    later["revision"] += added
+    # Return metadata was shared by the original synthetic helper. Reattach the
+    # original immutable review explicitly, independently of the later acceptance.
+    row["review_decision"] = copy.deepcopy(review)
+    return d
+
+
+@pytest.mark.parametrize("human", [False, True])
+def test_return_correction_survives_real_public_start_and_input_shapes(human):
+    r = run(resumed_return_chain(human), M2)
+    assert r["passed"] and r["return_feedback"][0]["status"] == "resubmitted", r
+
+
+@pytest.mark.parametrize("change,expected", [
+    (lambda d: d[TP]["lifecycle_history"][5].update(revision=9), "return_transition_unbound"),
+    (lambda d: d[TP]["lifecycle_history"][5].update(accountable_owner="other"), "return_transition_unbound"),
+    (lambda d: d[TP]["lifecycle_history"][5]["review_decision"].update(reason="unrelated"), "return_transition_unbound"),
+    (lambda d: d[TP]["lifecycle_history"][5].update(evidence_refs=[]), "return_transition_unbound"),
+    (lambda d: d[TP]["lifecycle_history"][6].update(transitioned_by="other-human"), "return_transition_unbound"),
+    (lambda d: d[TP]["lifecycle_history"][6].update(from_action_state="returned"), "return_transition_unbound"),
+    (lambda d: d[TP]["lifecycle_history"][6]["human_input"]["evidence_refs"][0].update(tenant_id="other"), "return_transition_unbound"),
+    (lambda d: d[PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0].update(evidence_refs=[]), "return_human_evidence_unbound"),
+    (lambda d: d[PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["evidence_refs"][0].update(tenant_id="foreign"), "return_human_evidence_unbound"),
+    (lambda d: d[PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["review_decision"].update(reason="stale"), "return_feedback_unbound"),
+    (lambda d: d[PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]["command"].update(expected_revision=4), "return_corrected_receipt_unbound"),
+    (lambda d: d[PP]["data"].update(created_at="2026-11-26T09:05:10Z"), "return_packet_before_review"),
+    (lambda d: d[PP]["data"].update(created_at="2026-11-26T09:06:30Z"), "return_packet_stale"),
+])
+def test_resumed_return_never_accepts_gaps_replay_stale_or_foreign_work(change, expected):
+    d = resumed_return_chain()
+    change(d)
+    r = run(d, M2)
+    assert not r["passed"] and any(s.startswith(expected) for s in r["failed"]), r
