@@ -13,24 +13,8 @@
     "Remove redundant global directory-wrapper retention and nested HTTP retention inside a retained pcr_* port source. Request single-flight and owning port snapshots remain; exact size accounting, caps, TTL, caller/tenant keys, failure semantics and fresh pulse telemetry reads remain.",
     "Add deterministic counts, cold concurrent CPU profiling, job inventory and a stdlib-only executable GET+/proc hosted acceptance probe. Existing tests and assertions are unchanged."
   ],
-  "unchanged_layers": [
-    "personas/service.py and all provisioning/coordinator functions",
-    "agora interaction worker service (not operator BFF)",
-    "capital authority, ranking semantics and evaluator writers",
-    "uvicorn worker count/process model",
-    "frontend and deployment workflows"
-  ],
-  "fixture": {
-    "reference": "test_cockpit_fanout_cpu.hosted_dataset / hosted_client, unchanged #8058 fixture after #8090",
-    "personas": 170,
-    "retired": 165,
-    "succeeded": 4,
-    "provisioning": 1,
-    "active_paper_runtimes": 3,
-    "telemetry_summaries": 3,
-    "retired_runtime_and_capital_bindings": 165,
-    "directory_json_bytes": 1260663
-  },
+  "unchanged_layers": ["personas/service.py and all provisioning/coordinator functions", "agora interaction worker service (not operator BFF)", "capital authority, ranking semantics and evaluator writers", "uvicorn worker count/process model", "frontend and deployment workflows"],
+  "fixture": {"reference": "test_cockpit_fanout_cpu.hosted_dataset / hosted_client, unchanged #8058 fixture after #8090", "personas": 170, "retired": 165, "succeeded": 4, "provisioning": 1, "active_paper_runtimes": 3, "telemetry_summaries": 3, "retired_runtime_and_capital_bindings": 165, "directory_json_bytes": 1260663},
   "profiling": {
     "method": "Call/return time.thread_time self CPU with child time subtracted; contextvar identifies concurrent route and propagates through portal/owner workers. Only selected services/JSON/copy frames attributed. Total process_time includes loopback fixture, routing, profiler and test overhead; neither it nor attributed self times is a hosted latency/CPU threshold.",
     "test_only_writer_isolation": "Global conftest recording_attach builds a writer-side snapshot_record, deep-freezes and thaws it for saved evaluator results; production GET only attaches a digest. New production_profile_client seeds saved results before measurement, restores original production attach, then clears all three reuse caches and owner counts. Existing behavioral tests and their saved-result fixture are untouched.",
@@ -42,56 +26,9 @@
           "wall_seconds_with_profiler": 0.9751329050632194,
           "response_bytes": 33671,
           "top_functions": [
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 7065,
-              "self_cpu_seconds": 0.03424949100000013
-            },
-            {
-              "function": "core/owner_reads.py:35:_snapshot_size",
-              "calls": 12,
-              "self_cpu_seconds": 0.023874781000000015
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:535:list_runtime_bindings",
-              "calls": 5,
-              "self_cpu_seconds": 0.006914744000000039
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:194:_persona_id",
-              "calls": 340,
-              "self_cpu_seconds": 0.005781845999999977
-            },
-            {
-              "function": "governance/human_inbox.py:1193:_build_persona_readiness_items",
-              "calls": 1,
-              "self_cpu_seconds": 0.004942746000000105
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:183:encode",
-              "calls": 523,
-              "self_cpu_seconds": 0.003206099999999997
-            },
-            {
-              "function": "governance/human_inbox.py:155:_management_json_clone",
-              "calls": 510,
-              "self_cpu_seconds": 0.002989695999999894
-            },
-            {
-              "function": "personas/service.py:10447:_persona_fleet_market_key",
-              "calls": 170,
-              "self_cpu_seconds": 0.0026014120000000026
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:525:_runtime_id",
-              "calls": 840,
-              "self_cpu_seconds": 0.002578584999999959
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 523,
-              "self_cpu_seconds": 0.002433654000000011
-            }
+            {"function": "ports/persona_capital_runtime.py:61:_deep_copy", "calls": 7065, "self_cpu_seconds": 0.03424949100000013},
+            {"function": "core/owner_reads.py:35:_snapshot_size", "calls": 12, "self_cpu_seconds": 0.023874781000000015},
+            {"function": "ports/persona_capital_runtime.py:535:list_runtime_bindings", "calls": 5, "self_cpu_seconds": 0.006914744000000039}
           ]
         },
         "after": {
@@ -99,56 +36,9 @@
           "wall_seconds_with_profiler": 1.481066640932113,
           "response_bytes": 33671,
           "top_functions": [
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 7065,
-              "self_cpu_seconds": 0.07172939600000008
-            },
-            {
-              "function": "core/owner_reads.py:36:_snapshot_size",
-              "calls": 8,
-              "self_cpu_seconds": 0.06118592500000002
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:535:list_runtime_bindings",
-              "calls": 5,
-              "self_cpu_seconds": 0.014944755999999781
-            },
-            {
-              "function": "governance/human_inbox.py:1193:_build_persona_readiness_items",
-              "calls": 1,
-              "self_cpu_seconds": 0.013185112000000068
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:183:encode",
-              "calls": 523,
-              "self_cpu_seconds": 0.007943605999999973
-            },
-            {
-              "function": "governance/human_inbox.py:155:_management_json_clone",
-              "calls": 510,
-              "self_cpu_seconds": 0.0073130769999998554
-            },
-            {
-              "function": "personas/service.py:10447:_persona_fleet_market_key",
-              "calls": 170,
-              "self_cpu_seconds": 0.0064418970000000055
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 523,
-              "self_cpu_seconds": 0.005308777999999971
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:525:_runtime_id",
-              "calls": 840,
-              "self_cpu_seconds": 0.0045973710000001555
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:198:list_personas",
-              "calls": 3,
-              "self_cpu_seconds": 0.004149330999999985
-            }
+            {"function": "ports/persona_capital_runtime.py:61:_deep_copy", "calls": 7065, "self_cpu_seconds": 0.07172939600000008},
+            {"function": "core/owner_reads.py:36:_snapshot_size", "calls": 8, "self_cpu_seconds": 0.06118592500000002},
+            {"function": "ports/persona_capital_runtime.py:535:list_runtime_bindings", "calls": 5, "self_cpu_seconds": 0.014944755999999781}
           ]
         },
         "stable_payload_sha256": "0afe3ddb92d22bd9edcc30b60ebc3d09838b5c532f8ac49f43237d2c056a99c6",
@@ -160,56 +50,9 @@
           "wall_seconds_with_profiler": 0.679305110941641,
           "response_bytes": 5541,
           "top_functions": [
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 2277,
-              "self_cpu_seconds": 0.011628015999999998
-            },
-            {
-              "function": "pm12/service.py:1620:_management_portfolio_book_entry",
-              "calls": 5,
-              "self_cpu_seconds": 0.004363002999999994
-            },
-            {
-              "function": "pm12/service.py:1817:_pm12_portfolio_book_response",
-              "calls": 1,
-              "self_cpu_seconds": 0.0018139779999999002
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:535:list_runtime_bindings",
-              "calls": 1,
-              "self_cpu_seconds": 0.0014379799999999759
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:349:list_bindings",
-              "calls": 1,
-              "self_cpu_seconds": 0.001175978000000008
-            },
-            {
-              "function": "pm12/service.py:1548:_management_normalized_status",
-              "calls": 351,
-              "self_cpu_seconds": 0.0010840350000001116
-            },
-            {
-              "function": "core/owner_reads.py:35:_snapshot_size",
-              "calls": 1,
-              "self_cpu_seconds": 0.0008516920000000011
-            },
-            {
-              "function": "pm12/service.py:1753:<genexpr>",
-              "calls": 169,
-              "self_cpu_seconds": 0.0007042419999999834
-            },
-            {
-              "function": "pm12/service.py:1751:<genexpr>",
-              "calls": 169,
-              "self_cpu_seconds": 0.0006660150000000094
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:311:_binding_id",
-              "calls": 170,
-              "self_cpu_seconds": 0.0005719969999999968
-            }
+            {"function": "ports/persona_capital_runtime.py:61:_deep_copy", "calls": 2277, "self_cpu_seconds": 0.011628015999999998},
+            {"function": "pm12/service.py:1620:_management_portfolio_book_entry", "calls": 5, "self_cpu_seconds": 0.004363002999999994},
+            {"function": "pm12/service.py:1817:_pm12_portfolio_book_response", "calls": 1, "self_cpu_seconds": 0.0018139779999999002}
           ]
         },
         "after": {
@@ -217,56 +60,9 @@
           "wall_seconds_with_profiler": 0.9291851590387523,
           "response_bytes": 5541,
           "top_functions": [
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 2277,
-              "self_cpu_seconds": 0.023992293999999963
-            },
-            {
-              "function": "pm12/service.py:1620:_management_portfolio_book_entry",
-              "calls": 5,
-              "self_cpu_seconds": 0.008504751000000026
-            },
-            {
-              "function": "pm12/service.py:1817:_pm12_portfolio_book_response",
-              "calls": 1,
-              "self_cpu_seconds": 0.0029759220000000752
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:535:list_runtime_bindings",
-              "calls": 1,
-              "self_cpu_seconds": 0.0027059989999998965
-            },
-            {
-              "function": "core/owner_reads.py:36:_snapshot_size",
-              "calls": 2,
-              "self_cpu_seconds": 0.0026266560000000015
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:349:list_bindings",
-              "calls": 1,
-              "self_cpu_seconds": 0.0021748760000000374
-            },
-            {
-              "function": "pm12/service.py:1548:_management_normalized_status",
-              "calls": 351,
-              "self_cpu_seconds": 0.0015619139999999282
-            },
-            {
-              "function": "pm12/service.py:1753:<genexpr>",
-              "calls": 169,
-              "self_cpu_seconds": 0.001406639999999959
-            },
-            {
-              "function": "pm12/service.py:1751:<genexpr>",
-              "calls": 169,
-              "self_cpu_seconds": 0.0012758850000001085
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:311:_binding_id",
-              "calls": 170,
-              "self_cpu_seconds": 0.0011145959999999937
-            }
+            {"function": "ports/persona_capital_runtime.py:61:_deep_copy", "calls": 2277, "self_cpu_seconds": 0.023992293999999963},
+            {"function": "pm12/service.py:1620:_management_portfolio_book_entry", "calls": 5, "self_cpu_seconds": 0.008504751000000026},
+            {"function": "pm12/service.py:1817:_pm12_portfolio_book_response", "calls": 1, "self_cpu_seconds": 0.0029759220000000752}
           ]
         },
         "stable_payload_sha256": "53de8a2b4ec7c2317bf7718364349469a01d80ac02f1e63b4b2660729e7b6717",
@@ -278,56 +74,9 @@
           "wall_seconds_with_profiler": 1.8194857909111306,
           "response_bytes": 575402,
           "top_functions": [
-            {
-              "function": "core/owner_reads.py:35:_snapshot_size",
-              "calls": 15,
-              "self_cpu_seconds": 0.2892867320000003
-            },
-            {
-              "function": "personas/service.py:10844:_persona_fleet_record_value",
-              "calls": 5313,
-              "self_cpu_seconds": 0.024051527999997047
-            },
-            {
-              "function": "rankings/snapshots.py:39:_pm12_ranking_snapshot_payload_items",
-              "calls": 1,
-              "self_cpu_seconds": 0.018212435000005578
-            },
-            {
-              "function": "personas/service.py:8593:_enrich_persona_item_with_bindings",
-              "calls": 170,
-              "self_cpu_seconds": 0.01635600399999948
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 521,
-              "self_cpu_seconds": 0.01509326999999952
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 2277,
-              "self_cpu_seconds": 0.014357208000000343
-            },
-            {
-              "function": "personas/service.py:6828:_persona_record_for_provisioning",
-              "calls": 170,
-              "self_cpu_seconds": 0.013025353999999469
-            },
-            {
-              "function": "personas/service.py:11036:optional_weight",
-              "calls": 680,
-              "self_cpu_seconds": 0.011766836000002168
-            },
-            {
-              "function": "personas/service.py:9817:_pm12_persona_league_ranking_item",
-              "calls": 170,
-              "self_cpu_seconds": 0.011643268000000928
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:183:encode",
-              "calls": 3208,
-              "self_cpu_seconds": 0.010297183999999945
-            }
+            {"function": "core/owner_reads.py:35:_snapshot_size", "calls": 15, "self_cpu_seconds": 0.2892867320000003},
+            {"function": "personas/service.py:10844:_persona_fleet_record_value", "calls": 5313, "self_cpu_seconds": 0.024051527999997047},
+            {"function": "rankings/snapshots.py:39:_pm12_ranking_snapshot_payload_items", "calls": 1, "self_cpu_seconds": 0.018212435000005578}
           ]
         },
         "after": {
@@ -335,56 +84,9 @@
           "wall_seconds_with_profiler": 2.987347689922899,
           "response_bytes": 575402,
           "top_functions": [
-            {
-              "function": "core/owner_reads.py:36:_snapshot_size",
-              "calls": 13,
-              "self_cpu_seconds": 0.35019068699999983
-            },
-            {
-              "function": "personas/service.py:10844:_persona_fleet_record_value",
-              "calls": 5313,
-              "self_cpu_seconds": 0.03688176499999429
-            },
-            {
-              "function": "rankings/snapshots.py:39:_pm12_ranking_snapshot_payload_items",
-              "calls": 1,
-              "self_cpu_seconds": 0.035208864999997536
-            },
-            {
-              "function": "personas/service.py:6828:_persona_record_for_provisioning",
-              "calls": 170,
-              "self_cpu_seconds": 0.027142564000000632
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 521,
-              "self_cpu_seconds": 0.026954679000002757
-            },
-            {
-              "function": "personas/service.py:8593:_enrich_persona_item_with_bindings",
-              "calls": 170,
-              "self_cpu_seconds": 0.026250401999994066
-            },
-            {
-              "function": "personas/service.py:9817:_pm12_persona_league_ranking_item",
-              "calls": 170,
-              "self_cpu_seconds": 0.02087806499999889
-            },
-            {
-              "function": "personas/service.py:11036:optional_weight",
-              "calls": 680,
-              "self_cpu_seconds": 0.019503358000004245
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:183:encode",
-              "calls": 3208,
-              "self_cpu_seconds": 0.019257251000005925
-            },
-            {
-              "function": "persona/runtime_profile.py:589:_mapping",
-              "calls": 2720,
-              "self_cpu_seconds": 0.019012779999997967
-            }
+            {"function": "core/owner_reads.py:36:_snapshot_size", "calls": 13, "self_cpu_seconds": 0.35019068699999983},
+            {"function": "personas/service.py:10844:_persona_fleet_record_value", "calls": 5313, "self_cpu_seconds": 0.03688176499999429},
+            {"function": "rankings/snapshots.py:39:_pm12_ranking_snapshot_payload_items", "calls": 1, "self_cpu_seconds": 0.035208864999997536}
           ]
         },
         "stable_payload_sha256": "87577f70510aff41af861e811fb44d7c17ce801ec32934ada115d0e95f7e5754",
@@ -396,56 +98,9 @@
           "wall_seconds_with_profiler": 2.0382978830020875,
           "response_bytes": 75461,
           "top_functions": [
-            {
-              "function": "core/owner_reads.py:35:_snapshot_size",
-              "calls": 2,
-              "self_cpu_seconds": 0.009355849
-            },
-            {
-              "function": "core/owner_reads.py:280:cached_owner_call",
-              "calls": 21,
-              "self_cpu_seconds": 0.0019453359999999995
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 1,
-              "self_cpu_seconds": 0.0014448110000000007
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 160,
-              "self_cpu_seconds": 0.0011545409999999998
-            },
-            {
-              "function": "personas/service.py:19553:get_persona_league",
-              "calls": 1,
-              "self_cpu_seconds": 0.00113877899999999
-            },
-            {
-              "function": "core/owner_reads.py:74:read",
-              "calls": 9,
-              "self_cpu_seconds": 0.0006028600000000011
-            },
-            {
-              "function": "core/owner_reads.py:130:_seed_request_sources",
-              "calls": 8,
-              "self_cpu_seconds": 0.0004964110000000011
-            },
-            {
-              "function": "ports/read_surface_ports.py:202:__getattribute__",
-              "calls": 78,
-              "self_cpu_seconds": 0.0004100990000000037
-            },
-            {
-              "function": "personas/service.py:7508:_pm12_persona_route_summary",
-              "calls": 20,
-              "self_cpu_seconds": 0.0002721909999999989
-            },
-            {
-              "function": "core/owner_reads.py:150:reusable_read_snapshot",
-              "calls": 8,
-              "self_cpu_seconds": 0.00026724099999999543
-            }
+            {"function": "core/owner_reads.py:35:_snapshot_size", "calls": 2, "self_cpu_seconds": 0.009355849},
+            {"function": "core/owner_reads.py:280:cached_owner_call", "calls": 21, "self_cpu_seconds": 0.0019453359999999995},
+            {"function": "/usr/lib/python3.12/json/encoder.py:205:iterencode", "calls": 1, "self_cpu_seconds": 0.0014448110000000007}
           ]
         },
         "after": {
@@ -453,56 +108,9 @@
           "wall_seconds_with_profiler": 2.841411973000504,
           "response_bytes": 75461,
           "top_functions": [
-            {
-              "function": "core/owner_reads.py:36:_snapshot_size",
-              "calls": 2,
-              "self_cpu_seconds": 0.014389471999999999
-            },
-            {
-              "function": "personas/service.py:19553:get_persona_league",
-              "calls": 1,
-              "self_cpu_seconds": 0.0016370439999999955
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 1,
-              "self_cpu_seconds": 0.001224061999999998
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 160,
-              "self_cpu_seconds": 0.001155293
-            },
-            {
-              "function": "core/owner_reads.py:131:_seed_request_sources",
-              "calls": 8,
-              "self_cpu_seconds": 0.0006114509999999966
-            },
-            {
-              "function": "ports/read_surface_ports.py:202:__getattribute__",
-              "calls": 78,
-              "self_cpu_seconds": 0.0005239099999999987
-            },
-            {
-              "function": "core/owner_reads.py:292:cached_owner_call",
-              "calls": 21,
-              "self_cpu_seconds": 0.0005166679999999986
-            },
-            {
-              "function": "core/owner_reads.py:75:read",
-              "calls": 9,
-              "self_cpu_seconds": 0.0004999010000000016
-            },
-            {
-              "function": "auth/policy.py:753:identity_claim_strings",
-              "calls": 2,
-              "self_cpu_seconds": 0.0003877429999999968
-            },
-            {
-              "function": "personas/service.py:7508:_pm12_persona_route_summary",
-              "calls": 20,
-              "self_cpu_seconds": 0.0003727890000000001
-            }
+            {"function": "core/owner_reads.py:36:_snapshot_size", "calls": 2, "self_cpu_seconds": 0.014389471999999999},
+            {"function": "personas/service.py:19553:get_persona_league", "calls": 1, "self_cpu_seconds": 0.0016370439999999955},
+            {"function": "/usr/lib/python3.12/json/encoder.py:205:iterencode", "calls": 1, "self_cpu_seconds": 0.001224061999999998}
           ]
         },
         "stable_payload_sha256": "84a66cff983896cda8a25757d507774cf6d6063b49b2e10a3bc64785ca4b7666",
@@ -514,56 +122,9 @@
           "wall_seconds_with_profiler": 2.1821590489707887,
           "response_bytes": 97676,
           "top_functions": [
-            {
-              "function": "core/owner_reads.py:35:_snapshot_size",
-              "calls": 4,
-              "self_cpu_seconds": 0.10103504199999999
-            },
-            {
-              "function": "rankings/snapshots.py:39:_pm12_ranking_snapshot_payload_items",
-              "calls": 1,
-              "self_cpu_seconds": 0.01948406099999997
-            },
-            {
-              "function": "personas/service.py:9817:_pm12_persona_league_ranking_item",
-              "calls": 170,
-              "self_cpu_seconds": 0.014290159999999885
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 178,
-              "self_cpu_seconds": 0.011936245000000081
-            },
-            {
-              "function": "rankings/snapshots.py:72:<lambda>",
-              "calls": 3024,
-              "self_cpu_seconds": 0.010922144000000134
-            },
-            {
-              "function": "personas/service.py:13786:_extract_ids_from_item",
-              "calls": 1190,
-              "self_cpu_seconds": 0.009607291999999379
-            },
-            {
-              "function": "personas/service.py:8514:_pm12_attach_ranking_evidence",
-              "calls": 1,
-              "self_cpu_seconds": 0.009172342999999361
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:183:encode",
-              "calls": 3205,
-              "self_cpu_seconds": 0.008507071999998046
-            },
-            {
-              "function": "personas/service.py:7745:_pm12_persona_league_scores",
-              "calls": 170,
-              "self_cpu_seconds": 0.006905158999999935
-            },
-            {
-              "function": "personas/service.py:13808:_filter_by_common_identifiers",
-              "calls": 1,
-              "self_cpu_seconds": 0.006460560000000781
-            }
+            {"function": "core/owner_reads.py:35:_snapshot_size", "calls": 4, "self_cpu_seconds": 0.10103504199999999},
+            {"function": "rankings/snapshots.py:39:_pm12_ranking_snapshot_payload_items", "calls": 1, "self_cpu_seconds": 0.01948406099999997},
+            {"function": "personas/service.py:9817:_pm12_persona_league_ranking_item", "calls": 170, "self_cpu_seconds": 0.014290159999999885}
           ]
         },
         "after": {
@@ -571,56 +132,9 @@
           "wall_seconds_with_profiler": 3.590603717020713,
           "response_bytes": 97676,
           "top_functions": [
-            {
-              "function": "core/owner_reads.py:36:_snapshot_size",
-              "calls": 4,
-              "self_cpu_seconds": 0.17479125099999995
-            },
-            {
-              "function": "rankings/snapshots.py:39:_pm12_ranking_snapshot_payload_items",
-              "calls": 1,
-              "self_cpu_seconds": 0.037186394000000955
-            },
-            {
-              "function": "personas/service.py:9817:_pm12_persona_league_ranking_item",
-              "calls": 170,
-              "self_cpu_seconds": 0.026290553999999536
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 178,
-              "self_cpu_seconds": 0.020487162000000024
-            },
-            {
-              "function": "rankings/snapshots.py:72:<lambda>",
-              "calls": 3024,
-              "self_cpu_seconds": 0.019761127999998573
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:183:encode",
-              "calls": 3205,
-              "self_cpu_seconds": 0.014979949000000525
-            },
-            {
-              "function": "personas/service.py:8514:_pm12_attach_ranking_evidence",
-              "calls": 1,
-              "self_cpu_seconds": 0.014335544999999339
-            },
-            {
-              "function": "personas/service.py:7745:_pm12_persona_league_scores",
-              "calls": 170,
-              "self_cpu_seconds": 0.011918217000000113
-            },
-            {
-              "function": "control-plane/persona/persona_policy_resolver.py:52:values",
-              "calls": 850,
-              "self_cpu_seconds": 0.01140995999999996
-            },
-            {
-              "function": "personas/service.py:15743:_pm12_quarter_metrics",
-              "calls": 170,
-              "self_cpu_seconds": 0.010546037999999903
-            }
+            {"function": "core/owner_reads.py:36:_snapshot_size", "calls": 4, "self_cpu_seconds": 0.17479125099999995},
+            {"function": "rankings/snapshots.py:39:_pm12_ranking_snapshot_payload_items", "calls": 1, "self_cpu_seconds": 0.037186394000000955},
+            {"function": "personas/service.py:9817:_pm12_persona_league_ranking_item", "calls": 170, "self_cpu_seconds": 0.026290553999999536}
           ]
         },
         "stable_payload_sha256": "b9eec2a14d7440ffdcdd625f5c91f4d8296debe245fdf4928651ac60a4e0f94b",
@@ -632,56 +146,9 @@
           "wall_seconds_with_profiler": 0.23806209897156805,
           "response_bytes": 6225,
           "top_functions": [
-            {
-              "function": "runtime_auth_inbound.py:742:validate_request_auth",
-              "calls": 1,
-              "self_cpu_seconds": 0.0001173599999999993
-            },
-            {
-              "function": "auth/policy.py:585:extract_identity_jwt",
-              "calls": 1,
-              "self_cpu_seconds": 0.00010101199999999972
-            },
-            {
-              "function": "runtime_auth_inbound.py:657:_claims_to_context",
-              "calls": 1,
-              "self_cpu_seconds": 9.865999999999998e-05
-            },
-            {
-              "function": "core/owner_reads.py:398:__call__",
-              "calls": 6,
-              "self_cpu_seconds": 9.844000000000172e-05
-            },
-            {
-              "function": "personas/routes/ranking.py:359:bff_management_quarterly_ranking_formula",
-              "calls": 1,
-              "self_cpu_seconds": 9.588200000000026e-05
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 1,
-              "self_cpu_seconds": 8.956000000000025e-05
-            },
-            {
-              "function": "runtime_auth_inbound.py:617:_claim_values",
-              "calls": 5,
-              "self_cpu_seconds": 4.5950999999999805e-05
-            },
-            {
-              "function": "runtime_auth_inbound.py:189:_verify_jwt_hs256",
-              "calls": 1,
-              "self_cpu_seconds": 4.104099999999991e-05
-            },
-            {
-              "function": "runtime_auth_inbound.py:737:_env",
-              "calls": 13,
-              "self_cpu_seconds": 4.0848000000000446e-05
-            },
-            {
-              "function": "core/http_security.py:175:__call__",
-              "calls": 6,
-              "self_cpu_seconds": 3.8888999999993346e-05
-            }
+            {"function": "runtime_auth_inbound.py:742:validate_request_auth", "calls": 1, "self_cpu_seconds": 0.0001173599999999993},
+            {"function": "auth/policy.py:585:extract_identity_jwt", "calls": 1, "self_cpu_seconds": 0.00010101199999999972},
+            {"function": "runtime_auth_inbound.py:657:_claims_to_context", "calls": 1, "self_cpu_seconds": 9.865999999999998e-05}
           ]
         },
         "after": {
@@ -689,56 +156,9 @@
           "wall_seconds_with_profiler": 0.5305536239175126,
           "response_bytes": 6225,
           "top_functions": [
-            {
-              "function": "runtime_auth_inbound.py:742:validate_request_auth",
-              "calls": 1,
-              "self_cpu_seconds": 0.00025720899999999913
-            },
-            {
-              "function": "personas/routes/ranking.py:359:bff_management_quarterly_ranking_formula",
-              "calls": 1,
-              "self_cpu_seconds": 0.00024095099999999793
-            },
-            {
-              "function": "/usr/lib/python3.12/json/encoder.py:205:iterencode",
-              "calls": 1,
-              "self_cpu_seconds": 0.00023052000000000055
-            },
-            {
-              "function": "core/owner_reads.py:416:__call__",
-              "calls": 6,
-              "self_cpu_seconds": 0.0001748610000000088
-            },
-            {
-              "function": "personas/service.py:13512:_surface_status",
-              "calls": 2,
-              "self_cpu_seconds": 0.00016540000000000044
-            },
-            {
-              "function": "runtime_auth_inbound.py:657:_claims_to_context",
-              "calls": 1,
-              "self_cpu_seconds": 0.00014903000000000095
-            },
-            {
-              "function": "auth/policy.py:585:extract_identity_jwt",
-              "calls": 1,
-              "self_cpu_seconds": 0.0001406000000000007
-            },
-            {
-              "function": "models.py:15:utc_now",
-              "calls": 2,
-              "self_cpu_seconds": 9.992900000000034e-05
-            },
-            {
-              "function": "runtime_auth_inbound.py:617:_claim_values",
-              "calls": 5,
-              "self_cpu_seconds": 9.746999999999967e-05
-            },
-            {
-              "function": "personas/routes/ranking.py:382:<genexpr>",
-              "calls": 5,
-              "self_cpu_seconds": 8.302799999999975e-05
-            }
+            {"function": "runtime_auth_inbound.py:742:validate_request_auth", "calls": 1, "self_cpu_seconds": 0.00025720899999999913},
+            {"function": "personas/routes/ranking.py:359:bff_management_quarterly_ranking_formula", "calls": 1, "self_cpu_seconds": 0.00024095099999999793},
+            {"function": "/usr/lib/python3.12/json/encoder.py:205:iterencode", "calls": 1, "self_cpu_seconds": 0.00023052000000000055}
           ]
         },
         "stable_payload_sha256": "72af9928d7f09640524ae577b18efd4a8455a85e168ef9dbab334d253308ea50",
@@ -750,56 +170,9 @@
           "wall_seconds_with_profiler": 2.1223611750174314,
           "response_bytes": 102005,
           "top_functions": [
-            {
-              "function": "personas/service.py:11243:_project_persona_fleet_row_impl",
-              "calls": 190,
-              "self_cpu_seconds": 0.044272856000000596
-            },
-            {
-              "function": "personas/service.py:2363:_clone_json_value",
-              "calls": 3895,
-              "self_cpu_seconds": 0.022393361999999986
-            },
-            {
-              "function": "personas/service.py:12108:build_cohort_row",
-              "calls": 170,
-              "self_cpu_seconds": 0.014963211999999879
-            },
-            {
-              "function": "personas/service.py:11911:_persona_fleet_slim_list_payload",
-              "calls": 1,
-              "self_cpu_seconds": 0.01490302900000029
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 2277,
-              "self_cpu_seconds": 0.011715401999999965
-            },
-            {
-              "function": "core/owner_reads.py:35:_snapshot_size",
-              "calls": 3,
-              "self_cpu_seconds": 0.008935768000000024
-            },
-            {
-              "function": "control-plane/persona/persona_policy_resolver.py:52:values",
-              "calls": 850,
-              "self_cpu_seconds": 0.008714908000000006
-            },
-            {
-              "function": "personas/service.py:3443:_project_persona_fleet_health",
-              "calls": 170,
-              "self_cpu_seconds": 0.007829148000000008
-            },
-            {
-              "function": "personas/fleet_classification.py:48:_text",
-              "calls": 850,
-              "self_cpu_seconds": 0.007783249999999948
-            },
-            {
-              "function": "personas/fleet_classification.py:43:_meta",
-              "calls": 1020,
-              "self_cpu_seconds": 0.006087887000000266
-            }
+            {"function": "personas/service.py:11243:_project_persona_fleet_row_impl", "calls": 190, "self_cpu_seconds": 0.044272856000000596},
+            {"function": "personas/service.py:2363:_clone_json_value", "calls": 3895, "self_cpu_seconds": 0.022393361999999986},
+            {"function": "personas/service.py:12108:build_cohort_row", "calls": 170, "self_cpu_seconds": 0.014963211999999879}
           ]
         },
         "after": {
@@ -807,720 +180,72 @@
           "wall_seconds_with_profiler": 3.4396007099421695,
           "response_bytes": 102005,
           "top_functions": [
-            {
-              "function": "personas/service.py:11243:_project_persona_fleet_row_impl",
-              "calls": 190,
-              "self_cpu_seconds": 0.06108241499999931
-            },
-            {
-              "function": "personas/service.py:2363:_clone_json_value",
-              "calls": 3895,
-              "self_cpu_seconds": 0.03447308800000003
-            },
-            {
-              "function": "ports/persona_capital_runtime.py:61:_deep_copy",
-              "calls": 2277,
-              "self_cpu_seconds": 0.026288821000000046
-            },
-            {
-              "function": "personas/service.py:12108:build_cohort_row",
-              "calls": 170,
-              "self_cpu_seconds": 0.021475426999999575
-            },
-            {
-              "function": "personas/service.py:11911:_persona_fleet_slim_list_payload",
-              "calls": 1,
-              "self_cpu_seconds": 0.018164524000000404
-            },
-            {
-              "function": "core/owner_reads.py:36:_snapshot_size",
-              "calls": 3,
-              "self_cpu_seconds": 0.013554952000000054
-            },
-            {
-              "function": "control-plane/persona/persona_policy_resolver.py:52:values",
-              "calls": 850,
-              "self_cpu_seconds": 0.012464226000000116
-            },
-            {
-              "function": "personas/service.py:10724:_persona_fleet_list_data_source_summary",
-              "calls": 170,
-              "self_cpu_seconds": 0.012357065000000111
-            },
-            {
-              "function": "personas/service.py:3443:_project_persona_fleet_health",
-              "calls": 170,
-              "self_cpu_seconds": 0.011450852999999164
-            },
-            {
-              "function": "personas/fleet_classification.py:48:_text",
-              "calls": 850,
-              "self_cpu_seconds": 0.009743288999999988
-            }
+            {"function": "personas/service.py:11243:_project_persona_fleet_row_impl", "calls": 190, "self_cpu_seconds": 0.06108241499999931},
+            {"function": "personas/service.py:2363:_clone_json_value", "calls": 3895, "self_cpu_seconds": 0.03447308800000003},
+            {"function": "ports/persona_capital_runtime.py:61:_deep_copy", "calls": 2277, "self_cpu_seconds": 0.026288821000000046}
           ]
         },
         "stable_payload_sha256": "b204bcec8159fa12c12cee67aafece52e3c63a8953384c6711f6aa60ab86a41e",
         "nonvolatile_fields_equal": true
       }
     },
-    "concurrent_profile_process_cpu_seconds": {
-      "before": 2.2929813590000006,
-      "after": 3.7997771339999993
-    },
+    "concurrent_profile_process_cpu_seconds": {"before": 2.2929813590000006, "after": 3.7997771339999993},
     "five_unprofiled_cold_rounds": {
       "before": {
-        "rounds": [
-          {
-            "process_cpu_seconds": 0.6871141099999996,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 0.5374880530871451,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.2382849290734157,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 0.43455334298778325,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 0.5206712149083614,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 0.6193049870198593,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.16939491592347622,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 0.5187718449160457,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 10538965,
-            "retained_entries": 35
-          },
-          {
-            "process_cpu_seconds": 0.7108418319999998,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 0.29992829298134893,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.24946792901027948,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 1.4629312430042773,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 1.4986870089778677,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 1.5167795069282874,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.18974560301285237,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 1.4726801930228248,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 10538965,
-            "retained_entries": 35
-          },
-          {
-            "process_cpu_seconds": 1.196622222000002,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 0.5518788520712405,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.24728829797822982,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 0.5440657819854096,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 0.542685542954132,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 1.120511931949295,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.078874452970922,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 0.5356963730882853,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 10538965,
-            "retained_entries": 35
-          },
-          {
-            "process_cpu_seconds": 0.6941910610000015,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 0.5833240300416946,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.25253056793008,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 0.5656376010738313,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 0.5763960200129077,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 0.6308896749978885,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.15902217605616897,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 0.5612607910297811,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 10538965,
-            "retained_entries": 35
-          },
-          {
-            "process_cpu_seconds": 0.6947019850000018,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 0.5782941000070423,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.25125058798585087,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 0.5465983930043876,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 0.5414344120072201,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 0.6260281649883837,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.12216129002626985,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 0.578387159970589,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 10538965,
-            "retained_entries": 35
-          }
-        ],
         "median_process_cpu_seconds": 0.6947019850000018,
-        "median_slowest_wall_seconds": 0.6308896749978885
+        "median_slowest_wall_seconds": 0.6308896749978885,
+        "round_count": 5,
+        "process_cpu_seconds": [0.6871141099999996, 0.7108418319999998, 1.196622222000002, 0.6941910610000015, 0.6947019850000018],
+        "retained_bytes": [10538965],
+        "retained_entries": [35]
       },
       "after": {
-        "rounds": [
-          {
-            "process_cpu_seconds": 0.7972442839999943,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 0.6902616800507531,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.2943632050883025,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 0.6917479200055823,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 0.7168904379941523,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 0.7701170830987394,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.2349359099753201,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 0.7264627460390329,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 8814782,
-            "retained_entries": 30
-          },
-          {
-            "process_cpu_seconds": 0.6867302839999994,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 0.6335073149530217,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.23048471997026354,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 0.6200234859716147,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 0.5989644479705021,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 0.6334488550201058,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.10176200198475271,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 0.5977700280491263,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 8814782,
-            "retained_entries": 30
-          },
-          {
-            "process_cpu_seconds": 0.6777153680000012,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 0.5675414711004123,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.23629719903692603,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 0.5905927490675822,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 0.6112781870178878,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 0.616637495928444,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.19715123204514384,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 0.5893051890889183,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 8814782,
-            "retained_entries": 30
-          },
-          {
-            "process_cpu_seconds": 1.4097843609999998,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 1.1647120689740404,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.30055000400170684,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 1.2305782630573958,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 1.2994596170028672,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 1.318126236088574,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.11901043890975416,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 1.2963888369267806,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 8814782,
-            "retained_entries": 30
-          },
-          {
-            "process_cpu_seconds": 0.8320937260000036,
-            "routes": {
-              "/bff/management/cockpit": {
-                "wall_seconds": 1.1804153469856828,
-                "bytes": 33671
-              },
-              "/bff/management/portfolio-book": {
-                "wall_seconds": 0.309961482998915,
-                "bytes": 5541
-              },
-              "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-                "wall_seconds": 0.6483678430086002,
-                "bytes": 575402
-              },
-              "/bff/management/persona-league": {
-                "wall_seconds": 0.6555308329407126,
-                "bytes": 75461
-              },
-              "/bff/management/quarterly-ranking": {
-                "wall_seconds": 0.7238310870015994,
-                "bytes": 97676
-              },
-              "/bff/management/quarterly-ranking/formula": {
-                "wall_seconds": 0.17135008494369686,
-                "bytes": 6225
-              },
-              "/bff/management/persona-fleet": {
-                "wall_seconds": 0.6911877990933135,
-                "bytes": 102005
-              }
-            },
-            "retained_bytes": 8814782,
-            "retained_entries": 30
-          }
-        ],
         "median_process_cpu_seconds": 0.7972442839999943,
-        "median_slowest_wall_seconds": 0.7701170830987394
+        "median_slowest_wall_seconds": 0.7701170830987394,
+        "round_count": 5,
+        "process_cpu_seconds": [0.7972442839999943, 0.6867302839999994, 0.6777153680000012, 1.4097843609999998, 0.8320937260000036],
+        "retained_bytes": [8814782],
+        "retained_entries": [30]
       }
     },
     "existing_fanout_fixture_with_writer_standin": {
       "before": {
         "cold": {
-          "routes": {
-            "/bff/management/cockpit": {
-              "wall_seconds": 0.6238328650360927,
-              "response_bytes": 33671
-            },
-            "/bff/management/portfolio-book": {
-              "wall_seconds": 0.2995130339404568,
-              "response_bytes": 5541
-            },
-            "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-              "wall_seconds": 0.8995500219753012,
-              "response_bytes": 575402
-            },
-            "/bff/management/persona-league": {
-              "wall_seconds": 0.935275207972154,
-              "response_bytes": 75461
-            },
-            "/bff/management/quarterly-ranking": {
-              "wall_seconds": 0.9767441449221224,
-              "response_bytes": 97676
-            },
-            "/bff/management/quarterly-ranking/formula": {
-              "wall_seconds": 0.12790255795698613,
-              "response_bytes": 6225
-            },
-            "/bff/management/persona-fleet": {
-              "wall_seconds": 0.7812987220240757,
-              "response_bytes": 102005
-            }
-          },
           "test_process_cpu_seconds": 1.0607385639999976,
-          "owner_calls_cumulative": {
-            "capital_pools_collection": 1,
-            "personas_collection": 1,
-            "evolution_decisions_collection": 3,
-            "bindings_collection": 1,
-            "runtime_bindings_collection": 1,
-            "deployment_plans_collection": 1,
-            "telemetry_summaries_collection": 1,
-            "governance_approvals_collection": 2,
-            "strategy_specs_collection": 1,
-            "other:/api/source-ingest/registry": 1,
-            "paper_fleet_sessions_collection": 1,
-            "sessions_collection": 1,
-            "source_health_snapshot": 1,
-            "other:/api/governance/rollbacks": 1,
-            "capability_snapshots_collection": 1,
-            "evidence_items_collection": 4
-          },
           "ledger_reads_cumulative": 1,
           "retained_cache": {
-            "cockpit": {
-              "entries": 35,
-              "accounted_bytes": 10538965,
-              "entry_cap": 128,
-              "byte_cap": 67108864
-            },
-            "league": {
-              "entries": 1,
-              "accounted_bytes": 920198,
-              "entry_cap": 16,
-              "byte_cap": 16777216
-            },
-            "fleet": {
-              "entries": 1,
-              "accounted_bytes": 186652,
-              "entry_cap": 32,
-              "byte_cap": 8388608
-            }
+            "cockpit": {"entries": 35, "accounted_bytes": 10538965, "entry_cap": 128, "byte_cap": 67108864},
+            "league": {"entries": 1, "accounted_bytes": 920198, "entry_cap": 16, "byte_cap": 16777216},
+            "fleet": {"entries": 1, "accounted_bytes": 186652, "entry_cap": 32, "byte_cap": 8388608}
           }
         },
         "warm": {
-          "routes": {
-            "/bff/management/cockpit": {
-              "wall_seconds": 0.14568090694956481,
-              "response_bytes": 33671
-            },
-            "/bff/management/portfolio-book": {
-              "wall_seconds": 0.13418629905208945,
-              "response_bytes": 5541
-            },
-            "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-              "wall_seconds": 0.13070417800918221,
-              "response_bytes": 575402
-            },
-            "/bff/management/persona-league": {
-              "wall_seconds": 0.1276653689565137,
-              "response_bytes": 75461
-            },
-            "/bff/management/quarterly-ranking": {
-              "wall_seconds": 0.13321449898649007,
-              "response_bytes": 97676
-            },
-            "/bff/management/quarterly-ranking/formula": {
-              "wall_seconds": 0.10812484007328749,
-              "response_bytes": 6225
-            },
-            "/bff/management/persona-fleet": {
-              "wall_seconds": 0.1183138390770182,
-              "response_bytes": 102005
-            }
-          },
           "test_process_cpu_seconds": 0.17158288400000288,
-          "owner_calls_cumulative": {
-            "capital_pools_collection": 1,
-            "personas_collection": 1,
-            "evolution_decisions_collection": 3,
-            "bindings_collection": 1,
-            "runtime_bindings_collection": 1,
-            "deployment_plans_collection": 1,
-            "telemetry_summaries_collection": 1,
-            "governance_approvals_collection": 2,
-            "strategy_specs_collection": 1,
-            "other:/api/source-ingest/registry": 1,
-            "paper_fleet_sessions_collection": 1,
-            "sessions_collection": 1,
-            "source_health_snapshot": 1,
-            "other:/api/governance/rollbacks": 1,
-            "capability_snapshots_collection": 1,
-            "evidence_items_collection": 4
-          },
           "ledger_reads_cumulative": 1,
           "retained_cache": {
-            "cockpit": {
-              "entries": 35,
-              "accounted_bytes": 10538965,
-              "entry_cap": 128,
-              "byte_cap": 67108864
-            },
-            "league": {
-              "entries": 1,
-              "accounted_bytes": 920198,
-              "entry_cap": 16,
-              "byte_cap": 16777216
-            },
-            "fleet": {
-              "entries": 1,
-              "accounted_bytes": 186652,
-              "entry_cap": 32,
-              "byte_cap": 8388608
-            }
+            "cockpit": {"entries": 35, "accounted_bytes": 10538965, "entry_cap": 128, "byte_cap": 67108864},
+            "league": {"entries": 1, "accounted_bytes": 920198, "entry_cap": 16, "byte_cap": 16777216},
+            "fleet": {"entries": 1, "accounted_bytes": 186652, "entry_cap": 32, "byte_cap": 8388608}
           }
         }
       },
       "after": {
         "cold": {
-          "routes": {
-            "/bff/management/cockpit": {
-              "wall_seconds": 0.4284569820156321,
-              "response_bytes": 33671
-            },
-            "/bff/management/portfolio-book": {
-              "wall_seconds": 0.18264847400132567,
-              "response_bytes": 5541
-            },
-            "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-              "wall_seconds": 0.4169603739865124,
-              "response_bytes": 575402
-            },
-            "/bff/management/persona-league": {
-              "wall_seconds": 0.41448174393735826,
-              "response_bytes": 75461
-            },
-            "/bff/management/quarterly-ranking": {
-              "wall_seconds": 0.5316145940450951,
-              "response_bytes": 97676
-            },
-            "/bff/management/quarterly-ranking/formula": {
-              "wall_seconds": 0.14356921706348658,
-              "response_bytes": 6225
-            },
-            "/bff/management/persona-fleet": {
-              "wall_seconds": 1.1767547068884596,
-              "response_bytes": 102005
-            }
-          },
           "test_process_cpu_seconds": 0.6091592800000001,
-          "owner_calls_cumulative": {
-            "personas_collection": 1,
-            "capital_pools_collection": 1,
-            "bindings_collection": 1,
-            "runtime_bindings_collection": 1,
-            "evolution_decisions_collection": 3,
-            "telemetry_summaries_collection": 1,
-            "strategy_specs_collection": 1,
-            "deployment_plans_collection": 1,
-            "other:/api/source-ingest/registry": 1,
-            "governance_approvals_collection": 2,
-            "sessions_collection": 1,
-            "source_health_snapshot": 1,
-            "capability_snapshots_collection": 1,
-            "paper_fleet_sessions_collection": 1,
-            "other:/api/governance/rollbacks": 1,
-            "evidence_items_collection": 4
-          },
           "ledger_reads_cumulative": 1,
           "retained_cache": {
-            "cockpit": {
-              "entries": 30,
-              "accounted_bytes": 8814782,
-              "entry_cap": 128,
-              "byte_cap": 67108864
-            },
-            "league": {
-              "entries": 1,
-              "accounted_bytes": 920198,
-              "entry_cap": 16,
-              "byte_cap": 16777216
-            },
-            "fleet": {
-              "entries": 1,
-              "accounted_bytes": 186652,
-              "entry_cap": 32,
-              "byte_cap": 8388608
-            }
+            "cockpit": {"entries": 30, "accounted_bytes": 8814782, "entry_cap": 128, "byte_cap": 67108864},
+            "league": {"entries": 1, "accounted_bytes": 920198, "entry_cap": 16, "byte_cap": 16777216},
+            "fleet": {"entries": 1, "accounted_bytes": 186652, "entry_cap": 32, "byte_cap": 8388608}
           }
         },
         "warm": {
-          "routes": {
-            "/bff/management/cockpit": {
-              "wall_seconds": 0.06194602500181645,
-              "response_bytes": 33671
-            },
-            "/bff/management/portfolio-book": {
-              "wall_seconds": 0.09734273096546531,
-              "response_bytes": 5541
-            },
-            "/bff/management/persona-league/rankings?criteria=overall&limit=200": {
-              "wall_seconds": 0.08792884205467999,
-              "response_bytes": 575402
-            },
-            "/bff/management/persona-league": {
-              "wall_seconds": 0.07237537298351526,
-              "response_bytes": 75461
-            },
-            "/bff/management/quarterly-ranking": {
-              "wall_seconds": 0.09104681189637631,
-              "response_bytes": 97676
-            },
-            "/bff/management/quarterly-ranking/formula": {
-              "wall_seconds": 0.0884247119538486,
-              "response_bytes": 6225
-            },
-            "/bff/management/persona-fleet": {
-              "wall_seconds": 0.08682099194265902,
-              "response_bytes": 102005
-            }
-          },
           "test_process_cpu_seconds": 0.11406964699999378,
-          "owner_calls_cumulative": {
-            "personas_collection": 1,
-            "capital_pools_collection": 1,
-            "bindings_collection": 1,
-            "runtime_bindings_collection": 1,
-            "evolution_decisions_collection": 3,
-            "telemetry_summaries_collection": 1,
-            "strategy_specs_collection": 1,
-            "deployment_plans_collection": 1,
-            "other:/api/source-ingest/registry": 1,
-            "governance_approvals_collection": 2,
-            "sessions_collection": 1,
-            "source_health_snapshot": 1,
-            "capability_snapshots_collection": 1,
-            "paper_fleet_sessions_collection": 1,
-            "other:/api/governance/rollbacks": 1,
-            "evidence_items_collection": 4
-          },
           "ledger_reads_cumulative": 1,
           "retained_cache": {
-            "cockpit": {
-              "entries": 30,
-              "accounted_bytes": 8814782,
-              "entry_cap": 128,
-              "byte_cap": 67108864
-            },
-            "league": {
-              "entries": 1,
-              "accounted_bytes": 920198,
-              "entry_cap": 16,
-              "byte_cap": 16777216
-            },
-            "fleet": {
-              "entries": 1,
-              "accounted_bytes": 186652,
-              "entry_cap": 32,
-              "byte_cap": 8388608
-            }
+            "cockpit": {"entries": 30, "accounted_bytes": 8814782, "entry_cap": 128, "byte_cap": 67108864},
+            "league": {"entries": 1, "accounted_bytes": 920198, "entry_cap": 16, "byte_cap": 16777216},
+            "fleet": {"entries": 1, "accounted_bytes": 186652, "entry_cap": 32, "byte_cap": 8388608}
           }
         }
       }
@@ -1529,218 +254,27 @@
     "remaining_cpu": "Exact snapshot accounting remains the largest profiled source cost on league/rankings and quarterly routes; five redundant cache insertions/graph walks were removed. Runtime/binding port defensive copies (7065 recursive calls in cockpit, 2277 in portfolio), fleet projection/clone (190 rows, 3895 clone calls), ranking canonicalization and final encoding remain. Formula read has negligible computation; its hosted delay requires shared-process contention evidence, not a per-formula cache."
   },
   "background_jobs": {
-    "provider_readiness": {
-      "source": "core/lifespan.py:refresh_provider_readiness",
-      "cadence_seconds": 30,
-      "execution_and_fixture": "asyncio task + default executor for sync provider probe; cache.refresh over loopback HTTP; provider owner CPU excluded",
-      "before_cpu_seconds_per_run": [
-        0.007142324000000144,
-        0.005574379999998769,
-        0.004884400000001676
-      ],
-      "after_cpu_seconds_per_run": [
-        0.005576251000000809,
-        0.004353706999999929,
-        0.003605456000002505
-      ],
-      "after_median_cpu_seconds": 0.004353706999999929,
-      "estimated_cpu_seconds_per_second": 0.0001451235666666643
-    },
-    "jwks_prewarm": {
-      "source": "core/lifespan.py:_prewarm_jwks_cache",
-      "cadence_seconds": null,
-      "execution_and_fixture": "startup-only asyncio.to_thread; real auth JWKS cache and loopback bytes",
-      "before_cpu_seconds_per_run": [
-        0.0014073709999991024
-      ],
-      "after_cpu_seconds_per_run": [
-        0.0009294910000008372
-      ],
-      "after_median_cpu_seconds": 0.0009294910000008372,
-      "estimated_cpu_seconds_per_second": 0
-    },
-    "health_probe_and_loop12_composition": {
-      "source": "downstream_health_monitor.py:_probe_loop/_probe_all",
-      "cadence_seconds": 30,
-      "execution_and_fixture": "30 s probe; asyncio task, gather and default-executor workers; real SQLite, 32 configured loopback targets plus discovered fixture owner and local heartbeat stubs; PostgreSQL heartbeat body measured separately",
-      "before_cpu_seconds_per_run": [
-        1.2492963760000002,
-        1.5905587840000024,
-        1.6683636459999995
-      ],
-      "after_cpu_seconds_per_run": [
-        1.1855015100000017,
-        0.8897993920000005,
-        0.9010822939999983
-      ],
-      "after_median_cpu_seconds": 0.9010822939999983,
-      "estimated_cpu_seconds_per_second": 0.03003607646666661
-    },
-    "outcome_flush_empty": {
-      "source": "downstream_health_monitor.py:flush_outcomes",
-      "cadence_seconds": 1,
-      "execution_and_fixture": "1 s loop check; empty steady state; real buffering logic; asyncio.run overhead included",
-      "before_cpu_seconds_per_run": [
-        0.006616313000002094,
-        0.003312319999999147,
-        0.0027856479999996964
-      ],
-      "after_cpu_seconds_per_run": [
-        0.0034754210000045305,
-        0.0003205100000016614,
-        0.00017506100000019842
-      ],
-      "after_median_cpu_seconds": 0.0003205100000016614,
-      "estimated_cpu_seconds_per_second": 0.0003205100000016614
-    },
-    "delivery_poll_empty": {
-      "source": "downstream_health_monitor.py:_deliver_due_sync",
-      "cadence_seconds": 1,
-      "execution_and_fixture": "1 s poll; real SQLite quarantine/claim queries; owner POST injected (no external writer)",
-      "before_cpu_seconds_per_run": [
-        0.003103576000000885,
-        0.0023070049999986963,
-        0.0025933169999987626
-      ],
-      "after_cpu_seconds_per_run": [
-        0.002021874000000423,
-        0.0016553240000050096,
-        0.0025286639999961835
-      ],
-      "after_median_cpu_seconds": 0.002021874000000423,
-      "estimated_cpu_seconds_per_second": 0.002021874000000423
-    },
-    "storage_maintenance": {
-      "source": "downstream_health_monitor.py:_run_storage_maintenance",
-      "cadence_seconds": 60.0,
-      "execution_and_fixture": "60 s task + default-executor worker; real prune/vacuum on small local SQLite history, not hosted retained history",
-      "before_cpu_seconds_per_run": [
-        0.01031227300000026,
-        0.0039645690000007505,
-        0.003342059000001285
-      ],
-      "after_cpu_seconds_per_run": [
-        0.008305200000002344,
-        0.003374606999997809,
-        0.003168415000004643
-      ],
-      "after_median_cpu_seconds": 0.003374606999997809,
-      "estimated_cpu_seconds_per_second": 5.6243449999963484e-05
-    },
-    "loop12_heartbeat_writer": {
-      "source": "downstream_health_monitor.py:bff-loop-12-controller-truth",
-      "cadence_seconds": 30,
-      "execution_and_fixture": "30 s after probe, one in flight; real writer heartbeat/merge/schema validation; only upsert persistence injected",
-      "before_cpu_seconds_per_run": [
-        0.009209009999999296,
-        0.009162558999999959,
-        0.0076296159999991175
-      ],
-      "after_cpu_seconds_per_run": [
-        0.00727750500000468,
-        0.005004141000000573,
-        0.00479376100000195
-      ],
-      "after_median_cpu_seconds": 0.005004141000000573,
-      "estimated_cpu_seconds_per_second": 0.00016680470000001907
-    },
-    "startup_replay_empty": {
-      "source": "core/lifespan.py:replay_submitted_commands",
-      "cadence_seconds": null,
-      "execution_and_fixture": "startup-only empty command store; pending recoverable commands run only when present, one task per command",
-      "before_cpu_seconds_per_run": [
-        2.9790000002805073e-05
-      ],
-      "after_cpu_seconds_per_run": [
-        1.2591000000838903e-05
-      ],
-      "after_median_cpu_seconds": 1.2591000000838903e-05,
-      "estimated_cpu_seconds_per_second": 0
-    },
-    "persona_provisioning_pass": {
-      "source": "personas/service.py:_persona_provisioning_reconciler_loop",
-      "cadence_seconds": 5,
-      "execution_and_fixture": "5 s after previous pass; asyncio task -> to_thread -> fresh request scope; 170 typed ledger records, three real pass functions; batch readback and terminal mutation ports injected, enrollment settled and renewal next-check in future",
-      "before_cpu_seconds_per_run": [
-        0.1053311430000008,
-        0.09505355299999962,
-        0.08819202500000145
-      ],
-      "after_cpu_seconds_per_run": [
-        0.0678036660000032,
-        0.060641965000002074,
-        0.06441031399999986
-      ],
-      "after_median_cpu_seconds": 0.06441031399999986,
-      "estimated_cpu_seconds_per_second": 0.012882062799999972
-    },
-    "agora_evidence_empty": {
-      "source": "agora/evidence/worker.py:install_evidence_worker/run_extraction_batch",
-      "cadence_seconds": 5,
-      "execution_and_fixture": "5 s after pass; lifespan wrapper in core/app_factory.py; asyncio task + to_thread; real pending_scopes SQL body through an injected empty durable owner, no PostgreSQL scan/network cost",
-      "before_cpu_seconds_per_run": [
-        5.098999999830767e-05,
-        9.92000000010762e-06,
-        5.7300000015914065e-06
-      ],
-      "after_cpu_seconds_per_run": [
-        4.598900000019057e-05,
-        1.1759999999583215e-05,
-        5.8700000025169174e-06
-      ],
-      "after_median_cpu_seconds": 1.1759999999583215e-05,
-      "estimated_cpu_seconds_per_second": 2.351999999916643e-06
-    },
-    "sse_connected_heartbeat": {
-      "source": "events/router.py:_default_frontend_bff_event_stream",
-      "cadence_seconds": 15,
-      "execution_and_fixture": "one formatted heartbeat per connected liveness subscription / 15 s; simulated sleep; disconnected clients run no generator; authenticated EventStreamService channels block on queues and event/response keepalives, with shutdown-race tasks, not owner polling",
-      "before_cpu_seconds_per_run": [
-        0.0006275219999984927,
-        0.0002323600000018189,
-        0.0004528310000004865
-      ],
-      "after_cpu_seconds_per_run": [
-        0.0005144700000059288,
-        0.0002711699999977668,
-        0.0002292399999959116
-      ],
-      "after_median_cpu_seconds": 0.0002711699999977668,
-      "estimated_cpu_seconds_per_second": 1.807799999985112e-05
-    }
+    "provider_readiness": {"source": "core/lifespan.py:refresh_provider_readiness", "cadence_seconds": 30, "execution_and_fixture": "asyncio task + default executor for sync provider probe; cache.refresh over loopback HTTP; provider owner CPU excluded", "after_median_cpu_seconds": 0.004353706999999929, "estimated_cpu_seconds_per_second": 0.0001451235666666643, "before_median_cpu_seconds": 0.005574379999998769},
+    "jwks_prewarm": {"source": "core/lifespan.py:_prewarm_jwks_cache", "cadence_seconds": null, "execution_and_fixture": "startup-only asyncio.to_thread; real auth JWKS cache and loopback bytes", "after_median_cpu_seconds": 0.0009294910000008372, "estimated_cpu_seconds_per_second": 0, "before_median_cpu_seconds": 0.0014073709999991024},
+    "health_probe_and_loop12_composition": {"source": "downstream_health_monitor.py:_probe_loop/_probe_all", "cadence_seconds": 30, "execution_and_fixture": "30 s probe; asyncio task, gather and default-executor workers; real SQLite, 32 configured loopback targets plus discovered fixture owner and local heartbeat stubs; PostgreSQL heartbeat body measured separately", "after_median_cpu_seconds": 0.9010822939999983, "estimated_cpu_seconds_per_second": 0.03003607646666661, "before_median_cpu_seconds": 1.5905587840000024},
+    "outcome_flush_empty": {"source": "downstream_health_monitor.py:flush_outcomes", "cadence_seconds": 1, "execution_and_fixture": "1 s loop check; empty steady state; real buffering logic; asyncio.run overhead included", "after_median_cpu_seconds": 0.0003205100000016614, "estimated_cpu_seconds_per_second": 0.0003205100000016614, "before_median_cpu_seconds": 0.003312319999999147},
+    "delivery_poll_empty": {"source": "downstream_health_monitor.py:_deliver_due_sync", "cadence_seconds": 1, "execution_and_fixture": "1 s poll; real SQLite quarantine/claim queries; owner POST injected (no external writer)", "after_median_cpu_seconds": 0.002021874000000423, "estimated_cpu_seconds_per_second": 0.002021874000000423, "before_median_cpu_seconds": 0.0025933169999987626},
+    "storage_maintenance": {"source": "downstream_health_monitor.py:_run_storage_maintenance", "cadence_seconds": 60.0, "execution_and_fixture": "60 s task + default-executor worker; real prune/vacuum on small local SQLite history, not hosted retained history", "after_median_cpu_seconds": 0.003374606999997809, "estimated_cpu_seconds_per_second": 5.6243449999963484e-05, "before_median_cpu_seconds": 0.0039645690000007505},
+    "loop12_heartbeat_writer": {"source": "downstream_health_monitor.py:bff-loop-12-controller-truth", "cadence_seconds": 30, "execution_and_fixture": "30 s after probe, one in flight; real writer heartbeat/merge/schema validation; only upsert persistence injected", "after_median_cpu_seconds": 0.005004141000000573, "estimated_cpu_seconds_per_second": 0.00016680470000001907, "before_median_cpu_seconds": 0.009162558999999959},
+    "startup_replay_empty": {"source": "core/lifespan.py:replay_submitted_commands", "cadence_seconds": null, "execution_and_fixture": "startup-only empty command store; pending recoverable commands run only when present, one task per command", "after_median_cpu_seconds": 1.2591000000838903e-05, "estimated_cpu_seconds_per_second": 0, "before_median_cpu_seconds": 2.9790000002805073e-05},
+    "persona_provisioning_pass": {"source": "personas/service.py:_persona_provisioning_reconciler_loop", "cadence_seconds": 5, "execution_and_fixture": "5 s after previous pass; asyncio task -> to_thread -> fresh request scope; 170 typed ledger records, three real pass functions; batch readback and terminal mutation ports injected, enrollment settled and renewal next-check in future", "after_median_cpu_seconds": 0.06441031399999986, "estimated_cpu_seconds_per_second": 0.012882062799999972, "before_median_cpu_seconds": 0.09505355299999962},
+    "agora_evidence_empty": {"source": "agora/evidence/worker.py:install_evidence_worker/run_extraction_batch", "cadence_seconds": 5, "execution_and_fixture": "5 s after pass; lifespan wrapper in core/app_factory.py; asyncio task + to_thread; real pending_scopes SQL body through an injected empty durable owner, no PostgreSQL scan/network cost", "after_median_cpu_seconds": 1.1759999999583215e-05, "estimated_cpu_seconds_per_second": 2.351999999916643e-06, "before_median_cpu_seconds": 9.92000000010762e-06},
+    "sse_connected_heartbeat": {"source": "events/router.py:_default_frontend_bff_event_stream", "cadence_seconds": 15, "execution_and_fixture": "one formatted heartbeat per connected liveness subscription / 15 s; simulated sleep; disconnected clients run no generator; authenticated EventStreamService channels block on queues and event/response keepalives, with shutdown-race tasks, not owner polling", "after_median_cpu_seconds": 0.0002711699999977668, "estimated_cpu_seconds_per_second": 1.807799999985112e-05, "before_median_cpu_seconds": 0.0004528310000004865}
   },
   "background_counts": {
-    "before": {
-      "provider_reads": 3,
-      "loop12_owner_writes": 3,
-      "ledger_scans": 6,
-      "evidence_discovery_reads": 3,
-      "sse_waits": 3
-    },
-    "after": {
-      "provider_reads": 3,
-      "loop12_owner_writes": 3,
-      "ledger_scans": 6,
-      "evidence_discovery_reads": 3,
-      "sse_waits": 3
-    }
+    "before": {"provider_reads": 3, "loop12_owner_writes": 3, "ledger_scans": 6, "evidence_discovery_reads": 3, "sse_waits": 3},
+    "after": {"provider_reads": 3, "loop12_owner_writes": 3, "ledger_scans": 6, "evidence_discovery_reads": 3, "sse_waits": 3}
   },
   "background_estimated_cpu_seconds_per_second_excluding_sse": 0.04563104698333523,
   "background_attribution_conclusion": "The local job sum is far below both the supplied 0.27–0.35 CPU s/s and the new hosted 0.219 CPU s/s. Injected durable owners, small health history and loopback I/O do not model hosted DB history/network/filesystem behavior. No Python identity is inferred for hosted TIDs. Hosted thread attribution is an explicit residual owned by this RC3 WP3.4 chain.",
   "executors": {
     "default_asyncio": "JWKS, provider refresh, monitor probes/storage/delivery, provisioning and evidence use asyncio.to_thread/default executor. Sleeping loop tasks and idle executor threads do not independently poll.",
-    "request_pools": [
-      "AnyIO sync endpoint worker pool",
-      "bff-health-owner-read (16)",
-      "bff-human-inbox-read (4)",
-      "mgmt_human_inbox_contributor (8)",
-      "bff-persona-fleet-read (12)",
-      "bff-management-data-sources (2)",
-      "quarterly evidence pages (at most 8)",
-      "quarterly telemetry runtime reads (bounded by runtime ids/max_workers)",
-      "league allowed-action request pool",
-      "cited evidence source/meeting-detail/item pools (on cited-evidence requests only)"
-    ],
+    "request_pools": ["AnyIO sync endpoint worker pool", "bff-health-owner-read (16)", "bff-human-inbox-read (4)", "mgmt_human_inbox_contributor (8)", "bff-persona-fleet-read (12)", "bff-management-data-sources (2)", "quarterly evidence pages (at most 8)", "quarterly telemetry runtime reads (bounded by runtime ids/max_workers)", "league allowed-action request pool", "cited evidence source/meeting-detail/item pools (on cited-evidence requests only)"],
     "idle_cost": "No work per run when no request/queued task exists; request CPU is included in route profiles. Merely constructing a ThreadPoolExecutor creates no polling job. Pending timed-out or still-running owner work can consume CPU and requires hosted attribution.",
     "interaction_worker_excluded": "agora/interaction/worker.py is started by the separate agora-interaction-worker service/scripts/run_agora_interaction_worker.py, not BFF lifespan."
   },
@@ -1757,1083 +291,31 @@
     "image_digest": "sha256:fedca9fb0d8df94f059056848c85dfd2059c5da3304842183b5df8a80b82a2b6",
     "process": "docker top: sole uvicorn PID 70070; started 2026-11-30T11:41:33.557214384Z",
     "sampling_window_utc": "2026-11-30T12:37:32Z to 2026-11-30T12:38:35Z transport envelope; probe sleeps 60 s between /proc samples",
-    "access_log_counts_for_envelope": {
-      "management_gets": 0,
-      "livez_gets": 6,
-      "version_gets": 4
-    },
+    "access_log_counts_for_envelope": {"management_gets": 0, "livez_gets": 6, "version_gets": 4},
     "idle": {
       "cpu_seconds": 13.149999999999977,
       "threads": {
-        "70070": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.6299999999999955
-        },
-        "71953": {
-          "name": "uvicorn",
-          "cpu_seconds": 1.1499999999999986
-        },
-        "71954": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.14000000000000057
-        },
-        "71955": {
-          "name": "uvicorn",
-          "cpu_seconds": 2.3200000000000003
-        },
-        "72002": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.15000000000000568
-        },
-        "72003": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.20000000000000284
-        },
-        "72006": {
-          "name": "uvicorn",
-          "cpu_seconds": 1.5700000000000003
-        },
-        "72007": {
-          "name": "uvicorn",
-          "cpu_seconds": 1.3599999999999994
-        },
-        "72008": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.9100000000000037
-        },
-        "72009": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.1600000000000037
-        },
-        "72010": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.12999999999999545
-        },
-        "72012": {
-          "name": "uvicorn",
-          "cpu_seconds": 1.240000000000002
-        },
-        "72014": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.09000000000000341
-        },
-        "72016": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.09999999999999432
-        },
-        "72017": {
-          "name": "uvicorn",
-          "cpu_seconds": 1.6500000000000057
-        },
-        "72018": {
-          "name": "uvicorn",
-          "cpu_seconds": 1.2100000000000009
-        },
-        "72019": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.10000000000000142
-        },
-        "101285": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "101286": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "101287": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "101288": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "101289": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196283": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196286": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196287": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196288": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196289": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196290": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196291": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196292": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196318": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196319": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196323": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196324": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196412": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196413": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196414": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196415": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196894": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196895": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196897": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196898": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196899": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196900": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "196902": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197627": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197628": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197629": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197917": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197918": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197919": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197920": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197921": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197922": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197923": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197924": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197926": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197928": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197929": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "197933": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "198263": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "198264": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "198277": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "198297": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "198298": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "200431": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "221333": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "221334": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "222458": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "222459": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "222461": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "222467": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "222707": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "224253": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.0
-        },
-        "231326": {
-          "name": "uvicorn",
-          "cpu_seconds": 0.040000000000000036
-        }
+        "70070": {"name": "uvicorn", "cpu_seconds": 0.6299999999999955},
+        "71953": {"name": "uvicorn", "cpu_seconds": 1.1499999999999986},
+        "71954": {"name": "uvicorn", "cpu_seconds": 0.14000000000000057},
+        "71955": {"name": "uvicorn", "cpu_seconds": 2.3200000000000003},
+        "72002": {"name": "uvicorn", "cpu_seconds": 0.15000000000000568},
+        "72003": {"name": "uvicorn", "cpu_seconds": 0.20000000000000284},
+        "72006": {"name": "uvicorn", "cpu_seconds": 1.5700000000000003},
+        "72007": {"name": "uvicorn", "cpu_seconds": 1.3599999999999994},
+        "72008": {"name": "uvicorn", "cpu_seconds": 0.9100000000000037},
+        "72009": {"name": "uvicorn", "cpu_seconds": 0.1600000000000037},
+        "72010": {"name": "uvicorn", "cpu_seconds": 0.12999999999999545},
+        "72012": {"name": "uvicorn", "cpu_seconds": 1.240000000000002},
+        "72014": {"name": "uvicorn", "cpu_seconds": 0.09000000000000341},
+        "72016": {"name": "uvicorn", "cpu_seconds": 0.09999999999999432},
+        "72017": {"name": "uvicorn", "cpu_seconds": 1.6500000000000057},
+        "72018": {"name": "uvicorn", "cpu_seconds": 1.2100000000000009},
+        "72019": {"name": "uvicorn", "cpu_seconds": 0.10000000000000142},
+        "231326": {"name": "uvicorn", "cpu_seconds": 0.040000000000000036}
       },
-      "before": {
-        "process": {
-          "cpu": 918.61,
-          "start_ticks": 38248231,
-          "name": "uvicorn"
-        },
-        "threads": {
-          "70070": {
-            "cpu": 129.24,
-            "start_ticks": 38248231,
-            "name": "uvicorn"
-          },
-          "71953": {
-            "cpu": 37.79,
-            "start_ticks": 38250087,
-            "name": "uvicorn"
-          },
-          "71954": {
-            "cpu": 55.18,
-            "start_ticks": 38250093,
-            "name": "uvicorn"
-          },
-          "71955": {
-            "cpu": 38.07,
-            "start_ticks": 38250093,
-            "name": "uvicorn"
-          },
-          "72002": {
-            "cpu": 55.8,
-            "start_ticks": 38250122,
-            "name": "uvicorn"
-          },
-          "72003": {
-            "cpu": 35.44,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72006": {
-            "cpu": 48.53,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72007": {
-            "cpu": 43.61,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72008": {
-            "cpu": 34.72,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72009": {
-            "cpu": 37.33,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72010": {
-            "cpu": 37.99,
-            "start_ticks": 38250124,
-            "name": "uvicorn"
-          },
-          "72012": {
-            "cpu": 44.15,
-            "start_ticks": 38250124,
-            "name": "uvicorn"
-          },
-          "72014": {
-            "cpu": 44.68,
-            "start_ticks": 38250124,
-            "name": "uvicorn"
-          },
-          "72016": {
-            "cpu": 37.59,
-            "start_ticks": 38250125,
-            "name": "uvicorn"
-          },
-          "72017": {
-            "cpu": 43.23,
-            "start_ticks": 38250125,
-            "name": "uvicorn"
-          },
-          "72018": {
-            "cpu": 44.08,
-            "start_ticks": 38250125,
-            "name": "uvicorn"
-          },
-          "72019": {
-            "cpu": 41.75,
-            "start_ticks": 38250126,
-            "name": "uvicorn"
-          },
-          "101285": {
-            "cpu": 0.08,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "101286": {
-            "cpu": 0.01,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "101287": {
-            "cpu": 0.01,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "101288": {
-            "cpu": 0.01,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "101289": {
-            "cpu": 0.01,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "196283": {
-            "cpu": 3.79,
-            "start_ticks": 38378367,
-            "name": "uvicorn"
-          },
-          "196286": {
-            "cpu": 0.08,
-            "start_ticks": 38378371,
-            "name": "uvicorn"
-          },
-          "196287": {
-            "cpu": 0.37,
-            "start_ticks": 38378371,
-            "name": "uvicorn"
-          },
-          "196288": {
-            "cpu": 0.06,
-            "start_ticks": 38378371,
-            "name": "uvicorn"
-          },
-          "196289": {
-            "cpu": 0.14,
-            "start_ticks": 38378371,
-            "name": "uvicorn"
-          },
-          "196290": {
-            "cpu": 0.0,
-            "start_ticks": 38378372,
-            "name": "uvicorn"
-          },
-          "196291": {
-            "cpu": 0.02,
-            "start_ticks": 38378372,
-            "name": "uvicorn"
-          },
-          "196292": {
-            "cpu": 0.32,
-            "start_ticks": 38378372,
-            "name": "uvicorn"
-          },
-          "196318": {
-            "cpu": 0.03,
-            "start_ticks": 38378380,
-            "name": "uvicorn"
-          },
-          "196319": {
-            "cpu": 0.01,
-            "start_ticks": 38378381,
-            "name": "uvicorn"
-          },
-          "196323": {
-            "cpu": 0.02,
-            "start_ticks": 38378388,
-            "name": "uvicorn"
-          },
-          "196324": {
-            "cpu": 0.01,
-            "start_ticks": 38378390,
-            "name": "uvicorn"
-          },
-          "196412": {
-            "cpu": 0.0,
-            "start_ticks": 38378441,
-            "name": "uvicorn"
-          },
-          "196413": {
-            "cpu": 0.0,
-            "start_ticks": 38378441,
-            "name": "uvicorn"
-          },
-          "196414": {
-            "cpu": 0.0,
-            "start_ticks": 38378441,
-            "name": "uvicorn"
-          },
-          "196415": {
-            "cpu": 0.0,
-            "start_ticks": 38378441,
-            "name": "uvicorn"
-          },
-          "196894": {
-            "cpu": 1.82,
-            "start_ticks": 38378988,
-            "name": "uvicorn"
-          },
-          "196895": {
-            "cpu": 1.48,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196897": {
-            "cpu": 1.84,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196898": {
-            "cpu": 1.07,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196899": {
-            "cpu": 1.02,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196900": {
-            "cpu": 1.42,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196902": {
-            "cpu": 1.81,
-            "start_ticks": 38378990,
-            "name": "uvicorn"
-          },
-          "197627": {
-            "cpu": 1.54,
-            "start_ticks": 38379598,
-            "name": "uvicorn"
-          },
-          "197628": {
-            "cpu": 0.99,
-            "start_ticks": 38379598,
-            "name": "uvicorn"
-          },
-          "197629": {
-            "cpu": 1.23,
-            "start_ticks": 38379598,
-            "name": "uvicorn"
-          },
-          "197917": {
-            "cpu": 0.3,
-            "start_ticks": 38380006,
-            "name": "uvicorn"
-          },
-          "197918": {
-            "cpu": 0.37,
-            "start_ticks": 38380006,
-            "name": "uvicorn"
-          },
-          "197919": {
-            "cpu": 0.2,
-            "start_ticks": 38380006,
-            "name": "uvicorn"
-          },
-          "197920": {
-            "cpu": 0.37,
-            "start_ticks": 38380006,
-            "name": "uvicorn"
-          },
-          "197921": {
-            "cpu": 0.74,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197922": {
-            "cpu": 0.35,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197923": {
-            "cpu": 0.21,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197924": {
-            "cpu": 0.0,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197926": {
-            "cpu": 0.01,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197928": {
-            "cpu": 0.01,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197929": {
-            "cpu": 0.01,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197933": {
-            "cpu": 0.57,
-            "start_ticks": 38380008,
-            "name": "uvicorn"
-          },
-          "198263": {
-            "cpu": 1.3,
-            "start_ticks": 38380253,
-            "name": "uvicorn"
-          },
-          "198264": {
-            "cpu": 1.79,
-            "start_ticks": 38380254,
-            "name": "uvicorn"
-          },
-          "198277": {
-            "cpu": 0.33,
-            "start_ticks": 38380277,
-            "name": "uvicorn"
-          },
-          "198297": {
-            "cpu": 0.16,
-            "start_ticks": 38380282,
-            "name": "uvicorn"
-          },
-          "198298": {
-            "cpu": 0.3,
-            "start_ticks": 38380283,
-            "name": "uvicorn"
-          },
-          "200431": {
-            "cpu": 0.01,
-            "start_ticks": 38382150,
-            "name": "uvicorn"
-          },
-          "221333": {
-            "cpu": 0.27,
-            "start_ticks": 38402418,
-            "name": "uvicorn"
-          },
-          "221334": {
-            "cpu": 0.37,
-            "start_ticks": 38402419,
-            "name": "uvicorn"
-          },
-          "222458": {
-            "cpu": 0.12,
-            "start_ticks": 38403391,
-            "name": "uvicorn"
-          },
-          "222459": {
-            "cpu": 0.08,
-            "start_ticks": 38403393,
-            "name": "uvicorn"
-          },
-          "222461": {
-            "cpu": 0.04,
-            "start_ticks": 38403397,
-            "name": "uvicorn"
-          },
-          "222467": {
-            "cpu": 0.48,
-            "start_ticks": 38403399,
-            "name": "uvicorn"
-          },
-          "222707": {
-            "cpu": 0.0,
-            "start_ticks": 38403656,
-            "name": "uvicorn"
-          },
-          "224253": {
-            "cpu": 0.0,
-            "start_ticks": 38404984,
-            "name": "uvicorn"
-          },
-          "231326": {
-            "cpu": 4.04,
-            "start_ticks": 38411708,
-            "name": "uvicorn"
-          }
-        }
-      },
-      "after": {
-        "process": {
-          "cpu": 931.76,
-          "start_ticks": 38248231,
-          "name": "uvicorn"
-        },
-        "threads": {
-          "70070": {
-            "cpu": 129.87,
-            "start_ticks": 38248231,
-            "name": "uvicorn"
-          },
-          "71953": {
-            "cpu": 38.94,
-            "start_ticks": 38250087,
-            "name": "uvicorn"
-          },
-          "71954": {
-            "cpu": 55.32,
-            "start_ticks": 38250093,
-            "name": "uvicorn"
-          },
-          "71955": {
-            "cpu": 40.39,
-            "start_ticks": 38250093,
-            "name": "uvicorn"
-          },
-          "72002": {
-            "cpu": 55.95,
-            "start_ticks": 38250122,
-            "name": "uvicorn"
-          },
-          "72003": {
-            "cpu": 35.64,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72006": {
-            "cpu": 50.1,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72007": {
-            "cpu": 44.97,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72008": {
-            "cpu": 35.63,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72009": {
-            "cpu": 37.49,
-            "start_ticks": 38250123,
-            "name": "uvicorn"
-          },
-          "72010": {
-            "cpu": 38.12,
-            "start_ticks": 38250124,
-            "name": "uvicorn"
-          },
-          "72012": {
-            "cpu": 45.39,
-            "start_ticks": 38250124,
-            "name": "uvicorn"
-          },
-          "72014": {
-            "cpu": 44.77,
-            "start_ticks": 38250124,
-            "name": "uvicorn"
-          },
-          "72016": {
-            "cpu": 37.69,
-            "start_ticks": 38250125,
-            "name": "uvicorn"
-          },
-          "72017": {
-            "cpu": 44.88,
-            "start_ticks": 38250125,
-            "name": "uvicorn"
-          },
-          "72018": {
-            "cpu": 45.29,
-            "start_ticks": 38250125,
-            "name": "uvicorn"
-          },
-          "72019": {
-            "cpu": 41.85,
-            "start_ticks": 38250126,
-            "name": "uvicorn"
-          },
-          "101285": {
-            "cpu": 0.08,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "101286": {
-            "cpu": 0.01,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "101287": {
-            "cpu": 0.01,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "101288": {
-            "cpu": 0.01,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "101289": {
-            "cpu": 0.01,
-            "start_ticks": 38279453,
-            "name": "uvicorn"
-          },
-          "196283": {
-            "cpu": 3.79,
-            "start_ticks": 38378367,
-            "name": "uvicorn"
-          },
-          "196286": {
-            "cpu": 0.08,
-            "start_ticks": 38378371,
-            "name": "uvicorn"
-          },
-          "196287": {
-            "cpu": 0.37,
-            "start_ticks": 38378371,
-            "name": "uvicorn"
-          },
-          "196288": {
-            "cpu": 0.06,
-            "start_ticks": 38378371,
-            "name": "uvicorn"
-          },
-          "196289": {
-            "cpu": 0.14,
-            "start_ticks": 38378371,
-            "name": "uvicorn"
-          },
-          "196290": {
-            "cpu": 0.0,
-            "start_ticks": 38378372,
-            "name": "uvicorn"
-          },
-          "196291": {
-            "cpu": 0.02,
-            "start_ticks": 38378372,
-            "name": "uvicorn"
-          },
-          "196292": {
-            "cpu": 0.32,
-            "start_ticks": 38378372,
-            "name": "uvicorn"
-          },
-          "196318": {
-            "cpu": 0.03,
-            "start_ticks": 38378380,
-            "name": "uvicorn"
-          },
-          "196319": {
-            "cpu": 0.01,
-            "start_ticks": 38378381,
-            "name": "uvicorn"
-          },
-          "196323": {
-            "cpu": 0.02,
-            "start_ticks": 38378388,
-            "name": "uvicorn"
-          },
-          "196324": {
-            "cpu": 0.01,
-            "start_ticks": 38378390,
-            "name": "uvicorn"
-          },
-          "196412": {
-            "cpu": 0.0,
-            "start_ticks": 38378441,
-            "name": "uvicorn"
-          },
-          "196413": {
-            "cpu": 0.0,
-            "start_ticks": 38378441,
-            "name": "uvicorn"
-          },
-          "196414": {
-            "cpu": 0.0,
-            "start_ticks": 38378441,
-            "name": "uvicorn"
-          },
-          "196415": {
-            "cpu": 0.0,
-            "start_ticks": 38378441,
-            "name": "uvicorn"
-          },
-          "196894": {
-            "cpu": 1.82,
-            "start_ticks": 38378988,
-            "name": "uvicorn"
-          },
-          "196895": {
-            "cpu": 1.48,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196897": {
-            "cpu": 1.84,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196898": {
-            "cpu": 1.07,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196899": {
-            "cpu": 1.02,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196900": {
-            "cpu": 1.42,
-            "start_ticks": 38378989,
-            "name": "uvicorn"
-          },
-          "196902": {
-            "cpu": 1.81,
-            "start_ticks": 38378990,
-            "name": "uvicorn"
-          },
-          "197627": {
-            "cpu": 1.54,
-            "start_ticks": 38379598,
-            "name": "uvicorn"
-          },
-          "197628": {
-            "cpu": 0.99,
-            "start_ticks": 38379598,
-            "name": "uvicorn"
-          },
-          "197629": {
-            "cpu": 1.23,
-            "start_ticks": 38379598,
-            "name": "uvicorn"
-          },
-          "197917": {
-            "cpu": 0.3,
-            "start_ticks": 38380006,
-            "name": "uvicorn"
-          },
-          "197918": {
-            "cpu": 0.37,
-            "start_ticks": 38380006,
-            "name": "uvicorn"
-          },
-          "197919": {
-            "cpu": 0.2,
-            "start_ticks": 38380006,
-            "name": "uvicorn"
-          },
-          "197920": {
-            "cpu": 0.37,
-            "start_ticks": 38380006,
-            "name": "uvicorn"
-          },
-          "197921": {
-            "cpu": 0.74,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197922": {
-            "cpu": 0.35,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197923": {
-            "cpu": 0.21,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197924": {
-            "cpu": 0.0,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197926": {
-            "cpu": 0.01,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197928": {
-            "cpu": 0.01,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197929": {
-            "cpu": 0.01,
-            "start_ticks": 38380007,
-            "name": "uvicorn"
-          },
-          "197933": {
-            "cpu": 0.57,
-            "start_ticks": 38380008,
-            "name": "uvicorn"
-          },
-          "198263": {
-            "cpu": 1.3,
-            "start_ticks": 38380253,
-            "name": "uvicorn"
-          },
-          "198264": {
-            "cpu": 1.79,
-            "start_ticks": 38380254,
-            "name": "uvicorn"
-          },
-          "198277": {
-            "cpu": 0.33,
-            "start_ticks": 38380277,
-            "name": "uvicorn"
-          },
-          "198297": {
-            "cpu": 0.16,
-            "start_ticks": 38380282,
-            "name": "uvicorn"
-          },
-          "198298": {
-            "cpu": 0.3,
-            "start_ticks": 38380283,
-            "name": "uvicorn"
-          },
-          "200431": {
-            "cpu": 0.01,
-            "start_ticks": 38382150,
-            "name": "uvicorn"
-          },
-          "221333": {
-            "cpu": 0.27,
-            "start_ticks": 38402418,
-            "name": "uvicorn"
-          },
-          "221334": {
-            "cpu": 0.37,
-            "start_ticks": 38402419,
-            "name": "uvicorn"
-          },
-          "222458": {
-            "cpu": 0.12,
-            "start_ticks": 38403391,
-            "name": "uvicorn"
-          },
-          "222459": {
-            "cpu": 0.08,
-            "start_ticks": 38403393,
-            "name": "uvicorn"
-          },
-          "222461": {
-            "cpu": 0.04,
-            "start_ticks": 38403397,
-            "name": "uvicorn"
-          },
-          "222467": {
-            "cpu": 0.48,
-            "start_ticks": 38403399,
-            "name": "uvicorn"
-          },
-          "222707": {
-            "cpu": 0.0,
-            "start_ticks": 38403656,
-            "name": "uvicorn"
-          },
-          "224253": {
-            "cpu": 0.0,
-            "start_ticks": 38404984,
-            "name": "uvicorn"
-          },
-          "231326": {
-            "cpu": 4.08,
-            "start_ticks": 38411708,
-            "name": "uvicorn"
-          }
-        }
-      }
+      "thread_count": 75,
+      "zero_cpu_thread_count": 57
     },
     "cpu_seconds_per_second": 0.2191666666666663,
     "source_of_thread_names": "Linux comm only (uvicorn), not Python thread function names"
@@ -2853,83 +335,27 @@
     "before_command": "python3 tests/test_cockpit_idle_and_routes_cpu.py --pid <uvicorn-pid> --base-url <local-bff-origin> --idle-only",
     "after_command": "COCKPIT_AUTHORIZATION=<existing read-only session> python3 tests/test_cockpit_idle_and_routes_cpu.py --pid <uvicorn-pid> --base-url <local-bff-origin>",
     "bounds": "All 70 GETs 200, median slowest <4.0 s, median summed process CPU/round <3.5 s; /proc before/after idle thread splits; inspect access log for no Management traffic during idle.",
-    "remaining_required_evidence": [
-      "Deployed exact BFF version and expected steady-service health/version inventory",
-      "After idle60/thread split",
-      "Ten cockpit rounds with route statuses and CPU",
-      "First Root crawl has no failed read on control-room/cockpit/trading-pulse",
-      "Unmodified probe:trading-pulse-operator passes"
-    ],
+    "remaining_required_evidence": ["Deployed exact BFF version and expected steady-service health/version inventory", "After idle60/thread split", "Ten cockpit rounds with route statuses and CPU", "First Root crawl has no failed read on control-room/cockpit/trading-pulse", "Unmodified probe:trading-pulse-operator passes"],
     "not_a_ci_gate": "These hosted numbers are acceptance facts, not new required-check thresholds or dev blocking functional gates."
   },
   "validation": [
-    {
-      "command": "timeout 200 python -m pytest -xq test_cockpit_idle_and_routes_cpu.py test_cockpit_fanout_cpu.py test_trading_pulse_snapshot_freshness.py (with profile/baseline output envs)",
-      "result": "23 passed, exit 0, 179.44 s; all seven/nine nonvolatile response fields equal archived base"
-    },
-    {
-      "command": "timeout 240 python -m pytest -q test_downstream_health_monitor.py test_bff_management_cockpit.py test_bff_b3_trading_pulse.py test_bff_b3_persona_fleet.py test_persona_fleet_shared_read.py test_bff_pm12_persona_league.py test_persona_league_concurrent_read.py test_pm12_request_scoped_reads.py",
-      "result": "292 passed, 1 skipped, exit 0, 156.81 s"
-    },
-    {
-      "command": "timeout 240 python -m pytest -q test_quarterly_ranking_read_latency.py test_capital_router.py test_management_read_models_router.py test_management_read_budget.py test_event_loop_owner_reads_guard.py test_persona_provisioning_reconcile.py test_bff_test_architecture.py",
-      "result": "183 passed, exit 0, 159.17 s"
-    },
-    {
-      "command": "timeout 100 python -m pytest -q test_cockpit_idle_and_routes_cpu.py test_downstream_health_monitor.py -k \"loop_12 or registry or empty_health_flush or directory_wrapper\"",
-      "result": "4 passed, exit 0, 13.95 s, after heartbeat context retention safeguard"
-    },
-    {
-      "command": "python tests/test_cockpit_idle_and_routes_cpu.py --help",
-      "result": "exit 0, stdlib CLI parsed without pytest/BFF imports"
-    },
-    {
-      "command": "predeploy stdlib CLI over pinned-host direct SSH, PID 70070, --idle-only, timeout 85",
-      "result": "exit 0; idle 13.15 CPU s/60 s, 75 final threads, 0 Management GETs in 63 s access-log envelope"
-    },
-    {
-      "command": "timeout 180 python -m pytest -q test_bff_downstream_health_monitor.py",
-      "result": "89 passed, exit 0, 25.35 s"
-    },
-    {
-      "command": "timeout 60 python scripts/check_storage_manifest.py",
-      "result": "exit 0; passed=true, failures=[]; 382 writer entries, cache budget validated"
-    },
-    {
-      "command": "timeout 60 python -m pytest -q test_cockpit_idle_and_routes_cpu.py -k directory_wrapper",
-      "result": "exit 0; duplicate directory and all four nested pcr transport sizing paths absent; owner and ledger reads remain once"
-    }
+    {"command": "timeout 200 python -m pytest -xq test_cockpit_idle_and_routes_cpu.py test_cockpit_fanout_cpu.py test_trading_pulse_snapshot_freshness.py (with profile/baseline output envs)", "result": "23 passed, exit 0, 179.44 s; all seven/nine nonvolatile response fields equal archived base"},
+    {"command": "timeout 240 python -m pytest -q test_downstream_health_monitor.py test_bff_management_cockpit.py test_bff_b3_trading_pulse.py test_bff_b3_persona_fleet.py test_persona_fleet_shared_read.py test_bff_pm12_persona_league.py test_persona_league_concurrent_read.py test_pm12_request_scoped_reads.py", "result": "292 passed, 1 skipped, exit 0, 156.81 s"},
+    {"command": "timeout 240 python -m pytest -q test_quarterly_ranking_read_latency.py test_capital_router.py test_management_read_models_router.py test_management_read_budget.py test_event_loop_owner_reads_guard.py test_persona_provisioning_reconcile.py test_bff_test_architecture.py", "result": "183 passed, exit 0, 159.17 s"},
+    {"command": "timeout 100 python -m pytest -q test_cockpit_idle_and_routes_cpu.py test_downstream_health_monitor.py -k \"loop_12 or registry or empty_health_flush or directory_wrapper\"", "result": "4 passed, exit 0, 13.95 s, after heartbeat context retention safeguard"},
+    {"command": "python tests/test_cockpit_idle_and_routes_cpu.py --help", "result": "exit 0, stdlib CLI parsed without pytest/BFF imports"},
+    {"command": "predeploy stdlib CLI over pinned-host direct SSH, PID 70070, --idle-only, timeout 85", "result": "exit 0; idle 13.15 CPU s/60 s, 75 final threads, 0 Management GETs in 63 s access-log envelope"},
+    {"command": "timeout 180 python -m pytest -q test_bff_downstream_health_monitor.py", "result": "89 passed, exit 0, 25.35 s"},
+    {"command": "timeout 60 python scripts/check_storage_manifest.py", "result": "exit 0; passed=true, failures=[]; 382 writer entries, cache budget validated"},
+    {"command": "timeout 60 python -m pytest -q test_cockpit_idle_and_routes_cpu.py -k directory_wrapper", "result": "exit 0; duplicate directory and all four nested pcr transport sizing paths absent; owner and ledger reads remain once"},
+    {"command": "python3 /tmp/compact-cockpit-evidence-20261130.py; python3 scripts/git/diff_budget.py --base a51ff49ba --head HEAD", "result": "Evidence-only review repair: retain all eleven jobs, seven route CPU summaries, stable payload hashes, counts, budgets and residuals; original raw output is retrievable by ancestor commit/blob and SHA-256. JSON roundtrip, summary comparisons, git diff --check and worktree diff-budget validation pass (365 docs/evidence additions, file 361 lines). Focused registry/empty_health_flush/directory_wrapper tests: 4 passed, 3 deselected, exit 0 in 12.05 s using /tmp/bff-ledger-reuse-venv/bin/python with timeout 90; committed diff-budget validation follows."}
   ],
   "residual_findings": [
-    {
-      "class": "RC3 WP3.4",
-      "finding": "Hosted idle TIDs are still not mapped to Python job/function identities; local model (~0.05 CPU s/s) does not explain hosted ~0.219–0.35. No speculative attribution.",
-      "owner": "Existing cockpit chain / registry remediation coordinator 52a1dacf",
-      "required_disposition": "Correlate Python stacks/native thread ids or equivalent read-only profiling on hosted; run postdeploy per-thread comparison and ten rounds."
-    },
-    {
-      "class": "RC3 WP3.4",
-      "finding": "Local route CPU timings are inconsistent in direction. Port copies, fleet kernels and ranking canonicalization remain; a five-round production-only median increased in this sample.",
-      "owner": "Existing cockpit chain",
-      "required_disposition": "Do not call the <4 s/<3.5 CPU s bound met or source CPU improvement proved; judge on hosted postdeploy evidence and pursue remaining hot paths if bounds miss."
-    },
-    {
-      "class": "RC3 / existing provisioning owner",
-      "finding": "Stable provisioning background fixture scans 170 typed ledger records twice per pass (6 scans/3 passes), and observed persona-owner lookups remain. PERSONA-AGENT-PROVISION-20261112 shares those functions; no provisioning function changed here.",
-      "owner": "Existing persona provisioning chain",
-      "required_disposition": "Attach repeated-scan/read finding to its current owner rather than open a duplicate symptom task."
-    },
-    {
-      "class": "RC3 WP3.1 storage manifest",
-      "finding": "Historical entries downstream_health.sqlite3 and services/control-plane/bff/downstream_health_monitor.py still say unbounded/unreviewed despite the existing storage-bound evidence.",
-      "owner": "Existing RC3 storage owner",
-      "required_disposition": "Reconcile register/manifest with the storage-bound source and hosted retention evidence; no new writer or silent cap claim in this task."
-    },
-    {
-      "class": "RC4 hosted identity",
-      "finding": "Read-only public FE deployment.json still names BFF 7a71cef60 while /bff/version served b2e3772ee during this sample. No accepted pair claim is derived from the FE manifest.",
-      "owner": "Delivery infrastructure / existing exact-version chain",
-      "required_disposition": "Use current hosted manifest plus service inventory when accepting the postmerge release; this worker made no deployment metadata changes."
-    }
-  ]
+    {"class": "RC3 WP3.4", "finding": "Hosted idle TIDs are still not mapped to Python job/function identities; local model (~0.05 CPU s/s) does not explain hosted ~0.219–0.35. No speculative attribution.", "owner": "Existing cockpit chain / registry remediation coordinator 52a1dacf", "required_disposition": "Correlate Python stacks/native thread ids or equivalent read-only profiling on hosted; run postdeploy per-thread comparison and ten rounds."},
+    {"class": "RC3 WP3.4", "finding": "Local route CPU timings are inconsistent in direction. Port copies, fleet kernels and ranking canonicalization remain; a five-round production-only median increased in this sample.", "owner": "Existing cockpit chain", "required_disposition": "Do not call the <4 s/<3.5 CPU s bound met or source CPU improvement proved; judge on hosted postdeploy evidence and pursue remaining hot paths if bounds miss."},
+    {"class": "RC3 / existing provisioning owner", "finding": "Stable provisioning background fixture scans 170 typed ledger records twice per pass (6 scans/3 passes), and observed persona-owner lookups remain. PERSONA-AGENT-PROVISION-20261112 shares those functions; no provisioning function changed here.", "owner": "Existing persona provisioning chain", "required_disposition": "Attach repeated-scan/read finding to its current owner rather than open a duplicate symptom task."},
+    {"class": "RC3 WP3.1 storage manifest", "finding": "Historical entries downstream_health.sqlite3 and services/control-plane/bff/downstream_health_monitor.py still say unbounded/unreviewed despite the existing storage-bound evidence.", "owner": "Existing RC3 storage owner", "required_disposition": "Reconcile register/manifest with the storage-bound source and hosted retention evidence; no new writer or silent cap claim in this task."},
+    {"class": "RC4 hosted identity", "finding": "Read-only public FE deployment.json still names BFF 7a71cef60 while /bff/version served b2e3772ee during this sample. No accepted pair claim is derived from the FE manifest.", "owner": "Delivery infrastructure / existing exact-version chain", "required_disposition": "Use current hosted manifest plus service inventory when accepting the postmerge release; this worker made no deployment metadata changes."}
+  ],
+  "raw_evidence": {"repository": "ajoe734/pantheon", "commit": "782a3db4e6608cc3824db6b100381ddf0a115913", "path": "docs/deployment/evidence/BFF-COCKPIT-CPU-IDLE-AND-ROUTES-20261130/evidence.json", "git_blob": "ce64e18f95a02d1e785837817d674462a505956f", "sha256": "23430f5111f3911ecb0a0662750d884841d80a9f1c6b66e810d5d036c3b71f34", "bytes": 105046, "retrieve": "git show 782a3db4e6608cc3824db6b100381ddf0a115913:docs/deployment/evidence/BFF-COCKPIT-CPU-IDLE-AND-ROUTES-20261130/evidence.json", "contents": "Complete original inventory samples, top-ten function profiles, five cold rounds, cold/warm cache counts and all /proc snapshots. This ancestor commit is the durable raw output; no temporary file is required."}
 }
