@@ -3487,7 +3487,6 @@ def main() -> int:  # pragma: no cover
                     runtime_manager_url,
                     runtime_manager_auth,
                     raise_on_error=True,
-                    now_iso=now_iso,
                 )
                 log.info(
                     "Discovered %d paper bindings for production or retired pending expiry",

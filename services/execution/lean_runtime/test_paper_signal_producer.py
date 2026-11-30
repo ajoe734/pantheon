@@ -5592,6 +5592,12 @@ def test_retirement_expiry_passes_real_telemetry_binding_admission_at_cutover():
 def test_runner_keeps_retired_bindings_out_of_agora_consumer_and_active_count(tmp_path):
     retired = {"binding_id": "old", "status": "retired"}
     active = {"binding_id": "new", "status": "active"}
+
+    # Keep the runner's discovery contract compatible with deployment health
+    # recovery callers; discovery owns its production clock.
+    def discover(url, token=None, *, raise_on_error=False):
+        return [active, retired]
+
     producer = MagicMock()
     producer.tick.return_value = {"old": 0, "new": 0}
     producer.degraded_bindings = {}
@@ -5604,7 +5610,7 @@ def test_runner_keeps_retired_bindings_out_of_agora_consumer_and_active_count(tm
          patch.object(_psp, "_runner_strategy"), patch.object(_psp, "_redis_store_factory"), \
          patch.object(_psp, "expression_startup_report", return_value=("test", None)), \
          patch.object(_psp, "PaperSignalProducer", return_value=producer), \
-         patch.object(_psp, "fetch_eligible_paper_bindings", return_value=[active, retired]), \
+         patch.object(_psp, "fetch_eligible_paper_bindings", side_effect=discover), \
          patch("services.execution.lean_runtime.agora_paper_intent_consumer.consumer_status_from_env",
                return_value=(consumer, {"state": "configured"})):
         assert main() == 0
