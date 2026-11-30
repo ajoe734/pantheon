@@ -547,6 +547,23 @@ def test_real_return_without_correction_packet_is_pending_then_seen_without_rece
     assert r["pending"] and r["return_feedback"][0]["status"] == "seen", r
 
 
+def test_current_return_stays_seen_and_requires_same_ticket_resubmission():
+    d = returned_chain()
+    t = d[TP]
+    returned = t["lifecycle_history"][4]
+    t.update(action_state="returned", revision=4, review_decision=returned["review_decision"],
+             evidence_refs=returned["evidence_refs"], lifecycle_history=t["lifecycle_history"][:5])
+    d.pop(RPP)
+    cycle = d[PP]["data"]["persona_cycle"]
+    cycle.update(meeting_action_attempts=[])
+    cycle["decisions"][0]["status"] = "rejected"
+    r = run(d)
+    assert r["pending"] and not r["failed"] and not r["unavailable"], r
+    assert r["return_feedback"][0]["status"] == "seen"
+    assert f"independent_acceptance:{TID}" in r["pending_observations"]
+    assert f"persona_return_correction:{TID}:seen" in r["pending_observations"]
+
+
 @pytest.mark.parametrize("change,expected", [
     (lambda row: row["review_decision"].update(reason="substituted"), "return_feedback_unbound"),
     (lambda row: row["review_decision"].update(reviewed_by="other"), "return_feedback_unbound"),
@@ -554,6 +571,8 @@ def test_real_return_without_correction_packet_is_pending_then_seen_without_rece
     (lambda row: row["review_decision"].update(submission_revision=2), "return_feedback_unbound"),
     (lambda row: row["prior_submission"].update(revision=1), "return_feedback_unbound"),
     (lambda row: row["prior_submission"]["evidence_refs"][0].update(checksum="changed"), "return_feedback_unbound"),
+    (lambda row: row["prior_submission"]["evidence_refs"][0].update(tenant_id="foreign"), "return_feedback_unbound"),
+    (lambda row: row["prior_submission"].update(evidence_refs=row["prior_submission"]["evidence_refs"] * 9), "return_feedback_unbound"),
     (lambda row: row.update(evidence_refs=copy.deepcopy(row["prior_submission"]["evidence_refs"])), "return_feedback_unbound"),
     (lambda row: row.update(accepted=True), "return_feedback_unbound"),
     (lambda row: row.update(accountable_persona_id="foreign"), "return_scope_mismatch"),
@@ -588,6 +607,7 @@ def test_return_must_resolve_anchor_in_the_specific_public_case_cited(change):
     (lambda d: d[PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]["result"].update(revision=3), "return_corrected_receipt_unbound"),
     (lambda d: d[TP]["lifecycle_history"][5].update(accountable_owner="foreign"), "return_corrected_receipt_unbound"),
     (lambda d: d[PP]["data"].update(created_at="2026-11-26T09:03:00Z"), "return_packet_before_review"),
+    (lambda d: d[PP]["data"].update(created_at="2026-11-26T09:07:00Z"), "return_packet_stale"),
 ])
 def test_return_review_and_corrected_receipt_falsifications(change, expected):
     d = returned_chain()

@@ -528,6 +528,7 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     continue
                 row = rows[0]
                 previous = row.get("prior_submission") or {}
+                previous_refs = previous.get("evidence_refs")
                 if (p.get("packet_id") != pid or p.get("tenant_id") != scope[0]
                         or obs.get("tenant_id") != scope[0] or obs.get("persona_id") != owner
                         or p.get("persona_ids") != [owner]
@@ -543,6 +544,9 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                 if (row.get("review_decision") != review or row.get("accepted") is not False
                         or previous.get("status") != "returned_prior_work"
                         or previous.get("revision") != review["submission_revision"]
+                        or not isinstance(previous_refs, list) or not 1 <= len(previous_refs) <= 8
+                        or len(_rows(previous_refs)) != len(previous_refs)
+                        or any(r.get("tenant_id", scope[0]) != scope[0] for r in _rows(previous_refs))
                         or _refs(previous.get("evidence_refs")) != _refs(prior.get("evidence_refs"))
                         or _refs(row.get("evidence_refs")) & _refs(previous.get("evidence_refs"))):
                     if row.get("return_feedback_unavailable") or row.get("source_unavailable"):
@@ -556,6 +560,13 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     continue
                 if started_at < returned_at:
                     fails.append(f"return_packet_before_review:{aid}:{pid}")
+                    continue
+                next_event = next((e for e in events if type(e.get("revision")) is int and e["revision"] == rev + 1), {})
+                advanced_at = _time(next_event.get("transitioned_at"))
+                # Owner timestamps have second precision; equal stamps cannot
+                # establish a stale read within the same normal cycle.
+                if advanced_at and started_at > advanced_at:
+                    fails.append(f"return_packet_stale:{aid}:{pid}")
                     continue
                 anchor = "facts:meeting_action_ticket:" + aid
                 cases = _rows((p.get("case_file_view") or {}).get("case_files"))

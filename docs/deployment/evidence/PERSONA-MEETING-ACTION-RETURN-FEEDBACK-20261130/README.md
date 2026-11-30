@@ -1,6 +1,6 @@
 # PERSONA-MEETING-ACTION-RETURN-FEEDBACK-20261130
 
-Owner: Codex. Independent reviewer: Antigravity2. Root cause: RC2 WP2.3,
+Owner: Codex. Assigned reviewer: Codex2. Root cause: RC2 WP2.3,
 existing meeting action follow-through. This repairs the merged Persona reader;
 it is local source/integration evidence, not a hosted return or hosted acceptance.
 
@@ -60,21 +60,40 @@ NumPy; those skips are not counted as passes and the provisioned run covers them
 
 ## Read-only acceptance probe
 
-Run against an authenticated original Research ticket detail snapshot after the
-corrected submission and its ordinary cycle packet (one JSON object each):
+The single existing `acceptance/probes/meeting-action-followthrough` probe uses
+`acceptance/meeting_action_followthrough.py`. The separate docs-only snapshot
+probe was removed; the real PostgreSQL caller now uses the shared validator with
+the actual BFF `project_packet` projection and raw `persona_cycle.case_files`
+removed. No fixture or duplicate hosted workflow is added.
+
+Use the normal probe configuration and original meeting/ticket/packet IDs:
 
 ```sh
-python3 -I docs/deployment/evidence/PERSONA-MEETING-ACTION-RETURN-FEEDBACK-20261130/probe.py \
-  --ticket /path/to/original-ticket-detail.json --packet /path/to/correction-cycle-packet.json
+python3 -I acceptance/probes/meeting-action-followthrough
 ```
 
-The probe performs no network requests or writes. It checks the owner-recorded
-return event against the exact Observe/case correction, prior refs/checksums,
-original-owner identity, citation and same-ticket corrected-submit receipt.
-The real PostgreSQL loop test calls it and also proves a substituted reason
-fails. A pass proves consistency of supplied snapshots; their provenance and
-served version must be established separately. It does not by itself prove
-that a hosted broker saw the prompt (the local integration test checks that).
+Authentication uses the existing two dev logins; all product observations use
+GET, within the existing 96-request / 8-MiB-response / 240-second probe caps.
+There are no extra queries for return checks. `return_feedback` is conditional:
+accept-first tickets are `not_applicable`; a real return is `pending` until a
+matching ordinary packet is supplied, `seen` after its Observe correction and
+specific decision case ID/digest/anchor bind, and `resubmitted` after the existing
+cycle validator and owner history bind the corrected receipt. Pending/seen
+returns keep the probe nonzero without inventing missing natural events.
+The existing independent acceptance, human response, next meeting and later
+reviewed-result use checks from #8080 remain required.
+
+The exact reason/reviewer/source/submission revision binds Research history to
+Observe, with prior refs/checksums marked `returned_prior_work`, outside approved
+source support. Public case items omit `subject_fields` and evidence refs: the
+probe resolves the ticket anchor within the specific case ID AND digest actually
+cited by the decision. It does not claim to read protected case fields. Research
+detail resolves only current note bodies, so historical prior work binds through
+the owner's historical refs/checksums without an additional note read. The local
+PostgreSQL normal-cycle test separately verifies the actual broker prompt and
+raw fact metadata and rejects substituted feedback through the shared public
+validator. Public shape evidence supplied by the operator at 06:47–06:48Z is
+consistent with this projection; it is shape evidence, not a hosted return.
 
 Hosted observation stays with
 `PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112`, on original tickets and a
@@ -123,6 +142,15 @@ packet and meeting-action follow-through entries. This task adds only bounded
 fields to those existing snapshots.
 
 ## Handoff and residuals
+
+Current reviewer assignment is audited by canonical event
+`human-ops-task-reassigned-fef86a124089837582571bef392daf383cb509345beab0d316b515fc0dc487c3`
+(2026-11-30 06:48:10Z). Its same-family exception records: the operator excluded
+Antigravity/Antigravity2; both Claude accounts had terminal quota observations at
+06:46:50Z / 06:46:46Z; Copilot and Piastra configured parallel capacity was zero.
+Codex2 is a distinct configured identity; this manifest records that existing
+exception and does not attest a review. The new head's Reviewer trailer matches
+Codex2. Earlier commits retain the historically assigned reviewer.
 
 Independent review and supervisor integration into `dev` are required after
 owner handoff; this manifest does not attest approval or deployment. The
