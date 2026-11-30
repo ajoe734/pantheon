@@ -328,5 +328,25 @@
       "disposition": "Backup changed externally at 14:06Z from 08:30 to 08:25 Asia/Taipei Mon..Sat; first firing Mon 2026-11-30 00:25Z. Primary 07:30 Taipei and 06:40/07:40/10:50Z slots unchanged.",
       "boundary": "Timer is outside this repository; this PR records the supplied disposition and tests admission with default 900+600 budgets. First actual timer dispatch and post-merge hosted restore proof remain pending."
     }
-  ]
+  ],
+  "readiness_ordering_followup": {
+    "owner": "Antigravity",
+    "change": "bounded_runtime_restore_from_state recreates source-ingest with defer_ready, starts the recorded steady containers, then waits for /readyz; a wait that ends (status 75) always rechecks steady_posture_problem and /readyz once, regardless of Docker health",
+    "unchanged": [
+      "cutoff",
+      "retire receipt",
+      "controller mode check",
+      "egress",
+      "recorded image/env verification",
+      "300s wait limit",
+      "other callers of manage_source_ingest_refresh_runtime keep the in-helper wait"
+    ],
+    "tests": "scripts/test_deploy_nonprod_vm.py::test_restore_readiness_timeout_rechecks_starting_posture_once (5 cases incl. ordering manage defer_ready -> start -> wait, injected stubs, no wall clock) pass; 169 related tests pass",
+    "preexisting_failures_not_in_scope": [
+      "test_bounded_refresh_controller_writes_the_authoritative_readback_state",
+      "test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_per_run_read (ModuleNotFoundError in services/source_ingestion/routers/catalog_controller.py on this host; fail identically without the change)"
+    ],
+    "failing_dependency_of_original_503": "unknown; original hosted readiness body was not retained",
+    "delivery": "not merged/deployed/accepted"
+  }
 }
