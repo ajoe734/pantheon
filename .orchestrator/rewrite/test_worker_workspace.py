@@ -1980,3 +1980,30 @@ class WorkerTempDirTests(unittest.TestCase):
 
     def test_prune_missing_root_is_noop(self) -> None:
         self.assertEqual(worker_workspace.prune_orphan_worker_temp(self.root / "nope"), [])
+
+    def _prune_worktrees(self, **kwargs: object) -> tuple[Path, Path]:
+        dead = worker_workspace.create_worker_temp_dir("a", 111, self.root)
+        live = worker_workspace.create_worker_temp_dir("b", 222, self.root)
+        with (
+            mock.patch.object(worker_workspace, "worker_temp_root", return_value=self.root),
+            mock.patch.object(
+                worker_workspace,
+                "_worker_runner_alive",
+                side_effect=lambda pid, _r: pid == 222,
+            ),
+            mock.patch.object(
+                worker_workspace, "_cleanup_registered_worker_worktrees", return_value=False
+            ),
+        ):
+            worker_workspace.prune_orphan_worktrees({}, {}, **kwargs)
+        return dead, live
+
+    def test_worktree_prune_does_not_sweep_worker_temp_by_default(self) -> None:
+        dead, live = self._prune_worktrees()
+        self.assertTrue(dead.exists())
+        self.assertTrue(live.exists())
+
+    def test_host_maintenance_sweeps_orphan_and_keeps_active(self) -> None:
+        dead, live = self._prune_worktrees(sweep_worker_temp=True)
+        self.assertFalse(dead.exists())
+        self.assertTrue(live.exists())

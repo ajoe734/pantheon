@@ -17876,7 +17876,7 @@ def _run_reserved_worktree_prunes(
 ) -> bool:
     """Prune ordinary orphaned and inactive worker worktrees."""
 
-    changed = prune_orphan_worktrees(config, state)
+    changed = prune_orphan_worktrees(config, state, sweep_worker_temp=True)
     return cleanup_inactive_worker_worktrees(config, state) or changed
 
 
