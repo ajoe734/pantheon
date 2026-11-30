@@ -3753,9 +3753,23 @@ def execute_persona_meeting(
             request=synth_ask,
             participant_scope=f"{chair_persona_id}:synthesis",
         )
+        # HttpContributionProvider verifies tenant/request; also bind the public
+        # envelope to this chair before using any of its decision fields.
+        for field, expected in (("tenant_id", tenant_id), ("request_id", meeting_id),
+                                ("participant_type", "persona"), ("participant_ref", chair_persona_id)):
+            if getattr(synth_contrib, field, expected) != expected:
+                raise ValueError(f"chair contribution {field} mismatch")
         ev_content = dict(synth_contrib.event_content or {})
         if isinstance(ev_content.get("synthesis"), Mapping):
             raw_synthesis = dict(ev_content["synthesis"])
+            summary = raw_synthesis.get("summary")
+            # The qualified public envelope owns a required summary. Some valid
+            # replies omit its duplicate inside synthesis; keep nested overrides.
+            # An empty synthesis is still an empty decision, never a fallback.
+            if raw_synthesis and (summary is None or isinstance(summary, str) and not summary.strip()):
+                raw_synthesis["summary"] = synth_contrib.summary
+            elif summary is not None and not isinstance(summary, str):
+                raw_synthesis["unreadable"] = True
         elif ev_content.get("synthesis") is not None:
             raw_txt = str(ev_content.get("synthesis"))
             raw_synthesis = {
@@ -3792,6 +3806,12 @@ def execute_persona_meeting(
                 "outcome": ev_content.get("outcome"),
                 "unreadable": ev_content.get("unreadable", False),
             }
+        # A public summary cannot hide an explicit failure at either level.
+        for content in (ev_content, raw_synthesis):
+            if (content.get("unreadable") is True or content.get("timeout") is True
+                    or any(content.get(k) for k in ("unreadable_reason", "failure_reason", "error"))):
+                raw_synthesis.update(unreadable=True,
+                    unreadable_reason=_classify_synthesis_unreadable_reason(content))
     except Exception as exc:
         # Provider returned unreadable/malformed/timed-out synthesis -> REVIEW with named cause (AC3 & AC5)
         cause = _classify_synthesis_unreadable_reason(exc=exc)
@@ -4301,6 +4321,15 @@ def get_meeting_detail_view(
     if cause is not None:
         synth["unreadable_reason"] = cause
         synth["cause"] = cause
+    # Read-only historical explanation: keep the recorded REVIEW/cause and the
+    # exact placeholder visible. A saved reason is not a recovered model output
+    # or authority to revise a decision, proposal, review, or ticket.
+    placeholder = "Synthesis empty or unreadable (model_output_missing); recorded as REVIEW with no proposal."
+    reason = synth.get("no_action_reason")
+    if (m.get("status") == "closed" and synth.get("outcome") == "REVIEW"
+            and cause == "model_output_missing" and synth.get("summary") == placeholder
+            and isinstance(reason, str) and reason.strip() and reason.strip() != placeholder):
+        synth["summary"] = placeholder + " Recorded no-action reason (historical REVIEW unchanged): " + reason.strip()
     proposals = list(synth.get("proposals") or [])
     for prop in proposals:
         if not isinstance(prop, dict):
