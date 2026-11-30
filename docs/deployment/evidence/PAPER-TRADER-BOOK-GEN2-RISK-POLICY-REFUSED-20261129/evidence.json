@@ -11,7 +11,7 @@
       "status": "BLOCKED_NEEDS_HOSTED_REFUSAL_TEXT",
       "finding": "The hosted Capital refusal text was not logged (BFF saw only 'HTTP Error 403: Forbidden'), and I could not read it. Source analysis: PATCH /api/capital-pools/{id}/status with a status and a metadata/risk_policy_ref patch runs CapitalService._authorize_pool_activation (services/capital/main.py:276, called from update_pool_status ~line 392) -> CapitalGuard.authorize -> _require_inline_paper_risk_policy (services/capital/capital_guard.py:259) which raises CapitalGuardError('Risk policy rejected: ...') (a PermissionError, mapped to 403 by _raise_http_error, main.py:1512). The first PATCH of the sequence omits status and takes the non-activating provenance branch (main.py:354), so it cannot hit this guard; the second is the first call that does. Inbound-authority checks (ACTOR_ID_MISMATCH/ACTOR_ROLE_MISMATCH/tenant) are identical for both PATCHes, so they do not explain a 200-then-403.",
       "reproduction": "Real Capital + Governance apps (test_paper_risk_policy_gate_real_chain harness) and the real trader-book owner_stack both complete the identical two-step sequence for a freshly created generation-2 pool, including generation 2 created after generation 1 was retired: no refusal reproduced. The hosted-only input that makes the guard refuse is therefore unknown.",
-      "what_the_fix_does": "No Capital rule or allowlist was changed. The refusal now arrives typed with Capital's own detail, so the single operator-approved replay names the exact rule.",
+      "what_the_fix_does": "No Capital rule or allowlist was changed. The source change preserves Capital's refusal detail, but does not repair the refused owner-path input. Diagnostic-only delivery needs its own governed prerequisite before any deploy or operator replay; this repair PR is not approved for that purpose.",
       "ruled_out_20261129_resume": [
         "Hosted book shape: generation 2 is a TWD 10,000,000 book on 2330.TW, not USD 100,000. test_gen2_twd_hosted_shape runs the two-step sequence on that shape against real Capital + Governance and passes, so the gross limit and currency are not the rule.",
         "Token expiry during the ~118 s hosted wait: runtime_auth_inbound raises AUTH_JWT_EXPIRED as 401, not 403.",
@@ -24,7 +24,7 @@
         "Budget digest drift: main.pool_digest (GET approval_digest) keeps budget as stored while risk_policy.capital_pool_approval_digest forces float; the request model coerces budget to float, and an integer TWD 10,000,000 budget still passes the two-step sequence on real Capital+Governance.",
         "Capital does not log the refusal detail (_raise_http_error returns it only in the response body), and the BFF dropped the body, so no hosted log holds the exact text; the gcloud config in the worker sandbox is read-only, so hosted logs cannot be read here either."
       ],
-      "needed_to_close": "The exact 403 body from Capital for PATCH /api/capital-pools/pool-persona-paper-9a93b9d77c9fb6cbafb8/status. It can come from an operator reading it directly, or from one approved ensure replay after this branch is deployed, because the typed error now carries Capital's detail in owner_message."
+      "needed_to_close": "The exact 403 body from Capital for PATCH /api/capital-pools/pool-persona-paper-9a93b9d77c9fb6cbafb8/status, followed by an owner-path repair and a real Capital regression reproducing that refusal. If no retained refusal text exists, obtain it only after the coordinator materializes a diagnostic-only prerequisite, authorized Human/Ops wires dependency-contract, independent diagnostic review/integration/deployment passes, coordinator 70b5f70f verifies the exact hosted version and all expected services, and Human/Ops performs the already-authorized single admintest ensure. This worker may not replay ensure."
     },
     "2_replay_resumes_generation_two": "PASS (test_refused_second_risk_policy_update_is_typed_and_replay_resumes_generation_two): after a 403 on the generation-2 risk step the ledger stays provisioning at generation 2; replay does not call retire_case again, creates no second generation-2 pool, leaves exactly two pools (gen 1 retired, gen 2) and one active gen-2 RuntimeBinding, row succeeded/trader_paper_book_provisioned. Uses the recorded hosted ids/tenant/persona.",
     "3_typed_owner_refusals": "PASS: HTTPError from Capital/Governance and RuntimeManagerClientError from the real Runtime-Manager client (HTTP status or RUNTIME_MANAGER_UNAVAILABLE transport) on the read, deploy and deploy-reconciliation paths become PersonaProvisioningCoordinationError with reason_code, owner_status and owner_message. The route answers 409 for owner 4xx and 503 for owner 5xx or unreachable, never 500 (test_runtime_manager_client_refusal_keeps_owner_status_through_route: 12 cases, all failing without the fix).",
@@ -38,7 +38,7 @@
       "additional_owner_calls_per_ensure": 0
     },
     "6_hosted_proof": "PENDING: needs deploy, then one operator-approved ensure as admintest; read-only checks by the coordinator.",
-    "7_register": "PARTIAL: canonical generation 5 assigns Codex2 owner and Antigravity independent reviewer, correcting the former Codex reviewer hold and satisfying the different-family assignment requirement. No review decision is claimed. Register row update still belongs to f4c32790 and remains pending."
+    "7_register": "PENDING: governed show on this dispatch reads canonical generation 6, owner Codex2 and reviewer Codex. Generation 5's Antigravity assignment is historical and no longer proves the different-family requirement. The coordinator must restore different-family review or document the applicable capacity exception before fresh handoff. Register owner f4c32790 still needs to attach the incident and diagnostic disposition to RC4."
   },
   "tests": [
     "services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py",
@@ -60,7 +60,7 @@
       "protected_scope": "git diff --exit-code origin/dev HEAD -- services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/agora/trading_room/service.py: exit 0; both match the independently delivered dev implementation.",
       "trailers": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD: exit 0."
     },
-    "diagnostic_rollout_dependency": "Canonical generation 5 corrected the reviewer to Antigravity. PR #8072 still requires fresh exact-head handoff, independent review and the normal integrator/deploy lane. AC1 and AC6 remain open after any diagnostic source review/merge. If the full acceptance contract cannot admit diagnostic-only delivery, the reviewer/coordinator must identify a governed separate diagnostic path/dependency; this evidence does not waive acceptance or claim merge authority.",
+    "diagnostic_rollout_dependency": "Superseded by generation 6 reviewer reopen at ab78ac40a15d6565147d2204f8d84899ea1f2cce: diagnostic-only delivery cannot satisfy this repair's unchanged acceptance. Coordinator must materialize a separately scoped diagnostic prerequisite in RC4 and authorized Human/Ops must wire dependency-contract. No prerequisite is currently declared. Preserve the original repair and hosted obligations; no fresh handoff of this incomplete repair is requested.",
     "handoff_reviewer_correction": "The governed handoff of e34f7fa0e8b6a4166ca6ae54f89a565265c47f2c exited 1 because its Reviewer: Codex trailer names the audited replaced reviewer. A new evidence-only commit carries Reviewer: Antigravity without amending published history. Runtime code and the reused 108-passed terminal-exit-0 test receipt are unchanged. JSON parsing, protected readback diff, current-dev ancestry, diff check and commit trailers were verified with exit 0 before handoff.",
     "operator_replay_boundary": "Only Human/Ops may perform the single admintest paper ensure, after the coordinator verifies the exact diagnostic version in the hosted manifest and all expected services. No worker replay, second attempt, canary/live, manual pool change, credential change, or Capital/allowlist relaxation was performed.",
     "prior_read_only_observation_not_new_proof": "Canonical brief references run 46279698137: both book GETs 404, gen2 pool active with one capital binding; exact Capital 403 unknown. This resume did not probe or mutate hosted.",
@@ -68,5 +68,19 @@
       "Existing source evidence: an ensure can hold a BFF worker for approximately two minutes. The Agora coordinator must attach the request-duration bound to the BFF-COCKPIT-FANOUT-CPU owning class; no timeout architecture change is included here.",
       "The register owner f4c32790 still needs to attach this incident and diagnostic delivery status to the RC4 Agora servant row; this worker did not edit the register."
     ]
+  },
+  "reopen_response_20261130": {
+    "reviewed_head": "ab78ac40a15d6565147d2204f8d84899ea1f2cce",
+    "review_decision": "REOPEN by canonical reviewer Codex at 2026-11-30T01:46:09Z; confirmed through governed show and PR #8072 review 6105999211.",
+    "source_observation": "Capital main.py update_pool_status sends the non-activating provenance write through the status-omitted branch and the activating policy write through _authorize_pool_activation (currently line 411). CapitalGuard._require_inline_paper_risk_policy can refuse it, but no exact hosted refusal text or failing real-Capital reproduction is available. Source inspection does not establish the exact rule or repair AC1.",
+    "owned_change": "Evidence correction only: current reviewer assignment, unresolved acceptance and required diagnostic prerequisite. Runtime source and tests are unchanged from the rejected reviewed head.",
+    "validation": "Historical 108-passed owner and independent-review receipts remain historical, not a new test run or proof of AC1. Evidence JSON, diff whitespace, protected readback scope and commit trailers are checked for this evidence-only anchor.",
+    "blocking_actor": "Human/Ops with RC4 coordinator",
+    "required_action": "Materialize the independently reviewable diagnostic prerequisite inside RC4, wire this repair to it with dependency-contract, resolve the review-family requirement and attach the incident to the register. After diagnostic deployment and coordinator stack verification, only Human/Ops performs the authorized single ensure to obtain the refusal needed for the root-cause repair.",
+    "residual_findings": [
+      "RC4 register attachment remains owned by f4c32790.",
+      "The approximately two-minute synchronous ensure duration remains a finding for coordinator 70b5f70f to attach to BFF-COCKPIT-FANOUT-CPU."
+    ],
+    "delivery_state": "PR #8072 remains open and unapproved; no merge, deployment, hosted acceptance or done is claimed. No hosted probe or write was performed in this dispatch."
   }
 }
