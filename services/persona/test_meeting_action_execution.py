@@ -1458,3 +1458,19 @@ def test_model_recipient_never_selects_the_required_human(action_system, model_r
     before = list(research["calls"])
     assert controller.consume_run(persona, "job-1", run(1)) == packet
     assert research["calls"] == before
+
+
+def test_request_receipt_must_bind_trusted_recipient(action_system, monkeypatch):
+    controller, gateway, owner, cap, _ = action_system
+    persona = owner.list_json()[0]
+    original_http = controller.owners._action_http
+    def misaddressed_receipt(p, path, *, method="GET", body=None):
+        payload = original_http(p, path, method=method, body=body)
+        if method == "PATCH":
+            payload = copy.deepcopy(payload)
+            payload["input_request"]["human_actor_id"] = "consultation-svc"
+        return payload
+    monkeypatch.setattr(controller.owners, "_action_http", misaddressed_receipt)
+    propose(gateway, ticket()["ticket_id"], "request_input", missing_requirement="Supply the licensed dated excerpt")
+    packet = controller.consume_run(persona, "job-1", run(1))
+    assert packet["persona_cycle"]["decisions"][0]["status"] == "unavailable"

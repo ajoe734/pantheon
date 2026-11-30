@@ -1040,6 +1040,12 @@ def test_operator_inbox_real_research_recipient_recovery_and_response(
     item, = items
     assert item["required_actor"] == "operator" and item["can_respond"]
     assert item["revision"] == waiting["revision"] and item["response_action"] == "provide_input"
+    from acceptance import meeting_action_followthrough as maf
+    fails, unavailable = [], []
+    proof = maf.check_pending_recipient(waiting,
+        lambda path: client.get(path, headers=auth).json(), fails, unavailable)
+    assert not fails and not unavailable, (fails, unavailable)
+    assert proof["status"] == "awaiting_real_human_input"
     path = item["links"]["ticket"]
     response_command = {"action": "provide_input", "expected_revision": item["revision"],
         "evidence_note": {"title": "Licensed local-test excerpt", "body": "Actual test-operator supplied content"}}

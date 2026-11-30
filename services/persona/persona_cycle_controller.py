@@ -1583,7 +1583,8 @@ class CycleOwners:
             if command["action"] == "submit" and ticket.get("action_state") in {"submitted", "accepted", "returned"}:
                 state_matches = any(r.get("artifact_id") == note["note_id"] for r in ticket.get("evidence_refs", []))
             if command["action"] == "request_input" and ticket.get("input_request"):
-                state_matches = ticket["input_request"].get("reason") == command["reason"]
+                state_matches = (ticket["input_request"].get("reason") == command["reason"]
+                                 and ticket["input_request"].get("human_actor_id") == command["human_actor_id"])
             if ticket.get("ticket_id") != plan["ticket_id"] or ticket.get("tenant_id") != persona["tenant_id"] \
                     or ticket.get("owner") != persona["persona_id"] or not state_matches:
                 raise ValueError("ticket_receipt_mismatch")

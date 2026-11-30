@@ -711,20 +711,21 @@ def test_ordinary_unauthenticated_patch_preserves_nested_actor_id(world):
     assert updated["lifecycle_history"][-1]["transitioned_by"] == "quant-1"
 
 
-def legacy_internal_request(world, *, recipient="consultation-svc", payload=None):
+def legacy_internal_request(world, *, recipient="consultation-svc", payload=None, ticket=None):
     """Isolated pre-fix row fixture, never an operational repair path.
 
     Same HTTP-created ticket/history as the old persona-pool-cycle command;
     replace only the unchecked recipient as the old writer used to allow.
     """
-    ticket = create(world, payload)
+    ticket = ticket or create(world, payload)
     waiting = advance(command(world, ticket, "request_input", actor="persona-pool-cycle", roles=("service",),
         human_actor_id="operator", reason="Owner source reads returned HTTP 400; baseline needs verification"))
     row = world[2]._tickets_store.get(ticket["ticket_id"])
     row["required_actor"] = recipient
     row["input_request"]["human_actor_id"] = recipient
     row["lifecycle_history"][-1]["input_request"]["human_actor_id"] = recipient
-    patch = {"action": "request_input", "expected_revision": 0, "idempotency_key": "request_input-0",
+    patch = {"action": "request_input", "expected_revision": ticket["revision"],
+             "idempotency_key": f"request_input-{ticket['revision']}",
              "human_actor_id": recipient, "reason": row["input_request"]["reason"]}
     row["lifecycle_history"][-1]["command_digest"] = world[2]._action_digest(["persona-pool-cycle", patch])
     world[2]._tickets_store.put(ticket["ticket_id"], row)
@@ -863,3 +864,29 @@ def test_recovery_refuses_invalid_resolution_and_unbounded_commands(world, field
     response = command(world, ticket, "recover_input_recipient", actor="operator", roles=("operator",), **fields)
     assert response.status_code == 400, response.text
     assert world[2]._tickets_store.get(ticket["ticket_id"]) == before
+
+
+def test_recovery_preserves_independent_return_feedback_and_prior_submission(world):
+    ticket = create(world)
+    submitted = advance(command(world, ticket, "submit", evidence_note=inline_report("Prior analysis")))
+    returned = advance(command(world, submitted, "return", actor="consultation-svc", roles=("service",),
+        reason="Add dated coverage and cite the exact baseline revision", review_source="mtg-next"))
+    legacy = legacy_internal_request(world, ticket=returned)
+    repaired = advance(command(world, legacy, "recover_input_recipient", actor="operator", roles=("operator",),
+        resolution="retry_persona", reason="Verified technical source reads; retry the original correction"))
+    assert repaired["review_decision"] == returned["review_decision"]
+    assert repaired["evidence_refs"] == submitted["evidence_refs"]
+    assert repaired["lifecycle_history"][:-1] == legacy["lifecycle_history"]
+    assert repaired["owner"] == ticket["owner"] and repaired["meeting_action"] == ticket["meeting_action"]
+
+
+@pytest.mark.parametrize("actor,roles", [("operator", ("human",)), ("operator", ("viewer",)),
+    ("consultation-svc", ("service",)), ("other-service", ("service", "operator")),
+    ("persona-pool-cycle", ("service", "operator"))])
+def test_operator_inbox_alias_requires_a_real_human_operator_for_input(world, actor, roles):
+    waiting = advance(command(world, create(world), "request_input", human_actor_id="operator",
+                              reason="Supply licensed observations"))
+    before = world[2]._tickets_store.get(waiting["ticket_id"])
+    denied = command(world, waiting, "provide_input", actor=actor, roles=roles, evidence_note=inline_report())
+    assert denied.status_code == 403, denied.text
+    assert world[2]._tickets_store.get(waiting["ticket_id"]) == before and note_count(world) == 0

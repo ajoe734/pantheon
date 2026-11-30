@@ -614,8 +614,10 @@ class ResearchWriteOwner:
             authorized = self._action_operator(ctx) or (ctx.actor_id == ticket["reviewer_id"] and
                          bool(ctx.roles & {"reviewer", "governance_reviewer", "service"}))
         elif action == "provide_input":
-            authorized = self._action_operator(ctx) or (ctx.actor_id == ticket["required_actor"] and
-                         bool(ctx.roles & {"operator", "approver", "human"}))
+            authorized = self._action_human_operator(ctx) or (
+                ticket["required_actor"] != "operator" and ctx.actor_id == ticket["required_actor"]
+                and bool(ctx.roles & {"operator", "approver", "human"})
+                and not ctx.roles & {"service", "persona"})
         else:
             authorized = (ctx.actor_id == ticket["owner"] or self._action_operator(ctx)
                           or (ticket["meeting_action"]["assignee_kind"] == "persona"

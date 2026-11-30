@@ -1,0 +1,43 @@
+{
+  "writer": "existing research.research_tickets / ResearchWriteOwner._patch_meeting_ticket",
+  "manifest_registration": "docs/operations/storage-manifest.json: research.research_tickets",
+  "cadence": "Existing daily Persona cycle; recovery explicit operator invocation only, no recurring job.",
+  "hosted_scale": {
+    "personas": 3,
+    "scheduled_meetings_per_week_max": 9,
+    "adopted_actions_per_meeting_max": 8,
+    "new_scheduled_tickets_per_week_max": 72
+  },
+  "recovery_count": "One original ticket, one transition at revision 1 -> 2; replay zero transitions. Corrected waiting recipient no longer eligible, retry-persona state no longer eligible.",
+  "growth_per_day": "0 bytes/day recurring recovery; once-only original recovery <=262144 total row bytes, measured incremental maximum 28253 encoded bytes. Normal requests retain existing <=72 scheduled-origin tickets/week and existing lifetime caps.",
+  "hard_caps": {
+    "command_encoded_bytes": 16384,
+    "reason_characters": 2000,
+    "missing_requirement_characters": 2000,
+    "ticket_encoded_bytes": 262144,
+    "history_entries": 256
+  },
+  "reads_and_writes": "Point-read original row; <=256 events for idempotency + last-event identity validation; one CAS update, at most one point reread on contention, no table scans/counts/inserts. Detail resolves <=8 submission +8 input note refs under existing cap.",
+  "measured_local_postgresql16": [
+    {
+      "resolution": "retry_persona",
+      "event_encoded_bytes": 12799,
+      "row_growth_encoded_bytes": 12788,
+      "row_postgres_text_bytes": 8734,
+      "row_encoded_bytes": 14734,
+      "history_entries": 3
+    },
+    {
+      "resolution": "operator_input",
+      "event_encoded_bytes": 16332,
+      "row_growth_encoded_bytes": 28253,
+      "row_postgres_text_bytes": 16399,
+      "row_encoded_bytes": 30199,
+      "history_entries": 3
+    }
+  ],
+  "measurement_scope": "Largest exercised multi-byte commands, not a measurement of hosted WAL/MVCC. Encoded bytes match the owner json.dumps cap; PostgreSQL text bytes measured separately.",
+  "retention_cleanup": "No new row or note; existing immutable history retained with its original ticket. At capacity refuse mutation rather than truncate. Existing whole-table retention/DB maintenance remains RC3 WP3.1.",
+  "probe": "At most one additional authenticated GET per waiting original, <=8 adopted actions (defensive 24-action validator bound). Existing 96 requests, 8MiB per response, 240 seconds plus at most one in-flight 15-second request; no stored runtime data.",
+  "test_cleanup": "Per-test UUID schema dropped by fixture; disposable task PostgreSQL container removed after bounded batches."
+}
