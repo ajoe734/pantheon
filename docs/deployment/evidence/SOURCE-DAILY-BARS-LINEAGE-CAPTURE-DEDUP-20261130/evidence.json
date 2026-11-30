@@ -1,0 +1,89 @@
+{
+  "task": "SOURCE-DAILY-BARS-LINEAGE-CAPTURE-DEDUP-20261130",
+  "delivery_state": "merged-pending (no deployed/accepted claim)",
+  "baseline": "dev 0ed98f1cf (daily-bars R2 and TWSE capture-gap repair merged)",
+  "hosted_samples": {
+    "native-budget-actual.json": {
+      "sha256": "56ab27773909a645a3c1202d66f11fb328f339eadcad74ec20d6ca24a19769bd",
+      "lineage_total_bytes": 854122439,
+      "days": 487,
+      "limit": 200000000,
+      "lineage_max_day_bytes": 4422114
+    },
+    "lineage-field-cost.json": {
+      "sha256": "51f94b3600ef75e211ee88ac83b6cf4cb9e6ddbdcb28ca3d971584036696d110",
+      "samples": {
+        "2025-04-01": {
+          "file_bytes": 1490881,
+          "run_count": 10,
+          "capture_entries": 5587
+        },
+        "2026-11-25": {
+          "file_bytes": 4422114,
+          "run_count": 69,
+          "capture_entries": 16569
+        },
+        "2026-11-30": {
+          "file_bytes": 4028682,
+          "run_count": 60,
+          "capture_entries": 15092,
+          "capture_payload_bytes": 4006151,
+          "row_source_id_bytes": 1399420
+        }
+      }
+    }
+  },
+  "cause": "_captures_of put the per-row row_source_id into the capture dedup key, so capture facts shared by a whole bundle (venue, collector source id, upstream endpoint, bundle sha) were stored once per row. Only row_source_id is unique per row; the other five fields have 1-4 distinct values a day.",
+  "repair": "Writer compacts a run's captures to one entry per capture fact. Exact row linkage is kept as row_source_prefix (collector:<collector id>: , the form the collector mints) when the collector feeds one venue, else as an explicit row_source_ids list; only ids a committed row of the run backs are kept. Legacy per-row entries stay readable by lineage_venues and _read_captures_from_daily_bars and fold on the next write of the date. One writer, same cadence, parquet and manifest format unchanged.",
+  "reproduction_and_result": {
+    "script": "measure_lineage_shape.py (two bundles, 60 ingest runs, 15,120 rows, 126 rows per bundle per run)",
+    "base_0ed98f1cf": {
+      "capture_entries": 15120,
+      "lineage_bytes": 3620279
+    },
+    "repaired": {
+      "capture_entries": 120,
+      "lineage_bytes": 33059,
+      "venues_read": [
+        "TPEx",
+        "TWSE"
+      ]
+    },
+    "limits": {
+      "day_target": 400000,
+      "day_alarm": 600000,
+      "total_500_days_projection_bytes": 16529500,
+      "total_ceiling": 200000000
+    }
+  },
+  "tests": {
+    "test_daily_bars_store.py": "36 passed",
+    "test_survivorship_attestation.py + test_check_market_data_budget.py + test_candidate_pool_market_feed.py": "74 passed",
+    "test_retention.py": "28 passed, 1 skipped",
+    "new_cases": [
+      "real two-bundle day under LINEAGE_DAY_TARGET_BYTES",
+      "overlapping ingest of one run",
+      "legacy per-row entries read then folded",
+      "uncommitted generation capture not counted",
+      "row removal while other captured rows remain, then last row removal prunes the capture"
+    ],
+    "note": "first combined run in a venv without fastapi failed 2 tests on import and timed out; rerun in a venv with fastapi"
+  },
+  "runtime_budget": {
+    "writer": "existing lineage date=YYYY-MM-DD.json in services/source_ingestion/daily_bars_store.py",
+    "cadence": "unchanged: rewritten on each daily bars write of the date",
+    "size_per_day": "about 33 KB at the measured 60-run two-bundle shape (was 3.62 MB reproduced, 4.03 MB hosted)",
+    "growth_per_day": "33 KB x 1 trading day",
+    "cap": "LINEAGE_DAY_TARGET_BYTES 400,000 / alarm 600,000 / total 200,000,000 (unchanged)",
+    "cleanup": "unchanged date retention sweeper"
+  },
+  "cutover_decision": {
+    "retained_data": "Existing 487 hosted lineage files (854,122,439 B) are legacy per-row. The new reader reads them unchanged. They shrink only when a date is next written (retention removal or repair), so total hosted lineage stays above 200 MB until a separately authorized hosted one-time rewrite of retained dates (no format change; same writer compaction). Not performed here.",
+    "hosted_ac8": "stays with MARKET-DATA-ONE-WRITE-HOSTED-ACCEPTANCE-20261117 until recalculated on hosted"
+  },
+  "residual_findings": [
+    "Hosted historical rewrite of 487 lineage dates needs its own authorized task under the RC3 market-data owner",
+    "scripts/check_market_data_budget.py lineage row measures a run without captures; it does not exercise the capture shape (covered by the new store test); extending the script is left to the market-data owner",
+    "candidate_pool_market_feed.py reader was edited though outside the listed scoped artifacts; required to read the new form"
+  ]
+}

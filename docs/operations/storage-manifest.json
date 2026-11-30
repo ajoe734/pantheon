@@ -6289,12 +6289,12 @@
    "cadence": "rewritten with each daily bars write of the date; unchanged content writes nothing",
    "cap": "LINEAGE_DAY_TARGET_BYTES 400,000; LINEAGE_DAY_ALARM_BYTES 600,000; LINEAGE_TOTAL_CEILING_BYTES 200,000,000",
    "cleanup": "same date retention as daily bars; nothing is deleted by this task",
-   "growth": "at most 0.4 MB x 500 days = 200 MB",
+   "growth": "about 33 KB x 500 days = 16.5 MB projected; legacy hosted files (854 MB at 487 days) shrink only when rewritten by a separately authorized task",
    "name": "lineage (date=YYYY-MM-DD.json)",
    "owner": "source_ingestion",
-   "size_per_day": "measured 5,779 B on the generated run (calendar evidence only); limit 400,000 B, alarm 600,000 B",
+   "size_per_day": "measured 33,059 B for the two-bundle 60-run 15,120-row day (3,620,279 B before, 4,028,682 B hosted 2026-11-30); limit 400,000 B, alarm 600,000 B",
    "task": "SOURCE-DAILY-BARS-VALUE-TIME-STATUS-COLUMNS-20261118",
-   "writer": "services/source_ingestion/daily_bars_store.py (calendar evidence and run refs with source id and upstream endpoint)"
+   "writer": "services/source_ingestion/daily_bars_store.py (calendar evidence and run refs with source id and upstream endpoint); one capture entry per capture fact per run (SOURCE-DAILY-BARS-LINEAGE-CAPTURE-DEDUP-20261130)"
   },
   {
    "bound_proof": {
