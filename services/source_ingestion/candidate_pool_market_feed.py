@@ -234,7 +234,7 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
     one without is unknown (``non_traded`` absent), as the run file read reports an older capture.
     Evidence-only callers set ``include_symbols=False`` to keep known/unknown and refs without materializing code sets."""
     from .daily_bars_reader import DailyBarsReader
-    from .daily_bars_store import DailyBarsError
+    from .daily_bars_store import DailyBarsError, capture_key
     from .security_listing import bare_symbol
 
     reader = DailyBarsReader(root)
@@ -243,9 +243,13 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
         for session in sessions:
             runs = (reader.read_lineage(session).get("runs") or {})
             try:  # only the committed manifest generation backs a capture: lineage is written before the manifest swap
-                refs = reader._manifest(session).get("lineage_refs")  # absent in an older manifest: no run is excluded
+                manifest = reader._manifest(session)
             except FileNotFoundError:
-                refs = None
+                manifest = None
+            # source granularity: the manifest names the capture facts its committed rows back; an older manifest
+            # has only the run list, and one without either excludes nothing
+            bound = (manifest or {}).get("lineage_captures")
+            refs = (manifest or {}).get("lineage_refs")
 
             def valid(cap: Mapping[str, Any]) -> bool:
                 venue = str(cap.get("venue") or "")
@@ -258,7 +262,8 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
             prefix_venues: dict[str, list[tuple[str, str]]] = {}
             for run_id in sorted(runs):
                 for cap in runs[run_id].get("captures", ()):
-                    if not valid(cap) or (refs is not None and run_id not in refs):
+                    if not valid(cap) or (bound is not None and capture_key(run_id, cap) not in bound) or (
+                            bound is None and refs is not None and run_id not in refs):
                         continue
                     ids = [cap.get("row_source_id")] if "row_source_id" in cap or "row_source_ids" not in cap else []
                     ids += list(cap.get("row_source_ids") or ())

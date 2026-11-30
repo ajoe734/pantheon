@@ -290,6 +290,12 @@ def capture_row_matcher(cap: Mapping[str, Any]) -> Callable[[str], bool] | None:
     return lambda sid: sid in exact or bool(prefix and sid.startswith(prefix))
 
 
+def capture_key(run_id: str, cap: Mapping[str, Any]) -> str:
+    """Short stable key of one capture fact of one run (venue, collector, endpoint, bundle): the unit a manifest binds."""
+    facts = {k: cap.get(k) for k in ("venue", "collector_source_id", "upstream_endpoint", "bundle_sha12")}
+    return _sha({"run": str(run_id), **facts})[:12]
+
+
 def committed_source_ids(bars_dir: Path, manifest: Mapping[str, Any] | None) -> dict[str, set[str]]:
     """``lineage_ref`` -> row ``source_id`` set of one committed manifest generation (empty without a manifest)."""
     _, pq = _require_pyarrow()
@@ -781,6 +787,7 @@ class DailyBarsStore:
             "symbol_count": len({r["symbol"] for r in ordered}),
             "bytes": sum(f["bytes"] for f in files), "content_digest": digest,
             "lineage_refs": sorted({str(r["lineage_ref"]) for r in ordered}),  # the runs this generation's rows refer to
+            "lineage_captures": self._backed_capture_keys(trade_date, ordered),  # capture facts its rows back
         }
         manifest_path = self._manifest_path(trade_date)
         tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
@@ -840,6 +847,20 @@ class DailyBarsStore:
             if held_run.get("captures"):
                 held_run["captures"] = compact_captures(held_run["captures"], committed.get(rid, set()))
         _atomic_write_bytes(path, json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+    def _backed_capture_keys(self, trade_date: str, rows: Iterable[Mapping[str, Any]]) -> list[str]:
+        """Capture facts (``capture_key``) the lineage holds that a row of ``rows`` (the generation about to be
+        committed) backs at source granularity. Stored in the manifest, so the capture/run binding swaps atomically
+        with the rows and an evidence-only reader needs no price file."""
+        try:
+            doc = json.loads((self.lineage_dir / f"date={trade_date}.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return []
+        committed: dict[str, set[str]] = {}
+        for r in rows:
+            committed.setdefault(str(r["lineage_ref"]), set()).add(str(r.get("source_id") or ""))
+        return sorted({capture_key(rid, cap) for rid, run in (doc.get("runs") or {}).items()
+                       for cap in run.get("captures") or () if capture_backed(cap, committed.get(rid))})
 
     @staticmethod
     def _captures_of(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -1053,6 +1074,7 @@ class DailyBarsStore:
                     "row_count": len(ordered), "symbol_count": len({r["symbol"] for r in ordered}),
                     "bytes": sum(f["bytes"] for f in files), "content_digest": self.day_digest(ordered, yield_gil=True),
                     "lineage_refs": sorted({str(r["lineage_ref"]) for r in ordered}),
+                    "lineage_captures": self._backed_capture_keys(trade_date, ordered),
                 }
                 manifest_path = self._manifest_path(trade_date)
                 tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")

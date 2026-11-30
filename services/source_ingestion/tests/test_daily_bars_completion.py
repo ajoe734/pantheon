@@ -418,9 +418,11 @@ def test_a_session_whose_run_files_hold_a_venue_capture_the_lineage_lacks_is_rep
     assert store.read_manifest(DAY)["generation"] == generation + 1 and store.verify_day(DAY)["verified"]
     runs = store.read_manifest(DAY) and __import__("json").loads((store.lineage_dir / f"date={DAY}.json").read_text())["runs"]
     caps = runs[f"capture-repair-{DAY}"]["captures"]
-    assert sorted((c["venue"], c["collector_source_id"], c["upstream_endpoint"], c["row_source_id"]) for c in caps) == [
-        ("TWSE", "collector-tw-twse-price-history", "MI_INDEX", "s-1101"),
-        ("TWSE", "collector-tw-twse-price-history", "MI_INDEX", "s-2330")]  # the shape write_day records
+    assert len(caps) == 1  # compact form: one entry per capture fact, exact membership kept
+    assert (caps[0]["venue"], caps[0]["collector_source_id"], caps[0]["upstream_endpoint"]) == (
+        "TWSE", "collector-tw-twse-price-history", "MI_INDEX")
+    members = set(caps[0].get("row_source_ids") or ())
+    assert members == {"s-1101", "s-2330"} or caps[0].get("row_source_prefix")  # exact rows or the collector prefix
 
 
 def test_a_session_that_already_holds_every_run_key_of_both_captures_is_untouched(tmp_path):

@@ -677,3 +677,37 @@ def test_interrupted_replacement_keeps_the_committed_generations_run_facts(tmp_p
         DailyBarsStore(tmp_path, fault=_kill_at("after_lineage")).write_records([changed], ingest_run_id="new", default_market="TW")
     assert DailyBarsStore(tmp_path).lineage_venues(DAY) == {"TWSE"}
     assert _feed_venues(tmp_path) == {"TWSE"}
+
+
+def test_same_run_second_venue_interrupted_after_lineage_is_not_attested(tmp_path):
+    """Review R1: a capture of a committed run is admitted only when a committed row of that source carries it."""
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE", status="traded")], ingest_run_id="r", default_market="TW")
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(tmp_path, fault=_kill_at("after_lineage")).write_records(
+            [_real_record("6488", "TPEx", status="traded")], ingest_run_id="r", default_market="TW")
+    assert store.lineage_venues(DAY) == {"TWSE"}
+    assert _feed_venues(tmp_path) == {"TWSE"}
+    store.write_records([_real_record("6488", "TPEx", status="traded")], ingest_run_id="r", default_market="TW")
+    assert _feed_venues(tmp_path) == store.lineage_venues(DAY) == {"TWSE", "TPEx"}
+
+
+def test_same_run_removal_interrupted_after_manifest_rename_is_not_attested(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE", status="traded"), _real_record("6488", "TPEx", status="traded")],
+                        ingest_run_id="r", default_market="TW")
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(tmp_path, fault=_kill_at("after_manifest_rename")).remove_rows(
+            DAY, lambda row: row["symbol"].startswith("1101"))
+    assert store.lineage_venues(DAY) == {"TPEx"}
+    assert _feed_venues(tmp_path) == {"TPEx"}
+
+
+def test_retained_manifest_without_lineage_refs_still_reads_captures(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE", status="traded")], ingest_run_id="r", default_market="TW")
+    path = store._manifest_path(DAY)
+    manifest = json.loads(path.read_text())
+    manifest.pop("lineage_refs", None)
+    path.write_text(json.dumps(manifest))
+    assert _feed_venues(tmp_path) == {"TWSE"}
