@@ -328,6 +328,61 @@ def test_fleet_http_encodes_borrowed_payload_without_clone(hosted_client, monkey
     assert clones == []
 
 
+def test_background_ledger_decodes_only_candidate_states_each_tick(hosted_client, monkeypatch):
+    from services.control_plane.bff.persona_provisioning import PostgresPersonaProvisioningStore
+    _, server = hosted_client
+    records = server.ledger.records
+    queries, decoded, candidates = [], [], Counter()
+    fail = [False]
+    class Cursor:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def execute(self, sql, params):
+            assert "WHERE state = ANY(%s) ORDER BY created_at ASC, persona_id ASC" in sql
+            queries.append(params[0])
+            self.states = params[0]
+        def fetchall(self):
+            rows = [r for r in records if r.state in self.states]
+            decoded.append(len(rows))
+            return [tuple(getattr(r, k) for k in PostgresPersonaProvisioningStore._RECORD_FIELDS) for r in rows]
+    class Connection(Cursor):
+        def cursor(self):
+            return Cursor()
+    def connect(_):
+        if fail[0]:
+            raise RuntimeError("owner unavailable")
+        return Connection()
+    store = object.__new__(PostgresPersonaProvisioningStore)
+    store.dsn, store.schema, store._connect = "fixture", "bff", connect
+    monkeypatch.setattr(ps, "_persona_provisioning_store", lambda: store)
+    monkeypatch.setattr(ps, "_get_active_write_owner", lambda: object())
+    monkeypatch.setattr(ps, "_persona_owner_supports_paper_enrollment", lambda _: True)
+    def enrollment(record, *a, **k):
+        candidates["enrollment"] += 1
+        return False
+    def renewal(record):
+        candidates["renewal"] += 1
+        return True  # existing trader-book exclusion prevents any write
+    monkeypatch.setattr(ps, "_is_paper_enrollment_record_actionable", enrollment)
+    monkeypatch.setattr(ps, "_is_trader_paper_book_ledger_row", renewal)
+    for _ in range(4):  # unchanged inputs across four simulated 5 s ticks
+        assert ps._reconcile_paper_enrollment_once() == 0
+        assert ps._reconcile_paper_risk_policy_renewal_once() == 0
+    assert decoded == [5, 4] * 4  # formerly 170 + 170 decoded on each tick
+    assert candidates == {"enrollment": 20, "renewal": 16}
+    fail[0] = True
+    assert ps._reconcile_paper_enrollment_once() == 0
+    assert ps._reconcile_paper_risk_policy_renewal_once() == 0
+    assert len(queries) == 8
+    fail[0] = False
+    records[-1].state = "succeeded"  # another replica's transition: next tick sees it
+    assert ps._reconcile_paper_enrollment_once() == 0
+    assert ps._reconcile_paper_risk_policy_renewal_once() == 0
+    assert decoded[-2:] == [6, 5]
+
+
 def test_unchanged_health_registry_is_resolved_per_pass_not_per_target(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setenv("PANTHEON_BFF_HEALTH_TARGETS_JSON", json.dumps({
@@ -489,8 +544,15 @@ def test_profile_background_jobs(hosted_client, tmp_path, monkeypatch):
     # pending state pending; terminal persistence/owner writes are recording ports.
     def list_all():
         counts["ledger_scans"] += 1
+        counts["ledger_rows_materialized"] += len(server.ledger.records)
         return copy.deepcopy(server.ledger.records)
     monkeypatch.setattr(server.ledger, "list_all", list_all, raising=False)
+    def list_in_states(states):
+        counts["ledger_scans"] += 1
+        rows = [r for r in server.ledger.records if r.state in states]
+        counts["ledger_rows_materialized"] += len(rows)
+        return copy.deepcopy(rows)
+    monkeypatch.setattr(server.ledger, "list_in_states", list_in_states, raising=False)
     monkeypatch.setattr(server.ledger, "list_non_terminal", lambda **k: [server.ledger.records[4]], raising=False)
     monkeypatch.setattr(ps, "_persona_readback_snapshot", lambda: ({}, [], []))
     monkeypatch.setattr(ps, "_persist_persona_provisioning_terminal_transition", lambda *a, **k: counts.update(["terminal_writes"]))

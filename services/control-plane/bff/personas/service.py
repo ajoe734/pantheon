@@ -6141,6 +6141,12 @@ def _is_paper_enrollment_record_actionable(
     return True
 
 
+def _provisioning_records_in_states(states: tuple[str, ...]) -> List[ProvisioningRecord]:
+    store = _persona_provisioning_store()
+    read = getattr(store, "list_in_states", None)
+    return read(states) if callable(read) else [r for r in store.list_all() if r.state in states]
+
+
 def _reconcile_paper_enrollment_once() -> int:
     """Enrol already paper-provisioned personas through the provisioning ledger.
 
@@ -6153,7 +6159,7 @@ def _reconcile_paper_enrollment_once() -> int:
         return 0
     enrolled = 0
     try:
-        records = _persona_provisioning_store().list_all()
+        records = _provisioning_records_in_states(("provisioning", "succeeded"))
     except Exception as exc:
         log.warning("Paper enrollment could not list provisioning ledger: %s", exc)
         return 0
@@ -6213,7 +6219,7 @@ def _reconcile_paper_risk_policy_renewal_once() -> int:
 
     renewed = 0
     try:
-        records = _persona_provisioning_store().list_all()
+        records = _provisioning_records_in_states(("succeeded",))
     except Exception as exc:
         log.warning("Paper risk policy renewal could not list provisioning ledger: %s", exc)
         return 0
@@ -11835,7 +11841,8 @@ def _persona_fleet_submit_post_rank_reads(
 # Single-flight + short memo for the whole persona-fleet response (slim list plus
 # per-row persona_cycle_health), same pattern as _pm12_persona_league_rows_shared.
 # Reuse window is measured from computation start (hard ceiling 30s); failures
-# are never stored; every caller receives its own JSON clone. A reused payload
+# are never stored; compatibility callers receive independent JSON clones,
+# while the HTTP encoder explicitly borrows without mutating. A reused payload
 # keeps the snapshot_at of when it was actually computed.
 _PERSONA_FLEET_REUSE_SECONDS = 10.0  # hard ceiling: 30s
 _PERSONA_FLEET_WAIT_SECONDS = 30.0
