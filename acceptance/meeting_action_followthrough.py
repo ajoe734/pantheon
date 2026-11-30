@@ -1,234 +1,575 @@
-"""Read-only two-meeting execution-loop proof (MEETING-ACTION-TWO-MEETING-PROOF-20261123).
+"""GET-only meeting execution observations. Missing natural events never pass.
 
-``check_chain`` verifies, with GET-only reads, that two distinct meetings of the same
-series (tenant + meeting_type + subject_ref) form a real work loop:
-
-  M1 adopted actions -> canonical Research tickets (owner receipts) -> owner evidence
-  -> M2 was actually presented the prior work and its decision cites or reviews it.
-
-The proof is deliberately hard to satisfy by accident. Every one of these fails:
-  * the same meeting twice, or the legacy W47 MT-1 (``mtg-0f7fa4993625ca47``) as M1;
-  * different tenant, meeting type or subject (series) between M1 and M2;
-  * an action without a canonical ticket, or a ticket whose origin names another meeting/tenant/series;
-  * a submitted/accepted/returned ticket with no resolvable owner evidence (nonexistent, empty,
-    checksum-mismatched, or a non-owner reference such as a generic closed demand or inbox ack);
-  * submitter equal to verifier, or no recorded submitter/verifier;
-  * M2 prior_actions that omit an M1 action (missing opportunity) or an M2 decision that neither
-    reviews nor cites a presented submitted action.
-
-It is a product-flow observation (acceptance/README.md): a natural second meeting that has not
-happened yet is reported as ``pending`` and is never counted as passed. Nothing is written.
-Never prints tokens, case files, prompts or private memory text; only ids and verdicts.
+Minutes omit tenant_id and prior_action_evidence. Bind tenant through /bff/me
+and expected scope; join recorded Research history, prior_actions/action_read
+and Persona cycle receipts. Never output bodies, prompts or private notes.
 """
 from __future__ import annotations
 
-import urllib.parse
-from typing import Any, Callable, Mapping
+import hashlib
+import json
+from datetime import datetime
+from typing import Any, Callable
+from urllib.parse import quote
 
 LEGACY_W47_MEETING_ID = "mtg-0f7fa4993625ca47"
 MEETING_PATH = "/bff/management/meetings/{}"
 TICKET_PATH = "/api/v1/research/tickets/{}"
-OWNER_EVIDENCE_KINDS = frozenset({"research_note", "research_artifact"})
-EVIDENCE_STATES = frozenset({"submitted", "accepted", "returned"})
-OPEN_STATES = frozenset({"open", "in_progress", "waiting_for_input", "returned"})
-MAX_ACTIONS = 24  # matches consultation's bounded prior-action snapshot
-
+PACKET_PATH = "/bff/ooda/packets/{}"
+MAX_ACTIONS, MAX_PACKETS = 24, 12
+EVIDENCE_STATES = {"submitted", "accepted", "returned"}
+OPEN_STATES = {"open", "in_progress", "waiting_for_input", "returned"}
 Fetch = Callable[[str], Any]
 
 
-def _data(body: Any) -> dict:
+def _data(body):
     if not isinstance(body, dict):
         return {}
-    inner = body.get("data")
-    return inner if isinstance(inner, dict) else body
+    return body["data"] if isinstance(body.get("data"), dict) else body
 
 
-def _series(meeting: Mapping[str, Any]) -> tuple:
-    s = meeting.get("meeting_series") if isinstance(meeting.get("meeting_series"), Mapping) else {}
-    tenant = s.get("tenant_id") or meeting.get("tenant_id")
-    return (tenant, s.get("meeting_type") or meeting.get("meeting_type"), s.get("subject_ref") or meeting.get("series_subject_ref"))
+def _rows(value):
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
 
-def _safe(fetch: Fetch, path: str) -> tuple[Any, str | None]:
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def _time(value):
     try:
-        return fetch(path), None
-    except Exception as exc:  # message is a type name or http_NNN only; never a URL or body
-        return None, f"{type(exc).__name__}:{str(exc)[:40]}"
+        t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return t if t.tzinfo else None
+    except ValueError:
+        return None
 
 
-def _actor(entry: Mapping[str, Any]) -> str:
-    for key in ("transitioned_by", "actor_id", "actor", "submitted_by", "reviewed_by"):
-        if isinstance(entry.get(key), str) and entry[key].strip():
-            return entry[key].strip()
-    return ""
+def read(fetch, path):
+    """Never echo exception text, URLs or response bodies."""
+    try:
+        body = fetch(path)
+        return (_data(body), None) if isinstance(body, dict) else ({}, "malformed_response")
+    except Exception as exc:
+        code = str(exc)
+        return {}, code if code in {f"http_{n}" for n in (401, 403, 404, 429, 500, 502, 503, 504)} else "read_unavailable"
 
 
-def _history_actor(ticket: Mapping[str, Any], action: str) -> str:
-    for entry in reversed(ticket.get("lifecycle_history") or []):
-        if isinstance(entry, Mapping) and entry.get("action") == action:
-            return _actor(entry)
-    return ""
+def _series(meeting):
+    # subject_ref identifies the participant; series_subject_ref identifies the pool series.
+    return meeting.get("meeting_type"), meeting.get("series_subject_ref")
 
 
-def check_ticket(action: Mapping[str, Any], ticket_body: Any, *, meeting_id: str, series: tuple) -> tuple[dict, list[str]]:
-    """Canonical owner ticket for one adopted action."""
-    aid = str(action.get("action_id") or "")
-    fails: list[str] = []
-    t = ticket_body if isinstance(ticket_body, dict) else {}
-    if not t or t.get("ticket_id") != aid or action.get("ticket_id") not in (None, aid):
-        return {}, [f"ticket_not_canonical:{aid}"]
-    origin = t.get("meeting_action") if isinstance(t.get("meeting_action"), Mapping) else {}
-    if t.get("tenant_id") != series[0]:
+def _event(ticket, action):
+    return next((e for e in reversed(_rows(ticket.get("lifecycle_history"))) if e.get("action") == action), {})
+
+
+def _refs(refs):
+    return {(r.get("kind"), r.get("artifact_id"), r.get("checksum")) for r in _rows(refs)}
+
+
+def _evidence(ticket, refs, actor, fails, unavailable, fetch):
+    aid, tenant = ticket["ticket_id"], ticket.get("tenant_id")
+    if not isinstance(refs, list) or not 1 <= len(refs) <= 8 or len(_rows(refs)) != len(refs) or not actor:
+        fails.append(f"evidence_or_actor_missing:{aid}")
+        return
+    notes = {n.get("note_id"): n for n in _rows(ticket.get("evidence_notes"))}
+    for ref in _rows(refs):
+        rid, kind = ref.get("artifact_id"), ref.get("kind")
+        if not rid or kind not in {"research_note", "research_artifact"} or ref.get("tenant_id") != tenant:
+            fails.append(f"evidence_not_owner_artifact:{aid}")
+            continue
+        if kind == "research_note":
+            note = notes.get(rid)
+            if not note:
+                unavailable.append(f"Research:evidence_notes:{aid}:{rid}")
+                continue
+            bound = {"tenant_id": tenant, "ticket_id": aid, "actor_id": actor}
+            payload = {"note_id": rid, "id": rid, "title": note.get("title"), "body": note.get("body"),
+                       "source_refs": note.get("source_refs"), "_meeting_binding": bound}
+            if (any(note.get(k) != v for k, v in bound.items()) or not note.get("body")
+                    or not ref.get("checksum") or _digest(payload) != ref["checksum"]
+                    or note.get("checksum") != ref["checksum"]):
+                fails.append(f"evidence_unresolved:{aid}:{rid}")
+        else:
+            artifact, err = read(fetch, "/api/v1/research/artifacts/" + quote(str(rid), safe=""))
+            if err:
+                unavailable.append(f"Research:artifact:{aid}:{rid}:{err}")
+            elif (artifact.get("artifact_id") != rid or artifact.get("tenant_id") != tenant
+                  or not ref.get("checksum") or artifact.get("checksum") != ref["checksum"]
+                  or not any(artifact.get(k) for k in ("summary", "result", "metrics"))):
+                fails.append(f"evidence_unresolved:{aid}:{rid}")
+
+
+def check_ticket(action, t, meeting, scope, fetch, unavailable):
+    """Join adoption, deterministic ticket identity, owner, series and citations."""
+    aid, mid = action.get("action_id"), meeting.get("meeting_id")
+    fails = []
+    origin = t.get("meeting_action") or {}
+    if not aid or t.get("ticket_id") != aid or t.get("action_id") != aid or action.get("ticket_id") != aid:
+        return {}, ["ticket_not_canonical"]
+    if t.get("tenant_id") != scope[0]:
         fails.append(f"ticket_wrong_tenant:{aid}")
-    if origin.get("meeting_id") != meeting_id:
+    if origin.get("meeting_id") != mid:
         fails.append(f"ticket_wrong_meeting:{aid}")
-    if (origin.get("meeting_type"), origin.get("subject_ref")) != series[1:]:
+    if (origin.get("meeting_type"), origin.get("subject_ref")) != scope[1:]:
         fails.append(f"ticket_wrong_series:{aid}")
+    source = origin.get("source_action_id")
+    if (not source or source != action.get("source_action_id")
+            or aid != "rt-action-" + _digest([scope[0], mid, source])[:32]):
+        fails.append(f"ticket_origin_identity_mismatch:{aid}")
+    if (not t.get("owner") or t["owner"] != t.get("assignee") or t["owner"] != action.get("assignee")
+            or origin.get("assignee_kind") != action.get("assignee_kind")
+            or origin.get("assignee_kind") not in {"persona", "human"}):
+        fails.append(f"ticket_owner_mismatch:{aid}")
     for key in ("deliverable", "acceptance_criterion"):
-        if not str(origin.get(key) or "").strip():
-            fails.append(f"ticket_{key}_missing:{aid}")
+        if not origin.get(key) or origin[key] != action.get(key):
+            fails.append(f"ticket_{key}_mismatch:{aid}")
     if not (origin.get("due_at") or origin.get("next_review")):
         fails.append(f"ticket_due_or_review_missing:{aid}")
-    if not str(t.get("owner") or "").strip() or t.get("owner") != t.get("assignee", t.get("owner")):
-        fails.append(f"ticket_owner_missing:{aid}")
-    # The minutes snapshot is frozen; the live owner state may be newer and is the one reported.
-    if not t.get("action_state"):
-        fails.append(f"ticket_state_missing:{aid}")
-    state = str(t.get("action_state") or "")
+    cited = {i.get("item_id") for i in _rows(meeting.get("case_file_items")) if i.get("excerpt")}
+    sources = origin.get("source_refs")
+    if (not isinstance(sources, list) or not sources or sources != action.get("source_refs")
+            or any(not isinstance(s, str) or s not in cited for s in sources)):
+        if meeting.get("private_items_withheld"):
+            unavailable.append(f"Consultation:case_file_items.source_refs:{aid}")
+        else:
+            fails.append(f"recorded_source_unresolved:{aid}")
+    state = t.get("action_state")
+    if state not in OPEN_STATES | EVIDENCE_STATES:
+        fails.append(f"ticket_state_invalid:{aid}")
     summary = {"ticket_id": aid, "state": state, "owner": t.get("owner"),
-               "assignee_kind": origin.get("assignee_kind"), "revision": t.get("revision")}
+               "assignee_kind": origin.get("assignee_kind"), "revision": t.get("revision"),
+               "submitted": bool(_event(t, "submit")), "accepted": state == "accepted"}
     if state in EVIDENCE_STATES:
-        refs = t.get("evidence_refs") or []
-        notes = {n.get("note_id"): n for n in (t.get("evidence_notes") or []) if isinstance(n, Mapping)}
-        if not refs:
-            fails.append(f"evidence_missing:{aid}")
-        for ref in refs:
-            rid = ref.get("artifact_id") if isinstance(ref, Mapping) else None
-            if not isinstance(ref, Mapping) or ref.get("kind") not in OWNER_EVIDENCE_KINDS or not rid:
-                fails.append(f"evidence_not_owner_artifact:{aid}")  # generic demand, inbox ack, membership ack
-                continue
-            if ref["kind"] == "research_note":
-                note = notes.get(rid)
-                if (not note or not str(note.get("body") or "").strip() or note.get("ticket_id") != aid
-                        or note.get("tenant_id") != series[0]
-                        or not ref.get("checksum") or note.get("checksum") != ref.get("checksum")):
-                    fails.append(f"evidence_unresolved:{aid}:{rid}")
-            else:
-                fails.append(f"evidence_artifact_requires_owner_read:{aid}:{rid}")
-        submitter = _history_actor(t, "submit")
-        summary["submitter"] = submitter
-        if not submitter:
-            fails.append(f"submitter_missing:{aid}")
+        submit = _event(t, "submit")
+        actor = submit.get("transitioned_by")
+        summary["submitter"] = actor
+        if not actor or submit.get("accountable_owner") != t.get("owner"):
+            fails.append(f"submitter_missing_or_unbound:{aid}")
+        if _refs(submit.get("evidence_refs")) != _refs(t.get("evidence_refs")):
+            fails.append(f"submission_evidence_mismatch:{aid}")
+        _evidence(t, t.get("evidence_refs"), actor, fails, unavailable, fetch)
         if state in {"accepted", "returned"}:
-            verifier = _history_actor(t, "accept" if state == "accepted" else "return")
-            decision = t.get("review_decision") if isinstance(t.get("review_decision"), Mapping) else {}
+            review = _event(t, "accept" if state == "accepted" else "return")
+            decision = t.get("review_decision") or {}
+            verifier = review.get("transitioned_by")
             summary["verifier"] = verifier
-            if not verifier:
+            if not verifier or verifier != decision.get("reviewed_by"):
                 fails.append(f"verifier_missing:{aid}")
-            elif verifier == submitter:
+            if verifier and verifier == actor:
                 fails.append(f"submitter_is_verifier:{aid}")
-            if not str(decision.get("reason") or "").strip() or not decision.get("review_source"):
-                fails.append(f"review_reason_or_source_missing:{aid}")
-        summary["evidence_ids"] = [r.get("artifact_id") for r in refs if isinstance(r, Mapping)]
+            if (not decision.get("reason") or not decision.get("review_source")
+                    or review.get("review_decision") != decision
+                    or decision.get("submission_revision") != submit.get("revision")):
+                fails.append(f"review_receipt_unbound:{aid}")
     return summary, fails
 
 
-def _cited_ids(meeting: Mapping[str, Any]) -> set[str]:
-    cited: set[str] = set()
-    for rnd in meeting.get("rounds") or []:
-        for pos in (rnd.get("positions") if isinstance(rnd, Mapping) else None) or []:
-            for cit in (pos.get("citations") if isinstance(pos, Mapping) else None) or []:
-                cid = cit.get("item_id") or cit.get("source_id") if isinstance(cit, Mapping) else cit
+def check_next_meeting(tickets, m1, m2, unavailable, fetch):
+    """Use frozen owner snapshots; today's acceptance never excuses an omission."""
+    fails = []
+    mid, m2id = m1["meeting_id"], m2["meeting_id"]
+    prior = {p.get("action_id"): p for p in _rows(m2.get("prior_actions"))}
+    reviews = {p.get("action_id"): p for p in _rows(m2.get("prior_action_reviews"))}
+    if len(prior) != len(_rows(m2.get("prior_actions"))) or len(reviews) != len(_rows(m2.get("prior_action_reviews"))):
+        fails.append("m2_duplicate_action_records")
+    citations = set()
+    for rnd in _rows(m2.get("rounds")):
+        for pos in _rows(rnd.get("positions")):
+            for c in pos.get("citations") or []:
+                cid = c.get("item_id") or c.get("source_id") if isinstance(c, dict) else c
                 if isinstance(cid, str):
-                    cited.add(cid.removeprefix("meeting_action:"))
-    return cited
-
-
-def check_next_meeting(m1_actions: list[Mapping[str, Any]], m2: Mapping[str, Any], *, m1_id: str, m2_id: str,
-                       ticket_states: Mapping[str, str]) -> tuple[dict, list[str]]:
-    """Was M1's work actually presented to, and answered by, M2's decision?"""
-    fails: list[str] = []
-    prior = {str(p.get("action_id")): p for p in (m2.get("prior_actions") or []) if isinstance(p, Mapping)}
-    synth = m2.get("synthesis") if isinstance(m2.get("synthesis"), Mapping) else {}
-    reviews = {str(r.get("action_id")): r for r in (synth.get("action_reviews") or m2.get("prior_action_reviews") or [])
-               if isinstance(r, Mapping)}
-    cited = _cited_ids(m2)
-    evidence = {str(e.get("action_id")): e for e in (m2.get("prior_action_evidence") or []) if isinstance(e, Mapping)}
+                    citations.add(cid.removeprefix("meeting_action:"))
+    receipt = m2.get("action_read") or {}
+    pages = receipt.get("pages") or {}
+    scan_ok = (receipt.get("status") == "ok" and set(pages) == {"outstanding", "submitted", "reviewed"}
+               and all(p.get("status") == "ok" and not p.get("has_more") and not p.get("next_page_token")
+                       for p in pages.values()))
+    if receipt.get("status") != "ok" or set(pages) != {"outstanding", "submitted", "reviewed"}:
+        unavailable.append("Consultation:action_read.pages")
+    elif any(p.get("status") != "ok" or p.get("has_more") or p.get("next_page_token") for p in pages.values()):
+        unavailable.append("Consultation:action_read.pages:incomplete")
+    if (receipt.get("scan") or {}).get("evidence_failed"):
+        unavailable.append("Consultation:action_read.scan.evidence_failed")
+    if any((p.get("owner_query") or {}).get("subject_ref", _series(m2)[1]) != _series(m2)[1]
+           or (p.get("owner_query") or {}).get("meeting_type", _series(m2)[0]) != _series(m2)[0]
+           for p in pages.values()):
+        fails.append("m2_owner_query_wrong_series")
     presented, answered = [], []
-    for a in m1_actions:
-        aid = str(a["action_id"])
-        live = ticket_states.get(aid)
-        if live == "accepted" and aid not in prior:
-            continue  # accepted before M2's review window; disposition lives on the ticket, not re-presented
-        if aid not in prior:
-            fails.append(f"missing_opportunity:{aid}")  # silent drop of outstanding/overdue/submitted work
+    for t in tickets:
+        aid = t["ticket_id"]
+        snap = prior.get(aid)
+        if not snap:
+            if scan_ok:
+                fails.append(f"missing_opportunity:{aid}")
+            else:
+                unavailable.append(f"Consultation:prior_actions:{aid}:scan_incomplete")
             continue
-        if prior[aid].get("meeting_id") != m1_id:
+        # action_snapshot intentionally omits type/subject; the stable series is
+        # bound by M2's recorded owner queries and this canonical M1 ticket.
+        if snap.get("meeting_id") != mid or snap.get("owner") != t.get("owner"):
             fails.append(f"prior_action_wrong_origin:{aid}")
         presented.append(aid)
-        if prior[aid].get("state") == "submitted":
-            ev = evidence.get(aid)
-            if not ev or ev.get("status") != "ok":
+        if snap.get("state") in EVIDENCE_STATES:
+            history = [e for e in _rows(t.get("lifecycle_history")) if e.get("action") == "submit"
+                       and _refs(e.get("evidence_refs")) == _refs(snap.get("evidence_refs"))
+                       and isinstance(e.get("revision"), int) and e["revision"] <= snap.get("revision", -1)]
+            if snap.get("evidence_omitted") or not snap.get("evidence_available"):
+                unavailable.append(f"Consultation:prior_actions.evidence_available:{aid}")
+            if not history or not snap.get("evidence_refs"):
                 fails.append(f"submitted_evidence_not_presented:{aid}")
-            if aid not in reviews and aid not in cited:
+            else:
+                submitted_at = _time(history[-1].get("transitioned_at"))
+                if not submitted_at:
+                    unavailable.append(f"Research:lifecycle_history.submit.transitioned_at:{aid}")
+                elif _time(m2.get("created_at")) and submitted_at > _time(m2.get("created_at")):
+                    fails.append(f"m2_snapshot_from_future:{aid}")
+                _evidence(t, snap["evidence_refs"], history[-1].get("transitioned_by"), fails, unavailable, fetch)
+            review = reviews.get(aid)
+            if review:
+                if not review.get("reason") or review.get("decision") not in {"accept", "return"}:
+                    fails.append(f"m2_review_invalid:{aid}")
+                if not any((e.get("review_decision") or {}).get("review_source") == m2id
+                           and (e.get("review_decision") or {}).get("decision") == review.get("decision")
+                           and (e.get("review_decision") or {}).get("reason") == review.get("reason")
+                           and (e.get("review_decision") or {}).get("submission_revision") == snap.get("revision")
+                           for e in _rows(t.get("lifecycle_history"))):
+                    fails.append(f"m2_review_not_recorded:{aid}")
+            if not review and aid not in citations:
                 fails.append(f"decision_neither_reviews_nor_cites:{aid}")
             else:
                 answered.append(aid)
-        elif aid in cited or aid in reviews:
-            answered.append(aid)
-    if not presented and not fails:
-        fails.append("no_prior_action_presented")
-    if any(p.get("meeting_id") == m2_id for p in prior.values()):
+    if any(p.get("meeting_id") == m2id for p in prior.values()):
         fails.append("prior_actions_include_current_meeting")
-    return {"presented": sorted(presented), "decision_answered": sorted(answered),
-            "reviews": {k: v.get("decision") for k, v in reviews.items()}}, fails
+    return {"presented": presented, "decision_answered": answered}, fails
 
 
-def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None) -> dict:
-    """GET-only verdict. ``pending`` = the natural observation has not happened; it never passes."""
-    if not m1_id or not m2_id:
-        return {"passed": False, "pending": True, "failed": [],
-                "pending_reason": "second_meeting_or_human_input_not_yet_observed"}
-    if m1_id == m2_id:
-        return {"passed": False, "pending": False, "failed": ["same_meeting_twice"]}
-    if LEGACY_W47_MEETING_ID in (m1_id, m2_id):
-        return {"passed": False, "pending": False, "failed": ["legacy_w47_is_historical_context_not_proof"]}
-    fails: list[str] = []
-    m1_body, err1 = _safe(fetch, MEETING_PATH.format(urllib.parse.quote(m1_id, safe="")))
-    m2_body, err2 = _safe(fetch, MEETING_PATH.format(urllib.parse.quote(m2_id, safe="")))
-    for label, err in (("m1", err1), ("m2", err2)):
+def _human_observed(t, fails, unavailable, fetch):
+    if (t.get("meeting_action") or {}).get("assignee_kind") == "human":
+        return bool(_event(t, "submit"))
+    events = _rows(t.get("lifecycle_history"))
+    for i, request in enumerate(events):
+        if request.get("action") != "request_input":
+            continue
+        req = request.get("input_request") or {}
+        human = req.get("human_actor_id")
+        if not human or not req.get("reason"):
+            fails.append(f"human_request_unbound:{t['ticket_id']}")
+            continue
+        for j in range(i + 1, len(events)):
+            event = events[j]
+            if event.get("action") == "request_input":
+                break
+            if event.get("action") != "provide_input":
+                continue
+            supplied = event.get("human_input") or {}
+            if event.get("transitioned_by") != human or supplied.get("provided_by") != human:
+                fails.append(f"human_input_actor_mismatch:{t['ticket_id']}")
+                continue
+            _evidence(t, supplied.get("evidence_refs"), human, fails, unavailable, fetch)
+            if any(e.get("action") == "submit" and e.get("accountable_owner") == t.get("owner")
+                   for e in events[j + 1:]):
+                return True
+    return False
+
+
+def _cycles(fetch, packet_ids, tickets, scope, fails, unavailable):
+    observed, submitted = [], set()
+    packets, submission_packets = {}, {}
+    for pid in packet_ids:
+        p, err = read(fetch, PACKET_PATH.format(quote(pid, safe="")))
         if err:
-            fails.append(f"{label}_unreadable:{err}")
+            unavailable.append(f"Persona:packet:{pid}:{err}")
+            continue
+        cycle = p.get("persona_cycle") or {}
+        obs = cycle.get("observe_bundle") or {}
+        if p.get("packet_id") != pid or p.get("tenant_id") != scope[0] or obs.get("tenant_id") != scope[0]:
+            fails.append(f"cycle_scope_mismatch:{pid}")
+            continue
+        packets[pid] = p
+        rows = (obs.get("meeting_actions") or {}).get("runnable") or []
+        for t in tickets:
+            aid, owner = t["ticket_id"], t.get("owner")
+            if obs.get("persona_id") != owner:
+                continue
+            assigned = next((r for r in _rows(rows) if r.get("ticket_id") == aid), None)
+            if not assigned:
+                continue
+            if (assigned.get("owner") != owner or assigned.get("meeting_id") != t["meeting_action"]["meeting_id"]
+                    or (assigned.get("meeting_type"), assigned.get("subject_ref")) != scope[1:]):
+                fails.append(f"cycle_assignment_mismatch:{aid}")
+                continue
+            decisions = [d for d in _rows(cycle.get("decisions")) if d.get("kind") == "meeting_action"
+                         and "facts:meeting_action_ticket:" + aid in (d.get("cited_case_file_item_ids") or [])]
+            observed.append({"packet_id": pid, "ticket_id": aid,
+                             "decision_states": [d.get("status") for d in decisions]})
+            for plan in _rows(cycle.get("meeting_action_attempts")):
+                if plan.get("ticket_id") != aid:
+                    continue
+                result, command = plan.get("result") or {}, plan.get("command") or {}
+                if (plan.get("tenant_id") != scope[0] or plan.get("persona_id") != owner
+                        or plan.get("packet_id") != pid):
+                    fails.append(f"cycle_receipt_scope_mismatch:{aid}")
+                    continue
+                if result.get("status") != "submitted":
+                    continue
+                view = p.get("case_file_view") or {}
+                cases = _rows(view.get("case_files"))
+                cited_decisions = []
+                for decision in decisions:
+                    case = next((c for c in cases if c.get("case_file_id") == decision.get("case_file_id")
+                                 and c.get("digest") == decision.get("case_file_digest")
+                                 and c.get("persona_id") == owner), {})
+                    items = {i.get("item_id") for g in (case.get("groups") or {}).values()
+                             for i in _rows(g.get("items")) if i.get("excerpt")}
+                    if (case and decision.get("status") == "submitted"
+                            and all(cid in items for cid in decision.get("cited_case_file_item_ids") or [])):
+                        cited_decisions.append(decision)
+                if not cases:
+                    unavailable.append(f"Persona:case_file_view.case_files:{pid}")
+                    continue
+                if not cited_decisions and any(c.get("private_items_withheld") for c in cases):
+                    unavailable.append(f"Persona:case_file_view.cited_items:{pid}")
+                    continue
+                event = next((e for e in _rows(t.get("lifecycle_history"))
+                              if e.get("action") == "submit" and e.get("idempotency_key") == command.get("idempotency_key")
+                              and e.get("transitioned_by") == "persona-pool-cycle"), {})
+                tool = cycle.get("tool_use") or {}
+                if (not cited_decisions or command.get("action") != "submit"
+                        or result.get("ticket_id") != aid or result.get("packet_id") != pid
+                        or result.get("delivered_by") != owner or not plan.get("run_id")
+                        or plan.get("run_id") != tool.get("run_id") or plan.get("run_ref") != tool.get("run_ref")
+                        or result.get("run_id") != plan.get("run_id") or not plan.get("run_ref")
+                        or result.get("run_ref") != plan.get("run_ref")
+                        or event.get("revision") != command.get("expected_revision", -2) + 1
+                        or not event or _refs(event.get("evidence_refs")) != _refs(result.get("evidence_refs"))):
+                    fails.append(f"cycle_submission_unbound:{aid}")
+                else:
+                    submitted.add(aid)
+                    submission_packets.setdefault(aid, set()).add(pid)
+    return observed, submitted, packets, submission_packets
+
+
+def _result_use(packets, submission_packets, tickets, scope, m2, fails, unavailable):
+    """An assignment decision and a chair review cannot prove subsequent result use.
+
+    The safe case projection omits subject_fields/evidence_refs. Bind those via
+    the packet's recorded verified_results, then resolve the result item within
+    the specific case id AND digest actually cited by the decision.
+    """
+    outcomes = []
+    decider = scope[2].split(":", 1)[-1]
+    for t in tickets:
+        aid = t["ticket_id"]
+        outcome = {"ticket_id": aid, "status": "not_yet_observed", "observed_packets": [], "used_packets": []}
+        for pid, p in packets.items():
+            cycle = p.get("persona_cycle") or {}
+            obs = cycle.get("observe_bundle") or {}
+            rows = [r for r in _rows((obs.get("meeting_actions") or {}).get("verified_results"))
+                    if r.get("ticket_id") == aid]
+            if not rows:
+                continue
+            if len(rows) != 1:
+                fails.append(f"result_duplicate_records:{aid}:{pid}")
+                continue
+            row = rows[0]
+            eligible_series = (scope[2] == "pool:" + decider and scope[1] == "MT-1" or
+                               scope[2] == "persona:" + decider and scope[1] in {"MT-1", "MT-2", "MT-4"}
+                               and (t.get("owner") == decider or scope[1] == "MT-2"
+                                    and t["meeting_action"].get("assignee_kind") == "human"))
+            if (obs.get("persona_id") != decider or p.get("persona_ids") != [decider]
+                    or not eligible_series
+                    or (row.get("meeting_type"), row.get("subject_ref")) != scope[1:]
+                    or row.get("meeting_id") != t["meeting_action"]["meeting_id"]
+                    or row.get("action_id") != aid or row.get("owner") != t.get("owner")
+                    or row.get("assignee") != t.get("owner")
+                    or row.get("assignee_kind") != t["meeting_action"].get("assignee_kind")):
+                fails.append(f"result_scope_mismatch:{aid}:{pid}")
+                continue
+            outcome["observed_packets"].append(pid)
+            outcome["status"] = "observed_unreviewed"
+            if row.get("state") != "accepted" or row.get("accepted") is not True:
+                continue
+            review = next((e for e in reversed(_rows(t.get("lifecycle_history")))
+                           if e.get("action") == "accept" and m2
+                           and (e.get("review_decision") or {}).get("review_source") == m2.get("meeting_id")), {})
+            decision = review.get("review_decision") or {}
+            snapshot = next((s for s in _rows((m2 or {}).get("prior_actions")) if s.get("action_id") == aid), {})
+            submit = next((e for e in _rows(t.get("lifecycle_history")) if e.get("action") == "submit"
+                           and e.get("revision") == decision.get("submission_revision")), {})
+            if (not review or snapshot.get("state") not in EVIDENCE_STATES
+                    or not snapshot.get("evidence_available")):
+                # Missing/open/withheld frozen inputs keep their existing M2
+                # pending/unavailable verdict; current acceptance cannot fill them.
+                continue
+            if (not submit or review.get("transitioned_by") == submit.get("transitioned_by")
+                    or not review.get("transitioned_by")
+                    or decision.get("reviewed_by") != review.get("transitioned_by")
+                    or decision.get("decision") != "accept" or not decision.get("reason")
+                    or decision.get("submission_revision") != snapshot.get("revision")
+                    or _refs(snapshot.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
+                    or row.get("review_decision") != decision or row.get("revision") != review.get("revision")
+                    or row.get("review_status") != "accepted"
+                    or not _refs(row.get("evidence_refs"))
+                    or _refs(row.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
+                    or _refs(review.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
+                    or any(row.get(k) != t["meeting_action"].get(k) for k in ("deliverable", "acceptance_criterion"))):
+                fails.append(f"result_review_or_evidence_unbound:{aid}:{pid}")
+                continue
+            reviewed_at, started_at, closed_at = (_time(review.get("transitioned_at")),
+                                                  _time(p.get("created_at")), _time(m2.get("closed_at")))
+            if not reviewed_at or not started_at or not closed_at:
+                unavailable.append(f"Research/Persona/Consultation:result_event_order:{aid}:{pid}")
+                continue
+            if (pid in submission_packets.get(aid, set()) or started_at <= reviewed_at or started_at <= closed_at):
+                fails.append(f"result_decision_not_subsequent:{aid}:{pid}")
+                continue
+            outcome["status"] = "observed_but_not_used"
+            item_id = "facts:meeting_action_result:" + aid
+            cases = _rows((p.get("case_file_view") or {}).get("case_files"))
+            for d in _rows(cycle.get("decisions")):
+                if item_id not in (d.get("cited_case_file_item_ids") or []):
+                    continue
+                if (cycle.get("phase") != "terminal" or cycle.get("failure_reason") or p.get("status") != "closed"
+                        or (d.get("kind"), d.get("status")) not in {
+                            ("no_action", "no_action"), ("demand", "requires_owner_gate"),
+                            ("widen_universe", "requires_owner_gate"), ("admit", "requires_owner_gate"),
+                            ("mutate_request", "requires_owner_gate"), ("consult_request", "requires_owner_gate"),
+                            ("harness_patch", "requires_owner_gate"), ("reweight", "deterministic_risk_only"),
+                            ("remove", "deterministic_risk_only")}):
+                    continue
+                case = next((c for c in cases if c.get("case_file_id") == d.get("case_file_id")
+                             and c.get("digest") and c["digest"] == d.get("case_file_digest")
+                             and c.get("persona_id") == decider), {})
+                if not case:
+                    unavailable.append(f"Persona:case_file_view.decision_case:{aid}:{pid}")
+                    continue
+                items = {i.get("item_id"): i for g in (case.get("groups") or {}).values()
+                         for i in _rows(g.get("items")) if i.get("excerpt")}
+                item = items.get(item_id) or {}
+                if (item.get("kind") != "meeting_action_result" or item.get("source_id") != aid
+                        or item.get("source_owner") != "research-svc"
+                        or any(cid not in items for cid in d.get("cited_case_file_item_ids") or [])):
+                    unavailable.append(f"Persona:case_file_view.decision_result_item:{aid}:{pid}")
+                    continue
+                outcome["used_packets"].append(pid)
+            if outcome["used_packets"]:
+                outcome["status"] = "used"
+        if outcome["used_packets"]:
+            outcome["status"] = "used"
+        outcomes.append(outcome)
+    return outcomes
+
+
+def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_scope: tuple | None = None,
+                packet_ids: list[str] | None = None) -> dict:
+    report = {"passed": False, "pending": False, "failed": [], "unavailable": [],
+              "pending_observations": [], "tickets": [], "m1": m1_id, "m2": m2_id}
+    fails, unavailable, pending = (report[k] for k in ("failed", "unavailable", "pending_observations"))
+
+    def finish():
+        report["denied"] = [s for s in unavailable if s.endswith((":http_401", ":http_403"))]
+        report["pending"] = bool(pending) and not fails and not unavailable
+        report["passed"] = not (fails or unavailable or pending)
+        report["verdict"] = ("violation" if fails else "denied" if report["denied"] else
+                             "unavailable" if unavailable else "pending" if pending else "passed")
+        return report
+
+    if not m1_id:
+        pending.append("m1_not_yet_observed")
+        return finish()
+    if m1_id == m2_id:
+        fails.append("same_meeting_twice")
+    if LEGACY_W47_MEETING_ID in (m1_id, m2_id):
+        fails.append("legacy_w47_is_historical_context_not_proof")
     if fails:
-        return {"passed": False, "pending": False, "failed": fails}
-    m1, m2 = _data(m1_body), _data(m2_body)
-    s1, s2 = _series(m1), _series(m2)
-    if not all(s1) or s1 != s2:
-        fails.append("series_mismatch_or_unstable")
-    actions = [a for a in (m1.get("actions") or (m1.get("synthesis") or {}).get("actions") or []) if isinstance(a, Mapping)]
+        return finish()
+    if not expected_scope or len(expected_scope) != 3 or not all(expected_scope):
+        unavailable.append("Operator:expected_tenant_type_series_required")
+        return finish()
+    me, err = read(fetch, "/bff/me")
+    if err:
+        unavailable.append(f"BFF:authenticated_actor:{err}")
+        return finish()
+    actor = me.get("operator_id")
+    if not actor or "operator" not in (me.get("roles") or []) or me.get("tenant_id") != expected_scope[0]:
+        fails.append("authenticated_operator_or_tenant_mismatch")
+        return finish()
+    report["reader"] = {"actor_id": actor, "role": "operator", "tenant_id": me["tenant_id"]}
+    m1, err = read(fetch, MEETING_PATH.format(quote(m1_id, safe="")))
+    if err:
+        unavailable.append(f"Consultation:M1:{err}")
+        return finish()
+    if (m1.get("meeting_id") != m1_id or _series(m1) != expected_scope[1:]
+            or m1.get("tenant_id", expected_scope[0]) != expected_scope[0]):
+        fails.append("m1_series_or_identity_mismatch")
+    if m1.get("status") != "closed":
+        pending.append("m1_not_closed")
+    actions = _rows(m1.get("actions"))
     if not actions:
         fails.append("m1_has_no_adopted_actions")
-    kinds = {a.get("assignee_kind") for a in actions}
-    if "persona" not in kinds or "human" not in kinds:
-        fails.append("m1_missing_persona_or_human_item")
-    tickets, ticket_states = [], {}
-    for a in actions[:MAX_ACTIONS]:
-        aid = str(a.get("action_id") or "")
-        body, err = _safe(fetch, TICKET_PATH.format(urllib.parse.quote(aid, safe="")))
+    if len(actions) > MAX_ACTIONS or len({a.get("action_id") for a in actions}) != len(actions):
+        fails.append("m1_duplicate_or_excess_actions")
+        return finish()
+    tickets = []
+    for action in actions:
+        aid = str(action.get("action_id") or "")
+        t, err = read(fetch, TICKET_PATH.format(quote(aid, safe="")))
         if err:
-            fails.append(f"ticket_unreadable:{aid}:{err}")
+            unavailable.append(f"Research:ticket:{aid}:{err}")
             continue
-        summary, tfails = check_ticket(a, body, meeting_id=m1_id, series=s1)
-        fails.extend(tfails)
+        summary, errors = check_ticket(action, t, m1, expected_scope, fetch, unavailable)
+        fails.extend(errors)
         if summary:
-            tickets.append(summary)
-            ticket_states[aid] = summary["state"]
-    follow, nfails = check_next_meeting([a for a in actions if str(a.get("action_id")) in ticket_states], m2,
-                                        m1_id=m1_id, m2_id=m2_id, ticket_states=ticket_states)
-    fails.extend(nfails)
-    open_or_returned = [t["ticket_id"] for t in tickets if t["state"] in OPEN_STATES]
-    if not any(t["state"] in EVIDENCE_STATES for t in tickets):
-        fails.append("no_ticket_has_owner_evidence")
-    return {"passed": not fails, "pending": False, "failed": fails, "m1": m1_id, "m2": m2_id,
-            "series": {"tenant_id": s1[0], "meeting_type": s1[1], "subject_ref": s1[2]},
-            "tickets": tickets, "next_meeting": follow, "open_or_returned": open_or_returned}
+            report["tickets"].append(summary)
+            tickets.append(t)
+            if not summary["submitted"]:
+                pending.append(f"owner_submission:{aid}")
+            if not summary["accepted"]:
+                pending.append(f"independent_acceptance:{aid}")
+    report["m1_valid"] = not fails and not unavailable and m1.get("status") == "closed"
+    human = [_human_observed(t, fails, unavailable, fetch) for t in tickets]
+    if not any(human):
+        pending.append("human_assignment_submission_or_request_input_resume_same_ticket")
+    packet_ids = packet_ids or []
+    if len(packet_ids) > MAX_PACKETS or len(set(packet_ids)) != len(packet_ids):
+        fails.append("duplicate_or_excess_packets")
+        return finish()
+    report["cycles"], submitted, packets, submission_packets = _cycles(
+        fetch, packet_ids, tickets, expected_scope, fails, unavailable)
+    persona = [t for t in tickets if t["meeting_action"].get("assignee_kind") == "persona"]
+    if not persona:
+        pending.append("persona_assignment_and_cycle_submission")
+    for t in persona:
+        if t["ticket_id"] not in submitted:
+            pending.append(f"persona_cycle_submission_receipt_and_citations:{t['ticket_id']}")
+    def results(m2):
+        report["result_use"] = _result_use(packets, submission_packets, tickets, expected_scope, m2, fails, unavailable)
+        for outcome in report["result_use"]:
+            if outcome["status"] != "used":
+                pending.append(f"subsequent_persona_decision_using_reviewed_result:{outcome['ticket_id']}")
+
+    if not m2_id:
+        results({})
+        pending.append("m2_same_series_natural_review")
+        return finish()
+    m2, err = read(fetch, MEETING_PATH.format(quote(m2_id, safe="")))
+    if err:
+        unavailable.append(f"Consultation:M2:{err}")
+        return finish()
+    if (m2.get("meeting_id") != m2_id or _series(m2) != expected_scope[1:]
+            or m2.get("tenant_id", expected_scope[0]) != expected_scope[0]):
+        fails.append("m2_series_or_identity_mismatch")
+    if m2.get("status") != "closed":
+        pending.append("m2_not_closed")
+        return finish()
+    t1, t2 = _time(m1.get("closed_at")), _time(m2.get("created_at"))
+    if not t1 or not t2 or t2 <= t1:
+        fails.append("m2_not_after_m1")
+    report["next_meeting"], errors = check_next_meeting(tickets, m1, m2, unavailable, fetch)
+    fails.extend(errors)
+    for t in tickets:
+        if t["ticket_id"] not in report["next_meeting"]["decision_answered"]:
+            pending.append(f"m2_submitted_evidence_and_decision:{t['ticket_id']}")
+    results(m2)
+    return finish()

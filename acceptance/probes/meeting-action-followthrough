@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # acceptance-owner: MEETING-ACTION-TWO-MEETING-PROOF-20261123
-"""Read-only probe: two same-series meetings form a real execution loop (see acceptance/meeting_action_followthrough.py).
+"""Operator positive + unrelated viewer negative, using normal dev-login options.
 
-Logs in as the read-only viewer (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET via /bff/auth/dev-login; token stays in memory)
-and uses GET only. The meetings to observe are named by ACCEPTANCE_MEETING_ACTION_M1 / _M2 (the recorded M1 and the
-natural next meeting from MEETING-HOSTED-ACCEPTANCE-20261115). When they are not yet known the observation is
-pending: this prints ``pending`` and exits 77 (skipped), never 0. Exit 0 passed, 1 failed.
+POST is used only for dev-login, with no browser session. All product observation
+uses GET. No fixture mode, writes, token logging or release-switch gate.
+Exit 0 passed, 77 natural observations pending/config missing, 1 violation/unavailable.
 """
 from __future__ import annotations
 
@@ -13,12 +12,18 @@ import importlib.util
 import json
 import os
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
-REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
+REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET",
+            "ACCEPTANCE_OPERATOR_CLIENT_ID", "ACCEPTANCE_OPERATOR_CLIENT_SECRET",
+            "ACCEPTANCE_MEETING_ACTION_TENANT", "ACCEPTANCE_MEETING_ACTION_TYPE", "ACCEPTANCE_MEETING_ACTION_SUBJECT")
 MAX_BYTES = 8 * 1024 * 1024
+MAX_REQUESTS = 96
+MAX_SECONDS = 240
 
 
 def _load():
@@ -44,32 +49,90 @@ def _request(request: urllib.request.Request) -> dict:
         raise RuntimeError(f"request_failed:{type(exc).__name__}") from None
 
 
+def observe(module, operator, viewer, m1, m2, scope, packets):
+    report = module.check_chain(operator, m1, m2, expected_scope=scope, packet_ids=packets)
+    if not report.get("tickets"):
+        return report
+    me, err = module.read(viewer, "/bff/me")
+    if err:
+        report["unavailable"].append("BFF:viewer_identity:" + err)
+    elif (me.get("tenant_id") != scope[0] or me.get("operator_id") == report.get("reader", {}).get("actor_id")
+          or not me.get("operator_id") or set(me.get("roles") or []) != {"viewer"}):
+        report["failed"].append("viewer_not_unrelated_same_tenant")
+    else:
+        denied = []
+        for ticket in report["tickets"]:
+            tid = ticket["ticket_id"]
+            _, err = module.read(viewer, module.TICKET_PATH.format(urllib.parse.quote(tid, safe="")))
+            if err == "http_404":
+                denied.append(tid)
+            elif err:
+                report["unavailable"].append(f"Research:viewer_denial:{tid}:{err}")
+            else:
+                report["failed"].append(f"unrelated_viewer_read_private_ticket:{tid}")
+        query = urllib.parse.urlencode({"meeting_linked": "true", "meeting_type": scope[1],
+                                       "subject_ref": scope[2], "page_size": 24})
+        # The list is an envelope with data: [] (not a single-object data wrapper).
+        try:
+            page = viewer("/api/v1/research/tickets?" + query)
+            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                report["unavailable"].append("Research:viewer_list_shape")
+            elif page["data"]:
+                report["failed"].append("unrelated_viewer_listed_private_tickets")
+        except Exception:
+            report["unavailable"].append("Research:viewer_list_read")
+        report["viewer_negative"] = {"actor_id": me["operator_id"], "role": "viewer", "denied_ticket_ids": denied}
+    if report["failed"] or report["unavailable"]:
+        report["denied"] = [s for s in report["unavailable"] if s.endswith((":http_401", ":http_403"))]
+        report.update(passed=False, pending=False, verdict="violation" if report["failed"] else
+                      "denied" if report["denied"] else "unavailable")
+    return report
+
+
 def main() -> int:
+    module = _load()
+    m1 = os.environ.get("ACCEPTANCE_MEETING_ACTION_M1", "").strip()
+    m2 = os.environ.get("ACCEPTANCE_MEETING_ACTION_M2", "").strip() or None
+    if not m1:
+        print(json.dumps(module.check_chain(lambda p: None, None, m2), sort_keys=True))
+        return 77
     missing = [n for n in REQUIRED if not os.environ.get(n, "").strip()]
     if missing:
         print("skipped: missing " + ", ".join(missing))
         return 77
-    m1 = os.environ.get("ACCEPTANCE_MEETING_ACTION_M1", "").strip()
-    m2 = os.environ.get("ACCEPTANCE_MEETING_ACTION_M2", "").strip()
-    if not (m1 and m2):
-        print(json.dumps(_load().check_chain(lambda p: None, None, None), sort_keys=True))
-        return 77
     base = os.environ["ACCEPTANCE_BFF_URL"].rstrip("/")
-    try:
-        login = json.dumps({"grant_type": "client_credentials", "client_id": os.environ["ACCEPTANCE_VIEWER_CLIENT_ID"],
-                            "client_secret": os.environ["ACCEPTANCE_VIEWER_CLIENT_SECRET"]}).encode()
-        token = str(_request(urllib.request.Request(base + "/bff/auth/dev-login", data=login, method="POST",
-                                                    headers={"Content-Type": "application/json"})).get("access_token") or "")
+    scope = tuple(os.environ["ACCEPTANCE_MEETING_ACTION_" + key].strip() for key in ("TENANT", "TYPE", "SUBJECT"))
+    deadline, requests = time.monotonic() + MAX_SECONDS, 0
+
+    def request(req):
+        nonlocal requests
+        requests += 1
+        # At most one in-flight 15s read can extend this deadline.
+        if requests > MAX_REQUESTS or time.monotonic() >= deadline:
+            raise RuntimeError("observation_budget_exhausted")
+        return _request(req)
+
+    def login(role):
+        prefix = "ACCEPTANCE_" + role.upper()
+        body = json.dumps({"grant_type": "client_credentials", "client_id": os.environ[prefix + "_CLIENT_ID"],
+                           "client_secret": os.environ[prefix + "_CLIENT_SECRET"],
+                           "roles": [role], "tenant_id": scope[0]}).encode()
+        token = request(urllib.request.Request(base + "/bff/auth/dev-login", data=body, method="POST",
+                                               headers={"Content-Type": "application/json"})).get("access_token")
         if not token:
             raise RuntimeError("no_access_token")
-    except RuntimeError as exc:
-        print(f"failed: {exc}")
+        return lambda path: request(urllib.request.Request(base + path, method="GET",
+                                      headers={"Authorization": "Bearer " + token}))
+
+    try:
+        operator, viewer = login("operator"), login("viewer")
+        packets = [p.strip() for p in os.environ.get("ACCEPTANCE_MEETING_ACTION_PACKETS", "").split(",") if p.strip()]
+        report = observe(module, operator, viewer, m1, m2, scope, packets)
+    except Exception:
+        print(json.dumps({"passed": False, "verdict": "unavailable", "unavailable": ["BFF:login_or_response_contract"]}))
         return 1
-    report = _load().check_chain(
-        lambda path: _request(urllib.request.Request(base + path, method="GET", headers={"Authorization": "Bearer " + token})),
-        m1, m2)
     print(json.dumps(report, sort_keys=True))
-    return 0 if report["passed"] else 1
+    return 0 if report["passed"] else 77 if report["pending"] else 1
 
 
 if __name__ == "__main__":
