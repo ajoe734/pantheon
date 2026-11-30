@@ -4241,6 +4241,8 @@ with log.open("a", encoding="utf-8") as fh:
 if n <= {fail_attempts}:
     sys.exit(56)
 print('{{"status": "ok", "live": true, "dependencies": {{}}}}')
+if "-w" in sys.argv:
+    print("200")
 """,
         encoding="utf-8",
     )
@@ -7314,7 +7316,7 @@ def test_bounded_ready_verdict_accepts_only_a_stale_controller_heartbeat() -> No
         assert _bounded_verdict(body)[0] == 1, body
 
 
-def _run_bounded_wait(tmp_path: Path, answers: list[tuple[int, str]]) -> tuple[subprocess.CompletedProcess[str], int, int]:
+def _run_bounded_wait(tmp_path: Path, answers: list[tuple[int, str]], *, http_code: int = 503, curl_rc: int = 0) -> tuple[subprocess.CompletedProcess[str], int, int]:
     """answers: (from_second, body); an empty body is a refused or reset connection."""
     clock = tmp_path / "clock"
     clock.write_text("0")
@@ -7338,13 +7340,79 @@ now=int(sys.argv[1]); body=""
 for start, text in json.load(open(sys.argv[2])):
     if now >= start: body = text
 if not body: sys.exit(56)
-print(body)' "$now" "{table}"
+print(body)' "$now" "{table}" || return $?
+  printf '\\n{http_code}'
+  return {curl_rc}
 }}
 wait_for_bounded_source_ingest_readiness
 """
     )
     proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
     return proc, int(clock.read_text()), len(calls.read_text().splitlines()) if calls.exists() else 0
+
+
+@pytest.mark.parametrize("http_code,curl_rc", [(502, 0), (401, 0), (302, 0), (503, 18), (200, 18)])
+def test_bounded_wait_rejects_wrong_http_status_and_incomplete_transfer(tmp_path: Path, http_code: int, curl_rc: int) -> None:
+    stale = json.dumps(_readyz_payload(status="degraded", controller_stale=True, reason="controller_stale"))
+    proc, clock, _ = _run_bounded_wait(tmp_path, [(0, stale)], http_code=http_code, curl_rc=curl_rc)
+    assert proc.returncode == 75, proc.stderr
+    assert clock == 600
+
+
+def test_bounded_wait_rejects_ok_body_on_503(tmp_path: Path) -> None:
+    proc, _, _ = _run_bounded_wait(tmp_path, [(0, json.dumps(_readyz_payload()))])
+    assert proc.returncode == 75, proc.stderr
+
+
+@pytest.mark.parametrize("extra", [{"warm_error": "OSError: failed"}, {"reason": "controller_readback_warming"}])
+def test_bounded_verdict_rejects_stale_with_another_freshness_failure(extra: dict) -> None:
+    payload = _readyz_payload(status="degraded", controller_stale=True, reason="controller_stale")
+    payload["dependencies"]["source_freshness"].update(extra)
+    assert _bounded_verdict(json.dumps(payload))[0] == 1
+
+
+def test_readyz_timeout_summary_never_echoes_free_text_or_environment() -> None:
+    secret = "synthetic-private-value"
+    payload = _readyz_payload(status="degraded", controller_readback_ready=False, reason="controller_readback_warming",
+                             warm_error=f"OSError: token={secret}\\nFORGED LOG")
+    payload["dependencies"][secret] = {"status": "error", "reason": secret}
+    payload["status"] = secret
+    payload["live"] = secret
+    payload["dependencies"]["snapshot_lookup"] = {"status": "degraded", "warm": secret}
+    script = _prune_shell_function("source_ingest_readyz_failure_summary") + "\nsource_ingest_readyz_failure_summary\n"
+    proc = subprocess.run(["bash", "-c", script], input=json.dumps(payload), capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0
+    assert secret not in proc.stdout and "FORGED" not in proc.stdout
+    assert "warm_error_type=OSError" in proc.stdout
+    assert "reason=controller_readback_warming" in proc.stdout
+    assert len(proc.stdout.splitlines()) == 1
+
+
+def test_restore_timeout_posture_recheck_shares_120_seconds_between_services(tmp_path: Path) -> None:
+    clock = tmp_path / "clock"
+    clock.write_text("0")
+    script = _prune_shell_function("steady_posture_problem") + f"""
+info() {{ :; }}
+source_ingest_restore_clock() {{ cat "{clock}"; }}
+sleep() {{ echo $(( $(cat "{clock}") + $1 )) > "{clock}"; }}
+steady_check_health_bound_seconds() {{ echo 130; }}
+verify_source_ingest_container_counts() {{ return 0; }}
+docker() {{
+  case "$*" in
+    *"ps --status running -q "*) echo "${{*: -1}}" ;;
+    *State.Health*source-ingest-scheduler) echo starting ;;
+    *State.Health*source-ingest) if (( $(cat "{clock}") < 105 )); then echo starting; else echo healthy; fi ;;
+  esac
+}}
+waited_cids=" "
+STEADY_CHECK_HEALTH_BUDGET_SECONDS=120 steady_posture_problem
+[[ "$reason" == source-ingest-scheduler_starting ]]
+"""
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+    assert int(clock.read_text()) <= 120
+    restore = _prune_shell_function("bounded_runtime_restore_from_state")
+    assert "STEADY_CHECK_HEALTH_BUDGET_SECONDS=120 steady_posture_problem" in restore
 
 
 def test_bounded_wait_survives_the_280s_cold_start_of_run_46323645365(tmp_path: Path) -> None:
