@@ -7133,21 +7133,24 @@ docker() {
     assert not record.exists()
 
 
-@pytest.mark.parametrize("health,posture,ready,expected", [("starting", "", True, 0), ("starting", "source-ingest_unhealthy", True, 1), ("starting", "", False, 1), ("unhealthy", "", True, 1)])
+@pytest.mark.parametrize("health,posture,ready,expected", [("starting", "", True, 0), ("starting", "source-ingest_unhealthy", True, 1), ("starting", "", False, 1), ("healthy", "", True, 0), ("healthy", "", False, 1)])
 def test_restore_readiness_timeout_rechecks_starting_posture_once(tmp_path: Path, health: str, posture: str, ready: bool, expected: int) -> None:
     host = _BoundedRuntimeHost(tmp_path)
     record = _write_stale_record(host, "9001", phase="entered", enter_count=1, image=_SHA_A,
                                  steady_ids="steady-sched steady-proj")
     checks = tmp_path / "checks"
+    order = tmp_path / "order"
     script = host._prelude() + host.fns + f"""
 bounded_runtime_retire_if_not_in_place() {{ return 1; }}
-manage_source_ingest_refresh_runtime() {{ return 75; }}
+manage_source_ingest_refresh_runtime() {{ echo "manage $4" >> "{order}"; return 0; }}
+wait_for_source_ingest_restore_readiness() {{ echo wait >> "{order}"; return 75; }}
 curl() {{ return {0 if ready else 1}; }}
 steady_posture_problem() {{ echo check >> "{checks}"; reason="{posture}"; }}
 eval "$(declare -f docker | sed '1s/docker/docker_base/')"
 docker() {{
   case "$*" in
     "inspect --format {{{{if .State.Health}}}}"*) echo {health} ;;
+    "start steady-sched"*) echo start >> "{order}"; docker_base "$@" ;;
     *) docker_base "$@" ;;
   esac
 }}
@@ -7155,7 +7158,9 @@ bounded_runtime_restore_from_state "{record}"
 """
     proc = subprocess.run(["bash", "-c", script], env=host._env("", "", ""), capture_output=True, text=True, timeout=30)
     assert proc.returncode == expected, proc.stdout + proc.stderr
-    assert (checks.read_text().splitlines() if checks.exists() else []) == (["check"] if health == "starting" else [])
+    assert checks.read_text().splitlines() == ["check"]
+    # The steady scheduler is started before the API readiness wait, and the wait is deferred out of the recreate.
+    assert order.read_text().splitlines() == ["manage defer_ready", "start", "wait"]
     assert record.exists() == bool(expected)
 
 
