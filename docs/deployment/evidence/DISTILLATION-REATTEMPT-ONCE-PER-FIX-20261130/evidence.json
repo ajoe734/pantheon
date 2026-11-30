@@ -20,530 +20,11 @@
     "hosted_identity_evidence": "GET https://app.dev.mvl-cap.tw/deployment.json at observation; backend b2e3772ee, frontend 36e13adc2e74, deploymentState accepted. Identity labels the baseline only; it does not prove this repair is served.",
     "outbox_rows": 82229,
     "citation_rows_matching_exact_historical_fix": 29,
-    "citation_rows": [
-      {
-        "job_id": "distill-758e1cffe38d6bb0058d6971",
-        "source_id": "collector:collector-news-rss:news-udn-9902792:16b9090dae13",
-        "source_digest": "sha256:ffb24443a45e61d2051979809179b653a6425470e8f0a0a33cb3a9a408292ebe",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=結果揭曉後「鬆了一口氣」，他並指昨天台指期在消息公布後恢復正成長。</p><!--1--><p>",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795661204.2739675,
-        "processed_at": 1795922059.340003,
-        "updated_at": 1795922059.340003,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-cf22aea4e4e69deb24918968",
-        "source_id": "collector:collector-news-rss:news-cna-202611250268-aspx:b06de2492808",
-        "source_digest": "sha256:77cc509f7130eec4478ab984c103f2e4f299da8f013d794770fae9f022a82abc",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=AI伺服器供應鏈維持高出貨量，明年客貨運持續樂觀",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795664883.8963683,
-        "processed_at": 1795926618.7798333,
-        "updated_at": 1795926618.7798333,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-2e14553e655b889e242a934f",
-        "source_id": "collector:collector-news-rss:news-udn-9902675:719015927a8d",
-        "source_digest": "sha256:7fc378caa8223313fc2b317af8e2a418cab53a00fd6abbb97530056e9b58d85a",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=在台股單日崩跌6.03%當天，009826單日僅微幅下跌0.59%，跌幅不到台股",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795664884.4629345,
-        "processed_at": 1795926911.2233536,
-        "updated_at": 1795926911.2233536,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-35634b2098a4527188264a6b",
-        "source_id": "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a",
-        "source_digest": "sha256:04c32701719bbce9b4609acf3c96b0eae9314c9c0f8dba5ceb51c0a7562047be",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=目前力守「<a href=\"https://udn.com/search/tagging/2/%E5%9C%8B%E5%AE%B6%E9%9A%8A\" rel=",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795664884.4664931,
-        "processed_at": 1795926945.9130435,
-        "updated_at": 1795926945.9130435,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-7b03f96af67d8116cdf6cffb",
-        "source_id": "collector:collector-news-rss:news-udn-9902624:b97edd412566",
-        "source_digest": "sha256:756a161b646176e33821535193ff4d7379f84d0046cb0cfe01fb85a2deb54300",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=外資及陸資賣超1236.54億元，為歷史第7大賣超金額，已連8賣。",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795664884.4762151,
-        "processed_at": 1795927179.0605168,
-        "updated_at": 1795927179.0605168,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-f3a5c39b2844cb8bd5752443",
-        "source_id": "collector:collector-news-rss:news-cna-202611250272-aspx:0cb12f3de250",
-        "source_digest": "sha256:704bf665c9e25ac28e4bf9adb3d400582c53e9ed54a6fb41f0e3bfc980967b3d",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=外資今天大砍1236.54億元，為歷史第7大賣超金額，呈現連8賣，急速擴大的賣超規模也讓新台幣匯率貶勢沉重",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795668535.8352706,
-        "processed_at": 1795927236.9971685,
-        "updated_at": 1795927236.9971685,
-        "attempt_limits": {
-          "total": 4,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-330d945ca68cc4e77e5d8989",
-        "source_id": "collector:collector-news-rss:news-udn-9902945:2d2c33449458",
-        "source_digest": "sha256:2dd6887bc46dea2ca896c66a8a6cc57a7125d8e5d74c6f51e295df8075adb059",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=隨台積電CoWoS產能滿載，超微（AMD）伺服器CPU Venice與NVIDIA Vera的封裝訂單將分流至日月光（含矽品）與艾克爾（Amkor），帶動兩大業",
-        "defect_reattempted": 1,
-        "priority_reason": "open_demand",
-        "pruned_at": null,
-        "enqueued_at": 1795668536.0807402,
-        "processed_at": 1795927522.4098384,
-        "updated_at": 1795927522.4098384,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-d62e8fa645e81107df87e29f",
-        "source_id": "collector:collector-news-rss:news-udn-9902777:174b3c329fe0",
-        "source_digest": "sha256:a0e13124adb4a7afed1a6e29a7bda44d1a235158a9427017f87fdb979764509d",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=美股昨日先殺後拉，那斯達克100指數盤中一度較歷史收盤高點回落20%，觸及熊市門檻，隨後逢低買盤進場，道瓊逆轉收漲逾160點",
-        "defect_reattempted": 1,
-        "priority_reason": "open_demand",
-        "pruned_at": null,
-        "enqueued_at": 1795668536.14695,
-        "processed_at": 1795927563.4767962,
-        "updated_at": 1795927563.4767962,
-        "attempt_limits": {
-          "total": 4,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-897c140a651c145586b23fbd",
-        "source_id": "collector:collector-news-rss:news-udn-9903314:b35468a60713",
-        "source_digest": "sha256:04468c9be9b8269f7d371f2536f234ded538965b6ec3607941537f6700acce01",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=00935呈現「跌多漲多」，00981A卻是「跌多漲少」，認為被動式ETF的回彈速度反而比主動式更快",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795672144.7592213,
-        "processed_at": 1795928110.8895829,
-        "updated_at": 1795928110.8895829,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-060ff213165a03d94aad733e",
-        "source_id": "collector:collector-news-rss:news-udn-9903283:1ddc4e7424a6",
-        "source_digest": "sha256:329134b0dd3da10603e8fd905dca096b60a0bd3c9c53fe43a177d222e4957db2",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=操作策略上，台股前低附近反覆震盪，建議賣出股價表現弱勢與法人賣超股；可酌量低接營運穩健、法人承接股。做多留意電子相關、資安及成衣股。",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795672144.781822,
-        "processed_at": 1795928408.142564,
-        "updated_at": 1795928408.142564,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-84c7162b2113db93728ac135",
-        "source_id": "collector:collector-news-rss:news-udn-9903258:247fdb2fedd4",
-        "source_digest": "sha256:81a6e99bb8864d4b5e6bc79cf2e597dd9f4ba379e7ea8d7dd71092fcb30fc94c",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=他認為整個融資餘額要降至4千億以下才夠。對於外資動向，陳柏州分析",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795672144.7864144,
-        "processed_at": 1795928683.7829373,
-        "updated_at": 1795928683.7829373,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-bcc674e596061baf6a6493ce",
-        "source_id": "collector:collector-news-rss:news-udn-9902975:4abdafd151e8",
-        "source_digest": "sha256:b73c1c007b2a6ef1b5ebbac9f27de4b553efb488b8b6fa7146edead08bd31f97",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=00954經理人許家瑜表示，今日日股反彈，主要受到美國半導體類股盤中V型反轉的激勵。費城半導體指數前一交易日雖一度跌幅擴大至約8%，但隨後在逢低買盤湧入下收復跌",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795672144.7997262,
-        "processed_at": 1795928783.0341685,
-        "updated_at": 1795928783.0341685,
-        "attempt_limits": {
-          "total": 4,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-b50d0002121a7d57e5167a15",
-        "source_id": "collector:collector-news-rss:news-udn-9902976:1edf477cd9aa",
-        "source_digest": "sha256:c083ccdcaad9d3f35765bffe58080fa79c5bb97eb9fae882ecf3d6bbe92f0acb",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=重電族群集體點火！法人點名這六檔受惠股出列",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795672144.8023772,
-        "processed_at": 1795929004.0860746,
-        "updated_at": 1795929004.0860746,
-        "attempt_limits": {
-          "total": 5,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-8a96f3f069b9391e444163d3",
-        "source_id": "collector:collector-news-rss:news-udn-9902784:4824ca45e584",
-        "source_digest": "sha256:da97c73be22dfb6aadd1ef12361c665ee1253021187f3f724bc45de1bb4c3c8d",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=自10月以來外資幾乎天天以千億元規模砍殺台股，期貨淨空單更逾10萬口歷史新高且居高不下，反觀國安基金可動用資金僅約5,000億元，護盤力道顯得左支右絀",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795672144.8144884,
-        "processed_at": 1795929102.858844,
-        "updated_at": 1795929102.858844,
-        "attempt_limits": {
-          "total": 5,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-3918df15432ad503ee7058f4",
-        "source_id": "collector:collector-news-rss:news-cna-202611250274-aspx:bb683a5750b5",
-        "source_digest": "sha256:3750f4c9afe8a06890067758cab65e029e1ace540819eb1b1b4ca41a1913201d",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=不過才剛浮現的樂觀氣氛轉瞬即逝。分析師指出，市場對投入AI基礎建設的龐大資金疑慮仍深，",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795675760.9478655,
-        "processed_at": 1795929362.542784,
-        "updated_at": 1795929362.542784,
-        "attempt_limits": {
-          "total": 6,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-d6069c9dfb3b4bebbf69f2cb",
-        "source_id": "collector:collector-news-rss:news-udn-9903289:6997b9cc3386",
-        "source_digest": "sha256:265222d35efda0e583dc1dfb8b9499eb0609b11ecc878c59479bb0d7bf5ce6a8",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=台灣今天股匯雙漲，隨著美國301關稅利空淡化，",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795675761.0455925,
-        "processed_at": 1795929422.802132,
-        "updated_at": 1795929422.802132,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-668e80714713ad6100d48d6a",
-        "source_id": "collector:collector-news-rss:news-udn-9903715:75ccd38438c8",
-        "source_digest": "sha256:fbcd1bef16461e5f7e339065337bf79bbc1e9b45cbbfca38062ad097f7374c0f",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=AI資料中心帶動高速<a href=\"https://udn.com/search/tagging/2/%E5%85%89%E9%80%9A%E8%A8%8A\"",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795683331.6543214,
-        "processed_at": 1795930267.5597239,
-        "updated_at": 1795930267.5597239,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-693dd44997077e91f64a9cff",
-        "source_id": "collector:collector-news-rss:news-udn-9903570:1a340a2499a6",
-        "source_digest": "sha256:e9ea1daed02c2f29d2a045d268746c51d8872eac56e432edcdbe2e8f2ece1492",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=SpaceX太空資料中心計畫獲准，點燃低軌衛星概念股買氣",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795683331.7276304,
-        "processed_at": 1795930327.0356708,
-        "updated_at": 1795930327.0356708,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-0502c960e8f2bda73654d481",
-        "source_id": "collector:collector-news-rss:news-cna-202611260089-aspx:cce7ca11651b",
-        "source_digest": "sha256:fa71a133775166acd2a4c6276461358d8a669fe90044bdcaed12dc6331fbece2",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=隨著美國301關稅利空淡化，台股盤中勁揚逾1200點，最高衝上39396點；台北外匯市場新台幣兌美元今天早盤一度強升逾2角，回到32元價位",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795686940.8577485,
-        "processed_at": 1795930573.7576292,
-        "updated_at": 1795930573.7576292,
-        "attempt_limits": {
-          "total": 4,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-64d2374c0fc4a33f9d110e90",
-        "source_id": "collector:collector-news-rss:news-udn-9903783:563b6c638dce",
-        "source_digest": "sha256:6abcfa56d80f8ac8070b88d0ac45f168f7a29af23d4c673b58eb94c7c2f775bf",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=無量反彈反而是讓外資趁勢倒貨；他警告明（27）日是選前最後一個交易日，也是投資人最後逃命機會，選後進入12月",
-        "defect_reattempted": 1,
-        "priority_reason": "open_demand",
-        "pruned_at": null,
-        "enqueued_at": 1795686941.2304537,
-        "processed_at": 1795930953.1822739,
-        "updated_at": 1795930953.1822739,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-75c9294aed38ed2b22bb432c",
-        "source_id": "collector:collector-news-rss:news-udn-9903672:660432061766",
-        "source_digest": "sha256:c599d33f6a718040f8ce1654fcf2346ab6f73d9617f8c305c987b27905749ef5",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=一旦台幣維持升值趨勢，外資截至昨日仍高達逾10.4萬口的期貨淨空單與過去一兩個月累計數百萬張的借券賣出空單，將會面臨沉重回補壓力。",
-        "defect_reattempted": 1,
-        "priority_reason": "open_demand",
-        "pruned_at": null,
-        "enqueued_at": 1795686941.2462893,
-        "processed_at": 1795931229.2491434,
-        "updated_at": 1795931229.2491434,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-e0de4e832f12f78b205057c0",
-        "source_id": "collector:collector-news-rss:news-udn-9904094:b0fa36d452e7",
-        "source_digest": "sha256:159a9b91c15b406ee98878026c3e7dfc9f1f47a24ed77f266c99a61ec88041e7",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=（5274）股價自高點滑落近57%，董事會今天決議自11月27 日至2027年1月26日買回100張",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795691670.263851,
-        "processed_at": 1795931589.5728564,
-        "updated_at": 1795931589.5728564,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-c90e418d984e85d80884d610",
-        "source_id": "collector:collector-news-rss:news-udn-9904026:68f613365f28",
-        "source_digest": "sha256:ec9833aa9e35e9448fc581e0cadf5c12c87ccb4acbbec9203fb37d61665ca6a6",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=11月27日起自集中交易市場買回100張<a href=\"https://udn.com/search/tagging/2/%E5%BA%AB%E8%97%8F",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795695341.7119694,
-        "processed_at": 1795931921.4752896,
-        "updated_at": 1795931921.4752896,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-4f408296bdea01ecc1fd4053",
-        "source_id": "collector:collector-news-rss:news-udn-9903939:c14fc6b729a9",
-        "source_digest": "sha256:08c4a533b55b62d8a5ee5ee3ce21aa68bcb86716b39a5d33e10a9be4bbfb8e32",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=預估今年新應用<a href=\"https://udn.com/search/tagging/2/%E7%87%9F%E6%94%B6\" rel=\"營收\" da",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795695341.7194476,
-        "processed_at": 1795932319.603039,
-        "updated_at": 1795932319.603039,
-        "attempt_limits": {
-          "total": 4,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-d35682499471be2205fb88c3",
-        "source_id": "collector:collector-news-rss:news-udn-9904191:8e15212ab881",
-        "source_digest": "sha256:33538c2dbc0f7707763747474047e56a189d41ad97b50a47a9a83735d2a127c1",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=美國301條款調查結果緩解市場疑慮，激勵台股今天甩開陰霾，終場大漲近千點，加上出口商拋匯助攻，",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795699002.8060431,
-        "processed_at": 1795932675.2866924,
-        "updated_at": 1795932675.2866924,
-        "attempt_limits": {
-          "total": 3,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-f94dfc905485f3ade86838fe",
-        "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
-        "source_digest": "sha256:0b0911f0a57ab7cc1bfada08f1a32bc5987fb89a89da4e8a224ac88aedbfda55",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=明年上半年DRAM供給恐將更缺，部分廠商採取惜售策略因應，NAND Flash後市相對緩和",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795847677.6139467,
-        "processed_at": 1795933078.304807,
-        "updated_at": 1795933078.304807,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-7dce72141b9192876267a534",
-        "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
-        "source_digest": "sha256:77140b6d328da3d34ff6c6258b8f18ef4108b94f3eb66cd5e7695c9131b8b8f6",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=台積電昨天公布10月營收、第3季獲利及股利創新高，今天股價開高走高，終場大漲110元或4.81%，收在今天最高價2395元，貢獻今天台股逾一半的漲點。",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795883507.2184064,
-        "processed_at": 1795933138.128327,
-        "updated_at": 1795933138.128327,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-90ed760e47996884cec0b726",
-        "source_id": "collector:collector-news-rss:news-udn-9908666:9d43846c4cd6",
-        "source_digest": "sha256:54ef11b022d86d008178472c6e8bfc0a29b6520012ec04f790ec2357f99a77c1",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=根據Bloomberg資料統計自2009年至2025年期間，歷年第4季醫療類股正報酬的機率為82%，且平均漲幅達4.1%，看好第4季醫療生化產業表現機會。",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795916368.9062927,
-        "processed_at": 1795933389.6530957,
-        "updated_at": 1795933389.6530957,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      },
-      {
-        "job_id": "distill-9f401e6666f23c51169891de",
-        "source_id": "collector:collector-news-rss:news-udn-9908665:7c0e11f2b457",
-        "source_digest": "sha256:1aca4549e70b9d389fd7e55178746e6ab62c048f3eeb05a572914ffe98891481",
-        "status": "skipped",
-        "skip_reason": "hypothesis_rejected: citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=晶片雙雄評價已過度反映悲觀情境，長約（LTA）機制更確保出貨與定價韌性",
-        "defect_reattempted": 1,
-        "priority_reason": "demand_reader_not_configured",
-        "pruned_at": null,
-        "enqueued_at": 1795916368.910498,
-        "processed_at": 1795933430.4983509,
-        "updated_at": 1795933430.4983509,
-        "attempt_limits": {
-          "total": 2,
-          "today": 0
-        },
-        "latest": true
-      }
-    ],
+    "citation_rows": {
+      "count": 29,
+      "json_path": "predeploy_readonly_measurement.citation_rows",
+      "canonical_json_sha256": "c4cd3237a1c1ce3072e9af85f91f7d89cfcbec1439abf46dd1af43fcf8b36cde"
+    },
     "citation_flag_1": 29,
     "citation_priority_reasons": {
       "demand_reader_not_configured": 25,
@@ -602,411 +83,145 @@
       "rows": [
         {
           "source_id": "collector:collector-news-rss:news-cna-202611120340-aspx:c09415e126b3",
-          "queue_job_ids": [
-            "distill-3a892df8d7b3960a03dbc5eb"
-          ],
-          "prior_live_failure": {
-            "id": 6944,
-            "ts": "2026-11-29T00:41:51.181953+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611120340-aspx:c09415e126b3",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 7316,
-            "ts": "2026-11-29T06:17:22.487124+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611120340-aspx:c09415e126b3",
-            "outcome": "no_hypothesis",
-            "detail": "Document reports a single company's plant closure decision for a loss-making product; no testable market mechanism or price-predictive signal is stated."
-          }
+          "queue_job_id": "distill-3a892df8d7b3960a03dbc5eb",
+          "failure_event_id": 6944,
+          "retry_event_id": 7316,
+          "outcome": "no_hypothesis"
         },
         {
           "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
-          "queue_job_ids": [
-            "distill-f94dfc905485f3ade86838fe"
-          ],
-          "prior_live_failure": {
-            "id": 6988,
-            "ts": "2026-11-29T01:16:41.105140+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 7317,
-            "ts": "2026-11-29T06:17:58.293382+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
-            "outcome": "rejected",
-            "detail": "citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=明年上半年DRAM供給恐將更缺，部分廠商採取惜售策略因應，NAND Flash後市相對緩和"
-          }
+          "queue_job_id": "distill-f94dfc905485f3ade86838fe",
+          "failure_event_id": 6988,
+          "retry_event_id": 7317,
+          "outcome": "rejected"
         },
         {
           "source_id": "collector:collector-news-rss:news-cna-202611170196-aspx:2aeb19f44253",
-          "queue_job_ids": [
-            "distill-e99c1b7e73e8666456715af4"
-          ],
-          "prior_live_failure": {
-            "id": 7070,
-            "ts": "2026-11-29T02:32:28.807359+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611170196-aspx:2aeb19f44253",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 7318,
-            "ts": "2026-11-29T06:18:13.946651+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611170196-aspx:2aeb19f44253",
-            "outcome": "no_hypothesis",
-            "detail": "Document is a company commentary on memory market growth and earnings; it states no testable market mechanism linking a signal to future returns."
-          }
+          "queue_job_id": "distill-e99c1b7e73e8666456715af4",
+          "failure_event_id": 7070,
+          "retry_event_id": 7318,
+          "outcome": "no_hypothesis"
         },
         {
           "source_id": "collector:collector-news-rss:news-cna-202611180035-aspx:5fc922bfb19c",
-          "queue_job_ids": [
-            "distill-1b53912db0f36f1db2a25f7e"
-          ],
-          "prior_live_failure": {
-            "id": 7834,
-            "ts": "2026-11-30T00:16:32.413432+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611180035-aspx:5fc922bfb19c",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8664,
-            "ts": "2026-11-30T04:55:06.432343+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611180035-aspx:5fc922bfb19c",
-            "outcome": "no_hypothesis",
-            "detail": "Document is a market recap of one day's price moves driven by an earnings event; it states no forward-looking testable mechanism."
-          }
+          "queue_job_id": "distill-1b53912db0f36f1db2a25f7e",
+          "failure_event_id": 7834,
+          "retry_event_id": 8664,
+          "outcome": "no_hypothesis"
         },
         {
           "source_id": "collector:collector-news-rss:news-cna-202611190182-aspx:a12f61940664",
-          "queue_job_ids": [
-            "distill-22265598e50b3c0555501584"
-          ],
-          "prior_live_failure": {
-            "id": 8076,
-            "ts": "2026-11-30T01:54:48.100970+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611190182-aspx:a12f61940664",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8665,
-            "ts": "2026-11-30T04:55:42.173512+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611190182-aspx:a12f61940664",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          }
+          "queue_job_id": "distill-22265598e50b3c0555501584",
+          "failure_event_id": 8076,
+          "retry_event_id": 8665,
+          "outcome": "failed"
         },
         {
           "source_id": "collector:collector-news-rss:news-cna-202611190334-aspx:aa13af382a3f",
-          "queue_job_ids": [
-            "distill-8b6082950e2df25623d1decf"
-          ],
-          "prior_live_failure": {
-            "id": 8315,
-            "ts": "2026-11-30T02:54:58.106607+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611190334-aspx:aa13af382a3f",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8669,
-            "ts": "2026-11-30T05:01:12.701032+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611190334-aspx:aa13af382a3f",
-            "outcome": "card",
-            "detail": "testable; reanchored_spans=7"
-          }
+          "queue_job_id": "distill-8b6082950e2df25623d1decf",
+          "failure_event_id": 8315,
+          "retry_event_id": 8669,
+          "outcome": "card"
         },
         {
           "source_id": "collector:collector-news-rss:news-cna-202611200217-aspx:6781638e12a2",
-          "queue_job_ids": [
-            "distill-0b33c154284cc9cf08fd117b"
-          ],
-          "prior_live_failure": {
-            "id": 8364,
-            "ts": "2026-11-30T03:03:05.014890+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611200217-aspx:6781638e12a2",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8673,
-            "ts": "2026-11-30T05:03:01.007068+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611200217-aspx:6781638e12a2",
-            "outcome": "card",
-            "detail": "testable; reanchored_spans=5"
-          }
+          "queue_job_id": "distill-0b33c154284cc9cf08fd117b",
+          "failure_event_id": 8364,
+          "retry_event_id": 8673,
+          "outcome": "card"
         },
         {
           "source_id": "collector:collector-news-rss:news-cna-202611200290-aspx:c3466481f4c3",
-          "queue_job_ids": [
-            "distill-0ac5f2be2f8ee2d3a646fcfe"
-          ],
-          "prior_live_failure": {
-            "id": 8517,
-            "ts": "2026-11-30T03:42:36.718973+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611200290-aspx:c3466481f4c3",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8671,
-            "ts": "2026-11-30T05:01:59.641554+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611200290-aspx:c3466481f4c3",
-            "outcome": "card",
-            "detail": "testable; reanchored_spans=5"
-          }
+          "queue_job_id": "distill-0ac5f2be2f8ee2d3a646fcfe",
+          "failure_event_id": 8517,
+          "retry_event_id": 8671,
+          "outcome": "card"
         },
         {
           "source_id": "collector:collector-news-rss:news-cna-202611300011-aspx:3fc05ef700a7",
-          "queue_job_ids": [
-            "distill-39796fc66bc2459639807e76"
-          ],
-          "prior_live_failure": {
-            "id": 8615,
-            "ts": "2026-11-30T04:22:00.543000+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611300011-aspx:3fc05ef700a7",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8677,
-            "ts": "2026-11-30T05:07:54.012857+00:00",
-            "source_id": "collector:collector-news-rss:news-cna-202611300011-aspx:3fc05ef700a7",
-            "outcome": "card",
-            "detail": "testable; reanchored_spans=9"
-          }
+          "queue_job_id": "distill-39796fc66bc2459639807e76",
+          "failure_event_id": 8615,
+          "retry_event_id": 8677,
+          "outcome": "card"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
-          "queue_job_ids": [
-            "distill-7dce72141b9192876267a534"
-          ],
-          "prior_live_failure": {
-            "id": 7099,
-            "ts": "2026-11-29T02:53:03.943852+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 7319,
-            "ts": "2026-11-29T06:18:58.115309+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
-            "outcome": "rejected",
-            "detail": "citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=台積電昨天公布10月營收、第3季獲利及股利創新高，今天股價開高走高，終場大漲110元或4.81%，收在今天最高價2395元，貢獻今天台股逾一半的漲點。"
-          }
+          "queue_job_id": "distill-7dce72141b9192876267a534",
+          "failure_event_id": 7099,
+          "retry_event_id": 7319,
+          "outcome": "rejected"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9906113:646513d6ec88",
-          "queue_job_ids": [
-            "distill-4c0b3a37699d0ae23cd2da0d"
-          ],
-          "prior_live_failure": {
-            "id": 6916,
-            "ts": "2026-11-29T00:16:43.974888+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9906113:646513d6ec88",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 7315,
-            "ts": "2026-11-29T06:12:26.744281+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9906113:646513d6ec88",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          }
+          "queue_job_id": "distill-4c0b3a37699d0ae23cd2da0d",
+          "failure_event_id": 6916,
+          "retry_event_id": 7315,
+          "outcome": "failed"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9908665:7c0e11f2b457",
-          "queue_job_ids": [
-            "distill-9f401e6666f23c51169891de"
-          ],
-          "prior_live_failure": {
-            "id": 7106,
-            "ts": "2026-11-29T02:59:15.470546+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9908665:7c0e11f2b457",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 7322,
-            "ts": "2026-11-29T06:23:50.484043+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9908665:7c0e11f2b457",
-            "outcome": "rejected",
-            "detail": "citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=晶片雙雄評價已過度反映悲觀情境，長約（LTA）機制更確保出貨與定價韌性"
-          }
+          "queue_job_id": "distill-9f401e6666f23c51169891de",
+          "failure_event_id": 7106,
+          "retry_event_id": 7322,
+          "outcome": "rejected"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9908666:9d43846c4cd6",
-          "queue_job_ids": [
-            "distill-90ed760e47996884cec0b726"
-          ],
-          "prior_live_failure": {
-            "id": 7105,
-            "ts": "2026-11-29T02:58:44.674358+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9908666:9d43846c4cd6",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 7321,
-            "ts": "2026-11-29T06:23:09.633144+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9908666:9d43846c4cd6",
-            "outcome": "rejected",
-            "detail": "citation_unverifiable: span 0 is not an exact substring of the stored text; normalized_match=true; exact_text=根據Bloomberg資料統計自2009年至2025年期間，歷年第4季醫療類股正報酬的機率為82%，且平均漲幅達4.1%，看好第4季醫療生化產業表現機會。"
-          }
+          "queue_job_id": "distill-90ed760e47996884cec0b726",
+          "failure_event_id": 7105,
+          "retry_event_id": 7321,
+          "outcome": "rejected"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9908685:d4f2ad14fac0",
-          "queue_job_ids": [
-            "distill-5d83406386980fb3879aad6e"
-          ],
-          "prior_live_failure": {
-            "id": 7102,
-            "ts": "2026-11-29T02:54:29.747416+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9908685:d4f2ad14fac0",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 7320,
-            "ts": "2026-11-29T06:19:15.506517+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9908685:d4f2ad14fac0",
-            "outcome": "no_hypothesis",
-            "detail": "Document is generic fund-marketing commentary advising long-term dollar-cost averaging into Taiwan tech stocks; it states no specific, testable market mechanism or quantifiable signal rule."
-          }
+          "queue_job_id": "distill-5d83406386980fb3879aad6e",
+          "failure_event_id": 7102,
+          "retry_event_id": 7320,
+          "outcome": "no_hypothesis"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9910000:3dd02e78bd9a",
-          "queue_job_ids": [
-            "distill-3c1b5d73cf2e7e399a4312e6"
-          ],
-          "prior_live_failure": {
-            "id": 8144,
-            "ts": "2026-11-30T02:26:14.917060+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9910000:3dd02e78bd9a",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8666,
-            "ts": "2026-11-30T04:56:45.624855+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9910000:3dd02e78bd9a",
-            "outcome": "card",
-            "detail": "testable; reanchored_spans=4"
-          }
+          "queue_job_id": "distill-3c1b5d73cf2e7e399a4312e6",
+          "failure_event_id": 8144,
+          "retry_event_id": 8666,
+          "outcome": "card"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
-          "queue_job_ids": [
-            "distill-035046f293525fa41a4ffaca"
-          ],
-          "prior_live_failure": {
-            "id": 8576,
-            "ts": "2026-11-30T04:10:17.123598+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8675,
-            "ts": "2026-11-30T05:07:03.762451+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
-            "outcome": "card",
-            "detail": "testable; reanchored_spans=6"
-          }
+          "queue_job_id": "distill-035046f293525fa41a4ffaca",
+          "failure_event_id": 8576,
+          "retry_event_id": 8675,
+          "outcome": "card"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9910334:c1c5388d9dd6",
-          "queue_job_ids": [
-            "distill-a103b1e64eeeb2a3944ae672"
-          ],
-          "prior_live_failure": {
-            "id": 8648,
-            "ts": "2026-11-30T04:38:55.397401+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9910334:c1c5388d9dd6",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8679,
-            "ts": "2026-11-30T05:09:07.252799+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9910334:c1c5388d9dd6",
-            "outcome": "rejected",
-            "detail": "citation_unverifiable: span 0 quote is shorter than 16 characters for offset repair; citation_reason=too_short; normalized_match=true; exact_text=台股機器人概念股30日強勢表態"
-          }
+          "queue_job_id": "distill-a103b1e64eeeb2a3944ae672",
+          "failure_event_id": 8648,
+          "retry_event_id": 8679,
+          "outcome": "rejected"
         },
         {
           "source_id": "collector:collector-news-rss:news-udn-9910652:19f939784580",
-          "queue_job_ids": [
-            "distill-b10aeae20a0b7da6eada0497"
-          ],
-          "prior_live_failure": {
-            "id": 8698,
-            "ts": "2026-11-30T05:28:21.321959+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9910652:19f939784580",
-            "outcome": "failed",
-            "detail": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches\"}"
-          },
-          "retry_result": {
-            "id": 8706,
-            "ts": "2026-11-30T05:37:17.885190+00:00",
-            "source_id": "collector:collector-news-rss:news-udn-9910652:19f939784580",
-            "outcome": "card",
-            "detail": "testable; reanchored_spans=6"
-          }
+          "queue_job_id": "distill-b10aeae20a0b7da6eada0497",
+          "failure_event_id": 8698,
+          "retry_event_id": 8706,
+          "outcome": "card"
         }
       ],
-      "other_sources": [
-        {
-          "source_id": "collector:collector-news-rss:news-cna-202611300059-aspx:6df26fa14986",
-          "retry_flag": false,
-          "note": "No retry flag or later extraction result"
-        },
-        {
-          "source_id": "collector:collector-news-rss:news-udn-9902704:0c32f5c2f154",
-          "retry_flag": true,
-          "note": "Only live event is the retry of a pre-11/28 historical adapter refusal"
-        },
-        {
-          "source_id": "collector:collector-news-rss:news-udn-9902955:ff0275d51627",
-          "retry_flag": true,
-          "note": "Only live event is the retry of a pre-11/28 historical adapter refusal"
-        },
-        {
-          "source_id": "collector:collector-news-rss:news-udn-9903000:f000a2afce9f",
-          "retry_flag": true,
-          "note": "Only live event is the retry of a pre-11/28 historical adapter refusal"
-        },
-        {
-          "source_id": "collector:collector-news-rss:news-udn-9903264:d47293583973",
-          "retry_flag": true,
-          "note": "Only live event is the retry of a pre-11/28 historical adapter refusal"
-        },
-        {
-          "source_id": "collector:collector-news-rss:news-udn-9903301:1087919186ef",
-          "retry_flag": true,
-          "note": "Only live event is the retry of a pre-11/28 historical adapter refusal"
-        },
-        {
-          "source_id": "collector:collector-news-rss:news-udn-9903617:3ee7fbf1c4c3",
-          "retry_flag": true,
-          "note": "Only live event is the retry of a pre-11/28 historical adapter refusal"
-        },
-        {
-          "source_id": "collector:collector-news-rss:news-udn-9903940:7d0d6bfd620c",
-          "retry_flag": true,
-          "note": "Only live event is the retry of a pre-11/28 historical adapter refusal"
-        }
-      ],
+      "other_sources": {
+        "count": 8,
+        "json_path": "predeploy_readonly_measurement.live_anyof_since_20261128.other_sources",
+        "canonical_json_sha256": "5be7d0abbee5d06b4909be9fba697bb9e1d2530c14158e34eb772b6619aa5b97"
+      },
       "attribution": "Reconstructed from a live error followed by a later extraction result on a source with one defect-reattempted queue row. Old code matches the live error; no durable original fix label survives demand writes. The 18 sequences are evidence-based inference, not fabricated historic labels. Seven other sources were retried from historical adapter refusals and their retry itself produced the only live error; one source has no retry flag.",
       "sources_with_existing_defect_reattempt_flag": 25,
       "live_error_sources_without_any_retry_flag": 1,
-      "already_historical_refusal_retries_that_produced_live_error": 7
+      "already_historical_refusal_retries_that_produced_live_error": 7,
+      "raw_rows": {
+        "count": 18,
+        "json_path": "predeploy_readonly_measurement.live_anyof_since_20261128.rows",
+        "canonical_json_sha256": "bd8d9a3afa18c688b4b71b8f12cdd5894b8297d0778b436188afaa4a9e9f44b9"
+      }
     }
   },
   "runtime_budget": {
@@ -1039,7 +254,16 @@
       "terminal_exit_status": 0,
       "warnings": "Existing jsonschema.RefResolver, httpx/Starlette and FastAPI on_event deprecations."
     },
-    "diff_check": "passed"
+    "diff_check": "passed",
+    "review_revision": {
+      "scope": "Evidence-size correction requested by Claude2; no source or test changes in this revision.",
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py -q --tb=short",
+      "result": "167 passed, 2 existing jsonschema.RefResolver deprecation warnings in 66.82s; terminal exit 0",
+      "integrity": "PASS: archived file SHA-256, Git blob and all 3 collection digests; 18 retry outcomes match totals; hosted executable probe unchanged.",
+      "register_awk": "Target line 253 has 5 fields, exit 0; entire register has same 4 pre-existing malformed rows (111,293,294,731), exit 1; residual unchanged.",
+      "diff_budget": "Evidence below 400 added lines; verify final committed head with python3 scripts/git/diff_budget.py --base origin/dev --head HEAD.",
+      "diff_check": "git diff --check: terminal exit 0"
+    }
   },
   "hosted_acceptance": {
     "status": "pending deployment and first <=24h observation",
@@ -1076,8 +300,17 @@
     }
   ],
   "base_refresh": {
-    "base": "4d06dac2efd466970af8aed2fc22b638f519588d",
-    "command": "git fetch --no-tags origin dev; git rebase origin/dev",
-    "result": "Task branch is up to date with current dev; clean before refresh. Rebase terminal exit 0."
+    "base": "2653735d43610fafa90ce4cdb1a120442cc2347c",
+    "command": "git fetch --no-tags origin dev && git rebase origin/dev",
+    "result": "Clean worktree before refresh; rebase completed with terminal exit 0. Rejected previous head retained in raw_measurement_reference."
+  },
+  "raw_measurement_reference": {
+    "commit": "ba5cf38c3bf30e5742dda523bde4761c48f138de",
+    "path": "docs/deployment/evidence/DISTILLATION-REATTEMPT-ONCE-PER-FIX-20261130/evidence.json",
+    "git_blob": "b6aabf7339ab1cf95e71375fcf295349d5edbc8b",
+    "file_sha256": "36ec8a7d524f30a49e03f168646085071227ddd0551dd8a8f56407ec89f056dd",
+    "read_command": "git show ba5cf38c3bf30e5742dda523bde4761c48f138de:docs/deployment/evidence/DISTILLATION-REATTEMPT-ONCE-PER-FIX-20261130/evidence.json",
+    "digest_encoding": "UTF-8 JSON, ensure_ascii=False, sort_keys=True, separators=(comma,colon); no trailing newline",
+    "purpose": "Previously published immutable evidence holds full citation rows and raw event details. This manifest keeps counts, every retry outcome, and the unchanged executable hosted probe."
   }
 }
