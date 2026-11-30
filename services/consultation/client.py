@@ -249,8 +249,14 @@ class ConsultationServiceClient:
         kwargs = {"tenant_id": tenant_id} if tenant_id is not None else {}
         return self._request_json("GET", self._with_query("/api/consult/meetings", query), **kwargs)
 
-    def get_meeting(self, meeting_id: str, *, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def get_meeting(
+        self, meeting_id: str, *, tenant_id: Optional[str] = None,
+        max_response_bytes: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Read a tenant's meeting, optionally enforcing the consumer's byte budget."""
         kwargs = {"tenant_id": tenant_id} if tenant_id is not None else {}
+        if max_response_bytes is not None:
+            kwargs["max_response_bytes"] = max_response_bytes
         try:
             return self._request_json("GET", f"/api/consult/meetings/{meeting_id}", **kwargs)
         except ConsultationClientError as exc:
@@ -381,9 +387,12 @@ class ConsultationServiceClient:
         token: Optional[str] = None,
         service_actor: Optional[str] = None,
         extra_headers: Optional[Dict[str, str]] = None,
+        max_response_bytes: Optional[int] = None,
     ) -> Any:
         if not self._base_url:
             raise ConsultationClientError("consultation service URL is not configured")
+        if max_response_bytes is not None and max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive")
         body = None
         headers = {"Accept": "application/json"}
         if payload is not None:
@@ -408,11 +417,18 @@ class ConsultationServiceClient:
             request.add_unredirected_header("X-Pantheon-Service-Actor", effective_actor)
         try:
             with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:
-                text = response.read().decode("utf-8").strip()
+                raw = response.read() if max_response_bytes is None else response.read(max_response_bytes + 1)
+                if max_response_bytes is not None and len(raw) > max_response_bytes:
+                    raise ConsultationClientError("consultation response budget exceeded",
+                        payload={"reason": "owner_response_budget_exceeded"})
+                text = raw.decode("utf-8").strip()
                 return json.loads(text) if text else None
         except urllib.error.HTTPError as exc:
             try:
-                error_payload = json.loads(exc.read().decode("utf-8"))
+                with exc:
+                    raw = exc.read() if max_response_bytes is None else exc.read(max_response_bytes + 1)
+                error_payload = json.loads(raw.decode("utf-8")) if (
+                    max_response_bytes is None or len(raw) <= max_response_bytes) else {}
             except Exception:
                 error_payload = {}
             detail = error_payload.get("detail") if isinstance(error_payload, dict) else None

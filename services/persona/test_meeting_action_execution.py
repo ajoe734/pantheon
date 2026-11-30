@@ -51,7 +51,16 @@ def action_system(system, tmp_path, monkeypatch):
     controller.owners._action_capability_owner = cap
     state = {"tickets": {ticket()["ticket_id"]: ticket()}, "notes": {}, "artifacts": {}, "commands": {}, "calls": [],
              "meetings": {}, "patch_outage": False, "lose_submit_reply": False, "consult_outage": False,
-             "notes_outage": False}
+             "notes_outage": False, "consult_status": 200, "consult_identities": []}
+    # Consultation is a different owner: exercise its actual required-tenant and
+    # service-token authenticator instead of accepting Research's tenant header.
+    from services.consultation.auth import authenticate, ConsultationAuthError
+    monkeypatch.setenv("CONSULTATION_AUTH_REQUIRED", "true")
+    monkeypatch.setenv("CONSULTATION_SERVICE_TOKEN", "consultation-contract-token")
+    monkeypatch.setenv("CONSULTATION_OPERATOR_TOKEN", "")
+    credential = tmp_path / "consultation.token"
+    credential.write_text("consultation-contract-token")
+    credential.chmod(0o600)
 
     class Research(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -65,6 +74,21 @@ def action_system(system, tmp_path, monkeypatch):
             self.wfile.write(raw)
 
         def do_GET(self):
+            if self.path.startswith("/api/consult/meetings/"):
+                state["calls"].append(("GET", self.path))
+                try:
+                    identity = authenticate({k.lower(): v for k, v in self.headers.items()})
+                except ConsultationAuthError as exc:
+                    self.reply(exc.status_code, {"detail": exc.detail})
+                    return
+                state["consult_identities"].append(identity)
+                assert identity.actor_type == "service"
+                assert identity.actor_id == "persona:persona-cycle-test"
+                assert identity.tenant_id == "tenant-a"
+                code = 503 if state["consult_outage"] else state["consult_status"]
+                self.reply(code, state["meetings"].get(self.path.rsplit("/", 1)[1], {}) if code == 200
+                           else {"detail": "owner failure body must not reach the cycle"})
+                return
             assert self.headers["Authorization"] == "Bearer research-contract-token"
             assert self.headers["X-Tenant-Id"] == "tenant-a"
             state["calls"].append(("GET", self.path))
@@ -98,11 +122,6 @@ def action_system(system, tmp_path, monkeypatch):
                 self.reply(200 if art else 404, art or {})
             elif url.path.startswith("/api/research/tickets/"):
                 self.reply(200, state["tickets"][url.path.rsplit("/", 1)[1]])
-            elif url.path.startswith("/api/consult/meetings/"):
-                if state["consult_outage"]:
-                    self.reply(503, {})
-                    return
-                self.reply(200, state["meetings"].get(url.path.rsplit("/", 1)[1], {}))
             else:
                 self.reply(404, {})
 
@@ -168,7 +187,8 @@ def action_system(system, tmp_path, monkeypatch):
     controller.owners.env.update(PANTHEON_RESEARCH_API_URL=f"http://127.0.0.1:{server.server_port}",
                                  PANTHEON_RESEARCH_SERVICE_TOKEN="research-contract-token",
                                  PANTHEON_CONSULTATION_API_URL=f"http://127.0.0.1:{server.server_port}",
-                                 CONSULTATION_SERVICE_TOKEN="research-contract-token")
+                                 CONSULTATION_SERVICE_TOKEN="stale-env-token",
+                                 CONSULTATION_SERVICE_TOKEN_FILE=str(credential))
     controller.owners.env.pop("PANTHEON_RESEARCH_SERVICE_TOKEN_FILE", None)
     try:
         yield controller, gateway, owner, cap, state
@@ -185,6 +205,207 @@ def propose(gateway, tid, action="submit", **parameters):
         "parameters": {"ticket_id": tid, "action": action, "title": "Allocation comparison",
                        "analysis": "The available book supports staying flat pending a validated signal; no new capital allocation is justified.",
                        **parameters}}]}
+
+
+@pytest.fixture
+def assigned_meeting(action_system):
+    """Hosted W48 identifiers/refs; tenant, assignee and content use local aliases.
+
+    Derived from meeting-followthrough-20261130.1uo81kGt cycle-actions.json and
+    owner-read-check.json. No hosted note, private prompt or credential is copied.
+    """
+    controller, gateway, owner, cap, research = action_system
+    tid, mid = "rt-action-2062525f1f69efb40a3dee02571203bc", "mtg-9857b34f04dac356"
+    refs = ["facts:strategy_pool:persona-6507750312870d03a241@7",
+            "facts:registry_entry:artifact-persona-paper-039ad01f8bcd2b4aa466",
+            "facts:member_virtual_book:artifact-persona-paper-039ad01f8bcd2b4aa466",
+            "evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+            "evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+            "evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814"]
+    row = ticket()
+    row.update(ticket_id=tid, action_id=tid)
+    row["meeting_action"].update(meeting_id=mid, source_refs=refs, deliverable="research_note")
+    research["tickets"] = {tid: row}
+    research["meetings"][mid] = {"meeting_id": mid, "tenant_id": "tenant-a",
+        "case_file": {"digest": "redacted-owner-case-digest", "groups": {
+            group: {"items": [{"item_id": ref, "status": "available", "source_owner": "registry",
+                              "excerpt": f"Redacted public owner observation {i}; baseline remains unavailable."}
+                             for i, ref in enumerate(refs) if ref.startswith(group + ":")]}
+            for group in ("facts", "evidence")}}}
+    return tid, mid, refs
+
+
+def test_assigned_chair_strings_submit_through_consultation_identity(action_system, assigned_meeting):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    tid, mid, refs = assigned_meeting
+    propose(gateway, tid, evidence_refs=[{"kind": "meeting_case_item", "artifact_id": ref} for ref in refs])
+    packet = controller.consume_run(persona, "job-1", run(1))
+    observed = packet["persona_cycle"]["observe_bundle"]["meeting_actions"]
+    resolved = observed["runnable"][0]["evidence_refs"]
+    assert observed["unavailable"] == []
+    assert [r["artifact_id"] for r in resolved] == refs
+    assert all(r["checksum"] == "redacted-owner-case-digest" and r["excerpt"] for r in resolved)
+    assert all(r["excerpt"] in gateway["prompts"][persona["persona_id"]] for r in resolved)
+    assert research["calls"].count(("GET", f"/api/consult/meetings/{mid}")) == 1
+    assert packet["persona_cycle"]["decisions"][0]["status"] == "submitted"
+    assert research["tickets"][tid]["action_state"] == "submitted"
+    assert list(research["tickets"]) == [tid]
+    assert len(research["notes"]) == len(research["commands"]) == 1
+    assert next(iter(research["notes"].values()))["source_refs"][:6] == [
+        {"kind": "meeting_case_item", "artifact_id": ref} for ref in refs]
+    assert not packet["act"]["live_capital_side_effects"]
+    calls = list(research["calls"])
+    assert controller.consume_run(persona, "job-1", run(1)) == packet
+    assert research["calls"] == calls
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 503])
+def test_consultation_failure_is_not_human_input_and_retries_original_ticket(action_system, assigned_meeting, status):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    tid, mid, refs = assigned_meeting
+    research["consult_status"] = status
+    propose(gateway, tid, "request_input", missing_requirement="Read the meeting dossier", human_actor_id="operator")
+    first = controller.consume_run(persona, "job-1", run(1))
+    reason = f"approved_source_unavailable:owner_http_{status}"
+    assert first["persona_cycle"]["decisions"][0]["reason"] == reason
+    assert research["tickets"][tid]["action_state"] == "open"
+    assert not research["commands"] and not research["notes"]
+    assert "owner failure body" not in json.dumps(first)
+    propose(gateway, tid, evidence_refs=[{"kind": "meeting_case_item", "artifact_id": refs[0]}])
+    failed_submit = controller.consume_run(persona, "job-1", run(2))
+    assert failed_submit["persona_cycle"]["decisions"][0]["reason"] == reason
+    assert not research["commands"] and not research["notes"]
+    research["consult_status"] = 200
+    recovered = controller.consume_run(persona, "job-1", run(3))
+    assert recovered["persona_cycle"]["decisions"][0]["status"] == "submitted"
+    assert list(research["tickets"]) == [tid]
+    assert len(research["commands"]) == len(research["notes"]) == 1
+
+
+def test_consultation_rotated_credential_recovers_real_auth_refusal(action_system, assigned_meeting):
+    from pathlib import Path
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    tid, mid, refs = assigned_meeting
+    credential = Path(controller.owners.env["CONSULTATION_SERVICE_TOKEN_FILE"])
+    credential.write_text("wrong-contract-token")
+    propose(gateway, tid, "request_input", missing_requirement="Read dossier", human_actor_id="operator")
+    failed = controller.consume_run(persona, "job-1", run(1))
+    assert failed["persona_cycle"]["decisions"][0]["reason"] == "approved_source_unavailable:owner_http_403"
+    assert not research["consult_identities"] and not research["commands"]
+    credential.write_text("consultation-contract-token")
+    propose(gateway, tid, evidence_refs=[{"kind": "meeting_case_item", "artifact_id": refs[0]}])
+    recovered = controller.consume_run(persona, "job-1", run(2))
+    assert recovered["persona_cycle"]["decisions"][0]["status"] == "submitted"
+    assert list(research["tickets"]) == [tid]
+    assert len(research["commands"]) == len(research["notes"]) == 1
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("tenant", "meeting_source_scope_mismatch"), ("meeting", "meeting_source_scope_mismatch"),
+    ("private", "private_source_forbidden"), ("sharing", "unproven_memory_sharing_scope"),
+    ("digest", "meeting_source_not_resolved"), ("excerpt", "meeting_source_content_missing"),
+    ("unavailable", "meeting_source_not_resolved"),
+])
+def test_consultation_case_scope_and_content_still_fail_closed(action_system, assigned_meeting, fault, reason):
+    controller, gateway, owner, cap, research = action_system
+    tid, mid, refs = assigned_meeting
+    meeting = research["meetings"][mid]
+    item = meeting["case_file"]["groups"]["facts"]["items"][0]
+    if fault == "tenant":
+        meeting["tenant_id"] = "tenant-other"
+    elif fault == "meeting":
+        meeting["meeting_id"] = "mtg-other"
+    elif fault == "private":
+        item["memory_layer"] = "persona_private"
+    elif fault == "sharing":
+        item["source_owner"] = "memory"
+    elif fault == "digest":
+        meeting["case_file"]["digest"] = ""
+    elif fault == "excerpt":
+        item["excerpt"] = refs[0]
+    else:
+        item["status"] = "unavailable"
+    propose(gateway, tid, evidence_refs=[{"kind": "meeting_case_item", "artifact_id": refs[0]}])
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    assert packet["persona_cycle"]["decisions"][0]["reason"] == "approved_source_unavailable:" + reason
+    assert not research["commands"] and not research["notes"]
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("timeout", "consultation_owner_unavailable"), ("json", "consultation_owner_unavailable"),
+    ("oversize", "owner_response_budget_exceeded"), ("credential", "RuntimeError"),
+])
+def test_consultation_transport_and_credential_bounds(action_system, assigned_meeting, monkeypatch, fault, reason):
+    import io
+    from services.consultation import client as consultation_client
+    controller, gateway, owner, cap, research = action_system
+    tid, mid, refs = assigned_meeting
+    reads = []
+    real_urlopen = consultation_client.urllib.request.urlopen
+
+    class Response(io.BytesIO):
+        def read(self, size=-1):
+            reads.append(size)
+            assert size == 1048577
+            return super().read(size)
+
+    def wire(request, *, timeout):
+        if not urlsplit(request.full_url).path.startswith("/api/consult/meetings/"):
+            return real_urlopen(request, timeout=timeout)
+        assert timeout == 10
+        assert request.get_header("X-pantheon-tenant-id") == "tenant-a"
+        assert request.get_header("X-pantheon-service-actor") == "persona:persona-cycle-test"
+        if fault == "timeout":
+            raise TimeoutError("sensitive transport context")
+        return Response(b"[" if fault == "json" else b" " * 1048577)
+
+    monkeypatch.setattr(consultation_client.urllib.request, "urlopen", wire)
+    if fault == "credential":
+        # Configured rotating file must fail closed, rather than use env fallback.
+        from pathlib import Path
+        Path(controller.owners.env["CONSULTATION_SERVICE_TOKEN_FILE"]).unlink()
+    propose(gateway, tid, "request_input", missing_requirement="Read the dossier", human_actor_id="operator")
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    assert packet["persona_cycle"]["decisions"][0]["reason"] == "approved_source_unavailable:" + reason
+    assert not research["commands"] and not research["notes"]
+    assert "sensitive transport context" not in json.dumps(packet)
+    assert not reads if fault in {"timeout", "credential"} else reads
+
+
+@pytest.mark.parametrize("size,status", [(1048576, 200), (1048577, 200), (1048577, 403)])
+def test_shared_consultation_client_enforces_byte_cap_before_json_decode(monkeypatch, size, status):
+    import io
+    from urllib.error import HTTPError
+    from services.consultation.client import ConsultationServiceClient, ConsultationClientError
+    from services.consultation import client as consultation_client
+    reads = []
+
+    class Response(io.BytesIO):
+        def read(self, count=-1):
+            reads.append(count)
+            return super().read(count)
+
+    raw = b'{"padding":"' + b"x" * (size - len(b'{"padding":""}')) + b'"}'
+
+    def wire(request, *, timeout):
+        response = Response(raw)
+        if status != 200:
+            raise HTTPError(request.full_url, status, "denied", {}, response)
+        return response
+
+    monkeypatch.setattr(consultation_client.urllib.request, "urlopen", wire)
+    client = ConsultationServiceClient(base_url="http://consultation.invalid", token="fixture", tenant_id="tenant-a")
+    if size == 1048576:
+        assert client.get_meeting("mtg-boundary", max_response_bytes=1048576)["padding"]
+    else:
+        with pytest.raises(ConsultationClientError) as caught:
+            client.get_meeting("mtg-boundary", max_response_bytes=1048576)
+        assert caught.value.status_code == (403 if status == 403 else None)
+        assert caught.value.payload == ({} if status == 403 else {"reason": "owner_response_budget_exceeded"})
+    assert reads == [1048577]
 
 
 def test_submit_next_same_subject_citation_and_restart_concurrency(action_system):

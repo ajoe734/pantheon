@@ -1,0 +1,92 @@
+{
+  "task_id": "PERSONA-MEETING-ACTION-CONSULTATION-READ-20261130",
+  "owner": "Codex",
+  "assigned_reviewer": "Codex2",
+  "root_cause_class": "RC2 WP2.3 / existing #7765 reader",
+  "source_base": {
+    "initial_dev": "c3998533e",
+    "rebased_dev": "c0073da65"
+  },
+  "change": "Resolve assigned chair string evidence via the existing tenant/Persona-bound ConsultationServiceClient; remove Consultation from the Research HTTP helper; retain bounded reads and retryable owner failures without false human requests.",
+  "validation": [
+    {
+      "command": "timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/persona/test_meeting_action_execution.py services/persona/test_persona_cycle_controller.py services/persona/test_meeting_triggers.py services/persona/test_case_file_outcomes.py services/persona/test_persona_owner_read_roles.py services/control-plane/persona/test_persona_policy_resolver.py services/openclaw-gateway-adapter/test_persona_tool_broker.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_persona_ooda_runtime.py --tb=short",
+      "exit_code": 0,
+      "result": "331 passed, 4 skipped in 171.29s",
+      "phase": "pre-rebase adjacent regression; later error-body close and rotating-credential test included in final batch"
+    },
+    {
+      "command": "timeout 120 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_persona_meetings.py::test_action_http_fault_then_genuine_receipt_and_tenant_isolation services/consultation/tests/test_persona_meetings.py::test_adoption_declines_forged_capability_review_and_keeps_legacy_minutes --tb=short",
+      "exit_code": 0,
+      "result": "9 passed in 3.59s"
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "checkout-scoped .venv-pantheon installed and verified from foreign cwd with no PYTHONPATH"
+    },
+    {
+      "command": "timeout 150 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_persona_meetings.py::test_action_http_fault_then_genuine_receipt_and_tenant_isolation services/consultation/tests/test_persona_meetings.py::test_adoption_declines_forged_capability_review_and_keeps_legacy_minutes --tb=short",
+      "exit_code": 0,
+      "result": "69 passed in 51.77s",
+      "phase": "final code after rebase on c0073da65; all 60 action tests plus 9 Consultation owner/W47 tests"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true; 382 entries; failures=[]"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "no whitespace errors"
+    }
+  ],
+  "test_development_note": "Initial action-only run: 52 passed, 4 failed because the test URL interceptor also intercepted Memory requests. Restricting it to Consultation paths fixed isolation; targeted 4 passed, followed by the passing final full action/Consultation batch. No timeout or incomplete batch counted as passed.",
+  "hosted_diagnosis": {
+    "capture_directory": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt",
+    "captures": {
+      "owner-read-check.json": "cf973bf55b5bd77b1ba0e4300fb5614eee3c52daf30d529ec3b5d67783c4208d",
+      "operator-ticket-and-cycle.json": "bc886514aacc267fcc4d97a1a573902135fd107977f6f075f0ac8edccde0f136",
+      "cycle-actions.json": "59157f714835d85b879ef50ad19b3cee25d1eae6b5cbe6de6187a5d288ca7fd6",
+      "ticket-trace.json": "3b85edc8fd46c26dc9fed7b8188b4d15ef3439eb3d1a51acf1615abfc27067fd"
+    },
+    "pair": {
+      "bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+      "fe": "14c5441fe09d57f30cd089f7512811bb9b72f431",
+      "root": "46279698137"
+    },
+    "old_reader_status": 400,
+    "established_client_status": 200,
+    "meeting_id": "mtg-9857b34f04dac356",
+    "matched_refs": 6,
+    "nonempty_excerpts": 6,
+    "scope": "transport diagnosis only; coordinator capture predates this implementation"
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner_task": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+    "required": "After deployment, read all four original tickets, citation resolution, next actual eligible cycle submission or genuine human input request, and later natural W49 review. No hosted write, model turn or deployment triggered by this task."
+  },
+  "runtime_budget": {
+    "cadence": "unchanged: one weekday tick per enrolled Persona; 3 ticks/trading day hosted",
+    "http_calls": "unchanged ceiling 99/tick, 297/three-Persona day; no in-tick retry",
+    "response_limit_bytes": 1048576,
+    "request_timeout_seconds": 10,
+    "persistent_growth_added_per_day": 0,
+    "cache": "Observe-local only, at most 8 distinct meetings; discarded after Observe",
+    "existing_writer_caps": "30 days / 1000 shared JSON packets, write-time pruning; <=1.6 MiB added fields/packet and <=4.8 MiB/day across three Personas; Research 128 notes/ticket and 256 history entries/ticket; legacy JSONL unchanged"
+  },
+  "residual_findings": [
+    {
+      "owner": "MEETING-ACTION-PROOF-OWNER-READ-20261130",
+      "finding": "Existing hosted proof uses unrelated viewer for private ticket reads; companion repair owns operator-positive/viewer-negative observation. No authorization broadening in this change."
+    },
+    {
+      "owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+      "finding": "Existing Research retention residual and natural M2/human input/resume observations remain with the original chain; no whole-chain acceptance inferred."
+    }
+  ],
+  "review_independence_note": "Canonical dispatch reassigned owner from Claude after durable terminal_quota:claude and retained Codex2 as reviewer. Codex/Codex2 are the same model family but distinct configured identities. Alternate-family live capacity was not established by this worker; coordinator/reviewer must confirm the capacity exception or use governed reassignment before approval.",
+  "review_requirement": "Canonical frozen exact-head independent review and supervisor integration; no owner approval, self-merge, auto-merge or done before merged."
+}

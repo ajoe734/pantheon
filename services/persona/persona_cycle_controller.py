@@ -1069,12 +1069,10 @@ class CycleOwners:
         with urlopen(request, timeout=10) as response:
             return json.load(response)
 
-    def _action_http(self, persona, path, *, method="GET", body=None, owner="research"):
+    def _action_http(self, persona, path, *, method="GET", body=None):
         from services.service_token_file import configured_service_token
-        url_key, token_key = {"research": ("PANTHEON_RESEARCH_API_URL", "PANTHEON_RESEARCH_SERVICE_TOKEN"),
-                              "consultation": ("PANTHEON_CONSULTATION_API_URL", "CONSULTATION_SERVICE_TOKEN")}[owner]
-        base = self.env.get(url_key, "").rstrip("/")
-        token = configured_service_token(token_key, self.env)
+        base = self.env.get("PANTHEON_RESEARCH_API_URL", "").rstrip("/")
+        token = configured_service_token("PANTHEON_RESEARCH_SERVICE_TOKEN", self.env)
         if not base or not token:
             raise RuntimeError("research_owner_unconfigured")
         data = None if body is None else json.dumps(body).encode()
@@ -1135,8 +1133,15 @@ class CycleOwners:
             # Resolve the frozen public item, never a URL or another private bank.
             cache = {} if cache is None else cache
             if meeting_id not in cache:
-                meeting = self._action_http(persona, "/api/consult/meetings/" + quote(meeting_id or "", safe=""),
-                                            owner="consultation")
+                from services.consultation.client import ConsultationServiceClient
+                from services.service_token_file import configured_service_token
+                base = self.env.get("PANTHEON_CONSULTATION_API_URL", "").strip()
+                token = configured_service_token("CONSULTATION_SERVICE_TOKEN", self.env)
+                if not base or not token:
+                    raise RuntimeError("consultation_owner_unconfigured")
+                client = ConsultationServiceClient(base_url=base, token=token, timeout_seconds=10,
+                    tenant_id=persona["tenant_id"], service_actor=f"persona:{persona['persona_id']}")
+                meeting = client.get_meeting(quote(meeting_id or "", safe=""), max_response_bytes=1048576)
                 if not isinstance(meeting, Mapping) or not meeting:
                     raise ValueError("meeting_source_not_resolved")
                 if meeting.get("tenant_id") != persona["tenant_id"] or meeting.get("meeting_id") != meeting_id:
@@ -1197,6 +1202,14 @@ class CycleOwners:
 
     @staticmethod
     def _evidence_failure_reason(exc):
+        from services.consultation.client import ConsultationClientError
+        if isinstance(exc, ConsultationClientError):
+            # Do not persist owner error bodies, URLs or credential details in packets.
+            if exc.status_code is not None:
+                return f"owner_http_{exc.status_code}"
+            if exc.payload.get("reason") == "owner_response_budget_exceeded":
+                return "owner_response_budget_exceeded"
+            return "consultation_owner_unavailable"
         reason = str(exc) if isinstance(exc, ValueError) else (
             f"owner_http_{exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__)
         return reason[:120]
@@ -1400,6 +1413,9 @@ class CycleOwners:
                 "command": {"action": action, "expected_revision": ticket["revision"],
                                                        "idempotency_key": key}, "result": None}
         if action == "request_input":
+            source_unavail = ticket.get("source_unavailable")
+            if source_unavail and source_unavail not in _REPLACEABLE_ORIGIN_REASONS:
+                raise ValueError("approved_source_unavailable:" + source_unavail)
             missing, human = params.get("missing_requirement"), params.get("human_actor_id")
             if not isinstance(missing, str) or not missing.strip() or len(missing) > 2000:
                 raise ValueError("specific_missing_requirement_required")
