@@ -1410,11 +1410,19 @@ response after a possible send, both routes answer HTTP **504**, for example:
 
 ```json
 {
-  "detail": {
-    "reason": "owner_write_outcome_unknown",
-    "idempotency_key": "operator-supplied-key",
-    "message": "The consultation owner may have accepted this write. Retry with the same Idempotency-Key and body to return the original meeting or review."
-  }
+  "reason": "owner_write_outcome_unknown",
+  "idempotency_key": "operator-supplied-key",
+  "error": {
+    "code": "UPSTREAM_TIMEOUT",
+    "message": "The consultation owner may have accepted this write. Retry with the same Idempotency-Key and body to return the original meeting or review.",
+    "retryable": true,
+    "userActionable": true,
+    "details": {
+      "reason": "owner_write_outcome_unknown",
+      "idempotency_key": "operator-supplied-key"
+    }
+  },
+  "meta": {"correlationId": "request-correlation-id"}
 }
 ```
 

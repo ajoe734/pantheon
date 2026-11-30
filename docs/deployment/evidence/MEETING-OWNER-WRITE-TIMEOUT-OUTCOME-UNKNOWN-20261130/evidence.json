@@ -22,7 +22,7 @@
     "override": "PANTHEON_BFF_MEETING_OWNER_WRITE_TIMEOUT_SECONDS",
     "override_validation": "Only finite positive seconds are accepted; otherwise the named default applies.",
     "read_compatibility": "Owner reads retain constructor budget and _ensure_ready deadline enforcement. Writes skip read deadline enforcement and use a separately stored timeout, including legacy review requests without a key.",
-    "unknown_outcome": "HTTP 504 detail.reason=owner_write_outcome_unknown; detail.idempotency_key echoes the caller key and detail.message instructs retrying with the same key and body to get the original meeting or review. No automatic retry or replacement key.",
+    "unknown_outcome": "HTTP 504 reason=owner_write_outcome_unknown; idempotency_key echoes the caller key at top level and in error.details; the deployed Pack D error.message instructs retrying with the same key and body to get the original meeting or review. No automatic retry or replacement key.",
     "transport_errors": "Timeouts, connection reset/close and incomplete response bodies are ambiguous. Definite pre-connection refusal, DNS and unreachable-network errors retain 503 consultation_owner_unavailable. Owner/credential configuration failures keep existing 503 reasons. Owner HTTP rejection mapping is unchanged.",
     "idempotency": "Both writes forward the caller header unchanged. Convene still requires a key. Legacy review without a key stays supported; a 504 echoes null and instructs reading the meeting before retrying.",
     "owner_conflicts": "Convene different-body replay keeps 409 idempotency_conflict. Actual Consultation review deduplicates by meeting/operator/note and keeps 409 meeting_already_reviewed for a changed operator/note; this task preserves that owner contract."
@@ -31,13 +31,14 @@
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_owner_writes.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_agora_meetings.py services/consultation/tests/test_persona_meeting_routes.py acceptance/test_meeting_review_disposition.py",
       "exit_code": 0,
-      "result": "127 passed, 3 dependency deprecation warnings in 33.43s",
+      "result": "127 passed, 3 dependency deprecation warnings in 34.09s",
       "coverage": [
         "New local fake-owner HTTP tests: convene/review exceed active 10ms read deadline but finish inside independent 500ms write timeout.",
         "Both writes: 40ms timeout after owner commit, dropped connection and truncated response return 504 with the original key; replay returns mtg-original and the original review; changed bodies preserve owner-specific 409 reasons.",
         "Both writes: real refused TCP connection and unconfigured owner return existing 503 reasons; service credentials, tenant and actor reach owner unchanged.",
         "Legacy review without a key uses write timeout; expired read deadline is still enforced for GET; invalid timeout overrides fall back to finite 30s default.",
-        "Existing read, auth, tenant, inbox, Agora, owner persistence/restart and review-disposition acceptance tests pass without changing their files."
+        "Existing read, auth, tenant, inbox, Agora, owner persistence/restart and review-disposition acceptance tests pass without changing their files.",
+        "Local HTTP tests use build_bff_app with the deployed Pack D exception handler, asserting error.code=UPSTREAM_TIMEOUT, error.details.idempotency_key and error.message replay guidance."
       ]
     }
   ],

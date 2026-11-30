@@ -81,6 +81,22 @@ def _default_bff_error(
     )
 
 
+def _owner_write_outcome_error(exc: MeetingsOwnerWriteOutcomeUnknownError) -> HTTPException:
+    # Keep the retry guidance in the deployed Pack D error.message as well as
+    # preserving reason/key for callers consuming the meetings error contract.
+    return HTTPException(status_code=504, detail={
+        **exc.payload,
+        "error": {
+            "code": ErrorCode.UPSTREAM_TIMEOUT.value,
+            "message": exc.payload["message"],
+            "details": {
+                "reason": exc.reason,
+                "idempotency_key": exc.payload["idempotency_key"],
+            },
+        },
+    })
+
+
 def _caller_context(
     request: Request,
     *,
@@ -487,7 +503,7 @@ def create_meetings_router(
                 attribution_record_id=body.attribution_record_id,
             )
         except MeetingsOwnerWriteOutcomeUnknownError as exc:
-            raise HTTPException(status_code=504, detail=exc.payload) from exc
+            raise _owner_write_outcome_error(exc) from exc
         except MeetingsOwnerValidationError as exc:
             raise err_fn(
                 exc.status_code,
@@ -576,7 +592,7 @@ def create_meetings_router(
                 idempotency_key=clean_idem,
             )
         except MeetingsOwnerWriteOutcomeUnknownError as exc:
-            raise HTTPException(status_code=504, detail=exc.payload) from exc
+            raise _owner_write_outcome_error(exc) from exc
         except MeetingsOwnerNotFoundError as exc:
             raise err_fn(
                 404,

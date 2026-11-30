@@ -8,13 +8,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from services.control_plane.bff.auth.policy import (
     bff_error, extract_identity, require_operator_role, require_read_role,
 )
 from services.control_plane.bff.core.owner_reads import management_read_deadline
+from services.control_plane.bff.core.app_factory import build_bff_app
 from services.control_plane.bff.meetings.client import (
     MEETING_OWNER_WRITE_TIMEOUT_SECONDS, MeetingsOwnerClient, MeetingsOwnerUnavailableError,
 )
@@ -91,7 +91,7 @@ def stack(owner, monkeypatch):
     monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", "")
     monkeypatch.delenv("PANTHEON_BFF_AUTH_STUB", raising=False)
     monkeypatch.setenv(WRITE_TIMEOUT_ENV, "0.5")
-    app = FastAPI()
+    app = build_bff_app()
 
     @app.middleware("http")
     async def active_read_deadline(request, call_next):
@@ -148,11 +148,13 @@ def test_unknown_write_replays_original_and_rejects_changed_body(stack, owner, w
         owner["failure"] = failure
     result = stack.post(path, json=body)
     assert result.status_code == 504, result.text
-    detail = result.json()["detail"]
+    detail = result.json()
     assert detail["reason"] == "owner_write_outcome_unknown"
     assert detail["idempotency_key"] == "caller-key-01"
-    assert "same Idempotency-Key and body" in detail["message"]
-    assert "original meeting or review" in detail["message"]
+    assert detail["error"]["code"] == "UPSTREAM_TIMEOUT"
+    assert detail["error"]["details"]["idempotency_key"] == "caller-key-01"
+    assert "same Idempotency-Key and body" in detail["error"]["message"]
+    assert "original meeting or review" in detail["error"]["message"]
     owner.update(delay=0, failure=None)
     replay = stack.post(path, json=body)
     assert replay.status_code == status, replay.text
