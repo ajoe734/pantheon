@@ -207,6 +207,198 @@ def propose(gateway, tid, action="submit", **parameters):
                        **parameters}}]}
 
 
+def returned_ticket(research, persona_id, *, reason="Compare both alternatives against the exact baseline"):
+    row = ticket(action_state="returned")
+    row.update(revision=2, reviewer_id="consultation-svc", review_decision={
+        "decision": "return", "reason": reason, "review_source": "mtg-independent-review",
+        "reviewed_by": "consultation-svc", "reviewed_at": "2026-11-25T00:00:00Z", "submission_revision": 1})
+    clean = {"meeting_ticket_id": row["ticket_id"], "idempotency_key": "prior", "title": "Prior work",
+             "body": "The rejected comparison still needs evidence", "source_refs": []}
+    note = {**clean, "note_id": "prior-note", "_meeting_digest": digest(clean),
+            "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": row["ticket_id"], "actor_id": persona_id}}
+    research["notes"][note["note_id"]] = note
+    row["evidence_refs"] = [{"kind": "research_note", "artifact_id": note["note_id"],
+                             "checksum": note["_meeting_digest"], "tenant_id": "tenant-a"}]
+    research["tickets"] = {row["ticket_id"]: row}
+    return row, note
+
+
+@pytest.mark.parametrize("revision", [3, 4, 20])
+def test_current_return_is_not_tied_to_the_resumed_revision(action_system, revision):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, _ = returned_ticket(research, persona["persona_id"])
+    review = copy.deepcopy(row["review_decision"])
+    row.update(action_state="in_progress", revision=revision)
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    current, = observed["runnable"]
+    assert current["review_decision"] == review
+    assert current["prior_submission"]["revision"] == 1
+    assert current["prior_submission"]["evidence_refs"][0]["artifact_id"] == "prior-note"
+    assert current["evidence_refs"] == [] and observed["unavailable"] == []
+
+
+@pytest.mark.parametrize("decision", ["accept", "unrelated", None])
+def test_unrelated_review_does_not_become_a_resumed_correction(action_system, decision):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, _ = returned_ticket(research, persona["persona_id"])
+    row.update(action_state="in_progress", revision=4)
+    row["review_decision"]["decision"] = decision
+    current, = controller.owners.observe_meeting_actions(persona, {})["runnable"]
+    assert "review_decision" not in current and "prior_submission" not in current
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("self", "return_feedback_self_review"), ("stale", "return_feedback_stale"),
+    ("stale_missing_source", "return_feedback_stale"),
+    ("revision_type", "return_feedback_stale"), ("wrong_decision", "return_feedback_invalid"),
+    ("missing_reason", "return_feedback_invalid"), ("long_reason", "return_feedback_invalid"),
+    ("long_reviewer", "return_feedback_invalid"), ("missing_reviewer", "return_feedback_invalid"),
+    ("private", "private_source_forbidden"), ("tenant", "evidence_ticket_scope_mismatch"),
+    ("ticket", "evidence_ticket_scope_mismatch"), ("checksum", "evidence_checksum_mismatch"),
+    ("many_refs", "evidence_reference_budget_exceeded"),
+])
+def test_return_feedback_and_prior_submission_fail_closed(action_system, fault, expected):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, prior = returned_ticket(research, persona["persona_id"])
+    review = row["review_decision"]
+    if fault == "self":
+        review["reviewed_by"] = persona["persona_id"]
+    elif fault in {"stale", "stale_missing_source"}:
+        review["submission_revision"] = 0
+        if fault == "stale_missing_source":
+            row["meeting_action"]["source_refs"] = ["facts:missing-source"]
+    elif fault == "revision_type":
+        review["submission_revision"] = True
+    elif fault == "wrong_decision":
+        review["decision"] = "accept"
+    elif fault == "missing_reason":
+        review.pop("reason")
+    elif fault == "long_reason":
+        review["reason"] = "x" * 2001
+    elif fault == "long_reviewer":
+        review["reviewed_by"] = "x" * 257
+    elif fault == "missing_reviewer":
+        review.pop("reviewed_by")
+    elif fault == "private":
+        prior["visibility"] = "private"
+    elif fault in {"tenant", "ticket"}:
+        prior["_meeting_binding"]["tenant_id" if fault == "tenant" else "ticket_id"] = "foreign"
+    elif fault == "checksum":
+        row["evidence_refs"][0]["checksum"] = "tampered"
+    else:
+        row["evidence_refs"] *= 9
+    propose(gateway, row["ticket_id"])
+    if fault == "stale_missing_source":
+        propose(gateway, row["ticket_id"], "request_input", missing_requirement="Missing original source",
+                human_actor_id="operator")
+    packet = controller.consume_run(persona, "job-1", run(1))
+    observed = packet["persona_cycle"]["observe_bundle"]["meeting_actions"]
+    runnable, = observed["runnable"]
+    assert runnable["ticket_id"] == row["ticket_id"] and runnable["state"] == "returned"
+    assert runnable["return_feedback_unavailable"] == expected
+    assert runnable["source_unavailable"] == expected
+    assert runnable.get("prior_submission", {}).get("evidence_refs", []) == []
+    assert runnable["evidence_refs"] == [] and observed["verified_results"] == []
+    decision, = packet["persona_cycle"]["decisions"]
+    assert decision["reason"] == "approved_source_unavailable:" + expected
+    assert not research["commands"] and len(research["notes"]) == 1
+    assert prior["body"] not in gateway["prompts"][persona["persona_id"]]
+
+
+def test_legacy_return_has_no_invented_reason_or_reviewer(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, _ = returned_ticket(research, persona["persona_id"])
+    row.pop("review_decision")
+    row["evidence_refs"] = []
+    propose(gateway, row["ticket_id"])
+    packet = controller.consume_run(persona, "job-1", run(1))
+    observed, = packet["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"]
+    assert "review_decision" not in observed
+    assert observed["return_feedback_unavailable"] == "return_feedback_missing"
+    assert observed["prior_submission"] == {"status": "returned_prior_work", "evidence_refs": []}
+    assert packet["persona_cycle"]["decisions"][0]["status"] == "submitted"
+
+
+def test_returned_prior_work_is_not_allowed_as_analysis_support(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, prior = returned_ticket(research, persona["persona_id"])
+    propose(gateway, row["ticket_id"], evidence_refs=row["evidence_refs"])
+    packet = controller.consume_run(persona, "job-1", run(1))
+    assert packet["persona_cycle"]["decisions"][0]["reason"] == "unapproved_analysis_reference"
+    assert not research["commands"]
+    assert prior["body"] in gateway["prompts"][persona["persona_id"]]
+
+
+@pytest.mark.parametrize("fault", ["tenant", "owner", "role", "required_actor"])
+def test_returned_feedback_never_crosses_assignment_scope(action_system, fault):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, _ = returned_ticket(research, persona["persona_id"])
+    if fault == "tenant":
+        row["tenant_id"] = "tenant-b"
+    elif fault == "owner":
+        row["owner"] = "other-persona"
+    elif fault == "role":
+        row["meeting_action"]["assignee_kind"] = "human"
+    else:
+        row["required_actor"] = "other-persona"
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert observed["runnable"] == observed["verified_results"] == []
+    assert row["review_decision"]["reason"] not in json.dumps(observed)
+
+
+def test_return_feedback_budget_at_full_runnable_page(action_system):
+    from pathlib import Path
+    import os
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, note = returned_ticket(research, persona["persona_id"], reason="修" * 2000)
+    note["body"] = "前次待修正分析" * 300
+    research["tickets"] = {}
+    for n in range(1, 5):
+        current = copy.deepcopy(row)
+        tid = ticket(n)["ticket_id"]
+        current.update(ticket_id=tid, action_id=tid, evidence_refs=[])
+        for i in range(8):
+            prior = copy.deepcopy(note)
+            nid = f"prior-note-{n}-{i}"
+            prior.update(note_id=nid, meeting_ticket_id=tid)
+            prior["_meeting_binding"]["ticket_id"] = tid
+            research["notes"][nid] = prior
+            current["evidence_refs"].append({"kind": "research_note", "artifact_id": nid,
+                                              "checksum": prior["_meeting_digest"]})
+        research["tickets"][tid] = current
+    gateway["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review returned work",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{row['ticket_id']}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    observed = cycle["observe_bundle"]["meeting_actions"]
+    assert len(observed["runnable"]) == 4 and observed["unavailable"] == []
+    case, = cycle["case_files"].values()
+    size = lambda obj: len(json.dumps(obj, ensure_ascii=False).encode())
+    report = {"fixture": "four returns; 2000 CJK character reasons; eight 800-byte prior excerpts each",
+              "meeting_envelope_bytes": size(observed),
+              "meeting_case_items_bytes": size([i for i in case["groups"]["facts"]["items"]
+                                                if i["kind"] == "meeting_action_ticket"]),
+              "turn_input_bytes": len(gateway["prompts"][persona["persona_id"]].encode()),
+              "packet_bytes": size(packet), "prior_evidence_reads": 32,
+              "list_reads": sum(path.startswith("/api/research/tickets?") for _, path in research["calls"])}
+    assert report["meeting_envelope_bytes"] <= 196608
+    assert report["meeting_case_items_bytes"] <= 65536
+    assert report["turn_input_bytes"] <= 524288 and report["list_reads"] == 3
+    report["three_persona_daily_representation_bytes"] = 3 * (
+        report["meeting_envelope_bytes"] + report["meeting_case_items_bytes"])
+    target = os.getenv("PERSONA_RETURN_MEASUREMENT_PATH")
+    if target:
+        Path(target).write_text(json.dumps(report, indent=2) + "\n")
+
+
 @pytest.fixture
 def assigned_meeting(action_system):
     """Hosted W48 identifiers/refs; tenant, assignee and content use local aliases.
