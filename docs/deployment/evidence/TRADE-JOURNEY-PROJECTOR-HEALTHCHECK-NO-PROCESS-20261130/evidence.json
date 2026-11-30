@@ -6,7 +6,7 @@
   "reviewer": "Claude2",
   "register_class": "RC3",
   "work_package": "WP3.4",
-  "source_status": "validated_published_ci_blocked_by_collector_calendar_test",
+  "source_status": "validated_against_collector_fix_pending_fresh_required_ci_and_independent_review",
   "review_decision": "pending_assigned_reviewer",
   "implementation": {
     "health_file": "/tmp/lifecycle-projector.health",
@@ -25,7 +25,12 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_lifecycle_projector_healthcheck_file.py services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector_compose.py services/control-plane/bff/test_lifecycle_projector_readiness.py",
       "exit_code": 0,
-      "result": "Owner redispatch: 230 passed, 95 existing warnings in 47.20s; terminal process exit collected. No source or assertion changes in this redispatch."
+      "result": "Resumption after integrating dev 9a6ad75a5: 230 passed, 95 existing warnings in 44.23s; terminal process exit 0 collected. No source or assertion changes in this redispatch."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent scripts/test_check_storage_manifest.py --disable-warnings",
+      "exit_code": 0,
+      "result": "12 passed in 4.12s; terminal process exit collected. Original collector failure now passes with the merged upstream fixture correction and the real clock; no task-local collector changes."
     },
     {
       "command": "python3 scripts/dev/provision_python_distribution.py",
@@ -57,6 +62,11 @@
       "command": "git diff --check",
       "exit_code": 0,
       "result": "No whitespace errors"
+    },
+    {
+      "command": "git diff --quiet origin/dev HEAD -- deploy/collector",
+      "exit_code": 0,
+      "result": "Collector tree identical to dev 9a6ad75a501e461fa244a91214dddc2b982bb805"
     }
   ],
   "changed_existing_assertions": [
@@ -95,7 +105,7 @@
       "finding": "Required Test sweep shard 9 fails outside this task: collector VIX idempotency test assumes its fixed November 2026 fixture is the current Taipei month",
       "class": "RC1 existing required-check calendar-clock class (same shape as SOURCE-RETENTION-TEST-WEEKEND-CLOCK-20261121, PR #7710)",
       "responsible_domain": "Market data and source storage, coordinator cb4f6795; remediation mechanisms coordinator to attach this instance to the existing class",
-      "disposition": "Needs market-data owner correction through its governed task scope, or a governed artifact-contract extension before this owner can change the collector test. This task's artifacts do not permit collector edits. Required CI remains failed; no waiver or hosted acceptance claimed.",
+      "disposition": "Resolved by owning-domain COLLECTOR-CI-FIXTURE-DETERMINISM-20261130 PR #8125 merged as 9a6ad75a501e461fa244a91214dddc2b982bb805, integrated unchanged. Original failing test passes locally with real clock (12-test bounded batch below). Historical failure retained; fresh required CI and independent review still required.",
       "ci_job": "https://github.com/ajoe734/pantheon/actions/runs/46449585082/job/141981986998",
       "ci_result": "2026-11-30T16:18:15Z: deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent failed, 85 passed; shard total 70 files passed, one failed",
       "cause": "At 2026-11-30 16:00 UTC, Taipei entered December. TaifexVixSpider.collect correctly marks 202611 as closed (month < current_month), so the second run skips it and ids2 is empty. The test expects exactly one current-month 202611 daily item without injecting finished_at.",
@@ -109,17 +119,27 @@
         "command": ".venv-pantheon/bin/python3 -c 'import sys; sys.path.insert(0,\"deploy/collector\"); import pytest; from collector_stack.runner import CollectorRunner; original=CollectorRunner.run_source; CollectorRunner.run_source=lambda self,*a,**kw: original(self,*a,**dict(kw,finished_at=\"2026-11-30T15:59:59Z\")); raise SystemExit(pytest.main([\"-q\",\"deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent\",\"--tb=short\"]))'",
         "exit_code": 0,
         "result": "1 passed in 0.34s with in-process time injection only; no repository file changed and no live network access. Diagnostic proof of calendar dependence, not a passing required CI result."
-      }
+      },
+      "status": "resolved_by_declared_dependency"
     }
   ],
   "review_admission": {
-    "status": "historical_hold_resolved_by_2026_11_30_artifact_contract_revision_new_review_still_required",
+    "status": "artifact_contract_corrected_fresh_exact_head_handoff_required",
     "pr": "https://github.com/ajoe734/pantheon/pull/8120",
     "attempted_head": "27a05f304ca7b4172e37d2d71db777263fc3d549",
     "exit_code": 1,
     "reason": "changed file services/trade_journey/test_lifecycle_projector_compose.py is outside the task artifact contract",
-    "required_correction": "Human/Ops adds services/trade_journey/test_lifecycle_projector_compose.py through the governed artifact-contract command while blocked, then reopens/redispatches the same task for exact-head handoff to Claude2",
+    "required_correction": "Governed task show confirms services/trade_journey/test_lifecycle_projector_compose.py is now declared and task is in_progress assigned to Codex/Claude2. Owner must publish this manifest with the refreshed delivery and hand off exact head to Claude2.",
     "authority": "scripts/ai_status.py command_artifact_contract permits only Human/Ops, only in todo/blocked; owner does not impersonate Human/Ops or edit canonical JSON",
     "validation_impact": "No runtime or test changes after the passing validations; this follow-up commit records admission failure only"
+  },
+  "resumption": {
+    "base_sha": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "integrated_by": "71a69a29afdfabfdbd8b3b0a7219b6e538d0d993",
+    "dependency": "COLLECTOR-CI-FIXTURE-DETERMINISM-20261130",
+    "dependency_pr": "https://github.com/ajoe734/pantheon/pull/8125",
+    "scope": "Existing PR #8120 resumed; original six artifacts only relative to current dev; no projector source/test/assertion changes during resumption. Collector files are identical to the dev base.",
+    "required_ci": "Fresh Branch CI Gate will run on the published head; previous-head checks do not satisfy the new delivery.",
+    "hosted": "AC8 and completion_tracks.hosted external_wait remain unchanged; source review/merge are insufficient for acceptance."
   }
 }
