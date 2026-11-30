@@ -38,6 +38,7 @@ from ..models import (
     ServantProfile,
 )
 from services.control_plane.bff.openclaw_ops_client import OpenClawOpsClient, OpenClawOpsClientError
+from services.control_plane.bff.persona_provisioning_coordinator import PaperBookCapitalStatusRefusal
 from services.control_plane.bff.personas.trader_paper_book import (
     PersonaProvisioningCoordinationError,
     ensure_trader_paper_book,
@@ -1449,13 +1450,22 @@ def create_servant_router(
                 persona_write_owner=write_owner,
             )
         except PersonaProvisioningCoordinationError as exc:
+            extra: Dict[str, Any] = {"error": str(exc)[:300]}
+            owner_down = False
+            if isinstance(exc, PaperBookCapitalStatusRefusal):
+                owner_down = exc.owner_status >= 500
+                extra.update(
+                    reason_code=exc.reason_code, owner=exc.owner,
+                    owner_status=exc.owner_status, owner_rule=exc.owner_rule,
+                    owner_message=exc.owner_message,
+                )
             raise bff_error(
-                409,
-                ErrorCode.PRECONDITION_FAILED,
+                503 if owner_down else 409,
+                ErrorCode.UPSTREAM_ERROR if owner_down else ErrorCode.PRECONDITION_FAILED,
                 "Trader servant paper book provisioning failed",
                 str(exc)[:300],
                 precondition_failed="paper_book_provisioning",
-                details_extra={"error": str(exc)[:300]},
+                details_extra=extra,
             ) from exc
 
         envelope = AgoraEnvelope(

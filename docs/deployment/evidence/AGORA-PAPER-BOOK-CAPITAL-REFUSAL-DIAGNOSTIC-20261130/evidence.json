@@ -1,0 +1,144 @@
+{
+  "schema_version": "pantheon.task-source-evidence.v1",
+  "task_id": "AGORA-PAPER-BOOK-CAPITAL-REFUSAL-DIAGNOSTIC-20261130",
+  "owner": "Codex2",
+  "reviewer": "Codex",
+  "scope": "Source diagnostic only; existing authenticated tenant/trader paper ensure entry",
+  "base_sha": "c3998533edeb416f6804d1700bccb2be9d0854ac",
+  "head_binding": "The committed manifest blob and exact PR head are frozen by the governed owner handoff (REVIEW_HEAD_SHA/REVIEW_FILE); this file does not self-attest independent approval.",
+  "owning_class": {
+    "register": "docs/operations/problem-register.md",
+    "work_package": "RC4 Agora servant trader book T7/T8",
+    "coordinators": [
+      "f4c32790",
+      "70b5f70f"
+    ],
+    "parent_repair": "PAPER-TRADER-BOOK-GEN2-RISK-POLICY-REFUSED-20261129",
+    "review_prerequisite": "https://github.com/ajoe734/pantheon/pull/8072#pullrequestreview-6105999211",
+    "consulted_parent_head": "093d889314976de575d1f0210e91fea374daaef9",
+    "disposition": "Separate diagnostic delivery; parent branch untouched and retains all actual repair and hosted obligations. Coordinator owns register/dependency disposition."
+  },
+  "acceptance": {
+    "1": "Capital pool activating risk-policy status PATCH is the explicit error boundary. Trader ensure opts into a typed PaperBookCapitalStatusRefusal; BFF exposes owner=capital, owner_status, owner_rule, reason_code and a fixed public message. A 403 keeps BFF 409 PRECONDITION_FAILED; owner 5xx yields 503 UPSTREAM_ERROR.",
+    "2": "Local authenticated BFF/Capital fixture: fault one candidate into a real Capital risk_policy_missing guard 403. Test arbitrary/sensitive text, nested detail, malformed JSON/UTF-8, oversized bodies, unknown rule, allowlisted rule surrounded by sensitive text, Capital 401/409/422/500/503, other owner errors, unrelated exceptions and the paper-stage guard.",
+    "3": "No guard, credential, route, success payload, owner request body, ledger, generation/replay, readback, retry, writer or job changes. The diagnostic flag defaults false for other coordinator callers. Only the Capital PATCH boundary is typed; other owner exceptions retain their existing behavior and are not labelled Capital.",
+    "4": "Separate task branch/PR with this manifest committed before independent review. Exact head/blob are bound externally at handoff. Existing read-only release verification references follow; no hosted operation was performed by this worker."
+  },
+  "sanitization": {
+    "body_read_limit_bytes": 8193,
+    "maximum_classifiable_body_bytes": 8192,
+    "rules": "Only an allowlisted terminal risk-policy rule in Capital's string detail grammar is classified for HTTP 403. All other body shapes, read/parse errors, larger bodies and unknown rules become owner_rule=unknown. Only fixed text and allowlisted codes leave the boundary; no HTTP URL, reason, body, identifiers or fallback free text is forwarded.",
+    "unknown_message_example": "Capital pool status update failed (HTTP 403; rule=unknown)"
+  },
+  "validation": {
+    "diagnostic_command": "Included as first module in refreshed regression_command; prior standalone receipt retained in prior_validation",
+    "diagnostic_result": "20 diagnostic tests included in the 129 passing BFF regressions on refreshed base; terminal exit 0",
+    "regression_result": "129 passed, 3 warnings in 76.95s (0:01:16); terminal exit 0",
+    "protected_paths": "git diff --exit-code origin/dev -- services/capital services/runtime-manager services/control-plane/bff/persona_provisioning.py services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py: exit 0; refreshed check also includes services/source_ingestion: exit 0",
+    "local_setup": "Provisioned checkout-scoped .venv-pantheon using scripts/dev/provision_python_distribution.py and supervisor PANTHEON_DEPENDENCY_PYTHON; no shared interpreter mapping or packages changed.",
+    "regression_command": "timeout 240 .venv-pantheon/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py -q --tb=short",
+    "terminal_log_sha256": "fff3472b4c683563c5343b60147efa3335b40757a44e1d20475c07efdd43dd4d",
+    "static_checks": "git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD: exit 0 before handoff",
+    "prior_validation": {
+      "diagnostic_command": "timeout 180 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py -q --tb=short",
+      "diagnostic_result": "20 passed, 3 dependency deprecation warnings in 11.01s; terminal exit 0",
+      "regression_command": "timeout 240 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py -q --tb=short",
+      "regression_result": "129 passed, 3 dependency deprecation warnings in 81.20s; terminal exit 0",
+      "terminal_log_sha256": "e006c0b37efe94391f294371b515ec36bcb5bd33203ba30005a0ccc2608104e2",
+      "local_setup": "System python lacks pytest; reused existing isolated BFF test venv. No packages or shared runtime were modified."
+    }
+  },
+  "release_verification": {
+    "executed_by_worker": false,
+    "existing_read_only_probe": "scripts/verify_agora_current_hosted_acceptance.py: verify_gate_01_manifest_exact_pair and verify_gate_02_readiness_and_liveness (GET-only identity/health checks; full acceptance also requires its declared external evidence)",
+    "existing_deploy_receipt_verifier": "scripts/deploy_nonprod_vm.sh: assert_bff_source_sha, verify_steady_stack_complete and verify_exact_component_deployment; do not invoke the deploy script just to probe",
+    "required_evidence_after_governed_deploy": "Coordinator 70b5f70f must verify the hosted manifest exact FE/BFF pair, /bff/version, health/liveness/readiness and every expected steady service running healthy at its expected version using the existing release receipts. A matching BFF version alone is insufficient.",
+    "paper_attempt_authority": "Only the authorized operator may use the single previously approved paper attempt after exact-version verification. Worker must not run hosted ensure or handle hosted credentials."
+  },
+  "runtime_budget": {
+    "cadence": "Existing explicit user ensure only; no added recurring job or owner call",
+    "new_persistent_writers": 0,
+    "new_jobs_emitters_queues_caches": 0,
+    "growth_per_day_bytes": 0,
+    "hosted_size_count_cap_cleanup": "No additional persistent objects at any hosted scale; existing ledger lifecycle unchanged. Diagnostic response parsing is transient and bounded to 8193 bytes per failed status PATCH; request-local data is released with the request.",
+    "storage_manifest_registration": "Not applicable: no writer added or changed"
+  },
+  "not_proven": [
+    "Exact hosted Capital 403 and its actual rule are unknown; local guard fault is representative only",
+    "Original parent AC1 corrective owner-path fix and AC6 hosted gen-2/session proof remain open",
+    "No gen-2 replay implementation or claim of repair success",
+    "No deployment or hosted acceptance of this diagnostic version"
+  ],
+  "residual_findings": [
+    {
+      "finding": "Existing approximately two-minute synchronous ensure/BFF occupancy was recorded by the parent review, not newly measured here",
+      "owner": "Coordinator 70b5f70f",
+      "disposition": "Attach to existing BFF-COCKPIT-FANOUT-CPU class; this diagnostic adds no retry or owner call"
+    },
+    {
+      "finding": "Actual hosted refusal remains unidentified and unrepaired",
+      "owner": "Parent PAPER-TRADER-BOOK-GEN2-RISK-POLICY-REFUSED-20261129 and RC4 coordinators",
+      "disposition": "Keep parent hold/acceptance obligations; diagnostic merge does not close them"
+    },
+    {
+      "finding": "Required Smoke acceptance is red on an unchanged source-ingestion dated collector fixture; real-clock failure and fixture-clock success reproduced locally. Current diagnostic BFF suite passes 20 tests.",
+      "owner": "Market-data coordinator cb4f6795; existing RC1 required-check calendar/wall-clock class",
+      "disposition": "Resolved as a merge prerequisite by owning RC1 task COLLECTOR-EMPTY-ATTEMPT-REPLAY-CLOCK-20261130, PR #8077 merged c3998533edeb416f6804d1700bccb2be9d0854ac and canonical done 2026-11-30T04:07:39Z. Diagnostic branch incorporates that merge. Historical failure receipts remain below; refreshed exact-head CI and independent review remain required."
+    }
+  ],
+  "source_sha256": {
+    "services/control-plane/bff/persona_provisioning_coordinator.py": "468ecd9e0eb72bb97ec8cc8cd5037071a20ddfc90c1bbedda5dcdcb616702861",
+    "services/control-plane/bff/personas/trader_paper_book.py": "db17f2f7a709ae145d06ad1180f775afcf8f7850f2e8d7b8166aaf22c6aa43c4",
+    "services/control-plane/bff/agora/servant/router.py": "239c0350a527c20e5d656490b183e24b9adb70f7518f833d6c13b5f8035125c2",
+    "services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py": "a5de6db427fd00c4283d361f92ae9b2933bc5964c875c01f033bba42407aaab9"
+  },
+  "review_assignment_note": "Current canonical generation 3 assigns Codex; prior independent approval is not reused. Codex and owner Codex2 are the same model family. Assigned reviewer/coordinator must verify and record the repository-required capacity exception or use governed reassignment when another family has capacity; this manifest does not assert an unverified task-specific exception.",
+  "ci_return_diagnosis": {
+    "returned_head": "d862d4ae23d90dd5522bacda06ebbe114c6a28b3",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8076",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46343701665/job/141601170700",
+    "step": "Source ingestion shards; Smoke acceptance",
+    "node_id": "services/source_ingestion/tests/test_collector_empty_attempt_recovery.py::test_configured_scheduler_recovers_and_resumes_capped_delivery[collector-tw-threads]",
+    "ci_terminal_result": "Job FAILURE; shard 2 exit 1; final empty poll expected completed but got failed at line 183. Other source shards passed. This is not a passed acceptance check.",
+    "reproduction_command": "timeout 90 /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q 'services/source_ingestion/tests/test_collector_empty_attempt_recovery.py::test_configured_scheduler_recovers_and_resumes_capped_delivery[collector-tw-threads]' --tb=short",
+    "reproduction_terminal_result": "1 failed in 1.90s; exit 1; identical assertion to CI",
+    "root_cause": "Captured complete Threads poll is dated 2026-11-28T00:16:28Z with cadence_seconds=86400. The test does not freeze the collector health clock. After 2026-11-30T00:16:28Z, newest_bundle_older_than_twice_cadence correctly makes its final empty poll fail. Production freshness policy must remain unchanged.",
+    "clock_countercheck": {
+      "script": "import os\nimport sys\nfrom datetime import datetime, timezone\n\nsys.path.insert(0, os.getcwd())\nimport pytest\nimport services.source_ingestion.connectors.collector_bundle as collector\n\noriginal = collector.observed_from_collector_status\n\ndef diagnostic(*args, **kwargs):\n    if os.environ.get(\"DIAGNOSTIC_FIXTURE_CLOCK\") == \"1\":\n        kwargs[\"now\"] = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)\n    result = original(*args, **kwargs)\n    print({\"fixture_clock\": os.environ.get(\"DIAGNOSTIC_FIXTURE_CLOCK\") == \"1\",\n           \"reasons\": result[\"reasons\"], \"freshness\": result[\"freshness\"]})\n    return result\n\ncollector.observed_from_collector_status = diagnostic\nraise SystemExit(pytest.main([\"-q\", \"-s\", \"--tb=short\",\n    \"services/source_ingestion/tests/test_collector_empty_attempt_recovery.py::test_configured_scheduler_recovers_and_resumes_capped_delivery[collector-tw-threads]\"]))\n",
+      "real_clock_command": "timeout 90 /tmp/bff-ledger-reuse-venv/bin/python /tmp/agora-capital-collector-clock-diagnostic.py",
+      "real_clock_terminal_result": "1 failed in 1.25s; exit 1; final observed reasons=(newest_bundle_older_than_twice_cadence,)",
+      "fixture_clock_command": "DIAGNOSTIC_FIXTURE_CLOCK=1 timeout 90 /tmp/bff-ledger-reuse-venv/bin/python /tmp/agora-capital-collector-clock-diagnostic.py",
+      "fixture_clock_terminal_result": "1 passed in 1.30s; exit 0; final observed reasons=()",
+      "scope": "Process-local diagnostic experiment only; no tracked test, production source, CI gate or threshold was changed. This does not clear CI."
+    },
+    "unchanged_base_trees": {
+      "base": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+      "services/source_ingestion": "a7cb6db001894ff3eb741a64960adc84a6f16104",
+      "services/foundation": "5355e490cc22b62f338aeaae37f3c66385159580",
+      "verification": "git rev-parse HEAD:<path> origin/dev:<path> returned each identical tree pair. No files in either domain differ from the PR base."
+    },
+    "disposition": "Historical failure, retained for audit. The owning RC1 task repaired the fixture clock only in PR #8077; now merged on dev and canonical done. Refreshed source diagnostic is still subject to fresh CI, exact-head governed review and supervisor integration; no hosted acceptance is asserted.",
+    "diagnostic_recheck_command": "timeout 180 /tmp/bff-ledger-reuse-venv/bin/python -m pytest services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py -q --tb=short",
+    "diagnostic_recheck_terminal_result": "20 passed, 3 dependency deprecation warnings in 14.60s; exit 0",
+    "terminal_log_sha256": {
+      "ci_failed_job": "75dc3cc0cda443385fd861f022c8f5216c4ff09272178598d543b7e3626fbe1b",
+      "head_reproduction": "e77519be305b85248476212f1122d4224f6c5f2ed53bc8bfe0f440e11f9d3ab6",
+      "clock_real": "b989b87b15bd413479e060bc64329ba86c44ed273aecbb8d1c4a75141d7d1f33",
+      "clock_fixture": "50bc62680c5ce720c946c3791cc2d414376d65ddc2737438f6ad8891b5005b82",
+      "diagnostic_recheck": "1f7652e0a9610fc143d5c8fed848e0148b15c0e5d7b8b72f66b2e860a5af4eb6"
+    }
+  },
+  "prerequisite_refresh": {
+    "task": "COLLECTOR-EMPTY-ATTEMPT-REPLAY-CLOCK-20261130",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8077",
+    "merge_commit": "c3998533edeb416f6804d1700bccb2be9d0854ac",
+    "canonical_terminal": "done, 2026-11-30T04:07:39Z; governed show receipt inspected",
+    "branch_refresh_commit": "edf89ea9a7662b75ff6e87c24c7b7cf33e373727",
+    "refresh_method": "Merge current dev without rewriting published task history; only prerequisite files imported. All four diagnostic source/test hashes remain unchanged.",
+    "collector_command": "timeout 180 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_empty_attempt_recovery.py -q --tb=short",
+    "collector_result": "23 passed in 3.17s; terminal exit 0",
+    "collector_log_sha256": "11be565afeae0a0eda533b3732fc7dbe54d5852040cc0fc3c24eb37266842ca2",
+    "ci_binding": "Fresh PR head receives CI after publication. Read exact-head checks from GitHub; this committed manifest makes no advance claim that pending checks passed.",
+    "scope": "No diagnostic runtime changes, no parent #8072 change, no hosted actions. Original parent AC1/AC6 and single authorized operator paper-attempt controls preserved."
+  }
+}
