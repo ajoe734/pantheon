@@ -3200,8 +3200,13 @@ def fetch_eligible_paper_bindings(
     auth: RuntimeManagerAuthConfig | None = None,
     raise_on_error: bool = False,
     now_iso: str | None = None,
+    require_retired_complete: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch active paper bindings plus recent retired ones for pending expiry only."""
+    """Fetch active paper bindings plus recent retired ones for pending expiry only.
+
+    Production isolates retired read failures. Read-only acceptance may require
+    complete retirement discovery so a partial read cannot become a false pass.
+    """
     import urllib.parse
     import urllib.request
     import json
@@ -3224,6 +3229,23 @@ def fetch_eligible_paper_bindings(
             hdrs.update(resolved_auth.headers())
         return hdrs
 
+    def _hydrate(binding: Mapping[str, Any]) -> dict[str, Any]:
+        binding_id = str(binding.get("binding_id") or "").strip()
+        if not binding_id:
+            raise ValueError("desired-state binding_id is required")
+        detail_url = (
+            f"{runtime_manager_url.rstrip('/')}/api/runtime-bindings/"
+            f"{urllib.parse.quote(binding_id, safe='')}"
+        )
+        detail_req = urllib.request.Request(detail_url, headers=_request_headers(), method="GET")
+        with urllib.request.urlopen(detail_req, timeout=10) as detail_resp:
+            detail = json.loads(detail_resp.read().decode("utf-8"))
+        if detail.get("binding_id") != binding_id or detail.get("status") != binding["status"]:
+            raise ValueError(
+                f"authoritative RuntimeBinding {binding_id!r} changed identity or status"
+            )
+        return detail
+
     url = f"{runtime_manager_url.rstrip('/')}/api/runtime-fleet/desired-state?stage=paper&include_excluded=true"
     try:
         now = parse_ts(now_iso, field="now") if now_iso else datetime.now(timezone.utc)
@@ -3235,47 +3257,39 @@ def fetch_eligible_paper_bindings(
             for binding in payload.get("bindings", [])
             if binding.get("status") == "active"
         ]
-        retired = [binding for binding in payload.get("excluded", [])
-                   if binding.get("status") == "retired" and binding.get("deployment_mode") == "paper"
-                   and not _is_trader_servant_paper_book_binding(binding)]
-        # Use explicit forward lineage from the same desired-state snapshot;
-        # never infer a successor by pool id or read that successor's records.
-        replacements = {
-            (binding.get("metadata") or {}).get("replacement_parent_binding_id"): binding["binding_id"]
-            for binding in [*payload.get("bindings", []), *payload.get("excluded", [])]
-            if (binding.get("metadata") or {}).get("replacement_kind") == "forward"
-        }
-        hydrated: list[dict[str, Any]] = []
-        for binding in [*bindings, *retired]:
-            binding_id = str(binding.get("binding_id") or "").strip()
-            if not binding_id:
-                raise ValueError("desired-state binding_id is required")
-            detail_url = (
-                f"{runtime_manager_url.rstrip('/')}/api/runtime-bindings/"
-                f"{urllib.parse.quote(binding_id, safe='')}"
-            )
-            detail_req = urllib.request.Request(
-                detail_url,
-                headers=_request_headers(),
-                method="GET",
-            )
-            with urllib.request.urlopen(detail_req, timeout=10) as detail_resp:
-                detail = json.loads(detail_resp.read().decode("utf-8"))
-            if detail.get("binding_id") != binding_id or detail.get("status") != binding["status"]:
-                raise ValueError(
-                    f"authoritative RuntimeBinding {binding_id!r} changed identity or status"
-                )
-            if detail.get("status") == "retired":
-                if _is_trader_servant_paper_book_binding(detail) or not _recently_retired_paper_binding(detail, now):
-                    continue
-                detail["replacement_binding_id"] = replacements.get(binding_id)
-            hydrated.append(detail)
-        return hydrated
+        # Preserve the active snapshot's existing all-or-nothing admission.
+        hydrated = [_hydrate(binding) for binding in bindings]
     except Exception as e:
         log.warning("Failed to fetch paper bindings from runtime-manager: %s", e)
         if raise_on_error:
             raise
         return []
+
+    # Retirement is independent of active production. A stale or unreadable
+    # retired record must never discard the successfully admitted active set.
+    for binding in payload.get("excluded", []):
+        try:
+            if _is_trader_servant_paper_book_binding(binding) or not _recently_retired_paper_binding(binding, now):
+                continue
+            # The summary must expose retired_at before any detail request;
+            # missing/invalid timestamps are skipped, never probed unboundedly.
+            detail = _hydrate(binding)
+            if _is_trader_servant_paper_book_binding(detail) or not _recently_retired_paper_binding(detail, now):
+                continue
+            # Use explicit forward lineage from this desired-state snapshot.
+            # Never infer by pool id or read a successor's records.
+            detail["replacement_binding_id"] = next((
+                successor["binding_id"]
+                for successor in [*payload.get("bindings", []), *payload.get("excluded", [])]
+                if (successor.get("metadata") or {}).get("replacement_kind") == "forward"
+                and (successor.get("metadata") or {}).get("replacement_parent_binding_id") == detail["binding_id"]
+            ), None)
+            hydrated.append(detail)
+        except Exception as exc:
+            log.warning("Skipping retired paper binding %s: %s", binding.get("binding_id"), exc)
+            if require_retired_complete:
+                raise ValueError("retired paper binding discovery incomplete") from exc
+    return hydrated
 
 
 def parse_bindings_env(raw: str) -> list[BindingRef]:

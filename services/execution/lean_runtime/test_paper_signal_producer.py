@@ -5497,36 +5497,104 @@ def _runtime_response(body):
 def test_discovery_reads_retired_excluded_detail_and_explicit_successor_only():
     active = {"binding_id": "new", "status": "active", "deployment_mode": "paper",
               "metadata": {"replacement_kind": "forward", "replacement_parent_binding_id": "old"}}
-    retired = {"binding_id": "old", "status": "retired", "deployment_mode": "paper"}
-    old = {"binding_id": "too-old", "status": "retired", "deployment_mode": "paper"}
-    # Actual excluded desired-state shape has no retired_at; authoritative detail supplies it.
+    retired = {"binding_id": "old", "status": "retired", "deployment_mode": "paper",
+               "retired_at": "2026-11-27T04:00:00Z"}
+    old = {**retired, "binding_id": "too-old", "retired_at": "2026-10-01T00:00:00Z"}
+    # Requires the additive retired_at projection from RuntimeBinding into excluded.
     payload = {"bindings": [active], "excluded": [retired, old,
         {**old, "binding_id": "paused", "status": "paused"},
         {**old, "binding_id": "live", "deployment_mode": "live"}]}
     with patch("urllib.request.urlopen", side_effect=[
         _runtime_response(payload), _runtime_response(active),
-        _runtime_response({**retired, "retired_at": "2026-11-27T04:00:00Z"}),
-        _runtime_response({**old, "retired_at": "2026-10-01T00:00:00Z"}),
+        _runtime_response(retired),
     ]) as request:
         result = fetch_eligible_paper_bindings("http://runtime-manager", "token",
                                                now_iso="2026-11-27T05:00:00Z", raise_on_error=True)
     assert [b["binding_id"] for b in result] == ["new", "old"]
     assert result[1]["replacement_binding_id"] == "new"
     assert "include_excluded=true" in request.call_args_list[0].args[0].full_url
-    assert request.call_count == 4
+    assert request.call_count == 3
+    assert request.call_args_list[-1].args[0].full_url.endswith("/runtime-bindings/old")
 
 
-def test_discovery_failure_is_atomic_before_any_binding_can_write():
-    retired = {"binding_id": "old", "status": "retired", "deployment_mode": "paper"}
+def test_discovery_active_or_desired_state_failure_still_rejects_active_snapshot():
+    active = {"binding_id": "active", "status": "active", "deployment_mode": "paper"}
     for responses in (
         [OSError("desired state unavailable")],
-        [_runtime_response({"bindings": [], "excluded": [retired]}), OSError("detail unavailable")],
-        [_runtime_response({"bindings": [], "excluded": [retired]}),
-         _runtime_response({**retired, "status": "active"})],
+        [_runtime_response({"bindings": [active]}), OSError("detail unavailable")],
+        [_runtime_response({"bindings": [active]}), _runtime_response({**active, "status": "retired"})],
     ):
         with patch("urllib.request.urlopen", side_effect=responses):
             assert fetch_eligible_paper_bindings("http://runtime-manager", "token",
                                                 now_iso="2026-11-27T05:00:00Z") == []
+
+
+def test_discovery_retired_failures_leave_active_production_running_and_write_nothing_for_retired():
+    active = {"binding_id": "active", "status": "active", "deployment_mode": "paper"}
+    retired = {"binding_id": "old", "status": "retired", "deployment_mode": "paper",
+               "retired_at": "2026-11-27T04:00:00Z"}
+    from urllib.error import HTTPError
+    for raise_on_error in (False, True):
+        for failed_detail in (
+            HTTPError("http://runtime-manager/api/runtime-bindings/old", 404, "missing", {}, None),
+            TimeoutError("retired detail timed out"),
+            _runtime_response({**retired, "status": "active"}),
+            _runtime_response({**retired, "binding_id": "different"}),
+            _runtime_response({**retired, "retired_at": "not-a-time"}),
+        ):
+            with patch("urllib.request.urlopen", side_effect=[
+                _runtime_response({"bindings": [active], "excluded": [retired]}),
+                _runtime_response(active), failed_detail,
+            ]) as request:
+                bindings = fetch_eligible_paper_bindings("http://runtime-manager", "token",
+                    now_iso="2026-11-27T05:00:00Z", raise_on_error=raise_on_error)
+            assert bindings == [active]
+            assert request.call_count == 3
+            producer, store, emitter, raw, _ = retirement_producer()
+            initial_writes = list(store.writes)
+            producer._store_for = MagicMock(side_effect=AssertionError("retired store opened"))
+            with patch.object(producer, "settle_pending_intraday", return_value=2) as settle, \
+                 patch.object(producer, "_produce_current", return_value=3) as produce:
+                assert producer.tick(bindings, "2026-11-27T05:00:00Z") == {"active": 5}
+            settle.assert_called_once_with(active, "2026-11-27T05:00:00Z")
+            produce.assert_called_once_with(active, "active", "2026-11-27T05:00:00Z")
+            producer._store_for.assert_not_called()
+            assert store.writes == initial_writes
+            assert emitter.events == []
+
+
+def test_discovery_skips_historical_or_unknown_retirement_dates_without_detail_reads():
+    active = {"binding_id": "active", "status": "active", "deployment_mode": "paper"}
+    retired = {"binding_id": "retired", "status": "retired", "deployment_mode": "paper"}
+    # Include legacy summaries without a retirement date, malformed dates,
+    # exactly the exclusive 45-day boundary, and future dates. Historical
+    # volume does not increase the number of detail GETs.
+    excluded = [{**retired, "binding_id": f"historical-{i}", "retired_at": "2026-10-01T00:00:00Z"}
+                for i in range(100)] + [retired, {**retired, "retired_at": "not-a-time"},
+                {**retired, "retired_at": "2026-10-13T05:00:00Z"},
+                {**retired, "retired_at": "2026-11-28T00:00:00Z"}]
+    with patch("urllib.request.urlopen", side_effect=[
+        _runtime_response({"bindings": [active], "excluded": excluded}), _runtime_response(active),
+    ]) as request:
+        assert fetch_eligible_paper_bindings("http://runtime-manager", "token",
+            now_iso="2026-11-27T05:00:00Z", raise_on_error=True) == [active]
+    assert request.call_count == 2
+
+
+def test_acceptance_discovery_rejects_incomplete_retired_reads_instead_of_passing_partial_snapshot():
+    active = {"binding_id": "active", "status": "active", "deployment_mode": "paper"}
+    retired = {"binding_id": "old", "status": "retired", "deployment_mode": "paper"}
+    for summary, detail_responses in (
+        (retired, []),  # Legacy desired-state cannot yet support bounded retirement reads.
+        ({**retired, "retired_at": "invalid"}, []),
+        ({**retired, "retired_at": "2026-11-27T04:00:00Z"}, [OSError("detail failed")]),
+    ):
+        with patch("urllib.request.urlopen", side_effect=[
+            _runtime_response({"bindings": [active], "excluded": [summary]}),
+            _runtime_response(active), *detail_responses,
+        ]), unittest.TestCase().assertRaisesRegex(ValueError, "discovery incomplete"):
+            fetch_eligible_paper_bindings("http://runtime-manager", "token",
+                now_iso="2026-11-27T05:00:00Z", raise_on_error=True, require_retired_complete=True)
 
 
 def test_tick_keeps_active_production_unchanged_and_never_opens_replacement_store():
