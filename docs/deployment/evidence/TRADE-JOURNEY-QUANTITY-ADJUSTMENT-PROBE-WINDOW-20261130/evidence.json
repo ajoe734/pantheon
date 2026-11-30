@@ -1,0 +1,82 @@
+{
+  "task": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-PROBE-WINDOW-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "class": "RC6 trade journey readability; existing chain coordinator fb22ff9f; repair of merged #8055",
+  "recorded_at": "2026-11-30T08:39:08.123969+00:00",
+  "delivery": "Source ready for independent review. Merge, deployment and hosted release acceptance are pending.",
+  "problem": "The release probe paged the full inventory, exceeded 20 pages, and printed only ValueError. Recorded failed release verdicts: dev-acceptance-verdict-46267108451-1 and dev-acceptance-verdict-46279698137-1.",
+  "change": {
+    "selection": "Compute one UTC now minus 14 days cutoff; query the existing list route with from, status=completed then status=completed_with_variance, tenant_id=tenant-dev, environment=paper, include_probe=false and page_size=200. from filters updated_at, so old journeys updated in the window remain eligible.",
+    "pagination": "Each status independently keeps the 20-page fail-closed cap and repeated-token guard. Finish both statuses before returning; an empty first status cannot skip the second.",
+    "validation": "One detail GET per completed shortfall; require quantity_adjustment.reason_code on list and detail. Preserve exit 0 pass, 1 missing explanation or failure, 77 no shortfall or missing configuration.",
+    "diagnostics": "Print exception class and message; redact configured client ID, client secret and issued bearer token before stdout. HTTP/network errors continue to be normalized by request().",
+    "excluded": "No BFF route/server filter, trading runtime, projection, repair, frontend, writer, deployment gate or acceptance-stage implementation change.",
+    "probe_sha256": "42f2b2d9b4ec430370cda0b18b3c0f89d4564a2cf5347b794a0ba0a4cae127b2"
+  },
+  "supplied_hosted_observation": {
+    "source": "Task-scoped brief: coordinator measured read-only on hosted dev 2026-11-30 08:4xZ with viewer login; this worker did not repeat that measurement.",
+    "backend": "7a71cef60",
+    "nonprobe_total": 158057,
+    "updated_within_14_days": 27,
+    "completed_within_14_days": 4,
+    "completed_with_variance_within_14_days": 2,
+    "expected_list_pages": 2,
+    "expected_detail_gets": 1,
+    "shortfall": "tj_e6eb7d82: requested 46, adjusted 45, reason max_single_name_weight on list/detail after existing hosted repair"
+  },
+  "verification": {
+    "command": "timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/control-plane/bff/tests/test_trade_journey_quantity_adjustment.py services/trade_journey/test_quantity_adjustment_projection.py scripts/test_dev_acceptance_stage.py",
+    "result": "63 passed, 3 warnings in 8.74s; exit 0",
+    "warnings": "Existing jsonschema.RefResolver and Starlette httpx deprecations.",
+    "new_tests": [
+      "Fake fetch applies actual from/status query parameters before pagination over 5001 old journeys plus 27 recent rows (4 completed, 2 variance, 21 open); only two list GETs and one detail GET. Both explained (0) and unexplained (1) shortfalls tested.",
+      "The fake shortfall was created before the cutoff and updated exactly at the cutoff; updated_at determines eligibility.",
+      "Each status independently fails on page 20 with a remaining cursor; both may terminate successfully at page 20, reusing the same cursor strings across statuses.",
+      "ValueError diagnostics include list page bound exceeded or repeated page token and omit client ID, client secret and Authorization bearer value.",
+      "Missing configuration returns 77; existing empty/full-fill/probe/open tests still return 77; existing missing list/detail explanation tests still fail."
+    ],
+    "changed_existing_assertions": [
+      {
+        "path": "services/control-plane/bff/tests/test_trade_journey_quantity_adjustment.py",
+        "test": "test_release_probe_fails_when_page_bound_is_exceeded",
+        "acceptance_items": [
+          1,
+          5
+        ],
+        "change": "Parameterize overflow on both statuses; total calls 20 for first-status overflow or 21 for second-status overflow (one empty first-status page). Original 20-page fail-closed assertion retained per status."
+      },
+      {
+        "path": "scripts/test_dev_acceptance_stage.py",
+        "test": "test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+        "acceptance_items": [
+          4,
+          6
+        ],
+        "change": "Include probe:trade-journey-quantity-adjustment in the existing skipped/exit-77 assertion loop; expected inventory is unchanged."
+      }
+    ],
+    "test_helper_change": "probe_fetch respects status so fixtures are not duplicated across both list requests; request monkeypatch now restores globals between tests.",
+    "other_checks": [
+      "git diff --check passed"
+    ],
+    "environment_attempts": [
+      "System python3 lacks pytest (exit 1 before collection); reused /tmp/bff-meeting-action-venv first (63 passed in 8.01s), then confirmed final source and acceptance-stage assertion using the supervisor-provided dependency interpreter."
+    ]
+  },
+  "runtime_budget": {
+    "cadence": "Once per existing release acceptance invocation; no new recurring scheduler.",
+    "hosted_scale_today": "Two list GETs (4 + 2 rows, each below page_size 200), one detail GET for the only shortfall; viewer login is one existing POST.",
+    "hard_cap": "20 list pages per status, at most 40 list GETs / 8000 rows and one detail GET per matching shortfall (at most 8000). Existing per-request timeout 20s and release runner timeout are unchanged.",
+    "writers": "None. Probe emits stdout only and persists no output; no table/cache/file/temp directory added at runtime.",
+    "growth_per_day": "0 persisted bytes and 0 persisted objects.",
+    "cap_cleanup": "No persistent storage to cap or clean; transient process memory released at exit."
+  },
+  "hosted_handoff": {
+    "owner": "RC6 trade journey coordinator fb22ff9f via existing deployment lane",
+    "acceptance_item": 7,
+    "required": "After independent exact-head review and canonical supervisor merge/deploy, retain the release dev-acceptance-verdict whose probe:trade-journey-quantity-adjustment is passed or skipped, never failed. A local pass is not hosted proof.",
+    "status": "pending; no post-deploy release-stage evidence exists for this unmerged source"
+  },
+  "residual_findings": []
+}
