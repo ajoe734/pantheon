@@ -711,3 +711,57 @@ def test_retained_manifest_without_lineage_refs_still_reads_captures(tmp_path):
     manifest.pop("lineage_refs", None)
     path.write_text(json.dumps(manifest))
     assert _feed_venues(tmp_path) == {"TWSE"}
+
+
+def _strip_manifest(store, *fields):
+    path = store._manifest_path(DAY)
+    manifest = json.loads(path.read_text())
+    for field in fields:
+        manifest.pop(field, None)
+    path.write_text(json.dumps(manifest))
+
+
+def test_legacy_manifest_without_both_fields_is_upgraded_before_an_interrupted_same_run_write(tmp_path):
+    """Review R1: neither lineage_refs nor lineage_captures; a same-run TPEx write killed after lineage stays unattested."""
+    store = DailyBarsStore(tmp_path)
+    old = _real_record("1101", "TWSE", status="traded")
+    store.write_records([old], ingest_run_id="r", default_market="TW")
+    _strip_manifest(store, "lineage_refs", "lineage_captures")
+    path = store.lineage_dir / f"date={DAY}.json"
+    lineage = json.loads(path.read_text())
+    cap = lineage["runs"]["r"]["captures"][0]
+    cap.pop("row_source_prefix", None)
+    cap["row_source_id"] = old.source_id  # the legacy per-row capture form
+    path.write_text(json.dumps(lineage))
+    assert _feed_venues(tmp_path) == {"TWSE"}  # retained evidence still reads
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(tmp_path, fault=_kill_at("after_lineage")).write_records(
+            [_real_record("6488", "TPEx", status="traded")], ingest_run_id="r", default_market="TW")
+    assert store.lineage_venues(DAY) == {"TWSE"}
+    assert _feed_venues(tmp_path) == {"TWSE"}
+
+
+def _feed_captures(tmp_path):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    return feed._read_captures_from_daily_bars(tmp_path, [DAY], include_symbols=False)
+
+
+def test_uncommitted_row_status_does_not_upgrade_a_committed_unknown_capture(tmp_path):
+    """Review R2: status_known follows the committed rows, not an interrupted write's lineage."""
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE")], ingest_run_id="r", default_market="TW")
+    before = _feed_captures(tmp_path)
+    assert "non_traded" not in before[(DAY, "TWSE")]
+    with pytest.raises(KeyboardInterrupt):
+        DailyBarsStore(tmp_path, fault=_kill_at("after_lineage")).write_records(
+            [_real_record("1102", "TWSE", status="traded")], ingest_run_id="r", default_market="TW")
+    assert _feed_captures(tmp_path) == before
+
+
+def test_removing_the_only_row_with_a_status_makes_the_capture_status_unknown(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_real_record("1101", "TWSE"), _real_record("1102", "TWSE", status="traded")],
+                        ingest_run_id="r", default_market="TW")
+    assert "non_traded" in _feed_captures(tmp_path)[(DAY, "TWSE")]
+    store.remove_rows(DAY, lambda row: row["symbol"].startswith("1102"))
+    assert "non_traded" not in _feed_captures(tmp_path)[(DAY, "TWSE")]

@@ -290,26 +290,47 @@ def capture_row_matcher(cap: Mapping[str, Any]) -> Callable[[str], bool] | None:
     return lambda sid: sid in exact or bool(prefix and sid.startswith(prefix))
 
 
-def capture_key(run_id: str, cap: Mapping[str, Any]) -> str:
-    """Short stable key of one capture fact of one run (venue, collector, endpoint, bundle): the unit a manifest binds."""
-    facts = {k: cap.get(k) for k in ("venue", "collector_source_id", "upstream_endpoint", "bundle_sha12")}
-    return _sha({"run": str(run_id), **facts})[:12]
-
-
 def committed_source_ids(bars_dir: Path, manifest: Mapping[str, Any] | None) -> dict[str, set[str]]:
     """``lineage_ref`` -> row ``source_id`` set of one committed manifest generation (empty without a manifest)."""
+    return {ref: set(ids) for ref, ids in committed_row_facts(bars_dir, manifest).items()}
+
+
+def committed_row_facts(bars_dir: Path, manifest: Mapping[str, Any] | None) -> dict[str, dict[str, bool]]:
+    """``lineage_ref`` -> {row ``source_id`` -> a committed row of it carries a trading status} of one manifest generation."""
     _, pq = _require_pyarrow()
-    committed: dict[str, set[str]] = {}
+    committed: dict[str, dict[str, bool]] = {}
     if manifest is None:
         return committed
     for entry in manifest.get("files", ()):
         path = Path(bars_dir) / entry["path"]
         if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
             raise DailyBarsCorrupt(f"daily bars file {entry['path']} is missing or has a different size")
-        for batch in pq.ParquetFile(path).iter_batches(batch_size=SLICE_ROWS, columns=["lineage_ref", "source_id"]):
+        parquet = pq.ParquetFile(path)
+        columns = [c for c in ("lineage_ref", "source_id", "trading_status") if c in parquet.schema_arrow.names]  # v1 files: no status
+        for batch in parquet.iter_batches(batch_size=SLICE_ROWS, columns=columns):
             for r in batch.to_pylist():
-                committed.setdefault(str(r["lineage_ref"]), set()).add(str(r["source_id"] or ""))
+                ids = committed.setdefault(str(r["lineage_ref"]), {})
+                sid = str(r["source_id"] or "")
+                ids[sid] = ids.get(sid, False) or r.get("trading_status") in TRADING_STATUSES
     return committed
+
+
+def bound_captures(runs: Mapping[str, Mapping[str, Any]], facts: Mapping[str, Mapping[str, bool]]) -> dict[str, list[dict[str, Any]]]:
+    """The capture facts of ``runs`` (lineage ``runs``) that the committed rows ``facts`` back at source granularity,
+    with ``status_known`` recomputed from those rows (a capture knows a status only when a committed row it covers
+    carries one). This is what a manifest stores, so the capture/run binding swaps atomically with the rows."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for rid, run in runs.items():
+        ids = facts.get(rid)
+        for cap in run.get("captures") or ():
+            if not capture_backed(cap, set(ids) if ids else None):
+                continue
+            item = dict(cap)
+            matcher = capture_row_matcher(cap)
+            if matcher is not None:
+                item["status_known"] = any(known for sid, known in ids.items() if matcher(sid))
+            out.setdefault(rid, []).append(item)
+    return out
 
 
 def capture_backed(cap: Mapping[str, Any], run_ids: set[str] | None) -> bool:
@@ -772,6 +793,8 @@ class DailyBarsStore:
         if manifest and manifest.get("content_digest") == digest:
             self.counters["days_unchanged"] += 1
             return False
+        if manifest:
+            manifest = self._upgrade_manifest(trade_date, manifest)
         generation = int(manifest.get("generation", 0)) + 1 if manifest else 1
         ordered = sorted(merged.values(), key=lambda r: (r["market"], r["symbol"]))
         files, new_paths = self._write_parts(pa, pq, trade_date, generation, ordered)
@@ -787,7 +810,7 @@ class DailyBarsStore:
             "symbol_count": len({r["symbol"] for r in ordered}),
             "bytes": sum(f["bytes"] for f in files), "content_digest": digest,
             "lineage_refs": sorted({str(r["lineage_ref"]) for r in ordered}),  # the runs this generation's rows refer to
-            "lineage_captures": self._backed_capture_keys(trade_date, ordered),  # capture facts its rows back
+            "lineage_captures": self._bound_captures(trade_date, ordered),  # capture facts its rows back, by run
         }
         manifest_path = self._manifest_path(trade_date)
         tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
@@ -848,19 +871,50 @@ class DailyBarsStore:
                 held_run["captures"] = compact_captures(held_run["captures"], committed.get(rid, set()))
         _atomic_write_bytes(path, json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
-    def _backed_capture_keys(self, trade_date: str, rows: Iterable[Mapping[str, Any]]) -> list[str]:
-        """Capture facts (``capture_key``) the lineage holds that a row of ``rows`` (the generation about to be
-        committed) backs at source granularity. Stored in the manifest, so the capture/run binding swaps atomically
-        with the rows and an evidence-only reader needs no price file."""
+    def _bound_captures(self, trade_date: str, rows: Iterable[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+        """Capture facts the lineage holds that a row of ``rows`` (the generation about to be committed) backs at
+        source granularity, with ``status_known`` taken from those rows (see ``bound_captures``). Stored in the
+        manifest, so the capture/run/status binding swaps atomically with the rows and an evidence-only reader
+        needs no price file and cannot be moved by a lineage write that never committed."""
         try:
             doc = json.loads((self.lineage_dir / f"date={trade_date}.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
-            return []
-        committed: dict[str, set[str]] = {}
+            return {}
+        facts: dict[str, dict[str, bool]] = {}
         for r in rows:
-            committed.setdefault(str(r["lineage_ref"]), set()).add(str(r.get("source_id") or ""))
-        return sorted({capture_key(rid, cap) for rid, run in (doc.get("runs") or {}).items()
-                       for cap in run.get("captures") or () if capture_backed(cap, committed.get(rid))})
+            ids = facts.setdefault(str(r["lineage_ref"]), {})
+            sid = str(r.get("source_id") or "")
+            ids[sid] = ids.get(sid, False) or r.get("trading_status") in TRADING_STATUSES
+        return bound_captures(doc.get("runs") or {}, facts)
+
+    def _write_manifest(self, trade_date: str, manifest: Mapping[str, Any]) -> None:
+        manifest_path = self._manifest_path(trade_date)
+        tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
+        with open(tmp_manifest, "wb") as handle:
+            handle.write(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_manifest, manifest_path)
+        _fsync_dir(self.manifest_dir)
+
+    def _upgrade_manifest(self, trade_date: str, manifest: Mapping[str, Any]) -> Mapping[str, Any]:
+        """A retained manifest without ``lineage_captures`` is rewritten (same generation, same files and digest) with
+        the capture binding of its own committed rows BEFORE a write mutates the shared lineage, so an interrupted
+        first write after the upgrade cannot add a capture the committed generation never held. Caller holds the lock."""
+        if isinstance(manifest.get("lineage_captures"), dict):
+            return manifest
+        facts = committed_row_facts(self.bars_dir, manifest)
+        upgraded = {**manifest, "lineage_refs": sorted(facts),
+                    "lineage_captures": self._bound_captures_of(trade_date, facts)}
+        self._write_manifest(trade_date, upgraded)
+        return upgraded
+
+    def _bound_captures_of(self, trade_date: str, facts: Mapping[str, Mapping[str, bool]]) -> dict[str, list[dict[str, Any]]]:
+        try:
+            doc = json.loads((self.lineage_dir / f"date={trade_date}.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return {}
+        return bound_captures(doc.get("runs") or {}, facts)
 
     @staticmethod
     def _captures_of(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -893,6 +947,9 @@ class DailyBarsStore:
         manifest = self.read_manifest(trade_date)
         if manifest is None:
             return set()
+        bound = manifest.get("lineage_captures")
+        if isinstance(bound, dict):  # bound to the committed generation: lineage written by an interrupted write is not read
+            return {str(cap["venue"]) for caps in bound.values() for cap in caps if cap.get("venue")}
         try:
             doc = json.loads((self.lineage_dir / f"date={trade_date}.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -1062,6 +1119,7 @@ class DailyBarsStore:
                     result.update(removed=total, remaining=0, bytes_freed=bytes_before, deleted_day=True,
                                   lineage_bytes_freed=lineage_before)
                     return result
+                manifest = self._upgrade_manifest(trade_date, manifest)
                 generation = int(manifest.get("generation", 0)) + 1
                 ordered = sorted(kept.values(), key=lambda r: (r["market"], r["symbol"]))
                 files, new_paths = self._write_parts(*_require_pyarrow(), trade_date, generation, ordered, yield_gil=True)
@@ -1074,7 +1132,7 @@ class DailyBarsStore:
                     "row_count": len(ordered), "symbol_count": len({r["symbol"] for r in ordered}),
                     "bytes": sum(f["bytes"] for f in files), "content_digest": self.day_digest(ordered, yield_gil=True),
                     "lineage_refs": sorted({str(r["lineage_ref"]) for r in ordered}),
-                    "lineage_captures": self._backed_capture_keys(trade_date, ordered),
+                    "lineage_captures": self._bound_captures(trade_date, ordered),
                 }
                 manifest_path = self._manifest_path(trade_date)
                 tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")

@@ -87,10 +87,10 @@
     "candidate_pool_market_feed.py reader was edited though outside the listed scoped artifacts; required to read the new form"
   ],
   "review_fixes_c6a3ce845": {
-    "R1": "prefix form only when every committed row under collector:<id>: belongs to the capture fact; existing prefix entries are pinned to explicit ids before a new write adds rows (expand_prefix_captures)",
+    "R1": "manifest.lineage_captures is {run: [compact capture facts]} for the captures the generation's committed rows back at source granularity, with status_known recomputed from those rows; written with the rows in both writers and replaced atomically with the manifest. The attestation reader and lineage_venues read ONLY it, so lineage written by an interrupted write is never read. A retained manifest without the field (neither lineage_refs) is upgraded in place (same generation/files/digest) before any write mutates the shared lineage; it reads its retained lineage until then.",
     "R2": "manifest records lineage_refs (runs the generation's rows refer to); lineage is trimmed to the committed generation after the manifest swap in both writers (publish and remove_rows); the attestation reader ignores captures of runs absent from lineage_refs and still opens no price file",
     "R3": "runs and evidence of the still committed generation are kept until the manifest swap",
-    "manifest_growth": "lineage_refs: one short run id per ingest run, ~60 ids per hosted day, a few KB per day manifest, replaced with the generation (no extra file)",
+    "manifest_growth": "lineage_captures: compact capture entries per run (~2-4 per run, ~60 runs/day hosted worst case ~20 KB/day manifest), replaced with the generation; within the 0.4 MB/day bound",
     "validation": {
       "store_tests": "41 passed",
       "attestation+feed+completion": "superseded by review_fixes_reopen_2d02205a4 validation",
@@ -100,17 +100,17 @@
     }
   },
   "review_fixes_reopen_2d02205a4": {
-    "R1": "manifest records lineage_captures: short keys (run + venue/collector/endpoint/bundle) of capture facts a committed row backs at source granularity, computed from the generation's rows before the swap in both writers and replaced atomically with the manifest. The attestation reader admits a capture only when its key is in the manifest (older manifests fall back to lineage_refs, then to no exclusion) and still opens no price file.",
+    "R1": "manifest.lineage_captures is {run: [compact capture facts]} for the captures the generation's committed rows back at source granularity, with status_known recomputed from those rows; written with the rows in both writers and replaced atomically with the manifest. The attestation reader and lineage_venues read ONLY it, so lineage written by an interrupted write is never read. A retained manifest without the field (neither lineage_refs) is upgraded in place (same generation/files/digest) before any write mutates the shared lineage; it reads its retained lineage until then.",
     "R1_regressions": [
       "same-run second venue interrupted after_lineage",
       "same-run removal interrupted after_manifest_rename",
       "retained manifest without lineage_captures"
     ],
     "R2": "test_a_session_whose_run_files_hold_a_venue_capture_the_lineage_lacks_is_repaired now asserts the compact capture form (one entry; the production matcher capture_row_matcher selects exactly s-1101 and s-2330 among fixture rows s-1101/s-2330/s-6488/s-9999); added to the artifact contract",
-    "manifest_growth": "lineage_captures: one 12-char key per backed capture fact per run (~2-4 per run, ~60 runs/day hosted worst case ~10 KB/day manifest), replaced with the generation",
+    "manifest_growth": "lineage_captures: compact capture entries per run (~2-4 per run, ~60 runs/day hosted worst case ~20 KB/day manifest), replaced with the generation; within the 0.4 MB/day bound",
     "validation": {
       "store+attestation": "79 passed (170s bound, exit 0)",
-      "store+completion+attestation": "118 passed (exit 0, 83.5s, includes the repaired completion test)",
+      "store+completion+attestation+reviewer_scratch": "123 passed (exit 0, 83.6s, includes legacy both-fields-missing upgrade, status unknown/removal regressions)",
       "feed": "21 passed (exit 0)",
       "earlier_store+completion": "83 passed (before manifest binding; superseded)",
       "budget_lineage": "exit 0 (rerun twice, 100s bound)"
