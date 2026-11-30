@@ -45,7 +45,12 @@ names, including unknown services, are not guessed or bulk migrated.
 
 `resolution=retry_persona` returns the original ticket to `in_progress` and its
 original Persona after the operator verifies the failed reads. The previous
-input_request remains historical; no human evidence is invented. Alternatively,
+input_request remains in the immutable request event; the effective
+`input_request` is cleared to null, including the recovery event snapshot, so
+detail/list readers and the action card's current Persona next step cannot
+append its obsolete recipient or technical failure reason. Exact replay,
+including after the Persona submits its result, never restores that request.
+No human evidence is invented. Alternatively,
 `resolution=operator_input` requires a concrete `missing_requirement`, leaves the
 ticket waiting, and sets its effective recipient to `operator`. It preserves the
 original request in immutable prior history and records the operator's reason,
@@ -144,6 +149,9 @@ the ticket, create another action or run a synthetic hosted human reply.
 GET readback must show the same ticket/tenant/owner/assignment and unchanged
 prior events, revision 2 and one recovery event attributed to the actual operator.
 Retry mode has no human input, no review, and required_actor=the original Persona;
+its detail and meeting-linked list have `input_request=null`, its revision-1
+request event is unchanged, and it is absent from the Human Inbox. The current
+Persona next step must no longer append the former HTTP 400 request reason;
 the next ordinary daily cycle reads/submits it under the original criterion.
 Operator-input mode retains one inbox item for that ID/revision, the exact
 concrete requirement and `can_respond=true`; only an actual authorized human

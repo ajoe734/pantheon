@@ -4,11 +4,12 @@
   "owner": "Codex",
   "independent_reviewer": "Claude2",
   "review_decision": "Pending independent canonical exact-head review; this manifest is owner evidence, not an approval.",
-  "base_commit": "b59160d0ba5f9054adbcd12392ab447c6ac65aa5",
+  "base_commit": "0b7825993e41c74215a352dff52e2927975ecf93",
   "composition": [
     "#8079 source reader",
     "#8084 return feedback",
-    "#8092 retrieval query attribution"
+    "#8092 retrieval query attribution",
+    "#8090 pulse snapshot freshness (normal dev merge; no task-owned edits)"
   ],
   "behavior": [
     "Persona chooses tenant operator inbox from controller convention, ignoring model recipients",
@@ -16,7 +17,8 @@
     "Authenticated human operator retains named delegation authority; sentinel input requires real human operator",
     "Explicit bounded CAS recovery of same legacy waiting ticket, preserving original request event and review feedback",
     "Retry-persona or concrete operator-input resolution; neither fabricates evidence or review",
-    "Read-only probe joins original waiting recipient/revision to authenticated inbox and real provider evidence"
+    "Read-only probe joins original waiting recipient/revision to authenticated inbox and real provider evidence",
+    "Retry-persona clears current input_request on persistence, recovery snapshot, detail and list while preserving the original request event; no stale reason in current Persona next step"
   ],
   "original_ticket": {
     "ticket_id": "rt-action-16f4b51de06f6629684a6ab4402dbc5a",
@@ -71,7 +73,44 @@
     },
     "commands_and_output": "validation.txt",
     "guards": "git diff --check and repository commit trailer verification exit 0",
-    "test_cleanup": "Disposable task PostgreSQL stopped/removed after all terminal outputs; exit 0"
+    "test_cleanup": "Disposable task PostgreSQL stopped/removed after all terminal outputs; exit 0",
+    "retry_current_request_correction": {
+      "prior_head_rejected": "f4cf0edc29a9c03c6d10acbeafb9c88b9810b92b",
+      "baseline_regression": {
+        "failed": 2,
+        "passed": 2,
+        "exit_code": 1
+      },
+      "focused_recovery_capacity_and_bff": {
+        "passed": 6,
+        "exit_code": 0,
+        "skipped": 0
+      },
+      "coordinator_external_regression": {
+        "passed": 1,
+        "exit_code": 0,
+        "skipped": 0
+      },
+      "full_owner_consultation_bff_http_postgresql": {
+        "passed": 284,
+        "exit_code": 0,
+        "skipped": 0
+      },
+      "shared_read_only_probe": {
+        "passed": 122,
+        "exit_code": 0,
+        "skipped": 0
+      },
+      "checks": [
+        "Six concurrent exact recovery calls create one revision/event",
+        "Current persisted request and public Research/BFF detail/list input_request are null",
+        "Revision-1 request history unchanged; recovery attributed to actual operator",
+        "Exact replay before and after Persona submission never restores obsolete request",
+        "Human Inbox empty for recovered original; operator_input and genuine response path still pass"
+      ],
+      "scope": "Source/local proof only; public current fields drive Persona next step. Hosted action card recovery remains coordinator acceptance."
+    },
+    "initial_source_suite_head": "f4cf0edc29a9c03c6d10acbeafb9c88b9810b92b"
   },
   "runtime_budget": "runtime-budget.json",
   "writer_registration": "Existing research.research_tickets entry in docs/operations/storage-manifest.json",

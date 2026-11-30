@@ -21,10 +21,10 @@
   "measured_local_postgresql16": [
     {
       "resolution": "retry_persona",
-      "event_encoded_bytes": 12799,
-      "row_growth_encoded_bytes": 12788,
-      "row_postgres_text_bytes": 8734,
-      "row_encoded_bytes": 14734,
+      "event_encoded_bytes": 12646,
+      "row_growth_encoded_bytes": 12482,
+      "row_postgres_text_bytes": 8428,
+      "row_encoded_bytes": 14428,
       "history_entries": 3
     },
     {
