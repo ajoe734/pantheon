@@ -2083,6 +2083,24 @@ def test_controller_and_discovery_probe_report_only_actionable_dead_letters_and_
         )
     assert queue.dead_letter_count() == 60
 
+    # The hosted citation backlog already spent the old boolean on an earlier
+    # repair and demand ranking replaced its marker. This is not a new source.
+    from services.source_ingestion.tests.test_distillation_worker import CITATION_DEFECT_REASON, LIVE_ANYOF_REASON
+    citation_jobs = [queue.enqueue_source_record(
+        _normalized_source(f"legacy-citation-{i}", source_type="news", tenant_id="test"),
+        enqueued_at=base_ts + 260 + i,
+    ) for i in range(29)]
+    live_job = queue.enqueue_source_record(
+        _normalized_source("live-schema", source_type="news", tenant_id="test"), enqueued_at=base_ts + 290,
+    )
+    with sqlite3.connect(queue.path) as conn:
+        for job in citation_jobs:
+            conn.execute("""UPDATE distillation_outbox SET status='skipped',skip_reason=?,
+                         defect_reattempted=1,priority_reason='open_demand',processed_at=? WHERE job_id=?""",
+                         (CITATION_DEFECT_REASON, base_ts + 300, job.job_id))
+        conn.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                     (LIVE_ANYOF_REASON, live_job.job_id))
+
     ledger = ExtractionLedger(tmp_path / "l2_ledger.sqlite", daily_cap=400)
     extractor_state = {"fail": True, "order": []}
 
@@ -2176,7 +2194,11 @@ def test_controller_and_discovery_probe_report_only_actionable_dead_letters_and_
     assert extractor_state["order"][0] == "fresh-news-1"
     assert "timeout-newest" in extractor_state["order"]
     assert "budget-closed" in extractor_state["order"]
-    assert len(extractor_state["order"]) == 1 + 1 + 44 + 1  # fresh + 1 dl + 44 anyOf + 1 budget_breach
+    assert len(extractor_state["order"]) == 1 + 1 + 44 + 1 + 29
+    assert "live-schema" not in extractor_state["order"]
+    assert queue.get("live-schema").status == "skipped"
+    for job in citation_jobs:
+        assert queue.get(job.source_id).defect_reattempts.keys() == {"citation_verbatim_offsets_untrusted"}
     verdict2 = probe_verdict()
     assert verdict2["status"] == "passed"
     assert verdict2["reason"] == "no_unresolved_dead_letters"
