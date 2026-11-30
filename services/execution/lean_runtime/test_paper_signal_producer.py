@@ -5763,6 +5763,32 @@ def test_r2_shared_runtime_routes_original_identity_once_in_target_open_order():
         assert store.get_decision_record(did + "#intraday-enqueued")["released_to_binding_id"] == new["binding_id"]
 
 
+def test_r2_replacement_pending_next_open_preserves_healthy_binding():
+    producer, stores, old, new, pending = retirement_r2_case()
+    assert producer.tick([new, old], "2026-12-01T23:30:00Z") == {
+        old["binding_id"]: 1, new["binding_id"]: 0,
+    }
+    assert producer.degraded_bindings == {}
+    assert producer.tick([new, old], "2026-12-01T23:45:00Z") == {
+        old["binding_id"]: 0, new["binding_id"]: 0,
+    }
+    assert producer.degraded_bindings == {}
+    assert stores[new["binding_id"]].queue_depth() == 1
+    assert stores[new["binding_id"]].get_decision_record(
+        pending[1]["decision_id"] + "#intraday-settlement",
+    ) is None
+
+
+def test_r2_missing_open_without_later_target_is_ordinary_pending():
+    producer, stores, old, new, pending = retirement_r2_case(with_replacement_decision=False)
+    producer._daily_bar_reader = lambda *args: []
+    assert sum(producer.tick([new, old], "2026-12-01T23:30:00Z").values()) == 0
+    assert producer.degraded_bindings == {}
+    assert stores[old["binding_id"]].get_decision_record(
+        pending[0]["decision_id"] + "#intraday-settlement",
+    ) is None
+
+
 def test_r2_incompatible_or_absent_successor_and_post_cutover_keep_supersession():
     for field, value in (("runtime_id", "different"), ("capital_pool_id", "different"),
                          ("tenant_id", "other-tenant"), ("status", "paused"), ("binding_id", "absent")):
@@ -5787,8 +5813,10 @@ def test_r2_missing_open_waits_without_overtaking_then_expires_or_uses_timely_of
     original_reader = producer._daily_bar_reader
     producer._daily_bar_reader = lambda *args: [] if args[1] == "2026-12-01" else original_reader(*args)
     assert sum(producer.tick([new, old], "2026-12-01T23:30:00Z").values()) == 0
+    assert producer.degraded_bindings == {old["binding_id"]: "earlier_target_settlement_pending"}
     assert stores[new["binding_id"]].get_decision_record(pending[1]["decision_id"] + "#intraday-settlement") is None
     assert producer.tick([new, old], "2026-12-02T09:00:00Z")[new["binding_id"]] == 1
+    assert producer.degraded_bindings == {}
     outcome = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
     assert outcome["reason"] == "target_session_not_reconciled_by_expiry" and outcome["fill"] is None
     [expiry] = [e for e in producer._telemetry_for(new).events if e["metadata"].get("decision_status") == "expired_no_price"]

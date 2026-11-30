@@ -3276,7 +3276,8 @@ class PaperSignalProducer:
                         pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
                         if isinstance(pending, Mapping):
                             schedule.append((parse_ts(pending["plan"]["execution_target_bar_start"]), bid, did))
-                for _, bid, did in sorted(schedule):
+                schedule.sort()
+                for target_open, bid, did in schedule:
                     source = by_id[bid]
                     counts[bid] += self.settle_pending_intraday(
                         source, now_iso, replacement_binding=destination if bid != destination_id else None,
@@ -3285,7 +3286,10 @@ class PaperSignalProducer:
                     store = self._store_for(source)
                     if store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX) is None:
                         # Do not let a newer mark overtake an earlier missing official open.
-                        self._degraded_by_binding[bid] = "earlier_target_settlement_pending"
+                        # A future target, or a pending target with no later mark to hold,
+                        # is ordinary pending settlement and does not degrade health.
+                        if target_open <= now and schedule[-1][0] > target_open:
+                            self._degraded_by_binding[bid] = "earlier_target_settlement_pending"
                         break
             except Exception as exc:
                 # A failed old index/release holds this shared queue's later marks,
