@@ -1057,8 +1057,9 @@ def test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease(tmp_path, mon
     renew = state.renew
 
     def observe_renew(claim, *, lease_seconds):
+        called_at = time.time()
         renewed = renew(claim, lease_seconds=lease_seconds)
-        renewals.append((phase["name"], renewed.lease_epoch, renewed.lease_expires_at))
+        renewals.append((phase["name"], renewed.lease_epoch, renewed.lease_expires_at, called_at))
         return renewed
 
     monkeypatch.setattr(state, "renew", observe_renew)
@@ -1093,9 +1094,15 @@ def test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease(tmp_path, mon
                                    claim=claim, request={}, phase_hook=None)
     assert out["outcome"] == "completed"
     assert durations["obtain"] >= 35.0
-    assert len([r for r in renewals if r[0] == "ensure"]) >= 3
-    assert len([r for r in renewals if r[0] == "obtain"]) >= 34
-    assert all(epoch == claim.lease_epoch for _, epoch, _ in renewals)
+    assert any(name == "ensure" for name, _, _, _ in renewals)
+    assert any(name == "obtain" for name, _, _, _ in renewals)
+    # Follow the persisted expiry chain, starting with the original claim.
+    # Scheduler delays may reduce the count without ever lapsing the lease.
+    previous_expiry = claim.lease_expires_at
+    for _, _, expires_at, called_at in renewals:
+        assert called_at < previous_expiry
+        previous_expiry = expires_at
+    assert all(epoch == claim.lease_epoch for _, epoch, _, _ in renewals)
     row = state.get(tenant_id=TENANT, request_id=claim.request_id)
     assert row["status"] == "completed" and row["memo_id"] == "mem-slow"
     assert len(posts) == 1 and posts[0][1]["request_status"] == "published"
