@@ -7364,7 +7364,18 @@ def test_bounded_wait_rejects_ok_body_on_503(tmp_path: Path) -> None:
     assert proc.returncode == 75, proc.stderr
 
 
-@pytest.mark.parametrize("extra", [{"warm_error": "OSError: failed"}, {"reason": "controller_readback_warming"}])
+@pytest.mark.parametrize("body", ["not json", '{"status":"ok","live":false}', json.dumps(_readyz_payload(status="degraded", controller_stale=True, reason="controller_stale"))])
+def test_bounded_wait_rejects_invalid_or_unready_200_body(tmp_path: Path, body: str) -> None:
+    proc, _, _ = _run_bounded_wait(tmp_path, [(0, body)], http_code=200)
+    assert proc.returncode == 75, proc.stderr
+
+
+def test_bounded_wait_accepts_complete_healthy_200(tmp_path: Path) -> None:
+    proc, _, _ = _run_bounded_wait(tmp_path, [(0, json.dumps(_readyz_payload()))], http_code=200)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("extra", [{"warm_error": "OSError: failed"}, {"reason": "controller_readback_warming"}, {"status": "error"}, {"status": "unavailable"}])
 def test_bounded_verdict_rejects_stale_with_another_freshness_failure(extra: dict) -> None:
     payload = _readyz_payload(status="degraded", controller_stale=True, reason="controller_stale")
     payload["dependencies"]["source_freshness"].update(extra)

@@ -3263,20 +3263,21 @@ except ValueError:
     sys.exit(1)
 if not isinstance(payload, dict):
     sys.exit(1)
-if str(payload.get("status") or "").lower() == "ok":
-    print("ready")
-    sys.exit(0)
 deps = payload.get("dependencies")
 deps = deps if isinstance(deps, dict) else {}
 failing = sorted(
     name for name, dep in deps.items()
     if str((dep if isinstance(dep, dict) else {}).get("status") or "ok").lower() in {"degraded", "error", "unavailable", "failed"}
 )
+if str(payload.get("status") or "").lower() == "ok" and payload.get("live") is True and not failing:
+    print("ready")
+    sys.exit(0)
 freshness = deps.get("source_freshness") if isinstance(deps.get("source_freshness"), dict) else {}
 if (
     payload.get("live") is True
     and str(payload.get("status") or "").lower() == "degraded"
     and failing == ["source_freshness"]
+    and freshness.get("status") == "degraded"
     and freshness.get("controller_stale") is True
     and freshness.get("reason") == "controller_stale"
     and freshness.get("warm_error") is None
@@ -3303,12 +3304,12 @@ wait_for_bounded_source_ingest_readiness() {
     code=""; body=""; verdict=""
     if answer="$(curl -sS -w '\n%{http_code}' --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 2>/dev/null)"; then
       code="${answer##*$'\n'}"; body="${answer%$'\n'*}"
-      # The health contract maps ok to 200; only a complete 503 may use the stale-heartbeat exception.
-      if [[ "${code}" == "200" ]]; then
-        verdict="ready"
-      elif [[ "${code}" == "503" && -n "${body}" ]]; then
+      # Match the health contract in both directions; never accept an incomplete or non-JSON response.
+      if [[ ( "${code}" == "200" || "${code}" == "503" ) && -n "${body}" ]]; then
         verdict="$(printf '%s' "${body}" | source_ingest_bounded_ready_verdict)" || verdict=""
-        [[ "${verdict}" == "controller_stale" ]] || verdict=""
+        if [[ ! ( "${code}" == "200" && "${verdict}" == "ready" ) && ! ( "${code}" == "503" && "${verdict}" == "controller_stale" ) ]]; then
+          verdict=""
+        fi
       fi
     fi
     if [[ -n "${verdict}" ]]; then
