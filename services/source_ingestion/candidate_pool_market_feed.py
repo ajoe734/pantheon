@@ -251,18 +251,25 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
             # Index the row-to-capture join once. Scanning every capture for every
             # no-close row made a whole-window attestation quadratic per day.
             row_venues: dict[tuple[str, str], set[str]] = {}
+            prefix_venues: dict[str, list[tuple[str, str]]] = {}
             for run_id in sorted(runs):
                 for cap in runs[run_id].get("captures", ()):
                     if not valid(cap):
                         continue
-                    row_venues.setdefault((run_id, cap.get("row_source_id")), set()).add(cap["venue"])
+                    ids = [cap.get("row_source_id")] if "row_source_id" in cap or "row_source_ids" not in cap else []
+                    ids += list(cap.get("row_source_ids") or ())
+                    for sid in ids:
+                        row_venues.setdefault((run_id, sid), set()).add(cap["venue"])
+                    if cap.get("row_source_prefix"):  # the shared form: one entry covers every row of the collector
+                        prefix_venues.setdefault(run_id, []).append((str(cap["row_source_prefix"]), cap["venue"]))
                     held = captures.setdefault((session, cap["venue"]), {"ref": (
                         f"bundle://{cap['collector_source_id']}/{DAILY_BAR_DATASET}/{session}@{cap['upstream_endpoint']}"
                         f"#{str(cap.get('bundle_sha12') or '')[:12]}")})
                     if cap.get("status_known"):
                         held.setdefault("non_traded", set())
             for row in reader.read_not_traded(session):
-                venues = row_venues.get((row["lineage_ref"], row["source_id"]), set())
+                venues = set(row_venues.get((row["lineage_ref"], row["source_id"]), ()))
+                venues.update(v for p, v in prefix_venues.get(row["lineage_ref"], ()) if str(row["source_id"] or "").startswith(p))
                 if len(venues) == 1:  # a row that cannot be tied to one venue's capture is not counted
                     venue = next(iter(venues))
                     symbols = captures.setdefault((session, venue), {"ref": ""}).setdefault("non_traded", set())
