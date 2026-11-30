@@ -1,0 +1,214 @@
+{
+  "schema_version": "pantheon.task-review-evidence.v1",
+  "task_id": "TRADE-JOURNEY-RESOLVE-IDENTITY-BATCH-20261130",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "register_class": "RC3 / WP3.4; trade-journey coordinator fb22ff9f",
+  "base_commit": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+  "delivery": {
+    "source": "PR #8119 refreshed with current dev including Collector fixture determinism fix #8125. Fresh six-suite validation passed 291 tests. Fresh exact-head Claude review, required CI and supervisor integration remain outstanding; prior approval does not cover the refreshed head.",
+    "hosted": "pending coordinator deployment and read-only check; no hosted acceptance claim"
+  },
+  "implementation": {
+    "store": "ProjectionStore.resolve_identities deduplicates full tenant/environment/type/value keys, includes explicit None for misses, and uses an indexed VALUES join in chunks of at most 1000 keys. All chunks use one connection context. The existing resolve_identity API remains available to other callers.",
+    "projector": "Preflight reads bindings for valid, unreceipted lifecycle candidates before the existing ordered classification pass. Fill-id events and events without a decision or a no-op order need no bindings. A conservative superset includes signal/run keys even where decision classification may short-circuit. _bound_journey only reads the batch map; it cannot issue a per-key query. Invalid events retain the main pass's quarantine behavior.",
+    "same_batch_visibility": "Previously no identity link was written to SQL before final execute_batch_transaction. First-seen decisions established provisional decision/signal/run bindings in canonical_bindings. The same method and source order still replace preloaded None entries, so later retry events see exactly those provisional links, without early writes. The cache is discarded per batch.",
+    "capacity": "Only the main CLI throughput/catch-up store now uses reuse_connections=True, matching the steady worker, and closes before schema teardown. Fault and restart scenarios retain their separate stores and prior connection settings. The small-scale capacity test measures the same reuse setting."
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_lifecycle_projector.py -k 'retry or same_decision or commits_ignored'",
+      "exit_status": 0,
+      "result": "7 passed, 167 deselected"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_resolve_identity_batch.py",
+      "exit_status": 0,
+      "result": "19 passed; former per-key oracle matches all seven existing retry/no-op/conflict/quarantine fixtures, including all mutation rows (journeys, stages, identity links, receipts, quarantine), committed state and rejected transactions. Fixture envelope id_factory is deterministic so both paths process identical source content."
+    },
+    {
+      "command": "TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32852/postgres .venv-pantheon/bin/python3 -m pytest -q -s services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_projection_store.py services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector_capacity.py services/trade_journey/test_resolve_identity_batch.py",
+      "exit_status": 0,
+      "result": "290 passed, no skipped tests, 1 existing StarletteDeprecationWarning, 62.96 seconds. All terminal output collected before handoff. Isolated postgres:16-alpine on a dynamically allocated loopback port; no hosted connection."
+    },
+    {
+      "command": "git diff origin/dev...HEAD --check",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
+  "deterministic_budgets": {
+    "fake_connection_store_key_counts": [
+      0,
+      1,
+      999,
+      1000,
+      1001,
+      2001
+    ],
+    "fake_connection_projector_event_counts": [
+      1,
+      334,
+      500
+    ],
+    "assertions": "Exactly ceil(K/1000) identity queries, at most 1000 keys each, every distinct scoped key queried once including misses, duplicate source rows do not add queries, and one physical connection shared by batch receipt preflight, identity queries and transaction. Replayed durable receipts request no identity keys. Real PostgreSQL also verifies cross-tenant/environment/type separation, misses, duplicates and multi-chunk results against per-key resolution.",
+    "same_batch_test": "Two events in one transaction: first creates provisional binding, second has a new retry journey with the same identifiers. Both former and batched paths produce one applied receipt, one ignored receipt, and only the original journey.",
+    "capacity_2000_events_300_journeys": {
+      "source_batch_size": 500,
+      "identity_queries_per_batch": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "identity_keys_per_query": [
+        216,
+        216,
+        225,
+        252
+      ],
+      "physical_connections_including_bootstrap": 3,
+      "additional_physical_connections_per_projection_batch": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "checkpoints": [
+        500,
+        1000,
+        1500,
+        2000
+      ],
+      "reference_before_change": "Prior capacity evidence recorded 903 per-key resolve_identity calls and 915 _connect_db calls over four batches. New preflight loads a conservative 909-key superset in four queries; keys used by later branch decisions are already cached. Bootstrap opens three physical sessions due to migration/autocommit settings; all measured projection batches use the retained runtime session.",
+      "latency_seconds_observed_only": [
+        1.441,
+        1.483,
+        1.413,
+        1.604
+      ],
+      "wall_clock_assertions_added": false
+    }
+  },
+  "changed_assertions": [
+    "test_run_capacity_benchmark_projects_full_small_scale_corpus adds per-batch identity-query chunk bounds, zero extra physical connects, and identity_queries_per_500_event_batch == [1,1,1,1]; it prints key/query/connect counts. Existing checkpoint, event count, report, teardown and opt-in wall-clock/RSS assertions are unchanged.",
+    "No existing projector/store/idle-cost assertions were weakened or removed; _RecordingRelationalStore gains the batch lookup contract.",
+    "The canonical paper lifecycle integration recording store gains resolve_identities returning dict.fromkeys(keys). All integration test assertions and the production interface are unchanged."
+  ],
+  "runtime_budget": {
+    "new_writers_tables_jobs_emitters_persisted_state": 0,
+    "cadence": "Existing lifecycle batch cadence unchanged (default source poll 1 second); no new recurring work.",
+    "hosted_scale": "Brief baseline: 3-24 lifecycle events/day, approximately 1.08 million historical receipts. Default batch limit remains 500 source rows.",
+    "size_count_cap": "Process-local keys/bindings are capped at three keys per source event (1500 distinct keys at default batch size); SQL parameters are capped at 4000 per identity query. One reused store session, including the main capacity harness; no added steady sessions. Existing projection writes and table retention are unchanged.",
+    "growth_per_day": "Zero new persisted rows/bytes per day; no new persistent writer to register.",
+    "cleanup": "Batch maps are released after each project_records call. Capacity throughput session closes in finally before the existing capacity schema teardown; steady store lifecycle remains the existing worker close/discard behavior. Isolated test container is removed after validation."
+  },
+  "hosted_acceptance": {
+    "owner": "trade-journey coordinator fb22ff9f",
+    "status": "pending after deployment",
+    "procedure": "Read the current deployment manifest and verify the projector service serves this merged change. Observe new lifecycle source events and read the controller state using the existing read-only diagnostics. Require checkpoint_seq to reach the source high watermark, backlog_count=0, and no increase in unresolved quarantine rows attributable to new events. Record exact served SHA, checkpoint, watermark and before/after quarantine counts. No hosted write or deployment performed by this worker."
+  },
+  "residual_findings": [
+    {
+      "scope": "Outside trade-journey identity batching; collector fixture clock dependence",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/46449224737/job/141962376674",
+      "file": "deploy/collector/tests/test_spiders_and_pollers.py:1122",
+      "test": "test_taifex_vix_is_incremental_and_idempotent",
+      "finding": "At 2026-11-30 16:02 UTC, Taipei is already 2026-12-01. The fixture daily file is 202611, so TaifexVixSpider.collect correctly persists its completed-month ledger key on the first run and emits no items on the second. The test still assumes that November is the growing current month and requires one item. The source and test are unchanged by this PR.",
+      "reproduction_command": "PYTHONPATH=deploy/collector:. /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent",
+      "exit_status": 1,
+      "result": "1 failed, 85 deselected in 0.49s; ids2 is empty. Shard 9 CI: 70 test files passed, this one failed.",
+      "disposition": "Resolved by COLLECTOR-CI-FIXTURE-DETERMINISM-20261130, merged as PR #8125 at 9a6ad75a501e461fa244a91214dddc2b982bb805 and included by the base refresh. The previously failing test passes unchanged by this task (1 passed, 85 deselected). No Collector edits or CI bypass in this task."
+    },
+    {
+      "scope": "Outside product identity batching; worker pytest temporary-directory lifetime",
+      "finding": "The first refreshed validation terminated with 278 passed and 13 setup errors because the inherited worker TMPDIR pytest base directory disappeared during execution. FileNotFoundError named /tmp/pantheon-worker-temp/2230356-codex-20261130T174317Z-eca00e71/pytest-of-chloe_ong_dev_cctech_support_com/pytest-0. The deleting actor is unknown.",
+      "exit_status": 1,
+      "disposition": "Reran all six suites with TMPDIR=/tmp and a unique explicit --basetemp; all 291 tests passed. Reported to coordinator for development-tooling register classification; no repository harness or runtime edits in this scope."
+    }
+  ],
+  "handoff": "Current dev 9a6ad75a501e461fa244a91214dddc2b982bb805 is merged without rewriting prior PR commits, and the Collector CI fixture residual is resolved by #8125. All 291 focused tests pass with isolated PostgreSQL and a unique pytest base directory. Request fresh exact-head Claude review of PR #8119 and this evidence. Required CI must pass before the supervisor integrator merges. Do not reuse prior approval or mark done. Hosted external_wait remains with coordinator fb22ff9f. The worker temporary-directory lifetime finding is recorded above for the coordinator; no tooling changes were made.",
+  "ci_repair_20261130": {
+    "scope": "Only the admitted integration recording store interface and this task evidence; no production change beyond the previously submitted identity batching implementation.",
+    "base_refresh": "Merged origin/dev 2a4f0788613f0aecc45bc6ff1d2451cb7faf5fe6 before validation; no force push or rewritten prior PR commits.",
+    "verification": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+        "exit_status": 0,
+        "result": "1 passed in 2.25s against the committed-source candidate repair, without external injection or changed assertions."
+      },
+      {
+        "command": "TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32854/postgres timeout 180 .venv-pantheon/bin/python3 -m pytest -q -s services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_projection_store.py services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector_capacity.py services/trade_journey/test_resolve_identity_batch.py services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+        "exit_status": 0,
+        "result": "291 passed, no skips, 1 existing StarletteDeprecationWarning in 68.76s. Bounded foreground batch reached terminal exit and all output was collected. Isolated postgres:16-alpine on a dynamically allocated loopback port; no hosted connection. Capacity observed identity queries [1,1,1,1], keys [216,216,225,252], and 3 connections including bootstrap."
+      },
+      {
+        "command": "git diff origin/dev --check",
+        "exit_status": 0,
+        "result": "passed"
+      }
+    ],
+    "assertion_changes": "None in this repair. Added only resolve_identities returning dict.fromkeys(keys) to the separate canonical paper integration recording store.",
+    "runtime_budget": "No new recurring job, writer, persisted state or growth; the task's existing runtime budget is unchanged."
+  },
+  "ci_return_20261130": {
+    "tested_pr_head": "84864fa18e569dd04b31c61813bfe27a6f1fd127",
+    "source_failure": {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/46449224737/job/141962376100",
+      "summary": "Service suites (postgres): 1 failed, 608 passed, 33 skipped. Canonical paper lifecycle integration has a separate _RecordingRelationalStore without resolve_identities; the projector now requires that batch interface.",
+      "required_artifact": "services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+      "proposed_patch": "--- a/services/trade_journey/test_canonical_paper_lifecycle_integration.py\n+++ b/services/trade_journey/test_canonical_paper_lifecycle_integration.py\n@@ -27,6 +27,9 @@\n         self.receipts = {}\n         self.stage_events = {}\n         self.mutations = []\n+\n+    def resolve_identities(self, keys):\n+        return dict.fromkeys(keys)\n \n     def get_controller_state(self, *_args):\n         return self.controller\n",
+      "assertion_changes": "None. Add only the batch lookup method to this initially empty recording store; explicit None bindings preserve its previous absence of stored identity links.",
+      "candidate_validation": "An external /tmp pytest plugin installs exactly the proposed method on the collected recording store before running the unchanged integration test. This proves the candidate repair; it is not a claim that the committed source integration test passes."
+    },
+    "governance_hold": {
+      "status": "resolved by Human/Ops artifact-contract extension and reopen on 2026-11-30T16:12:13Z; retained below as historical diagnosis",
+      "required_actor": "Human/Ops",
+      "reason": "The required integration test file is absent from the canonical artifact contract. scripts/ai_status.py command_artifact_contract permits revisions only by Human/Ops while the task is todo or blocked. No contract, task JSON, runtime, collector source, or out-of-scope test has been edited by this worker.",
+      "next": "After blocking, add services/trade_journey/test_canonical_paper_lifecycle_integration.py through the governed artifact-contract command and reopen the existing task for Codex2. Apply the patch recorded here, refresh against current dev, rerun relevant suites, push and re-handoff PR #8119 to Claude for fresh exact-head review. The separate collector failure also needs its owning chain repaired before CI can be green."
+    },
+    "verification": [
+      {
+        "command": "PYTHONPATH=. /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+        "exit_status": 1,
+        "result": "1 failed in 1.88s; reproduced AttributeError: _RecordingRelationalStore has no resolve_identities. Expected diagnostic reproduction, not passed validation."
+      },
+      {
+        "command": "PYTHONPATH=. /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python /tmp/identity_batch_stub_candidate.py",
+        "exit_status": 0,
+        "result": "1 passed in 1.75s with only the proposed method injected by an external pytest collection hook. The original test file and all assertions remain unchanged."
+      },
+      {
+        "command": "PYTHONPATH=. /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q services/trade_journey/test_resolve_identity_batch.py services/trade_journey/test_lifecycle_projector.py",
+        "exit_status": 0,
+        "result": "193 passed, 1 existing StarletteDeprecationWarning in 18.65s. All foreground batches reached terminal status and output was collected."
+      }
+    ]
+  },
+  "collector_fix_revalidation_20261130": {
+    "base_commit": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "base_refresh_commit": "faf1c51d4",
+    "scope": "Merge current dev, then refresh only the existing task evidence. No new production changes or changed assertions in this dispatch.",
+    "verification": [
+      {
+        "command": "TMPDIR=/tmp TMP=/tmp TEMP=/tmp PYTHONPATH=. TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:32856/postgres timeout 180 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q -s --basetemp /tmp/codex2-identity-pytest-zo5vy5i7 services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_projection_store.py services/trade_journey/test_lifecycle_projector_idle_cost.py services/trade_journey/test_lifecycle_projector_capacity.py services/trade_journey/test_resolve_identity_batch.py services/trade_journey/test_canonical_paper_lifecycle_integration.py",
+        "exit_status": 0,
+        "result": "291 passed, 1 warning in 91.04s (0:01:31) All terminal output collected; isolated postgres:16-alpine container removed with exit 0. No hosted connection."
+      },
+      {
+        "command": "PYTHONPATH=deploy/collector:. timeout 90 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent",
+        "exit_status": 0,
+        "result": "1 passed, 85 deselected in 0.42s; previous shared shard-9 failure resolved."
+      },
+      {
+        "command": "git diff origin/dev...HEAD --check",
+        "exit_status": 0,
+        "result": "passed"
+      }
+    ],
+    "capacity_output": "capacity small-scale measurements: batch_latency_p95_s=2.184 batch_latency_s=[1.933, 2.184, 2.179, 2.137] steady_rss_bytes=124297216 peak_rss_bytes=124297216 identity_queries_per_500_event_batch=[1, 1, 1, 1] identity_keys_per_query=[216, 216, 225, 252] connect_calls_including_bootstrap=3",
+    "changed_assertions": "None in this refresh. The earlier changed_assertions list remains exhaustive.",
+    "required_ci": "Pending fresh GitHub required checks on the refreshed PR head; prior-head results are not reused.",
+    "hosted": "Original external_wait retained: coordinator fb22ff9f checks a deployed release containing the merged delivery, fresh natural lifecycle source events, checkpoint at high watermark, backlog zero and no new unresolved quarantine rows."
+  }
+}
