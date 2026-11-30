@@ -3183,14 +3183,19 @@ wait_for_source_ingest_restore_readiness() {
   deadline=$(( started + 420 ))
   while :; do
     now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
-    (( remaining > 0 )) || return 75
-    call_bound=5; (( remaining >= call_bound )) || call_bound="${remaining}"
-    if curl -fsS --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
-      info "source-ingest restore readiness after $(( $(source_ingest_restore_clock) - started ))s" >&2
-      return 0
+    if (( remaining > 0 )); then
+      call_bound=5; (( remaining >= call_bound )) || call_bound="${remaining}"
+      if curl -fsS --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
+        info "source-ingest restore readiness after $(( $(source_ingest_restore_clock) - started ))s" >&2
+        return 0
+      fi
+      now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
     fi
-    now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
-    (( remaining > 0 )) || return 75
+    if (( remaining <= 0 )); then
+      # One diagnostic read so a failed restore names the failing /readyz dependency in the run log.
+      info "source-ingest restore not ready after $(( now - started ))s: $(curl -sS --max-time 5 --connect-timeout 5 "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 2>/dev/null | source_ingest_readyz_failure_summary)" >&2
+      return 75
+    fi
     pause=5; (( remaining >= pause )) || pause="${remaining}"
     sleep "${pause}"
   done
@@ -3204,6 +3209,32 @@ wait_for_source_ingest_restore_readiness() {
 # controller_stale=true counts as ready. Every other 503 (controller readback warm-up or its error,
 # snapshot lookup, search posture) and every non-JSON answer still fails. The bounded scheduler's
 # own tick refreshes the heartbeat. Prints "ready" or "controller_stale" when ready.
+# One log line naming each failing /readyz dependency and why (reason, controller_stale, heartbeat age,
+# readback readiness, warm error type and first 160 characters); "no_answer" when nothing came back.
+source_ingest_readyz_failure_summary() {
+  python3 -c 'import json, sys
+raw = sys.stdin.read()
+try:
+    payload = json.loads(raw)
+except ValueError:
+    print("no_answer" if not raw.strip() else "non_json_answer")
+    sys.exit(0)
+if not isinstance(payload, dict):
+    print("non_json_answer")
+    sys.exit(0)
+parts = []
+deps = payload.get("dependencies") if isinstance(payload.get("dependencies"), dict) else {}
+for name, dep in sorted(deps.items()):
+    dep = dep if isinstance(dep, dict) else {}
+    status = str(dep.get("status") or "ok").lower()
+    if status not in {"degraded", "error", "unavailable", "failed"}:
+        continue
+    keys = ("reason", "controller_stale", "controller_heartbeat_age_seconds", "controller_readback_ready", "warm", "warm_error")
+    extra = ",".join(f"{k}={str(dep[k])[:160]}" for k in keys if k in dep)
+    parts.append(f"{name}:{status}" + (f"({extra})" if extra else ""))
+print("status=" + str(payload.get("status")) + " live=" + str(payload.get("live")) + " failing=" + (";".join(parts) or "none"))'
+}
+
 source_ingest_bounded_ready_verdict() {
   python3 -c 'import json, sys
 try:
@@ -3237,20 +3268,34 @@ sys.exit(1)'
 # Waits on a monotonic deadline (SOURCE_INGEST_BOUNDED_READY_SECONDS, default 600s: more than twice
 # the slowest cold start seen) for source-ingest inside a bounded window; status 75 when it ends.
 wait_for_bounded_source_ingest_readiness() {
-  local deadline now remaining call_bound pause body verdict started
+  local deadline now remaining call_bound pause answer code body="" verdict started
   started="$(source_ingest_restore_clock)"
   deadline=$(( started + ${SOURCE_INGEST_BOUNDED_READY_SECONDS:-600} ))
   while :; do
     now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
-    (( remaining > 0 )) || return 75
+    if (( remaining <= 0 )); then
+      info "source-ingest not ready for the bounded runtime after $(( now - started ))s: $(printf '%s' "${body}" | source_ingest_readyz_failure_summary)" >&2
+      return 75
+    fi
     call_bound=5; (( remaining >= call_bound )) || call_bound="${remaining}"
-    body="$(curl -sS --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 2>/dev/null || true)"
-    if [[ -n "${body}" ]] && verdict="$(printf '%s' "${body}" | source_ingest_bounded_ready_verdict)"; then
+    answer="$(curl -sS -w '\n%{http_code}' --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 2>/dev/null || true)"
+    code="${answer##*$'\n'}"; body="${answer%$'\n'*}"
+    verdict=""
+    # 200 is exactly status=ok; any other answer is judged by its body.
+    if [[ "${code}" == "200" ]]; then
+      verdict="ready"
+    elif [[ -n "${body}" ]]; then
+      verdict="$(printf '%s' "${body}" | source_ingest_bounded_ready_verdict)" || verdict=""
+    fi
+    if [[ -n "${verdict}" ]]; then
       info "source-ingest ready for the bounded runtime after $(( $(source_ingest_restore_clock) - started ))s (${verdict})" >&2
       return 0
     fi
     now="$(source_ingest_restore_clock)"; remaining=$((deadline - now))
-    (( remaining > 0 )) || return 75
+    if (( remaining <= 0 )); then
+      info "source-ingest not ready for the bounded runtime after $(( now - started ))s: $(printf '%s' "${body}" | source_ingest_readyz_failure_summary)" >&2
+      return 75
+    fi
     pause=5; (( remaining >= pause )) || pause="${remaining}"
     sleep "${pause}"
   done

@@ -4201,7 +4201,8 @@ def _run_manage_refresh_runtime_shell(
     curl_fn = _prune_shell_function("curl_with_retry")
     manage_fn = "\n".join(_prune_shell_function(n) for n in (
         "source_ingest_restore_clock", "wait_for_source_ingest_restore_readiness",
-        "source_ingest_bounded_ready_verdict", "wait_for_bounded_source_ingest_readiness",
+        "source_ingest_readyz_failure_summary", "source_ingest_bounded_ready_verdict",
+        "wait_for_bounded_source_ingest_readiness",
         "manage_source_ingest_refresh_runtime",
     ))
 
@@ -4236,7 +4237,7 @@ attempts_path = pathlib.Path({str(attempt_file)!r})
 n = int(attempts_path.read_text(encoding="utf-8")) + 1
 attempts_path.write_text(str(n), encoding="utf-8")
 with log.open("a", encoding="utf-8") as fh:
-    fh.write(" ".join(sys.argv[1:]) + "\\n")
+    fh.write(" ".join(a.replace("\\n", "\\\\n") for a in sys.argv[1:]) + "\\n")
 if n <= {fail_attempts}:
     sys.exit(56)
 print('{{"status": "ok", "live": true, "dependencies": {{}}}}')
@@ -4293,7 +4294,7 @@ def test_manage_source_ingest_refresh_runtime_waits_on_a_600s_deadline_on_bounde
     ok_proc, ok_curls, ok_sleeps = _run_manage_refresh_runtime_shell(warm_dir, action, fail_attempts=56)
     assert ok_proc.returncode == 0, ok_proc.stderr
     assert len(ok_curls) == 57
-    assert all(c == "-sS --max-time 5 --connect-timeout 5 http://127.0.0.1:18097/readyz" for c in ok_curls)
+    assert all(c == "-sS -w \\n%{http_code} --max-time 5 --connect-timeout 5 http://127.0.0.1:18097/readyz" for c in ok_curls)
     assert ok_sleeps == ["5"] * 56
 
     # Persistent failure ends at the deadline with status 75 and fails closed.
@@ -7227,7 +7228,8 @@ def test_manage_restore_uses_the_longer_deadline_and_preserves_timeout_status(tm
         run_dir.mkdir()
         proc, curls, sleeps = _run_manage_refresh_runtime_shell(run_dir, "restore", fail_attempts=failures)
         assert proc.returncode == expected, proc.stderr
-        assert len(curls) == (41 if failures == 40 else 84)
+        # A timed-out restore makes one extra diagnostic read after its deadline.
+        assert len(curls) == (41 if failures == 40 else 85)
         assert sleeps == ["5"] * (40 if failures == 40 else 84)
 
 def test_restore_ready_wait_uses_an_injected_monotonic_deadline(tmp_path: Path) -> None:
@@ -7235,7 +7237,11 @@ def test_restore_ready_wait_uses_an_injected_monotonic_deadline(tmp_path: Path) 
     for ready_at, expected in [(193, 0), (9999, 75)]:
         clock = tmp_path / f"clock-{ready_at}"
         clock.write_text("0")
-        script = "info() { :; }\n" + _prune_shell_function("wait_for_source_ingest_restore_readiness") + f"""
+        script = (
+            "info() { echo \"[info] $*\"; }\n"
+            + _prune_shell_function("source_ingest_readyz_failure_summary")
+            + _prune_shell_function("wait_for_source_ingest_restore_readiness")
+        ) + f"""
 source_ingest_restore_clock() {{ cat "{clock}"; }}
 sleep() {{ echo $(( $(cat "{clock}") + $1 )) > "{clock}"; }}
 curl() {{
@@ -7247,7 +7253,10 @@ wait_for_source_ingest_restore_readiness
 """
         proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
         assert proc.returncode == expected, proc.stderr
-        assert int(clock.read_text()) == (205 if expected == 0 else 420)
+        # 420s deadline, then one diagnostic read (5s) that names why it was not ready.
+        assert int(clock.read_text()) == (205 if expected == 0 else 425)
+        if expected == 75:
+            assert "source-ingest restore not ready after 420s: no_answer" in proc.stderr
 
 def _readyz_payload(**freshness: object) -> dict:
     """A source-ingest /readyz body as services/foundation/health.py builds it."""
@@ -7314,6 +7323,7 @@ def _run_bounded_wait(tmp_path: Path, answers: list[tuple[int, str]]) -> tuple[s
     table.write_text(json.dumps(answers))
     script = (
         "set -euo pipefail\ninfo() { echo \"[info] $*\"; }\n"
+        + _prune_shell_function("source_ingest_readyz_failure_summary")
         + _prune_shell_function("source_ingest_bounded_ready_verdict")
         + _prune_shell_function("wait_for_bounded_source_ingest_readiness")
         + f"""
@@ -7352,6 +7362,11 @@ def test_bounded_wait_fails_closed_at_its_deadline_on_any_other_503(tmp_path: Pa
     proc, clock, calls = _run_bounded_wait(tmp_path, [(0, ""), (200, json.dumps(warming))])
     assert proc.returncode == 75, proc.stderr
     assert clock == 600 and calls == 60
+    # The run log names the failing dependency and why.
+    assert (
+        "source-ingest not ready for the bounded runtime after 600s: status=degraded live=True "
+        "failing=source_freshness:degraded(reason=controller_readback_warming,controller_readback_ready=False)"
+    ) in proc.stderr, proc.stderr
     # The deadline is configurable and the old 180s budget is gone.
     env_script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     assert "${SOURCE_INGEST_BOUNDED_READY_SECONDS:-600}" in env_script
