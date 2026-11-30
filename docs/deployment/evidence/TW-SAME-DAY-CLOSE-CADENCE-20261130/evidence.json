@@ -8,20 +8,32 @@
     "sha256": "fcdf7ba9a96b590a5814794906ce3ba428f89ae6b8d94eb2500164fca1ec44d0",
     "hosted_controller_source_sha256": "ab9b5a9bef24a19a79195fc80ce56d9c6e3f40e64a18081d27d83895266a3c8e",
     "hosted_git_sha": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
-    "receipt_ids": {"twse": "ingest-e477e3183d8a", "tpex": "ingest-fcfce5c78154"},
+    "receipt_ids": {
+      "twse": "ingest-e477e3183d8a",
+      "tpex": "ingest-fcfce5c78154"
+    },
     "official_staleness_seconds": 177204,
     "official_cadence_seconds": 86400,
     "terminal_error": "tw-twse-tpex-official-market:freshness_outside_cadence",
     "note": "fixture (isolated exclusive-schedule response) and hosted read are recorded separately; hosted read is real readonly controller GET"
   },
   "diagnosed_conditional": "controller_worker._validate_terminal_readback: staleness_seconds > interval_seconds used the official connector's own prior-session staleness even when collector_cover_applies",
-  "fix": "when collector_cover_applies, staleness is now - cover.receipt_at (oldest verified per-venue completed receipt); negative age keeps official staleness (fail closed)",
-  "patched_controller_sha256": "4bbc2ccf2800e484839ac0d5c1b6b8b265211a5e6039682e69f6da03bc6f987b",
+  "fix": "when collector_cover_applies AND each venue's own completed receipt finished_at <= now, staleness is now - cover.receipt_at (oldest verified per-venue receipt); a future receipt on either venue (asymmetric) keeps the official connector's own staleness (fail closed)",
+  "patched_controller_sha256": "86e65b81d935fc1bf8fc3095393d06dcb2fa4cdbbdd23fbdcbdf6e3aa4c15ba0",
   "tests": {
     "new_in": "services/source_ingestion/tests/test_tw_close_reconcile.py",
-    "fail_on_origin_dev": "test_official_cadence_accepts_stale_official_row_with_both_fresh_verified_closes (freshness_outside_cadence)",
-    "pass_after_patch": "tests_tw_close_reconcile 21 passed; with test_controller_worker 242 passed, 1 skipped",
-    "negative_cases": ["one venue without receipt", "missing/foreign run receipt", "prior-session cover", "mismatched dates", "future receipt"]
+    "fail_on_origin_dev": "test_official_cadence_accepts_stale_official_row_with_both_fresh_verified_closes and test_official_cadence_accepts_when_both_receipts_are_past (freshness_outside_cadence); 2 failed on origin/dev controller, all pass patched",
+    "pass_after_patch": "tests_tw_close_reconcile 24 passed; with test_controller_worker 245 passed, 1 skipped",
+    "negative_cases": [
+      "one venue without receipt",
+      "missing/foreign run receipt",
+      "prior-session cover",
+      "mismatched dates",
+      "future receipt",
+      "asymmetric future receipt, TWSE future/TPEx past",
+      "asymmetric future receipt, TPEx future/TWSE past"
+    ],
+    "fixture_note": "positive tests use governed Nov-2026 calendar (session 2026-11-27) and assert _validate_terminal_readback returns successfully; next-morning (2026-11-30) prior-session cover rejected"
   },
   "runtime_budget": "no new job, writer or emitter; predicate only",
   "residual_findings": [],

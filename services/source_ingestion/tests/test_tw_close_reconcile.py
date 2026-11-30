@@ -302,10 +302,20 @@ def test_terminal_still_rejects_unhealthy_current_run_with_retained_close():
 OFFICIAL = "tw-twse-tpex-official-market"
 
 
+def _shift_dates(obj):
+    """Move the shared 2026-06 fixture into the governed 2026-11 calendar window (valid evidence)."""
+    text = json.dumps(obj)
+    for old, new in (("2026-06-11", "2026-11-27"), ("2026-06-10", "2026-11-26"), ("2026-06-09", "2026-11-25")):
+        text = text.replace(old, new)
+    return json.loads(text)
+
+
 def _official_stale_with_covers(**kwargs):
     from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
 
+    kwargs = {k: (v.replace("2026-06-11", "2026-11-27") if isinstance(v, str) else v) for k, v in kwargs.items()}
     actual, tcw = _terminal_collector_actual(**kwargs)
+    actual = _shift_dates(actual)
     item = json.loads(json.dumps(actual["connectors"][0]))
     item["connector_id"] = OFFICIAL
     item["connector"]["connector_id"] = OFFICIAL
@@ -313,16 +323,16 @@ def _official_stale_with_covers(**kwargs):
     item["schedule"]["connector_id"] = OFFICIAL
     item["schedule"]["interval_seconds"] = 86400
     item["freshness"].update(
-        {"status": "stale", "staleness_seconds": 177204, "last_success_at": "2026-06-09T07:40:00Z",
+        {"status": "stale", "staleness_seconds": 177204, "last_success_at": "2026-11-27T06:00:00Z",
          "latest_run": {"ingest_run_id": "run-official", "status": "completed"}}
     )
     item["source_health"]["source_id"] = OFFICIAL
     item["source_health"]["metadata"]["last_ingest_run_id"] = "run-official"
     rec = item["latest_source_record"]
     rec.update({"connector_id": OFFICIAL, "source_id": "tw-official:tw_price_daily:TWSE:2330:prior", "status": "normalized"})
-    rec["metadata"] = {"calendar_evidence": governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-06-10")}
+    rec["metadata"] = {"calendar_evidence": governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-11-26")}
     rec["provenance"] = {
-        "provider": "TWSE OpenAPI", "dataset": tcw.DATASET, "available_time": "2026-06-10T05:30:00Z",
+        "provider": "TWSE OpenAPI", "dataset": tcw.DATASET, "available_time": "2026-11-26T05:30:00Z",
         "api_endpoint": "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", "access_scope": "public",
         "license_scope": "official_reference", "schema_hash": "tw_price_daily.v1", "source_ingest_run_id": "run-official",
     }
@@ -338,7 +348,7 @@ def _run_official(actual, tcw):
         reconcile=reconcile, schedule=tcw._schedule(), actual=actual,
         expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
         expected_deployment=cs["deployment"], collector_connector_ids=(TWSE, TPEX),
-        now=datetime(2026, 6, 11, 8, 0, tzinfo=timezone.utc),
+        now=datetime(2026, 11, 27, 8, 0, tzinfo=timezone.utc),
     )
 
 
@@ -352,7 +362,7 @@ def _official_tokens(actual, tcw):
 
 def test_official_cadence_accepts_stale_official_row_with_both_fresh_verified_closes():
     actual, tcw = _official_stale_with_covers()
-    assert OFFICIAL + ":freshness_outside_cadence" not in _official_tokens(actual, tcw)
+    _run_official(actual, tcw)  # must return successfully (terminal acceptance)
 
 
 def test_official_cadence_still_rejects_without_cover_or_with_one_venue():
@@ -366,23 +376,36 @@ def test_official_cadence_still_rejects_without_cover_or_with_one_venue():
 def test_official_cadence_rejects_prior_session_cover():
     actual, tcw = _official_stale_with_covers()
     cs = actual["controller_state"]
-    actual["captured_at"] = "2026-06-13T08:00:00Z"
+    actual["captured_at"] = "2026-11-30T08:00:00Z"
     with pytest.raises(controller_worker.ControllerTickError, match="freshness_outside_cadence"):
         controller_worker._validate_terminal_readback(
             reconcile=tcw._collector_reconcile(TWSE, TPEX, OFFICIAL), schedule=tcw._schedule(), actual=actual,
             expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
             expected_deployment=cs["deployment"], collector_connector_ids=(TWSE, TPEX),
-            now=datetime(2026, 6, 13, 8, 0, tzinfo=timezone.utc))
+            now=datetime(2026, 11, 30, 8, 0, tzinfo=timezone.utc))
 
 
 def test_official_cadence_rejects_mismatched_dates():
     actual, tcw = _official_stale_with_covers()
-    bad = _collector_item(TPEX, "2026-06-10", DAILY_QUOTES_URL)
+    bad = _collector_item(TPEX, "2026-11-26", DAILY_QUOTES_URL)
     actual["connectors"][1]["latest_source_record"] = bad["latest_source_record"] | {
         "provenance": {**actual["connectors"][1]["latest_source_record"]["provenance"], **bad["latest_source_record"]["provenance"]}}
     assert OFFICIAL + ":freshness_outside_cadence" in _official_tokens(actual, tcw)
 
 
 def test_official_cadence_rejects_future_receipt_cover():
-    actual, tcw = _official_stale_with_covers(finished="2026-06-11T09:00:00Z")
+    actual, tcw = _official_stale_with_covers(finished="2026-11-27T09:00:00Z")
     assert OFFICIAL + ":freshness_outside_cadence" in _official_tokens(actual, tcw)
+
+
+@pytest.mark.parametrize("future_index", [0, 1])
+def test_official_cadence_rejects_asymmetric_future_receipt(future_index):
+    actual, tcw = _official_stale_with_covers()
+    actual["connectors"][future_index]["latest_source_record_receipt"]["finished_at"] = "2026-11-27T09:00:00Z"
+    assert OFFICIAL + ":freshness_outside_cadence" in _official_tokens(actual, tcw)
+
+
+def test_official_cadence_accepts_when_both_receipts_are_past():
+    actual, tcw = _official_stale_with_covers()
+    actual["connectors"][1]["latest_source_record_receipt"]["finished_at"] = "2026-11-27T07:30:00Z"
+    _run_official(actual, tcw)  # must return successfully (terminal acceptance)
