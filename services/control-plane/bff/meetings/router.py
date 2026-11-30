@@ -138,21 +138,29 @@ def _caller_context(
     return identity, scope.tenant_id, is_operator, caller_user_id
 
 
-def _annotate_meeting_names(meeting: Any, names: DisplayNameResolver) -> None:
+def _annotate_meeting_names(meeting: Any, names: DisplayNameResolver, *, is_operator: bool) -> None:
     """Add persona display names to a shaped meeting row or detail, in place."""
     if not isinstance(meeting, dict):
         return
-    names.annotate(
-        meeting,
-        persona_keys=("chair_persona_id", "persona_id", "sponsor_persona_id", "subject_persona_id"),
-        strategy_keys=("strategy_id",),
-    )
+    hidden_servants = {
+        p.get("persona_id") for p in meeting.get("participants") or []
+        if not is_operator and isinstance(p, dict) and p.get("servant") and not any(
+            p.get(key) for key in ("agora_user_id", "trader_id", "user_id")
+        ) and isinstance(p.get("persona_id"), str)
+    }
+    persona_keys = []
+    for key in ("chair_persona_id", "persona_id", "sponsor_persona_id", "subject_persona_id"):
+        value = meeting.get(key)
+        if isinstance(value, str) and value in hidden_servants:
+            meeting.pop(f"{key[:-3]}_display_name", None)
+            meeting.pop(f"{key[:-3]}_name_missing", None)
+        else:
+            persona_keys.append(key)
+    names.annotate(meeting, persona_keys=persona_keys, strategy_keys=("strategy_id",))
     for participant in meeting.get("participants") or []:
         # The roster can retain a servant slot while its trader identity is
         # withheld. Do not turn that slot into a directory identity lookup.
-        if isinstance(participant, dict) and participant.get("servant") and not any(
-            participant.get(key) for key in ("agora_user_id", "trader_id", "user_id")
-        ):
+        if isinstance(participant, dict) and isinstance(participant.get("persona_id"), str) and participant["persona_id"] in hidden_servants:
             continue
         names.annotate(participant, persona_keys=("persona_id",), strategy_keys=())
     for rnd in meeting.get("rounds") or []:
@@ -161,7 +169,7 @@ def _annotate_meeting_names(meeting: Any, names: DisplayNameResolver) -> None:
                 names.annotate(pos, persona_keys=("persona_id",), strategy_keys=())
 
 
-def _annotate_meeting_envelope(payload: Any) -> Any:
+def _annotate_meeting_envelope(payload: Any, *, is_operator: bool = True) -> Any:
     if not isinstance(payload, dict):
         return payload
     # Detail status is the meeting lifecycle (closed/open/published), whereas
@@ -174,11 +182,11 @@ def _annotate_meeting_envelope(payload: Any) -> Any:
     data = payload.get("data") if isinstance(payload.get("data"), dict) else None
     if isinstance(payload.get("items"), list):  # list envelope; data.items shares the same row objects
         for row in payload["items"]:
-            _annotate_meeting_names(row, names)
+            _annotate_meeting_names(row, names, is_operator=is_operator)
         return payload
-    _annotate_meeting_names(payload, names)
+    _annotate_meeting_names(payload, names, is_operator=is_operator)
     if data is not None:
-        _annotate_meeting_names(data, names)
+        _annotate_meeting_names(data, names, is_operator=is_operator)
     return payload
 
 
@@ -296,7 +304,7 @@ def create_meetings_router(
             except (MeetingsOwnerUnavailableError, MeetingsOwnerNotFoundError) as exc:
                 surface = {"status": "unavailable", "source": "consultation", "snapshot_at": snap,
                            "reason": getattr(exc, "reason", "consultation_owner_unavailable")}
-        return _annotate_meeting_envelope(_merge_gate_panels(shaped, panels, surface))
+        return _annotate_meeting_envelope(_merge_gate_panels(shaped, panels, surface), is_operator=is_operator)
 
     def _read_gate_panels(
         client: MeetingsOwnerClient,
@@ -387,7 +395,7 @@ def create_meetings_router(
         except MeetingsOwnerNotFoundError as exc:
             # Not a deliberative meeting: a persona gate panel is served here too.
             try:
-                return _annotate_meeting_envelope(_gate_panel_detail(owner_client, meeting_id, tenant_id, snap))
+                return _annotate_meeting_envelope(_gate_panel_detail(owner_client, meeting_id, tenant_id, snap), is_operator=is_operator)
             except MeetingsOwnerNotFoundError:
                 pass
             except MeetingsOwnerUnavailableError as panel_exc:
@@ -412,7 +420,7 @@ def create_meetings_router(
             caller_user_id=caller_user_id,
             snapshot_at=snap,
             tenant_id=tenant_id,
-        ))
+        ), is_operator=is_operator)
 
     def _gate_panel_detail(
         client: MeetingsOwnerClient, panel_id: str, tenant_id: str, snap: str
@@ -599,7 +607,7 @@ def create_meetings_router(
                 is_operator=is_operator,
                 caller_user_id=caller_user_id,
                 snapshot_at=snap,
-            )
+            ), is_operator=is_operator,
         )
         replayed = bool(reviewed_raw.get("replayed"))
         envelope["replayed"] = replayed

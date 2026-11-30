@@ -6,6 +6,7 @@ consultation owner doubled at its HTTP edge (`urllib.request.urlopen`).
 from __future__ import annotations
 
 import io
+import copy
 import json
 import time
 from typing import Any, Dict, List, Tuple
@@ -26,6 +27,8 @@ from services.control_plane.bff.core.app_factory import (
     compose_bff_app,
     get_canonical_bff_route_set,
 )
+from services.control_plane.bff.core import display_names
+from services.control_plane.bff.core.owner_reads import OwnerReadContextMiddleware, selected_tenant
 from services.control_plane.bff.meetings.router import create_meetings_router
 from services.control_plane.bff.models import utc_now
 from services.control_plane.bff.personas.routes.common import _management_read_timeout_seconds
@@ -1117,3 +1120,161 @@ def test_historical_chair_reason_passes_through_bff_with_review_cause(meetings_s
         assert body['synthesis_unreadable_reason'] == 'model_output_missing'
         assert not body['synthesis']['proposals'] and not body['actions']
     assert all(call[0] == 'GET' for call in calls)
+
+
+W48_PERSONA = "persona-6507750312870d03a241"
+W48_NAME = "澄川｜2317 台股 Paper 學習 R2"
+
+
+@pytest.fixture
+def meeting_directory(meetings_stack, monkeypatch):
+    client, _, _ = meetings_stack
+    # Production composition mounts this middleware; the focused router fixture
+    # uses the same tenant/request cache without loading unrelated app services.
+    client.app.add_middleware(OwnerReadContextMiddleware)
+
+    class Directory:
+        calls = 0
+        mode = "named"
+
+        def list_personas(self):
+            self.calls += 1
+            assert selected_tenant.get() == "tenant-a"
+            if self.mode == "unavailable":
+                raise RuntimeError("directory unavailable")
+            if self.mode == "missing":
+                return []
+            return [
+                {"persona_id": W48_PERSONA, "display_name": W48_NAME},
+                {"persona_id": "persona-alpha", "display_name": W48_NAME},
+                {"persona_id": "servant-alice", "display_name": "PRIVATE_SERVANT_NAME"},
+            ]
+
+    directory = Directory()
+    monkeypatch.setattr(display_names, "_source", directory)
+    return directory
+
+
+@pytest.mark.parametrize("path", ["/bff/management/meetings", "/bff/meetings"])
+@pytest.mark.parametrize("status", ["open", "closed"])
+@pytest.mark.parametrize("role", ["operator", "viewer", "trader"])
+def test_normal_detail_names_preserve_lifecycle_and_anonymous_actors(
+    meetings_stack, meeting_directory, path, status, role,
+):
+    client, calls, state = meetings_stack
+    meeting_id = "mtg-9857b34f04dac356"
+    raw = json.loads(json.dumps(_sample_meeting_detail()).replace("persona-alpha", W48_PERSONA))
+    raw.update(meeting_id=meeting_id, status=status)
+    action = {"action_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+              "owner": W48_PERSONA, "owner_kind": "persona", "required_actor": W48_PERSONA,
+              "action_state": "open", "revision": 4,
+              "metadata": {"persona_id": W48_PERSONA, "persona_display_name": "STALE_ACTION_NAME"},
+              "live_owner_status": {"action_state": "submitted", "required_actor": W48_PERSONA,
+                                    "required_actor_display_name": "STALE_NEXT_NAME"}}
+    raw["synthesis"]["actions"] = [copy.deepcopy(action)]
+    raw["prior_actions"] = [copy.deepcopy(action)]
+    raw["participant_action_capabilities"] = [{"persona_id": W48_PERSONA,
+        "persona_display_name": "STALE_CAPABILITY_NAME", "can_receive_persona_action": True,
+        "allowed_deliverables": ["research"]}]
+    position = raw["rounds"][0]["positions"][0]
+    position.update(persona_display_name="STALE_POSITION_NAME",
+                    metadata={"persona_id": W48_PERSONA, "display_name": "STALE_NESTED_NAME",
+                              "trader_id": "trader-alice"})
+    servant = raw["participants"][-1]
+    servant.update(persona_display_name="PRIVATE_SERVANT_NAME",
+                   metadata={"display_name": "PRIVATE_SERVANT_NESTED_NAME", "agora_user_id": "trader-alice"})
+    raw["subject_ref"].update(display_name="PRIVATE_TRADER_NAME",
+                              metadata={"trader_id": "trader-alice", "name": "PRIVATE_TRADER_NESTED_NAME"})
+    original = copy.deepcopy(raw)
+    state["details"][meeting_id] = raw
+    caller = {"operator": "op-alice", "viewer": "trader-bob", "trader": "trader-alice"}[role]
+    response = client.get(f"{path}/{meeting_id}", headers={**make_headers(caller, roles=[role]),
+                                                              "X-Tenant-Id": "tenant-a"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["meta"]["status"] == "ok"
+    for row in (body, body["data"]):
+        assert row["status"] == status
+        assert row["chair_persona_display_name"] == W48_NAME
+        assert row["participants"][0]["persona_display_name"] == W48_NAME
+        assert row["actions"][0]["action_state"] == "open"
+        assert row["actions"][0]["revision"] == 4
+        assert row["actions"][0]["live_owner_status"]["action_state"] == "submitted"
+        assert row["synthesis"]["tally"] == raw["synthesis"]["tally"]
+        assert row["rounds"][0]["positions"][0]["stance"] == position["stance"]
+        assert row["participant_capabilities"][0]["can_receive_persona_action"] is True
+        if role == "operator":
+            assert row["anonymised_labels_revealed"] is True
+            assert row["label_reveal"][position["label"]] == W48_PERSONA
+            assert row["actions"][0]["owner"] == row["actions"][0]["required_actor"] == W48_PERSONA
+            assert row["participant_capabilities"][0]["persona_id"] == W48_PERSONA
+            # Source names/history are additive, never rewritten in place.
+            assert row["rounds"][0]["positions"][0]["persona_display_name"] == "STALE_POSITION_NAME"
+        else:
+            assert row["anonymised_labels_revealed"] is False and row["label_reveal"] is None
+            for subtree in (row["rounds"], row["actions"], row["prior_actions"],
+                            row["participant_capabilities"], row["synthesis"]["actions"]):
+                serialized = json.dumps(subtree)
+                assert W48_PERSONA not in serialized and "STALE_" not in serialized
+            if role == "viewer":
+                assert "PRIVATE_" not in response.text and "trader-alice" not in response.text
+                assert "persona_display_name" not in row["participants"][-1]
+            else:
+                assert row["participants"][-1]["persona_display_name"] == "PRIVATE_SERVANT_NAME"
+    assert meeting_directory.calls == 1
+    assert raw == original
+    assert all(call[0] == "GET" for call in calls)
+
+
+@pytest.mark.parametrize("mode", ["missing", "unavailable"])
+@pytest.mark.parametrize("path", ["/bff/management/meetings", "/bff/meetings"])
+def test_normal_detail_directory_failure_keeps_historical_fallback_and_work_state(
+    meetings_stack, meeting_directory, mode, path,
+):
+    client, _, state = meetings_stack
+    meeting_directory.mode = mode
+    response = client.get(f"{path}/mtg-001", headers={**make_headers(), "X-Tenant-Id": "tenant-a"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == state["details"]["mtg-001"]["status"]
+    assert body["meta"]["status"] == "ok"
+    assert body["chair_persona_display_name"] == "persona-alpha"
+    assert body["chair_persona_name_missing"] is True
+    assert body["participants"][0]["persona_name_missing"] is True
+    assert meeting_directory.calls == 1
+
+
+def test_gate_panel_detail_and_list_share_names_once_per_request(meetings_stack, meeting_directory):
+    client, _, state = meetings_stack
+    panel = _gate_panel(1, created_at="2026-11-15T08:00:00Z", completed_at="2026-11-15T08:04:00Z", version=3)
+    state["panels"] = [panel]
+    state["panel_transcripts"] = {panel["request_id"]: _gate_transcript(panel["request_id"])}
+    for path in ("/bff/management/meetings", "/bff/meetings"):
+        before = meeting_directory.calls
+        listing = client.get(path, headers={**make_headers(), "X-Tenant-Id": "tenant-a"}).json()
+        item = next(row for row in listing["items"] if row["meeting_id"] == panel["request_id"])
+        assert item["subject_persona_display_name"] == W48_NAME
+        assert item["participants"][0]["persona_display_name"] == W48_NAME
+        assert meeting_directory.calls == before + 1
+        detail = client.get(f"{path}/{panel['request_id']}", headers={**make_headers(), "X-Tenant-Id": "tenant-a"}).json()
+        assert detail["status"] == detail["data"]["status"] == "published"
+        assert detail["meta"]["status"] == "ok"
+        assert detail["data"]["subject_persona_display_name"] == W48_NAME
+        assert detail["data"]["participants"][0]["persona_display_name"] == W48_NAME
+        assert meeting_directory.calls == before + 2
+
+
+def test_private_servant_chair_is_not_named_for_unrelated_viewer(meetings_stack, meeting_directory):
+    client, _, state = meetings_stack
+    state["details"]["mtg-001"]["chair_persona_id"] = "servant-alice"
+    state["meetings"] = [_sample_meeting_summary(chair="servant-alice")]
+    state["meetings"][0]["chair_persona_display_name"] = "PRIVATE_STALE_CHAIR_NAME"
+    headers = {**make_headers("trader-bob", roles=["viewer"]), "X-Tenant-Id": "tenant-a"}
+    response = client.get("/bff/meetings/mtg-001", headers=headers)
+    assert response.status_code == 200, response.text
+    assert "PRIVATE_SERVANT_NAME" not in response.text
+    assert "chair_persona_display_name" not in response.json()
+    response = client.get("/bff/meetings", headers=headers)
+    assert response.status_code == 200, response.text
+    assert "PRIVATE_" not in response.text
+    assert "chair_persona_display_name" not in response.json()["items"][0]

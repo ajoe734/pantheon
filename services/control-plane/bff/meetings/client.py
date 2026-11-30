@@ -270,9 +270,12 @@ _ANONYMOUS_ACTOR_KEYS = frozenset({
     "required_actor_name", "next_actor_name", "actor_name", "label_reveal",
     "name", "display_name",
 })
+_ANONYMOUS_PERSONA_KEYS = frozenset({
+    "persona_id", "revealed_persona_id", "persona_display_name", "persona_name_missing", "label_reveal",
+})
 
 
-def _anonymous_actor_data(value: Any) -> Any:
+def _anonymous_actor_data(value: Any, *, human_work: bool = False, withhold_trader: bool = False) -> Any:
     """Remove identity side channels from anonymous discussion/action subtrees.
 
     Keep role/style labels and all work state. Apply recursively because owner
@@ -280,13 +283,17 @@ def _anonymous_actor_data(value: Any) -> Any:
     Human work retains its ordinary actor contract.
     """
     if isinstance(value, Mapping):
-        human = str(value.get("owner_kind") or value.get("assignee_kind") or value.get("kind") or "").lower() == "human"
-        keys = {"persona_id", "revealed_persona_id", "persona_display_name", "persona_name_missing", "label_reveal"} if human else _ANONYMOUS_ACTOR_KEYS
+        actor_kind = str(value.get("owner_kind") or value.get("assignee_kind") or value.get("kind") or "").lower()
+        human = human_work or actor_kind == "human"
+        keys = _ANONYMOUS_PERSONA_KEYS if human else _ANONYMOUS_ACTOR_KEYS
+        if withhold_trader:
+            keys = keys | _TRADER_IDENTITY_KEYS
         if value.get("persona_id") or str(value.get("kind") or value.get("actor_type") or "").lower() == "persona":
             keys = keys | {"id", "name", "display_name"}
-        return {k: _anonymous_actor_data(v) for k, v in value.items() if k not in keys}
+        return {k: _anonymous_actor_data(v, human_work=human, withhold_trader=withhold_trader)
+                for k, v in value.items() if k not in keys}
     if isinstance(value, list):
-        return [_anonymous_actor_data(v) for v in value]
+        return [_anonymous_actor_data(v, human_work=human_work, withhold_trader=withhold_trader) for v in value]
     return value
 
 
@@ -323,7 +330,7 @@ def _shape_participant(
             # Preserve the existing roster id/role, but withhold private names,
             # including stale names supplied by the owner under metadata.
             roster_id = shaped.get("persona_id")
-            shaped = _anonymous_actor_data(shaped)
+            shaped = _anonymous_actor_data(shaped, withhold_trader=True)
             if roster_id is not None:
                 shaped["persona_id"] = roster_id
     return shaped
@@ -1021,12 +1028,9 @@ def shape_meeting_detail(
                 if persona_id:
                     p_copy["revealed_persona_id"] = persona_id
             else:
-                p_copy = _anonymous_actor_data(p_copy)
                 pos_trader = _extract_trader_id(p_copy, default_trader_id=meeting_trader_id)
-                if not _can_view_trader(pos_trader, is_operator=is_operator, caller_user_id=caller_user_id):
-                    for k in list(p_copy.keys()):
-                        if k in _TRADER_IDENTITY_KEYS:
-                            p_copy.pop(k, None)
+                p_copy = _anonymous_actor_data(p_copy, withhold_trader=not _can_view_trader(
+                    pos_trader, is_operator=is_operator, caller_user_id=caller_user_id))
             positions.append(p_copy)
         r_copy = _strip_private_fields({k: v for k, v in r.items() if k != "positions"}) or {}
         r_copy["round"] = round_no
