@@ -2724,7 +2724,7 @@ class PaperSignalProducer:
     def supersede_retired_pending(self, binding: Mapping[str, Any], now_iso: str) -> int:
         """Visit only this retired binding's index; never consult a price or queue."""
         now = parse_ts(now_iso, field="now")
-        if not _recently_retired_paper_binding(binding, now):
+        if _is_trader_servant_paper_book_binding(binding) or not _recently_retired_paper_binding(binding, now):
             return 0
         store = self._store_for(binding)
         today = now.astimezone(TAIPEI_TZ).date()
@@ -2767,6 +2767,8 @@ class PaperSignalProducer:
         if _is_trader_servant_paper_book_binding(binding):
             self._degraded_by_binding.pop(binding_id, None)
             return 0
+        if b_dict.get("status") == "retired":
+            return self.supersede_retired_pending(b_dict, now_iso)
         store = self._store_for(binding)
         getter = getattr(store, "get_decision_record", None)
         if not callable(getter) or not callable(getattr(store, "put_decision_record", None)):

@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+# acceptance-owner: PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130
+"""Read-only runtime-manager, Redis GET and exact accepted-event readback.
+
+Run in the deployed paper producer environment with SIGNAL_STORE_URL,
+PANTHEON_RUNTIME_MANAGER_URL (+ its existing auth), PANTHEON_TELEMETRY_URL,
+and ACCEPTANCE_TELEMETRY_READ_TOKEN (existing tenant-scoped read authority).
+No token mint, producer tick, Redis write, queue read or enqueue is performed.
+Defaults to publication retirements from 2026-12-01. Exit 77 waits for a
+retirement, pending sample or replacement settlement; 0 passes; 1 fails.
+At most 45 day indexes and 2000 indexed decisions per binding; excess fails.
+"""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from services.execution.lean_runtime.intraday_settlement import PENDING_DISCOVERY_DAYS, index_slot_id, parse_ts
+from services.execution.lean_runtime.instrument_candidates import TAIPEI_TZ
+from services.execution.lean_runtime.paper_signal_producer import fetch_eligible_paper_bindings
+from services.execution.lean_runtime.pending_signal_store import RedisPendingSignalStore, binding_queue_key
+
+
+def indexed(store, binding_id, now):
+    count = 0
+    today = now.astimezone(TAIPEI_TZ).date()
+    for back in range(PENDING_DISCOVERY_DAYS):
+        slot = 0
+        while True:
+            row = store.get_decision_record(index_slot_id(binding_id, (today - timedelta(days=back)).isoformat(), slot))
+            if row is None:
+                break
+            slot += 1
+            count += 1
+            if count > 2000:
+                raise ValueError("indexed decision bound exceeded")
+            yield str(row["decision_id"])
+
+
+def check(bindings, store_for, event_for, *, now, since):
+    retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
+    rows, replacement_rows, failures, waits = [], [], [], []
+    for binding in retired:
+        bid = binding["binding_id"]
+        store = store_for(bid)
+        for did in indexed(store, bid, now):
+            pending = store.get_decision_record(did + "#intraday-pending")
+            if pending is None:
+                continue
+            settled = store.get_decision_record(did + "#intraday-settlement")
+            if settled and settled.get("reason") != "superseded_by_publication":
+                # A terminal settlement already present at cutover is exempt.
+                if settled.get("status") == "settled" or (
+                    settled.get("expired_at") and parse_ts(settled["expired_at"]) < parse_ts(binding["retired_at"])
+                ):
+                    continue
+            expected = {"retired_at": binding["retired_at"], "retired_binding_id": bid,
+                        "replacement_binding_id": binding.get("replacement_binding_id"),
+                        "target_day": pending["plan"]["target_day"]}
+            rows.append({"decision_id": did, **expected})
+            if not settled or settled.get("status") != "expired_no_price" or settled.get("fill") is not None or settled.get("reason") != "superseded_by_publication" or any(settled.get(k) != v for k, v in expected.items()):
+                failures.append("settlement:" + did)
+                continue
+            if store.get_decision_record(did + "#intraday-enqueued") is not None:
+                failures.append("retired_enqueued:" + did)
+            journey = store.get_decision_record(did + "#journey")
+            marker = store.get_decision_record(did + "#lifecycle-sent:expired_no_price")
+            if not journey or not marker:
+                failures.append("lifecycle_missing:" + did)
+                continue
+            event = event_for(marker["event_id"])
+            metadata = event.get("metadata") or {}
+            detail = metadata.get("reason_detail") or {}
+            if event.get("binding_id") != bid or event.get("journey_id") != journey["journey_id"] or metadata.get("decision_id") != did or metadata.get("reason_code") != "superseded_by_publication" or event.get("created_at") != binding["retired_at"] or any(detail.get(k) != v for k, v in expected.items()):
+                failures.append("accepted_event:" + did)
+        successor = binding.get("replacement_binding_id")
+        if not successor:
+            waits.append("replacement_not_named:" + bid)
+            continue
+        successor_store = store_for(successor)
+        settled_count = 0
+        for did in indexed(successor_store, successor, now):
+            pending = successor_store.get_decision_record(did + "#intraday-pending")
+            settled = successor_store.get_decision_record(did + "#intraday-settlement")
+            if settled and settled.get("reason") == "superseded_by_publication":
+                failures.append("replacement_superseded:" + did)
+            if pending and settled and settled.get("status") == "settled" and settled.get("fill"):
+                settled_count += 1
+                replacement_rows.append({"binding_id": successor, "decision_id": did,
+                                         "target_day": pending["plan"]["target_day"]})
+        if not settled_count:
+            waits.append("replacement_settlement_pending:" + successor)
+    code = 1 if failures else 77 if not retired or not rows or waits else 0
+    return {"exit_code": code, "retired_bindings": [b["binding_id"] for b in retired],
+            "decisions": rows, "replacement_settlements": replacement_rows,
+            "failures": failures, "waiting": waits}
+
+
+def main():
+    required = ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "PANTHEON_TELEMETRY_URL", "ACCEPTANCE_TELEMETRY_READ_TOKEN")
+    if any(not os.environ.get(key) for key in required):
+        print(json.dumps({"exit_code": 77, "waiting": ["missing read-only probe configuration"]}))
+        return 77
+    now = datetime.now(timezone.utc)
+    try:
+        bindings = fetch_eligible_paper_bindings(os.environ[required[1]], raise_on_error=True, now_iso=now.isoformat())
+        def event_for(eid):
+            req = Request(os.environ[required[2]].rstrip("/") + "/api/telemetry/events/" + quote(eid, safe=""),
+                          headers={"Authorization": "Bearer " + os.environ[required[3]]})
+            with urlopen(req, timeout=20) as response:
+                return json.load(response)
+        report = check(bindings, lambda bid: RedisPendingSignalStore(os.environ[required[0]], queue_key=binding_queue_key(bid)),
+                       event_for, now=now, since=parse_ts(os.getenv("ACCEPTANCE_RETIREMENTS_SINCE", "2026-12-01T00:00:00Z")))
+    except Exception as exc:
+        # Never print credential-bearing Redis URLs, request objects or response bodies.
+        report = {"exit_code": 1, "failure": type(exc).__name__}
+    print(json.dumps(report, sort_keys=True))
+    return report["exit_code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
