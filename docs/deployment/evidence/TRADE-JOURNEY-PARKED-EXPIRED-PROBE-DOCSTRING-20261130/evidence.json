@@ -1,0 +1,44 @@
+{
+  "task": "TRADE-JOURNEY-PARKED-EXPIRED-PROBE-DOCSTRING-20261130",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "class": "RC6 trade journey readability; WP6.1/WP6.3 parked/expired residual; chain coordinator fb22ff9f",
+  "recorded_at": "2026-11-30",
+  "delivery": "Source ready for independent review. Merge, deployment and hosted release acceptance are pending.",
+  "problem": "The probe docstring said exit 77 means no new parked decision, but since #8002 check() returns 0 when a live open non-probe parked journey exists. main() printed only type(exc).__name__ for ValueError/KeyError/TypeError, hiding page bound exceeded / repeated page token.",
+  "change": {
+    "docstring": "States exit 0 when no check fails and at least one journey parked after deployment or one live open non-probe parked journey exists; 77 when neither exists or configuration is missing; 1 when any check fails.",
+    "diagnostics": "ValueError/KeyError/TypeError print 'failed: <Type>: <message>' with viewer client ID, client secret and issued access token replaced by [redacted] (longest first), following acceptance/probes/trade-journey-quantity-adjustment main(). RuntimeError output ('failed: ' + str(exc)) unchanged.",
+    "unchanged": "check(), pages(), page bounds (20 journey pages, 5 timeline pages, page_size 200), filters, request(), exit code values.",
+    "probe_sha256": "2ac72e7502f554a432d62bea31a4cc2008e4c95347e286ce800009082811503c"
+  },
+  "verification": {
+    "command": "timeout 300 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/control-plane/bff/tests/test_trade_journey_parked_expired.py scripts/test_dev_acceptance_stage.py",
+    "result": "55 passed, 3 warnings; exit 0",
+    "warnings": "Existing jsonschema.RefResolver and Starlette httpx deprecations.",
+    "new_tests": [
+      "test_release_probe_main_prints_page_bound_message_without_credentials[False]: main() with fake request; endless journey list hits the real 20-page bound (exactly 20 list GETs); output contains 'failed: ValueError: page bound exceeded' and no client id, secret or token.",
+      "test_release_probe_main_prints_page_bound_message_without_credentials[True]: same page bound failure with a message that embeds client id, secret and bearer token; all three replaced by [redacted].",
+      "Both cases also assert RuntimeError('http_401') still prints exactly 'failed: http_401'."
+    ],
+    "negative_control": "Against the HEAD (pre-change) probe both new test cases fail (2 failed).",
+    "changed_existing_assertions": [],
+    "other_checks": ["git diff --check passed"]
+  },
+  "runtime_budget": {
+    "cadence": "Unchanged: once per existing release acceptance invocation.",
+    "writers": "None. No new writer, table, job, file or persisted state; stdout only.",
+    "growth_per_day": "0 persisted bytes and 0 persisted objects.",
+    "cap_cleanup": "Nothing new to cap or clean."
+  },
+  "supplied_hosted_observation": {
+    "source": "Task brief: hosted today has 6 open non-probe journeys; the probe passed in release Root 46403156841. Not re-measured by this worker."
+  },
+  "hosted_handoff": {
+    "owner": "RC6 trade journey coordinator fb22ff9f via existing deployment lane",
+    "acceptance_item": 5,
+    "required": "After merge/deploy, the next release dev-acceptance verdict must show probe:trade-journey-parked-expired exit 0 or 77. A local pass is not hosted proof.",
+    "status": "pending"
+  },
+  "residual_findings": []
+}
