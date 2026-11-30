@@ -153,6 +153,115 @@ _UNRESOLVED_DLQ_STATUSES = frozenset(
 )
 
 
+def _process_rss_mb() -> float | None:
+    """Current resident set size of this process (Linux /proc), or None where it cannot be read."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as handle:
+            resident_pages = int(handle.read().split()[1])
+        return round(resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024), 1)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _process_age_s() -> float | None:
+    """Seconds since this process started (the container start for the uvicorn entrypoint), or None."""
+    try:
+        with open("/proc/self/stat", encoding="ascii") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])
+        with open("/proc/uptime", encoding="ascii") as handle:
+            uptime_s = float(handle.read().split()[0])
+        return round(uptime_s - start_ticks / os.sysconf("SC_CLK_TCK"), 2)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _file_size(path: Path) -> int | None:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _safe_len(value: Any) -> int | None:
+    try:
+        return len(value)
+    except TypeError:
+        return None
+
+
+def _evidence_repository_startup_facts(repo: Any) -> dict[str, Any]:
+    facts: dict[str, Any] = {"backend": type(repo).__name__}
+    for attr, key in (("_source_records", "source_records"), ("_evidence_items", "evidence_items")):
+        facts[key] = _safe_len(getattr(repo, attr, None))
+    for key, value in dict(getattr(repo, "startup_facts", None) or {}).items():
+        facts[key] = value
+    return facts
+
+
+class StartupClock:
+    """Times each cold-start stage and writes one JSON line per stage to stderr (SOURCE-INGEST-COLD-START-BOUNDED-20261130).
+
+    Every Root and Taiwan refresh that recreates source-ingest then records where the cold start went in
+    ``docker logs``: ``{"event": "source_ingest_startup_stage", "stage": ..., "elapsed_s": ..., "rss_mb": ...}``
+    per stage and one ``source_ingest_startup_total`` line before the app serves.  ``facts`` carries counts a
+    stage read (rows, bytes) so a stage that grows with stored data shows it.
+    """
+
+    def __init__(self, *, emit: bool = True) -> None:
+        self.started = time.monotonic()
+        self.stages: dict[str, dict[str, Any]] = {}
+        self.emit = emit
+
+    def _write(self, payload: dict[str, Any]) -> None:
+        if not self.emit:
+            return
+        import sys
+
+        try:
+            print(json.dumps(payload, sort_keys=True, default=str), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def stage(self, name: str, **facts: Any) -> "_StartupStage":
+        return _StartupStage(self, name, facts)
+
+    def record(self, name: str, elapsed_s: float, facts: Mapping[str, Any]) -> None:
+        entry: dict[str, Any] = {"elapsed_s": round(elapsed_s, 3), "rss_mb": _process_rss_mb()}
+        entry.update({k: v for k, v in facts.items() if v is not None})
+        self.stages[name] = entry
+        self._write({"event": "source_ingest_startup_stage", "stage": name, **entry})
+
+    def total(self, name: str = "runtime") -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "event": "source_ingest_startup_total",
+            "scope": name,
+            "total_s": round(time.monotonic() - self.started, 3),
+            "process_age_s": _process_age_s(),
+            "rss_mb": _process_rss_mb(),
+            "stages_s": {k: v["elapsed_s"] for k, v in self.stages.items()},
+        }
+        self._write(payload)
+        return payload
+
+
+class _StartupStage:
+    def __init__(self, clock: StartupClock, name: str, facts: dict[str, Any]) -> None:
+        self.clock = clock
+        self.name = name
+        self.facts = facts
+
+    def __enter__(self) -> dict[str, Any]:
+        self._t0 = time.monotonic()
+        return self.facts
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if exc_type is not None:
+            self.facts["error"] = exc_type.__name__
+        self.clock.record(self.name, time.monotonic() - self._t0, self.facts)
+        return False
+
+
 def _ref_count(refs: Mapping[str, Any], listed_key: str, count_key: str) -> int:
     """Count from the receipt's count field (refs-only form) or its embedded list (older rows)."""
     value = refs.get(listed_key)
@@ -290,19 +399,26 @@ _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE: dict[
 
 
 def _scan_run_file_symbols(path: Path) -> tuple[tuple[str, str], ...]:
+    return _scan_run_file_symbols_checked(path)[0]
+
+
+def _scan_run_file_symbols_checked(path: Path) -> tuple[tuple[tuple[str, str], ...], bool]:
+    """Symbols of one run file and whether the file was read completely (a failed read is never persisted)."""
     import gzip
 
     try:
         st = path.stat()
     except OSError:
-        return ()
+        return (), False
     cache_key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
     with _INSTRUMENT_AUTHORITY_LOCK:
         cached = _INSTRUMENT_AUTHORITY_FILE_CACHE.get(cache_key)
         if cached is not None:
-            return cached
+            return cached, True
     opener = gzip.open if path.suffix == ".gz" else Path.open
     pairs: set[tuple[str, str]] = set()
+    _INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] += 1
+    _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] += st.st_size
     try:
         with opener(path, "rt", encoding="utf-8") as handle:  # type: ignore[operator]
             for line in handle:
@@ -314,13 +430,180 @@ def _scan_run_file_symbols(path: Path) -> tuple[tuple[str, str], ...]:
                 if "." in canonical:
                     pairs.add((canonical.rsplit(".", 1)[0], canonical))
     except (OSError, ValueError):
-        return ()
+        return (), False
     result = tuple(sorted(pairs))
     with _INSTRUMENT_AUTHORITY_LOCK:
         if len(_INSTRUMENT_AUTHORITY_FILE_CACHE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
             _INSTRUMENT_AUTHORITY_FILE_CACHE.clear()
         _INSTRUMENT_AUTHORITY_FILE_CACHE[cache_key] = result
-    return result
+    return result, True
+
+
+# Process-lifetime count of run files (and their bytes) actually opened by the authority scan; tests and the
+# startup stage line read it to show how much stored data a cold start re-read.
+_INSTRUMENT_AUTHORITY_SCAN_COUNTER: dict[str, int] = {"files": 0, "bytes": 0}
+_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v1"
+_INSTRUMENT_AUTHORITY_SUMMARY_PATHS: dict[str, Path] = {}
+_INSTRUMENT_AUTHORITY_SUMMARIES: dict[str, "_InstrumentAuthoritySummary"] = {}
+_INSTRUMENT_AUTHORITY_LAST_STATS: dict[str, dict[str, Any]] = {}
+
+
+def _startup_log(payload: Mapping[str, Any]) -> None:
+    import sys
+
+    if os.getenv("SOURCE_INGEST_STARTUP_STAGE_LOG", "1") == "0":
+        return
+    try:
+        print(json.dumps(dict(payload), sort_keys=True, default=str), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def register_instrument_authority_summary(root: str | Path, path: str | Path | None) -> None:
+    """Persist the run-file authority scan of ``root`` at ``path`` (None stops persisting for that root)."""
+    key = str(Path(root))
+    with _INSTRUMENT_AUTHORITY_LOCK:
+        _INSTRUMENT_AUTHORITY_SUMMARIES.pop(key, None)
+        if path is None:
+            _INSTRUMENT_AUTHORITY_SUMMARY_PATHS.pop(key, None)
+        else:
+            _INSTRUMENT_AUTHORITY_SUMMARY_PATHS[key] = Path(path)
+
+
+def _is_nonneg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+class _InstrumentAuthoritySummary:
+    """Bounded persisted summary of the run-file instrument authority scan (SOURCE-INGEST-COLD-START-BOUNDED-20261130).
+
+    One entry per ``normalized/<dataset>/date=*`` directory the scan had to read: the directory's run-file
+    signatures ``(name, inode, mtime_ns, size)`` and the canonical symbols found in it, as indices into one shared
+    symbol table.  A cold start reuses an entry only when the directory's files are exactly the recorded ones, so
+    only directories that gained or changed files since the last write are re-read; the result is the same union a
+    full read gives.  Missing, unreadable, corrupt or foreign summaries fall back to the full read and log why.
+    Cadence: rewritten atomically (temp file + rename) after a scan that read at least one directory or saw one
+    disappear.  Cap: one entry per date directory present in the store; directories that are gone are dropped on
+    the next write.  Size: about 5 bytes per (date, symbol) plus about 60 bytes per run file.
+    """
+
+    def __init__(self, root: str, path: Path) -> None:
+        self.root = root
+        self.path = path
+        self.dates: dict[str, tuple[tuple[tuple[str, int, int, int], ...], frozenset[str]]] = {}
+        self.status = "missing"
+        self.dirty = False
+        self.write_error: str | None = None
+        self.lock = threading.Lock()
+
+    @classmethod
+    def load(cls, root: str, path: Path) -> "_InstrumentAuthoritySummary":
+        summary = cls(root, path)
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            summary._fallback("missing")
+            return summary
+        except OSError as exc:
+            summary._fallback(f"unreadable:{type(exc).__name__}")
+            return summary
+        try:
+            doc = json.loads(raw)
+            if not isinstance(doc, dict) or doc.get("schema_version") != _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA:
+                raise ValueError("schema_version")
+            if doc.get("root") != root:
+                raise ValueError("root")
+            symbols = doc["symbols"]
+            if not isinstance(symbols, list) or not all(isinstance(x, str) and "." in x for x in symbols):
+                raise ValueError("symbols")
+            raw_dates = doc["dates"]
+            if not isinstance(raw_dates, dict):
+                raise ValueError("dates")
+            dates: dict[str, tuple[tuple[tuple[str, int, int, int], ...], frozenset[str]]] = {}
+            for name, entry in raw_dates.items():
+                if not isinstance(entry, dict):
+                    raise ValueError("dates")
+                raw_files, raw_indices = entry["files"], entry["symbols"]
+                if not isinstance(raw_files, list) or not all(
+                    isinstance(f, list)
+                    and len(f) == 4
+                    and isinstance(f[0], str)
+                    and all(_is_nonneg_int(v) for v in f[1:])
+                    for f in raw_files
+                ):
+                    raise ValueError("files")
+                # Strict indices: bool, float (0.5, inf), negative or out-of-range entries would silently map to
+                # a wrong symbol (or raise outside this handler), so any of them makes the whole summary corrupt.
+                if not isinstance(raw_indices, list) or not all(
+                    _is_nonneg_int(i) and i < len(symbols) for i in raw_indices
+                ):
+                    raise ValueError("symbols")
+                files = tuple((f[0], f[1], f[2], f[3]) for f in raw_files)
+                dates[name] = (files, frozenset(symbols[i] for i in raw_indices))
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else type(exc).__name__
+            summary._fallback(f"corrupt:{reason}")
+            return summary
+        summary.dates = dates
+        summary.status = "loaded"
+        return summary
+
+    def _fallback(self, reason: str) -> None:
+        self.status = reason
+        _startup_log(
+            {
+                "event": "source_ingest_summary_fallback",
+                "summary": "instrument_authority",
+                "path": str(self.path),
+                "reason": reason,
+                "action": "full_read",
+            }
+        )
+
+    def lookup(self, name: str, files: tuple[tuple[str, int, int, int], ...]) -> frozenset[str] | None:
+        hit = self.dates.get(name)
+        if hit is not None and hit[0] == files:
+            return hit[1]
+        return None
+
+    def put(self, name: str, files: tuple[tuple[str, int, int, int], ...], canonicals: frozenset[str]) -> None:
+        if self.dates.get(name) != (files, canonicals):
+            self.dates[name] = (files, canonicals)
+            self.dirty = True
+
+    def retain(self, names: set[str]) -> None:
+        for name in [n for n in self.dates if n not in names]:
+            del self.dates[name]
+            self.dirty = True
+
+    def save_if_dirty(self) -> None:
+        if not self.dirty:
+            return
+        table = sorted({c for _, canonicals in self.dates.values() for c in canonicals})
+        index = {c: i for i, c in enumerate(table)}
+        doc = {
+            "schema_version": _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA,
+            "root": self.root,
+            "written_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+            "symbols": table,
+            "dates": {
+                name: {"files": [list(f) for f in files], "symbols": sorted(index[c] for c in canonicals)}
+                for name, (files, canonicals) in sorted(self.dates.items())
+            },
+        }
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            self.write_error = type(exc).__name__
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return
+        self.write_error = None
+        self.dirty = False
 
 
 def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[str, tuple[str, ...]]:
@@ -381,8 +664,8 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
     use_daily_bars = bool(manifests) and all(k in date_dir_names for k in manifests)
 
     covered_sigs: list[tuple[str, int, tuple[int, int, int], tuple[tuple[str, int, int, int], ...]]] = []
-    covered_paths: list[Path] = []
-    uncovered_paths: list[Path] = []
+    covered_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int]]]]] = []
+    uncovered_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int]]]]] = []
     uncovered_sigs: list[tuple[str, int, int, int]] = []
     for d, d_mtime_ns in date_dirs:
         dir_files: list[tuple[Path, tuple[str, int, int, int]]] = []
@@ -417,11 +700,10 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
                     is_covered = False
         if is_covered and msig is not None:
             covered_sigs.append((d.name, d_mtime_ns, msig, file_sigs))
-            covered_paths.extend(p for p, _ in dir_files)
+            covered_dirs.append((d.name, dir_files))
         else:
-            for p, fsig in dir_files:
-                uncovered_paths.append(p)
-                uncovered_sigs.append(fsig)
+            uncovered_dirs.append((d.name, dir_files))
+            uncovered_sigs.extend(fsig for _, fsig in dir_files)
 
     root_sig = (tuple(covered_sigs), tuple(uncovered_sigs))
     with _INSTRUMENT_AUTHORITY_LOCK:
@@ -430,6 +712,7 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
             return hit[1]
 
     found_run: dict[str, set[str]] = {}
+    scan_dirs = uncovered_dirs
     if covered_sigs:
         bars_symbols = _daily_bars_symbols(root)
         if bars_symbols:
@@ -438,15 +721,68 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
                 if "." in canonical:
                     found_run.setdefault(canonical.rsplit(".", 1)[0], set()).add(canonical)
         else:
-            uncovered_paths = covered_paths + uncovered_paths
-    for p in uncovered_paths:
-        for ticker, canonical in _scan_run_file_symbols(p):
-            found_run.setdefault(ticker, set()).add(canonical)
+            scan_dirs = covered_dirs + uncovered_dirs
+    summary = _instrument_authority_summary(root_str)
+    summary_lock = summary.lock if summary is not None else threading.Lock()
+    with summary_lock:
+        scanned_before = dict(_INSTRUMENT_AUTHORITY_SCAN_COUNTER)
+        summary_hits = _scan_dirs_with_summary(scan_dirs, summary, found_run)
+        if summary is not None:
+            summary.retain({name for name, _ in scan_dirs})
+            summary.save_if_dirty()
+    _INSTRUMENT_AUTHORITY_LAST_STATS[root_str] = {
+        "date_dirs": len(date_dirs),
+        "covered_dates": len(covered_dirs),
+        "scan_dates": len(scan_dirs),
+        "summary_hit_dates": summary_hits,
+        "files_read": _INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] - scanned_before["files"],
+        "bytes_read": _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] - scanned_before["bytes"],
+        "summary": summary.status if summary is not None else "not_registered",
+        "summary_write_error": summary.write_error if summary is not None else None,
+    }
 
     res_run = {ticker: tuple(sorted(c)) for ticker, c in found_run.items()}
     with _INSTRUMENT_AUTHORITY_LOCK:
         _INSTRUMENT_AUTHORITY_ROOT_CACHE[(root_str, False)] = (root_sig, res_run)
     return res_run
+
+
+def _scan_dirs_with_summary(
+    scan_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int]]]]],
+    summary: "_InstrumentAuthoritySummary | None",
+    found_run: dict[str, set[str]],
+) -> int:
+    """Union the symbols of ``scan_dirs`` into ``found_run``, reading only directories the summary cannot answer."""
+    summary_hits = 0
+    for name, dir_files in scan_dirs:
+        persisted_files = tuple((p.name, fsig[1], fsig[2], fsig[3]) for p, fsig in dir_files)
+        canonicals = summary.lookup(name, persisted_files) if summary is not None else None
+        if canonicals is not None:
+            summary_hits += 1
+        else:
+            found: set[str] = set()
+            complete = True
+            for p, _ in dir_files:
+                pairs, ok = _scan_run_file_symbols_checked(p)
+                complete = complete and ok
+                found.update(canonical for _, canonical in pairs)
+            canonicals = frozenset(found)
+            if summary is not None and complete:
+                summary.put(name, persisted_files, canonicals)
+        for canonical in canonicals:
+            found_run.setdefault(canonical.rsplit(".", 1)[0], set()).add(canonical)
+    return summary_hits
+
+
+def _instrument_authority_summary(root_str: str) -> "_InstrumentAuthoritySummary | None":
+    with _INSTRUMENT_AUTHORITY_LOCK:
+        path = _INSTRUMENT_AUTHORITY_SUMMARY_PATHS.get(root_str)
+        if path is None:
+            return None
+        summary = _INSTRUMENT_AUTHORITY_SUMMARIES.get(root_str)
+        if summary is None:
+            summary = _INSTRUMENT_AUTHORITY_SUMMARIES[root_str] = _InstrumentAuthoritySummary.load(root_str, path)
+        return summary
 
 
 def _cached_stored_instrument_authority(*roots: str | Path) -> dict[str, tuple[str, ...]]:
@@ -610,32 +946,50 @@ class SourceIngestionRuntime:
             int(os.getenv("SOURCE_INGEST_READINESS_MAX_CONTROLLER_AGE_SECONDS", "300")),
         )
 
+        startup = self.startup_clock = StartupClock(emit=os.getenv("SOURCE_INGEST_STARTUP_STAGE_LOG", "1") != "0")
         self.manager = IngestManager()
-        self.proposal_store = SourceChangeProposalStore.from_jsonl(self.PROPOSAL_STORE_PATH)
+        with startup.stage("proposal_store", bytes=_file_size(self.PROPOSAL_STORE_PATH)):
+            self.proposal_store = SourceChangeProposalStore.from_jsonl(self.PROPOSAL_STORE_PATH)
         self.llm_proposal_adapter = LLMSourceProposalAdapter(self.proposal_store)
         # Receipts that a gate proof or paper evidence references are kept past retention; when the evidence
         # cannot be read (or SOURCE_INGEST_PIN_EVIDENCE_PATHS is unset) retention drops nothing and health says why.
-        self.pin_source = PinSource.from_env(run_files_root=self.MARKET_DATA_STORAGE_ROOT)
-        self.store = JsonlIngestScheduleStore(self.SCHEDULE_STORE_PATH, pinned_run_ids=self.pin_source.run_ids)
-        self.connector_store = JsonlConfiguredConnectorStore(self.CONNECTOR_STORE_PATH)
-        self.schedule_config_store = _StatCachedConnectorScheduleStore(self.CONNECTOR_SCHEDULE_CONFIG_PATH)
+        with startup.stage("pin_source"):
+            self.pin_source = PinSource.from_env(run_files_root=self.MARKET_DATA_STORAGE_ROOT)
+        with startup.stage("schedule_store", bytes=_file_size(self.SCHEDULE_STORE_PATH)) as facts:
+            self.store = JsonlIngestScheduleStore(self.SCHEDULE_STORE_PATH, pinned_run_ids=self.pin_source.run_ids)
+            facts["runs"] = len(getattr(self.store, "_runs", ()) or ())
+            facts["receipts"] = len(getattr(self.store, "_receipts", ()) or ())
+        with startup.stage("connector_stores", bytes=_file_size(self.CONNECTOR_STORE_PATH)):
+            self.connector_store = JsonlConfiguredConnectorStore(self.CONNECTOR_STORE_PATH)
+            self.schedule_config_store = _StatCachedConnectorScheduleStore(self.CONNECTOR_SCHEDULE_CONFIG_PATH)
         self.configured_fetcher = ConfiguredConnectorFetcher(self.connector_store)
-        self.evidence_repository = build_source_evidence_repository(self.SOURCE_EVIDENCE_STORE_PATH)
+        with startup.stage("evidence_repository") as facts:
+            self.evidence_repository = build_source_evidence_repository(self.SOURCE_EVIDENCE_STORE_PATH)
+            facts.update(_evidence_repository_startup_facts(self.evidence_repository))
         self.evidence_builder = EvidenceBundleBuilder(self.evidence_repository)
-        self.dead_letter_queue = DeadLetterQueue(self.DLQ_STORE_PATH)
-        self.dead_letter_queue.load_from_spill()
+        with startup.stage("dlq_spill_load", bytes=_file_size(self.DLQ_STORE_PATH)) as facts:
+            self.dead_letter_queue = DeadLetterQueue(self.DLQ_STORE_PATH)
+            facts["entries"] = self.dead_letter_queue.load_from_spill()
         self.scheduler = IngestionScheduler(manager=self.manager, store=self.store, dead_letter_queue=self.dead_letter_queue)
         self.replay_processor = DeadLetterReplayProcessor(schema_registry=SchemaRegistry())
-        self.source_health_store = SourceHealthStore.from_jsonl(self.SOURCE_HEALTH_STORE_PATH)
-        self.source_usage_store = SourceUsageDailyStore.from_jsonl(self.SOURCE_USAGE_STORE_PATH)
-        self.requirement_snapshot_store = RequirementSnapshotStore(self.REQUIREMENT_STATE_PATH)
-        self.latest_market_snapshot_store = LatestMarketSnapshotStore(
-            self.LATEST_MARKET_SNAPSHOT_PATH,
-            max_closes=self.MARKET_SNAPSHOT_MAX_CLOSES,
-            # MARKET_SNAPSHOT_STORE (journal default | dual | sqlite) is read by the store itself.
-            # In sqlite mode the old-format export is rewritten at most once per interval (design 4.2 S2).
-            export_min_interval_seconds=float(os.getenv("MARKET_SNAPSHOT_EXPORT_INTERVAL_SECONDS", "3600")),
-        )
+        with startup.stage(
+            "health_usage_requirement_stores",
+            bytes=sum(
+                _file_size(p) or 0
+                for p in (self.SOURCE_HEALTH_STORE_PATH, self.SOURCE_USAGE_STORE_PATH, self.REQUIREMENT_STATE_PATH)
+            ),
+        ):
+            self.source_health_store = SourceHealthStore.from_jsonl(self.SOURCE_HEALTH_STORE_PATH)
+            self.source_usage_store = SourceUsageDailyStore.from_jsonl(self.SOURCE_USAGE_STORE_PATH)
+            self.requirement_snapshot_store = RequirementSnapshotStore(self.REQUIREMENT_STATE_PATH)
+        with startup.stage("latest_market_snapshot_store", bytes=_file_size(self.LATEST_MARKET_SNAPSHOT_PATH)):
+            self.latest_market_snapshot_store = LatestMarketSnapshotStore(
+                self.LATEST_MARKET_SNAPSHOT_PATH,
+                max_closes=self.MARKET_SNAPSHOT_MAX_CLOSES,
+                # MARKET_SNAPSHOT_STORE (journal default | dual | sqlite) is read by the store itself.
+                # In sqlite mode the old-format export is rewritten at most once per interval (design 4.2 S2).
+                export_min_interval_seconds=float(os.getenv("MARKET_SNAPSHOT_EXPORT_INTERVAL_SECONDS", "3600")),
+            )
         self.snapshot_universe = SnapshotUniverse(
             self.latest_market_snapshot_store,
             state_path=self.LATEST_MARKET_SNAPSHOT_PATH.with_name(self.LATEST_MARKET_SNAPSHOT_PATH.name + ".universe.json"),
@@ -647,7 +1001,8 @@ class SourceIngestionRuntime:
         self.snapshot_lookup_ready = False
         self.snapshot_warm_start_count = 0
         try:
-            self._warm_snapshot_lookup()
+            with startup.stage("warm_snapshot_lookup"):
+                self._warm_snapshot_lookup()
         finally:
             self.snapshot_lookup_ready = True
         # The hourly sweep runs on this one background thread, never inside a lookup.
@@ -659,13 +1014,15 @@ class SourceIngestionRuntime:
         self.source_execution_lock = threading.RLock()
         # The dated security listing: the collector host's state, read through the bundle transport (no provider
         # egress from hosted), kept as one file. Mode: SOURCE_INGEST_SECURITY_LISTING_MODE off|shadow|enforce.
-        self.hosted_listing = HostedListing(self.DATA_DIR / HOSTED_STATE_FILENAME, transport=self._listing_transport)
-        set_hosted_listing(self.hosted_listing)
-        self.market_data_storage_writer = MarketDataStorageWriter(
-            self.MARKET_DATA_STORAGE_ROOT, listing_provider=self.hosted_listing
-        )
-        self.distillation_job_queue = IngestDistillationJobQueue(self.DISTILLATION_JOB_QUEUE_PATH)
-        self.source_management_store = build_source_management_store(self.DATA_DIR)
+        with startup.stage("listing_storage_writer_distillation_queue"):
+            self.hosted_listing = HostedListing(self.DATA_DIR / HOSTED_STATE_FILENAME, transport=self._listing_transport)
+            set_hosted_listing(self.hosted_listing)
+            self.market_data_storage_writer = MarketDataStorageWriter(
+                self.MARKET_DATA_STORAGE_ROOT, listing_provider=self.hosted_listing
+            )
+            self.distillation_job_queue = IngestDistillationJobQueue(self.DISTILLATION_JOB_QUEUE_PATH)
+        with startup.stage("source_management_store"):
+            self.source_management_store = build_source_management_store(self.DATA_DIR)
         self._STRATEGY_SEED_STORE_PATH = Path(
             (os.getenv("STRATEGY_SPEC_SEED_STORE_PATH") or os.getenv("STRATEGY_SEED_STORE_PATH"))
             if data_dir is None and (os.getenv("STRATEGY_SPEC_SEED_STORE_PATH") or os.getenv("STRATEGY_SEED_STORE_PATH"))
@@ -697,11 +1054,23 @@ class SourceIngestionRuntime:
         self._last_import_report: Any | None = None
 
         self.pipeline = IngestPipelineService(self)
-        self.import_configured_connectors_if_changed()
+        # Persisted per-date summary of the run-file authority scan, so a cold start re-reads only date directories
+        # whose run files changed since the last write (SOURCE-INGEST-COLD-START-BOUNDED-20261130).
+        summary_env = os.getenv("SOURCE_INGEST_INSTRUMENT_AUTHORITY_SUMMARY_PATH", "").strip()
+        self.INSTRUMENT_AUTHORITY_SUMMARY_PATH: Path | None = (
+            None
+            if summary_env.lower() in ("off", "0", "false", "no")
+            else Path(summary_env or str(self.DATA_DIR / "instrument_authority_summary.json"))
+        )
+        register_instrument_authority_summary(self.MARKET_DATA_STORAGE_ROOT, self.INSTRUMENT_AUTHORITY_SUMMARY_PATH)
+        with startup.stage("import_configured_connectors"):
+            self.import_configured_connectors_if_changed()
         self.controller_readback_ready = False
         self.controller_warm_start_count = 0
         self.controller_readback_warm_error: str | None = None
-        self._warm_controller_readback()
+        with startup.stage("warm_controller_readback"):
+            self._warm_controller_readback(clock=startup)
+        startup.total("runtime")
 
     def import_configured_connectors_if_changed(self, *, force: bool = False) -> Any | None:
         """Guarded startup/change import of configured connectors into SourceManagementStore (SD-SRCM § 10.1)."""
@@ -1294,22 +1663,31 @@ class SourceIngestionRuntime:
             except (MarketSnapshotStateError, OSError):
                 pass
 
-    def _warm_controller_readback(self) -> bool:
+    def _warm_controller_readback(self, clock: StartupClock | None = None) -> bool:
         """Warm controller-stage readback and instrument authority caches before /readyz turns 200."""
         self.controller_warm_start_count += 1
         self.controller_readback_ready = False
+        clock = clock or StartupClock(emit=False)
         try:
-            grouped = self._grouped_freshness_snapshot()
-            self._latest_source_record_by_connector(
-                receipts_by_connector=grouped["ordered_receipts_by_connector"],
-                runs_by_connector=grouped["runs_by_connector"],
-                _precomputed_latest_run_by_connector=grouped["latest_completed_run_id_by_connector"],
-            )
-            self._dlq_readback_summary()
+            with clock.stage("warm_grouped_freshness") as facts:
+                grouped = self._grouped_freshness_snapshot()
+                facts["connectors"] = len(grouped["runs_by_connector"])
+            with clock.stage("warm_latest_record") as facts:
+                latest = self._latest_source_record_by_connector(
+                    receipts_by_connector=grouped["ordered_receipts_by_connector"],
+                    runs_by_connector=grouped["runs_by_connector"],
+                    _precomputed_latest_run_by_connector=grouped["latest_completed_run_id_by_connector"],
+                )
+                facts["connectors"] = len(latest)
+                facts["source_records_scanned"] = getattr(self, "_latest_record_scan_count", None)
+            with clock.stage("warm_dlq_summary"):
+                self._dlq_readback_summary()
             if (self.MARKET_DATA_STORAGE_ROOT / "daily_bars" / "_manifest").is_dir() or (
                 self.MARKET_DATA_STORAGE_ROOT / "normalized"
             ).is_dir():
-                _cached_stored_instrument_authority(self.MARKET_DATA_STORAGE_ROOT)
+                with clock.stage("warm_instrument_authority") as facts:
+                    facts["tickers"] = len(_cached_stored_instrument_authority(self.MARKET_DATA_STORAGE_ROOT))
+                    facts.update(_INSTRUMENT_AUTHORITY_LAST_STATS.get(str(self.MARKET_DATA_STORAGE_ROOT)) or {})
             if self._latest_record_cache_key is None or self._cached_dlq_summary_key is None:
                 raise RuntimeError("controller readback caches remained unset after warm-up")
         except Exception as exc:
@@ -2055,6 +2433,7 @@ class SourceIngestionRuntime:
                         latest_run_by_connector[cid] = str(latest_completed.ingest_run_id)
 
         records = self._sync_and_list_source_records()
+        self._latest_record_scan_count = len(records)
         record_ids_key = tuple(id(record) for record in records)
         all_runs_key = tuple(sorted(latest_run_by_connector.items()))
         full_cache_key = (
