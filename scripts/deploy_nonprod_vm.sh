@@ -3173,8 +3173,8 @@ source_ingest_restore_clock() {
 # Run 46114700528: restore start 06:21:15Z, first ready 06:24:27Z (193s rounded up). Run 46323645365
 # (2026-11-30): source-ingest first answered 280s after its recreate, and the restored steady
 # controller still needs one tick before /readyz turns 200; its 300s restore wait ended at 302s
-# without one. 420s keeps the restore (recreate, this wait, one starting-posture recheck of at
-# most 120s) inside the 600s restore reserve of the market-open guard. Curl time counts against
+# without one. 420s plus 5s diagnostic read, a shared 120s starting-posture recheck and 5s final
+# readyz read leave 50s for orchestration inside the 600s restore reserve. Curl time counts against
 # the deadline; each call is capped at 5s. Status 75 distinguishes readiness exhaustion from
 # image/env/recreate failures.
 wait_for_source_ingest_restore_readiness() {
@@ -3209,8 +3209,8 @@ wait_for_source_ingest_restore_readiness() {
 # controller_stale=true counts as ready. Every other 503 (controller readback warm-up or its error,
 # snapshot lookup, search posture) and every non-JSON answer still fails. The bounded scheduler's
 # own tick refreshes the heartbeat. Prints "ready" or "controller_stale" when ready.
-# One log line naming each failing /readyz dependency and why (reason, controller_stale, heartbeat age,
-# readback readiness, warm error type and first 160 characters); "no_answer" when nothing came back.
+# One log line of typed readiness facts only. Exception messages, arbitrary reason strings,
+# dependency names and details can contain credentials or environment values; never echo them.
 source_ingest_readyz_failure_summary() {
   python3 -c 'import json, sys
 raw = sys.stdin.read()
@@ -3224,15 +3224,35 @@ if not isinstance(payload, dict):
     sys.exit(0)
 parts = []
 deps = payload.get("dependencies") if isinstance(payload.get("dependencies"), dict) else {}
-for name, dep in sorted(deps.items()):
+statuses = {"ok", "degraded", "error", "unavailable", "failed", "stale", "degraded_data", "not_observed"}
+reasons = {"controller_stale", "controller_readback_warming", "controller_state_missing", "controller_state_exceeds_readiness_budget"}
+error_types = {"OSError", "FileNotFoundError", "PermissionError", "ValueError", "RuntimeError", "TypeError", "KeyError", "JSONDecodeError"}
+known = {"source_search_posture", "source_freshness", "snapshot_lookup"}
+for name in sorted(known & deps.keys()):
+    dep = deps[name]
     dep = dep if isinstance(dep, dict) else {}
     status = str(dep.get("status") or "ok").lower()
     if status not in {"degraded", "error", "unavailable", "failed"}:
         continue
-    keys = ("reason", "controller_stale", "controller_heartbeat_age_seconds", "controller_readback_ready", "warm", "warm_error")
-    extra = ",".join(f"{k}={str(dep[k])[:160]}" for k in keys if k in dep)
+    facts = []
+    if dep.get("reason") is not None:
+        reason = dep["reason"]
+        facts.append("reason=" + (reason if isinstance(reason, str) and reason in reasons else "other"))
+    for key in ("controller_stale", "controller_heartbeat_age_seconds", "controller_readback_ready", "warm"):
+        value = dep.get(key)
+        if type(value) is bool or (key == "controller_heartbeat_age_seconds" and type(value) is int and 0 <= value <= 10**12):
+            facts.append(f"{key}={value}")
+    if dep.get("warm_error") is not None:
+        kind = str(dep["warm_error"]).partition(":")[0]
+        facts.append("warm_error_type=" + (kind if kind in error_types else "other"))
+    extra = ",".join(facts)
     parts.append(f"{name}:{status}" + (f"({extra})" if extra else ""))
-print("status=" + str(payload.get("status")) + " live=" + str(payload.get("live")) + " failing=" + (";".join(parts) or "none"))'
+if deps.keys() - known:
+    parts.append("unknown_dependencies=" + str(len(deps.keys() - known)))
+status = payload.get("status")
+status = status if isinstance(status, str) and status in statuses else "unknown"
+live = str(payload["live"]) if type(payload.get("live")) is bool else "unknown"
+print("status=" + status + " live=" + live + " failing=" + (";".join(parts) or "none"))'
 }
 
 source_ingest_bounded_ready_verdict() {
@@ -3243,21 +3263,25 @@ except ValueError:
     sys.exit(1)
 if not isinstance(payload, dict):
     sys.exit(1)
-if str(payload.get("status") or "").lower() == "ok":
-    print("ready")
-    sys.exit(0)
 deps = payload.get("dependencies")
-deps = deps if isinstance(deps, dict) else {}
+if not isinstance(deps, dict) or any(not isinstance(dep, dict) for dep in deps.values()):
+    sys.exit(1)
 failing = sorted(
     name for name, dep in deps.items()
     if str((dep if isinstance(dep, dict) else {}).get("status") or "ok").lower() in {"degraded", "error", "unavailable", "failed"}
 )
+if str(payload.get("status") or "").lower() == "ok" and payload.get("live") is True and not failing:
+    print("ready")
+    sys.exit(0)
 freshness = deps.get("source_freshness") if isinstance(deps.get("source_freshness"), dict) else {}
 if (
     payload.get("live") is True
     and str(payload.get("status") or "").lower() == "degraded"
     and failing == ["source_freshness"]
+    and freshness.get("status") == "degraded"
     and freshness.get("controller_stale") is True
+    and freshness.get("reason") == "controller_stale"
+    and freshness.get("warm_error") is None
     and freshness.get("controller_readback_ready", True) is not False
 ):
     print("controller_stale")
@@ -3278,14 +3302,16 @@ wait_for_bounded_source_ingest_readiness() {
       return 75
     fi
     call_bound=5; (( remaining >= call_bound )) || call_bound="${remaining}"
-    answer="$(curl -sS -w '\n%{http_code}' --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 2>/dev/null || true)"
-    code="${answer##*$'\n'}"; body="${answer%$'\n'*}"
-    verdict=""
-    # 200 is exactly status=ok; any other answer is judged by its body.
-    if [[ "${code}" == "200" ]]; then
-      verdict="ready"
-    elif [[ -n "${body}" ]]; then
-      verdict="$(printf '%s' "${body}" | source_ingest_bounded_ready_verdict)" || verdict=""
+    code=""; body=""; verdict=""
+    if answer="$(curl -sS -w '\n%{http_code}' --max-time "${call_bound}" --connect-timeout "${call_bound}" "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 2>/dev/null)"; then
+      code="${answer##*$'\n'}"; body="${answer%$'\n'*}"
+      # Match the health contract in both directions; never accept an incomplete or non-JSON response.
+      if [[ ( "${code}" == "200" || "${code}" == "503" ) && -n "${body}" ]]; then
+        verdict="$(printf '%s' "${body}" | source_ingest_bounded_ready_verdict)" || verdict=""
+        if [[ ! ( "${code}" == "200" && "${verdict}" == "ready" ) && ! ( "${code}" == "503" && "${verdict}" == "controller_stale" ) ]]; then
+          verdict=""
+        fi
+      fi
     fi
     if [[ -n "${verdict}" ]]; then
       info "source-ingest ready for the bounded runtime after $(( $(source_ingest_restore_clock) - started ))s (${verdict})" >&2
@@ -4756,7 +4782,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' 2>/dev/null || 
     reason="source_ingest_readiness_timeout"
     if [[ -n "${cid}" ]]; then
       info "restore readiness deadline ended; rechecking steady posture and API readiness once"
-      steady_posture_problem
+      STEADY_CHECK_HEALTH_BUDGET_SECONDS=120 steady_posture_problem
       # A healthy Docker liveness check alone does not establish application readiness.
       if [[ -z "${reason}" ]] && ! curl -fsS --max-time 5 --connect-timeout 5 "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" >/dev/null; then
         reason="source_ingest_readiness_timeout"
@@ -4808,6 +4834,10 @@ bounded_runtime_restore_all_states() {
 steady_posture_problem() {
   reason=""
   local s c st md hl bound waited poll="${STEADY_CHECK_HEALTH_POLL_SECONDS:-5}"
+  local health_deadline="" remaining pause
+  if [[ -n "${STEADY_CHECK_HEALTH_BUDGET_SECONDS:-}" ]]; then
+    health_deadline=$(( $(source_ingest_restore_clock) + STEADY_CHECK_HEALTH_BUDGET_SECONDS ))
+  fi
   for s in source-ingest source-ingest-scheduler; do
     c="$(docker compose -p pantheon -f docker-compose.yml ps --status running -q "${s}" 2>/dev/null | head -n1 || true)"
     [[ -n "${c}" ]] || { reason="${s}_not_running"; return 0; }
@@ -4820,7 +4850,13 @@ steady_posture_problem() {
       bound="$(steady_check_health_bound_seconds "${c}")"; waited=0
       info "${s} health is starting; waiting up to ${bound}s (start period + one interval)"
       while [[ "${hl}" == "starting" ]] && (( waited < bound )); do
-        sleep "${poll}"; waited=$((waited + poll))
+        pause="${poll}"
+        if [[ -n "${health_deadline}" ]]; then
+          remaining=$((health_deadline - $(source_ingest_restore_clock)))
+          (( remaining > 0 )) || break
+          (( remaining >= pause )) || pause="${remaining}"
+        fi
+        sleep "${pause}"; waited=$((waited + pause))
         hl="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "${c}" 2>/dev/null || true)"
       done
       info "${s} health=${hl:-none} after ${waited}s"

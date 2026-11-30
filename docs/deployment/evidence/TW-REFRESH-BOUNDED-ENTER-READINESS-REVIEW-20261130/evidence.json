@@ -1,0 +1,187 @@
+{
+  "task": "TW-REFRESH-BOUNDED-ENTER-READINESS-REVIEW-20261130",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "register_class": "RC2",
+  "domain_owner": "cb4f6795",
+  "delivery": {
+    "status": "source repair prepared for independent review; not merged, deployed or accepted",
+    "reviewed_pr": "https://github.com/ajoe734/pantheon/pull/8108",
+    "reviewed_merge": "e73888f8f7065b8f76f559a1c02b1b6551d9a57d",
+    "reviewed_commits": [
+      "73163d5471e4b2579c210d066e674e3f173d2dbd",
+      "7e6cc8d9349272bffcda32d9c2694a24284b09d2"
+    ],
+    "anchor": "539262941",
+    "validation_source_anchor_before_rebase": "021ecd959",
+    "source_anchor_after_rebase": "dcbd74b64f5ad13c1d6faacecc7b0559a6226246",
+    "current_base": "f5ac1848cea773b18bd97c9ddf898e96c80cabd7",
+    "rebase_notes": "Rebased cleanly onto f5ac1848c after full-file verification. The five intervening commits touch only BFF meeting display and an advisory recovery packet; no change to the three reviewed script/test files, health contract or source-ingest runtime. Scoped file bytes match pre-rebase 021ecd959."
+  },
+  "contract_review": {
+    "sources": [
+      "services/source_ingestion/main.py:create_app/_source_freshness_dependency",
+      "services/source_ingestion/runtime.py:_warm_controller_readback/_source_freshness_readiness",
+      "services/foundation/health.py:_overall_status/readiness_status_code"
+    ],
+    "healthy": "The service emits HTTP 200 exactly for overall status=ok, live=true and no failing dependencies. Connector-level stale/degraded_data/not_observed do not themselves fail readiness.",
+    "bounded_exception": "Only a successful, complete HTTP 503 with overall degraded, live=true, source_freshness as the only failing dependency, freshness status=degraded, controller_stale=true, reason=controller_stale, no warm_error and readback not false. The healthy projection omits controller_readback_ready; omission remains compatible. Malformed dependency entries are rejected rather than defaulting to healthy.",
+    "strict_preflight": "execute_bounded_source_refresh_entrypoint retains curl_with_retry -fsS when BOUNDED_RUN_MODE is false or bounded_runtime_list_state_dirs is empty. Its bounded exception requires both run mode and a runtime record. Existing full-run and call-site tests cover this boundary.",
+    "restore": "Restore continues using strict curl -fsS; stale-heartbeat tolerance never applies to the restored steady runtime."
+  },
+  "findings_fixed": [
+    {
+      "id": "F1",
+      "severity": "high",
+      "problem": "The wait discarded curl exit status, accepted healthy-looking HTTP 200 without parsing JSON, and passed every other HTTP status to a verdict that accepted status=ok or stale freshness. Thus 401/302/502 and incomplete transfers could become ready; mixed warm_error or a different freshness reason/status also escaped the intended exception.",
+      "repair": "Require curl success and the HTTP/body pair 200/ready or 503/controller_stale. Validate healthy JSON and narrow the stale projection to the actual source-ingest contract.",
+      "regressions": [
+        "wrong_http_status_and_incomplete_transfer",
+        "ok_body_on_503",
+        "invalid_or_unready_200_body",
+        "stale_with_another_freshness_failure",
+        "malformed_other_dependency"
+      ],
+      "positive_controls": [
+        "complete_healthy_200",
+        "bounded_ready_verdict_accepts_only_a_stale_controller_heartbeat",
+        "bounded_wait_survives_the_280s_cold_start_of_run_46323645365"
+      ]
+    },
+    {
+      "id": "F2",
+      "severity": "high",
+      "problem": "source_ingest_readyz_failure_summary printed arbitrary warm_error/reason text, dependency names and top-level values. Runtime warm_error includes str(exception), which can contain credentials, paths or environment values; truncating to 160 characters is not redaction.",
+      "repair": "Emit only known dependency names, enumerated statuses/reasons/error types, exact booleans and a bounded numeric heartbeat age. Unknown names become a count, unknown strings become other/unknown, and exception messages are omitted. Both timeout paths share this summary.",
+      "regressions": [
+        "readyz_timeout_summary_never_echoes_free_text_or_environment"
+      ]
+    },
+    {
+      "id": "F3",
+      "severity": "medium",
+      "problem": "The 420s restore comment assumed one 120s posture recheck, but steady_posture_problem can wait independently for source-ingest (130s) and the scheduler (120s). 420+5+130+120+5=680s before orchestration exceeds the unchanged 600s guard reserve.",
+      "repair": "The timeout recovery call gives the entire posture recheck one shared 120s monotonic budget, including both services. Poll sleeps are clipped to its remaining time; other steady checks keep their existing per-service policy.",
+      "regressions": [
+        "restore_timeout_posture_recheck_shares_120_seconds_between_services",
+        "restore_readiness_timeout_rechecks_starting_posture_once"
+      ]
+    }
+  ],
+  "budgets": {
+    "bounded_readiness_seconds": 600,
+    "profile_guard_seconds": 900,
+    "bounded_wait_notes": "600s remains below the 900s profile ceiling; curl and sleep count against its monotonic deadline. The chip workflow retains its independent timeout 900. This is a readiness allowance, not a guarantee that an entire profile with a worst-case 600s warm-up and subsequent ingestion/build/readback finishes in 900s.",
+    "restore_readiness_seconds": 420,
+    "restore_diagnostic_seconds": 5,
+    "shared_posture_recheck_seconds": 120,
+    "final_readiness_seconds": 5,
+    "restore_guard_seconds": 600,
+    "orchestration_margin_seconds": 50,
+    "guard_policy": "Unchanged: default 900+600 reserve refuses weekday profile starts at/after 00:30Z until close; 00:25:45Z backup dispatch stays admitted. Docker orchestration is not given a new whole-operation deadline by this change."
+  },
+  "incident_readonly_evidence": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46323645365",
+    "head": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "commands": [
+      "gh run view 46323645365 --json jobs,url",
+      "gh api repos/ajoe734/pantheon/actions/jobs/141537334271/logs",
+      "gh run download 46323645365 -n tw-refresh-outcome -D /tmp/tw-review-outcome-46323645365"
+    ],
+    "log_quotes": [
+      {
+        "line": 566,
+        "text": "2026-11-29T23:31:51.0894368Z  Container pantheon-source-ingest-1  Started"
+      },
+      {
+        "line": 567,
+        "text": "2026-11-29T23:31:51.7356777Z curl: (56) Recv failure: Connection reset by peer"
+      },
+      {
+        "line": 867,
+        "text": "2026-11-29T23:36:31.0027318Z curl: (22) The requested URL returned error: 503"
+      },
+      {
+        "line": 2754,
+        "text": "2026-11-30T00:07:40.5294784Z  Container pantheon-source-ingest-1  Started"
+      },
+      {
+        "line": 2994,
+        "text": "2026-11-30T00:12:42.5537155Z [remote-deploy] bounded runtime record /tmp/pantheon-bounded-runtime-46323645365 kept: restore failed at source_ingest_restore"
+      }
+    ],
+    "artifact": "tw-refresh-outcome, artifact 15336533199: official outcome skipped/session_not_closed; subsequent chip and FinMind outcomes failed source-ingest /readyz preflight; steady check failed source_ingest_restore.",
+    "limits": "These pre-8108 logs establish the ~280s cold-start interval and ~302s failed restore. They do not contain the new bounded-ready log line or a readiness body and do not prove the post-merge exception worked. gh run view --log returned empty output; raw job-log API above supplied the actual log."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped editable distribution provisioned successfully with supervisor dependency interpreter; no shared Python modification."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 /tmp/tw-review-regression-merged.py",
+      "exit_code": 1,
+      "result": "18 failed, 277 deselected in 6.86s. The pytest collection plugin points only DEPLOY_SCRIPT to git show e73888f8f:scripts/deploy_nonprod_vm.sh; final negative tests and all other helpers are unchanged. All negative regressions fail on the merged source.",
+      "replay_plugin": "import pytest\nfrom pathlib import Path\nclass Merged:\n    def pytest_collection_modifyitems(self, items):\n        for item in items:\n            item.module.DEPLOY_SCRIPT = Path(\"/tmp/tw-review-merged-deploy.sh\")\nraise SystemExit(pytest.main([\"scripts/test_deploy_nonprod_vm.py\", \"-q\", \"-k\", \"wrong_http_status or ok_body_on_503 or another_freshness_failure or never_echoes_free_text or shares_120_seconds or invalid_or_unready_200_body or malformed_other_dependency\"], plugins=[Merged()]))\n",
+      "replay_setup": "git show e73888f8f:scripts/deploy_nonprod_vm.sh > /tmp/tw-review-merged-deploy.sh; save replay_plugin above as /tmp/tw-review-regression-merged.py and run it with the provisioned checkout interpreter."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'wrong_http_status or ok_body_on_503 or another_freshness_failure or malformed_other_dependency or never_echoes_free_text or shares_120_seconds or bounded_ready_verdict or bounded_wait or restore_ready_wait or manage_restore or runtime_waits_on_a_600s or readiness_call_sites or market_open_guard or readiness_timeout_rechecks'",
+      "exit_code": 0,
+      "result": "41 passed, 254 deselected in 67.13s; stale-only 503 and healthy 200 positive controls pass; malformed peer dependencies fail closed; strict restore and guard boundary tests pass."
+    },
+    {
+      "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 -m json.tool <evidence.json>",
+      "exit_code": 0,
+      "result": "Shell syntax, whitespace and evidence JSON parsing pass."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py -q (exploratory); timeout 600 ... (superseded mixed batch)",
+      "exit_code": 143,
+      "result": "Both exploratory batches were deliberately terminated and terminal exit status collected after finding old mocks that omitted the real HTTP/JSON contract. Neither is counted as passing. Initial focused batch also had 1 failure/16 passes before the curl status fixture was corrected; it is superseded by the 38-pass focused batch. Final verification reruns each complete file with timeout --kill-after=10 600 after fixture corrections."
+    },
+    {
+      "command": "timeout --kill-after=10 600 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q",
+      "exit_code": 0,
+      "result": "290 passed, 2 skipped in 534.77s (0:08:54). Full-file collection began before the last three malformed-peer-dependency cases were added; those three are included in the final 41-pass focused batch against the final guard. All terminal output and exit status collected."
+    },
+    {
+      "command": "timeout --kill-after=10 600 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q",
+      "exit_code": 0,
+      "result": "153 passed in 342.13s (0:05:42). Corrected HTTP fixture matches the service health contract. All terminal output and exit status collected."
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending",
+    "observed_at": "2026-11-30 after PR 8108 merged at 14:12:09Z",
+    "latest_refresh_at_review": {
+      "run_id": 46403674621,
+      "created_at": "2026-11-30T10:50:07Z",
+      "head": "0b7825993e41c74215a352dff52e2927975ecf93"
+    },
+    "missing": "No post-8108 weekday refresh has run yet. Do not substitute old logs or local mocks for acceptance item 5.",
+    "next_action": "Read the next naturally dispatched weekday refresh that enters a bounded runtime (operator plan: 2026-11-30 23:30Z, backup 2026-12-01 00:25Z). Check its actual checkout SHA, quote source-ingest ready for the bounded runtime after Ns or the not-ready summary, inspect later preflights and strict steady restore. Verify whether the review repair is included before attributing its behavior.",
+    "authority": "Read-only GitHub logs/artifacts only; this task has not dispatched any refresh or deployment."
+  },
+  "runtime_budget": {
+    "scope": "Existing readiness log emitter only; no new recurring job, persistent host path, table, cache or queue.",
+    "cadence": "Existing workflow: four weekday cron slots plus the two externally scheduled overnight refreshes described by the task; manual runs add linearly.",
+    "size_and_count": "Typed failure summary has only 3 named dependencies and one unknown-dependency count, under 1 KiB per line at hosted scale. Conservative allowance: 4 readiness/health lines per each of 12 profiles plus 6 restore lines = 54 KiB per full run, <=324 KiB per six-run weekday. This is an upper planning allowance for changed log lines, not measured total workflow logs.",
+    "cap_and_cleanup": "No per-poll output was added. Existing GitHub Actions log retention is 90 days (read via gh api repos/ajoe734/pantheon/actions/permissions/artifact-and-log-retention); <=28.5 MiB for this conservative changed-line allowance over 90 weekdays at six runs/day; GitHub expires the logs. Existing host capture/cleanup policies are unchanged; no new manifest writer entry is needed."
+  },
+  "residual_findings": [
+    {
+      "finding": "Cold-start latency itself remains high (~280s in the incident).",
+      "disposition": "Existing startup-cost class/PR 8021, RC2 market-data owner cb4f6795; no duplicate runtime implementation."
+    },
+    {
+      "finding": "A 900s guard allowance is not a whole-operation remote deadline for all profiles, and Docker orchestration has no hard 50s bound. A slow warm-up plus worst-case work can exhaust the profile allowance. The shared recheck repair fixes the concrete new restore overrun; it does not establish an end-to-end hard market-open deadline.",
+      "disposition": "Retained with RC2 market-data domain owner cb4f6795 for whole-profile/restore deadline follow-through; do not report hard timing acceptance from component budgets."
+    },
+    {
+      "finding": "Acceptance item 5 needs a future naturally dispatched bounded refresh.",
+      "disposition": "Outstanding in this task and the same register row; exact log evidence required before accepted/done."
+    }
+  ]
+}

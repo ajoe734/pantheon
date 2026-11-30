@@ -145,7 +145,13 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
                 f.write(json.dumps({"event": "readyz", "status": status}) + "\n")
             self.send_response(status)
             self.end_headers()
-            self.wfile.write(b'{"ready": true}' if status == 200 else b'{"ready": false}')
+            # Match foundation.health: HTTP status and the JSON verdict are one contract.
+            self.wfile.write(json.dumps({
+                "status": "ok" if status == 200 else "degraded",
+                "live": True,
+                "ready": status == 200,
+                "dependencies": {} if status == 200 else {"snapshot_lookup": {"status": "degraded", "warm": False}},
+            }).encode())
         elif self.path.startswith("/api/source-ingest/snapshots/latest"):
             import urllib.parse
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
