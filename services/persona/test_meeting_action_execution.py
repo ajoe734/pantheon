@@ -1440,3 +1440,21 @@ def test_human_replacement_prioritizes_bounds_requires_citation_and_never_bypass
     denied = controller.consume_run(owner.list_json()[0], "job-1", run(2))
     assert denied["persona_cycle"]["decisions"][0]["status"] == "unavailable"
     assert denied["persona_cycle"]["decisions"][0]["reason"] == "deliverable_data_not_accessible"
+
+
+@pytest.mark.parametrize("model_recipient", [None, "consultation-svc", "persona-pool-cycle", "persona-cycle-test",
+                                            "invented-human", "foreign-user", "operator"])
+def test_model_recipient_never_selects_the_required_human(action_system, model_recipient):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    tid = ticket()["ticket_id"]
+    propose(gateway, tid, "request_input", missing_requirement="Supply the licensed timestamped excerpt",
+            human_actor_id=model_recipient)
+    packet = controller.consume_run(persona, "job-1", run(1))
+    assert packet["persona_cycle"]["decisions"][0]["status"] == "waiting_for_input"
+    cmd, = research["commands"].values()
+    assert cmd["human_actor_id"] == "operator"
+    assert research["tickets"][tid]["required_actor"] == "operator"
+    before = list(research["calls"])
+    assert controller.consume_run(persona, "job-1", run(1)) == packet
+    assert research["calls"] == before

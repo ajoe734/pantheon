@@ -205,7 +205,7 @@ def test_capable_persona_submits_returned_corrected_then_reviewer_accepts(world)
 
 def test_blocked_persona_human_evidence_resumes_original_owner_and_id(world):
     ticket = create(world)
-    blocked = advance(command(world, ticket, "request_input", reason="Supply licensed report excerpt", human_actor_id="human-1"))
+    blocked = advance(command(world, ticket, "request_input", reason="Supply licensed report excerpt", actor="operator", roles=("operator",), human_actor_id="human-1"))
     assert blocked["required_actor"] == "human-1"
     params = {"meeting_linked": "true", "human_actionable": "true"}
     inbox = advance(world[1].get(URL, params=params, headers=headers("human-1", ("viewer",))))["data"]
@@ -311,7 +311,7 @@ def test_inline_human_submission_persists_real_body_on_original_ticket(world):
 def test_inline_human_input_resumes_persona_and_recovers_lost_response(world):
     client = world[1]
     blocked = advance(command(world, create(world), "request_input", reason="Supply report excerpt",
-                              human_actor_id="human-1"))
+                              actor="operator", roles=("operator",), human_actor_id="human-1"))
     provide = lambda: command(world, blocked, "provide_input", actor="human-1", roles=("human",),
                               key="report-input", evidence_note=inline_report())
     resumed = advance(provide())
@@ -374,7 +374,7 @@ def test_inline_note_denied_stale_invalid_and_conflicting_commands_do_not_write(
 
 
 def test_inline_provider_requires_existing_input_permission_before_note_write(world):
-    ticket = advance(command(world, create(world), "request_input", reason="Supply report", human_actor_id="human-1"))
+    ticket = advance(command(world, create(world), "request_input", reason="Supply report", actor="operator", roles=("operator",), human_actor_id="human-1"))
     assert command(world, ticket, "provide_input", actor="human-1", roles=("viewer",),
                    evidence_note=inline_report()).status_code == 403
     assert note_count(world) == 0
@@ -440,10 +440,10 @@ def test_human_actionable_pages_push_down_filter_without_widening_visibility(wor
     direct[2] = advance(command(world, submitted, "return", actor="consultation-svc", roles=("service",),
                                 reason="Add missing source", review_source="mtg-next"))
     waiting = advance(command(world, late_assignment("persona", "persona-1", "waiting"), "request_input",
-                              reason="Supply licensed excerpt", human_actor_id="human-1"))
+                              reason="Supply licensed excerpt", actor="operator", roles=("operator",), human_actor_id="human-1"))
     foreign_human = late_assignment("human", "human-2", "other-human")
     foreign_waiting = advance(command(world, late_assignment("persona", "persona-1", "other-waiting"), "request_input",
-                                      reason="Supply other authorization", human_actor_id="human-2"))
+                                      reason="Supply other authorization", actor="operator", roles=("operator",), human_actor_id="human-2"))
     foreign_tenant = assignment("other-tenant", owner="human-1")
     foreign_tenant["meeting_action"]["assignee_kind"] = "human"
     create(world, foreign_tenant, tenant="tenant-b")
@@ -623,7 +623,7 @@ def test_owner_rejects_malformed_and_forged_commands_without_mutation(world):
     client = world[1]
     ticket = create(world)
     for fields in ({"action": {"status": "closed"}}, {"action": "submit", "evidence_refs": []},
-                   {"action": "request_input", "reason": "", "human_actor_id": "h"},
+                   {"action": "request_input", "reason": "", "human_actor_id": "operator"},
                    {"action": "start", "expected_revision": True},
                    {"action": "start", "owner": "other"}):
         response = command(world, ticket, "start", **{k: v for k, v in fields.items() if k != "action"}) if fields["action"] == "start" else client.patch(
@@ -709,3 +709,157 @@ def test_ordinary_unauthenticated_patch_preserves_nested_actor_id(world):
     updated = advance(client.patch(f"{URL}/{ordinary['ticket_id']}",
                                    json={"patch": {"status": "in_progress", "actor_id": "quant-1"}}))
     assert updated["lifecycle_history"][-1]["transitioned_by"] == "quant-1"
+
+
+def legacy_internal_request(world, *, recipient="consultation-svc", payload=None):
+    """Isolated pre-fix row fixture, never an operational repair path.
+
+    Same HTTP-created ticket/history as the old persona-pool-cycle command;
+    replace only the unchecked recipient as the old writer used to allow.
+    """
+    ticket = create(world, payload)
+    waiting = advance(command(world, ticket, "request_input", actor="persona-pool-cycle", roles=("service",),
+        human_actor_id="operator", reason="Owner source reads returned HTTP 400; baseline needs verification"))
+    row = world[2]._tickets_store.get(ticket["ticket_id"])
+    row["required_actor"] = recipient
+    row["input_request"]["human_actor_id"] = recipient
+    row["lifecycle_history"][-1]["input_request"]["human_actor_id"] = recipient
+    patch = {"action": "request_input", "expected_revision": 0, "idempotency_key": "request_input-0",
+             "human_actor_id": recipient, "reason": row["input_request"]["reason"]}
+    row["lifecycle_history"][-1]["command_digest"] = world[2]._action_digest(["persona-pool-cycle", patch])
+    world[2]._tickets_store.put(ticket["ticket_id"], row)
+    return advance(world[1].get(f"{URL}/{ticket['ticket_id']}", headers=headers()))
+
+
+@pytest.mark.parametrize("actor,roles", [("persona-1", ("persona",)),
+    ("persona-pool-cycle", ("viewer",)), ("persona-pool-cycle", ("service", "operator")),
+    ("other-service", ("service", "operator")), ("other-service", ("service",))])
+@pytest.mark.parametrize("recipient", ["consultation-svc", "persona-pool-cycle", "persona-1", "invented-human", "foreign-user"])
+def test_normal_callers_cannot_select_unverified_human(world, actor, roles, recipient):
+    ticket = create(world)
+    before = world[2]._tickets_store.get(ticket["ticket_id"])
+    denied = command(world, ticket, "request_input", actor=actor, roles=roles,
+                     human_actor_id=recipient, reason="Supply licensed observations")
+    assert denied.status_code == (404 if roles == ("service",) else 403), denied.text
+    assert world[2]._tickets_store.get(ticket["ticket_id"]) == before
+
+
+def test_operator_inbox_request_reply_and_concurrent_recovery(world):
+    original = legacy_internal_request(world)
+    assert original["revision"] == 1 and original["reviewer_id"] == original["required_actor"] == "consultation-svc"
+    before = copy.deepcopy(world[2]._tickets_store.get(original["ticket_id"]))
+    fields = {"resolution": "operator_input", "reason": "Reads recovered; licensed health window remains missing",
+              "missing_requirement": "Supply the licensed timestamped health-window observations"}
+    def repair(key="recover-original"):
+        return command(world, original, "recover_input_recipient", actor="staffed-operator", roles=("operator",),
+                       key=key, **fields)
+    # Same actor/key under contention produces one transition, no extra human task.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        responses = list(pool.map(lambda _: repair(), range(6)))
+    assert {r.status_code for r in responses} == {200}, [r.text for r in responses]
+    repaired = responses[0].json()
+    assert all(r.json() == repaired for r in responses)
+    assert repaired["ticket_id"] == original["ticket_id"] and repaired["revision"] == 2
+    assert repaired["required_actor"] == repaired["input_request"]["human_actor_id"] == "operator"
+    assert repaired["input_request"]["reason"] == fields["missing_requirement"]
+    assert repaired["lifecycle_history"][:2] == before["lifecycle_history"]
+    for name in ("meeting_action", "reviewer_id", "owner", "evidence_refs", "human_input", "review_decision"):
+        assert repaired.get(name) == original.get(name)
+    assert repair("stale-new-key").status_code == 409
+    params = {"meeting_linked": True, "human_actionable": True}
+    inbox = advance(world[1].get(URL, params=params, headers=headers("staffed-operator", ("operator",))))
+    assert [r["ticket_id"] for r in inbox["data"]] == [original["ticket_id"]]
+    assert advance(world[1].get(URL, params=params, headers=headers("unrelated", ("viewer",))))["data"] == []
+    resumed = advance(command(world, repaired, "provide_input", actor="staffed-operator", roles=("operator",),
+        evidence_note=inline_report("Licensed observations supplied by the actual local-test operator")))
+    assert resumed["ticket_id"] == original["ticket_id"] and resumed["required_actor"] == original["owner"]
+    assert resumed["human_input"]["provided_by"] == "staffed-operator"
+    assert advance(world[1].get(URL, params=params, headers=headers("staffed-operator", ("operator",))))["data"] == []
+    assert advance(repair())["revision"] == resumed["revision"]  # exact replay never rewinds
+    assert note_count(world) == 1
+    with world[2]._tickets_store._connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("actor,roles,tenant,status", [
+    ("consultation-svc", ("service",), "tenant-a", 403),
+    ("persona-pool-cycle", ("service", "operator"), "tenant-a", 403),
+    ("persona-1", ("persona",), "tenant-a", 403),
+    ("consultation-svc", ("reviewer",), "tenant-a", 403),
+    ("unrelated", ("viewer",), "tenant-a", 404),
+    ("staffed-operator", ("operator",), "tenant-b", 404),
+])
+def test_recovery_requires_same_tenant_human_operator(world, actor, roles, tenant, status):
+    ticket = legacy_internal_request(world)
+    before = world[2]._tickets_store.get(ticket["ticket_id"])
+    patch = {"action": "recover_input_recipient", "expected_revision": 1, "idempotency_key": "repair",
+             "resolution": "retry_persona", "reason": "Source read verified"}
+    resp = world[1].patch(f"{URL}/{ticket['ticket_id']}", json={"patch": patch}, headers=headers(actor, roles, tenant))
+    assert resp.status_code == status, resp.text
+    assert world[2]._tickets_store.get(ticket["ticket_id"]) == before
+
+
+@pytest.mark.parametrize("recipient", ["human-1", "foreign-user", "other-service"])
+def test_recovery_leaves_unverified_and_named_human_history_untouched(world, recipient):
+    ticket = legacy_internal_request(world, recipient=recipient)
+    before = world[2]._tickets_store.get(ticket["ticket_id"])
+    assert command(world, ticket, "recover_input_recipient", actor="operator", roles=("operator",),
+                   resolution="retry_persona", reason="Attempted repair").status_code == 409
+    assert world[2]._tickets_store.get(ticket["ticket_id"]) == before
+
+
+def test_recovery_source_retry_is_not_human_evidence_or_acceptance(world):
+    ticket = legacy_internal_request(world)
+    repaired = advance(command(world, ticket, "recover_input_recipient", actor="operator", roles=("operator",),
+        resolution="retry_persona", reason="Verified the exact three owner reads now return resolved evidence"))
+    assert repaired["action_state"] == "in_progress" and repaired["required_actor"] == ticket["owner"]
+    assert repaired["input_request"] == ticket["input_request"]
+    assert repaired["human_input"] is None and repaired["review_decision"] is None
+    assert repaired["evidence_refs"] == [] and repaired["reviewed_at"] is None
+    assert repaired["lifecycle_history"][:2] == ticket["lifecycle_history"]
+    assert note_count(world) == 0
+    assert command(world, repaired, "recover_input_recipient", actor="operator", roles=("operator",),
+                   resolution="retry_persona", reason="Again").status_code == 409
+
+
+@pytest.mark.parametrize("resolution", ["retry_persona", "operator_input"])
+def test_recovery_budget_and_capacity_preserve_original(world, resolution):
+    ticket = legacy_internal_request(world)
+    before = world[2]._tickets_store.get(ticket["ticket_id"])
+    fields = {"resolution": resolution, "reason": "文" * (2000 if resolution == "retry_persona" else 600)}
+    if resolution == "operator_input":
+        fields["missing_requirement"] = "文" * 2000
+    repaired = advance(command(world, ticket, "recover_input_recipient", actor="operator", roles=("operator",), **fields))
+    after = world[2]._tickets_store.get(ticket["ticket_id"])
+    event_bytes = len(json.dumps(after["lifecycle_history"][-1]).encode())
+    growth = len(json.dumps(after).encode()) - len(json.dumps(before).encode())
+    with world[2]._tickets_store._connect() as conn:
+        pg_bytes = conn.execute(f"SELECT octet_length(payload::text) FROM {world[2]._tickets_store.table} WHERE record_id=%s",
+                                (ticket["ticket_id"],)).fetchone()[0]
+    print("RECIPIENT_BUDGET " + json.dumps({"resolution": resolution, "event_encoded_bytes": event_bytes,
+        "row_growth_encoded_bytes": growth, "row_postgres_text_bytes": pg_bytes,
+        "row_encoded_bytes": len(json.dumps(after).encode()), "history_entries": len(after["lifecycle_history"])}))
+    assert len(after["lifecycle_history"]) == 3
+    assert event_bytes < 20000 and growth < 30000 and pg_bytes < world[2]._ACTION_MAX_BYTES
+    assert repaired["lifecycle_history"][:2] == ticket["lifecycle_history"]
+    # At capacity, preserve the original obligation; neither recovery branch
+    # creates notes, a second ticket nor a truncated audit trail.
+    before["lifecycle_history"] = [copy.deepcopy(before["lifecycle_history"][0]) for _ in range(255)] + [before["lifecycle_history"][-1]]
+    world[2]._tickets_store.put(ticket["ticket_id"], before)
+    assert command(world, ticket, "recover_input_recipient", actor="operator", roles=("operator",),
+                   key="capacity", **fields).status_code == 409
+    assert world[2]._tickets_store.get(ticket["ticket_id"]) == before and note_count(world) == 0
+
+
+@pytest.mark.parametrize("fields", [{}, {"resolution": "invented"}, {"resolution": "operator_input"},
+    {"resolution": "retry_persona", "missing_requirement": "cannot substitute fake input"},
+    {"resolution": "retry_persona", "reason": ""},
+    {"resolution": "operator_input", "missing_requirement": "x" * 2001},
+    {"resolution": "operator_input", "missing_requirement": "文" * 2000, "reason": "文" * 2000}])
+def test_recovery_refuses_invalid_resolution_and_unbounded_commands(world, fields):
+    ticket = legacy_internal_request(world)
+    before = world[2]._tickets_store.get(ticket["ticket_id"])
+    fields = {"reason": "Verified source read", **fields}
+    response = command(world, ticket, "recover_input_recipient", actor="operator", roles=("operator",), **fields)
+    assert response.status_code == 400, response.text
+    assert world[2]._tickets_store.get(ticket["ticket_id"]) == before

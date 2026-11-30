@@ -589,7 +589,7 @@ class ResearchWriteOwner:
             self._action_error("Meeting work requires an explicit owner action; status PATCH is forbidden", 400)
         fields = {"action", "expected_revision", "idempotency_key"}
         fields |= {"request_input": {"reason", "human_actor_id"}, "provide_input": {"evidence_refs", "evidence_note", "reason"},
-                   "recover_input_recipient": {"reason"},
+                   "recover_input_recipient": {"reason", "resolution", "missing_requirement"},
                    "submit": {"evidence_refs", "evidence_note"}, "return": {"reason", "review_source"},
                    "accept": {"reason", "review_source"}}.get(action, set())
         if set(patch) - fields:
@@ -635,15 +635,28 @@ class ResearchWriteOwner:
         elif action == "recover_input_recipient":
             request = ticket.get("input_request") or {}
             former = request.get("human_actor_id")
+            last = ticket["lifecycle_history"][-1]
             if (ticket["meeting_action"]["assignee_kind"] != "persona"
                     or not former or ticket.get("required_actor") != former
-                    or not self._action_internal_recipient(ticket, former)):
+                    or not self._action_internal_recipient(ticket, former)
+                    or last.get("action") != "request_input" or last.get("revision") != ticket["revision"]
+                    or last.get("input_request") != request):
                 self._action_error("Only a verified internal recipient can be recovered")
-            # Preserve the request (including its original timestamp/reason),
-            # prior history and all evidence. This is no human response/review.
+            # A human operator verifies the source reads before choosing retry,
+            # or identifies the evidence still missing. Neither is provide_input.
             self._action_text(patch.get("reason"), "reason")
-            updated["input_request"]["human_actor_id"] = "operator"
-            updated["required_actor"] = "operator"
+            resolution = patch.get("resolution")
+            if resolution == "retry_persona":
+                if "missing_requirement" in patch:
+                    self._action_error("Source retry cannot include a human requirement", 400)
+                target = "in_progress"
+                updated["required_actor"] = ticket["owner"]
+            elif resolution == "operator_input":
+                updated["input_request"].update(human_actor_id="operator",
+                    reason=self._action_text(patch.get("missing_requirement"), "missing_requirement"))
+                updated["required_actor"] = "operator"
+            else:
+                self._action_error("resolution must be retry_persona or operator_input", 400)
         elif action in {"submit", "provide_input"}:
             if "evidence_note" in patch:
                 note = patch["evidence_note"]
@@ -695,8 +708,8 @@ class ResearchWriteOwner:
                  "evidence_refs": updated.get("evidence_refs"), "human_input": updated.get("human_input"),
                  "input_request": updated.get("input_request"), "review_decision": updated.get("review_decision")}
         if action == "recover_input_recipient":
-            event["recipient_recovery"] = {"from_actor": former, "to_actor": "operator",
-                                           "reason": patch["reason"].strip()}
+            event["recipient_recovery"] = {"from_actor": former, "to_actor": updated["required_actor"],
+                                           "resolution": resolution, "reason": patch["reason"].strip()}
         updated["lifecycle_history"].append(event)
         if len(updated["lifecycle_history"]) > self._ACTION_HISTORY_MAX or len(json.dumps(updated).encode()) > self._ACTION_MAX_BYTES:
             self._action_error("Ticket history capacity reached; preserve obligation for owner intervention")

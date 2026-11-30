@@ -16,7 +16,7 @@ import pytest
 
 from services.consultation import meeting_outputs as mo
 from services.research.tests.test_meeting_action_tickets import (  # noqa: F401  (world is a pytest fixture)
-    URL, advance, assignment, command, create, headers, note, world,
+    URL, advance, assignment, command, create, headers, note, world, legacy_internal_request,
 )
 from services.persona.test_meeting_action_execution import action_system, propose  # noqa: F401
 from services.persona.test_persona_cycle_controller import system, memory_service, run  # noqa: F401
@@ -139,7 +139,7 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
         assert request_decision["status"] == "waiting_for_input", request_decision
         waiting = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
         assert waiting["revision"] == returned["revision"] + 1
-        resumed = advance(command(world, waiting, "provide_input", actor="human-1", roles=("human",),
+        resumed = advance(command(world, waiting, "provide_input", actor="human-1", roles=("operator",),
             evidence_note={"title": "Signed baseline", "body": "The exact baseline drawdown is 0.12.",
                            "source_refs": []}))
         assert resumed["required_actor"] == pid and resumed["review_decision"] == returned["review_decision"]
@@ -235,7 +235,7 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
         request_id = requested_packet["packet_id"]
         public_preceding[request_id]["persona_cycle"]["meeting_action_attempts"][0]["command"]["human_actor_id"] = "other-human"
         assert any(f.startswith("return_request_receipt_unbound:") for f in verify(receipt_only)[1])
-        public_preceding[request_id]["persona_cycle"]["meeting_action_attempts"][0]["command"]["human_actor_id"] = "human-1"
+        public_preceding[request_id]["persona_cycle"]["meeting_action_attempts"][0]["command"]["human_actor_id"] = "operator"
         public_preceding[request_id]["persona_cycle"]["decisions"][0]["status"] = "rejected"
         assert any(f.startswith("return_request_receipt_unbound:") for f in verify(receipt_only)[1])
         public_preceding[request_id]["persona_cycle"]["decisions"][0]["status"] = "waiting_for_input"
@@ -259,3 +259,45 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
     assert reason not in gateway["prompts"][pid]
     assert len([c for c in calls if c[0] == "POST"]) == 1
     assert len([c for c in calls if c[0] == "PATCH"]) == cycle_number
+
+
+@pytest.mark.parametrize("resolution", ["retry_persona", "operator_input"])
+def test_legacy_revision_one_recovery_returns_same_work_to_normal_persona_cycle(
+        world, action_system, monkeypatch, resolution):
+    controller, gateway, owner, cap, _ = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    original = legacy_internal_request(world, payload=assignment(owner=pid, subject="pool:" + pid))
+    tid = original["ticket_id"]
+    fields = {"resolution": resolution, "reason": "Operator verified internal reads and checked the exact evidence gap"}
+    if resolution == "operator_input":
+        fields["missing_requirement"] = "Supply the licensed signed baseline observations"
+    repaired = advance(command(world, original, "recover_input_recipient", actor="staffed-operator", roles=("operator",), **fields))
+    if resolution == "operator_input":
+        assert repaired["action_state"] == "waiting_for_input"
+        repaired = advance(command(world, repaired, "provide_input", actor="staffed-operator", roles=("operator",),
+            evidence_note={"title": "Signed local baseline", "body": "Licensed drawdown observations: 0.12"}))
+    def research_http(p, path, *, method="GET", body=None):
+        response = world[1].request(method, path, json=body,
+            headers=headers("persona-pool-cycle", ("service",), p["tenant_id"]))
+        if response.status_code >= 400:
+            raise HTTPError(path, response.status_code, response.text, None, None)
+        return response.json()
+    monkeypatch.setattr(controller.owners, "_action_http", research_http)
+    propose(gateway, tid, analysis="Baseline observations compared; all unsupported metrics remain unavailable.",
+            evidence_refs=(repaired.get("human_input") or {}).get("evidence_refs", []))
+    packet = controller.consume_run(persona, "job-1", run(1))
+    assert packet["persona_cycle"]["decisions"][0]["status"] == "submitted"
+    row, = packet["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"]
+    assert row["ticket_id"] == tid and row["revision"] == repaired["revision"]
+    submitted = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    assert submitted["ticket_id"] == tid and submitted["owner"] == pid
+    assert submitted["lifecycle_history"][:2] == original["lifecycle_history"]
+    assert submitted["action_state"] == "submitted" and submitted["required_actor"] == "consultation-svc"
+    assert submitted["review_decision"] is None  # recovery and execution never claim review
+    if resolution == "retry_persona":
+        assert submitted["human_input"] is None
+    else:
+        assert submitted["human_input"]["provided_by"] == "staffed-operator"
+    params = {"meeting_linked": True, "human_actionable": True}
+    assert advance(world[1].get(URL, params=params, headers=headers("staffed-operator", ("operator",))))["data"] == []
