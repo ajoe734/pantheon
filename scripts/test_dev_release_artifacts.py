@@ -2095,6 +2095,7 @@ def test_remote_failure_rejects_invalid_new_call_metadata(bad):
 def test_restore_never_defers_guard_or_non_compose_failures(stack_case, monkeypatch, failure):
     _, docker, _, _, _, _, _ = stack_case
     docker.mutate_to_candidate()
+    docker.calls.clear()  # exclude baseline capture's existing protection tags
     original_call = docker.call
     readbacks = []
     def call(*args, **kwargs):

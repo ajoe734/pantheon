@@ -317,11 +317,11 @@ def docker_call_identity(args):
                 subcommand = word
                 break
             index += 1
-        if subcommand == "up":
+        if subcommand in ("up", "config"):
             index += 1
             while index < len(args):
                 word = args[index]
-                if word in ("--pull", "--wait-timeout", "--timeout", "--scale"):
+                if word in ("--pull", "--wait-timeout", "--timeout", "--scale", "--format"):
                     index += 2
                     continue
                 if not word.startswith("-") and SERVICE_NAME.fullmatch(word):

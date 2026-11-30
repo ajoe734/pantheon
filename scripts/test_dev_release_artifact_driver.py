@@ -2089,6 +2089,8 @@ class DeadlineChild:
 @pytest.mark.parametrize('args,seconds,operation,names', [
     (('image', 'inspect', IDS[0]), 640, 'image inspect', []),
     (('image', 'load', '--input', '/private/archive.tar'), 640, 'image load', []),
+    (('compose', '-f', '/private/secret.yml', 'config', '--images', 'source-ingest'),
+     640, 'compose config', ['source-ingest']),
     (('stop', 'private-container'), 640, 'stop', []),
     (('start', 'private-container'), 640, 'start', []),
     (('tag', IDS[0], 'pantheon-operator-bff'), 640, 'tag', []),

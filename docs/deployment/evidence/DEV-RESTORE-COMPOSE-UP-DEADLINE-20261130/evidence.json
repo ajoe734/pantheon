@@ -4,7 +4,7 @@
   "reviewer": "Claude2",
   "problem_class": "RC1 WP1.3/WP1.5 exact-artifact compensation; docs/operations/problem-register.md automatic BFF exact-artifact restore failed row",
   "delivery": {
-    "source": "in_progress",
+    "source": "ready_for_review; not merged",
     "hosted": "pending next qualifying Root; no deployment performed by this task"
   },
   "acceptance_amendment": {
@@ -121,7 +121,9 @@
         }
       }
     ],
-    "source_sha256": "46237c623afc98cbb4df4b62f02d0032a5083e1d8c70531a67238fcf5c865f9b"
+    "source_sha256": "46237c623afc98cbb4df4b62f02d0032a5083e1d8c70531a67238fcf5c865f9b",
+    "reproducer_python": "import json\nfrom pathlib import Path\nimport subprocess\nimport types\nfrom unittest.mock import patch\nfrom scripts import dev_release_artifact_driver as driver\n\nhistorical = types.ModuleType('historical_driver')\nhistorical.__file__ = driver.__file__\nexec(compile(subprocess.check_output(['git', 'show', 'f763748ea:scripts/dev_release_artifact_driver.py'], text=True), 'dev_release_artifact_driver.py', 'exec'), historical.__dict__)\n\nclass Barrier:\n    def check(self): pass\nclass Child:\n    returncode = None\n    def __enter__(self): return self\n    def __exit__(self, *args): pass\n    def poll(self): return self.returncode\n    def terminate(self): self.returncode = -15\n    def communicate(self, **kwargs): return '', ''\n\nrows = []\ncommands = [('image','inspect','sha256:'+'1'*64),\n            ('compose','-p','pantheon','-f','/private/baseline.yml','up','-d','--no-deps','--force-recreate','--wait','--wait-timeout','120',*driver.a.SERVICES),\n            ('compose','-p','pantheon','-f','/private/baseline.yml','up','-d','--no-deps','--force-recreate','source-ingest','registry')]\nfor args in commands:\n    with patch.object(historical.subprocess, 'Popen', return_value=Child()), patch.object(historical.time, 'monotonic', side_effect=[0,301]):\n        try:\n            historical.GuardedDocker(Barrier()).call(*args)\n        except historical.a.ArtifactError as error:\n            record = historical.a.failure_record(error, 'restore')\n            assert record == {'status':'error','error_code':'DEV_ARTIFACT_OPERATION_FAILED','failure_stage':'restore','failure_kind':'contract','failure_location':'dev_release_artifact_driver.py:142','exit_code':75}, record\n            rows.append({'fixture_call':driver.a.docker_call_identity(args)[0], 'fixture_services':driver.a.docker_call_identity(args)[1], 'record':record})\nprint(json.dumps(rows, indent=2))\n",
+    "reproduce_command": ".venv-pantheon/bin/python3 -c 'import json; exec(json.load(open(\"docs/deployment/evidence/DEV-RESTORE-COMPOSE-UP-DEADLINE-20261130/evidence.json\"))[\"historical_reproduction\"][\"reproducer_python\"])'"
   },
   "implementation": {
     "deadline_formula": "min(900, max(300, ceil(max(start_period + interval * retries + timeout for selected enabled healthchecks) + 120)))",
@@ -148,12 +150,6 @@
     "existing_tests_deleted": false,
     "assertions_weakened": false,
     "fixture_plumbing": "Fake Docker and forwarding wrappers accept/forward the timeout_seconds keyword.",
-    "changed_assertions": [
-      {
-        "test": "test_restore_loads_retained_ids_without_build_pull_or_owner_commands",
-        "change": "Select the first compose up instead of the first compose call, because a config render now precedes up. All original command safety, service, image override and cleanup assertions remain."
-      }
-    ],
     "new_coverage": [
       "selected-service deadline formula, compound duration units, defaults, disabled healthchecks and 900 second cap",
       "actual guarded timeout on image inspect/load, stop/start/tag and trio/stack up; safe failure metadata, elapsed time and pre-call deadline logging",
@@ -161,16 +157,68 @@
       "created services and wrong images are named; multiple failures are retained; guard cancellation and non-compose errors fail immediately",
       "CAS accepts expected partial replacement after CLI failure while cancellation remains enforced",
       "remote diagnostic validation rejects malformed metadata and no secret/env/path enters new fields"
-    ]
+    ],
+    "existing_assertion_ast_comparison": [
+      {
+        "path": "scripts/test_dev_release_artifacts.py",
+        "existing_test_functions": 104,
+        "existing_assertions": 257,
+        "all_existing_tests_and_assertions_preserved": true
+      },
+      {
+        "path": "scripts/test_dev_release_artifact_driver.py",
+        "existing_test_functions": 86,
+        "existing_assertions": 217,
+        "all_existing_tests_and_assertions_preserved": true
+      }
+    ],
+    "changed_test_setup": [
+      {
+        "test": "test_restore_loads_retained_ids_without_build_pull_or_owner_commands",
+        "change": "Select the first compose up instead of the first compose call, because a config render now precedes up. All original command safety, service, image override and cleanup assertions remain."
+      }
+    ],
+    "changed_assertions": []
   },
   "validation": {
-    "status": "collecting",
+    "status": "passed",
     "commands": [
       "timeout 900 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifacts.py",
       "timeout 900 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifact_driver.py",
       "git diff --check"
     ],
-    "preliminary": "27 focused tests passed; an earlier broad batch was explicitly interrupted after identifying two fixture forwarding errors (2 failed,145 passed,2 skipped; exit 2), fixed without assertion changes; that batch is not claimed passed."
+    "preliminary": "27 focused tests passed; an earlier broad batch was explicitly interrupted after identifying two fixture forwarding errors (2 failed,145 passed,2 skipped; exit 2), fixed without assertion changes; that batch is not claimed passed. A later 35-case expanded focus batch found a new test counting capture-time protection tags as restore tags (1 failed,34 passed); its call history was reset before restore, without a runtime change. Final exact-tree batches supersede preliminary runs. The earlier primitive batch was interrupted after the fatal/tolerated failure aggregation change so the final source would be exercised (150 passed,2 skipped; exit 2, not a passed batch).",
+    "driver": {
+      "command": "timeout 900 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifact_driver.py",
+      "exit_code": 0,
+      "result": "306 passed in 90.24s",
+      "output_sha256": "45fea822b9f10e588343bbd8cab94315e6e0e788e3967cd015dac1180df8516a"
+    },
+    "primitives": {
+      "command": "timeout 900 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifacts.py",
+      "exit_code": 0,
+      "result": "212 passed, 2 skipped in 374.59s",
+      "output_sha256": "2add31f1cea6f1645c4bddcf9b49aa543ddc4e1c6a29e2312ed2b6135905bb77"
+    },
+    "total": {
+      "passed": 518,
+      "skipped": 2,
+      "failed": 0
+    },
+    "scope_check": {
+      "command": "git diff --check; git diff origin/dev --name-only",
+      "exit_code": 0,
+      "paths": [
+        "docs/deployment/evidence/DEV-RESTORE-COMPOSE-UP-DEADLINE-20261130/evidence.json",
+        "scripts/dev_release_artifact_driver.py",
+        "scripts/dev_release_artifacts.py",
+        "scripts/test_dev_release_artifact_driver.py",
+        "scripts/test_dev_release_artifacts.py"
+      ]
+    },
+    "base_sha": "d4bc901283aabf5c2fcccfb8a636559e005be3ac",
+    "coverage_note": "The primitive batch began before the two-line config-subcommand service-name parser extension; the final 306-case driver batch includes that extension and its new config-service timeout case. The up parser and restore behavior exercised by the complete primitive batch are unchanged by that extension.",
+    "historical_reproducer_rerun": "The committed evidence reproducer was rerun from its embedded Python using git show f763748ea; output compared byte-for-byte equal to the three recorded historical cases; exit 0."
   },
   "runtime_budget": {
     "cadence": "Only an explicitly invoked existing artifact restore, never a recurring job.",
@@ -182,7 +230,9 @@
     "daily_persistent_growth_bytes": 0,
     "count_cap": "At most three additional read-only compose config calls and three pre-up log records per restore. At most three nested failure records; service lists retain existing maximum of 64, stderr excerpts retain existing 4096-character redaction bound.",
     "size": "Each added pre-up record is at most roughly 4.5 KiB at 61 services and the existing service-name limit. New per-call metadata is bounded by 64 names; nested diagnostics are bounded by three failures. No additional Docker image, archive, tag, cache or output file is created.",
-    "cap_and_cleanup": "Compose up call deadline capped at 900 seconds, other Docker calls 300 seconds. Existing restore temp directory/override cleanup and existing Actions log retention apply. Existing images/protect tags/archives retain their existing owners and retention."
+    "cap_and_cleanup": "Compose up call deadline capped at 900 seconds, other Docker calls 300 seconds. Existing restore temp directory/override cleanup and existing Actions log retention apply. Existing images/protect tags/archives retain their existing owners and retention.",
+    "daily_log_growth": "Invocation-driven: at most three added deadline lines plus one bounded failure document per restore. Existing Actions logs gain less than 256 KiB per failed restore at the 61-service historical scale, including worst-case JSON Unicode escaping and duplicated innermost stderr, multiplied by restore invocations that day. No new log file or retention policy; no autonomous daily writer growth.",
+    "daily_persistent_growth_scope": "New independently retained runtime files/tables only; the invocation-dependent increase in existing Actions logs is stated separately."
   },
   "scope_guard": {
     "allowed_files": [
