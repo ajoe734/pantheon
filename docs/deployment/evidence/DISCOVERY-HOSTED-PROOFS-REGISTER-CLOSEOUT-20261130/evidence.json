@@ -1,0 +1,191 @@
+{
+  "task_id": "DISCOVERY-HOSTED-PROOFS-REGISTER-CLOSEOUT-20261130",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "kind": "documentation_only",
+  "runtime_budget": "none: no writer, job or cadence",
+  "measured_by": "coordinator conversation 2dc972b7, read-only on hosted dev, 2026-11-29/30",
+  "source_document": ".orchestrator/assistant-dev-packets/sources/discovery-hosted-proofs-register-closeout-20261130/EXECUTION_TASKS.md",
+  "note": "Numbers are copied from the source document as measured by 2dc972b7; this task did not re-derive them.",
+  "rows": {
+    "A_same_article_paid_again": {
+      "register_row": "Same article paid for again on every hourly collector refetch",
+      "proofs": [
+        {
+          "metric": "card-step paid answers per distinct source",
+          "value": "371/366 = 1.014",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite (card-step paid answers / distinct sources), PR #7957",
+          "date": "2026-11-29 full UTC day",
+          "limit": 1.2,
+          "task": "DISTILLATION-SAME-ARTICLE-REPAID-PER-REFETCH-20261127"
+        },
+        {
+          "metric": "card-step paid answers per distinct source",
+          "value": "304/304 = 1.00",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite, PR #7957",
+          "date": "2026-11-30 00:00-10:00Z",
+          "limit": 1.2,
+          "task": "DISTILLATION-SAME-ARTICLE-REPAID-PER-REFETCH-20261127"
+        },
+        {
+          "metric": "news versions per article after switch",
+          "value": "1,127 rows for 1,127 articles = 1.0; 0 superseded closures; 9.2 MB/day",
+          "source": "SOURCE-VERSION-DIGEST-COLLECTOR-RUN-FIELDS-20261127 executable probe on hosted, PR #7996",
+          "date": "2026-11-29 about 09:50Z",
+          "state": "accepted",
+          "task": "SOURCE-VERSION-DIGEST-COLLECTOR-RUN-FIELDS-20261127"
+        },
+        {
+          "metric": "news versions per article, 24 h before switch",
+          "value": "1,633 rows for 244 articles = 6.69; 1,528 superseded closures; 15.3 MB/day",
+          "source": "same probe, PR #7996",
+          "date": "24 h before the switch"
+        },
+        {
+          "metric": "earlier probe run",
+          "value": "stopped on its own 15 s progress deadline; the rerun is the result",
+          "source": "same probe, PR #7996",
+          "date": "2026-11-29 04:11Z"
+        },
+        {
+          "metric": "calls split",
+          "value": "400 calls, 3 compile, extraction 397 for 383 sources = 1.037",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite calls.compile_calls, PR #8031",
+          "date": "2026-11-29",
+          "limit": 1.5,
+          "task": "L2-CALLS-PER-SOURCE-SPLIT-EXTRACTION-AND-COMPILE-20261128"
+        },
+        {
+          "metric": "calls split",
+          "value": "400 calls, 80 compile, extraction 320 for 309 sources = 1.036",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite calls.compile_calls, PR #8031",
+          "date": "2026-11-30 (cap reached about 10:00Z)",
+          "limit": 1.5,
+          "task": "L2-CALLS-PER-SOURCE-SPLIT-EXTRACTION-AND-COMPILE-20261128"
+        },
+        {
+          "metric": "unsent calls not charged",
+          "value": 2,
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite, PR #7998",
+          "date": "2026-11-29"
+        }
+      ],
+      "disposition_1_correction": {
+        "replaced_text": "about 18.2k sources across all types, 12.0k by 08:20Z ... this wave does not recur; the first 24 h #7996 proof window includes about 953 of these news sources",
+        "wave": "rolling: each pre-switch source re-registers once when its newest pre-switch row is compacted by the 7-day prune (gap 7.0-8.1 days), never again",
+        "re_registered_by_2026-11-28T11:15Z": "about 17.5k",
+        "re_register_2026-11-29_to_about_2026-12-05T04:00Z": {
+          "total": "about 18.4k",
+          "news": "about 2.66k (1.24k dated 11/23)",
+          "twse_tpex_official": "14.2k",
+          "finmind": "0.9k",
+          "taifex": "0.5k",
+          "papers": 41
+        },
+        "total": "about 36k (not 18.2k)",
+        "source": "coordinator 2dc972b7 read-only measurement of source storage compaction/re-registration, source document Row A",
+        "disposition": "unchanged: accepted one-time cost per source, no fix"
+      }
+    },
+    "B_strategy_discovery_produces_nothing": {
+      "register_row": "Strategy discovery produces nothing although every stage was merged and reported done",
+      "state": "open (unchanged)",
+      "facts": [
+        {
+          "metric": "cards with input outside catalogue",
+          "value": "0 of 78 testable; 3 needs_data cards with dataset names not in catalogue",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite, PR #8012 (deployed)",
+          "date": "2026-11-30",
+          "task": "L2-HYPOTHESIS-CARD-CATALOGUE-GROUNDED-20261128"
+        },
+        {
+          "metric": "cards and citation rejections",
+          "value": "3 cards, 63 citation rejections (60 normalized_match=true)",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite, PR #8062 (merged 2026-11-29 10:25Z, deployed on 11/29 Root 7a71cef60)",
+          "date": "2026-11-29",
+          "task": "L2-CITATION-OFFSETS-ANCHORED-BY-EXACT-QUOTE-20261129"
+        },
+        {
+          "metric": "cards and citation rejections",
+          "value": "81 cards (78 testable), 10 citation rejections (7 normalized-only, 3 absent quotes); every card had 3 to 9 re-anchored spans",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite, PR #8062",
+          "date": "2026-11-30 00:00-10:00Z"
+        },
+        {
+          "metric": "template search attempts",
+          "value": "0; template_search_unavailable:survivorship_unattested:includes_delisted,includes_suspended",
+          "source": "research runs rrun-20261130-042 (10:08Z) and rrun-20261130-043 (10:12Z), PR #8060 deployed on Root 25 ae9c13503",
+          "date": "2026-11-30",
+          "task": "DISCOVERY-PROBE-TEMPLATE-SEARCH-ZERO-ATTEMPTS-NOT-PASSED-20261129"
+        },
+        {
+          "metric": "rule_drafts after #8062",
+          "value": 0,
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite",
+          "date": "since 2026-11-29",
+          "task": "L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130 (open)"
+        },
+        {
+          "metric": "not_expressible answer-shape defects",
+          "value": "48 of 60 (35 missing strategy_logic.kind, 12 controls not a list, 1 KeyError inputs)",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite compile answers",
+          "date": "2026-11-30",
+          "task": "L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130 (open)"
+        },
+        {
+          "metric": "model A/B (operator approved 2026-11-30)",
+          "date": "2026-11-30",
+          "source": "30 random sources answered on 11/30, production prompt, both models, replayed through the production extractor on throwaway ledgers; recorded answers at /home/chloe_ong_dev_cctech_support_com/claude-evidence/l2-model-ab-20261130/ on the dev host",
+          "baseline_question": "news card-or-rejected 68% to 16% after 11/28: model switch or catalogue prompt",
+          "opus_4_8": {
+            "cards": 5,
+            "testable": 5,
+            "no_hypothesis": 22,
+            "rejected": 1,
+            "schema_mismatch": 2,
+            "median_output_tokens": 75,
+            "median_latency_s": 7.5
+          },
+          "gpt_6_2_sol_openai_api_2": {
+            "cards": 14,
+            "testable": 6,
+            "needs_data_outside_catalogue": 8,
+            "no_hypothesis": 8,
+            "failures": 8,
+            "timeouts_90s": 6,
+            "invalid_json": 2,
+            "median_output_tokens": 1417,
+            "median_latency_s": 33
+          },
+          "result": "card-count drop is the model; testable cards equal (5 against 6); compile-shape defect with both models",
+          "decision": "none recorded; model choice unchanged"
+        },
+        {
+          "metric": "Opus hypothesis_card anyOf schema violations",
+          "value": "about 7%: 2 of 30 in A/B; 16 failed events on 11/30 (15 OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH, 1 OPENCLAW_TOOL_ARGS_INVALID_JSON) recorded without token usage",
+          "source": "L2 ledger /data/source-ingest/l2_extraction_ledger.sqlite failed events and the A/B",
+          "date": "2026-11-30",
+          "task": "none yet (residual; class owner's next decision)"
+        }
+      ]
+    },
+    "C_two_openai_keys": {
+      "register_row": "Operator instruction 2026-11-18: gpt-5.6-sol becomes gpt-6.2-sol; the operator supplied two OpenAI API keys that belong to two organizations",
+      "state": "open (unchanged)",
+      "instance": {
+        "metric": "openai-api organization spend limit",
+        "value": "code=organization_spend_limit_exceeded type=insufficient_quota; billing failover; openai-api-2/gpt-6.2-sol answered in the same minute",
+        "source": "gateway log, structured call forced to openai-api/gpt-6.2-sol during the A/B (2dc972b7)",
+        "date": "2026-11-30 12:08Z",
+        "decision": "operator billing decision"
+      }
+    }
+  },
+  "verification": {
+    "field_count_command": "awk -F'|' '/^\\|/{c[NF]++} END{for(k in c) print \"NF=\"k\" \"c[k]}' docs/operations/problem-register.md",
+    "whole_file_after": "NF=5 311;NF=6 3;NF=7 1;",
+    "whole_file_origin_dev_before": "NF=5 311;NF=6 3;NF=7 1;",
+    "edited_rows": "line 253 NF=5;line 257 NF=5;line 333 NF=5;",
+    "note": "NF=5 means exactly five pipe-separated fields (three table columns). The three edited rows are NF=5; the NF=6/7 lines are pre-existing and unchanged (same counts on origin/dev)."
+  }
+}
