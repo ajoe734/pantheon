@@ -8399,6 +8399,8 @@ def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_p
         assert report(corrupt)["exit_code"] == 1
         corrupt["paper_state"]["recent_order_events"] = []
         assert report(corrupt)["exit_code"] == 77
+        corrupt["paper_state"]["recent_order_events"] = [{**fills[0], "event_type": "order_rejection"}]
+        assert report(corrupt)["exit_code"] == 1
         # The BFF's actual read port returns this one owner book for the persona.
         from types import SimpleNamespace
         from services.control_plane.bff.ports.persona_pool import PersonaPoolViewsPort
@@ -8420,6 +8422,7 @@ def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_p
         destination.enqueue(signals[0])  # transport replay uses the original signal-id fence
         repeated = service.drain_once()
         assert repeated["paper_state"]["processed_signal_count"] == 2
+        assert report(repeated)["exit_code"] == 0
         assert len(MemberVirtualBooks(tmp_path / "books.json").books) == 1
         assert len(MemberVirtualBooks(tmp_path / "books.json").books[key]["observations"]) == 2
     finally:

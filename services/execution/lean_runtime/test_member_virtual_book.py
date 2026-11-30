@@ -811,3 +811,11 @@ def test_publication_migrates_one_scope_and_replay_cannot_restore_obsolete_key(t
     [book] = books.books.values()
     assert book["admitted_at"] == admitted["joined_at"]
     assert [row["event_time"][:10] for row in book["observations"]] == ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"]
+    # A publication may also replace the immutable member version/checksum.
+    revised = {**admitted, "version": "2", "checksum": "sha256:revised"}
+    mark("newer", "revised-envelope", "2026-12-04", {"member-a": revised})
+    frozen = deepcopy(books.books)
+    assert len(frozen) == 1
+    mark("new", "old-envelope", "2026-12-01", {"member-a": member})
+    assert books.books == frozen
+    assert MemberVirtualBooks(path).books == frozen

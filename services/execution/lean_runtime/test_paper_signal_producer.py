@@ -5741,6 +5741,7 @@ def retirement_r2_case(*, with_replacement_decision=True):
 def test_r2_shared_runtime_routes_original_identity_once_in_target_open_order():
     producer, stores, old, new, pending = retirement_r2_case()
     now = "2026-12-02T09:00:00Z"
+    new["metadata"]["private_configuration"] = {"opaque": "do-not-copy-to-settlement"}
     assert producer.tick([new, old], now) == {old["binding_id"]: 1, new["binding_id"]: 1}
     assert producer.tick([old, new], now) == {old["binding_id"]: 0, new["binding_id"]: 0}
     assert stores[old["binding_id"]].queue_depth() == 0
@@ -5751,6 +5752,8 @@ def test_r2_shared_runtime_routes_original_identity_once_in_target_open_order():
     assert origin["binding_id"] == old["binding_id"] and origin["artifact_version"] == old["artifact_version"]
     assert first["binding_id"] == new["binding_id"] and first["timestamp"] == now
     assert first["metadata"]["market_price"] == 220
+    saved = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
+    assert saved["release_binding"]["metadata"] == {}
     for signal, p in zip(signals, pending):
         store = stores[p["binding_id"]]
         did = p["decision_id"]

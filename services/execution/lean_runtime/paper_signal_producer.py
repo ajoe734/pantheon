@@ -2532,6 +2532,19 @@ class PaperSignalProducer:
         self._daily_bar_reader = daily_bar_reader or official_daily_open_reader
         self._telemetry_for = telemetry_for or _decision_telemetry
 
+    @staticmethod
+    def _lifecycle_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
+        """Freeze only lifecycle identity, never opaque binding configuration."""
+        binding_metadata = binding.get("metadata") or {}
+        snapshot = {key: value for key, value in binding.items() if key in {
+            "binding_id", "runtime_id", "capital_pool_id", "artifact_id", "artifact_version",
+            "plan_id", "deployment_plan_id", "persona_capital_binding_id", "persona_id",
+            "sponsor_persona_id", "deployment_stage", "deployment_mode", "effective_at",
+            "tenant_id", "environment",
+        }}
+        snapshot["metadata"] = {key: binding_metadata[key] for key in ("persona_id", "sponsor_persona_id") if key in binding_metadata}
+        return snapshot
+
     def _decision_journey(
         self, store: Any, binding: Mapping[str, Any], pending: Mapping[str, Any],
     ) -> Mapping[str, Any]:
@@ -2545,14 +2558,7 @@ class PaperSignalProducer:
         metadata = {key: out_metadata[key] for key in ("persona_id", "sponsor_persona_id") if key in out_metadata}
         plan = pending["plan"]
         parked_at = plan.get("decision_time") or out_metadata.get("decision_time") or out_metadata["market_input_event_time"]
-        binding_metadata = binding.get("metadata") or {}
-        binding = {key: value for key, value in binding.items() if key in {
-            "binding_id", "runtime_id", "capital_pool_id", "artifact_id", "artifact_version",
-            "plan_id", "deployment_plan_id", "persona_capital_binding_id", "persona_id",
-            "sponsor_persona_id", "deployment_stage", "deployment_mode", "effective_at",
-            "tenant_id", "environment",
-        }}
-        binding["metadata"] = {key: binding_metadata[key] for key in ("persona_id", "sponsor_persona_id") if key in binding_metadata}
+        binding = self._lifecycle_binding(binding)
         signal = json.loads(json.dumps(out))
         # Deterministic fallback also preserves identity if the identity write fails.
         seed = str(uuid.uuid5(uuid.NAMESPACE_URL, "paper-decision:" + decision_id))
@@ -2826,8 +2832,7 @@ class PaperSignalProducer:
                 context = ({"retired_binding_id": binding_id, "retired_at": b_dict["retired_at"],
                             "replacement_binding_id": replacement_binding["binding_id"],
                             "target_open_before_retirement": True,
-                            "release_binding": {key: value for key, value in replacement_binding.items()
-                                                if key in journey["binding"]} if journey else None,
+                            "release_binding": self._lifecycle_binding(replacement_binding),
                             } if retired else None)
                 advance_decision(store, decision_id, reader, now=now, settlement_context=context)
             except Exception as exc:  # noqa: BLE001 - a reader fault leaves the decision pending
@@ -3437,7 +3442,8 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     # An immutable outcome from before retirement is outside this proof.
                     continue
                 row = {"decision_id": did, "retired_binding_id": bid,
-                       "target_open_before_retirement": pre, "outcome": (settled or {}).get("status")}
+                       "target_open_before_retirement": pre, "outcome": (settled or {}).get("status"),
+                       "reason": (settled or {}).get("reason")}
                 rows.append(row)
                 if not settled:
                     waiting.append("settlement_pending:" + did)
@@ -3468,7 +3474,12 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
                 sid = pending["decision_out"]["signal_id"]
                 events = (runtime.get("paper_state") or {}).get("recent_order_events") or []
+                if any(e.get("event_type") == "order_rejection" and
+                       (e.get("metadata") or {}).get("signal_id") == sid for e in events):
+                    failures.append("runtime_rejection:" + did)
+                    continue
                 outcomes = [e for e in events if (e.get("metadata") or {}).get("signal_id") == sid
+                            and (e.get("metadata") or {}).get("noop_reason") != "duplicate_signal_id"
                             and e.get("event_type") in {"paper_fill_simulated", "paper_order_simulated"}]
                 if not outcomes:
                     waiting.append("runtime_outcome_not_retained:" + did)

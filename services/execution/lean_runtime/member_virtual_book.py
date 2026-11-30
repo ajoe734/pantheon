@@ -526,6 +526,15 @@ class MemberVirtualBooks:
                                        virtual_only=member["virtual_only"])
                         candidate[key] = carried
                 else:
+                    # A replay of a replaced member version cannot reconstruct its
+                    # discarded scope and delete that member's newer current book.
+                    newer = [b for b in candidate.values() if b["member_id"] == member_id
+                             and b["symbol"] == symbol and b["observations"]
+                             and at <= datetime.fromisoformat(b["observations"][-1]["event_time"].replace("Z", "+00:00"))]
+                    if newer:
+                        current_keys.update(json.dumps([b["binding_id"], b["envelope_checksum"], member_id, symbol])
+                                            for b in newer)
+                        continue
                     legacy = self._carry_legacy(member_id, member, symbol)
                     if legacy is not None:
                         legacy.update(binding_id=binding_id, envelope_checksum=envelope_checksum,
