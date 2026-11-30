@@ -9,7 +9,7 @@
     "dependency_track": "functional"
   },
   "delivery": {
-    "source": "PR #8124 refreshed with dev 9a6ad75a5 and Collector repair #8125; scoped validation passed; fresh exact-head Claude review and required GitHub checks remain mandatory before supervisor integration",
+    "source": "PR #8124 refreshed with dev 9a6ad75a5 and Collector repair #8125; Claude's AC6 health regression return addressed in anchor e1954f854; fresh exact-head Claude review and required GitHub checks remain mandatory before supervisor integration",
     "hosted": "pending deployment and first natural publication after switch",
     "no_hosted_mutation_performed": true,
     "pr": "https://github.com/ajoe734/pantheon/pull/8124"
@@ -19,7 +19,7 @@
     "Targets strictly before retired_at use the unchanged reconciled-only open reader, original expires_at and SET NX settlement. Existing terminal settlements are never rewritten or newly released.",
     "Targets at/after retirement, or without a compatible active successor, keep superseded_by_publication and target_open_before_retirement. Servant paper-book bindings remain excluded.",
     "Release retains decision_id/signal_id/journey_id, pinned member views and artifact provenance in metadata.decision_origin; only execution binding and execution timestamp change. Original decision timestamp stays in the immutable pending/journey and decision_origin.",
-    "A shared queue receives retired and replacement pending decisions sorted by execution_target_bar_start, independent of discovery order. An unavailable earlier target holds later marks until it settles or expires; current decision generation and unrelated queues continue.",
+    "A shared queue receives retired and replacement pending decisions sorted by execution_target_bar_start, independent of discovery order. An unavailable earlier target holds later marks until it settles or expires; current decision generation and unrelated queues continue. The ordering hold reports degraded only if that target is due and a strictly later target is scheduled; future targets and pending targets without a later mark retain ordinary active-binding health.",
     "Missing official prices expire normally. Expiry after retirement emits under the frozen replacement binding identity while retaining the original journey/parent and retired decision origin.",
     "Member books migrate immutable member/symbol history into the current binding/envelope key and delete obsolete scope copies. Duplicate/noop replay cannot restore an obsolete scope. admitted_at is first supplied by replacement-version joined_at and is write-once.",
     "Replacement expiry snapshots reuse the lifecycle identity whitelist; opaque binding configuration is not copied into settlement records. Replay of an obsolete member version/checksum cannot replace its newer current book."
@@ -138,6 +138,46 @@
     ],
     "ci": "Publishing this evidence triggers required checks on the fresh PR head. Their actual terminal results must be read from GitHub; prior-head successes and expected pre-review canonical-gate failures are not fresh-head approval. No gate waiver or auto-merge is authorized.",
     "hosted": "Original AC9 remains external_wait; exact deployment identity, first natural retirement and decision-by-decision runtime readback are still required."
+  },
+  "review_return_ac6": {
+    "reviewed_head": "9435afd2b3997214983ee858b79591061869d028",
+    "reviewer": "Claude",
+    "anchor_commit": "e1954f8547faab05f237359f6e39292152f603e6",
+    "finding": "The shared-successor schedule unconditionally degraded the replacement binding on its normal future next-open decision after successfully releasing the retired decision, and repeated the false alarm on subsequent ticks.",
+    "repair": "Keep the first unsettled target's ordering break. Report earlier_target_settlement_pending only when target_open <= now and the sorted schedule contains a strictly later target. No settlement, expiry, admission, writer, cadence, retention, ledger or publication semantics changed.",
+    "tests": [
+      "test_r2_replacement_pending_next_open_preserves_healthy_binding: Dec 1 23:30Z releases the retired order once, keeps the replacement's Dec 2 open pending, and reports degraded_bindings == {}; repeat at 23:45Z stays healthy with one queued order.",
+      "test_r2_missing_open_without_later_target_is_ordinary_pending: a due missing official open without a later scheduled decision stays pending with no degraded binding.",
+      "test_r2_missing_open_waits_without_overtaking_then_expires_or_uses_timely_official_row: missing earlier official open still reports the ordering hold and leaves the replacement unsettled; expiry unblocks it and clears degraded health."
+    ],
+    "validation": [
+      {
+        "command": "env TMPDIR=/tmp/paper-r2-health-suite.vWI4RH TMP=/tmp/paper-r2-health-suite.vWI4RH TEMP=/tmp/paper-r2-health-suite.vWI4RH timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --basetemp=/tmp/paper-r2-health-suite.vWI4RH/pytest --disable-warnings --maxfail=3 --tb=short",
+        "exit_code": 0,
+        "result": "354 passed, 47 warnings, 59 subtests passed in 100.87s; includes real runtime admission, sizing, dedup, ordered member marks and BFF readback"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed=true; 382 entries, 4 waivers, failures=[]"
+      },
+      {
+        "command": "env TMPDIR=<isolated mktemp root> TMP=<same> TEMP=<same> timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py -k r2 --basetemp=<same>/pytest --disable-warnings --maxfail=1 --tb=short",
+        "exit_code": 0,
+        "result": "8 passed, 150 deselected in 2.99s"
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head e1954f854",
+        "exit_code": 0,
+        "result": "production +390/-112 net +278; test +318/-0 net +318; docs/evidence +265/-0 net +265 before this evidence update"
+      },
+      {
+        "command": "timeout 30 .venv-pantheon/bin/python3 -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+        "exit_code": 77,
+        "result": "skipped: missing_read_configuration; local CLI verification only, no hosted observation"
+      }
+    ],
+    "hosted": "AC9 remains external_wait for the exact deployment and first natural qualifying publication; this source fix does not claim hosted acceptance or terminal completion."
   },
   "runtime_budget": {
     "task": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
