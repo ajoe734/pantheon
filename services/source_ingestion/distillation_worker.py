@@ -4329,6 +4329,13 @@ class DistillationWorker:
                         outcome = self._hypothesis_extractor.extract(source, digest=version_key or "")
                 finally:
                     self._tick_extraction_seconds += time.monotonic() - started
+                if (job.defect_reattempts
+                        and next(reversed(job.defect_reattempts)) == MODEL_ANSWER_SHAPE_RETRY
+                        and (outcome.extra or {}).get("event_id") is not None
+                        and outcome.detail != "cached"):
+                    self._hypothesis_extractor.ledger.tag_model_answer_shape_retry(
+                        outcome.extra["event_id"], job.job_id,
+                    )
                 if outcome.status == DEFERRAL_EXTRACTION_UNAVAILABLE:
                     self._tick_adapter_unavailable = True
                     self._queue.defer_budget(

@@ -2815,6 +2815,9 @@ def test_answer_shape_one_paid_retry_same_prompt_then_closed(tmp_path, code):
     assert worker.run_pending().processed == 0 and len(calls) == 2
     assert all(e["usage"] == {"input_tokens": 1200, "output_tokens": 80}
                for e in ledger.events("src-1") if e["outcome"] == "failed")
+    tagged = [e for e in ledger.events("src-1") if e["detail"].startswith(MODEL_ANSWER_SHAPE_RETRY + ":")]
+    assert len(tagged) == 1 and tagged[0]["outcome"] == "failed"
+    assert queue.get("src-1").job_id in tagged[0]["detail"]
 
 
 @pytest.mark.parametrize("with_usage", [False, True])

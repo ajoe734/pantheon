@@ -992,6 +992,17 @@ class ExtractionLedger:
             )
             return int(cursor.lastrowid) if cursor.lastrowid is not None else None
 
+    def tag_model_answer_shape_retry(self, event_id: int, job_id: str) -> None:
+        """Label the existing paid outcome for read-only per-version acceptance.
+
+        No extra event: keep the normal outcome and usage, prefixing its bounded
+        detail with the retry class and immutable queue job id.
+        """
+        prefix = f"{MODEL_ANSWER_SHAPE_RETRY}:{job_id}: "
+        with self._conn() as c:
+            c.execute("UPDATE events SET detail = substr(? || detail, 1, 500) WHERE id = ?",
+                      (prefix, event_id))
+
     def events(self, source_id: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as c:
             rows = c.execute(
@@ -1382,7 +1393,7 @@ class HypothesisExtractor:
     def extract(self, source: Any, *, digest: str = "", reuse_answers: bool = True) -> ExtractionOutcome:
         """Extract (or replay the cached card for) one source version.
 
-        ``reuse_answers=False`` (a fixed-defect re-attempt) skips the reuse of an
+        ``reuse_answers=False`` (a fixed-defect or answer-shape retry) skips the reuse of an
         earlier answer for the same extraction input and always makes the call,
         within the per-source attempt limits and the daily cap.
         """
@@ -1574,8 +1585,8 @@ class HypothesisExtractor:
         self, sid: str, status: str, detail: str, extra: Optional[dict[str, Any]] = None,
         *, usage: Optional[Mapping[str, Any]] = None,
     ) -> ExtractionOutcome:
-        self._ledger.record(sid, status, detail, usage=usage)
-        return ExtractionOutcome(status, detail=detail, extra=extra or {})
+        event_id = self._ledger.record(sid, status, detail, usage=usage)
+        return ExtractionOutcome(status, detail=detail, extra={**(extra or {}), "event_id": event_id})
 
 
 def card_to_strategy_seed_metadata(card: Mapping[str, Any]) -> dict[str, Any]:
