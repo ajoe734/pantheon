@@ -3,7 +3,8 @@
 """Read-only quantity explanation probe (login then GET only).
 
 Reads non-probe journeys updated in the last 14 days, with at most 20 list
-pages of 200 per completed status, plus one detail GET per completed shortfall. Pagination overflow fails closed. No persisted output.
+pages of 200 per completed status, plus one detail GET per completed shortfall.
+Pagination overflow fails closed. No persisted output.
 Exit 0: explanations present on list/detail; 1: failure; 77: no shortfall or
 missing configuration. Uses ACCEPTANCE_BFF_URL and viewer client credentials.
 """

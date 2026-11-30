@@ -130,3 +130,84 @@ def test_release_probe_fails_when_page_bound_is_exceeded(overflow_status):
     with pytest.raises(ValueError, match='list page bound exceeded'):
         PROBE['check'](fetch)
     assert len(calls) == (20 if overflow_status == 'completed' else 21)
+
+
+@pytest.mark.parametrize('explained,expected', [(True, 0), (False, 1)])
+def test_release_probe_filters_old_corpus_before_paging(explained, expected):
+    cutoff = NOW - timedelta(days=14)
+    old = {**BODIES['list_row'], 'created_at': (cutoff - timedelta(days=30)).isoformat(),
+           'updated_at': (cutoff - timedelta(seconds=1)).isoformat()}
+    rows = [{**old, 'journey_id': f'old-{i}'} for i in range(5001)]
+    # Recorded hosted shape: 27 recent rows, four completed and two with variance.
+    recent = []
+    for status, count in [('completed', 4), ('completed_with_variance', 2), ('open', 21)]:
+        for i in range(count):
+            recent.append({**old, 'journey_id': f'{status}-{i}', 'status': status,
+                           'updated_at': cutoff.isoformat(), 'filled_quantity': 46})
+    shortfall = recent[4]  # Variance status must still be checked after an empty first status.
+    shortfall['filled_quantity'] = 45
+    if explained:
+        shortfall['quantity_adjustment'] = ADJUSTMENT
+    rows.extend(recent)
+    calls = []
+
+    def fetch(path):
+        parsed = urlsplit(path)
+        query = parse_qs(parsed.query)
+        calls.append(path)
+        if parsed.path != PROBE['BASE']:
+            assert parsed.path.endswith('/' + shortfall['journey_id'])
+            return {'data': shortfall}
+        assert query['tenant_id'] == ['tenant-dev'] and query['environment'] == ['paper']
+        assert query['include_probe'] == ['false'] and query['page_size'] == ['200']
+        assert query['from'] == [cutoff.isoformat()]
+        assert 'page_token' not in query
+        filtered = [r for r in rows if r['updated_at'] >= query['from'][0] and r['status'] == query['status'][0]]
+        assert len(filtered) <= 4
+        return {'data': {'items': filtered}, 'page_info': {'total': len(filtered), 'next_page_token': None}}
+
+    result = PROBE['check'](fetch, now=NOW)
+    assert result['exit_code'] == expected
+    assert result['checked'] == [shortfall['journey_id']]
+    assert len(calls) == 3  # Two list pages plus a single shortfall detail GET.
+    assert [parse_qs(urlsplit(p).query)['status'][0] for p in calls if urlsplit(p).path == PROBE['BASE']] == ['completed', 'completed_with_variance']
+
+
+def test_release_probe_pagination_resets_per_status_and_accepts_twentieth_page():
+    counts = {'completed': 0, 'completed_with_variance': 0}
+    cutoff = (NOW - timedelta(days=14)).isoformat()
+
+    def fetch(path):
+        query = parse_qs(urlsplit(path).query)
+        status = query['status'][0]
+        count = counts[status]
+        assert query.get('page_token') == ([str(count)] if count else None)
+        assert query['from'] == [cutoff]
+        counts[status] += 1
+        return {'data': {'items': []}, 'page_info': {'next_page_token': str(count + 1) if count < 19 else None}}
+
+    assert PROBE['check'](fetch, now=NOW)['exit_code'] == 77
+    assert counts == {'completed': 20, 'completed_with_variance': 20}
+
+
+@pytest.mark.parametrize('message', ['list page bound exceeded', 'repeated page token'])
+def test_release_probe_main_prints_exception_message(message, capsys, monkeypatch):
+    for key, value in zip(PROBE['REQUIRED'], ['https://bff.invalid', 'viewer-id', 'viewer-secret']):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setitem(PROBE['main'].__globals__, 'request', lambda req: {'access_token': 'issued-token'})
+
+    def fail(fetch):
+        raise ValueError(message + ' viewer-id viewer-secret Authorization: Bearer issued-token')
+
+    monkeypatch.setitem(PROBE['main'].__globals__, 'check', fail)
+    assert PROBE['main']() == 1
+    output = capsys.readouterr().out
+    assert 'ValueError: ' + message in output
+    assert all(value not in output for value in ['viewer-id', 'viewer-secret', 'issued-token'])
+
+
+def test_release_probe_missing_configuration_skips(capsys, monkeypatch):
+    for key in PROBE['REQUIRED']:
+        monkeypatch.delenv(key, raising=False)
+    assert PROBE['main']() == 77
+    assert 'missing required probe configuration' in capsys.readouterr().out
