@@ -17,6 +17,7 @@ from services.control_plane.bff.incidents.service import (
     _project_incident_home_item,
 )
 from services.control_plane.bff.meetings.router import _annotate_meeting_envelope
+from services.control_plane.bff.meetings.client import shape_meeting_detail
 from services.control_plane.bff.research.routes.artifacts import _annotate_artifact_payload
 
 
@@ -136,6 +137,28 @@ def test_meeting_list_and_detail_carry_persona_names(store):
     assert detail["chair_persona_display_name"] == "Beta Chair"
     assert detail["data"]["chair_persona_display_name"] == "Beta Chair"
     assert participants[0]["persona_display_name"] == "Alpha Trader"
+
+
+@pytest.mark.parametrize("status", ["open", "closed"])
+def test_real_shaped_meeting_status_is_independent_of_name_read_availability(store, status):
+    raw = {"meeting_id": "m1", "status": status, "chair_persona_id": "persona-b",
+           "participants": [{"persona_id": "persona-a"}]}
+    detail = shape_meeting_detail(raw, is_operator=True, caller_user_id="operator", snapshot_at="now")
+    _annotate_meeting_envelope(detail)
+    assert detail["status"] == detail["data"]["status"] == status
+    assert detail["meta"]["status"] == "ok"
+    for row in (detail, detail["data"]):
+        assert row["chair_persona_display_name"] == "Beta Chair"
+        assert row["participants"][0]["persona_display_name"] == "Alpha Trader"
+    assert store.calls["personas"] == 1
+
+
+@pytest.mark.parametrize("status", ["unavailable", "degraded", "denied"])
+def test_unavailable_meeting_source_does_not_resolve_names(store, status):
+    payload = {"status": "closed", "chair_persona_id": "persona-b", "meta": {"status": status}}
+    assert _annotate_meeting_envelope(payload) == payload
+    assert "chair_persona_display_name" not in payload
+    assert store.calls["personas"] == 0
 
 
 def test_incident_and_inbox_titles_are_presented_without_rewriting_stored_title(store):

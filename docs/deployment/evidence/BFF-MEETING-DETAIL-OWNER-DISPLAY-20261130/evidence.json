@@ -1,0 +1,79 @@
+{
+  "task_id": "BFF-MEETING-DETAIL-OWNER-DISPLAY-20261130",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "review_scope": "BFF-only meeting detail read availability, authorized directory names, anonymous actor and private trader projection",
+  "review_decision": "pending independent exact-head review",
+  "root_cause_class": "RC6 WP6.2; continuation of BFF-MGMT-DISPLAY-NAMES-20261120 (#7675), incident #8107",
+  "root_cause": "shape_meeting_detail exposes lifecycle status at top level; name helper required top-level ok instead of meta.status read availability",
+  "implementation": [
+    "Resolve names only on successful reads, preserving top-level and data lifecycle status and meta availability",
+    "Reuse current_resolver and shared tenant/request-scoped directory; no frontend or persistence change",
+    "Recursively withhold anonymous position/action/capability identities and upstream stale names, preserving operator reveal and ordinary human work",
+    "Withhold private servant directory names, including chair aliases; strip stale nested trader reference names"
+  ],
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "checkout-scoped editable distribution verified from foreign cwd"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_management_display_names.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_meetings_human_inbox.py",
+      "exit_code": 0,
+      "result": "266 passed, 3 skipped, 3 existing deprecation warnings in 63.99s",
+      "scope": "Full regression after recursive nested identity filtering; final private-chair list alias hardening additionally verified by the focused suites and executable acceptance below",
+      "skips": "Three opt-in Research PostgreSQL integration cases; no integration environment configured"
+    },
+    {
+      "command": "timeout 60 docs/deployment/evidence/BFF-MEETING-DETAIL-OWNER-DISPLAY-20261130/acceptance.sh",
+      "exit_code": 0,
+      "result": "23 passed, 18 deselected, 3 existing deprecation warnings in 3.55s",
+      "scope": "Final read-only authenticated route replay including private-chair list/detail alias hardening"
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_management_display_names.py services/control-plane/bff/tests/test_meetings_views.py",
+      "exit_code": 0,
+      "result": "41 passed, 3 existing deprecation warnings in 10.91s",
+      "scope": "Final focused suites after private-chair list alias hardening"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    }
+  ],
+  "covered_roles": ["operator", "unrelated viewer", "owning trader"],
+  "source_record": {
+    "meeting_id": "mtg-9857b34f04dac356",
+    "action_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+    "persona_id": "persona-6507750312870d03a241",
+    "authorized_name": "澄川｜2317 台股 Paper 學習 R2",
+    "local_replay": "Both normal aliases; open/closed; real-shaped owner response, tenant-scoped directory double; source fixture unchanged",
+    "hosted_replay": "pending coordinator verification on exact deployed pair"
+  },
+  "frontend_inspection": {
+    "repository": "ajoe734/execute-plans",
+    "commit": "36e13adc2e7454017b07eb9b856c9a62d7d3a86e",
+    "files": [
+      "src/management/pages/meetings/MeetingActionCards.tsx",
+      "src/management/pages/meetings/meetingDisplay.ts",
+      "src/management/pages/oversight/HumanGateDetail.tsx"
+    ],
+    "result": "Existing source-backed work/meeting routes pass related meeting into formatMeetingActor, which uses projected participant names after authorized reveal; no frontend edit needed",
+    "evidence_kind": "read-only source inspection, not a browser test"
+  },
+  "runtime_budget": {
+    "new_recurring_jobs_emitters_or_persistent_runtime_writers": false,
+    "cadence_size_count_daily_growth_cap_cleanup": "not applicable; no new runtime storage",
+    "directory_reads": "at most one shared persona-directory read per request, asserted on meeting and gate-panel GETs"
+  },
+  "residual_findings": [],
+  "remaining_acceptance": [
+    "Antigravity2 canonical exact-head independent review and supervisor merge",
+    "Coordinator records exact deployed FE/BFF pair and normal browser proof on original W48 meeting and original Human Inbox work link",
+    "Coordinator verifies unrelated viewer anonymous boundary and original ticket 404 on hosted pair"
+  ],
+  "hosted_acceptance_claimed": false,
+  "handoff_notes": "README.md contains role-by-role hosted acceptance steps. Local tests do not establish merged, deployed or accepted delivery. No changes to work state, votes or historical records."
+}
