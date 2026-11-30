@@ -16,7 +16,7 @@
   ],
   "validation": {
     "command": "timeout 60 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py",
-    "result": "111 passed in 5.88s; exit 0 (after focused fixture/evidence reduction)",
+    "result": "111 passed in 5.67s; exit 0 (after merging current dev b6d1e1aa4 / PR #8079)",
     "diff_check": "git diff --check: exit 0",
     "hosted": "Normal executable rerun at 2026-11-30T05:01Z with existing operator-A/viewer credentials and exact checker hash 82ace4dd3265dd66c2e474f33f286551d5c2177c38602fa59679e4dc75caf40b; all product reads GET-only. Four terminal exits 77/pending, no violations or unavailable reads. Operator positives and unrelated viewer negatives verified for all four open revision-0 tickets. All four subsequent-result-use obligations not_yet_observed. Exact hashes and stable served FE/BFF pair are in hosted-observation.json. This observes pending work, not whole-chain acceptance or candidate deployment."
   },
@@ -119,5 +119,12 @@
     "verification": "Original source digests verified; retained operator/viewer DTO fields recursively compared to original subset; all four summary rows compared to original reports; both runtime source SHA256 unchanged.",
     "diff_budget": "python3 scripts/git/diff_budget.py --base 7d99b7712f8502229c1f986d1c8631ca9fc928f0 --head HEAD: exit 0 after anchor 4b39c176c; rerun for final head.",
     "hosted_observation_reused": "Existing 05:01Z runs remain valid for unchanged runtime source; all four exit 77/pending, never whole-chain acceptance."
+  },
+  "base_refresh": {
+    "base": "b6d1e1aa4613e03a8bd295f1cf2b4268b5525bfa",
+    "merge_commit": "3626a3fefab12ed4b108c1d169ac79562905d9af",
+    "reason": "First re-handoff rejected because dev advanced to the independently merged Consultation reader repair #8079; non-force merge refreshed the owner branch. No overlapping task files.",
+    "checks": "111 focused tests passed again; diff budget against refreshed base and git diff --check exit 0. Prior-head Runtime mirror guard and Commit trailers passed; all required checks must run for the new final head.",
+    "hosted": "Runtime probe/checker hashes remain identical to recorded 05:01Z observations; refreshed source is not deployed or whole-chain accepted."
   }
 }

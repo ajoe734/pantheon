@@ -78,7 +78,7 @@ timeout 60 "$PANTHEON_DEPENDENCY_PYTHON" -m pytest -q \
 git diff --check
 ```
 
-111 tests passed again after reduction (5.88 seconds, exit 0). The tests cover operator-positive/viewer-negative behavior through the actual
+111 tests passed again after reduction and current-dev refresh (5.67 seconds, exit 0). The tests cover operator-positive/viewer-negative behavior through the actual
 probe main entry point, missing M2 with valid/invalid M1, distinct denied/unavailable states,
 legacy W47, changed series/tenant, note integrity and actors, self-review, pending human work,
 incomplete scans, frozen M2 evidence/review inputs, future snapshots and cycle receipts/citations.
@@ -147,3 +147,7 @@ reduction does not require a new hosted invocation. `diff_budget.py --base 7d99b
 passes after anchor `4b39c176c`; `git diff --check` also passes. Required GitHub checks must run
 again on the new head before source integration. The prior Service suites failure was the
 aggregate rejecting skipped legs after Runtime mirror guard failed, not a failing service test.
+
+Before re-handoff, dev advanced to `b6d1e1aa4` (PR #8079). Merge `3626a3fef` refreshed
+the branch without overlapping task files; the 111 focused tests and diff budget passed again.
+The prior head passed Runtime mirror guard and Commit trailers; final-head CI remains required.
