@@ -79,3 +79,29 @@ def test_http_routes_require_tenant_auth_and_serve_records():
     assert client.get("/api/research/persona-demands").status_code in (401, 403)
     assert not hasattr(module, "discovery_allocator_ports")
     assert not [r for r in module.app.routes if "discovery" in getattr(r, "path", "")]
+
+
+def test_demand_case_file_search_carries_decision_type_and_owned_demand_id(tmp_path, monkeypatch):
+    """RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130: open() -> composer -> Search body attribution."""
+    from services.knowledge import case_file as cf
+
+    searched = []
+
+    def http_json(endpoint, path, *, tenant_id, params=None, method="GET", body=None, timeout=None):
+        if path == "/api/search/v2/query":
+            searched.append(body)
+            return {"retrieval_mode": "hybrid", "results": []}
+        return {"hits": []} if path == "/api/memory/retrieve" else {}
+
+    monkeypatch.setattr(cf, "http_json", http_json)
+    for key, url in (("PANTHEON_SEARCH_API_URL", "http://search"), ("PANTHEON_MEMORY_API_URL", "http://memory"),
+                     ("PANTHEON_REGISTRY_API_URL", "http://registry"), ("PANTHEON_PERSONA_API_URL", "http://persona")):
+        monkeypatch.setenv(key, url)
+    monkeypatch.setenv("RESEARCH_CASE_FILE_ACTOR_ID", "research-svc")
+    monkeypatch.setenv("RESEARCH_CASE_FILE_ACTOR_ROLES", "researcher")
+    row = store(tmp_path, [T0]).open("t1", BODY)
+    assert row["created"] and row["case_file_id"] and row["demand_id"].startswith("rd-")
+    assert len(searched) == 1
+    assert searched[0]["caller_decision_type"] == "research_demand"
+    assert searched[0]["source_event_id"] == row["demand_id"]
+    assert searched[0]["request_id"] == f"case-file-{row['demand_id']}"

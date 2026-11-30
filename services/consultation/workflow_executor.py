@@ -885,6 +885,8 @@ def _compose_panel_case_file(
             actor_id=caller_actor,
             actor_roles=caller_roles,
             session_id=f"consult-{request['request_id']}",
+            # The consultation-owned request whose panel decision this is.
+            source_event_id=str(request.get("request_id") or ""),
             # Service caller: the shared file may NEVER include private memory.
             persona_id="")
         files = []
