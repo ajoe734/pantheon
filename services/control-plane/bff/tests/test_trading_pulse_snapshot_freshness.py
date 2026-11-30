@@ -166,7 +166,10 @@ def test_release_probe_replays_heartbeat_between_pulse_and_owner_read(pulse_clie
             pulse_calls += 1
             result = get(client, path)
             if pulse_calls == 1:
-                heartbeat(server)  # land strictly after DTO, before raw read
+                # A heartbeat alone changes the owner stamp, without a fill.
+                # Land strictly after the DTO, before the first raw read.
+                server.dataset["telemetry_summaries"][0].update(
+                    last_event_at=NEXT, collected_at=NEXT)
             return result
         if parsed.path.endswith("/rankings"):
             return get(client, path)
