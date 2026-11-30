@@ -421,8 +421,11 @@ def test_a_session_whose_run_files_hold_a_venue_capture_the_lineage_lacks_is_rep
     assert len(caps) == 1  # compact form: one entry per capture fact, exact membership kept
     assert (caps[0]["venue"], caps[0]["collector_source_id"], caps[0]["upstream_endpoint"]) == (
         "TWSE", "collector-tw-twse-price-history", "MI_INDEX")
-    members = set(caps[0].get("row_source_ids") or ())
-    assert members == {"s-1101", "s-2330"} or caps[0].get("row_source_prefix")  # exact rows or the collector prefix
+    from services.source_ingestion.daily_bars_store import capture_row_matcher
+    match = capture_row_matcher(caps[0])
+    assert match is not None  # the capture names its rows: exact membership, not "any nonempty prefix"
+    fixture_ids = ("s-1101", "s-2330", "s-6488", "s-9999")
+    assert {sid for sid in fixture_ids if match(sid)} == {"s-1101", "s-2330"}
 
 
 def test_a_session_that_already_holds_every_run_key_of_both_captures_is_untouched(tmp_path):
