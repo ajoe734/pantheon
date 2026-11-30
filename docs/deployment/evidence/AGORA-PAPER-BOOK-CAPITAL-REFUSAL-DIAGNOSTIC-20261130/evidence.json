@@ -92,7 +92,7 @@
     "services/control-plane/bff/agora/servant/router.py": "239c0350a527c20e5d656490b183e24b9adb70f7518f833d6c13b5f8035125c2",
     "services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py": "a5de6db427fd00c4283d361f92ae9b2933bc5964c875c01f033bba42407aaab9"
   },
-  "review_assignment_note": "Current canonical generation 3 assigns Codex; prior independent approval is not reused. Supervisor previously reassigned Antigravity2 after recorded terminal quota; Codex and Codex2 are the same model family. Assigned reviewer must record the capacity exception or use governed reassignment when another family has capacity.",
+  "review_assignment_note": "Current canonical generation 3 assigns Codex; prior independent approval is not reused. Codex and owner Codex2 are the same model family. Assigned reviewer/coordinator must verify and record the repository-required capacity exception or use governed reassignment when another family has capacity; this manifest does not assert an unverified task-specific exception.",
   "ci_return_diagnosis": {
     "returned_head": "d862d4ae23d90dd5522bacda06ebbe114c6a28b3",
     "pr": "https://github.com/ajoe734/pantheon/pull/8076",
