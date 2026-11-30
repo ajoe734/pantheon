@@ -249,8 +249,11 @@ class ConsultationServiceClient:
         kwargs = {"tenant_id": tenant_id} if tenant_id is not None else {}
         return self._request_json("GET", self._with_query("/api/consult/meetings", query), **kwargs)
 
-    def get_meeting(self, meeting_id: str, *, tenant_id: Optional[str] = None,
-                    max_response_bytes: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    def get_meeting(
+        self, meeting_id: str, *, tenant_id: Optional[str] = None,
+        max_response_bytes: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Read a tenant's meeting, optionally enforcing the consumer's byte budget."""
         kwargs = {"tenant_id": tenant_id} if tenant_id is not None else {}
         if max_response_bytes is not None:
             kwargs["max_response_bytes"] = max_response_bytes
@@ -422,7 +425,8 @@ class ConsultationServiceClient:
                 return json.loads(text) if text else None
         except urllib.error.HTTPError as exc:
             try:
-                raw = exc.read() if max_response_bytes is None else exc.read(max_response_bytes + 1)
+                with exc:
+                    raw = exc.read() if max_response_bytes is None else exc.read(max_response_bytes + 1)
                 error_payload = json.loads(raw.decode("utf-8")) if (
                     max_response_bytes is None or len(raw) <= max_response_bytes) else {}
             except Exception:

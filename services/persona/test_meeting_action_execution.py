@@ -284,6 +284,25 @@ def test_consultation_failure_is_not_human_input_and_retries_original_ticket(act
     assert len(research["commands"]) == len(research["notes"]) == 1
 
 
+def test_consultation_rotated_credential_recovers_real_auth_refusal(action_system, assigned_meeting):
+    from pathlib import Path
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    tid, mid, refs = assigned_meeting
+    credential = Path(controller.owners.env["CONSULTATION_SERVICE_TOKEN_FILE"])
+    credential.write_text("wrong-contract-token")
+    propose(gateway, tid, "request_input", missing_requirement="Read dossier", human_actor_id="operator")
+    failed = controller.consume_run(persona, "job-1", run(1))
+    assert failed["persona_cycle"]["decisions"][0]["reason"] == "approved_source_unavailable:owner_http_403"
+    assert not research["consult_identities"] and not research["commands"]
+    credential.write_text("consultation-contract-token")
+    propose(gateway, tid, evidence_refs=[{"kind": "meeting_case_item", "artifact_id": refs[0]}])
+    recovered = controller.consume_run(persona, "job-1", run(2))
+    assert recovered["persona_cycle"]["decisions"][0]["status"] == "submitted"
+    assert list(research["tickets"]) == [tid]
+    assert len(research["commands"]) == len(research["notes"]) == 1
+
+
 @pytest.mark.parametrize("fault,reason", [
     ("tenant", "meeting_source_scope_mismatch"), ("meeting", "meeting_source_scope_mismatch"),
     ("private", "private_source_forbidden"), ("sharing", "unproven_memory_sharing_scope"),
