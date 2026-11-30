@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+from urllib.error import HTTPError
 import urllib.parse
 
 import pytest
@@ -118,7 +119,8 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
         calls.append((method, path))
         response = world[1].request(method, path, json=body,
                                     headers=headers("persona-pool-cycle", ("service",), p["tenant_id"]))
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise HTTPError(path, response.status_code, response.text, None, None)
         return response.json()
 
     monkeypatch.setattr(controller.owners, "_action_http", research_http)
@@ -149,13 +151,22 @@ def test_returned_correction_reaches_ordinary_persona_and_corrects_original_tick
     assert fact["subject_fields"]["prior_submission"] == prior
     assert fact["evidence_refs"] == []
     decision, = cycle["decisions"]
-    assert decision["status"] == "submitted" and decision["delivered_by"] == pid
+    assert decision["status"] == "submitted" and decision["delivered_by"] == pid, decision
     corrected = advance(world[1].get(f"{URL}/{tid}", headers=headers(pid, ("persona",))))
     assert corrected["ticket_id"] == tid and corrected["owner"] == pid
     assert corrected["revision"] == returned["revision"] + 1
     assert corrected["action_state"] == "submitted"
     assert corrected["evidence_refs"][0]["artifact_id"] != first_ref["artifact_id"]
     assert corrected["lifecycle_history"][-1]["accountable_owner"] == pid
+    import runpy
+    from pathlib import Path
+    verify = runpy.run_path(str(Path(__file__).parents[3] / "docs/deployment/evidence/"
+        "PERSONA-MEETING-ACTION-RETURN-FEEDBACK-20261130/probe.py"))["verify"]
+    assert verify(corrected, packet)["status"] == "passed"
+    stale_packet = copy.deepcopy(packet)
+    stale_packet["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["review_decision"]["reason"] = "stale"
+    with pytest.raises(AssertionError):
+        verify(corrected, stale_packet)
     before = list(calls)
     assert controller.consume_run(persona, "job-1", run(1)) == packet
     assert calls == before and gateway["turns"] == 1
