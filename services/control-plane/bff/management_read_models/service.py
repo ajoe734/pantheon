@@ -4513,7 +4513,8 @@ class ManagementService:
                 rollbacks_by_runtime.setdefault(rollback.get("runtime_id"), []).append(rollback)
 
         return {
-            "runtime_bindings": runtime_bindings, "personas": personas,
+            "runtime_bindings": runtime_bindings,
+            "personas": {str(b["persona_id"]): personas[str(b["persona_id"])] for b in runtime_bindings},
             "operator_scope": operator_scope, "monitoring_by_binding_id": monitoring_by_binding_id,
             "strategies": strategies, "enriched": enriched, "batch_rollbacks": batch_rollbacks,
             "rollbacks_by_runtime": rollbacks_by_runtime,
@@ -4523,14 +4524,21 @@ class ManagementService:
     def get_trading_pulse(self, snapshot_at: Optional[str] = None, *, include_outcomes: bool = True) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         store = self._resolve_store()
-        # Run source enrichment on the request thread: it submits its own
-        # bounded owner batches, so nesting it in that pool could starve it.
-        sources = self._get_trading_pulse_sources(
-            snapshot_at=snap, include_outcomes=include_outcomes)
-        reads = _pulse_read_batch(
-            {"telemetry": store.list_telemetry_summaries}
-            if store is not None and hasattr(store, "list_telemetry_summaries") else {}
+        # Keep telemetry concurrent with cold roster/monitoring reads. Source
+        # enrichment stays on this thread because it submits its own batches.
+        telemetry_future = (
+            submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, store.list_telemetry_summaries)
+            if store is not None and hasattr(store, "list_telemetry_summaries") else None
         )
+        try:
+            sources = self._get_trading_pulse_sources(
+                snapshot_at=snap, include_outcomes=include_outcomes)
+        finally:
+            # Join the telemetry read even if source enrichment fails.
+            try:
+                telemetry_summaries = telemetry_future.result() if telemetry_future else []
+            except Exception:
+                telemetry_summaries = []
         runtime_bindings = sources["runtime_bindings"]
         personas = sources["personas"]
         operator_scope = sources["operator_scope"]
@@ -4539,7 +4547,6 @@ class ManagementService:
         enriched = sources["enriched"]
         batch_rollbacks = sources["batch_rollbacks"]
         rollbacks_by_runtime = sources["rollbacks_by_runtime"]
-        _, telemetry_summaries = reads.get("telemetry", (False, None))
         if isinstance(telemetry_summaries, dict):
             telemetry_summaries = list(telemetry_summaries.values())
         telemetry_by_binding = _pulse_telemetry_index(telemetry_summaries or [])

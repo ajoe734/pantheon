@@ -308,7 +308,7 @@ def cached_owner_call(key: Any, fn: Any) -> Any:
                     }
                     # Pulse DTOs are rebuilt from the current owner summaries.
                     # Other cockpit routes retain their existing source reuse.
-                    if (fresh_telemetry_reads.get() and key[0] == "http_records"
+                    if (reusable and fresh_telemetry_reads.get() and key[0] == "http_records"
                             and key[1].split("?", 1)[0] in {
                                 "/api/telemetry/runtime-summaries", "/api/telemetry/summaries",
                             }):
