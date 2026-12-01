@@ -14,6 +14,7 @@ from scripts.auto_deploy_dev_pair import (
     BACKEND,
     CLOSEOUT_REPORT_PATHS,
     FRONTEND,
+    RETAINED_BUILD_INPUTS,
     ControllerError,
     drill_title,
     pair_title,
@@ -330,7 +331,7 @@ def test_three_closeout_reports_only_with_unchanged_fe_and_coherent_served_be_ne
 @pytest.mark.parametrize("extra_path", [
     "scripts/auto_deploy_dev_pair.py",
     "tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
-    "docs/deployment/evidence/HOSTED-ALL12-E-BASELINE-20261025/evidence.json",
+    "docs/deployment/evidence/ep5-human-gate-input/evidence.json",
 ])
 def test_closeout_reports_plus_other_backend_path_still_dispatches(extra_path):
     backend, _, _, _, run = setup_pair(OLD, F)
@@ -589,6 +590,14 @@ def _reader_sites(path, source):
         return
     tree = ast.parse(source, filename=path)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    walk_names = _WALK_METHODS | {
+        alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        for alias in node.names if alias.name in _WALK_METHODS and alias.asname
+    }
+    path_names = {"Path", "PurePath", "PosixPath", "PurePosixPath"} | {
+        alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "pathlib"
+        for alias in node.names if alias.asname
+    }
     bindings = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign, ast.Import, ast.ImportFrom))]
     binding_signature = "\n".join(ast.dump(n, include_attributes=False) for n in bindings)
     signatures = {}
@@ -613,14 +622,22 @@ def _reader_sites(path, source):
                 module = ".".join(filter(None, (prefix, node.module)))
                 modules = [module] + [module + "." + n.name for n in node.names]
             for module in modules:
-                target = module.replace(".", "/") + ".py"
-                if _candidate_class(target):
-                    yield site(node, "import", target)
+                base = module.replace(".", "/")
+                if module.split(".")[0].startswith("test_") or module == "conftest":
+                    base = (Path(path).parent / base).as_posix()
+                for target in (base + ".py", base + "/__init__.py"):
+                    if _candidate_class(target):
+                        yield site(node, "import", target)
         if isinstance(node, ast.Call):
             name = node.func.attr if isinstance(node.func, ast.Attribute) else (
                 node.func.id if isinstance(node.func, ast.Name) else "")
-            if name in _WALK_METHODS:
+            if name in walk_names:
                 yield site(node, "walk", ast.unparse(node))
+            if name in path_names | {"join", "joinpath"}:
+                joined = "/".join(n.value.strip("/") for n in _flatten_path(node)
+                                  if isinstance(n, ast.Constant) and isinstance(n.value, str))
+                for match in _CANDIDATE_REF.finditer(joined):
+                    yield site(node, "path_reference", match.group(0).rstrip("/"))
         # Include joined paths (ROOT / 'docs' / 'deployment' / 'evidence'),
         # adjacent literals and f-strings, as well as dynamic-import module strings.
         if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)):
@@ -641,12 +658,108 @@ def _reader_sites(path, source):
 def _flatten_path(node):
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         return _flatten_path(node.left) + _flatten_path(node.right)
+    if isinstance(node, ast.Call):
+        base = _flatten_path(node.func.value) if isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath" else []
+        return base + [part for arg in node.args for part in _flatten_path(arg)]
     return [node]
 
 
 def _repository_reader_sites(root):
     return [site for path in _guard_source_paths(root)
             for site in _reader_sites(path, (root / path).read_text())]
+
+
+def _reader_guard_errors(sites, inventory, candidates):
+    audited = {(r["file"], r["kind"], r["expression"], r["scope_sha256"]): r
+               for r in inventory["directory_walks_and_references"]}
+    errors = []
+    for site in sites:
+        # The selector's path constants declare policy; they do not load evidence.
+        # List/inventory equality is enforced separately, never exempt imports/walks.
+        if site["file"] == "scripts/auto_deploy_dev_pair.py" and site["kind"] == "path_reference":
+            continue
+        key = (site["file"], site["kind"], site["expression"], site["scope_sha256"])
+        row = audited.get(key)
+        label = f"{site['file']}:{site['line']}: {site['expression']}"
+        if site["kind"] == "import":
+            if is_non_build_input(site["expression"]):
+                errors.append("import of excluded build input: " + label)
+            continue
+        if row is None:
+            if site["kind"] == "path_reference" and any(
+                site["expression"].startswith(p) if p.endswith("/") else site["expression"] == p
+                for p in RETAINED_BUILD_INPUTS
+            ):
+                continue
+            errors.append("unaudited reader or changed reader scope: " + label)
+            continue
+        if row["disposition"] != "retained_reader":
+            continue  # reviewed text-only/unused config/external data/offline tooling
+        for path in candidates:
+            if not any(path.startswith(p) if p.endswith("/") else path == p
+                       for p in row["candidate_roots"]):
+                continue
+            selection = row.get("candidate_filter")
+            if selection in {"python", "scanner_python"} and not path.endswith(".py"):
+                continue
+            if selection == "scanner_python" and (
+                Path(path).name.startswith("test_") or path.endswith("_test.py")
+                or any(p in {"examples", "node_modules", "__pycache__", ".git", ".mypy_cache", ".pytest_cache"}
+                       for p in Path(path).parts)
+            ):
+                continue
+            if is_non_build_input(path):
+                errors.append(f"reader covers excluded build input {path}: {label}")
+    return errors
+
+
+def test_repository_readers_are_covered_by_build_input_inventory():
+    root = Path(__file__).resolve().parents[1]
+    inventory = json.loads((root / BUILD_INPUT_INVENTORY).read_text())
+    assert list(RETAINED_BUILD_INPUTS) == inventory["retained_build_inputs"]
+    candidates = [p for p in subprocess.run(["git", "ls-files"], cwd=root, check=True,
+                  capture_output=True, text=True).stdout.splitlines() if _candidate_class(p)]
+    errors = _reader_guard_errors(_repository_reader_sites(root), inventory, candidates)
+    assert not errors, "Update reader inventory and explicit retained inputs:\n" + "\n".join(errors)
+
+
+@pytest.mark.parametrize("source", [
+    "import services.consultation.tests.test_meeting_outputs",
+    "import services.consultation.tests",
+    "from services.execution.lean_runtime import test_paper_runtime",
+    "from .tests.test_meeting_outputs import helper",
+    "from acceptance.test_paper_risk_journey_day import helper",
+    "import importlib\nimportlib.import_module('services.consultation.tests.test_meeting_outputs')",
+    "from pathlib import Path\np = Path('docs') / 'deployment' / 'evidence' / 'NEW-READER' / 'evidence.json'\np.read_text()",
+    "from pathlib import Path as P\np = P('docs') / 'deployment' / 'evidence' / 'NEW-READER' / 'evidence.json'\np.read_text()",
+    "from pathlib import Path\np = Path('docs').joinpath('deployment', 'evidence', 'NEW-READER', 'evidence.json')\np.read_text()",
+    "import os\np = os.path.join('docs', 'deployment', 'evidence', 'NEW-READER', 'evidence.json')\nopen(p)",
+    "p = 'docs/deployment/evidence/NEW-READER/evidence.json'",
+    "from pathlib import Path\nfor p in Path('services/consultation').rglob('*.py'): p.read_bytes()",
+    "from pathlib import Path\nfor p in Path(__file__).parent.rglob('*.py'): p.read_bytes()",
+    "from os import walk as enumerate_files\nfor d in enumerate_files('services'): pass",
+])
+def test_guard_rejects_new_import_path_or_walk_reader(source):
+    rows = list(_reader_sites("services/consultation/runtime.py", source))
+    assert rows, "reader discovery must not silently omit this syntax"
+    assert _reader_guard_errors(rows, {"directory_walks_and_references": []}, [])
+
+
+def test_guard_rejects_changed_walk_root_and_future_candidate_in_scanned_subtree():
+    source = "from pathlib import Path\ndef read():\n    base = Path('/data')\n    return [p.read_text() for p in base.rglob('*.py')]\n"
+    sites = list(_reader_sites("services/example/runtime.py", source))
+    audited = dict(sites[0], disposition="outside_candidates", candidate_roots=[])
+    inventory = {"directory_walks_and_references": [audited]}
+    assert not _reader_guard_errors(sites, inventory, [])
+    changed = source.replace("Path('/data')", "Path('services/consultation')")
+    assert _reader_guard_errors(list(_reader_sites("services/example/runtime.py", changed)), inventory, [])
+    # The existing no-order scanner filters test_*.py but reads new conftest/helpers.
+    audited.update(disposition="retained_reader", candidate_roots=["services/research/imitation/"],
+                   candidate_filter="scanner_python")
+    candidates = ["services/research/imitation/test_bc_trainer.py"]
+    assert not _reader_guard_errors(sites, inventory, candidates)
+    candidates.append("services/research/imitation/conftest.py")
+    assert _reader_guard_errors(sites, inventory, candidates)
 
 
 @pytest.mark.parametrize("path", [
@@ -664,7 +777,7 @@ def test_non_build_input_paths(path):
 @pytest.mark.parametrize("path", [
     "docs/contracts/research_demand.v1.schema.json",  # read by services at runtime
     "docs/deployment/loop-catalog.registry.json",
-    "docs/deployment/evidence/other/evidence.json",
+    "docs/deployment/evidence/ep5-broker-tw-002/other/evidence.json",
     "docs/04/x.md",
     "docs/operations/x.json",
     "services/research/README.md",  # services read *.md
@@ -711,6 +824,97 @@ def test_over_300_files_and_boundary_rename_fail_open():
     backend.comparisons[f"{OLD}...{B}"] = report_compare(files=[{
         "filename": "docs/operations/a.md", "status": "renamed", "previous_filename": "docs/contracts/a.md"}])
     assert run(apply=True)["state"] == "dispatched"
+
+
+@pytest.mark.parametrize("path", [
+    "services/consultation/tests/test_meeting_outputs.py",
+    "services/execution/lean_runtime/test_paper_runtime.py",
+    "services/example/conftest.py",
+    "services/conftest.py",
+    "services/test_guard_fixture.py",
+    "services/example/tests/fixtures/recording.json",
+    "acceptance/test_paper_risk_journey_day.py",
+    "docs/deployment/evidence/other/evidence.json",
+    "docs/deployment/evidence/HOSTED-ALL12-E-BASELINE-20261025/evidence.json",
+])
+def test_inventoried_unread_candidate_files_skip_the_root(path):
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.comparisons[f"{OLD}...{B}"] = report_compare(files=[{"filename": path, "status": "added"}])
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy" and result["changed_file_count"] == 1
+    assert not backend.dispatches
+
+
+@pytest.mark.parametrize("path", [
+    "acceptance/persona_day.py", "acceptance/probes/new_probe.py",
+    "services/runtime-manager/smoke_test.py", "services/example/runtime.py",
+    "services/example/tests_support.py", "acceptance/test_support/data.json",
+    "docs/deployment/evidence-sibling/evidence.json",
+    "services/source_ingestion/tests/test_new_reader.py",
+    "services/source_ingestion/conftest.py",
+    *[p + "test_guard.py" if p.startswith("services/") and p.endswith("/")
+      else p + "evidence.json" if p.endswith("/") else p for p in RETAINED_BUILD_INPUTS],
+])
+def test_runtime_modules_and_every_retained_reader_dispatch_the_root(path):
+    assert not is_non_build_input(path)
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.comparisons[f"{OLD}...{B}"] = report_compare(files=[{"filename": path, "status": "added"}])
+    assert run(apply=True)["state"] == "dispatched"
+    assert len(backend.dispatches) == 1
+
+
+def test_exact_december_first_six_file_incident_skips_and_keeps_served_identity():
+    evidence = json.loads((Path(__file__).resolve().parents[1] / BUILD_INPUT_INVENTORY)
+                          .with_name("evidence.json").read_text())["functional_probe"]
+    base, head = evidence["base_sha"], evidence["candidate_sha"]
+    assert base == "d1a21275ae3acb8ab38feac63a91d67623f09136"
+    assert head == "974ba2921ae1b8c8d31388fd7a7fdd74c26a23d4"
+    files = [{k: row[k] for k in ("filename", "status", "previous_filename") if k in row}
+             for row in evidence["files"]]
+    assert {row["filename"] for row in files} == {
+        "acceptance/test_paper_risk_journey_day.py",
+        "docs/deployment/evidence/CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201/evidence.json",
+        "docs/deployment/evidence/CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201/evidence.json",
+        "docs/operations/problem-register.md",
+        "services/consultation/tests/test_meeting_outputs.py",
+        "services/execution/lean_runtime/test_paper_runtime.py",
+    }
+    backend, _, manifest, version, run = setup_pair(base, F)
+    backend.sha = head
+    backend.comparisons[f"{base}...{head}"] = dict(evidence["compare"], files=files)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy" and result["changed_file_count"] == 6
+    assert result["served_backend_sha"] == base
+    assert manifest["bffCommit"] == version["source_commit_sha"] == base
+    assert not backend.dispatches
+    assert "6 file(s)" in summary_lines(result)
+
+
+@pytest.mark.parametrize("comparison", [
+    ControllerError("compare unavailable"),
+    report_compare(files=[{"filename": "acceptance/test_day.py", "status": "modified"}], truncated=True),
+    report_compare(files=[{"filename": f"acceptance/test_day_{i}.py", "status": "modified"} for i in range(300)]),
+    report_compare(files=[{"filename": "acceptance/test_day.py", "status": "modified"},
+                          {"filename": "acceptance/persona_day.py", "status": "modified"}]),
+    report_compare(files=[{"filename": "acceptance/test_day.py", "previous_filename": "acceptance/persona_day.py", "status": "renamed"}]),
+    report_compare(files=[{"filename": "acceptance/persona_day.py", "previous_filename": "acceptance/test_day.py", "status": "renamed"}]),
+    report_compare(files=[{"filename": "docs/deployment/evidence/other/evidence.json", "previous_filename": "docs/deployment/evidence/ep5-human-gate-input/evidence.json", "status": "renamed"}]),
+    report_compare(files=[{"filename": "docs/deployment/evidence/ep5-human-gate-input/evidence.json", "previous_filename": "docs/deployment/evidence/other/evidence.json", "status": "renamed"}]),
+])
+def test_candidate_exclusions_preserve_compare_failure_and_boundary_fail_open(comparison):
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.comparisons[f"{OLD}...{B}"] = comparison
+    assert run(apply=True)["state"] == "dispatched"
+    assert len(backend.dispatches) == 1
+
+
+@pytest.mark.parametrize("path", [
+    "services/example/../runtime.py", "services/example//test_day.py",
+    "services/example/./test_day.py", "services/example\\test_day.py",
+    "docs/deployment/evidence/../runtime.json", "acceptance//test_day.py",
+])
+def test_noncanonical_candidate_paths_fail_open(path):
+    assert not is_non_build_input(path)
 
 
 # ---- quiet windows (DEV-DEPLOY-QUIET-WINDOWS-20261118) ----
