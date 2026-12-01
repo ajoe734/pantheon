@@ -863,3 +863,97 @@ def test_normal_chair_schema_preserves_bounded_deliverable_dataset_ids(tmp_path)
         sample['synthesis']['actions'][0]['required_data'] = datasets
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(sample, schema)
+
+
+# --- Read-only replay lookup used to recover a filtered chair review ---------------------------
+
+def _replay_app(tmp_path):
+    from consultation_provider import ConsultationProviderReplayStore, replay_idempotency_key
+
+    class NoModel:
+        def __getattr__(self, name):  # any model/gateway use would be a new turn
+            raise AssertionError(f"replay lookup must not invoke the provider ({name})")
+
+    path = tmp_path / "replays.sqlite3"
+    app = create_app(provider=NoModel(), provider_token=TOKEN, expected_service_actor=ACTOR,
+                     replay_path=path, committee_memory_fetcher=lambda *a: None)
+    store = ConsultationProviderReplayStore(path)
+    key = replay_idempotency_key("tenant-dev", "mtg-10c3352ec89c3bfd", "persona-chair:synthesis")
+    stored = {"contribution": {"tenant_id": "tenant-dev", "request_id": "mtg-10c3352ec89c3bfd",
+                               "participant_type": "persona", "participant_ref": "persona-chair",
+                               "author_type": "persona", "summary": "W49 review", "recommendation": "approve",
+                               "confidence": 0.7, "event_type": "persona_meeting_synthesis",
+                               "event_content": {"synthesis": {"outcome": "completed_no_proposal",
+                                                               "action_reviews": []}},
+                               "contribution_id": "contrib-w49-chair",
+                               "evidence": [{"id": "meeting_action:rt-1", "evidence_type": "case_file_item",
+                                             "link": "consultation://case/meeting_action:rt-1"}],
+                               "findings": []}}
+    assert store.claim(idempotency_key=key, request_fingerprint="fp") is None
+    store.complete(idempotency_key=key, request_fingerprint="fp", response=stored)
+    return app, store, key, stored
+
+
+def _replay_post(app, body, *, token=TOKEN, actor=ACTOR, tenant="tenant-dev"):
+    from consultation_provider import CONSULTATION_REPLAY_PATH
+    return TestClient(app).post(CONSULTATION_REPLAY_PATH, json=body, headers={
+        "Authorization": f"Bearer {token}", "X-Pantheon-Service-Actor": actor, "X-Pantheon-Tenant-Id": tenant})
+
+
+def test_replay_lookup_returns_only_the_completed_turn_for_the_derived_key(tmp_path):
+    app, store, key, stored = _replay_app(tmp_path)
+    body = {"tenant_id": "tenant-dev", "request_id": "mtg-10c3352ec89c3bfd", "participant_scope": "persona-chair:synthesis"}
+    reply = _replay_post(app, body)
+    assert reply.status_code == 200 and reply.json() == {"status": "replayed", "idempotency_key": key, "response": stored}
+    # Lookup is read-only: the exact completed row still replays for its original fingerprint.
+    assert store.claim(idempotency_key=key, request_fingerprint="fp") == stored
+    for change in ({"participant_scope": "persona-other:synthesis"}, {"request_id": "mtg-other"}):
+        assert _replay_post(app, {**body, **change}).status_code == 404
+    assert _replay_post(app, {**body, "tenant_id": "tenant-other"}, tenant="tenant-other").status_code == 404
+    assert _replay_post(app, body, tenant="tenant-other").status_code == 400
+    assert _replay_post(app, body, token="wrong").status_code == 403
+    assert _replay_post(app, body, actor="bff").status_code == 403
+    assert _replay_post(app, {"tenant_id": "tenant-dev"}).status_code == 422
+
+
+def test_replay_lookup_does_not_expose_a_running_or_released_turn(tmp_path):
+    from consultation_provider import replay_idempotency_key
+    app, store, _key, _ = _replay_app(tmp_path)
+    running = replay_idempotency_key("tenant-dev", "mtg-running", "persona-chair:synthesis")
+    assert store.claim(idempotency_key=running, request_fingerprint="fp") is None
+    assert _replay_post(app, {"tenant_id": "tenant-dev", "request_id": "mtg-running",
+                              "participant_scope": "persona-chair:synthesis"}).status_code == 404
+
+
+def test_consultation_client_reads_and_verifies_the_replayed_contribution(tmp_path, monkeypatch):
+    import io
+    import urllib.request
+    from services.consultation.provider import HttpContributionProvider, provider_idempotency_key
+    from consultation_provider import CONSULTATION_REPLAY_PATH, replay_idempotency_key
+    app, _store, key, stored = _replay_app(tmp_path)
+    assert key == provider_idempotency_key("tenant-dev", "mtg-10c3352ec89c3bfd", "persona-chair:synthesis")
+    client = TestClient(app)
+    seen = []
+
+    def urlopen(request, timeout):
+        seen.append(request.full_url)
+        reply = client.post(urllib.parse.urlsplit(request.full_url).path, content=request.data,
+                            headers=dict(request.header_items()))
+        if reply.status_code >= 400:
+            raise urllib.error.HTTPError(request.full_url, reply.status_code, "x", {}, None)
+        return io.BytesIO(reply.content)
+
+    import urllib.error
+    import urllib.parse
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    provider = HttpContributionProvider(endpoint="http://adapter:8104" + CONSULTATION_CONTRIBUTION_PATH,
+                                        bearer_token=TOKEN, service_actor=ACTOR, timeout_seconds=5)
+    contribution, source = provider.read_completed(
+        tenant_id="tenant-dev", request_id="mtg-10c3352ec89c3bfd", participant_scope="persona-chair:synthesis")
+    assert seen == ["http://adapter:8104" + CONSULTATION_REPLAY_PATH]
+    assert contribution.participant_ref == "persona-chair" and contribution.request_id == "mtg-10c3352ec89c3bfd"
+    assert source["idempotency_key"] == key and len(source["response_sha256"]) == 64
+    from services.consultation.provider import ContributionBlocked
+    with pytest.raises(ContributionBlocked):
+        provider.read_completed(tenant_id="tenant-dev", request_id="mtg-missing", participant_scope="persona-chair:synthesis")
+    assert replay_idempotency_key("a", "b", "c") == provider_idempotency_key("a", "b", "c")

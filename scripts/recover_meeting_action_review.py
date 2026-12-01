@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from services.consultation.meeting_outputs import read_action_status  # noqa: E402
+from services.consultation.provider import ContributionBlocked, ContributionProviderError  # noqa: E402
 from services.consultation.meetings import (  # noqa: E402
     ReviewRecoveryRefused,
     recover_filtered_chair_review,
@@ -104,6 +105,8 @@ def run(argv: Sequence[str] | None = None, *, store: Any = None, provider: Any =
             apply=args.mode == "apply", transport=transport, store_path=store_path)
     except ReviewRecoveryRefused as exc:
         return 3, {"mode": args.mode, "refused": str(exc)}
+    except (ContributionBlocked, ContributionProviderError) as exc:
+        return 3, {"mode": args.mode, "refused": "provider_replay_unavailable:" + str(exc)}
     if args.mode == "apply" and (result.get("dispatch") or {}).get("status") != "recorded":
         return 4, result
     return 0, result
