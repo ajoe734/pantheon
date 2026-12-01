@@ -569,6 +569,33 @@ def test_oldest_owner_across_scalar_and_nontext_rows_dedupes_like_the_replay(pg_
     assert lazy == replay
 
 
+# Review REJECT P2 at 7c4902017: a row masked for its non-round-trip tenant must not hide a distinct physical row whose
+# literal tenant equals the masked row's loaded-back tenant (same logical id, distinct scoped record_id).
+_TENANT_ALIAS_SCRIPTS = {
+    "alias_after_mask": [(1, {"zz": 1, "a": 2}, "old-key"), (1, "{'a': 2, 'zz': 1}", "new-key"),
+                         (2, "{'a': 2, 'zz': 1}", "new-key"), _RESTART, (3, "{'a': 2, 'zz': 1}", "new-key"),
+                         (4, {"zz": 1, "a": 2}, "old-key")],
+    "alias_before_mask": [(1, "{'a': 2, 'zz': 1}", "new-key"), (1, {"zz": 1, "a": 2}, "old-key"),
+                          (2, "{'a': 2, 'zz': 1}", "new-key"), (3, {"zz": 1, "a": 2}, "old-key"), _RESTART,
+                          (4, "{'a': 2, 'zz': 1}", "new-key")],
+}
+
+
+@pytest.mark.parametrize("script", list(_TENANT_ALIAS_SCRIPTS), ids=list(_TENANT_ALIAS_SCRIPTS))
+def test_masked_tenant_alias_does_not_hide_a_distinct_scoped_row(pg_table, script):
+    dsn, table = pg_table
+    steps = _TENANT_ALIAS_SCRIPTS[script]
+    replay = _run_script(dsn, f"{table}_replay", True, "source", steps)
+    lazy = _run_script(dsn, f"{table}_lazy", False, "source", steps)
+    # The dedupe decision (which id each write resolves to) and the stored physical rows match the replay.  After a
+    # restart two physical rows can alias one loaded-back (tenant, id); the replay then answers with the later row's
+    # payload, a readback-aliasing residual recorded in the task evidence, so the payload fields are not compared.
+    assert [a if isinstance(a, str) else a[0] for a in lazy] == [a if isinstance(a, str) else a[0] for a in replay]
+    assert lazy[-1] == replay[-1]
+    if script == "alias_after_mask":
+        assert lazy == replay
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Distillation queue: the constructing thread's SQLite work does not grow with the queue file.
 # ----------------------------------------------------------------------------------------------------------------

@@ -255,7 +255,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         # such writes in this process.
         self._lazy_inprocess_scope: Dict[tuple[str, str, str], tuple[str, Any, tuple[str, str, str]]] = {}
         # (record type, tenant as the stored row reports it, id) of those writes' stored rows.
-        self._lazy_masked_rows: set[tuple[str, str, str]] = set()
+        self._lazy_masked_rows: set[tuple[str, str]] = set()
         self._lazy_inprocess_owner: Dict[tuple[str, str, str], str] = {}
         super().__init__()
         if bootstrap:
@@ -671,33 +671,34 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 return owner
         # Stored rows this process wrote with a non-round-trip key/tenant are matched by their in-process form above,
         # not by their stored form (the replay never indexed their stored form in this process).
-        masked = self._lazy_masked_rows
-        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        # Masks name physical stored rows (the record_id column), never a loaded-back (tenant, id): a non-round-trip
+        # tenant can load back printing like another tenant, and that alias must not hide the other tenant's row.
+        masked = sorted(row_id for r_type, row_id in self._lazy_masked_rows if r_type == record_type)
 
         def _first(records: list[Any]) -> Any | None:
             return next(
                 (r for r in records
-                 if _metadata_dedupe_text(r.metadata, field) == key and (r.tenant_id or "") == tenant
-                 and (record_type, r.tenant_id or "", getattr(r, id_attr)) not in masked),
+                 if _metadata_dedupe_text(r.metadata, field) == key and (r.tenant_id or "") == tenant),
                 None,
             )
 
+        unmasked = "AND NOT (record_id = ANY(%s)) " if masked else ""
         scalar_sql = (
             f"SELECT append_id, payload FROM {self.table} "
             f"WHERE record_type = %s AND {_NORMALIZED_DEDUPE_KEY_EXPR} = %s AND {_NORMALIZED_TENANT_SCOPE_EXPR} = %s "
-            "ORDER BY append_id ASC LIMIT %s"
+            f"{unmasked}ORDER BY append_id ASC LIMIT 1"
         )
-        params: tuple[Any, ...] = (record_type, key, tenant, 1 + len(masked))
+        params: tuple[Any, ...] = (record_type, key, tenant, *((masked,) if masked else ()))
         if _may_be_nontext_str(key) or _may_be_nontext_str(tenant):
             # A stored float or object/array key or tenant may print as this key/tenant.  Merge both candidate sets
             # by append_id so the earliest eligible owner wins whichever set it came from (the two sets are
             # disjoint: a scalar match has a non-null normalized key and tenant, a non-text row lacks one).
             nontext_sql = (
                 f"SELECT append_id, payload FROM {self.table} "
-                f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE}"
+                f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE} {unmasked}"
             )
             sql = f"SELECT payload FROM (({scalar_sql}) UNION ALL ({nontext_sql})) AS owners ORDER BY append_id ASC"
-            params = (*params, record_type)
+            params = (*params, record_type, *((masked,) if masked else ()))
         else:
             sql = f"SELECT payload FROM ({scalar_sql}) AS owners ORDER BY append_id ASC"
         # Oldest owner first: the replay indexed stored rows in append order and a later row with the same key
@@ -750,15 +751,9 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             # bool is an int; str/int/bool/None print the same after the round trip.
             return
         key = _metadata_dedupe_text(metadata, field)
-        # The stored row reports the tenant as loaded back, which may print differently from ``tenant``: mask the row
-        # under the identity a stored-row lookup sees.
-        stored = self._fetch_records(
-            f"SELECT payload FROM {self.table} WHERE record_type = %s AND record_id = %s",
-            (record_type, _scoped_record_id(tenant or None, record_id)),
-            record_type,
-        )
-        stored_tenant = (stored[0].tenant_id or "") if stored else tenant
-        mask_key = (record_type, stored_tenant, record_id)
+        # Mask the physical row this write upserted (its record_id column): the loaded-back tenant/id of that row may
+        # alias a distinct scoped row, which must stay visible to stored-owner lookups.
+        mask_key = (record_type, _scoped_record_id(record.tenant_id, record_id))
         self._lazy_masked_rows.add(mask_key)
         self._lazy_inprocess_scope[(record_type, tenant, record_id)] = (key, record, mask_key)
         if key:
