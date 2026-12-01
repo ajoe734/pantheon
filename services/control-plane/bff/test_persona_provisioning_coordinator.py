@@ -3463,6 +3463,17 @@ def test_canonical_payload_and_active_runtime_binding_overlay_projection() -> No
         "runtimeBindingId": "rb-a224d8623d1eb191",
         "runtimeId": "rt-6863c3",
         "deploymentPlanId": "plan-v2",
+        "paperRuntime": {
+            "runtimeId": "rt-6863c3",
+            "runtimeBindingId": "rb-a224d8623d1eb191",
+            "status": "active",
+            "pauseReason": None,
+            "pausedAt": None,
+            "pausedBy": None,
+            "pauseExpiresAt": None,
+            "pausePolicy": None,
+        },
+        "paperRuntimeUnavailableReason": None,
     }
     dto = _project_persona_dto(raw_persona, overlay=overlay)
     assert dto["runtimeBindingId"] == "rb-a224d8623d1eb191"
