@@ -1869,3 +1869,373 @@ def test_observe_gives_the_cycle_at_most_the_last_twenty_pool_observation_rows(s
                                   "gross_limit": 2.0, "drawdown": 0.0, "drawdown_limit": 0.1} for d in days]
     bundle = controller.owners.observe(persona)
     assert [r["date"] for r in bundle["observations"]] == days[-20:]
+
+
+@pytest.mark.parametrize("payload", ["mandate", "case_file"])
+def test_utf8_budget_refuses_the_complete_prompt_before_broker_or_model(system, monkeypatch, payload):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    extra = "界" * 23000
+    if payload == "mandate":
+        persona["mandate"] = extra
+    else:
+        original = controller.owners.case_file
+        def case_file(*args):
+            result = original(*args)
+            result["uncut_case_file"] = extra
+            return result
+        monkeypatch.setattr(controller.owners, "case_file", case_file)
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == "turn_input_budget_exceeded"
+    assert cycle["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert state["turns"] == 0 and state["broker_runs"] == {}
+    if payload == "case_file":
+        assert next(iter(cycle["case_files"].values()))["uncut_case_file"] == extra
+    else:
+        assert persona["mandate"] == extra
+    expected = sorted(({"key": key, "bytes": len(json.dumps(value, ensure_ascii=False).encode())}
+                       for key, value in cycle["observe_bundle"].items()), key=lambda x: (-x["bytes"], x["key"]))[:5]
+    assert cycle["largest_observe_keys"] == expected
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["failure_reason"] == cycle["failure_reason"]
+
+
+@pytest.mark.parametrize("mode", ["client", "gateway", "raised", "other"])
+def test_timeout_packet_keeps_elapsed_and_input_size_and_other_errors_keep_their_reason(system, monkeypatch, mode):
+    from integrations.openclaw.persona_ooda_runtime import run_persona_ooda_turn
+    controller, state, owner, _ = system
+    def runner(pid, prompt, **kwargs):
+        if mode == "raised":
+            raise TimeoutError("private exception detail")
+        def post(*args):
+            if mode == "client":
+                raise TimeoutError("private exception detail")
+            if mode == "other":
+                raise OSError("connection refused")
+            return b'{"status":"failed","error":{"message":"This operation was aborted"}}'
+        return run_persona_ooda_turn(pid, prompt, post=post)
+    controller.turn_runner = runner
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == ("agent_turn_or_schema_unavailable:ValueError" if mode == "other"
+                                       else "agent_turn_timeout")
+    assert cycle["turn_input_bytes"] >= cycle["turn_input_chars"] > 0
+    assert isinstance(cycle["turn_elapsed_ms"], int) and cycle["turn_elapsed_ms"] >= 0
+    if mode != "raised":
+        assert cycle["turn"]["status"] == "error"
+        assert cycle["turn"]["elapsed_ms"] >= 0
+    assert "private exception detail" not in json.dumps(packet)
+    assert not cycle.get("decisions")
+
+
+def test_packet_and_model_use_identical_telemetry_projection(system, monkeypatch):
+    controller, state, owner, _ = system
+    original = controller.owners.observe
+    def observe(*args, **kwargs):
+        bundle = original(*args, **kwargs)
+        bundle["telemetry"][0]["_internal_cache"] = "large internal blob"
+        bundle["telemetry"][0]["positions"] = [{"instrument_id": "2330.TW", "quantity": 100,
+            "last_known_mark_lineage": {"blob": "x" * 8578}}]
+        return bundle
+    monkeypatch.setattr(controller.owners, "observe", observe)
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", run(1))
+    prompt = state["prompts"][persona["persona_id"]]
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    cycle = packet["persona_cycle"]
+    assert cycle["observe_bundle"]["telemetry"] == prompt_observe["telemetry"]
+    assert cycle["turn_input_bytes"] == len(prompt.encode())
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["observe_bundle"] == cycle["observe_bundle"]
+
+
+def test_brokered_turn_checks_utf8_bytes_at_the_boundary_before_registration():
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    calls = []
+    controller = object.__new__(PersonaCycleController)
+    controller.tool_broker = SimpleNamespace(register_run=lambda *args: calls.append(args) or {"run_ref": "r"})
+    def runner(*args, **kwargs):
+        calls.append("model")
+        raise RuntimeError("boundary reached model")
+    controller.turn_runner = runner
+    persona = {"persona_id": "p"}
+    exact = "界" * (TURN_INPUT_BYTES_BUDGET // 3) + "x" * (TURN_INPUT_BYTES_BUDGET % 3)
+    with pytest.raises(regime_consumer.ToolRecordError, match="^turn_input_budget_exceeded$"):
+        controller._brokered_turn(persona, exact + "x")
+    assert calls == []
+    with pytest.raises(RuntimeError, match="boundary reached model"):
+        controller._brokered_turn(persona, exact)
+    assert len(calls) == 2 and calls[-1] == "model"
+
+
+def _returned_meeting_actions_fixture(persona_id, *, count=4, reason="修" * 2000, prior_count=8,
+                                      excerpt_source="前次待修正分析" * 300):
+    excerpt = excerpt_source.encode("utf-8")[:800].decode("utf-8", errors="ignore")
+    runnable = []
+    for n in range(1, count + 1):
+        tid = f"rt-action-{n:032d}"
+        prior_refs = [
+            {
+                "kind": "research_note",
+                "artifact_id": f"prior-note-{n}-{i}",
+                "checksum": f"{n:02x}{i:02x}" * 16,
+                "excerpt": excerpt,
+            }
+            for i in range(prior_count)
+        ]
+        runnable.append({
+            "ticket_id": tid,
+            "action_id": tid,
+            "revision": 2,
+            "state": "returned",
+            "review_status": "returned",
+            "accepted": False,
+            "owner": persona_id,
+            "assignee": persona_id,
+            "assignee_kind": "persona",
+            "accountable_persona_id": persona_id,
+            "reviewer_id": "consultation-svc",
+            "meeting_id": "meeting-origin",
+            "meeting_type": "MT-1",
+            "subject_ref": f"pool:{persona_id}",
+            "deliverable": "Compare staying flat with the current momentum allocation",
+            "acceptance_criterion": "Cite the observed evidence and state the limitation",
+            "due_at": "2026-11-24T00:00:00Z",
+            "next_review": None,
+            "evidence_refs": [],
+            "human_input": False,
+            "review_decision": {
+                "decision": "return",
+                "reason": reason,
+                "review_source": "mtg-independent-review",
+                "reviewed_by": "consultation-svc",
+                "reviewed_at": "2026-11-25T00:00:00Z",
+                "submission_revision": 1,
+            },
+            "prior_submission": {
+                "status": "returned_prior_work",
+                "revision": 1,
+                "evidence_refs": prior_refs,
+            },
+        })
+    return {
+        "status": "observed",
+        "runnable": runnable,
+        "verified_results": [],
+        "cursors": {"runnable": None, "verified_results": None},
+        "page_size": 4,
+        "pending_pages": {"runnable": False, "verified_results": False},
+        "unavailable": [],
+    }, excerpt
+
+
+def test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history(system, monkeypatch):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    full_reason = "修" * 2000
+    actions, full_excerpt = _returned_meeting_actions_fixture(pid, count=4, reason=full_reason, prior_count=8)
+    monkeypatch.setattr(controller.owners, "observe_meeting_actions", lambda p, c: copy.deepcopy(actions))
+    first_tid = actions["runnable"][0]["ticket_id"]
+    state["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review all four returned jobs",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{first_tid}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    assert state["turns"] == 1
+    prompt = state["prompts"][pid]
+    prompt_bytes = len(prompt.encode("utf-8"))
+    assert cycle["turn_input_bytes"] == prompt_bytes <= TURN_INPUT_BYTES_BUDGET
+
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    prompt_runnable = prompt_observe["meeting_actions"]["runnable"]
+    assert len(prompt_runnable) == 4
+    seen_notes = []
+    for orig, sent in zip(actions["runnable"], prompt_runnable):
+        for key in ("ticket_id", "revision", "state", "deliverable", "acceptance_criterion", "reviewer_id"):
+            assert sent[key] == orig[key]
+        assert sent["review_decision"] == orig["review_decision"]
+        assert sent["review_decision"]["reason"] == full_reason
+        assert sent["prior_submission"]["revision"] == 1
+        assert len(sent["prior_submission"]["evidence_refs"]) == 8
+        for orig_ref, sent_ref in zip(orig["prior_submission"]["evidence_refs"],
+                                      sent["prior_submission"]["evidence_refs"]):
+            assert sent_ref["kind"] == orig_ref["kind"]
+            assert sent_ref["artifact_id"] == orig_ref["artifact_id"]
+            assert sent_ref["checksum"] == orig_ref["checksum"]
+            assert sent_ref["excerpt_truncated"] is True
+            assert sent_ref["excerpt_original_bytes"] == len(full_excerpt.encode("utf-8"))
+            assert sent_ref["excerpt_kept_bytes"] == len(sent_ref["excerpt"].encode("utf-8")) > 0
+            assert full_excerpt.startswith(sent_ref["excerpt"])
+            seen_notes.append((sent_ref["artifact_id"], sent_ref["checksum"]))
+    assert len(seen_notes) == 32
+
+    case_tickets = [i for i in prompt_case["groups"]["facts"]["items"] if i["kind"] == "meeting_action_ticket"]
+    assert len(case_tickets) == 4
+    for orig, item in zip(actions["runnable"], case_tickets):
+        tid = orig["ticket_id"]
+        assert item["item_id"] == f"facts:meeting_action_ticket:{tid}"
+        sf = item["subject_fields"]
+        assert sf["ticket_id"] == tid and sf["revision"] == 2
+        assert sf["acceptance_criterion"] == orig["acceptance_criterion"]
+        assert sf["review_decision"] == {"observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].review_decision"}
+        assert sf["prior_submission"] == {"observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].prior_submission"}
+
+    # Persisted packet keeps full untruncated owner evidence and full case file semantics.
+    persisted_runnable = cycle["observe_bundle"]["meeting_actions"]["runnable"]
+    assert all(
+        ref["excerpt"] == full_excerpt and "excerpt_truncated" not in ref
+        for row in persisted_runnable for ref in row["prior_submission"]["evidence_refs"]
+    )
+    persisted_case = next(iter(cycle["case_files"].values()))
+    persisted_tickets = [i for i in persisted_case["groups"]["facts"]["items"] if i["kind"] == "meeting_action_ticket"]
+    assert all(
+        item["subject_fields"]["review_decision"] == orig["review_decision"]
+        and item["subject_fields"]["prior_submission"] == orig["prior_submission"]
+        for orig, item in zip(actions["runnable"], persisted_tickets)
+    )
+
+
+def test_small_returned_prompt_preserves_full_original_case_and_prompt_byte_exact(system, monkeypatch):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    actions, full_excerpt = _returned_meeting_actions_fixture(pid, count=1, reason="修" * 200, prior_count=2)
+    monkeypatch.setattr(controller.owners, "observe_meeting_actions", lambda p, c: copy.deepcopy(actions))
+    orig_row = actions["runnable"][0]
+    tid = orig_row["ticket_id"]
+    state["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review returned work",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{tid}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    prompt = state["prompts"][pid]
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    persisted_case = next(iter(cycle["case_files"].values()))
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    assert prompt_case == persisted_case
+    assert prompt == regime_consumer._render_case_file_prompt(persona, prompt_observe, persisted_case)
+    assert (regime_consumer.build_case_file_prompt(persona, cycle["observe_bundle"], persisted_case)
+            == regime_consumer._render_case_file_prompt(persona, cycle["observe_bundle"], persisted_case))
+    refs = prompt_observe["meeting_actions"]["runnable"][0]["prior_submission"]["evidence_refs"]
+    assert all(r["excerpt"] == full_excerpt and "excerpt_truncated" not in r for r in refs)
+    ticket_item = next(i for i in prompt_case["groups"]["facts"]["items"] if i["kind"] == "meeting_action_ticket")
+    assert ticket_item["subject_fields"]["review_decision"] == orig_row["review_decision"]
+    assert ticket_item["subject_fields"]["prior_submission"] == orig_row["prior_submission"]
+
+
+def test_over_budget_returned_prompt_deduplicates_before_truncating_prior_excerpts(system, monkeypatch):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    # 3 tickets with full reasons + 4 prior notes: raw prompt exceeds 65536, deduplication alone fits <= 65536.
+    actions, full_excerpt = _returned_meeting_actions_fixture(pid, count=3, reason="修" * 2000, prior_count=4)
+    monkeypatch.setattr(controller.owners, "observe_meeting_actions", lambda p, c: copy.deepcopy(actions))
+    first_tid = actions["runnable"][0]["ticket_id"]
+    state["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review returned work",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{first_tid}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    persisted_case = next(iter(cycle["case_files"].values()))
+    raw_prompt = regime_consumer._render_case_file_prompt(persona, cycle["observe_bundle"], persisted_case)
+    assert len(raw_prompt.encode("utf-8")) > TURN_INPUT_BYTES_BUDGET
+    prompt = state["prompts"][pid]
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    for row in prompt_observe["meeting_actions"]["runnable"]:
+        for ref in row["prior_submission"]["evidence_refs"]:
+            assert ref["excerpt"] == full_excerpt and "excerpt_truncated" not in ref
+    case_tickets = [i for i in prompt_case["groups"]["facts"]["items"] if i["kind"] == "meeting_action_ticket"]
+    for orig, item in zip(actions["runnable"], case_tickets):
+        tid = orig["ticket_id"]
+        assert item["subject_fields"]["review_decision"] == {
+            "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].review_decision"
+        }
+        assert item["subject_fields"]["prior_submission"] == {
+            "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].prior_submission"
+        }
+
+
+def test_returned_work_with_oversize_immutable_inputs_still_fails_budget_before_broker(system, monkeypatch):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    actions, _ = _returned_meeting_actions_fixture(pid, count=4, reason="修" * 2000, prior_count=8)
+    monkeypatch.setattr(controller.owners, "observe_meeting_actions", lambda p, c: copy.deepcopy(actions))
+    persona["mandate"] = "原" * 8000  # 24,000 UTF-8 bytes of immutable mandate pushes even zero-preview prompt > 65536
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == "turn_input_budget_exceeded"
+    assert cycle["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert state["turns"] == 0 and state["broker_runs"] == {}
+    assert persona["mandate"] == "原" * 8000
+
+
+def test_small_revision_prompt_preserves_full_original_case_and_proposal_cases_byte_exact():
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    pid = "persona-cycle-test"
+    actions, full_excerpt = _returned_meeting_actions_fixture(pid, count=1, reason="修" * 200, prior_count=2)
+    orig_row = actions["runnable"][0]
+    observe = {"persona_id": pid, "meeting_actions": actions, "telemetry": []}
+    base_case = {"case_file_id": "cf-1", "digest": "d1", "budgets": {},
+                 "groups": {"facts": {"status": "ok", "items": []}}}
+    cycle_case = regime_consumer._action_case_file(base_case, observe)
+    proposal_case = regime_consumer._action_case_file(base_case, observe)
+    draft = regime_consumer.CaseFileTurnOutput(proposals=[
+        regime_consumer.CaseFileProposal(
+            kind="no_action", reason="Inspect returned work", evidence_refs=[],
+            case_file_item_ids=[f"facts:meeting_action_ticket:{orig_row['ticket_id']}"],
+        )
+    ])
+    persona = {"persona_id": pid, "mandate": "m"}
+    revision_prompt = regime_consumer.build_proposal_case_prompt(persona, observe, cycle_case, draft, {0: proposal_case})
+    expected_original = (
+        regime_consumer._render_case_file_prompt(persona, observe, cycle_case)
+        + regime_consumer._revision_prompt_suffix(draft, {"0": dict(proposal_case)})
+    )
+    assert len(expected_original.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    assert revision_prompt == expected_original
+    prompt_observe = json.loads(revision_prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    refs = prompt_observe["meeting_actions"]["runnable"][0]["prior_submission"]["evidence_refs"]
+    assert all(r["excerpt"] == full_excerpt and "excerpt_truncated" not in r for r in refs)
+    proposal_cases_json = json.loads(revision_prompt.split("ProposalCaseFiles: ", 1)[1])
+    item = proposal_cases_json["0"]["groups"]["facts"]["items"][0]
+    assert item["subject_fields"]["review_decision"] == orig_row["review_decision"]
+    assert item["subject_fields"]["prior_submission"] == orig_row["prior_submission"]
+
+
+def test_revision_prompt_deduplicates_proposal_case_files_and_fits_budget():
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    pid = "persona-cycle-test"
+    actions, _ = _returned_meeting_actions_fixture(pid, count=4, reason="修" * 2000, prior_count=8)
+    observe = {"persona_id": pid, "meeting_actions": actions, "telemetry": []}
+    base_case = {"case_file_id": "cf-1", "digest": "d1", "budgets": {},
+                 "groups": {"facts": {"status": "ok", "items": []}}}
+    cycle_case = regime_consumer._action_case_file(base_case, observe)
+    proposal_case = regime_consumer._action_case_file(base_case, observe)
+    draft = regime_consumer.CaseFileTurnOutput(proposals=[
+        regime_consumer.CaseFileProposal(
+            kind="no_action", reason="Inspect returned work", evidence_refs=[],
+            case_file_item_ids=[f"facts:meeting_action_ticket:{actions['runnable'][0]['ticket_id']}"],
+        )
+    ])
+    revision_prompt = regime_consumer.build_proposal_case_prompt(
+        {"persona_id": pid, "mandate": "m"}, observe, cycle_case, draft, {0: proposal_case})
+    assert len(revision_prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    proposal_cases_json = json.loads(revision_prompt.split("ProposalCaseFiles: ", 1)[1])
+    for item in proposal_cases_json["0"]["groups"]["facts"]["items"]:
+        tid = item["subject_fields"]["ticket_id"]
+        assert item["subject_fields"]["review_decision"] == {
+            "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].review_decision"
+        }
+        assert item["subject_fields"]["prior_submission"] == {
+            "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].prior_submission"
+        }

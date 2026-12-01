@@ -7,6 +7,9 @@ on:
     # FinMind broker reports publish at 18:00 Taipei (10:00 UTC); poll after publication.
     - cron: '30 10 * * 1-5'
     - cron: '30 12 * * 1-5'
+    # Two dedicated broker windows: up to 2400s collecting, with separate startup/restore budgets.
+    # No broker collection in the 10:30Z run (10:50Z dev-host timer).
+    - cron: '30 11,13 * * 1-5'
   workflow_dispatch:
     inputs:
       force:
@@ -41,8 +44,26 @@ jobs:
           DEV_DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEV_DEPLOY_SSH_PRIVATE_KEY }}
           DEV_DEPLOY_SSH_KNOWN_HOSTS: ${{ vars.DEV_DEPLOY_SSH_KNOWN_HOSTS }}
         run: scripts/dev_vm_ssh.sh prepare "${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null
+      - name: Check broker completion before acquiring lease
+        id: broker_preflight
+        if: ${{ github.event.schedule == '30 11,13 * * 1-5' }}
+        timeout-minutes: 2
+        run: |
+          if python3 scripts/tw_refresh_outcome_summary.py --broker-prelease-python | timeout 90 scripts/dev_vm_ssh.sh exec '
+            cid=$(docker ps --filter label=com.docker.compose.project=pantheon --filter label=com.docker.compose.service=source-ingest --format "{{.ID}}")
+            [[ -n "$cid" ]] || exit 1
+            docker exec -i -e PYTHONDONTWRITEBYTECODE=1 -e PANTHEON_EXTERNAL_EGRESS=deny -e FINMIND_API_TOKEN= "$cid" python3 -
+          '; then
+            echo "complete=true" >> "${GITHUB_OUTPUT}"
+            echo "Broker session already complete: read-only persisted coverage passed; lease and runtime skipped." >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "complete=false" >> "${GITHUB_OUTPUT}"
+            echo "Broker completion not proven; normal guarded collection will check again."
+          fi
+
       - name: Acquire shared dev environment lease
         id: lease
+        if: ${{ steps.broker_preflight.outputs.complete != 'true' }}
         env:
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
@@ -52,6 +73,7 @@ jobs:
             d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${CONTROLLER}/scripts/dev_environment_lease.py" \
             6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${CONTROLLER}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
+          python3 scripts/tw_refresh_outcome_summary.py --broker-lease-window "${{ github.event.schedule }}"
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
           python3 "${CONTROLLER}/scripts/dev_environment_lease.py" acquire \
             --repository ajoe734/execute-plans \
@@ -69,6 +91,7 @@ jobs:
 
       - name: Start identity-bound lease heartbeat
         id: heartbeat
+        if: ${{ steps.lease.outcome == 'success' }}
         env:
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
           LD: ${{ steps.lease.outputs.ld }}
@@ -120,6 +143,7 @@ jobs:
         # the hosts of every profile this schedule runs; the FinMind token only when a FinMind profile
         # runs) and once back to the steady posture (the steady check step). Local only: no SSH.
         id: plan
+        if: ${{ steps.lease.outcome == 'success' }}
         env:
           SCHEDULE: ${{ github.event.schedule }}
           HAS_FINMIND_TOKEN: ${{ secrets.FINMIND_API_TOKEN != '' }}
@@ -129,7 +153,7 @@ jobs:
           python3 scripts/tw_refresh_outcome_summary.py "${plan_args[@]}" | tee -a "${GITHUB_OUTPUT}"
 
       - name: Execute bounded Taiwan market refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' }}
+        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13 * * 1-5' }}
         id: refresh
         continue-on-error: true
         env:
@@ -177,7 +201,7 @@ jobs:
           fi
 
       - name: Execute bounded TAIFEX contract refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' }}
+        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13 * * 1-5' }}
         id: taifex_refresh
         continue-on-error: true
         env:
@@ -231,13 +255,18 @@ jobs:
           PY
 
       - name: Execute bounded FinMind broker branch refresh
-        # Broker data publishes 18:00 Taipei (10:00 UTC): never run on the 07:00/08:00 UTC crons.
-        if: ${{ github.event.schedule != '0 7 * * 1-5' && github.event.schedule != '0 8 * * 1-5' }}
+        # Dedicated collection windows; manual dispatch retains the original short profile.
+        if: ${{ steps.broker_preflight.outputs.complete != 'true' && (github.event.schedule == '30 11,13 * * 1-5' || github.event_name == 'workflow_dispatch') }}
         id: finmind_refresh
         continue-on-error: true
+        timeout-minutes: ${{ github.event.schedule == '30 11,13 * * 1-5' && 48 || 15 }}
         env:
           PANTHEON_DEPLOY_WORKTREE_ROOT: ${{ vars.DEV_DEPLOY_WORKTREE_ROOT }}
           TARGET_ENV: dev
+          SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2820 || 900 }}
+          DEV_DEPLOY_DEADLINE_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2820 || 840 }}
+          SOURCE_INGEST_BOUNDED_READY_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 300 || 600 }}
+          BROKER_WHOLE_MARKET_MAX_WALL_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2400 || 480 }}
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
           PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.ld }}/state.json
           PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE: ${{ steps.lease.outputs.ld }}/heartbeat.pid
@@ -272,7 +301,7 @@ jobs:
           echo "FinMind broker refresh rc=${refresh_rc}"
 
       - name: Execute bounded Taiwan chip refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' }}
+        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13 * * 1-5' }}
         id: chip_refresh
         # Failure of a profile is reported by this step's own exit code (after the guarded
         # command returns 0, so the lease guard does not quarantine the lease) and by the
@@ -341,7 +370,7 @@ jobs:
 
       - name: Execute bounded FinMind fundamentals refresh
         # FinMind publishes after the close (18:00 Taipei = 10:00 UTC): never run on the 07:00/08:00 UTC crons.
-        if: ${{ github.event.schedule != '0 7 * * 1-5' && github.event.schedule != '0 8 * * 1-5' }}
+        if: ${{ github.event.schedule != '0 7 * * 1-5' && github.event.schedule != '0 8 * * 1-5' && github.event.schedule != '30 11,13 * * 1-5' }}
         id: finmind_fundamentals_refresh
         continue-on-error: true
         timeout-minutes: 15

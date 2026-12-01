@@ -1,0 +1,225 @@
+{
+  "schema_version": "persona_turn_input_byte_budget.v1",
+  "task_id": "PERSONA-CYCLE-TURN-INPUT-BYTE-BUDGET-20261201",
+  "created_at": "2026-12-01T10:52:21.594046+00:00",
+  "updated_at": "2026-12-01T20:08:30+00:00",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "delivery": {
+    "source": "candidate_for_independent_review",
+    "hosted": "pending_next_weekday_after_served_release"
+  },
+  "prior_evidence_ref": {
+    "commit": "193fc531e2681b89659a3a26eeeac4cd16697864",
+    "sha256": "515671523f56fa139c12b6ea64ed9b5683c4722dacb0a1a4a13acca51c557a44",
+    "lines": 415,
+    "note": "Full prior multi-round logs preserved in git history at commit 193fc531e; condensed here to satisfy diff_budget 400-line cap."
+  },
+  "problem_class": {
+    "register": "docs/operations/problem-register.md",
+    "row": "Unbounded data reaches the model",
+    "previous_task": "PERSONA-CYCLE-TURN-INPUT-BOUNDED-20261120",
+    "previous_pr": 7687,
+    "domain": "persona-loop"
+  },
+  "implementation": {
+    "daily_series_kept": 1,
+    "turn_input_bytes_budget": 65536,
+    "packet_list_bound": 64,
+    "quarter_valued_points_kept": 5,
+    "projection": "Drop underscore keys recursively only inside telemetry summaries; lineage/mark_refs/*_lineage and last_lifecycle_identity.metadata become source_ref+sha256. Top-level runtime-summary daily series (pool_risk_snapshots, pool_observations, instrument_counterfactuals, or lists entirely of as_of-stamped rows) retain the newest row plus <key>_elided (count/hash/first/last as_of/source_ref); positions and nested limits/breaches never use the daily tail cut and keep PACKET_LIST_BOUND. Persisted observe_bundle and prompt share bound_observe. In build_case_file_prompt/build_proposal_case_prompt, prompts already <=65536 UTF-8 bytes return byte-exact with canonical CaseFile/ProposalCaseFiles values; only when over 65536 bytes are byte-identical review_decision/prior_submission copies replaced by observe_ref anchors (when strictly smaller), and only if still over 65536 bytes are prior_submission.evidence_refs[*].excerpt previews bounded on UTF-8 boundaries with truthful truncation metadata while keeping full reasons, ticket/revision/criteria, IDs/checksums, and untouched persisted bundles.",
+    "failure_semantics": "Reject complete initial/revision prompts >65536 UTF-8 bytes before broker registration or model call with turn_input_budget_exceeded; case file, mandate, reasons, ticket obligations, and artifact IDs/checksums are never truncated to fit. Client timeout, HTTP 408/504, and gateway aborts record agent_turn_timeout; other failures keep existing reasons and unknown transport errors are sanitized.",
+    "diagnostics": "turn_input_bytes, largest_observe_keys (top 5), turn_elapsed_ms (and sanitized turn.elapsed_ms on timeout), plus revision_turn_input_bytes and revision_turn_elapsed_ms."
+  },
+  "synthetic": {
+    "kind": "local structural fixtures, not hosted acceptance",
+    "ninety_trading_days": {
+      "pool_risk_snapshot_bytes": 1891,
+      "lineage_payload_chars_per_position": 8578,
+      "turn_prompt_bytes_by_days": {
+        "2": 7270,
+        "10": 7274,
+        "90": 7274
+      },
+      "positions_count": 3,
+      "breaches_per_latest_snapshot": 2
+    },
+    "december_first_shape": {
+      "input_telemetry_bytes": 76570,
+      "projected_telemetry_bytes": 4944,
+      "threshold_bytes": 20000
+    }
+  },
+  "hosted_read_only_replay": {
+    "source": "current dev VM / persona-1 /data/bff/ooda_packets.json",
+    "source_sha256": "56e3c2aa54ee89381bfc5c6e9f057f94daf3d56715d56a878ef94f34211394c9",
+    "source_bytes": 3527686,
+    "method": "Read-only SSH docker exec cat; local bound_observe projection only (json.dumps ensure_ascii=False UTF-8). Prompt replay = recorded turn_input_bytes + observe delta; no model calls; raw copy removed.",
+    "personas": [
+      {
+        "persona_id": "persona-2448c7053e33ea48da47",
+        "name": "青禾",
+        "packet_id": "ooda-persona-5a4f312b372a844dad1134b68a043bdcfae89b2004657fb5d64e32b2e662895e",
+        "packet_created_at": "2026-12-01T10:00:42Z",
+        "telemetry_bytes_before": 72476,
+        "telemetry_bytes_after": 24453,
+        "observe_bytes_before": 91199,
+        "observe_bytes_after": 43176,
+        "packet_payload_bytes_before": 125846,
+        "packet_payload_bytes_after": 77823,
+        "turn_input_bytes_before": 100779,
+        "turn_input_bytes_after_by_observe_delta": 52756,
+        "largest_projected_observe_keys": {
+          "telemetry": 24453,
+          "books": 5020,
+          "meeting_actions": 3531,
+          "pool": 3208,
+          "harness": 1580
+        },
+        "projection_idempotent": true,
+        "positions_count_before": 1,
+        "positions_count_after": 1
+      },
+      {
+        "persona_id": "persona-6507750312870d03a241",
+        "name": "澄川",
+        "packet_id": "ooda-persona-774b342caefe38054b1f35e0c702c2c9acec7f1c8cbd7853681f7d297883c62c",
+        "packet_created_at": "2026-12-01T10:03:51Z",
+        "telemetry_bytes_before": 76570,
+        "telemetry_bytes_after": 23958,
+        "observe_bytes_before": 101429,
+        "observe_bytes_after": 48817,
+        "packet_payload_bytes_before": 123258,
+        "packet_payload_bytes_after": 70646,
+        "turn_input_bytes_before": 114725,
+        "turn_input_bytes_after_by_observe_delta": 62113,
+        "largest_projected_observe_keys": {
+          "telemetry": 23958,
+          "meeting_actions": 8869,
+          "books": 5016,
+          "pool": 3208,
+          "observations": 2107
+        },
+        "projection_idempotent": true,
+        "positions_count_before": 1,
+        "positions_count_after": 1
+      },
+      {
+        "persona_id": "persona-ee7112a829d38b9135ac",
+        "name": "衡岳",
+        "packet_id": "ooda-persona-1729294da824eb8bf2bc24c368e7619d3ed60a9fe43a8ac084ce31fa0b426e21",
+        "packet_created_at": "2026-12-01T10:07:43Z",
+        "telemetry_bytes_before": 67720,
+        "telemetry_bytes_after": 24431,
+        "observe_bytes_before": 86379,
+        "observe_bytes_after": 43090,
+        "packet_payload_bytes_before": 121753,
+        "packet_payload_bytes_after": 78464,
+        "turn_input_bytes_before": 95952,
+        "turn_input_bytes_after_by_observe_delta": 52663,
+        "largest_projected_observe_keys": {
+          "telemetry": 24431,
+          "books": 4988,
+          "meeting_actions": 3491,
+          "pool": 3208,
+          "harness": 1598
+        },
+        "projection_idempotent": true,
+        "positions_count_before": 1,
+        "positions_count_after": 1
+      }
+    ]
+  },
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "cadence": "Existing weekday daily cycle at 10:00Z: one terminal packet per enrolled persona/run; three trading personas on hosted dev. Existing claim record collapsed by packet_id.",
+    "count": "3 terminal packets/trading day (~90 at 30-day retention; 1000-record store cap).",
+    "daily_packet_payload_bytes_before": 370857,
+    "daily_packet_payload_bytes_after_projection": 226933,
+    "cap": "Each initial/revision prompt <=65536 UTF-8 bytes (oversize intact case/mandate fails without model call). Top-level daily series keep 1 row; other arrays keep 64-entry bound; quarter summaries keep 5 valued rows. Store retains 30-day/1000-record caps.",
+    "cleanup": "Existing append_ooda_packet / compact_ooda_packet_store pruning, deduplication, and replay watermark unchanged.",
+    "storage_manifest": "docs/operations/storage-manifest.json already registers /data/bff/ooda_packets.json and ooda_packets.jsonl; no new writer (stale ~10KB estimate noted in residual)."
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "earliest_expected_day": "2026-12-02",
+    "precondition": "Root release must serve this reviewed change; verify hosted manifest/image identity first. Read next weekday 10:00Z cycle without force-running a turn.",
+    "read": "Read persona-1 /data/bff/ooda_packets.json via pinned-host SSH and run the pure local probe on that read-only copy.",
+    "probe_python": "import json, sys\nfrom pathlib import Path\npath, day = sys.argv[1:3]\nexpected = {\"persona-2448c7053e33ea48da47\", \"persona-6507750312870d03a241\", \"persona-ee7112a829d38b9135ac\"}\nraw = path and Path(path).read_text()\ntry:\n    records = json.loads(raw)\nexcept ValueError:\n    records = [json.loads(line) for line in raw.splitlines() if line.strip()]\nif not isinstance(records, list):\n    raise SystemExit(\"packet store must be an array or JSONL\")\nlatest = {}\nfor record in records:\n    p = record.get(\"payload\", record)\n    for pid in p.get(\"persona_ids\", []):\n        if pid in expected and p.get(\"created_at\", \"\").startswith(day):\n            if p.get(\"updated_at\", \"\") >= latest.get(pid, {}).get(\"updated_at\", \"\"):\n                latest[pid] = p\nchecks = []\nfor pid in sorted(expected):\n    p = latest.get(pid, {})\n    c = p.get(\"persona_cycle\", {})\n    n = c.get(\"turn_input_bytes\")\n    ok = (c.get(\"phase\") == \"terminal\" and c.get(\"turn\", {}).get(\"status\") == \"completed\"\n          and isinstance(n, int) and not isinstance(n, bool) and 0 < n <= 65536 and not c.get(\"failure_reason\"))\n    checks.append({\"persona_id\": pid, \"packet_id\": p.get(\"packet_id\"), \"turn_input_bytes\": n,\n                   \"turn_elapsed_ms\": c.get(\"turn_elapsed_ms\"), \"passed\": ok})\nprint(json.dumps({\"day\": day, \"personas\": checks, \"passed\": all(c[\"passed\"] for c in checks)}))\nraise SystemExit(0 if all(c[\"passed\"] for c in checks) else 1)\n",
+    "local_command": ".venv-pantheon/bin/python3 -c 'import json,sys; exec(json.load(open(sys.argv.pop(1)))[\"hosted_acceptance\"][\"probe_python\"])' docs/deployment/evidence/PERSONA-CYCLE-TURN-INPUT-BYTE-BUDGET-20261201/evidence.json /tmp/persona-byte-budget-hosted-packets.jsonl 2026-12-02",
+    "success": "All three persona packets for the day: terminal, completed turn, 0 < turn_input_bytes <=65536, no failure_reason; exit 1 otherwise.",
+    "probe_local_validation": {
+      "all_completed_at_limit": "expected=0 actual=0",
+      "missing_persona": "expected=1 actual=1",
+      "oversized": "expected=1 actual=1",
+      "timed_out": "expected=1 actual=1",
+      "prechange_12_01_packets_are_not_acceptance": "expected=1 actual=1"
+    }
+  },
+  "residual_findings": [
+    {
+      "owner_domain": "persona-loop",
+      "register_class": "Unbounded data reaches the model",
+      "finding": "Exact 12/01 hosted telemetry projects to 23958-24453 bytes with holdings and nested risk arrays retained (>20000 structural-fixture threshold; synthetic 76570B hosted-shape fixture projects to 4944B). All three complete prompts replay <=65536B (52756/62113/52663). Lowering exact hosted telemetry below 20000B requires explicit agreement on further field projection."
+    },
+    {
+      "owner_domain": "RC3 telemetry/storage",
+      "register_class": "WP3.1 writer bounds",
+      "finding": "Telemetry writer still copies mark lineage/history; this task only projects Observe. Storage-manifest OODA ~10KB/packet (~30KB/day) estimate is stale (measured projection-only daily total 226933B); coordinator must refresh the existing writer entry. No new writer added."
+    }
+  ],
+  "rework_summary": {
+    "composition": "#8183 lands before #8179 (this lane owns projection, 65536B cap, byte/time diagnostics, agent_turn_timeout; #8179 rebases onto this source).",
+    "merged_dev_base": "e5cdd342124bcc2928c28eba8b0b8d94007c5204",
+    "merge_commit": "1829eb02850b818d91b0e483b39484985d09b615",
+    "full_runnable_page_measurement": {
+      "fixture": "services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page",
+      "turn_input_bytes_before": 133493,
+      "turn_input_bytes_after": 65480,
+      "turn_input_bytes_budget": 65536,
+      "meeting_envelope_bytes": 58793,
+      "meeting_case_items_bytes": 59396,
+      "packet_bytes": 137207,
+      "prior_evidence_reads": 32,
+      "list_reads": 3,
+      "failure_reason": null
+    },
+    "iterations": [
+      "c92fde846->51052b77d (Claude approved): restricted daily tail cut to top-level runtime-summary daily series; preserved multi-positions and nested limits/breaches (131 passed, log sha256 ca8c9fc408189baee38fad6b13964a9623f27622f6e4dd6346a9d6d7aec61704).",
+      "51052b77d->112103c96 (Claude2 approved): prompt-only CaseFile/ProposalCaseFiles observe_ref dedupe + UTF-8 prior_submission excerpt binary search so full 4-ticket runnable page fits <=65536B (95 meeting_action_execution + 166 runtime/controller/closure/harness + 170 persona suites + 19 plugin tests passed).",
+      "112103c96->193fc531e (small-prompt preservation): return byte-exact original prompt and full canonical CaseFile/ProposalCaseFiles when already <=65536B; disposable postgres:16-alpine test_persona_meeting_action_loop 6/6 passed, meeting_action_execution 95/95, runtime/controller/closure 137/137, harness 31/31, plugin 19/19.",
+      "193fc531e->a4d7b907e (Claude2 diff_budget reopen): merged origin/dev f4171d032 and condensed evidence.json under the 400-line cap while keeping all required proof and referencing the 415-line 193fc531e manifest by sha256; zero product/test code changes.",
+      "a4d7b907e->current (LANDED_READER_BASE_8197_8183 sync): merged clean origin/dev e5cdd3421 (PR #8197 audited build-input-inventory.json refresh); kept dev inventory untouched (0 own reader changes); re-verified Branch CI reader-inventory guard (3/3), storage manifest (11/11 + passed), diff_budget, and focused persona suites; zero product/test code changes."
+    ]
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::{test_repository_readers_are_covered_by_build_input_inventory,test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201,test_reader_guard_runs_unconditionally_on_every_pull_request} && unittest scripts.test_check_storage_manifest && check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "Reader-inventory guard 3 passed in 37.83s (0 violations); storage manifest unittest 11 passed + check passed=true (0 failures)."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "result": "production +319/-28 (+291), test +522 (+522), docs/evidence <=240 (cap 400); scripts/git/test_diff_budget.py 4 passed."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py",
+      "exit_code": 0,
+      "result": "124 passed, 0 failed, 0 skipped (1 existing StarletteDeprecationWarning) in 89.33s; includes compiled gateway plugin/broker test.",
+      "log_sha256": "6708af77f077b9fb7445d8a9a146a58ee904250123161eb1f6282c88a69beb89"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_cron_ooda_closure.py services/persona/test_harness_cycle.py && -k test_return_feedback_budget_at_full_runnable_page && npm test (pantheon-persona-tools)",
+      "exit_code": 0,
+      "result": "cron_ooda_closure 13 passed (0.90s), harness_cycle 9 passed (16.84s), full_runnable_page 1 passed (3.68s), plugin 19 passed."
+    },
+    {
+      "command": "git diff --check && py_compile && json.tool && embedded probe_python 5-case fixture check",
+      "exit_code": 0,
+      "result": "All syntax, JSON, diff, and read-only acceptance probe checks (5/5) passed; prior full Postgres/suite validations unchanged from 193fc531e."
+    }
+  ]
+}

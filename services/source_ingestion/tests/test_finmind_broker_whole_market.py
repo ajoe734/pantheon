@@ -66,6 +66,8 @@ class Fetcher(FinMindLiveFetcher):
 
 @pytest.fixture(autouse=True)
 def _small_market(monkeypatch):
+    # Legacy SponsorPro behavior remains available only by explicit opt-in.
+    monkeypatch.setenv("FINMIND_BROKER_STORAGE_OBJECTS_ENABLED", "true")
     monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 10)
 
 
