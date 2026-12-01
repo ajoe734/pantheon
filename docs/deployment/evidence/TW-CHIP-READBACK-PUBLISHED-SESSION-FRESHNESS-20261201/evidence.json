@@ -3,10 +3,11 @@
   "owner": "Codex2",
   "reviewer": "Claude2",
   "review_status": "ready for renewed exact-head handoff to assigned reviewer Claude2; independent review pending",
-  "source_base": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
+  "source_base": "126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b",
   "anchors": [
     "11b1ec039",
-    "d888affa5"
+    "d888affa5",
+    "1bfe229d5"
   ],
   "delivery_state": {
     "merged": false,
@@ -165,6 +166,40 @@
     "required_correction": "Add services/source_ingestion/tests/test_controller_worker_dlq_backlog.py to this task artifacts using the existing governed artifact-contract command while the task is blocked, then resume the same task for exact-head handoff. It is the existing margin DLQ fixture that needed a stored chip session under the new validation; no new task or implementation is needed.",
     "authority": "scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; active in_progress/review/review_approved rows cannot be revised. Worker does not impersonate Human/Ops, edit canonical JSON, remove the necessary fixture fix, or weaken the new record-session check.",
     "disposition": "Historical rejection, resolved by Human/Ops artifact-contract add at 2026-12-01T01:01:44Z and reopen at 01:01:51Z. Governed show confirms the focused DLQ fixture is now declared; owner resumes the same PR without changing product scope."
+  },
+  "ci_red_resumption": {
+    "dispatch": "owned_in_progress_dispatch after auto-integrator source-owned ci-red return",
+    "failed_head": "610f7a4416780524e678ff25be95aea205353049",
+    "failed_check": "Service suites (postgres)",
+    "run_id": 46550455636,
+    "job_id": 142316284680,
+    "log_source": "gh api repos/ajoe734/pantheon/actions/jobs/142316284680/logs",
+    "log_quotes": [
+      "2026-12-01T01:21:56.4473874Z FAILED services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status - AssertionError: assert 'open' == 'satisfied'",
+      "2026-12-01T01:21:56.4474912Z 1 failed, 350 passed, 169 warnings in 178.24s (0:02:58)"
+    ],
+    "cause": "The meeting test supplied joined_at=2026-12-01T00:00:00Z, earlier than the demand created during this CI run. This is the already registered RC1 wall-clock fixture instance, repaired by CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201; no chip freshness assertion failed in this job.",
+    "upstream_repair": "PR #8140 merged at 2026-12-01T01:10:22Z as 126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b. Fetched current dev and merged it unchanged with composition anchor 1bfe229d5; no duplicate fix or artifact-contract expansion. Task PR diff against dev retains only the original ten declared artifacts.",
+    "local_environment_repair": "First meeting recheck exited 2 during collection because the source-only venv lacked flask. Installed the existing requirements.txt constraint flask>=3.0,<4.0 into that temporary venv; no repository dependency change. The subsequent bounded test batch passed.",
+    "validation": [
+      {
+        "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_controller_worker_dlq_backlog.py scripts/test_dev_tw_market_refresh.py -q -k 'chip_readback_published_session_freshness or controller_worker_dlq_backlog or chip_session_scheduler_proof_and_run_summary' --tb=short",
+        "result": "62 passed, 153 deselected, 1 warning in 8.08s",
+        "exit_status": 0
+      },
+      {
+        "command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest services/consultation/tests/test_meeting_outputs.py acceptance/test_paper_risk_journey_day.py -q --tb=short",
+        "result": "23 passed, 97 warnings in 7.48s; includes the exact previously failing meeting test and both upstream repaired fixture suites",
+        "exit_status": 0
+      },
+      {
+        "command": "git diff --check && bash -n scripts/deploy_nonprod_vm.sh && git merge-base --is-ancestor origin/dev HEAD",
+        "result": "passed; current dev 126a8a0d8 contained in owner head",
+        "exit_status": 0
+      }
+    ],
+    "review_disposition": "Prior approval does not carry forward. Push the new task head and renew exact-head handoff to Claude2 using this committed manifest; GitHub checks on the new head remain required before integration.",
+    "hosted_disposition": "Still pending deployment and natural weekday/Monday refreshes. No deployment, refresh workflow dispatch or hosted mutation performed."
   },
   "resumption": {
     "dispatch": "owned_in_progress_dispatch",
