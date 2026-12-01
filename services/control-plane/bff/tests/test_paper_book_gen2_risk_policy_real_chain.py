@@ -176,3 +176,24 @@ def test_real_governance_gate_refusal_keeps_owner_status(world, monkeypatch, suf
     assert caught.value.owner == "governance"
     assert caught.value.reason_code == ("paper_book_owner_unavailable" if status >= 500 else
                                        "paper_book_owner_conflict" if status == 409 else "paper_book_owner_refused")
+
+
+def test_expired_draft_renewal_reuses_pending_proposal_after_gate_refusal(world, monkeypatch):
+    from services.governance import main as gov_main
+    from .test_paper_risk_policy_gate_real_chain import _proposals
+
+    c, ids, receipt, policy, approval = _prepare_hosted_draft(world, monkeypatch)
+    old_id = approval["decision_id"]
+    gov_main.store.rows[old_id]["expires_at"] = "2026-11-30T09:46:07Z"
+    world.faults["/review"] = (403, "gate refused renewal")
+    refused = _repair_gen2(c, ids)["owner_decision_request"]
+    assert refused["paper_gate_status"] == "gate_refused:403"
+    renewal_id = c._renewal_decision_id(old_id)
+    assert refused["governance_proposal_id"] == renewal_id
+    world.faults.clear()
+    retry = _repair_gen2(c, ids)["owner_decision_request"]
+    assert retry["governance_proposal_id"] == renewal_id
+    assert retry["governance_proposal_status"] == "reused_existing_pending_proposal"
+    assert retry["paper_gate_status"] == "decided_approved_by_automated_gate"
+    assert _repair_gen2(c, ids)["after_resolution"]["resolved"]
+    assert len([p for p in _proposals(world) if p["target_id"] == ids.capital_pool_id]) == 2

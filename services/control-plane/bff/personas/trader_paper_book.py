@@ -1098,6 +1098,12 @@ def _ensure_paper_book_risk_policy(
                     status = 503
                 if isinstance(status, int):
                     message = str(refusal.get("reason") or reason)[:500]
+                    try:
+                        body = json.loads(message)
+                    except ValueError:
+                        body = None
+                    if isinstance(body, Mapping) and isinstance(body.get("detail"), str):
+                        message = body["detail"][:500]
                     raise PersonaProvisioningCoordinationError(
                         f"Governance refused the trader paper book risk policy step: {message}",
                         reason_code=_owner_refusal_code(status), owner="governance",

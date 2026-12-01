@@ -2821,10 +2821,13 @@ class PersonaProvisioningCoordinator:
                 "owner": "governance", "step": exc.step, "http_status": exc.http_status, "reason": exc.detail}
             return
         except Exception as exc:
-            decision_req["paper_gate_status"] = "gate_unavailable"
+            from .persona_paper_enrollment import _error_detail, _error_status
+
+            code = _error_status(exc)
+            decision_req["paper_gate_status"] = f"gate_refused:{code}" if code is not None and code < 500 else "gate_unavailable"
             decision_req["paper_gate_error"] = {
-                "owner": "governance", "step": "unknown", "http_status": None,
-                "reason": str(exc) or type(exc).__name__}
+                "owner": "governance", "step": "unknown", "http_status": code,
+                "reason": _error_detail(exc) or type(exc).__name__}
             return
         decision_req["governance_proposal_state"] = str(receipt.get("decision_state") or "")
         decision_req["governance_proposal_outcome"] = str(receipt.get("decision") or outcome)

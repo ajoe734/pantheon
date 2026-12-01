@@ -290,6 +290,7 @@ def test_recorded_generation_two_replay_with_expired_unapplied_approval(owner_st
         if kwargs["ids"] == gen2 and not expired_ids:
             first = c.repair_paper_pool_risk_policy(
                 tenant_id=HOSTED_TENANT, persona_id=HOSTED_PERSONA, capital_pool_id=gen2.capital_pool_id,
+                binding_id=gen2.persona_capital_binding_id,
                 requested_by="operator-1", requested_profile="low", require_approved_profile_mapping=True)
             req = first["owner_decision_request"]
             assert req["paper_gate_status"] == "decided_approved_by_automated_gate"
