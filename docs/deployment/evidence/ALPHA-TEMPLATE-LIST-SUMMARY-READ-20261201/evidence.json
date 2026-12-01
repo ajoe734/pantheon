@@ -815,7 +815,7 @@
       "list_bytes": 93.382,
       "board_bytes_page_size_1": 93.343
     },
-    "interpretation": "List/board shrink 93.382%/93.343%. First-call p50/p95 0.417/0.510 s -> 0.030/0.039 s. Warm p50 improves 0.039 -> 0.015 s, while warm p95 rises 0.047 -> 0.062 s (summary projection allocations/GC tail in this harness); all warm calls remain below 0.073 s. BFF loopback fetch+parse+projection p50/p95 0.095/0.179 -> 0.005/0.026 s. Main import p50 0.865 -> 0.889 s, no numerical import on startup; no meaningful startup readiness shift in this local fixture."
+    "interpretation": "List/board shrink 93.382%/93.343%. First-call p50/p95 0.417/0.510 s -> 0.030/0.039 s. Warm p50 improves 0.039 -> 0.015 s, while warm p95 rises 0.047 -> 0.062 s (cause unmeasured; allocation/GC is a possible contributor); all warm calls remain below 0.073 s. BFF loopback fetch+parse+projection p50/p95 0.095/0.179 -> 0.005/0.026 s. Main import p50 0.865 -> 0.889 s, no numerical import on startup; no meaningful startup readiness shift in this local fixture."
   },
   "tests": {
     "focused_command": "REGISTRY_STORE_BACKEND=memory /tmp/alpha-summary-venv/bin/python -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py services/research/tests/test_alpha_template_schedule.py --disable-warnings --maxfail=1",
