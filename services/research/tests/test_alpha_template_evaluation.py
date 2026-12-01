@@ -659,9 +659,10 @@ def test_list_is_summary_detail_is_full_and_symbol_growth_is_bounded(monkeypatch
                 symbols = list(ev["per_symbol"])
                 ev["symbols"] = symbols
                 ev["future_symbol_statistics"] = dict.fromkeys(symbols, 0.5)
+                ev["future_scalar_metric"] = 0.789
                 ev["evaluation_context"]["symbols"] = symbols
                 ev["evaluation_context"]["symbol_selection"]["symbols"] = symbols
-                ev["pooled_ic"]["future_symbol_statistics"] = dict.fromkeys(symbols, 0.5)
+                ev["pooled_ic"] = {**ev["pooled_ic"], "future_symbol_statistics": dict.fromkeys(symbols, 0.5)}
                 ev["intraday"] = {"horizons": [1, 5, 15, 30], "horizon_unit": "bars",
                                    "pooled_ic": {"1b": 0.2}, "per_symbol_ic": ev["per_symbol_ic"],
                                    "source_snapshot": {"snapshot_id": "minute-snap", "symbols": symbols}}
@@ -690,6 +691,11 @@ def test_list_is_summary_detail_is_full_and_symbol_growth_is_bounded(monkeypatch
         full = next(r["evaluation"] for r in rows if r["template_id"] == first["template_id"])
         assert detail.json()["evaluation"] == full
         assert len(full["per_symbol"]) == symbol_count
+        for key, value in full.items():
+            if value is None or isinstance(value, (str, int, float, bool)):
+                assert first["evaluation"][key] == value
+        for key in ("decay", "ic_decay", "hit_rate_by_horizon", "observations_by_horizon"):
+            assert first["evaluation"][key] == full[key]
         for row in evaluated:
             ev = row["evaluation"]
             assert not {"per_symbol", "per_symbol_ic", "symbols", "future_symbol_statistics"} & ev.keys()
