@@ -75,6 +75,45 @@
       "exit_code": 0
     }
   ],
+  "ci_return_20261201": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8138",
+    "tested_head": "a318a500a63fb7e2e7e0fad4a8f79af1d4e7b142",
+    "compared_dev_base": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
+    "source_change_required": false,
+    "focused_validation": {
+      "command": "timeout 180s /tmp/meeting-adoption-venv/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_daily_settlement_integration.py",
+      "exit_code": 0,
+      "result": "162 passed, 50 subtests passed, 45 warnings in 25.91s"
+    },
+    "unrelated_failure_reproduction": {
+      "command": "timeout 120s /tmp/meeting-adoption-venv/bin/python3 -m pytest -q acceptance/test_paper_risk_journey_day.py services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status",
+      "exit_code": 1,
+      "result": "2 failed, 14 passed, 13 warnings in 5.00s; same two assertions as CI",
+      "unchanged_from_dev_check": "git diff --name-only HEAD origin/dev -- acceptance/probes/paper-risk-journey acceptance/test_paper_risk_journey_day.py services/consultation/tests/test_meeting_outputs.py services/research/research_demand.py returned no paths (exit 0)",
+      "baseline_evidence_owner": "CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201; its canonical brief records independent dev-base reproduction and clock-only controls",
+      "baseline_evidence_directory": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/pr-8137-8138-baseline.LWyRGJwS",
+      "local_environment_notes": "Earlier runs in rv-venv-claude2 and agvenv failed collection or the compose-wiring test because those environments lacked pydantic, fastapi, flask or yaml. Those runs are not counted as passed. The final commands above used the existing complete meeting-adoption-venv without changing its packages. An additional baseline worktree could not be created because the worker mount makes the common .git/worktrees directory read-only; no baseline execution is claimed from that attempt."
+    },
+    "failures": [
+      {
+        "check": "Service suites (postgres)",
+        "job_url": "https://github.com/ajoe734/pantheon/actions/runs/46541450004/job/142281647579",
+        "test": "services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status",
+        "assertion": "line 992: open != satisfied",
+        "cause": "The member fixture has fixed joined_at 2026-12-01T00:00:00Z, while the demand is created using the actual clock. ResearchDemandStore.reconcile correctly requires membership joined_at strictly later than demand created_at. The test therefore fails at and after the fixed instant.",
+        "owner_task": "CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201"
+      },
+      {
+        "check": "Test sweep (shard 8)",
+        "job_url": "https://github.com/ajoe734/pantheon/actions/runs/46541450004/job/142281647860",
+        "test": "acceptance/test_paper_risk_journey_day.py::test_main_exit_code_follows_the_verdict_for_pending[probe-77]",
+        "assertion": "line 254: 1 != 77",
+        "cause": "The test patches day.datetime only. The probe variant still reads the actual clock, so its dated policy approval expires and required_profile_mapping_unresolved changes pending to failed. The independent clock-only control returns pending/77 at the fixture instant and failed/1 at the current instant.",
+        "owner_task": "CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201"
+      }
+    ],
+    "disposition": "External base-CI hold. The existing RC1 required-check determinism task owns both failing test files (Claude, reviewer Codex2; canonically in_progress when inspected). Keep this task's artifact contract and product implementation unchanged. After that repair merges, refresh this task branch from dev, validate, publish and hand off a new exact head to Claude2; prior approval does not carry forward. No task dependency is declared by this task, so the hold must use external, not task_dependency. Hosted acceptance remains pending."
+  },
   "runtime_budget": {
     "new_recurring_jobs": 0,
     "new_emitters": 0,
@@ -100,6 +139,10 @@
     ]
   },
   "residual_findings": [
+    {
+      "finding": "PR #8138 is blocked by two existing date-dependent required-check fixtures outside the submission-sizing artifact contract; both assertions reproduce locally and their source files are identical to origin/dev 34a397c92.",
+      "disposition": "Attached to existing RC1 required-check determinism owner CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201 (Claude/Codex2), whose canonical acceptance explicitly covers both PR #8138 failures. External base-CI hold until that repair merges; then refresh and resubmit this task for independent exact-head review. See ci_return_20261201 for exact commands, exit codes and CI job URLs."
+    },
     {
       "finding": "The original decision repeated BUY because book_before did not contain the earlier 11/26 fill.",
       "disposition": "Outside submission-reason scope; already recorded by persona-loop owner 77b586b6 per the task brief. This patch does not repair the decision book or stored 11/30 rejection."
