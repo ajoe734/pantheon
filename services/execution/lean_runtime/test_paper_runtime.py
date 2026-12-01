@@ -7308,6 +7308,111 @@ class TestPaperSizingBoundRiskPolicySubmissionRecheck(unittest.TestCase):
         self.assertTrue(events_hold[-1].metadata["no_trade_at_submission"])
         self.assertEqual(events_hold[-1].metadata["reason_code"], "already_at_target")
 
+    def test_reached_buy_target_wins_over_exhausted_single_name_cap(self):
+        events = []
+        algo, _ = self._make_2317_algo(events, policy_dict={"max_single_name_weight": .1})
+        algo.resolve_starting_cash()
+        algo._holding("2317.TW").Quantity = 45.0
+        algo._cash = 100309.1246875 - 45 * 225
+        self._set_2317_signal_context(algo, price=225, target_notional=10000)
+        # The signal's own reservation must be released, not counted as another
+        # position, and an idempotent retry must not submit another order.
+        algo.reserve_order("sig-at-target", symbol="2317.TW", side="buy", quantity=45, price=225)
+        with patch.object(PaperExecutionAlgorithm, "_post_broker_paper_order") as broker:
+            for _ in range(2):
+                algo.SubmitTaiwanBrokerOrder(
+                    "2317.TW", signal_id="sig-at-target", side="buy", quantity=45,
+                    quantity_type="SHARES", action="BUY",
+                )
+            broker.assert_not_called()
+        self.assertEqual(len(events), 2)
+        self.assertTrue(events[1].metadata["duplicate_retry"])
+        self.assertTrue(all(e.event_type == "paper_order_simulated" for e in events))
+        event = events[0]
+        self.assertEqual(event.event_type, "paper_order_simulated")
+        self.assertEqual(event.broker_submission_status, "no_trade_at_submission")
+        self.assertEqual(event.metadata["reason_code"], "already_at_target")
+        self.assertEqual(event.metadata["permitted_units"], 0)
+        self.assertFalse(event.submitted_to_broker)
+        self.assertEqual(algo.active_order_reservations(), [])
+        self.assertEqual(algo._holding("2317.TW").Quantity, 45.0)
+        evidence = event.metadata["no_trade_sizing_evidence"]
+        self.assertEqual(evidence["target_notional"], 10000)
+        self.assertEqual(evidence["existing_same_direction_exposure"], 10125)
+        self.assertAlmostEqual(evidence["existing_same_direction_weight"], .100938, places=6)
+        self.assertEqual(evidence["also_zero_caps"], ["max_single_name_weight"])
+
+    def test_below_target_retains_whole_share_rounding_resize_and_rejection(self):
+        # At 217.5 the 212.5 remainder cannot buy a share. At 217 it can
+        # buy one. A larger target with no single-name room remains rejected.
+        cases = (
+            (217.5, 10000, .1, "paper_order_simulated", "already_at_target", 45),
+            (217, 10000, .1, "paper_fill_simulated", "max_single_name_weight", 46),
+            (225, 20000, .1, "order_rejection", "single_name_limit", 45),
+            (217.5, 10000, .09, "order_rejection", "single_name_limit", 45),
+        )
+        for price, target, limit, event_type, reason, expected_holding in cases:
+            with self.subTest(price=price, target=target, limit=limit):
+                events = []
+                algo, _ = self._make_2317_algo(events, policy_dict={"max_single_name_weight": limit})
+                algo.resolve_starting_cash()
+                algo._holding("2317.TW").Quantity = 45.0
+                algo._cash = 100309.1246875 - 45 * price
+                self._set_2317_signal_context(algo, price=price, target_notional=target)
+                algo.SubmitTaiwanBrokerOrder(
+                    "2317.TW", signal_id="sig-below-target", side="buy", quantity=45,
+                    quantity_type="SHARES", action="BUY",
+                )
+                self.assertEqual(events[-1].event_type, event_type)
+                key = "reason" if event_type == "order_rejection" else "binding_limit"
+                self.assertEqual(events[-1].metadata[key], reason)
+                self.assertEqual(algo._holding("2317.TW").Quantity, expected_holding)
+
+    def test_reached_target_sizing_reports_all_zero_caps_including_margin(self):
+        from services.capital.risk_policy import RiskPolicy
+
+        algo, _ = self._make_2317_algo([])
+        for kind in ("cash_share", "stock_future"):
+            for side in ("buy", "sell"):
+                for pyramiding in (False, True):
+                    with self.subTest(kind=kind, side=side, pyramiding=pyramiding):
+                        self._set_2317_signal_context(
+                            algo, target_notional=10000, allow_pyramiding=pyramiding,
+                        )
+                        with patch.object(algo, "compute_futures_margin_per_contract", return_value={
+                            "initial_margin_per_contract": 1000,
+                        }):
+                            ev = algo._compute_submission_sizing_evidence(
+                                symbol="2317.TW", underlying="2317", instrument_id="eq:2317",
+                                kind=kind, side=side, requested_quantity=45, ref_price=225,
+                                multiplier=1, contract=None,
+                                policy=RiskPolicy.from_mapping(self._observed_historical_inline_v1_policy_dict(
+                                    gross_limit=.1, net_limit=.1, max_leverage=.1, max_single_name_weight=.1,
+                                )),
+                                q_before=45 if side == "buy" else -45,
+                                is_opening_or_increasing=True, raw_cash_before=0,
+                                effective_cash_before=0, spendable_cash_before=0,
+                                cash_reserve_required=0, reserved_cash=0, reserved_margin=0,
+                                equity_before=100309.1246875, gross_before=10125,
+                                signed_net_before=10125 if side == "buy" else -10125,
+                                underlying_before=10125, underlying_same_dir_before=10125,
+                                sector_before=10125, sector_limit_mult=.1,
+                                margin_reserved_before=100309.1246875, active_reservations_count=0,
+                            )
+                        self.assertEqual(ev["permitted_units"], 0)
+                        self.assertEqual(ev["binding_limit"], "already_at_target" if side == "buy" else "max_sector_exposure")
+                        expected = ["max_single_name_weight", "max_sector_exposure", "gross_limit", "net_limit", "max_leverage"]
+                        if kind == "stock_future":
+                            expected.append("initial_margin")
+                        elif side == "buy":
+                            expected.append("available_cash_after_fees")
+                        self.assertEqual(ev["also_zero_caps"], expected)
+                        diagnostic = {k: ev[k] for k in (
+                            "target_notional", "existing_same_direction_exposure",
+                            "existing_same_direction_weight", "also_zero_caps",
+                        )}
+                        self.assertLessEqual(len(json.dumps(diagnostic, separators=(",", ":")).encode()), 384)
+
     def test_risk_reducing_exits_are_preserved_and_resized_or_no_traded_when_holdings_change(self):
         events = []
         algo, _ = self._make_2317_algo(events)

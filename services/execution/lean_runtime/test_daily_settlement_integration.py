@@ -28,7 +28,7 @@ OFFICIAL = {
 }
 
 
-def _setup(tmp_path, official=OFFICIAL):
+def _setup(tmp_path, official=OFFICIAL, runtime_pool=None):
     artifact = flat_capable_artifact()
     artifact["expression_policy"]["parameters"]["notional_fraction_at_full_strength"] = .2
     for control in artifact["mutation_surface"]["controls"]:
@@ -51,7 +51,7 @@ def _setup(tmp_path, official=OFFICIAL):
     producer = PaperSignalProducer(lambda _: store, strategy, daily_bar_reader=official_reader)
     service = PaperRuntimeService(store=store, identity=_identity(binding),
         runtime_manager_client=_RuntimeManager(_runtime_binding(binding)), telemetry_emitter=telemetry,
-        lifecycle_outbox_path=tmp_path / "lifecycle.json", capital_pool_reader=lambda _: _pool())
+        lifecycle_outbox_path=tmp_path / "lifecycle.json", capital_pool_reader=lambda _: runtime_pool or _pool())
     service._algo._in_process_broker = True
 
     def decide(day, closes):
@@ -143,6 +143,49 @@ def test_two_sessions_fill_at_the_next_official_open_and_never_at_the_decision_c
 
 def _fill_price(event):
     return float(event["metrics"]["fill_price"])
+
+
+def test_next_open_reached_target_is_no_trade_when_price_drift_exhausts_single_name_cap(tmp_path, monkeypatch):
+    from services.capital import risk_policy
+    from services.execution.lean_runtime.test_expression_inputs import _approval_evidence_json
+    from services.governance.test_approval_authority import SnapshotApprovalReader
+
+    pool = _pool()
+    metadata = {**pool["metadata"], "profile_mapping_approval_id": "apv-at-target-pool", "risk_policy": {
+        **pool["metadata"]["risk_policy"], "max_single_name_weight": .38,
+    }}
+    pool = _pool(metadata=metadata)
+    # This is synthetic policy-owner evidence for the changed test policy;
+    # the default fixture approval covers only its original policy digest.
+    monkeypatch.setattr(risk_policy, "configured_capital_owner_approval_reader", lambda **_: SnapshotApprovalReader(
+        _approval_evidence_json(pool),
+    ))
+    decide, drain, positions, fills, _, producer, _, service, telemetry = _setup(tmp_path, runtime_pool=pool)
+    assert decide("2026-11-13", [100, 110]) == 0
+    drain()
+    assert decide("2026-11-16", [110, 112]) == 1
+    drain()
+    assert positions() == {"2330.TW": 363.0}
+    # The pending second buy uses the next official open, where both the
+    # 40,000 target and the single-name budget have been exhausted.
+    released = decide("2026-11-17", [112, 113])
+    assert released == 1, (released, producer.degraded_bindings)
+    drain()
+    assert positions() == {"2330.TW": 363.0}
+    assert [_fill_price(f) for f in fills()] == [104.0]
+    assert not [e for e in telemetry.events if e["event_type"] == "order_rejection"]
+    no_trades = [e for e in telemetry.events if e.get("metadata", {}).get("no_trade_at_submission")]
+    assert len(no_trades) == 1
+    meta = no_trades[0]["metadata"]
+    assert meta["reason_code"] == "already_at_target"
+    assert meta["broker_submission_status"] == "no_trade_at_submission"
+    assert meta["submitted_to_broker"] is False
+    diagnostic = meta["no_trade_sizing_evidence"]
+    assert diagnostic["target_notional"] == 40000
+    assert diagnostic["existing_same_direction_exposure"] == 40474.5
+    assert diagnostic["existing_same_direction_weight"] > .38
+    assert diagnostic["also_zero_caps"] == ["max_single_name_weight"]
+    assert service._algo.active_order_reservations() == []
 
 
 def test_replay_and_restart_never_duplicate_the_order(tmp_path):

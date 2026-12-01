@@ -2967,7 +2967,16 @@ class PaperExecutionAlgorithm:
         )
 
         # Determine binding limit at submission
-        if already_at_target and not any_risk_or_cash_zero:
+        # A satisfied buy target requires no order, even if price drift has also
+        # exhausted a risk budget. Preserve the existing priority for sells and
+        # for below-target buys whose remainder cannot buy a whole unit.
+        buy_target_reached = (
+            clean_side == "buy"
+            and raw_target_notional is not None
+            and float(raw_target_notional) > 0
+            and underlying_same_dir_before >= float(raw_target_notional) - 1e-6
+        )
+        if already_at_target and (buy_target_reached or not any_risk_or_cash_zero):
             binding_limit = "already_at_target"
         else:
             candidates_binding: list[tuple[int, int, str]] = []
@@ -3065,6 +3074,22 @@ class PaperExecutionAlgorithm:
             "after_trade_concentration_of_initial_capital": conc_initial,
             "reservations_applied": active_reservations_count,
             "is_risk_reducing": False,
+            "target_notional": float(raw_target_notional) if raw_target_notional is not None else None,
+            "existing_same_direction_exposure": round(underlying_same_dir_before, 6),
+            "existing_same_direction_weight": round(underlying_same_dir_before / equity_before, 6),
+            "also_zero_caps": [
+                name
+                for name, units in (
+                    ("max_single_name_weight", u_single),
+                    ("max_sector_exposure", u_sector),
+                    ("gross_limit", u_gross),
+                    ("net_limit", u_net),
+                    ("max_leverage", u_lev),
+                    ("available_cash_after_fees", u_cash_after_fees),
+                    ("initial_margin", u_margin),
+                )
+                if units == 0
+            ],
             "constraint_unit_caps": {
                 "requested_units": req_units,
                 "target_remaining": u_target_cap,
@@ -4093,6 +4118,24 @@ class PaperExecutionAlgorithm:
                     "risk_policy_version": gate_result.get("risk_policy_version"),
                     "risk_policy_digest": gate_result.get("risk_policy_digest"),
                     "submission_sizing_evidence": compact_noop_ev,
+                    **(
+                        {
+                            # Keep the existing compact sizing payload's 320-byte
+                            # contract; these bounded diagnostics accompany only
+                            # the already-at-target no-trade event.
+                            "no_trade_sizing_evidence": {
+                                key: sizing_ev[key]
+                                for key in (
+                                    "target_notional",
+                                    "existing_same_direction_exposure",
+                                    "existing_same_direction_weight",
+                                    "also_zero_caps",
+                                )
+                            }
+                        }
+                        if nt_reason == "already_at_target"
+                        else {}
+                    ),
                 }
                 self._last_risk_gate_result = gate_result
                 self._record_completed_submission(
