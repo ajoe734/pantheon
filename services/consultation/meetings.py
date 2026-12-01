@@ -41,6 +41,7 @@ import uuid
 
 from services.persona import consult_triggers
 
+from .workflow_state import recovery_exhausted
 from .models import (
     ActorRef,
     AuthorType,
@@ -782,6 +783,7 @@ def check_meeting_budgets(
     existing_meetings: Sequence[Mapping[str, Any]],
     tenant_id: str,
     iso_week: str,
+    execution_states: Optional[Mapping[str, Mapping[str, Any]]] = None,
     rounds_requested: Optional[int] = None,
     calls_requested: Optional[int] = None,
     has_new_evidence: bool = False,
@@ -827,7 +829,7 @@ def check_meeting_budgets(
             meeting_type=meeting_code,
         )
 
-    # Count deliberative meetings per persona in the same ISO week (excluding refused meetings)
+    # Refused and recovery-exhausted work never consume weekly attendance.
     weekly_counts: Dict[str, int] = {}
     for m in existing_meetings:
         if str(m.get("tenant_id") or "default") != tenant_id:
@@ -837,6 +839,13 @@ def check_meeting_budgets(
         m_week = str(m.get("iso_week") or iso_week_key(m.get("created_at")))
         if m_week != iso_week:
             continue
+        execution_state = (execution_states or {}).get(str(m.get("meeting_id") or ""))
+        if isinstance(execution_state, Mapping):
+            try:
+                if recovery_exhausted(execution_state):
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                pass  # Unreadable recovery state still consumes budget.
         for p in m.get("participants") or []:
             pid = str(p.get("persona_id") or "")
             if pid and pid not in {RISK_PERSONA_ID, RED_TEAM_PERSONA_ID}:
@@ -2352,12 +2361,18 @@ def convene_persona_meeting(
 
         new_evidence = list(payload.get("new_evidence") or meta.get("new_evidence") or [])
         week_str = str(payload.get("iso_week") or meta.get("iso_week") or iso_week_key(now))
+        try:
+            execution_states = _execution_states_by_request(workflow_state, tenant_id)
+        except Exception:
+            # Missing/unreadable owner state must not release weekly capacity.
+            execution_states = {}
         budget_info = check_meeting_budgets(
             spec=spec,
             participants=participants,
             existing_meetings=store.list_meetings(),
             tenant_id=tenant_id,
             iso_week=week_str,
+            execution_states=execution_states,
             rounds_requested=payload.get("rounds_requested") or meta.get("rounds_requested"),
             calls_requested=payload.get("calls_requested") or meta.get("calls_requested"),
             has_new_evidence=bool(new_evidence),
