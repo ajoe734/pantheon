@@ -1019,3 +1019,145 @@ def test_null_empty_market_acceptance_probe_is_read_only_and_reports_named_failu
     assert output["stage_passed"] is False  # A remaining shape defect cannot pass.
     assert before == [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths]
 
+
+
+# L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201
+
+def test_fixed_numeric_contract_prompt_example_and_point_step_alignment():
+    from services.source_ingestion import hypothesis_compiler as hc
+    from services.registry.strategy_artifact import _validate_control_value
+    prompt = hc.build_compile_prompt({}, {})
+    assert "immutable_parameters is only for non-numeric parameters" in prompt
+    assert "allowed_range.min == allowed_range.max == current_value" in prompt
+    assert hc.validate_proposal(hc.proposal_contract_example())[0] == COMPILED
+    for value in (-1, 0, 4.0, 0.125, -0.07):
+        p = _proposal()
+        p["parameters"]["z"] = value
+        p["parameters"].update(symbols=["2330"], market="TW", unused_number=7)
+        p["mutation_surface"]["controls"] = [c for c in p["mutation_surface"]["controls"]
+                                                if c["parameter_key"] != "z"]
+        p["mutation_surface"]["immutable_parameters"] = ["z", "symbols", "market", "unused_number"]
+        before = copy.deepcopy(p)
+        out = _compiler(p).compile(_card())
+        assert out.status == COMPILED, out.reason
+        a = out.artifact
+        assert a["converted_one_point_controls"] == 1
+        ctl = next(c for c in a["mutation_surface"]["controls"] if c["parameter_key"] == "z")
+        assert ctl == {"parameter_key": "z", "current_value": value,
+                       "value_type": "integer" if value == int(value) else "number",
+                       "allowed_range": {"min": value, "max": value}, "step": 1}
+        _validate_control_value(ctl, a["parameters"]["z"])
+        assert a["mutation_surface"]["immutable_parameters"] == ["symbols", "market", "unused_number"]
+        assert p == before
+
+
+def test_fixed_numeric_missing_undeclared_nonnumeric_and_conflicting_remain_named():
+    from services.source_ingestion import hypothesis_compiler as hc
+    for case, expected in (
+        ("missing", "const_param 'z' is missing from parameters"),
+        ("undeclared", "must be declared in mutation_surface.controls"),
+        ("nonnumeric", "must have a numeric parameter value"),
+        ("boolean", "must have a numeric parameter value"),
+        ("conflicting", "conflicting_control_and_immutable"),
+    ):
+        p = _proposal()
+        p["mutation_surface"]["immutable_parameters"] = [] if case == "undeclared" else ["z"]
+        if case != "conflicting":
+            p["mutation_surface"]["controls"] = [c for c in p["mutation_surface"]["controls"]
+                                                    if c["parameter_key"] != "z"]
+        if case == "missing": del p["parameters"]["z"]
+        if case == "nonnumeric": p["parameters"]["z"] = "fixed"
+        if case == "boolean": p["parameters"]["z"] = True
+        kind, reason, _, artifact = hc.validate_proposal(p, card=_card())
+        assert kind == NOT_EXPRESSIBLE and expected in reason and artifact is None
+
+
+def test_four_recorded_fixed_numeric_answers_reach_content_or_compile():
+    from services.source_ingestion import hypothesis_compiler as hc
+    r = _post_8106_recording()
+    expected = {
+        "03:58:31": "omitted_entry_idea_input:tw_margin_transactions.margin_change",
+        "04:10:34": "conflicting_control_and_immutable:",
+        "04:35:06": "omitted_entry_idea_input:tw_price_daily.close",
+        "04:40:57": "compiled",
+    }
+    seen = set()
+    for answer in r["post_8106_answers"]:
+        stamp = answer["gateway_log_ts"][11:19]
+        if stamp not in expected: continue
+        seen.add(stamp)
+        card = r["post_8106_cards"][answer["sid"]][0]["card"]
+        p = answer["proposal"]
+        before = copy.deepcopy(p)
+        kind, reason, _, artifact = hc.validate_proposal(p, card=card)
+        assert p == before
+        assert "must be a mutable control, not in immutable_parameters" not in reason
+        if expected[stamp] == "compiled":
+            assert kind == COMPILED and artifact["converted_one_point_controls"] == 5
+        else:
+            assert kind == NOT_EXPRESSIBLE and reason.startswith(expected[stamp])
+    assert seen == set(expected)
+
+
+def test_fixed_numeric_cache_retirement_only_repaired_machine_reasons():
+    from services.source_ingestion import hypothesis_compiler as hc
+    card, store = _card(), CompilerStore()
+    machine = "invalid_factor_rule:factor_rule_v1 numeric constant 'neg_one' must be a mutable control, not in immutable_parameters"
+    for reason in (machine, machine[:90] + "; dataset=tw_price_daily; reason=model text"):
+        store.record_outcome(hc.card_key(card), NOT_EXPRESSIBLE, reason)
+        assert store.retire_fixed_shape_outcome(card)
+        assert store.get_outcome(hc.card_key(card)) is None
+    for status, reason in ((NOT_EXPRESSIBLE, "model_declared_not_expressible; dataset=; reason=" + machine),
+                           (NEEDS_DATA, machine), (COMPILED, machine), (SUPPORT_ADDED, machine)):
+        store.record_outcome(hc.card_key(card), status, reason)
+        assert not store.retire_fixed_shape_outcome(card)
+
+
+def test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_metric(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    from pathlib import Path
+    from services.source_ingestion.hypothesis_card import ExtractionLedger
+    from services.source_ingestion.distillation_worker import DistillationJobQueue
+    evidence = Path(__file__).resolve().parents[3] / (
+        'docs/deployment/evidence/L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201/evidence.json')
+    probe = json.loads(evidence.read_text())['hosted_acceptance']['read_only_python']
+    ledger = ExtractionLedger(tmp_path / 'ledger.sqlite')
+    store = CompilerStore(tmp_path / 'compiler.sqlite')
+    DistillationJobQueue(tmp_path / 'queue.sqlite')
+    out = HypothesisCompiler(lambda *_: _proposal(), store, ledger).compile(_card())
+    ledger.record('empty', NEEDS_DATA, 'missing event; dataset=; reason=missing event')
+    ledger.record('catalogue', NEEDS_DATA, 'unknown_dataset:events; dataset=events; reason=missing event')
+    # Observe a completed past day; seed and timestamps are synthetic fixture data.
+    with sqlite3.connect(tmp_path / 'ledger.sqlite') as c:
+        c.execute("UPDATE events SET ts='2026-11-30T12:00:00+00:00'")
+    with sqlite3.connect(tmp_path / 'compiler.sqlite') as c:
+        c.execute("UPDATE rule_drafts SET first_seen='2026-11-30T12:00:00+00:00'")
+    seed = {'seed_id': 'fixture-seed', 'metadata': {'hypothesis_card': {
+        'factor_rule_v1': {'rule_fingerprint': out.fingerprint}}}}
+    seeds = tmp_path / 'seeds.jsonl'
+    seeds.write_text(json.dumps(seed) + '\n')
+    for k, v in {'SWITCH_AT':'2026-11-30T00:00:00+00:00', 'END_AT':'2026-12-01T00:00:00+00:00',
+                 'L2_LEDGER':str(tmp_path / 'ledger.sqlite'), 'COMPILER_DB':str(tmp_path / 'compiler.sqlite'),
+                 'QUEUE_DB':str(tmp_path / 'queue.sqlite'), 'SEED_STORE':str(seeds)}.items():
+        monkeypatch.setenv(k, v)
+    def observe():
+        before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+        exec(compile(probe, 'fixed-numeric-read-only-probe', 'exec'), {})
+        report = json.loads(capsys.readouterr().out)
+        assert before == {p: p.read_bytes() for p in before}
+        return report
+    report = observe()
+    assert report['stage_passed'] and report['drafts'][0]['converted_one_point_controls'] == 0
+    assert report['outcomes']['needs_data_empty_dataset'] == 1
+    assert report['outcomes']['needs_data_catalogue_or_card'] == 1
+    seeds.write_text('')
+    assert not observe()['stage_passed']  # a compiled draft without its seed cannot pass
+    seeds.write_text(json.dumps(seed) + '\n')
+    with sqlite3.connect(tmp_path / 'compiler.sqlite') as c:
+        artifact = json.loads(c.execute('SELECT artifact FROM rule_drafts').fetchone()[0])
+        del artifact['converted_one_point_controls']
+        c.execute('UPDATE rule_drafts SET artifact=?', (json.dumps(artifact),))
+    assert not observe()['stage_passed']
+    with sqlite3.connect(tmp_path / 'compiler.sqlite') as c:
+        c.execute('DELETE FROM rule_drafts')
+    assert not observe()['stage_passed']  # empty observation cannot claim stage acceptance

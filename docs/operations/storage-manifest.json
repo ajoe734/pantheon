@@ -4929,7 +4929,17 @@
     "services/trade_journey/migrations/001_create_trade_journey_projection_schema.sql"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+   "event_order_indexes": {
+    "task": "TRADE-JOURNEY-LIST-EVENT-ORDER-20261201",
+    "migration": "services/trade_journey/migrations/004_add_journeys_last_occurred_indexes.sql",
+    "cadence": "two one-time concurrent index builds; maintained on every journey insert/update",
+    "count_at_hosted_scale": "2 indexes, each one entry per journey; hosted 158131 journeys in tenant-dev/paper",
+    "size": "estimated 64 MiB + 75 MiB, from hosted updated_at index analogues; new hosted sizes pending release",
+    "growth_per_day": "0-16 new journeys/day observed over 14 days; about 0-14.4 KiB/day combined at the 139 MiB / 158131 row estimate, excluding page splits/bloat",
+    "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
+    "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
+   }
   },
   {
    "bound_status": "unreviewed",
