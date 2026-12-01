@@ -333,17 +333,22 @@ def on_dev(client, sha, tip):
 MAX_CANDIDATES = 30
 
 
-def newest_gate_runs(client, workflow):
-    """{sha: newest dev push run of workflow} from one list read. A rerun keeps its run id and
-    GitHub reports the latest attempt's status/conclusion on it, so a rerun decides."""
+def newest_by_sha(run_list):
+    """{sha: newest (highest id) dev push run} for one workflow's run list."""
     newest = {}
-    for run in runs(client, workflow, event="push"):
+    for run in run_list:
         if (not isinstance(run, dict) or run.get("head_branch") != "dev" or run.get("event") != "push"
                 or not run.get("head_sha") or type(run.get("id")) is not int):
             continue
         if run["head_sha"] not in newest or run["id"] > newest[run["head_sha"]]["id"]:
             newest[run["head_sha"]] = run
     return newest
+
+
+def newest_gate_runs(client, workflow):
+    """{sha: newest dev push run of workflow} from one list read. A rerun keeps its run id and
+    GitHub reports the latest attempt's status/conclusion on it, so a rerun decides."""
+    return newest_by_sha(runs(client, workflow, event="push"))
 
 
 def gate_skip(sha, gate_run):
@@ -363,9 +368,15 @@ def newest_green_candidate(client, tip, served, gate=None, skips=None):
     With gate (the frontend only) the commit also needs its newest dev push run of that
     workflow completed with conclusion success; otherwise it is skipped, appended to skips,
     and the search continues with the next older commit. One extra list read per call.
+    With gate the commit's newest dev push Branch CI run must itself be green: an older
+    successful run of the same commit does not outvote a newer failed one. The backend
+    (gate=None) keeps reading any successful Branch CI run as before.
     Returns None when no such commit exists (including when served is already the newest).
     """
-    green = [run for run in runs(client, "branch-ci.yml", event="push") if _green(run)]
+    ci_runs = runs(client, "branch-ci.yml", event="push")
+    if gate:
+        ci_runs = list(newest_by_sha(ci_runs).values())
+    green = [run for run in ci_runs if _green(run)]
     gate_runs = None
     seen = set()
     for run in sorted(green, key=lambda item: item["id"], reverse=True)[:MAX_CANDIDATES]:

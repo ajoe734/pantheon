@@ -127,6 +127,8 @@ newest dev push Branch CI run succeeded **and** its newest dev push run of
 A commit whose gate run is missing, not completed, or has any other conclusion is skipped and
 the selection continues with the next older commit, exactly as for Branch CI. The conclusion
 is read as GitHub reports it on the run (the latest attempt); job and step names are never read.
+"Newest" is the highest run id for that commit in each workflow: an older successful Branch CI
+run of a frontend commit does not outvote a newer failed one.
 
 - **The backend rule is unchanged.** Backend commits are selected on Branch CI alone; the
   backend path never reads the gate. When no newer frontend commit qualifies, the existing

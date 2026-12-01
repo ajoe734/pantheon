@@ -958,3 +958,31 @@ def test_skip_seen_by_both_selections_is_reported_once_with_the_fresher_record()
     [skip] = result["frontend_gate_skips"]
     assert (skip["gate_status"], skip["gate_conclusion"]) == ("completed", "cancelled")
     assert skip["selection"] == "pre_dispatch"
+
+
+def test_frontend_newest_branch_ci_failed_is_skipped_even_with_older_success_and_green_gate():
+    # 12-01 review (AC1): F446's newest dev push Branch CI run failed after an older run of the
+    # same commit succeeded; its gate is green. The older commit with both green is picked.
+    backend, frontend, run = frontend_case(gate_446=("completed", "success"))
+    frontend.extra_ci.append((3, F446, "failure"))
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["frontend_sha"] == F87 and backend.dispatches[0][1]["ref"] == B
+    assert "frontend_gate_skips" not in result  # held back by Branch CI, not by the gate
+
+
+def test_frontend_newest_branch_ci_green_after_older_failure_picks_the_tip():
+    # Control: the tip's newest Branch CI run is green (an older run of it failed) and its gate is green.
+    backend, frontend, run = frontend_case(gate_446=("completed", "success"))
+    frontend.ci = "failure"  # run 1 for the tip
+    frontend.extra_ci.append((3, F446, "success"))
+    result = run(apply=True)
+    assert backend.dispatches[0][1]["frontend_sha"] == F446 and "frontend_gate_skips" not in result
+
+
+def test_backend_branch_ci_selection_is_unchanged_by_the_frontend_newest_run_rule():
+    # Acceptance 2: the backend still reads any successful dev push Branch CI run as before.
+    backend, frontend, _, _, run = setup_pair()
+    backend.extra_ci = [(2, B, "failure")]
+    result = run(apply=True)
+    assert result["state"] == "dispatched" and backend.dispatches[0][1]["ref"] == B
