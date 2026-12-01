@@ -911,8 +911,9 @@ def _run_whole_market_storage_objects(
 
 
 # SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201. These are collection bounds, not a larger runtime
-# profile: 480s of the existing 900s profile leaves 420s for recreation/readiness/cleanup.
-WHOLE_MARKET_MAX_WALL_SECONDS = 480.0
+# profile. Dedicated evening windows opt into 2400s; manual/legacy profiles keep 480s.
+WHOLE_MARKET_MAX_WALL_SECONDS = 2400.0
+WHOLE_MARKET_DEFAULT_WALL_SECONDS = 480.0
 WHOLE_MARKET_MAX_SYMBOLS = 3000
 WHOLE_MARKET_BATCH_SYMBOLS = 100
 CURSOR_RETENTION_SESSIONS = 10
@@ -977,7 +978,7 @@ def run_whole_market_session(
     expected_symbols: set[str] | None = None, active_symbols: Sequence[str] = (), max_rank: int = 20,
     run_id: str = "", now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     monotonic: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
-    max_requests: int = BACKFILL_HOURLY_SELF_LIMIT, max_wall_seconds: float = WHOLE_MARKET_MAX_WALL_SECONDS,
+    max_requests: int = BACKFILL_HOURLY_SELF_LIMIT, max_wall_seconds: float = WHOLE_MARKET_DEFAULT_WALL_SECONDS,
     min_interval_seconds: float = DEFAULT_MIN_INTERVAL_SECONDS, storage_objects_enabled: bool | None = None,
     is_session_day: Any = None,
 ) -> dict[str, Any]:

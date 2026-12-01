@@ -76,7 +76,7 @@ PROFILE_HOSTS: dict[str, str] = {
 }
 MORNING_SCHEDULES = frozenset({"0 7 * * 1-5", "0 8 * * 1-5"})
 AFTERNOON_SCHEDULES = frozenset({"30 10 * * 1-5", "30 12 * * 1-5"})
-BROKER_RESUME_SCHEDULES = frozenset({"30 11,13-21 * * 1-5", "0 22 * * 1-5", "0 6,9 * * 1-5"})
+BROKER_RESUME_SCHEDULES = frozenset({"30 11,13 * * 1-5"})
 FINMIND_PROFILES = frozenset(c for c in PROFILE_HOSTS if c.startswith("tw-finmind-"))
 DEFAULT_RUN_MAX_RECORDS = 500
 
@@ -104,7 +104,7 @@ def plan_run(schedule: str, finmind_token_present: bool) -> dict[str, object]:
         c for c in PROFILE_HOSTS
         if not (schedule in BROKER_RESUME_SCHEDULES and c != "tw-finmind-broker-daily-report")
         and not (schedule in MORNING_SCHEDULES and c in FINMIND_PROFILES)
-        and not (schedule in AFTERNOON_SCHEDULES and c not in FINMIND_PROFILES)
+        and not (schedule in AFTERNOON_SCHEDULES and (c not in FINMIND_PROFILES or c == "tw-finmind-broker-daily-report"))
         and not (c in FINMIND_PROFILES and not finmind_token_present)
     ]
     hosts: list[str] = []
@@ -112,6 +112,9 @@ def plan_run(schedule: str, finmind_token_present: bool) -> dict[str, object]:
         for host in PROFILE_HOSTS[connector].split(","):
             if host not in hosts:
                 hosts.append(host)
+    # Preserve the existing afternoon allowlist contract; only API requests are made by fundamentals.
+    if schedule in AFTERNOON_SCHEDULES and finmind_token_present and "storage.googleapis.com" not in hosts:
+        hosts.append("storage.googleapis.com")
     return {
         "profiles": profiles,
         "hosts": ",".join(hosts),
@@ -228,8 +231,35 @@ def render(rows: list[dict[str, str]], failures: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def broker_prelease_python() -> str:
+    """Read-only probe runs in the hosted image, without a token or network access.
+
+    Use that image's governed calendar, oldest pending session and verified keyed readback.
+    An older image lacking these functions cannot prove completion and must not skip work.
+    """
+    return """import json, os
+from datetime import datetime, timezone
+from pathlib import Path
+from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
+from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+from services.source_ingestion.finmind_broker_backfill import oldest_pending_broker_session, verify_whole_market_session
+
+def session_day(day):
+    evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
+    return not evidence or day.isoformat() not in (evidence.get("holidays") or {})
+root = Path(os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT") or
+            str(Path(os.environ.get("SOURCE_INGEST_DATA_DIR") or "/data/source-ingest") / "market_data_store"))
+latest = latest_published_broker_session(datetime.now(timezone.utc), is_session_day=session_day).isoformat()
+trade_date = oldest_pending_broker_session(root, latest)
+proof = verify_whole_market_session(root, trade_date)
+print(json.dumps(proof, sort_keys=True))
+raise SystemExit(0 if proof["passed"] else 1)
+"""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--broker-prelease-python", action="store_true")
     parser.add_argument("--broker-lease-window", metavar="SCHEDULE", default=None)
     parser.add_argument("--plan", metavar="SCHEDULE", default=None, help="print the bounded runtime plan (GITHUB_OUTPUT lines) for this cron schedule and exit")
     parser.add_argument("--finmind-token-present", action="store_true")
@@ -237,12 +267,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary-file", type=Path, default=None, help="job summary file (GITHUB_STEP_SUMMARY)")
     parser.add_argument("--step", action="append", default=[], metavar="ID=OUTCOME")
     args = parser.parse_args(argv)
+    if args.broker_prelease_python:
+        print(broker_prelease_python())
+        return 0
     if args.broker_lease_window is not None:
-        if args.broker_lease_window in BROKER_RESUME_SCHEDULES | AFTERNOON_SCHEDULES | {""}:
+        if args.broker_lease_window in BROKER_RESUME_SCHEDULES | {""}:
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
             # Includes profile, restore, SSH setup, heartbeat stop and release/TTL headroom.
-            budget = 2100 if args.broker_lease_window in BROKER_RESUME_SCHEDULES else 155 * 60
+            budget = 3900 if args.broker_lease_window in BROKER_RESUME_SCHEDULES else 155 * 60
             if not broker_collection_window_open(datetime.now(timezone.utc), budget):
                 print("Broker collection lease not acquired: quiet or market window")
                 return 75
