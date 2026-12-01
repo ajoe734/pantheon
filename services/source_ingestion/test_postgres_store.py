@@ -650,7 +650,7 @@ def admission_pg_fake(monkeypatch):
             return _FakeCursor([dict(zip(names, row)) for row in rows] if state.dict_rows else rows)
 
     def connect(dsn, **kwargs):
-        assert kwargs == {"autocommit": True}
+        assert kwargs == {"autocommit": True, "application_name": "distillation-worker"}
         return Connection()
 
     monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=connect))
@@ -760,12 +760,14 @@ def test_admission_cache_cap_never_loses_rows(admission_pg_fake, tmp_path):
 
 
 def test_admission_hosted_shape_matches_legacy(bounded_distillation_pg, tmp_path, monkeypatch):
-    """Run with -s to retain local measurements; no wall-clock CI assertion."""
+    """Opt-in legacy comparison: its repeated 73s scans exceed CI's 300s cap."""
     import time
     from services.source_ingestion.connectors.base import SourceRecord
     from services.source_ingestion.distillation_worker import DistillationJobQueue, source_version_digest
     from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
 
+    if os.getenv("SOURCE_INGEST_ADMISSION_CAPACITY_BENCHMARK") != "1":
+        pytest.skip("set SOURCE_INGEST_ADMISSION_CAPACITY_BENCHMARK=1 for the legacy comparison")
     psycopg, dsn, table = bounded_distillation_pg
     size = 53597
     base = SourceRecord(

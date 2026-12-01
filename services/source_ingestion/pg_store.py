@@ -1075,7 +1075,7 @@ def read_source_records_for_tenant(
         # receipt lookups, or a subsequent payload batch. No schema changes.
         started = time.monotonic()
         try:
-            with psycopg.connect(dsn, autocommit=True) as conn:
+            with psycopg.connect(dsn, autocommit=True, application_name="distillation-worker") as conn:
                 conn.execute("SET default_transaction_read_only = on")
                 conn.execute("SET statement_timeout = '4500ms'")
                 return conn.execute(sql, values).fetchall()
