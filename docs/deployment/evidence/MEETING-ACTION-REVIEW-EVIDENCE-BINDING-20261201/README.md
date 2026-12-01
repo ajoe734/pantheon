@@ -75,11 +75,24 @@ Added, on existing owner mechanisms:
   the same `bind_review_evidence` validation against the frozen snapshot, the expected
   revision and digest, the historical filtered rejection, and the live Research ticket
   (still `submitted` at revision 3 with identical evidence, or already accepted by this
-  same meeting/revision). Apply appends the review, one bounded
+  same meeting/revision). These checks may read the executor's HTTP detail view, which is
+  a display projection (participant summaries, live owner status, derived causes), so that
+  read is never written back. Apply sends only the recovered review and one bounded
   `action_review_recoveries` record (source, revision, digests, the historical rejection;
-  max 8) and records via `review_meeting_actions` - the same ledger key
+  max 8) to the existing `POST /api/consult/meetings/{id}/sync` route as
+  `{"action_review_recovery": ...}`. The Consultation owner
+  (`meetings.apply_action_review_recovery`, under its command lock) re-reads its stored
+  frozen record, re-validates the review against that snapshot and the filtered history,
+  and merges only `synthesis.action_reviews`, `action_review_recoveries` and
+  `action_review_dispatches` for this ticket; a different stored disposition or a review
+  that no longer binds returns 409 unchanged. The decision is then recorded via
+  `review_meeting_actions` for this ticket only - the same ledger key
   `meeting-action-review:<tenant>:<meeting>:<ticket>` and Research CAS/idempotent command
-  as a normal close. `synthesis.rejected_actions` is kept as history.
+  as a normal close - and the receipt is merged the same way (a `recorded` receipt is never
+  downgraded). `synthesis.rejected_actions`, other tickets, participants, evidence and the
+  operator disposition stay byte-equal; `test_meeting_action_review_recovery_http.py`
+  proves this over the real authenticated detail and /sync handlers, including retry and
+  four concurrent applies (one Research event, one merge).
 - A later edit, a different or conflicting prior disposition, a changed digest/revision,
   another chair's/meeting's/tenant's contribution, or a missing historical rejection
   refuses without mutation.

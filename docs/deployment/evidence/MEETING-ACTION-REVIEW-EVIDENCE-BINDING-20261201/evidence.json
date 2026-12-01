@@ -36,17 +36,31 @@
     "services/consultation/tests/test_meeting_action_review_evidence_binding.py",
     "services/consultation/tests/test_persona_meetings.py",
     "services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
-    "docs/deployment/evidence/MEETING-ACTION-REVIEW-EVIDENCE-BINDING-20261201/README.md"
+    "docs/deployment/evidence/MEETING-ACTION-REVIEW-EVIDENCE-BINDING-20261201/README.md",
+    "services/consultation/main.py",
+    "services/consultation/workflow_executor.py",
+    "services/consultation/tests/test_meeting_action_review_recovery_http.py"
   ],
   "verification": [
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -x services/consultation",
-      "result": "409 passed, 6 skipped",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation",
+      "result": "414 passed, 6 skipped",
       "exit": 0
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/tests services/persona/test_meeting_action_execution.py scripts/test_ci_test_inventory.py",
       "result": "454 passed",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider <reviewer fixture test_dec1_chair_frozen_http.py> services/consultation/tests/test_meeting_action_review_recovery_http.py",
+      "result": "7 passed (reviewer's frozen-original HTTP fixture 2/2 + 5 in-repo HTTP cases)",
+      "exit": 0,
+      "note": "frozen_original_http: recovery merges only the three review fields on the owner's stored record"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "result": "test inventory ok",
       "exit": 0
     }
   ],
