@@ -2,7 +2,7 @@
   "schema_version": "persona_turn_input_byte_budget.v1",
   "task_id": "PERSONA-CYCLE-TURN-INPUT-BYTE-BUDGET-20261201",
   "created_at": "2026-12-01T10:52:21.594046+00:00",
-  "updated_at": "2026-12-01T18:04:00+00:00",
+  "updated_at": "2026-12-01T20:08:30+00:00",
   "owner": "Antigravity2",
   "reviewer": "Claude2",
   "delivery": {
@@ -172,8 +172,8 @@
   ],
   "rework_summary": {
     "composition": "#8183 lands before #8179 (this lane owns projection, 65536B cap, byte/time diagnostics, agent_turn_timeout; #8179 rebases onto this source).",
-    "merged_dev_base": "f4171d032a3b0e71ab471711f6cf8313e861798e",
-    "merge_commit": "8d4cc8fe87cacc99f26e22198d33efaa1d58dd7f",
+    "merged_dev_base": "e5cdd342124bcc2928c28eba8b0b8d94007c5204",
+    "merge_commit": "1829eb02850b818d91b0e483b39484985d09b615",
     "full_runnable_page_measurement": {
       "fixture": "services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page",
       "turn_input_bytes_before": 133493,
@@ -190,28 +190,34 @@
       "c92fde846->51052b77d (Claude approved): restricted daily tail cut to top-level runtime-summary daily series; preserved multi-positions and nested limits/breaches (131 passed, log sha256 ca8c9fc408189baee38fad6b13964a9623f27622f6e4dd6346a9d6d7aec61704).",
       "51052b77d->112103c96 (Claude2 approved): prompt-only CaseFile/ProposalCaseFiles observe_ref dedupe + UTF-8 prior_submission excerpt binary search so full 4-ticket runnable page fits <=65536B (95 meeting_action_execution + 166 runtime/controller/closure/harness + 170 persona suites + 19 plugin tests passed).",
       "112103c96->193fc531e (small-prompt preservation): return byte-exact original prompt and full canonical CaseFile/ProposalCaseFiles when already <=65536B; disposable postgres:16-alpine test_persona_meeting_action_loop 6/6 passed, meeting_action_execution 95/95, runtime/controller/closure 137/137, harness 31/31, plugin 19/19.",
-      "193fc531e->current (Claude2 diff_budget reopen): merged origin/dev f4171d032 and condensed evidence.json under the 400-line cap while keeping all required proof and referencing the 415-line 193fc531e manifest by sha256; zero product/test code changes."
+      "193fc531e->a4d7b907e (Claude2 diff_budget reopen): merged origin/dev f4171d032 and condensed evidence.json under the 400-line cap while keeping all required proof and referencing the 415-line 193fc531e manifest by sha256; zero product/test code changes.",
+      "a4d7b907e->current (LANDED_READER_BASE_8197_8183 sync): merged clean origin/dev e5cdd3421 (PR #8197 audited build-input-inventory.json refresh); kept dev inventory untouched (0 own reader changes); re-verified Branch CI reader-inventory guard (3/3), storage manifest (11/11 + passed), diff_budget, and focused persona suites; zero product/test code changes."
     ]
   },
   "validation": [
     {
-      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::{test_repository_readers_are_covered_by_build_input_inventory,test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201,test_reader_guard_runs_unconditionally_on_every_pull_request} && unittest scripts.test_check_storage_manifest && check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "Reader-inventory guard 3 passed in 37.83s (0 violations); storage manifest unittest 11 passed + check passed=true (0 failures)."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit_code": 0,
       "result": "production +319/-28 (+291), test +522 (+522), docs/evidence <=240 (cap 400); scripts/git/test_diff_budget.py 4 passed."
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py",
       "exit_code": 0,
-      "result": "124 passed, 0 failed, 0 skipped (1 existing StarletteDeprecationWarning) in 87.18s; includes compiled gateway plugin/broker test.",
-      "log_sha256": "0ea24c43d592a6e9a62c1e251332c9b93e6dea107def3fdd4b9979412e55ca3f"
+      "result": "124 passed, 0 failed, 0 skipped (1 existing StarletteDeprecationWarning) in 89.33s; includes compiled gateway plugin/broker test.",
+      "log_sha256": "6708af77f077b9fb7445d8a9a146a58ee904250123161eb1f6282c88a69beb89"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_cron_ooda_closure.py services/persona/test_harness_cycle.py && -k test_return_feedback_budget_at_full_runnable_page && npm test (pantheon-persona-tools)",
       "exit_code": 0,
-      "result": "cron_ooda_closure 13 passed, harness_cycle 9 passed, full_runnable_page 1 passed, plugin 19 passed."
+      "result": "cron_ooda_closure 13 passed (0.90s), harness_cycle 9 passed (16.84s), full_runnable_page 1 passed (3.68s), plugin 19 passed."
     },
     {
-      "command": "git diff --check && compileall && json.tool && embedded probe_python 5-case fixture check",
+      "command": "git diff --check && py_compile && json.tool && embedded probe_python 5-case fixture check",
       "exit_code": 0,
       "result": "All syntax, JSON, diff, and read-only acceptance probe checks (5/5) passed; prior full Postgres/suite validations unchanged from 193fc531e."
     }
