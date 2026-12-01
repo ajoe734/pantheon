@@ -94,15 +94,20 @@ All other files in those candidate classes are skipped. Runtime modules such as
 remains an input: services read contracts, the loop catalog, research notes and more.
 The inventory distinguishes files opened/imported from paths merely reported as text
 (for example, the imitation test named by the research disclosure report). It also
-records every directory walk, the two changed test packages in the December 1 incident,
-Dockerfile instructions and Root readers, with search commands and source locations.
+records retained directory walks, the two changed test packages in the December 1
+incident, Dockerfile instruction locations and Root readers. Raw search output is
+referenced by SHA-256 with exact commands to regenerate it; the committed summary
+keeps every retained reader and one reader location for each retained prefix.
 
 `test_repository_readers_are_covered_by_build_input_inventory` in
 [`scripts/test_auto_deploy_dev_pair.py`](../../scripts/test_auto_deploy_dev_pair.py)
 scans copied non-test code and configuration. New imports, candidate path references,
 or directory walks, changed audited reader scopes, and a covered candidate absent
 from the explicit list fail the existing required test job. When adding a reader,
-update its inventory and retained coverage together. This adds no deploy gate or step.
+update its inventory and retained coverage together. Reviewed non-reader sites use
+a count and SHA-256 of their sorted file/kind/expression/scope keys. Any addition,
+removal or changed scope invalidates that audit; imports still check excluded
+targets independently. This adds no deploy gate or step.
 
 Fail open: a truncated or diverged comparison, 300 or more files, any other path, or a
 rename that crosses the boundary dispatches the release as before. The served commit is

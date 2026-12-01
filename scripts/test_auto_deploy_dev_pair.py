@@ -669,16 +669,34 @@ def _repository_reader_sites(root):
             for site in _reader_sites(path, (root / path).read_text())]
 
 
+def _reader_site_key(site):
+    return tuple(site[k] for k in ("file", "kind", "expression", "scope_sha256"))
+
+
+def _reader_audit_digest(sites):
+    # Hash the same scope-bound keys previously stored in the full hit list.
+    # Line shifts/order do not change authority; additions/removals/scope edits do.
+    keys = sorted(_reader_site_key(site) for site in sites)
+    payload = json.dumps(keys, separators=(",", ":"), ensure_ascii=True).encode()
+    return {"count": len(keys), "sha256": sha256(payload).hexdigest()}
+
+
 def _reader_guard_errors(sites, inventory, candidates):
-    audited = {(r["file"], r["kind"], r["expression"], r["scope_sha256"]): r
+    audited = {_reader_site_key(r): r
                for r in inventory["directory_walks_and_references"]}
+    remaining = [s for s in sites if _reader_site_key(s) not in audited and not (
+        s["file"] == "scripts/auto_deploy_dev_pair.py" and s["kind"] == "path_reference")]
+    # Only the exact previously reviewed set may bypass candidate coverage.
+    # Never accept a changed set or treat its new members as reviewed non-readers.
+    if _reader_audit_digest(remaining) == inventory.get("non_reader_audit"):
+        audited.update((_reader_site_key(s), {"disposition": "audited_non_reader"}) for s in remaining)
     errors = []
     for site in sites:
         # The selector's path constants declare policy; they do not load evidence.
         # List/inventory equality is enforced separately, never exempt imports/walks.
         if site["file"] == "scripts/auto_deploy_dev_pair.py" and site["kind"] == "path_reference":
             continue
-        key = (site["file"], site["kind"], site["expression"], site["scope_sha256"])
+        key = _reader_site_key(site)
         row = audited.get(key)
         label = f"{site['file']}:{site['line']}: {site['expression']}"
         if site["kind"] == "import":
@@ -760,6 +778,26 @@ def test_guard_rejects_changed_walk_root_and_future_candidate_in_scanned_subtree
     assert not _reader_guard_errors(sites, inventory, candidates)
     candidates.append("services/research/imitation/conftest.py")
     assert _reader_guard_errors(sites, inventory, candidates)
+
+
+def test_compact_non_reader_audit_rejects_new_removed_or_changed_sites():
+    source = "from pathlib import Path\ndef read():\n    return list(Path('/data').glob('*.json'))\n"
+    sites = list(_reader_sites("services/example/runtime.py", source))
+    inventory = {"directory_walks_and_references": [], "non_reader_audit": _reader_audit_digest(sites)}
+    assert not _reader_guard_errors(sites, inventory, [])
+    assert _reader_audit_digest(sites) == _reader_audit_digest(list(reversed(sites)))
+    changed = list(_reader_sites("services/example/runtime.py", source.replace("/data", "services")))
+    assert _reader_guard_errors(changed, inventory, [])
+    added = list(_reader_sites("services/example/other.py", "p = 'docs/deployment/evidence/NEW/evidence.json'"))
+    assert _reader_guard_errors(sites + added, inventory, [])
+    # Removing a reviewed site must not silently bless the remaining subset.
+    assert _reader_guard_errors(sites + added, {
+        "directory_walks_and_references": [], "non_reader_audit": _reader_audit_digest(sites + added + changed)
+    }, [])
+    imports = list(_reader_sites("services/example/runtime.py", "import acceptance.test_paper_risk_journey_day"))
+    assert _reader_guard_errors(imports, {
+        "directory_walks_and_references": [], "non_reader_audit": _reader_audit_digest(imports)
+    }, [])
 
 
 @pytest.mark.parametrize("path", [
