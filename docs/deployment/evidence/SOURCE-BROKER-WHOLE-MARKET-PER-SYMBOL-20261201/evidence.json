@@ -350,8 +350,24 @@
         "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings",
         "result": "21 passed, 145 deselected in 10.19s",
         "exit_code": 0
+      },
+      {
+        "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q --disable-warnings",
+        "result": "293 passed, 2 skipped in 511.14s; entire file passed including all twelve CI-failing lifecycle/restoration scenarios and dedicated whole-market shell tests",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+        "result": "50 passed in 65.16s",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --task-id SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201",
+        "result": "Passed; storage manifest failures=[]; current dev merged; only scoped CI fixture and evidence changes in this repair",
+        "exit_code": 0
       }
     ],
-    "hosted_proof": "Still pending normal deployment and scheduled collection; no deploy/refresh dispatch authorized or performed by this worker."
+    "hosted_proof": "Still pending normal deployment and scheduled collection; no deploy/refresh dispatch authorized or performed by this worker.",
+    "review_status": "Ready for fresh exact-head Claude review; prior approval is not reused. CI checks on the pushed new head and canonical integrator merge remain pending."
   }
 }
