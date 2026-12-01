@@ -1149,11 +1149,11 @@ def shape_meeting_detail(
         synthesis["unreadable_reason"] = review_cause
         synthesis["cause"] = review_cause
 
-    def visible_action_data(value: Any) -> Any:
+    def visible_action_data(value: Any, *, reference: bool = False) -> Any:
         cleaned = _visible_action_data(value, tenant_id=tenant_id or raw.get("tenant_id"),
             is_operator=is_operator, caller_user_id=caller_user_id, withheld_ids=withheld_ids)
         return cleaned if is_operator else _anonymous_actor_data(
-            cleaned, protected_actor_ids=[str(p["persona_id"]) for p in participants_raw
+            cleaned, reference=reference, protected_actor_ids=[str(p["persona_id"]) for p in participants_raw
                                           if isinstance(p, Mapping) and p.get("persona_id")])
 
     # Consultation's recorded contract uses these names. Filter the entire
@@ -1185,7 +1185,7 @@ def shape_meeting_detail(
         if value is None:
             value = owner_aliases.get(key)
         if value is not None:
-            action_fields[key] = visible_action_data(value)
+            action_fields[key] = visible_action_data(value, reference=key == "series_subject_ref")
             if key in synthesis:
                 synthesis[key] = action_fields[key]
     action_fields.setdefault("actions", [])

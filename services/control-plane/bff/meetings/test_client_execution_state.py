@@ -136,3 +136,23 @@ def test_anonymous_reference_projection_handles_nested_snapshot_without_root_act
     assert shaped['source_refs'] == ['artifact-paper-synthetic', 'pool:persona-unrelated:v3',
                                      'pool:persona-synthetic-chair-extended:v2']
     assert shaped['live_owner_status']['ticket']['next_review'] == shaped['next_review']
+
+
+def test_reference_projection_never_synthesizes_a_target_or_changes_relative_timing():
+    import copy
+
+    raw = anonymous_reference_meeting()
+    action = raw['synthesis']['actions'][0]
+    actor = action.pop('assignee')
+    action['owner'] = {'kind': 'persona', 'id': actor}
+    action['next_review'] = f'Next MT-1 pool evolution review for {actor} after the 2026-W48 review.'
+    action['source_refs'].extend([f'/management/personas/{actor.replace("p", "%70", 1)}',
+                                 'artifact-persona-paper-synthetic'])
+    raw['series_subject_ref'] = f'pool:{actor}'
+    original = copy.deepcopy(raw)
+    result = shape_meeting_detail(raw, is_operator=False, caller_user_id='reader', snapshot_at='t')
+    assert result['actions'][0]['next_review'] == 'Next MT-1 pool evolution review for #? after the 2026-W48 review.'
+    assert result['series_subject_ref'] is None
+    assert result['actions'][0]['source_refs'] == ['artifact-paper-synthetic', 'pool:persona-unrelated:v3',
+        'pool:persona-synthetic-chair-extended:v2', 'artifact-persona-paper-synthetic']
+    assert raw == original
