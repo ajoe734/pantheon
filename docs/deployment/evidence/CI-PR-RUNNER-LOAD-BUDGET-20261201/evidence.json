@@ -16,7 +16,7 @@
       "Unchanged: required dev checks (Commit trailers, Runtime mirror guard, Smoke acceptance, Service suites), dev push trigger, concurrency cancel policy, nonprod-deploy.yml, nightly-publish-cut.yml, all deploy scripts, and GitHub-hosted ubuntu-24.04 runners."
     ],
     "ci_test_inventory_py": "Added deterministic same-directory batching (plan_batches, run_batch, --batch-size default 10), explicit solo isolation for 6 stateful/timing-sensitive BFF files (ISOLATED_STATE_FILES, including test_cockpit_idle_and_routes_cpu.py identified from hosted shard 0 run 46662610013) and 13 slow files (HEAVY_SOLO_FILES), junitxml per-file accounting, and automatic per-file run_one fallback on any batch failure, collection error, or timeout.",
-    "guard_tests_and_docs": "Added AC5 workflow-trigger, batching-parity, shared-store/DB isolation, and tooling-smoke bwrap TMPDIR boundary guard tests in scripts/test_ci_stage0.py and scripts/test_branch_ci_gate_selection.py; documented PR vs dev-push vs nightly triggers and guard pointers in docs/conventions/GIT_WORKFLOW.md § 7.3 and § 8; refreshed docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json on landed origin/dev f86b600ed (after PR #8175 and PR #8197) for this PR's 14 scripts/ci_test_inventory.py non-reader sites so Build-input reader inventory guard passes on every PR."
+    "guard_tests_and_docs": "Added AC5 workflow-trigger, batching-parity, shared-store/DB isolation, and tooling-smoke bwrap TMPDIR boundary guard tests in scripts/test_ci_stage0.py and scripts/test_branch_ci_gate_selection.py; updated scripts/test_ci_docs_only_change.py (authorized via CI_8198_EXISTING_DOCS_ONLY_TEST_SCOPE) to add minimal event_name/base_ref/allow_or context support strictly for OPTIONAL_DEV_PR_SKIPPED_JOBS (packaging, research-suite) while preserving the exact original assertions for all required gates; documented PR vs dev-push vs nightly triggers and guard pointers in docs/conventions/GIT_WORKFLOW.md § 7.3 and § 8; verified docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json on actual origin/dev 42f030051b7d16737c8f1c49ef0850d4f02b7e4f (after PR #8175, #8197, #8202, #8204) for this PR's 14 scripts/ci_test_inventory.py non-reader sites so Build-input reader inventory guard passes on every PR."
   },
   "ac2_pr_runner_minute_budget": {
     "baseline_window_utc": "2026-11-24T12:00:00Z..2026-12-01T12:00:00Z",
@@ -103,7 +103,7 @@
           "local_verification": {
             "real_worker_unittest": "RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart passed with real /usr/bin/bwrap under TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/unittest (1 test in 5.42s, OK)",
             "worker_heartbeat_pytest": ".orchestrator/test_worker_runner_heartbeat.py passed under TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/pytest (85 passed, 3 subtests passed in 66.78s)",
-            "build_input_reader_guard_refresh": "Synced to landed origin/dev f86b600ed (including PR #8175 and PR #8197) and recomputed docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json for this PR's own 14 scripts/ci_test_inventory.py non-reader ISOLATED_STATE_FILES/HEAVY_SOLO_FILES path_reference entries (non_reader_audit count 306 -> 320, not_release_input_reader 114 -> 128, sha256 38ea87d6c62f3ae1c0b689d1dedefcb81b97c8d2f027ad191db8ede2bca0991d)."
+            "build_input_reader_guard_refresh": "Synced to actual origin/dev 42f030051b7d16737c8f1c49ef0850d4f02b7e4f (including PR #8175, #8197, #8202, #8204) and verified docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json for this PR's own 14 scripts/ci_test_inventory.py non-reader ISOLATED_STATE_FILES/HEAVY_SOLO_FILES path_reference entries (non_reader_audit count 306 -> 320, not_release_input_reader 114 -> 128, sha256 38ea87d6c62f3ae1c0b689d1dedefcb81b97c8d2f027ad191db8ede2bca0991d; 3 passed in 36.91s)."
           }
         }
       }
@@ -130,11 +130,19 @@
     "added_runner_minutes_per_day": 0.0
   },
   "verification": {
-    "changed_existing_assertions": [],
+    "changed_existing_assertions": [
+      {
+        "file": "scripts/test_ci_docs_only_change.py",
+        "test": "test_test_jobs_skip_only_on_a_docs_only_answer[packaging], test_test_jobs_skip_only_on_a_docs_only_answer[research-suite] (and evaluate helper)",
+        "before": "evaluate(expr, results, docs_only) rejected '||' and did not model github.event_name or github.base_ref, asserting that every job in TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES runs on any non-docs-only answer regardless of event or base branch.",
+        "after": "Preserved strict default evaluate() (allow_or=False, rejecting '||' and any 'github.*' token) and the exact original assertions for all 6 required Service suites legs (service-suites-postgres, service-suites-heavy, service-suites-runtime, service-suites-misc, test-inventory-guard, test-sweep). Added optional event_name/base_ref/allow_or context parameters used only for OPTIONAL_DEV_PR_SKIPPED_JOBS = {'packaging', 'research-suite'} to assert: neither job is a dependency of any Branch CI job; product and docs-only dev PRs skip both jobs; non-docs-only master PRs, dev pushes, and workflow_dispatch still run both jobs across classifier states (success/skipped/failure); docs-only master PRs still skip both jobs; and failed required gates (trailers, generated-files) still skip research-suite.",
+        "justification": "Authorized by CI_8198_EXISTING_DOCS_ONLY_TEST_SCOPE after PR #8197 landed scripts/test_ci_docs_only_change.py. Moving the two non-required jobs off dev PRs while retaining dev push, non-docs-only master PR, and workflow_dispatch coverage is required to meet AC2 halving (56.38% projected / 52.28% hosted-measured-only vs 46.10% without them) with AC3 required checks unchanged. No existing test was deleted or weakened."
+      }
+    ],
     "commands": [
       "/usr/bin/python3 -m unittest scripts/test_ci_stage0.py",
       ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_stage0 scripts.test_ci_worker_sandbox_provision",
-      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py scripts/test_dev_green_commit_deploy_trigger.py",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py scripts/test_ci_test_inventory.py scripts/test_dev_green_commit_deploy_trigger.py",
       ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
       ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py run-shard --shard 0 --of 12 --jobs 4 --batch-size 10 --timeout 300",
       "TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/unittest PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m unittest -v test_supervisor.RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart",
