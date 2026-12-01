@@ -14,7 +14,7 @@
   "anchor_commit": "a23348dde",
   "composes_with": "FE-TRADING-PULSE-BROWSER-QA-SOURCE-20261201 (execute-plans; Antigravity2 / Codex)",
   "changes": [
-    "Move the existing independent API probe ledger_currency/number parser into stdlib-only acceptance/probes/trading_pulse_facts.py; both existing entrypoints import it without PYTHONPATH.",
+    "Move the existing independent API probe ledger_currency/number parser into stdlib-only acceptance/trading_pulse_facts.py, outside the direct probe discovery directory; both existing entrypoints import it without PYTHONPATH.",
     "Witness resolves ledger currency from the same independent raw summary, keeps mixed/unlabelled currency null, stops unproven on raw claim conflict (raw_pnl_currency_ledger_mismatch). No Pulse response supplies expected facts.",
     "Add fill_rate_state known/stale/unavailable/no_orders/unknown and fill_rate_window; retain raw numerator and denominator even when stale, including measured 0/452. Known source units are localized; generic absolute_order_quantity uses shares only for an independently verified .TWSE/.TPEX equity symbol, otherwise neutral units.",
     "Retain legacy pnl_period precedence and original ledger row PnL; add pnl_period_start_at, pnl_period_end_at, pnl_definition and source_status available/stale. Definition fallback requires matching known binding/as-of observation.",
@@ -153,11 +153,21 @@
     "initial_regression_run": "77 passed, 5 failed: old caller tests admitted s/e or label-only groups. Updated fixtures preserve legacy row period precedence while asserting incomplete scopes cannot form groups."
   },
   "validation": {
-    "command": "/tmp/claude2-review-venv/bin/python -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py scripts/test_run_dev_paired_readonly_qa.py scripts/test_cross_repo_release_controller.py::test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe",
-    "result": "182 passed in 4.64s",
+    "command": "timeout 180 /tmp/claude2-review-venv/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py scripts/test_run_dev_paired_readonly_qa.py scripts/test_cross_repo_release_controller.py::test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe",
+    "result": "223 passed in 9.52s; terminal exit 0",
     "entrypoint_loading": "Subprocess tests from foreign cwd with PYTHONPATH removed: absolute target-checkout caller --help exits 0; executable discovered API probe exits 77 (missing environment), not import error.",
     "workflow_contract": ".github/workflows/nonprod-deploy.yml existing supplementary browser QA invokes .target/scripts/run_dev_trading_pulse_readonly_qa.py; dev-acceptance-stage discovers the existing trading-pulse-operator probe. No workflow modified.",
     "git_diff_check": "passed"
+  },
+  "ci_return_repair": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8200",
+    "failed_head": "cdb302cd25c0c1ceaf7fd7e808e69854f4e4bc95",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46666386742/job/142766831277",
+    "failure": "Test sweep shard 11: scripts/test_dev_acceptance_stage.py had 39 passed, 2 failed because acceptance/probes/trading_pulse_facts.py was discovered as a probe without an owner or executable bit.",
+    "repair": "Relocate the unchanged fact rules to acceptance/trading_pulse_facts.py and update both existing imports. Keep discovery, acceptance assertions, jobs and runtime policy unchanged.",
+    "anchor_commit": "d97eac865",
+    "regression": "The full existing dev acceptance stage suite, including missing declarations and Root 44247825979 replay, passes in the 223-test terminal batch. Both existing entrypoints also load without PYTHONPATH from a foreign cwd.",
+    "review": "New head requires fresh independent exact-head review by Claude2; prior approval is not reused."
   },
   "runtime_budget": {
     "new_job_or_workflow": false,
