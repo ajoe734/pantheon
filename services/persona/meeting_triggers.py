@@ -140,7 +140,8 @@ def _classify(exc: Exception) -> tuple[str, bool]:
     status = getattr(exc, "status_code", None)
     if type(status) is int and status > 0:
         return f"owner_http_{status}", False
-    for cause in _causes(exc)[1:]:
+    # the root too: a truncated body (http.client.IncompleteRead) escapes the client unwrapped
+    for cause in _causes(exc):
         if isinstance(cause, urllib.error.URLError) and not isinstance(cause, urllib.error.HTTPError):
             return "owner_unreachable", False  # failed while connecting or sending: nothing was committed
         if isinstance(cause, TimeoutError):

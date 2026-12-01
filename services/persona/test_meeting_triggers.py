@@ -776,8 +776,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class FakeOwner:
     """POST /api/consult/meetings sleeps ``delay`` then (if ``commit``) holds the keyed meeting; GET lists them."""
 
-    def __init__(self, *, delay=0.0, commit=True, status=None):
-        self.delay, self.commit, self.status = delay, commit, status
+    def __init__(self, *, delay=0.0, commit=True, status=None, truncate=False):
+        self.delay, self.commit, self.status, self.truncate = delay, commit, status, truncate
         self.meetings, self.posts, self.lists = {}, [], []
         owner = self
 
@@ -808,6 +808,15 @@ class FakeOwner:
                     owner.meetings[mid] = {"meeting_id": mid, "meeting_type": body["meeting_type"],
                                            "status": "convened", "convened_by": body["convened_by"]}
                 _time.sleep(owner.delay)
+                if owner.truncate:  # 201 promising 1000 bytes, a partial JSON body, then the connection closes
+                    self.close_connection = True
+                    self.send_response(201)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.write(b'{"meeting_id": "mtg-')
+                    self.wfile.flush()
+                    return
                 self._send(201, owner.meetings.get(mid) or {"meeting_id": mid, "status": "convened"})
 
             def do_GET(self):
@@ -918,6 +927,18 @@ def test_owner_past_write_budget_without_meeting_is_outcome_unknown_then_next_cy
     assert len(owner.meetings) == 1 and [k for _, k, _ in owner.posts] == [refused["idempotency_key"]] * 2
 
 
+def test_truncated_response_body_after_send_is_recovered_by_one_readback(owner_env):
+    owner = owner_env(truncate=True)
+    rec = mt1_cycle()
+    [entry] = mt1(rec)
+    [held] = owner.meetings
+    assert entry in rec["convened"]
+    assert entry["meeting_id"] == held == mt.owner_meeting_id("t1", entry["idempotency_key"])
+    assert entry["status"] == "convened" and entry["iso_week"] and entry["outcome_recovered_by_readback"] is True
+    assert len(owner.lists) == 1 and len(owner.posts) == 1
+    assert not [r for r in rec["refused"] if r.get("meeting_type") == "MT-1"]
+
+
 def test_connection_refused_before_sending_is_owner_unreachable_without_readback(monkeypatch):
     sock = _socket.socket()
     sock.bind(("127.0.0.1", 0))
@@ -955,6 +976,7 @@ def test_lost_connection_after_send_reads_back_and_reasons_are_never_bare():
     assert mt._classify(lost(TimeoutError("timed out"))) == ("owner_write_timeout", True)
     assert mt._classify(lost(http.client.RemoteDisconnected("closed"))) == ("owner_unreachable", True)
     assert mt._classify(lost(ConnectionResetError())) == ("owner_unreachable", True)
+    assert mt._classify(http.client.IncompleteRead(b"{", 999)) == ("owner_unreachable", True)  # escapes unwrapped
     import urllib.error
     assert mt._classify(lost(urllib.error.URLError(ConnectionRefusedError()))) == ("owner_unreachable", False)
     assert mt._reason(ConsultationClientError("consultation service URL is not configured")) == "owner_unconfigured"
