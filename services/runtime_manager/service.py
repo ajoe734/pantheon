@@ -32,6 +32,8 @@ import os
 import sys
 import threading
 import uuid
+from copy import deepcopy
+from dataclasses import replace as replace_record
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1211,6 +1213,19 @@ class RuntimeManagerService:
             _allow_non_paper_deploy=False,
             _defer_store=True,
         )
+        admission = old_binding.metadata.get("session_admission") or {}
+        if (
+            old_binding.deployment_mode == "paper"
+            and old_binding.status == RuntimeBindingStatus.PAUSED.value
+            and admission.get("reason_code") == "operator_requested_pause"
+        ):
+            # deploy deferred persistence: no observer (fleet or producer) can
+            # see an active child between creation and this atomic cutover.
+            new_binding = replace_record(
+                new_binding,
+                status=RuntimeBindingStatus.PAUSED.value,
+                metadata={**new_binding.metadata, "session_admission": deepcopy(admission)},
+            )
         cutover_at = utc_now()
         retired_old, new_binding = self._store.cutover(
             current_binding_id,

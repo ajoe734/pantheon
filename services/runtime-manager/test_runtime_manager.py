@@ -569,6 +569,50 @@ class RuntimeManagerServiceTests(unittest.TestCase):
         self.assertEqual(result["old_binding"]["status"], "retired")
         self.assertEqual(result["new_binding"]["status"], "active")
 
+    def test_forward_replace_operator_pause_is_atomic_and_survives_restart(self):
+        admission = {
+            "reason_code": "operator_requested_pause", "reason": "Operator pause",
+            "paused_at": "2026-12-01T06:30:00Z", "paused_by": "pantheon-dev-operator-a",
+            "pause_expires_at": None, "duration_seconds": None,
+            "pause_policy": "until_resume",
+        }
+        original = self.service.deploy(_valid_deploy_request(runtime_id="rt-3252fa75"))
+        self.service.transition(original.binding_id, "pending_pause",
+                                metadata_patch={"session_admission": admission})
+        self.service.transition(original.binding_id, "paused")
+        cutover = self.service._store.cutover
+        observed = []
+
+        def inspect_cutover(binding_id, child, **kwargs):
+            self.assertIsNone(self.service.get(child.binding_id))
+            self.assertEqual(child.status, "paused")
+            observed.append(child.binding_id)
+            return cutover(binding_id, child, **kwargs)
+
+        request = _valid_replace_request(original.binding_id, runtime_id=original.runtime_id,
+                    metadata={"session_admission": {"reason_code": "market_input_stale"}})
+        with mock.patch.object(self.service._store, "cutover", side_effect=inspect_cutover):
+            result = self.service.replace(request)
+        self.assertEqual(observed, [result["new_binding"]["binding_id"]])
+        self.assertEqual(self.service.get(original.binding_id).status, "retired")
+        child = self.service.get(observed[0])
+        self.assertEqual(child.status, "paused")
+        self.assertEqual(child.metadata["session_admission"], admission)
+        replay = self.service.replace(request)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["new_binding"], child.to_dict())
+        restarted = RuntimeBindingStore(self.service._store._path)
+        self.assertEqual(restarted.get(child.binding_id).status, "paused")
+
+    def test_forward_replace_market_admission_pause_still_activates_child(self):
+        original = self.service.deploy(_valid_deploy_request())
+        self.service.transition(original.binding_id, "pending_pause", metadata_patch={
+            "session_admission": {"reason_code": "market_input_stale", "paused_at": "2026-12-01T06:30:00Z"}})
+        self.service.transition(original.binding_id, "paused")
+        result = self.service.replace(_valid_replace_request(original.binding_id))
+        self.assertEqual(result["new_binding"]["status"], "active")
+        self.assertNotIn("session_admission", result["new_binding"]["metadata"])
+
     def test_forward_replace_rejects_mismatched_runtime_without_writes(self):
         original = self.service.deploy(_valid_deploy_request())
 
