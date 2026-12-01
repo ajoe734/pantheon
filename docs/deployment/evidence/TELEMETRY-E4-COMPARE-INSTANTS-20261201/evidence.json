@@ -7,6 +7,64 @@
   "scope": "Only E-4 in TelemetryIngestService._validate_evidence_contract changes in production code.",
   "source_baseline": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
   "implementation_anchor": "8a954cabaf8777221399fa104ab2075bcbf3c192",
+  "base_refresh": {
+    "integration_commit": "171dafa6b771e0d6e419fc5d2dff4c64cf7e9f3f",
+    "previous_published_head": "7599befa3f25d9e8142338cb331c9239ae877023",
+    "dev_base": "126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b",
+    "method": "Merged origin/dev into the published task branch, preserving history for a normal non-force push.",
+    "ci_repair": "PR #8140 independently repaired the paper-risk and consultation fixture clocks. No fixture source or assertions changed in this task's diff against dev.",
+    "coordinator_base_ci_evidence": "Coordinator-provided: required PR CI 46545372806 tested dev tree 604e4238474293946036a32d0d4c33dc6a43bc77 at synthetic commit ecf24f91ee4e3b0b123406be269c11be628f3292. This worker does not claim that run as its own validation."
+  },
+  "base_refresh_verification": [
+    {
+      "command": "timeout 120s python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter provisioned; foreign-cwd imports verified."
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_evidence_temporal_window.py services/telemetry/test_ingest_shock_absorption.py services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_replay_authorization_boundary.py services/telemetry/test_lineage_write_path.py services/telemetry/test_ingest_schema_fail_closed.py services/telemetry/test_tel001_rebaseline_schema.py",
+      "exit_code": 0,
+      "result": "145 passed, 5 dependency deprecation warnings in 28.72s; bounded foreground batch collected to terminal exit."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_risk_journey_day.py services/consultation/tests/test_meeting_outputs.py",
+      "exit_code": 0,
+      "result": "23 passed, 97 dependency deprecation warnings in 8.92s; both previously failing fixture files pass locally. This local run does not claim the PostgreSQL-backed GitHub service suite passed."
+    },
+    {
+      "command": "git diff --check; JSON parse of evidence; compare origin/dev and worktree production bytes before E-4 and after its return; compare changed path set against task artifacts",
+      "exit_code": 0,
+      "result": "Evidence JSON valid, no whitespace errors, every production byte outside E-4 unchanged, and exactly the three scoped artifacts differ from current dev."
+    }
+  ],
+  "hosted_preflight": {
+    "provenance": "Coordinator f4c32790, task opener, supplied these read-only hosted observations in the canonical task next note dated 2026-12-01 01:3xZ. This worker performed no hosted access; the note's approximate times are retained without inventing exact timestamps.",
+    "binding_store": {
+      "total": 171,
+      "active": 4,
+      "retired": 164,
+      "failed": 3,
+      "effective_at": "Present on all bindings and ends in Z.",
+      "active_retired_at": "Absent on all four active bindings, read as None and kept open.",
+      "empty_string_stamps": 0
+    },
+    "accepted_events": {
+      "window": "Seven days before 2026-12-01 01:1xZ, as reported by coordinator.",
+      "source": "public.telemetry_events",
+      "non_heartbeat_with_binding_id": 1111,
+      "created_at_formats": {"Z": 1080, "+08:00": 28, "+00:00": 3},
+      "heartbeats_on_four_active_bindings": 64819,
+      "heartbeat_created_at_format": "All Z.",
+      "refused_if_rejudged_with_parsed_instants": 0
+    },
+    "limitation": "Risk preflight of already accepted events only; it does not satisfy post-deployment 24-hour dead-letter acceptance."
+  },
+  "release_hold": {
+    "authority": "Release coordinator 6b39a12c, relayed by task opener f4c32790 in canonical task next.",
+    "reason": "waiting for Root 35 dispatch (release coordinator)",
+    "handoff_not_before": "2026-12-01T10:47:00Z",
+    "required_action": "Finish and push normally; do not hand off for independent review before the hold. Coordinator reopens after Root 35 dispatch; then bind a fresh exact-head review to Claude2. This is a release attribution hold, not a declared task dependency."
+  },
   "ci_return_investigation": {
     "returned_head": "90238b4d1e21c1acde8d38924d44ecbd825112c4",
     "pr": "https://github.com/ajoe734/pantheon/pull/8143",
@@ -20,6 +78,7 @@
   "behaviour": {
     "parsing": "Reuses _coerce_postgres_created_at for event.created_at, binding.effective_at, and a present binding.retired_at: datetime inputs are accepted directly, ISO 8601 Z/numeric offsets normalize to UTC, and naive timestamps are interpreted as UTC. Raw event and binding values remain unchanged.",
     "window": "Both endpoints remain inclusive; only retired_at=None leaves the upper bound open. Missing created_at/effective_at and empty, whitespace or unreadable stamps are refused.",
+    "intentional_behaviour_change": "Previously an absent created_at or effective_at, or an empty-string retired_at, skipped the respective comparison. They now refuse as Invalid temporal timestamp. The coordinator accepts this change because the writer requires created_at, hosted bindings all have effective_at, and no hosted empty-string stamp exists. None retired_at still leaves the window open.",
     "violation": "Existing refusal text, including temporal violation (Evidence E-4) and both raw values, is preserved exactly.",
     "unparseable": "Invalid temporal timestamp <field> <raw repr> (Evidence E-4). Existing classification tags this temporal_violation on ordinary and duplicate-retry paths because the message contains temporal. No tags or classification code changed."
   },
@@ -122,11 +181,11 @@
   },
   "residual_findings": [
     {
-      "finding": "PR #8143 is blocked by the pre-existing paper-risk daily test clock defect described in ci_return_investigation; the fixture expires at 2026-12-01T00:00:00Z while the release probe uses the real clock.",
+      "finding": "Historical CI return: the pre-existing paper-risk daily test clock defect described in ci_return_investigation; the fixture expires at 2026-12-01T00:00:00Z while the release probe used the real clock.",
       "owning_class": "RC2: daily paper risk journey check, problem-register.md paper-risk-journey daily row",
       "owning_task": "PAPER-RISK-JOURNEY-DAILY-RUNS-20261125",
       "owner": "Claude",
-      "disposition": "Canonical blocker to the owning chain; coordinator must attach this incident to the existing RC2 work package and arrange its focused test-clock repair. Baseline failure and an in-memory fixed-clock pass are recorded above. No new task or cross-domain source edit made by this worker."
+      "disposition": "Resolved by independently reviewed CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201 / PR #8140, now included via origin/dev at 126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b. Historical baseline failure and diagnostic fixed-clock pass remain above. No new task or cross-domain source edit made by this worker."
     },
     {
       "finding": "The existing telemetry_event.schema.json created_at description says the retirement bound is exclusive (<), while the existing implementation and this task acceptance require inclusive endpoints.",
