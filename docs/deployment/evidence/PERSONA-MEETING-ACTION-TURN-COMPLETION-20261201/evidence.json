@@ -1,0 +1,109 @@
+{
+  "task_id": "PERSONA-MEETING-ACTION-TURN-COMPLETION-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC2 WP2.3 meeting-action execution/followthrough",
+  "source_summary": "Daily-only 180-second absolute HTTP deadline, explicit terminal success and safe failure classification; no replay of aborted broker proposals.",
+  "authority": {
+    "broker_proposals_are_execution": false,
+    "terminal_recovery_from_broker_record": false,
+    "research_cas_and_citations_preserved": true
+  },
+  "incident": {
+    "packet_id": "ooda-persona-774b342caefe38054b1f35e0c702c2c9acec7f1c8cbd7853681f7d297883c62c",
+    "proposals_recorded": 3,
+    "owner_attempts": 0,
+    "original_tickets_unchanged": true,
+    "proof": "original-ticket-state.json"
+  },
+  "hosted_evidence": {
+    "kind": "read_only_configuration_and_original_incident",
+    "runtime": "hosted-readonly-runtime.json",
+    "caller": "hosted-caller-readonly.json",
+    "next_genuine_run": "pending existing coordinator observation; not triggered by this task",
+    "acceptance_owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+    "deployed_claim": false,
+    "accepted_claim": false
+  },
+  "validation": [
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py",
+      "exit_code": 0,
+      "result": "230 passed, 1 warning in 194.51s",
+      "log": "focused-tests.log"
+    }
+  ],
+  "coverage": [
+    "normal registrar/cron/consume/HTTP/broker/Research-CAS/packet entry",
+    "two runnable original tickets and three independently validated proposals",
+    "deterministic 165-second completion under supported 180-second bound",
+    "actual HTTP timeout after proposals recorded: zero owner attempts/writes, originals open rev0",
+    "real HTTP and certificate-verified HTTPS slow headers/success bodies/error bodies",
+    "abort/cancel/incomplete/failed/late response and credential redaction",
+    "wrong persona/run/run_ref/citations fail closed",
+    "same-run replay does not buy model work; later normal run creates no duplicate note/action",
+    "existing execution read-only probe verify through existing owner regression test"
+  ],
+  "runtime_budget": {
+    "new_periodic_traffic": 0,
+    "new_jobs_services_tables_queues_stores": 0,
+    "daily_personas": 3,
+    "effective_schedule": "0 10 * * 1-5",
+    "poll_sleep_seconds": 120,
+    "whole_turn_seconds": 180,
+    "primary_three_persona_turn_seconds": 540,
+    "with_existing_optional_revision_seconds": 1080,
+    "broker_waits_three_primary_seconds": 90,
+    "broker_waits_with_revisions_seconds": 180,
+    "occupancy": "one existing synchronous reconciliation worker and cycle lock; other existing cycle stages have their own budgets",
+    "storage_manifest_entry": "/data/bff/ooda_packets.json",
+    "retention_days": 30,
+    "record_cap": 1000,
+    "hosted_retained_snapshots": 35,
+    "hosted_file_bytes": 3527686,
+    "hosted_index_bytes": 2958,
+    "measured_daily_compact_bytes": 370857,
+    "cleanup": "existing write-time and startup compaction; dedupe by packet_id and retain replay watermarks; unchanged identity count"
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 WP2.3",
+      "owner": "existing hosted acceptance coordinator",
+      "finding": "Original December 1 tickets intentionally untouched. Next genuine daily result, owner write and UI proof remain pending deployment.",
+      "disposition": "Retain in PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112; use existing meeting-action-followthrough/execution probes; no forced replay."
+    },
+    {
+      "class": "RC3 packet writer sizing",
+      "owner": "existing persona packet/storage owner",
+      "finding": "Historical manifest ~10 KB estimate is stale: Dec 1 packets ~122 KB compact each. Count/age retention is not a byte cap.",
+      "disposition": "Coordinator attach measured sizes to existing RC3 writer class; no new writer or retention change."
+    },
+    {
+      "class": "RC2/RC1 controller liveness",
+      "owner": "existing Persona controller/loop liveness owner",
+      "finding": "Heartbeat follows entire reconcile_once with 300s lease; three old 120s turns already exceeded it. New turn budget can make gap longer.",
+      "disposition": "Coordinator retain existing multi-stage heartbeat renewal obligation; no scheduler/renewal thread added here."
+    },
+    {
+      "class": "synchronous DNS transport limitation",
+      "owner": "existing gateway transport owner",
+      "finding": "Absolute socket deadlines reject late results but do not interrupt an OS DNS resolver stall.",
+      "disposition": "Record practical bound; verified target is hosted internal gateway, no detached resolver worker."
+    }
+  ],
+  "exploratory_checks": [
+    {
+      "result": "Initial pre-correction suite: 3 failed, 222 passed, 1 error; corrected stub kwargs, missing-call classification and installed TypeScript dev dependencies with npm ci --include=dev. Final suite passes."
+    },
+    {
+      "result": "An earlier exploratory 180s batch timed out while transport import/stubs were being corrected; not counted passed."
+    },
+    {
+      "result": "A repeat read-only cron/config snapshot hit its 20s collection bound; not counted passed. The earlier complete read-only snapshot and separate successful installed-caller read are the cited evidence."
+    }
+  ],
+  "read_only_acceptance_probes": [
+    "acceptance/probes/meeting-action-followthrough",
+    "docs/deployment/evidence/PERSONA-MEETING-ACTION-EXECUTION-20261123/probe.py"
+  ]
+}

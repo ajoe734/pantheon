@@ -354,7 +354,7 @@ def _whole_turn_post(url: str, body: bytes, headers: Dict[str, str], timeout: fl
             if secure:
                 # Private context per opener, retaining standard certificate/hostname verification.
                 conn._context.sslsocket_class = _DeadlineTLS
-                conn.sock = conn._context.wrap_socket(conn.sock, server_hostname=conn.host)
+                conn.sock = conn._context.wrap_socket(conn.sock, server_hostname=conn._tunnel_host or conn.host)
                 conn.sock.deadline = deadline
 
         conn.connect = connect

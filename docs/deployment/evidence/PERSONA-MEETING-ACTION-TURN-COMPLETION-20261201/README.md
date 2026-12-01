@@ -98,7 +98,7 @@ The next poll follows that work plus 120 seconds. No extra worker is spawned.
 
 The existing registered writer `/data/bff/ooda_packets.json` is already in
 `docs/operations/storage-manifest.json` (persona, RC3). Hosted read at
-10:43Z: 35 retained snapshots, 3,527,686 on-disk bytes; 2,958-byte replay index;
+10:40Z: 35 retained snapshots, 3,527,686 on-disk bytes; 2,958-byte replay index;
 largest compact packet 125,846 bytes, mean 64,610 bytes. December 1's three
 daily compact packets are 125,846, 123,258 and 121,753 bytes (370,857 bytes
 total, approximately 362 KiB per trading day at this measured workload).
