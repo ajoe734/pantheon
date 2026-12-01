@@ -30,6 +30,9 @@ class Client:
         self.move_on_read = False
         self.reads = 0
         self.dispatch_head = None  # dev tip at dispatch time, as GitHub reports it
+        # dev push runs of pantheon-integration-gate.yml: (run_id, sha, status, conclusion)
+        self.gate = []
+        self.gate_reads = 0
 
     def get_ref(self, ref):
         self.reads += 1
@@ -49,6 +52,11 @@ class Client:
                 "steps": [{"name": step, "conclusion": "failure"}]}]}
         if "status" in query:
             return {"workflow_runs": [{"html_url": "https://github.test/active"}] if self.active else []}
+        if "pantheon-integration-gate.yml" in path:
+            self.gate_reads += 1
+            return {"workflow_runs": [{"id": rid, "head_sha": sha, "head_branch": "dev", "event": "push",
+                "status": status, "conclusion": conclusion, "html_url": f"https://github.test/gate/{rid}"}
+                for rid, sha, status, conclusion in self.gate]}
         if "branch-ci.yml" in path:
             ci_runs = [{"id": 1, "head_sha": self.sha, "head_branch": "dev",
                 "event": "push", "status": "completed", "conclusion": self.ci}]
@@ -75,6 +83,8 @@ def deploy_run(run_id, conclusion, backend=B, frontend=F):
 
 def setup_pair(host_b=OLD, host_f=OLD):
     backend, frontend = Client(BACKEND, B), Client(FRONTEND, F)
+    # DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130: the frontend tip's dev push integration gate is green.
+    frontend.gate = [(1, F, "completed", "success")]
     manifest = {"app": "execute-plans", "repository": FRONTEND, "sourceBranch": "dev",
         "deploymentState": "accepted", "profile": "operator-live", "frontendSha": host_f,
         "bffCommit": host_b, "releaseAdmission": {
@@ -767,3 +777,212 @@ def test_recorded_span_drives_the_deployer_decision_and_is_reported():
     assert not backend.dispatches
     result = run(apply=True, quiet_windows=SPAN_WINDOWS, now=utc(16, 10, 45))
     assert result["state"] == "dispatched" and result["root_span_minutes"] == 165
+
+
+# ---- frontend integration gate (DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130) ----
+from scripts.auto_deploy_dev_pair import FRONTEND_GATE
+
+F446 = "4" * 40  # 446f2c974 (2026-11-30): Branch CI green, push gate 46484194606 failed
+F87 = "8" * 40   # 87b5571f: older, Branch CI and gate both green
+GATE_446 = 46484194606
+
+
+def frontend_case(host_f=OLD, gate_446=("completed", "failure")):
+    """Frontend tip 446f2c974 (Branch CI green, gate as given) over an older commit with both green."""
+    backend, frontend, manifest, version, run = setup_pair(OLD, host_f)
+    frontend.sha = F446
+    frontend.extra_ci = [(0, F87, "success")]
+    frontend.gate = [(10, F87, "completed", "success")]
+    if gate_446:
+        frontend.gate.append((GATE_446, F446, *gate_446))
+    frontend.comparisons[f"{F87}...{F446}"] = ahead()
+    frontend.comparisons[f"{host_f}...{F87}"] = ahead()
+    return backend, frontend, run
+
+
+def test_gate_failed_frontend_is_skipped_and_older_both_green_is_picked_replay_20261130():
+    backend, frontend, run = frontend_case()
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["frontend_sha"] == F87 and backend.dispatches[0][1]["ref"] == B
+    assert result["tip_frontend_sha"] == F446
+    [skip] = result["frontend_gate_skips"]
+    assert skip["frontend_sha"] == F446 and skip["gate_run_id"] == GATE_446
+    assert (skip["gate_status"], skip["gate_conclusion"]) == ("completed", "failure")
+    assert skip["selected_instead"] == F87 and skip["selected_instead_is_served"] is False
+    text = summary_lines(result)
+    assert F446 in text and str(GATE_446) in text and "completed/failure" in text
+    assert f"older frontend {F87} used" in text and "- deployed: pending" in text
+
+
+def test_d5951851_shape_gate_failed_at_bff_identity_step_is_skipped_like_any_failure():
+    # Gate 46509484250 failed at release_identity_final after a Root restored another BFF.
+    # The selector reads only the run conclusion, never job or step names.
+    backend, frontend, run = frontend_case()
+    frontend.gate[-1] = (46509484250, F446, "completed", "failure")
+    paths, original = [], frontend.request
+    frontend.request = lambda method, path: paths.append(path) or original(method, path)
+    result = run(apply=True)
+    assert backend.dispatches[0][1]["frontend_sha"] == F87
+    assert result["frontend_gate_skips"][0]["gate_run_id"] == 46509484250
+    assert any(FRONTEND_GATE in path for path in paths)
+    assert not any("/jobs" in path or "/attempts/" in path for path in paths)
+
+
+@pytest.mark.parametrize("status,conclusion", [
+    ("in_progress", None), ("queued", None), ("completed", "cancelled"), ("completed", "timed_out"),
+    ("completed", "skipped"), ("completed", "neutral"), ("completed", "action_required")])
+def test_gate_not_completed_or_not_success_is_skipped(status, conclusion):
+    backend, _, run = frontend_case(gate_446=(status, conclusion))
+    result = run(apply=True)
+    assert backend.dispatches[0][1]["frontend_sha"] == F87
+    skip = result["frontend_gate_skips"][0]
+    assert (skip["gate_status"], skip["gate_conclusion"]) == (status, conclusion)
+    assert f"{status}/{conclusion}" in summary_lines(result)
+
+
+def test_missing_gate_run_is_skipped():
+    backend, _, run = frontend_case(gate_446=None)
+    result = run(apply=True)
+    assert backend.dispatches[0][1]["frontend_sha"] == F87
+    skip = result["frontend_gate_skips"][0]
+    assert skip["gate_run_id"] is None and skip["gate_status"] == "missing"
+    assert f"no dev push `{FRONTEND_GATE}` run" in summary_lines(result)
+
+
+def test_both_green_frontend_tip_is_picked_without_skips():
+    backend, _, run = frontend_case(gate_446=("completed", "success"))
+    result = run(apply=True)
+    assert backend.dispatches[0][1]["frontend_sha"] == F446
+    assert "frontend_gate_skips" not in result
+    assert "frontend gate skip" not in summary_lines(result)
+
+
+def test_gate_rerun_latest_attempt_success_is_picked():
+    # A rerun keeps the run id and GitHub reports the latest attempt; first attempt failed.
+    backend, frontend, run = frontend_case()
+    assert run()["frontend_sha"] == F87
+    frontend.gate[-1] = (GATE_446, F446, "completed", "success")  # rerun attempt 2 succeeded
+    result = run(apply=True)
+    assert backend.dispatches[0][1]["frontend_sha"] == F446 and "frontend_gate_skips" not in result
+
+
+def test_only_newest_gate_run_for_the_commit_decides():
+    backend, frontend, run = frontend_case(gate_446=("completed", "success"))
+    frontend.gate.append((GATE_446 + 1, F446, "completed", "failure"))  # newer run for the same commit
+    assert run(apply=True)["frontend_gate_skips"][0]["gate_run_id"] == GATE_446 + 1
+    assert backend.dispatches[0][1]["frontend_sha"] == F87
+
+
+def test_backend_path_never_reads_the_gate():
+    backend, frontend, run = frontend_case()
+    backend.ci = "cancelled"
+    backend.extra_ci = [(0, A1, "success")]
+    backend.comparisons[f"{A1}...{B}"] = ahead()
+    backend.comparisons[f"{OLD}...{A1}"] = ahead()
+    assert run(apply=True)["state"] == "dispatched"
+    assert backend.gate_reads == 0
+    # one list read per selection: inspection plus the pre-dispatch re-selection
+    assert frontend.gate_reads == 2
+
+
+def test_served_frontend_fallback_still_applies_so_backend_moves_alone():
+    # Only the gate-failed tip is ahead of the served frontend: the served one is used.
+    backend, frontend, run = frontend_case(host_f=F87)
+    frontend.comparisons.pop(f"{F87}...{F87}")
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == B and backend.dispatches[0][1]["frontend_sha"] == F87
+    skip = result["frontend_gate_skips"][0]
+    assert skip["selected_instead"] == F87 and skip["selected_instead_is_served"] is True
+    assert f"served frontend {F87} used" in summary_lines(result)
+
+
+def test_skip_is_reported_even_when_nothing_is_dispatched():
+    backend, frontend, run = frontend_case(host_f=F87)
+    backend.sha = OLD  # backend already served: the pair is the served pair
+    result = run(apply=True)
+    assert result["state"] == "waiting_for_ci" and not backend.dispatches
+    assert F446 in summary_lines(result) and "frontend gate skip" in summary_lines(result)
+
+
+def test_gate_turning_red_between_inspection_and_pre_dispatch_is_reported_when_superseded():
+    # Reviewer reproduction: the tip gate is green at inspection, then reads in_progress on the
+    # pre-dispatch re-selection; the selection changes (no dispatch) and the skip must be reported.
+    backend, frontend, run = frontend_case(gate_446=("completed", "success"))
+    original = frontend.request
+    def request(method, path):
+        payload = original(method, path)
+        if FRONTEND_GATE in path and frontend.gate_reads == 1:
+            frontend.gate[-1] = (GATE_446, F446, "in_progress", None)
+        return payload
+    frontend.request = request
+    result = run(apply=True)
+    assert result["state"] == "superseded_before_dispatch" and not backend.dispatches
+    assert frontend.gate_reads == 2
+    [skip] = result["frontend_gate_skips"]
+    assert skip["frontend_sha"] == F446 and skip["gate_run_id"] == GATE_446
+    assert (skip["gate_status"], skip["gate_conclusion"]) == ("in_progress", None)
+    assert skip["selected_instead"] == F87 and skip["selection"] == "pre_dispatch"
+    text = summary_lines(result)
+    assert f"frontend gate skip: frontend {F446}" in text and "in_progress/None" in text
+    assert f"older frontend {F87} used at pre-dispatch re-selection" in text
+
+
+def test_new_skipped_tip_with_unchanged_selected_pair_is_reported_on_dispatch():
+    # Inspection sees tip F87 (both green); before dispatch dev moves to F446 whose gate failed.
+    # The re-selection still picks F87, so the pair is unchanged and dispatched with the skip.
+    backend, frontend, run = frontend_case()
+    tips = iter([F87, F446])
+    frontend.get_ref = lambda ref: next(tips)
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["frontend_sha"] == F87
+    [skip] = result["frontend_gate_skips"]
+    assert skip["frontend_sha"] == F446 and skip["gate_run_id"] == GATE_446
+    assert skip["selected_instead"] == F87 and skip["selection"] == "pre_dispatch"
+    assert f"frontend gate skip: frontend {F446}" in summary_lines(result)
+
+
+def test_skip_seen_by_both_selections_is_reported_once_with_the_fresher_record():
+    backend, frontend, run = frontend_case()
+    original = frontend.request
+    def request(method, path):
+        payload = original(method, path)
+        if FRONTEND_GATE in path and frontend.gate_reads == 1:
+            frontend.gate[-1] = (GATE_446, F446, "completed", "cancelled")
+        return payload
+    frontend.request = request
+    result = run(apply=True)
+    assert result["state"] == "dispatched" and backend.dispatches[0][1]["frontend_sha"] == F87
+    [skip] = result["frontend_gate_skips"]
+    assert (skip["gate_status"], skip["gate_conclusion"]) == ("completed", "cancelled")
+    assert skip["selection"] == "pre_dispatch"
+
+
+def test_frontend_newest_branch_ci_failed_is_skipped_even_with_older_success_and_green_gate():
+    # 12-01 review (AC1): F446's newest dev push Branch CI run failed after an older run of the
+    # same commit succeeded; its gate is green. The older commit with both green is picked.
+    backend, frontend, run = frontend_case(gate_446=("completed", "success"))
+    frontend.extra_ci.append((3, F446, "failure"))
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["frontend_sha"] == F87 and backend.dispatches[0][1]["ref"] == B
+    assert "frontend_gate_skips" not in result  # held back by Branch CI, not by the gate
+
+
+def test_frontend_newest_branch_ci_green_after_older_failure_picks_the_tip():
+    # Control: the tip's newest Branch CI run is green (an older run of it failed) and its gate is green.
+    backend, frontend, run = frontend_case(gate_446=("completed", "success"))
+    frontend.ci = "failure"  # run 1 for the tip
+    frontend.extra_ci.append((3, F446, "success"))
+    result = run(apply=True)
+    assert backend.dispatches[0][1]["frontend_sha"] == F446 and "frontend_gate_skips" not in result
+
+
+def test_backend_branch_ci_selection_is_unchanged_by_the_frontend_newest_run_rule():
+    # Acceptance 2: the backend still reads any successful dev push Branch CI run as before.
+    backend, frontend, _, _, run = setup_pair()
+    backend.extra_ci = [(2, B, "failure")]
+    result = run(apply=True)
+    assert result["state"] == "dispatched" and backend.dispatches[0][1]["ref"] == B

@@ -115,3 +115,41 @@ systemd user timers and scripts that disable the whole workflow with `gh workflo
 enabled (`gh workflow list`) afterwards.
 
 Evidence: `docs/deployment/evidence/DEV-DEPLOY-QUIET-WINDOWS-20261118/evidence.json`.
+
+## A frontend candidate also needs a green dev push integration gate
+
+Task: DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130 (register row "A Root is dispatched with a
+frontend commit whose own dev integration gate already failed"; deploy pipeline, coordinator f4c32790).
+
+For the frontend repository (`ajoe734/execute-plans`) a commit is a candidate only when its
+newest dev push Branch CI run succeeded **and** its newest dev push run of
+`pantheon-integration-gate.yml` for the same commit is `completed` with conclusion `success`.
+A commit whose gate run is missing, not completed, or has any other conclusion is skipped and
+the selection continues with the next older commit, exactly as for Branch CI. The conclusion
+is read as GitHub reports it on the run (the latest attempt); job and step names are never read.
+"Newest" is the highest run id for that commit in each workflow: an older successful Branch CI
+run of a frontend commit does not outvote a newer failed one.
+
+- **The backend rule is unchanged.** Backend commits are selected on Branch CI alone; the
+  backend path never reads the gate. When no newer frontend commit qualifies, the existing
+  fallback to the served frontend commit applies, so the backend can still move alone.
+- **The gate includes a hosted BFF identity stability check** (steps *Resolve exact live BFF
+  release identity* and *Verify live BFF release identity remained stable*,
+  `release_identity_final`). A gate run that overlapped a deploy, so the hosted BFF changed
+  while it ran, fails and is skipped like any other failure. This is deliberate: a false skip
+  only holds that frontend commit back, while a false pick spends a Root slot and rolls back.
+- **Recovery for a false skip: rerun that gate run.** Its conclusion becomes the latest
+  attempt's, so the next selection picks the commit.
+- **Summary.** Every skipped frontend commit prints one line in the publish cut summary,
+  whatever the state: `- frontend gate skip: frontend <sha> held back (<gate run id>
+  <status>/<conclusion> | no dev push run); older frontend <sha> used | served frontend <sha>
+  used | no frontend commit selected; rerun that gate run to make the commit eligible`. The
+  JSON result carries the same records under `frontend_gate_skips`. Skips seen by the
+  pre-dispatch re-selection are kept too (marked `selection: pre_dispatch`, line suffix
+  `at pre-dispatch re-selection`), including when the gate changed after inspection and the
+  run ends `superseded_before_dispatch`, or when a new gate-red tip leaves the pair unchanged.
+- **Budget.** No workflow file, deploy script, workflow input or recurring job changes. Per
+  selection at most one extra GitHub list read (dev push runs of the gate), only when a
+  frontend commit reaches the gate check; selection cadence is unchanged.
+
+Evidence: `docs/deployment/evidence/DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130/evidence.json`.
