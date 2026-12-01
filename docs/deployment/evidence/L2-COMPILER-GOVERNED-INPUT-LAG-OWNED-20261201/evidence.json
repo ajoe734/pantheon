@@ -7,16 +7,8 @@
     "prompt_contract": "catalogue_summary() adds min_availability_lags derived directly from list_feature_definitions(), grouped by dataset when all fields share one (min, unit) and per-field otherwise (tw_macro_cbc, tw_macro_dgbas). build_compile_prompt() states the exact rule for day-unit (availability_lag_days >= governed minimum) and minute-unit (availability_lag_days: 0 and availability_lag_minutes >= governed minimum) inputs. proposal_contract_example() stays valid and uses catalogue lag.",
     "prompt_delta": {
       "prompt_delta_bytes": 2060,
-      "prompt_delta_est_tokens_range": [
-        686,
-        687
-      ],
-      "prompt_plus_schema_est_tokens_after_range": [
-        10238,
-        11190
-      ],
-      "proposer_max_input_tokens": 40000,
-      "all_within_input_limit": true,
+      "prompt_delta_est_tokens": "686-687",
+      "prompt_plus_schema_est_tokens_after": "10238-11190 (cap 40000; all_within_input_limit=true)",
       "extraction_prompt_unaffected": "build_hypothesis_prompt() projects only datasets and builtin_fields from catalogue_summary(), so extraction_input_digest() and cached extraction answers are unchanged."
     },
     "canonicalization": "_canonical_governed_input_lags() runs on the private copy after _pair_defaults() and before Draft7Validator(_PROPOSAL_SCHEMA) and validate_factor_rule_logic(). For each strategy_logic.inputs[] entry whose (dataset, field) is in get_feature_definition(): day-unit inputs with missing, null, or 0 <= availability_lag_days < min_availability_lag_days are raised to min_availability_lag_days; minute-unit inputs get availability_lag_days=0 when missing or null and availability_lag_minutes raised to min_availability_lag when missing, null, or < min_availability_lag. Values at or above minimum are never lowered. Wrong types (bool, string, float), negative integers, non-zero availability_lag_days on minute-unit inputs, availability_lag_minutes on day-unit inputs, and uncatalogued inputs are left untouched to fail with their existing named reasons. Screen inputs share strategy_logic.inputs[] (validate_screen checks declared_inputs and does not declare a separate inputs list), so screen and entry inputs receive identical treatment.",
@@ -63,195 +55,103 @@
   },
   "recorded_answers": {
     "fixture": "services/source_ingestion/tests/fixtures/hypothesis_compile_live_recorded.json",
+    "fixture_sha256": "14169bdeaae7acc6f26382023bda507f4b6b0d7a8ce23f35e930fd7fcc71b013",
     "provenance": {
       "source_file": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/l2-compile-residuals-20261201/lag_answers_20261201.jsonl",
       "sha256": "07d14fb3f35ed2a376a1252c840e72b5dedae14cf7411284290d473c1e9fe63e",
-      "capture": "2026-12-01 OpenClaw structured-extraction session answers correlated to hosted ledger events within 1 second; ledger cards read-only at 2026-12-01T11:49:23.866597+00:00"
+      "replay_report_sha256": "827369895e342ae84c3134aab2d608ceb829e91b3a00a9a70394710118000e89",
+      "model": "claude-opus-4-8",
+      "capture": "2026-12-01 OpenClaw structured-extraction session answers correlated to hosted ledger events within 1 second; ledger cards read-only at 2026-12-01T11:49:23.866597+00:00",
+      "shared_prompt_metrics": "prompt_delta_bytes=+2060, prompt_delta_est_tokens=686-687, prompt_plus_schema_delta_est_tokens=+685, max_input_tokens=40000, all_within_input_limit=true, converted_one_point_controls_on_compiled=0"
     },
     "replays": [
       {
         "session_file": "788027d1-753c-44c9-821e-40fa14a9808e.jsonl",
         "answer_ts": "2026-12-01T06:10:23.238Z",
-        "model": "claude-opus-4-8",
         "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
         "ledger_event_id": 10232,
-        "ledger_event_ts": "2026-12-01T06:10:23.592002+00:00",
         "outcome": "not_expressible",
-        "reason": "conflicting_control_and_immutable:['liquidity_window', 'min_history', 'min_size', 'min_traded_value']; dataset=tw_quarterly_statements; reason=Screen ranks memory names by Q3 gross margin and by sequential (Q2->Q3) gross-margin change; entry goes long high-margin integrated producers and short module makers with margin compression, keyed on quarterly gross_margin. Note: the catalogue has no sector/industry membership field that identifies ",
-        "raised_governed_input_lags": null,
-        "converted_one_point_controls": null,
-        "prompt_bytes_before": 23287,
-        "prompt_bytes_after": 25347,
-        "prompt_delta_bytes": 2060,
-        "prompt_est_tokens_before": 7763,
-        "prompt_est_tokens_after": 8449,
-        "prompt_delta_est_tokens": 686,
-        "max_input_tokens": 40000,
-        "within_input_limit": true,
-        "prompt_plus_schema_est_tokens_before": 10266,
-        "prompt_plus_schema_est_tokens_after": 10951,
-        "prompt_plus_schema_delta_est_tokens": 685
+        "machine_reason": "conflicting_control_and_immutable:['liquidity_window', 'min_history', 'min_size', 'min_traded_value']",
+        "raised_lags": null,
+        "prompt_bytes": "23287->25347",
+        "est_tokens_with_schema": 10951
       },
       {
         "session_file": "3d840587-d2a6-42f9-ace2-c09f8e218d54.jsonl",
         "answer_ts": "2026-12-01T06:14:09.652Z",
-        "model": "claude-opus-4-8",
         "source_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
         "ledger_event_id": 10233,
-        "ledger_event_ts": "2026-12-01T06:14:09.964448+00:00",
         "outcome": "compiled",
-        "reason": "",
-        "raised_governed_input_lags": 2,
-        "converted_one_point_controls": 0,
-        "prompt_bytes_before": 22493,
-        "prompt_bytes_after": 24553,
-        "prompt_delta_bytes": 2060,
-        "prompt_est_tokens_before": 7498,
-        "prompt_est_tokens_after": 8185,
-        "prompt_delta_est_tokens": 687,
-        "max_input_tokens": 40000,
-        "within_input_limit": true,
-        "prompt_plus_schema_est_tokens_before": 10001,
-        "prompt_plus_schema_est_tokens_after": 10686,
-        "prompt_plus_schema_delta_est_tokens": 685
+        "machine_reason": "",
+        "raised_lags": 2,
+        "prompt_bytes": "22493->24553",
+        "est_tokens_with_schema": 10686
       },
       {
         "session_file": "99ef2171-7895-4584-a068-f4ee9928485c.jsonl",
         "answer_ts": "2026-12-01T06:15:54.607Z",
-        "model": "claude-opus-4-8",
         "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
         "ledger_event_id": 10237,
-        "ledger_event_ts": "2026-12-01T06:15:54.924787+00:00",
         "outcome": "not_expressible",
-        "reason": "omitted_screen_idea_input:tw_price_daily.close; dataset=tw_monthly_revenue; reason=Entry: long when monthly revenue yoy is strongly positive and same-day close price change is strongly positive (strong price response to good revenue news). Screen: select liquid large-cap stocks with record/strong revenue yoy, ranked by revenue growth. Market-sentiment-reversal and correction-phase",
-        "raised_governed_input_lags": null,
-        "converted_one_point_controls": null,
-        "prompt_bytes_before": 23265,
-        "prompt_bytes_after": 25325,
-        "prompt_delta_bytes": 2060,
-        "prompt_est_tokens_before": 7755,
-        "prompt_est_tokens_after": 8442,
-        "prompt_delta_est_tokens": 687,
-        "max_input_tokens": 40000,
-        "within_input_limit": true,
-        "prompt_plus_schema_est_tokens_before": 10259,
-        "prompt_plus_schema_est_tokens_after": 10944,
-        "prompt_plus_schema_delta_est_tokens": 685
+        "machine_reason": "omitted_screen_idea_input:tw_price_daily.close",
+        "raised_lags": null,
+        "prompt_bytes": "23265->25325",
+        "est_tokens_with_schema": 10944
       },
       {
         "session_file": "bebe6d86-0ee1-4906-a6b7-72874ea9aea8.jsonl",
         "answer_ts": "2026-12-01T06:25:31.603Z",
-        "model": "claude-opus-4-8",
         "source_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
         "ledger_event_id": 10300,
-        "ledger_event_ts": "2026-12-01T06:25:32.019141+00:00",
         "outcome": "not_expressible",
-        "reason": "conflicting_control_and_immutable:['gm_expansion_threshold', 'rev_accel_threshold']; dataset=tw_quarterly_statements; reason=Entry idea compiles to a quarterly gross-margin expansion AND revenue-acceleration long signal; screen idea compiles to filter+rank steps on PE and revenue YoY. All datasets/fields/operators are in the catalogue.",
-        "raised_governed_input_lags": null,
-        "converted_one_point_controls": null,
-        "prompt_bytes_before": 22807,
-        "prompt_bytes_after": 24867,
-        "prompt_delta_bytes": 2060,
-        "prompt_est_tokens_before": 7603,
-        "prompt_est_tokens_after": 8289,
-        "prompt_delta_est_tokens": 686,
-        "max_input_tokens": 40000,
-        "within_input_limit": true,
-        "prompt_plus_schema_est_tokens_before": 10106,
-        "prompt_plus_schema_est_tokens_after": 10791,
-        "prompt_plus_schema_delta_est_tokens": 685
+        "machine_reason": "conflicting_control_and_immutable:['gm_expansion_threshold', 'rev_accel_threshold']",
+        "raised_lags": null,
+        "prompt_bytes": "22807->24867",
+        "est_tokens_with_schema": 10791
       },
       {
         "session_file": "0e3d3298-6eff-4970-adec-7d232ca58705.jsonl",
         "answer_ts": "2026-12-01T06:44:08.039Z",
-        "model": "claude-opus-4-8",
         "source_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
         "ledger_event_id": 10323,
-        "ledger_event_ts": "2026-12-01T06:44:08.367282+00:00",
         "outcome": "not_expressible",
-        "reason": "omitted_screen_idea_input:tw_industry_classification.industry_code; dataset=tw_monthly_revenue; reason=",
-        "raised_governed_input_lags": null,
-        "converted_one_point_controls": null,
-        "prompt_bytes_before": 22811,
-        "prompt_bytes_after": 24871,
-        "prompt_delta_bytes": 2060,
-        "prompt_est_tokens_before": 7604,
-        "prompt_est_tokens_after": 8291,
-        "prompt_delta_est_tokens": 687,
-        "max_input_tokens": 40000,
-        "within_input_limit": true,
-        "prompt_plus_schema_est_tokens_before": 10107,
-        "prompt_plus_schema_est_tokens_after": 10792,
-        "prompt_plus_schema_delta_est_tokens": 685
+        "machine_reason": "omitted_screen_idea_input:tw_industry_classification.industry_code",
+        "raised_lags": null,
+        "prompt_bytes": "22811->24871",
+        "est_tokens_with_schema": 10792
       },
       {
         "session_file": "159dd961-5671-4cba-bd79-5abcfa27a173.jsonl",
         "answer_ts": "2026-12-01T06:44:24.177Z",
-        "model": "claude-opus-4-8",
         "source_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
         "ledger_event_id": 10324,
-        "ledger_event_ts": "2026-12-01T06:44:24.464491+00:00",
         "outcome": "compiled",
-        "reason": "",
-        "raised_governed_input_lags": 1,
-        "converted_one_point_controls": 0,
-        "prompt_bytes_before": 21149,
-        "prompt_bytes_after": 23209,
-        "prompt_delta_bytes": 2060,
-        "prompt_est_tokens_before": 7050,
-        "prompt_est_tokens_after": 7737,
-        "prompt_delta_est_tokens": 687,
-        "max_input_tokens": 40000,
-        "within_input_limit": true,
-        "prompt_plus_schema_est_tokens_before": 9553,
-        "prompt_plus_schema_est_tokens_after": 10238,
-        "prompt_plus_schema_delta_est_tokens": 685
+        "machine_reason": "",
+        "raised_lags": 1,
+        "prompt_bytes": "21149->23209",
+        "est_tokens_with_schema": 10238
       },
       {
         "session_file": "1d21f2be-c8dc-4c38-a925-9db5839e22e4.jsonl",
         "answer_ts": "2026-12-01T06:53:55.233Z",
-        "model": "claude-opus-4-8",
         "source_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
         "ledger_event_id": 10332,
-        "ledger_event_ts": "2026-12-01T06:53:55.626152+00:00",
         "outcome": "compiled",
-        "reason": "",
-        "raised_governed_input_lags": 2,
-        "converted_one_point_controls": 0,
-        "prompt_bytes_before": 24003,
-        "prompt_bytes_after": 26063,
-        "prompt_delta_bytes": 2060,
-        "prompt_est_tokens_before": 8001,
-        "prompt_est_tokens_after": 8688,
-        "prompt_delta_est_tokens": 687,
-        "max_input_tokens": 40000,
-        "within_input_limit": true,
-        "prompt_plus_schema_est_tokens_before": 10505,
-        "prompt_plus_schema_est_tokens_after": 11190,
-        "prompt_plus_schema_delta_est_tokens": 685
+        "machine_reason": "",
+        "raised_lags": 2,
+        "prompt_bytes": "24003->26063",
+        "est_tokens_with_schema": 11190
       },
       {
         "session_file": "4de76433-90ed-4bcf-9bd2-075b07877147.jsonl",
         "answer_ts": "2026-12-01T06:55:23.573Z",
-        "model": "claude-opus-4-8",
         "source_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
         "ledger_event_id": 10336,
-        "ledger_event_ts": "2026-12-01T06:55:23.913862+00:00",
         "outcome": "compiled",
-        "reason": "",
-        "raised_governed_input_lags": 2,
-        "converted_one_point_controls": 0,
-        "prompt_bytes_before": 23113,
-        "prompt_bytes_after": 25173,
-        "prompt_delta_bytes": 2060,
-        "prompt_est_tokens_before": 7705,
-        "prompt_est_tokens_after": 8391,
-        "prompt_delta_est_tokens": 686,
-        "max_input_tokens": 40000,
-        "within_input_limit": true,
-        "prompt_plus_schema_est_tokens_before": 10208,
-        "prompt_plus_schema_est_tokens_after": 10893,
-        "prompt_plus_schema_delta_est_tokens": 685
+        "machine_reason": "",
+        "raised_lags": 2,
+        "prompt_bytes": "23113->25173",
+        "est_tokens_with_schema": 10893
       }
     ],
     "result": "4 compiled (raised_governed_input_lags: 1, 2, 2, 2; higher lag foreign_net=1 preserved), 2 omitted_screen_idea_input (content failures: tw_price_daily.close, tw_industry_classification.industry_code), 2 conflicting_control_and_immutable (explicit dual-membership rejection from #8167). Zero failures for 'is below governed minimum'; no trading content fabricated."
@@ -259,262 +159,78 @@
   "predeploy_readonly_measurement": {
     "captured_at": "2026-12-01T11:49:23.866597+00:00",
     "read_only": true,
-    "rows": [
+    "capture_command": "timeout 50 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/google_compute_engine chloe_ong_dev_cctech_support_com@35.194.154.62 sudo docker exec -i pantheon-strategy-distillation-worker-1 python - < /tmp/hosted_ro_lag_query.py",
+    "capture_query_sha256": "d8574eb5d7ad719298de7e3392a9951d986ecdf91ea3fa89289a8baf2ab064d0",
+    "capture_result_sha256": "ebea4c2fcaf04114f84ca9da2f662cf7743bcba8e3fd0fd8735f47c7589d4e99",
+    "counts": {
+      "matching_closed_rows": 8,
+      "all_lag_outbox_count": 8,
+      "compiler_lag_failures": 8,
+      "retained_cards": 8,
+      "eligible_before_global_cap": 8,
+      "can_reopen_now": 0,
+      "daily_calls_2026_11_30": "400/400 (compile_calls=80, unavailable=3, sources=309)",
+      "daily_calls_2026_12_01": "400/400 (compile_calls=99, unavailable=10, sources=345, unsent=1)",
+      "row_invariants": "all 8 rows have status=skipped, pruned_at=null, retained_card=true, matches_fix=true, untried_fix=true, eligible_before_global_cap=true, disposition=daily_global_cap"
+    },
+    "candidates": [
       {
         "job_id": "distill-f94dfc905485f3ade86838fe",
         "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
-        "source_digest": "sha256:0b0911f0a57ab7cc1bfada08f1a32bc5987fb89a89da4e8a224ac88aedbfda55",
-        "status": "skipped",
-        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=Screen ranks memory names by Q3 gross margin and by sequential (Q2->Q3) gross-margin change; entry goes long high-margin integrated producers and short module makers with margin compression, keyed on quarterly gross_margin. Note: the catalogue has no sector/industry membership field that identifies ",
-        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"citation_verbatim_offsets_untrusted\":1796105299.6038368},\"priority\":\"open_demand\"}",
-        "pruned_at": null,
-        "enqueued_at": 1795847677.6139467,
-        "updated_at": 1796105423.5962086,
-        "attempts": {
-          "total": 4,
-          "today": 2
-        },
-        "retained_card": true,
-        "matches_fix": true,
-        "untried_fix": true,
-        "eligible_before_global_cap": true,
-        "disposition": "daily_global_cap"
+        "card_key": "5146b7b7528edb91283d34f493886ddb",
+        "attempts": "total=4,today=2",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days"
       },
       {
         "job_id": "distill-0b8dccb8cc08c55172cf4e3e",
         "source_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
-        "source_digest": "sha256:b7b819a5219b8c772f11f306e34adf8308071c57829fa6a55fefbf28e7b8bcc4",
-        "status": "skipped",
-        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=screen_idea compiles to candidate_screen.v1 using gross_margin and revenue yoy filters/ranks; entry_idea is null so code applies its declared default (null entry/exit/strength with price-based signal).",
-        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796105628.597322},\"priority\":\"demand_reader_not_configured\"}",
-        "pruned_at": null,
-        "enqueued_at": 1795850788.933865,
-        "updated_at": 1796105649.9704416,
-        "attempts": {
-          "total": 4,
-          "today": 1
-        },
-        "retained_card": true,
-        "matches_fix": true,
-        "untried_fix": true,
-        "eligible_before_global_cap": true,
-        "disposition": "daily_global_cap"
+        "card_key": "5a869465088a501861aa4a380dfda422",
+        "attempts": "total=4,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days"
       },
       {
         "job_id": "distill-7dce72141b9192876267a534",
         "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
-        "source_digest": "sha256:77140b6d328da3d34ff6c6258b8f18ef4108b94f3eb66cd5e7695c9131b8b8f6",
-        "status": "skipped",
-        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Entry: long when monthly revenue yoy is strongly positive and same-day close price change is strongly positive (strong price response to good revenue news). Screen: select liquid large-cap stocks with record/strong revenue yoy, ranked by revenue growth. Market-sentiment-reversal and correction-phase",
-        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"citation_verbatim_offsets_untrusted\":1796105628.597322},\"priority\":\"demand_reader_not_configured\"}",
-        "pruned_at": null,
-        "enqueued_at": 1795883507.2184064,
-        "updated_at": 1796105754.9293358,
-        "attempts": {
-          "total": 4,
-          "today": 2
-        },
-        "retained_card": true,
-        "matches_fix": true,
-        "untried_fix": true,
-        "eligible_before_global_cap": true,
-        "disposition": "daily_global_cap"
+        "card_key": "2fd98fc2b3369b47bb7e27d752a03de3",
+        "attempts": "total=4,today=2",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
       },
       {
         "job_id": "distill-9ca9786cb8363b9d7f460d12",
         "source_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
-        "source_digest": "sha256:09095ffed3f05326fda7fd8a38c4bb48fcbfa4974d9a4a928af5305774cd5d75",
-        "status": "skipped",
-        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=Entry idea compiles to a quarterly gross-margin expansion AND revenue-acceleration long signal; screen idea compiles to filter+rank steps on PE and revenue YoY. All datasets/fields/operators are in the catalogue.",
-        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796106305.0244865},\"priority\":\"demand_reader_not_configured\"}",
-        "pruned_at": null,
-        "enqueued_at": 1795959958.5274522,
-        "updated_at": 1796106332.0254664,
-        "attempts": {
-          "total": 4,
-          "today": 1
-        },
-        "retained_card": true,
-        "matches_fix": true,
-        "untried_fix": true,
-        "eligible_before_global_cap": true,
-        "disposition": "daily_global_cap"
+        "card_key": "e2d3ec5046766076e7b4e7b5efef4c21",
+        "attempts": "total=4,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days"
       },
       {
         "job_id": "distill-c3293c5a3272ae6fb960efc8",
         "source_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
-        "source_digest": "sha256:3e48aef416b37544af7c31eec990bdf4964e4330e97967663a4b0c248689d837",
-        "status": "skipped",
-        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=",
-        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796107326.193406},\"priority\":\"demand_reader_not_configured\"}",
-        "pruned_at": null,
-        "enqueued_at": 1796008672.843541,
-        "updated_at": 1796107448.3740165,
-        "attempts": {
-          "total": 3,
-          "today": 1
-        },
-        "retained_card": true,
-        "matches_fix": true,
-        "untried_fix": true,
-        "eligible_before_global_cap": true,
-        "disposition": "daily_global_cap"
+        "card_key": "5468815e9ef0129e0f5b8a07ffd25072",
+        "attempts": "total=3,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
       },
       {
         "job_id": "distill-5cda7b6fbd0fb9fab66fc3de",
         "source_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
-        "source_digest": "sha256:c744b482ad64a43971679f1745a5fc2f46a974d41b4be0ef4755fa88b25c9d5f",
-        "status": "skipped",
-        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Legacy card with no screen_idea or entry_idea; compiled rule_sketch as entry using monthly revenue YoY growth. Order backlog visibility is narrative-only with no catalogue field, so only the quantifiable positive-YoY condition is expressed.",
-        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796107326.193406},\"priority\":\"demand_reader_not_configured\"}",
-        "pruned_at": null,
-        "enqueued_at": 1796008672.887585,
-        "updated_at": 1796107464.469179,
-        "attempts": {
-          "total": 3,
-          "today": 1
-        },
-        "retained_card": true,
-        "matches_fix": true,
-        "untried_fix": true,
-        "eligible_before_global_cap": true,
-        "disposition": "daily_global_cap"
+        "card_key": "2ec7da9916f5e77cc7dcb25bb0249ac0",
+        "attempts": "total=3,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
       },
       {
         "job_id": "distill-b1c0753e623dbf685e91997f",
         "source_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
-        "source_digest": "sha256:75a6e309db4f3f0b98f366ed7d4903fd068f337a8338608f3beccf64ba37838a",
-        "status": "skipped",
-        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:inputs[2] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_market_institutional_flows; reason=Screen compiled from screen_idea: prefer fundamentally strong names (revenue growth, gross margin) and deprioritize high PE theme-only stocks. Entry compiled from entry_idea: long when foreign net shares turn less negative (improving) and index holds above its annual moving average; flat when foreig",
-        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796107990.6745644},\"priority\":\"open_demand\"}",
-        "pruned_at": null,
-        "enqueued_at": 1796012286.931562,
-        "updated_at": 1796108035.6306632,
-        "attempts": {
-          "total": 4,
-          "today": 1
-        },
-        "retained_card": true,
-        "matches_fix": true,
-        "untried_fix": true,
-        "eligible_before_global_cap": true,
-        "disposition": "daily_global_cap"
+        "card_key": "c3ec0bab51a8954269383be73123bb55",
+        "attempts": "total=4,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[2] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
       },
       {
         "job_id": "distill-d5da415ecbc9a842519413b4",
         "source_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
-        "source_digest": "sha256:a8e409f149cf28ee859c3105a1c298e83f908ef4483e2efe3fb66ead3051aede",
-        "status": "skipped",
-        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Screen selects textile/apparel candidates by grouping on industry and ranking on revenue YoY (share-gain proxy); entry goes long when monthly revenue YoY and quarterly gross margin both confirm positive growth, per the card's double-digit revenue and rising-margin thesis.",
-        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796107990.6745644},\"priority\":\"open_demand\"}",
-        "pruned_at": null,
-        "enqueued_at": 1796019527.198272,
-        "updated_at": 1796108123.918975,
-        "attempts": {
-          "total": 3,
-          "today": 1
-        },
-        "retained_card": true,
-        "matches_fix": true,
-        "untried_fix": true,
-        "eligible_before_global_cap": true,
-        "disposition": "daily_global_cap"
-      }
-    ],
-    "all_lag_outbox_count": 8,
-    "daily_calls": [
-      {
-        "day": "2026-11-30",
-        "n": 400,
-        "timeouts": 0,
-        "billing": 0,
-        "unavailable": 3,
-        "cap": 400,
-        "sources": 309,
-        "unsent": 0,
-        "compile_calls": 80
-      },
-      {
-        "day": "2026-12-01",
-        "n": 400,
-        "timeouts": 0,
-        "billing": 0,
-        "unavailable": 10,
-        "cap": 400,
-        "sources": 345,
-        "unsent": 1,
-        "compile_calls": 99
-      }
-    ],
-    "compiler_lag_failures": [
-      {
-        "card_key": "5146b7b7528edb91283d34f493886ddb",
-        "status": "not_expressible",
-        "reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=Screen ranks memory names by Q3 gross margin and by sequential (Q2->Q3) gross-margin change; entry goes long high-margin integrated producers and short module makers with margin compression, keyed on quarterly gross_margin. Note: the catalogue has no sector/industry membership field that identifies ",
-        "dataset": "",
-        "fingerprint": "",
-        "created": "2026-12-01T06:10:23.586094+00:00"
-      },
-      {
-        "card_key": "5a869465088a501861aa4a380dfda422",
-        "status": "not_expressible",
-        "reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=screen_idea compiles to candidate_screen.v1 using gross_margin and revenue yoy filters/ranks; entry_idea is null so code applies its declared default (null entry/exit/strength with price-based signal).",
-        "dataset": "",
-        "fingerprint": "",
-        "created": "2026-12-01T06:14:09.950675+00:00"
-      },
-      {
-        "card_key": "2fd98fc2b3369b47bb7e27d752a03de3",
-        "status": "not_expressible",
-        "reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Entry: long when monthly revenue yoy is strongly positive and same-day close price change is strongly positive (strong price response to good revenue news). Screen: select liquid large-cap stocks with record/strong revenue yoy, ranked by revenue growth. Market-sentiment-reversal and correction-phase",
-        "dataset": "",
-        "fingerprint": "",
-        "created": "2026-12-01T06:15:54.918097+00:00"
-      },
-      {
-        "card_key": "e2d3ec5046766076e7b4e7b5efef4c21",
-        "status": "not_expressible",
-        "reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=Entry idea compiles to a quarterly gross-margin expansion AND revenue-acceleration long signal; screen idea compiles to filter+rank steps on PE and revenue YoY. All datasets/fields/operators are in the catalogue.",
-        "dataset": "",
-        "fingerprint": "",
-        "created": "2026-12-01T06:25:32.011105+00:00"
-      },
-      {
-        "card_key": "5468815e9ef0129e0f5b8a07ffd25072",
-        "status": "not_expressible",
-        "reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=",
-        "dataset": "",
-        "fingerprint": "",
-        "created": "2026-12-01T06:44:08.359601+00:00"
-      },
-      {
-        "card_key": "2ec7da9916f5e77cc7dcb25bb0249ac0",
-        "status": "not_expressible",
-        "reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Legacy card with no screen_idea or entry_idea; compiled rule_sketch as entry using monthly revenue YoY growth. Order backlog visibility is narrative-only with no catalogue field, so only the quantifiable positive-YoY condition is expressed.",
-        "dataset": "",
-        "fingerprint": "",
-        "created": "2026-12-01T06:44:24.455012+00:00"
-      },
-      {
-        "card_key": "c3ec0bab51a8954269383be73123bb55",
-        "status": "not_expressible",
-        "reason": "invalid_factor_rule:inputs[2] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_market_institutional_flows; reason=Screen compiled from screen_idea: prefer fundamentally strong names (revenue growth, gross margin) and deprioritize high PE theme-only stocks. Entry compiled from entry_idea: long when foreign net shares turn less negative (improving) and index holds above its annual moving average; flat when foreig",
-        "dataset": "",
-        "fingerprint": "",
-        "created": "2026-12-01T06:53:55.614879+00:00"
-      },
-      {
         "card_key": "09f4bf8c4f7da9016b7b532613ba46c4",
-        "status": "not_expressible",
-        "reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Screen selects textile/apparel candidates by grouping on industry and ranking on revenue YoY (share-gain proxy); entry goes long when monthly revenue YoY and quarterly gross margin both confirm positive growth, per the card's double-digit revenue and rising-margin thesis.",
-        "dataset": "",
-        "fingerprint": "",
-        "created": "2026-12-01T06:55:23.908386+00:00"
+        "attempts": "total=3,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
       }
     ],
-    "matching_closed_rows": 8,
-    "eligible_before_global_cap": 8,
-    "can_reopen_now": 0,
     "interaction_with_8150_and_8167": {
       "8150_market_rows_open": 24,
       "8150_market_cards_mentioning_nonzero_lag_datasets": 12,
@@ -525,8 +241,7 @@
       "8167_numeric_rows_open": 4,
       "8167_numeric_cards_mentioning_nonzero_lag_datasets": 1,
       "analysis": "At PR time (2026-12-01 11:49Z, before #8150/#8167 deploy), 8 latest-version closed rows match this fix (all with retained cards, within 3/day and 6/total limits; 0 reopen immediately while 2026-12-01 daily budget is 400/400). If #8150 and #8167 deploy before this task, up to 13 additional reopened rows (12 from #8150 market + 1 from #8167 numeric whose retained cards reference tw_monthly_revenue, tw_quarterly_statements, or tw_macro_*) can hit availability_lag_days=0 and increase this rule's reopen set from 8 up to 21. If this task deploys in the same release as #8150/#8167, those 13 rows receive governed lags on their #8150/#8167 recompile and never fail lag validation, keeping this rule's reopen count at 8."
-    },
-    "capture_command": "timeout 50 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/google_compute_engine chloe_ong_dev_cctech_support_com@35.194.154.62 sudo docker exec -i pantheon-strategy-distillation-worker-1 python - < /tmp/hosted_ro_lag_query.py"
+    }
   },
   "runtime_budget": {
     "new_writer_table_file_job_or_cadence": false,
