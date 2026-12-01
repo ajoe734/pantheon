@@ -2,7 +2,7 @@
   "task_id": "TW-CHIP-READBACK-PUBLISHED-SESSION-FRESHNESS-20261201",
   "owner": "Codex2",
   "reviewer": "Claude2",
-  "review_status": "blocked before review admission: missing fixture artifact contract entry",
+  "review_status": "ready for renewed exact-head handoff to assigned reviewer Claude2; independent review pending",
   "source_base": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
   "anchors": [
     "11b1ec039",
@@ -118,6 +118,11 @@
       "command": "timeout 480 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q --tb=short",
       "result": "206 passed in 385.95s",
       "exit_status": 0
+    },
+    {
+      "command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_controller_worker_dlq_backlog.py scripts/test_dev_tw_market_refresh.py -q -k 'chip_readback_published_session_freshness or controller_worker_dlq_backlog or chip_session_scheduler_proof_and_run_summary' --tb=short",
+      "result": "62 passed, 153 deselected, 1 warning in 9.04s; bounded resumption batch collected to terminal exit 0; overlaps the prior 610 distinct cases",
+      "exit_status": 0
     }
   ],
   "hosted_acceptance": {
@@ -159,6 +164,14 @@
     "required_actor": "Human/Ops",
     "required_correction": "Add services/source_ingestion/tests/test_controller_worker_dlq_backlog.py to this task artifacts using the existing governed artifact-contract command while the task is blocked, then resume the same task for exact-head handoff. It is the existing margin DLQ fixture that needed a stored chip session under the new validation; no new task or implementation is needed.",
     "authority": "scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; active in_progress/review/review_approved rows cannot be revised. Worker does not impersonate Human/Ops, edit canonical JSON, remove the necessary fixture fix, or weaken the new record-session check.",
-    "disposition": "Owner records a canonical blocker waiting_for Human/Ops after publishing this evidence. Current PR remains open, review/merge and hosted proof pending."
+    "disposition": "Historical rejection, resolved by Human/Ops artifact-contract add at 2026-12-01T01:01:44Z and reopen at 01:01:51Z. Governed show confirms the focused DLQ fixture is now declared; owner resumes the same PR without changing product scope."
+  },
+  "resumption": {
+    "dispatch": "owned_in_progress_dispatch",
+    "canonical_verification": "AI_NAME=Codex2 \"$PANTHEON_COMMAND_ROOT/scripts/ai-status.sh\" show TW-CHIP-READBACK-PUBLISHED-SESSION-FRESHNESS-20261201",
+    "verified_status": "in_progress, owner Codex2, reviewer Claude2, no declared dependencies; services/source_ingestion/tests/test_controller_worker_dlq_backlog.py included in artifacts",
+    "product_changes": "None in this resumption; preserve the existing source implementation and focused fixture repair.",
+    "base_check": "git fetch origin dev; origin/dev remains 34a397c92dba06c3c7ec0a64e9e8d0640c594621 and is an ancestor of the owner head. Shared base clock-fixture PR #8140 is still OPEN as checked before handoff; no unmerged fix copied. If dev advances, refresh through the normal owner/reviewer lifecycle.",
+    "hosted_disposition": "Post-deploy weekday and Monday natural-run proof remains pending; no workflow dispatch, deployment or hosted mutation performed."
   }
 }
