@@ -20,10 +20,19 @@ BRANCH_CI = ROOT / ".github" / "workflows" / "branch-ci.yml"
 STAGE0_CI = ROOT / ".github" / "workflows" / "stage-0-ci.yml"
 REQUIRED_UNGUARDED = {"trailers", "generated-files"}
 TEST_JOBS_AFTER_GATES = {
-    "smoke", "service-suites-postgres", "service-suites-heavy", "service-suites-runtime",
+    "service-suites-postgres", "service-suites-heavy", "service-suites-runtime",
     "service-suites-misc", "test-sweep", "research-suite",
 }
 TEST_JOBS_WITHOUT_GATES = {"packaging", "test-inventory-guard"}
+# Smoke always starts (the reader guard must run on every pull request); on a
+# docs-only answer only these of its steps run.
+SMOKE_DOCS_ONLY_STEPS = ["actions/checkout@v6", "actions/setup-python@v6", "Classify docs-only change",
+                         "Install test dependencies", "Build-input reader inventory guard"]
+# Gated on steps.boundary outputs, which are empty when that step is skipped.
+SMOKE_BOUNDARY_STEPS = {"Run tooling smoke gate", "Run tooling integration-authority gate",
+                        "Run delivery diagnostics and exit-status regressions"}
+SMOKE_FALLBACK_STEP = "Run product or mixed smoke gate"
+DOCS_ONLY_STEP_IF = "steps.docs_only.outputs.docs_only != 'true'"
 
 
 def git(root: Path, *args: str) -> str:
@@ -211,7 +220,7 @@ def branch_jobs() -> dict:
 
 def test_every_branch_ci_job_is_classified(branch_jobs):
     assert set(branch_jobs) == (REQUIRED_UNGUARDED | TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES
-                                | {"docs-only", "service-suites"})
+                                | {"docs-only", "service-suites", "smoke"})
 
 
 def test_required_trailer_and_mirror_checks_always_run(branch_jobs):
@@ -243,6 +252,68 @@ def test_test_jobs_skip_only_on_a_docs_only_answer(branch_jobs, job):
     for gate in gates:  # unchanged: a failed gate still skips the tests
         assert evaluate(spec["if"], dict(passed, **{gate: "failure", "docs-only": "success"}),
                         "false") is False
+
+
+def step_name(step: dict) -> str:
+    return step.get("name") or step["uses"]
+
+
+def step_runs(expr: str | None, docs_only: str, boundary: dict[str, str]) -> bool:
+    """Evaluate a Smoke step condition: ==, !=, &&, || and parentheses over step outputs."""
+    if expr is None:
+        return True
+    body = expr.replace("steps.docs_only.outputs.docs_only", repr(docs_only))
+    body = re.sub(r"steps\.boundary\.outputs\.(\w+)", lambda m: repr(boundary.get(m.group(1), "")), body)
+    assert "steps." not in body and "${{" not in body and not re.search(r"[a-z]+\(", body), body
+    return bool(eval(body.replace("&&", " and ").replace("||", " or ")))  # noqa: S307
+
+
+def test_smoke_starts_on_every_pull_request_so_the_reader_guard_runs(branch_jobs):
+    from scripts.test_auto_deploy_dev_pair import _reader_guard_placement_errors
+
+    smoke = branch_jobs["smoke"]
+    assert "if" not in smoke and smoke["needs"] == ["trailers", "generated-files"]
+    assert _reader_guard_placement_errors(load_workflow(BRANCH_CI)) == []
+
+
+def test_smoke_runs_only_the_install_and_reader_guard_on_a_docs_only_answer(branch_jobs):
+    steps = branch_jobs["smoke"]["steps"]
+    names = [step_name(s) for s in steps]
+    classify = steps[names.index("Classify docs-only change")]
+    assert classify.get("id") == "docs_only" and classify.get("continue-on-error") is True
+    assert "scripts/ci_docs_only_change.py" in classify["run"]
+    assert '--github-output "$GITHUB_OUTPUT"' in classify["run"]
+    boundary_index = next(i for i, s in enumerate(steps) if s.get("id") == "boundary")
+    for i, step in enumerate(steps):
+        name = names[i]
+        if name in SMOKE_DOCS_ONLY_STEPS:
+            assert "if" not in step, name
+            continue
+        cond = step.get("if") or ""
+        assert i > names.index("Classify docs-only change"), name
+        if name in SMOKE_BOUNDARY_STEPS:
+            assert i > boundary_index and cond.startswith("steps.boundary.outputs."), name
+            assert "||" not in cond and "!=" not in cond, name
+        elif name == SMOKE_FALLBACK_STEP:
+            assert cond.startswith(DOCS_ONLY_STEP_IF + " && (") and cond.endswith(")"), cond
+        else:
+            assert cond == DOCS_ONLY_STEP_IF, name
+    # docs-only: the boundary step is skipped, so its outputs are empty
+    ran = [names[i] for i, s in enumerate(steps) if step_runs(s.get("if"), "true", {})]
+    assert ran == SMOKE_DOCS_ONLY_STEPS
+    # any other answer (push, failed or empty classifier, false) runs every step as before
+    for answer in ("", "false"):
+        for boundary in ({"product_touched": "true"}, {"development_tooling_touched": "true"},
+                         {"delivery_touched": "true", "development_tooling_touched": "true"},
+                         {"product_touched": "false", "development_tooling_touched": "false"}):
+            ran = {names[i] for i, s in enumerate(steps) if step_runs(s.get("if"), answer, boundary)}
+            assert set(names) - SMOKE_BOUNDARY_STEPS - {SMOKE_FALLBACK_STEP} <= ran
+            fallback = (boundary.get("product_touched") == "true"
+                        or (boundary.get("development_tooling_touched") != "true"
+                            and boundary.get("product_touched") != "true"))
+            assert (SMOKE_FALLBACK_STEP in ran) is fallback
+            assert ("Run delivery diagnostics and exit-status regressions" in ran) is (
+                boundary.get("delivery_touched") == "true")
 
 
 def run_aggregator(branch_jobs, leg_results: str, docs_only: str) -> int:
