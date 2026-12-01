@@ -1,0 +1,49 @@
+{
+  "task": "OPS-AGY-RETIRED-MODEL-DEFAULT-20261201",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "source_base": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+  "register_row": "docs/operations/problem-register.md RC4 WP4.3 row SUP-CLAUDE-QUOTA-RESET-ENVELOPE-20261130 (instance 2026-12-01)",
+  "prior_configuration_repair": {
+    "task": "AG-FALLBACK-MODEL-CATALOG-20261026",
+    "commit": "d5e981ba8096a60c3fa5406620297758f75489db",
+    "scope": ".orchestrator/config.json antigravity/antigravity2 model selection + provisioning expectation"
+  },
+  "incident": {
+    "source_task": "SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201",
+    "natural_claude2_quota": {
+      "worker_run_id": "claude2-20261201T074401Z-2eb8f574",
+      "provider_event_kind": "five_hour",
+      "reset_at": "2026-12-01T09:00:00Z"
+    },
+    "failed_agy_fallback": {
+      "run_id": "antigravity-20261201T074755Z-19691d4f",
+      "queue_event_id": "evt-20261201T074706Z-6e7a7dca",
+      "finished_at": "2026-12-01T07:48:06Z",
+      "reason": "configured gemini-4-argon-high model is absent from current AGY CLI catalog"
+    },
+    "sanitized_receipt": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/quota-native-and-agy-catalog-20261201.cv16p265/summary.json"
+  },
+  "change": "removed the retired gemini-4-argon-high pin from providers.antigravity{,2}.antigravity.model and providers.antigravity{,2}.model_rotation.primary; an empty primary is the existing model_rotation contract for 'no --model override, use the CLI default'",
+  "unchanged": [
+    "model_rotation.enabled=true, fallback=claude-sonnet-5-5-medium, cooldown_seconds=900",
+    "accounts, roles, slot limits, reviewer eligibility, quota policy, auth_probe, retry",
+    "no new job, writer, setting, retry mechanism or service"
+  ],
+  "native_catalog_verification_2026-12-01": {
+    "command": ".orchestrator/bin/agy models (profile antigravity); provider-home profile antigravity2 per summary.json",
+    "retired_pin_present": false,
+    "fallback_present": "claude-sonnet-5-5-medium",
+    "high_choices_present": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"]
+  },
+  "native_default_probe_2026-12-01": {
+    "command": "agy --output-format stream-json --print-timeout 120s --prompt 'Reply with just OK.' (no --model), as the adapter spawns it per profile",
+    "antigravity": {"cli_log": "Print mode: starting (model=\"\") -> Propagating selected model override to backend: label=\"Gemini 4 Neon (High)\"", "result_status": "SUCCESS", "exit": 0},
+    "antigravity2": {"home": "~/.gemini-agy2", "cli_log": "Print mode: starting (model=\"\") -> Propagating selected model override to backend: label=\"Gemini 4 Neon (High)\"", "result_status": "SUCCESS", "exit": 0}
+  },
+  "validation": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_provision_live_supervisor_config.py .orchestrator/test_model_rotation.py .orchestrator/test_provider_permissions.py .orchestrator/test_adapter_delivery_policy.py",
+    "result": "256 passed, 26 subtests passed"
+  },
+  "activation": "pending ordinary supervisor promotion after merge; acceptance = an existing eligible task's genuine AGY worker receipt getting past provider startup. #8154 source and hosted acceptance stay with its own owner."
+}
