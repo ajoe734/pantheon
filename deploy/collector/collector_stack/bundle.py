@@ -105,12 +105,17 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             os.unlink(tmp_name)
 
 
+from .state import CollectorStateStore
+
+
 class BundleWriter:
     """Writes collector bundles and maintains bundles/index.json and status.json."""
 
     def __init__(self, root_dir: Path | str, *, collector_version: str = "1.0.0",
-                 policies: Mapping[str, SourceFetchPolicy] | None = None) -> None:
+                 policies: Mapping[str, SourceFetchPolicy] | None = None,
+                 state_store: CollectorStateStore | None = None) -> None:
         self.root_dir = Path(root_dir)
+        self.state_store = state_store or CollectorStateStore(self.root_dir / "state" / "collector-state.json")
         self.bundles_dir = self.root_dir / "bundles"
         self.collector_version = collector_version
         self.policies = dict(policies if policies is not None else load_collector_config(env={}).sources)
@@ -275,7 +280,24 @@ class BundleWriter:
         existing.sort(key=lambda e: (str(e.get("finished_at") or ""), str(e.get("run_id") or "")))
         _atomic_write_json(index_path, {"bundles": existing})
 
-    def update_host_status(
+    def publish_close_capture(self, *, now: str) -> None:
+        with self.state_store.transaction():
+            self._publish_close_capture(now=now)
+
+    def _publish_close_capture(self, *, now: str) -> None:
+        path = self.root_dir / "status.json"
+        payload = json.loads(path.read_text()) if path.is_file() else {
+            "collector_version": self.collector_version, "sources": {},
+        }
+        payload.update(updated_at=now, close_capture=self.state_store.close_capture_status())
+        _atomic_write_json(path, payload)
+        _atomic_write_json(self.bundles_dir / "status.json", payload)
+
+    def update_host_status(self, **kwargs: Any) -> dict[str, Any]:
+        with self.state_store.transaction():
+            return self._update_host_status(**kwargs)
+
+    def _update_host_status(
         self,
         *,
         source_id: str,
@@ -323,6 +345,7 @@ class BundleWriter:
             "updated_at": last_run_at,
             "collector_version": self.collector_version,
             "sources": sources_map,
+            "close_capture": self.state_store.close_capture_status(),
         }
         _atomic_write_json(status_path, payload)
         _atomic_write_json(self.bundles_dir / "status.json", payload)

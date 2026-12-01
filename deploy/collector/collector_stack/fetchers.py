@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import html
+import fcntl
+import hashlib
+from contextlib import contextmanager
 import logging
 import re
 import time
@@ -257,6 +260,42 @@ class LiveScraplingTransport(FetchTransport):
             )
 
 
+@contextmanager
+def host_request_gate(directory: Path, url: str, interval: float):
+    """Serialize one host across containers sharing /data, including failed requests.
+
+    Keep the inode (never rename/unlink a live flock) and two fixed-width timestamps.
+    Cooldown is measured after completion, preserving arXiv's single-connection rule.
+    """
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (hashlib.sha256(host.encode("ascii")).hexdigest() + ".gate")
+    with path.open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            lock.seek(0)
+            saved = lock.read().split()
+            if saved:
+                finished, previous_interval = map(float, saved)
+                delay = finished + max(interval, previous_interval) - time.time()
+                if delay > 0:
+                    time.sleep(delay)
+            def record():
+                lock.seek(0)
+                lock.truncate()
+                lock.write(f"{time.time():024.6f} {interval:024.6f}\n")
+                lock.flush()
+            # Reserve before sending too: a killed process still leaves a cooldown.
+            record()
+            logger.info("collector gate host=%s interval=%s", host, interval)
+            try:
+                yield
+            finally:
+                record()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 class PolicyEnforcedFetcher:
     """Enforces per-source fetch policy, user-agent rules, rate limits, and 429/403/login detection."""
 
@@ -268,6 +307,7 @@ class PolicyEnforcedFetcher:
         contact_user_agent: str = "PantheonCollector/1.0 (+mailto:collector-ops@example.invalid)",
         sleep_fn: Callable[[float], None] | None = None,
         allow_browser: bool = False,
+        request_gate_dir: Path | None = None,
     ) -> None:
         if policy.logged_in:
             raise CollectorConfigError(f"source {policy.source_id} cannot run with logged_in=True")
@@ -293,6 +333,7 @@ class PolicyEnforcedFetcher:
                     f"source {policy.source_id} requires min_interval_seconds >= 5.0"
                 )
         self.policy = policy
+        self.request_gate_dir = request_gate_dir
         self.transport = transport
         self.contact_user_agent = contact_user_agent
         self.sleep_fn = sleep_fn if sleep_fn is not None else (lambda s: time.sleep(s))
@@ -319,7 +360,7 @@ class PolicyEnforcedFetcher:
             raise CollectorConfigError(
                 f"source {self.policy.source_id} exceeded max_connections={self.max_connections}"
             )
-        if self.request_count > 0 and self.policy.min_interval_seconds > 0:
+        if self.request_gate_dir is None and self.request_count > 0 and self.policy.min_interval_seconds > 0:
             self.sleep_calls.append(self.policy.min_interval_seconds)
             self.sleep_fn(self.policy.min_interval_seconds)
 
@@ -346,13 +387,17 @@ class PolicyEnforcedFetcher:
         entry: dict[str, Any] = {"url": url, "status": None, "bytes": 0}
         self.request_log.append(entry)
         try:
-            response = self.transport.request(
-                url,
-                method=method,
-                headers=req_headers,
-                body=body,
-                fetcher_kind=self.policy.fetcher,
-            )
+            from contextlib import nullcontext
+            gate = (host_request_gate(self.request_gate_dir, url, self.policy.min_interval_seconds)
+                    if self.request_gate_dir is not None else nullcontext())
+            with gate:
+                response = self.transport.request(
+                    url,
+                    method=method,
+                    headers=req_headers,
+                    body=body,
+                    fetcher_kind=self.policy.fetcher,
+                )
         except Exception as exc:
             entry["error"] = repr(exc)
             logger.error("collector request failed source=%s url=%s error=%r", self.policy.source_id, url, exc)

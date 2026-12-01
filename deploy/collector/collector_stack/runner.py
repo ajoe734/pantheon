@@ -145,7 +145,7 @@ class CollectorRunner:
             auto_pause_threshold=config.auto_pause_consecutive_blocks,
         )
         self.bundle_writer = BundleWriter(
-            self.root_dir, collector_version=config.collector_version
+            self.root_dir, collector_version=config.collector_version, state_store=self.state_store
         )
         self.hasher = hasher
         self.transport = transport or LiveScraplingTransport()
@@ -239,6 +239,7 @@ class CollectorRunner:
         fetcher = PolicyEnforcedFetcher(
             self.listing_fetch_policy(), transport=self.transport,
             contact_user_agent=self.config.contact_user_agent, sleep_fn=sleep_fn,
+            request_gate_dir=self.state_store.state_file.parent / "request-gates",
         )
 
         def fetch_page(url: str) -> str:
@@ -270,6 +271,12 @@ class CollectorRunner:
         return {"ok": True, "path": sl.BUNDLE_STATE_PATH, "bytes": len(data)}
 
     def build_collector(self, policy: SourceFetchPolicy) -> Any:
+        collector = self._build_collector(policy)
+        for fetcher in _fetchers(collector):
+            fetcher.request_gate_dir = self.state_store.state_file.parent / "request-gates"
+        return collector
+
+    def _build_collector(self, policy: SourceFetchPolicy) -> Any:
         sid = policy.source_id
         ua = self.config.contact_user_agent
         if sid == "collector-tw-threads":
@@ -338,7 +345,6 @@ class CollectorRunner:
         if sid == "collector-paper-arxiv":
             return ArxivPaperPoller(
                 policy, transport=self.transport, contact_user_agent=ua,
-                request_lock_path=self.root_dir / "state" / "arxiv-api.lock",
             )
         if sid == "collector-paper-openalex":
             return OpenAlexPaperPoller(
@@ -374,7 +380,6 @@ class CollectorRunner:
                 config=self.config,
                 transport=self.transport,
                 contact_user_agent=ua,
-                request_lock_path=self.root_dir / "state" / "arxiv-api.lock",
             )
         raise CollectorConfigError(f"no spider or poller registered for source_id: {sid!r}")
 
@@ -667,7 +672,9 @@ CLOSE_CAPTURE_SOURCES = (
 )
 TAIPEI = timezone(timedelta(hours=8))
 WINDOW_START = dtime(14, 40)
-WINDOW_END = dtime(17, 0)
+WINDOW_END = dtime(23, 0)
+LATE_RETRY_START = dtime(17, 0)
+CLOSE_LEDGER_LIMIT = 400
 
 
 @dataclass
@@ -712,6 +719,7 @@ def _load(path: Path) -> dict[str, Any]:
 def _mark(path: Path, trade_date: str, run_id: str) -> None:
     done = _load(path)
     done[trade_date] = {"run_id": run_id}
+    done = {day: done[day] for day in sorted(done)[-CLOSE_LEDGER_LIMIT:]}
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -739,9 +747,33 @@ def capture_same_day_close(
     listing_exc_types = _listing_unavailable_types()
     for source_id in sources:
         ledger = _ledger_path(runner.root_dir, source_id)
+        previous = runner.state_store.close_capture_state(source_id, trade_date)
+        def publish(state: str, reason: str | None, *, attempted: bool = False) -> None:
+            snapshot = dict(previous)
+            snapshot.update(trade_date=trade_date, state=state, last_reason=reason)
+            snapshot.setdefault("attempt_count", 0)
+            snapshot.setdefault("first_failure_at", None)
+            if attempted:
+                snapshot["attempt_count"] += 1
+                snapshot["last_attempt_at"] = utc_iso(now)
+                if state != "captured" and not snapshot["first_failure_at"]:
+                    snapshot["first_failure_at"] = utc_iso(now)
+            runner.state_store.record_close_capture(source_id, snapshot)
+            # Reuse existing status publication, retaining ordinary source outcome fields.
+            runner.bundle_writer.publish_close_capture(now=utc_iso(now))
+
         if trade_date in _load(ledger):
             result.sources[source_id] = "already_captured"
+            publish("captured", None)
             continue
+        late = local.time().replace(tzinfo=None) > LATE_RETRY_START
+        if late and previous.get("last_attempt_at"):
+            elapsed = (now - datetime.fromisoformat(previous["last_attempt_at"].replace("Z", "+00:00"))).total_seconds()
+            if elapsed < 20 * 60:
+                result.sources[source_id] = "retry:late_cooldown"
+                if local.time().replace(tzinfo=None) == WINDOW_END:
+                    publish("gave_up", previous.get("last_reason"))
+                continue
         run_id = f"close-{trade_date}-{local.strftime('%H%M')}"
         try:
             policy = runner.config.get_source(source_id)
@@ -756,6 +788,7 @@ def capture_same_day_close(
             )
         except SourceDisabledError:
             result.sources[source_id] = "disabled"
+            publish("disabled", "source_disabled")
             continue
         except (
             SourcePausedError,
@@ -765,11 +798,16 @@ def capture_same_day_close(
             *listing_exc_types,
         ) as exc:
             result.sources[source_id] = f"failed:{type(exc).__name__}"
+            publish("gave_up" if local.time().replace(tzinfo=None) == WINDOW_END else "retrying",
+                    result.sources[source_id], attempted=True)
             continue
         if outcome.status == "complete":
             _mark(ledger, trade_date, run_id)
             result.sources[source_id] = "captured"
+            publish("captured", None, attempted=True)
         else:
-            # Page not published yet / fetch failed: the next timer tick retries until 17:00.
+            # Page not published yet / fetch failed: retry through the final 23:00 tick.
             result.sources[source_id] = f"retry:{outcome.bundle.manifest.get('reason') or outcome.status}"
+            publish("gave_up" if local.time().replace(tzinfo=None) == WINDOW_END else "retrying",
+                    result.sources[source_id], attempted=True)
     return result
