@@ -524,20 +524,31 @@ def governed_official_open_source(*, root=None, env=None):
 
 
 def _official_open_summary(books):
-    """Member-level view of the books' official open records (empty when none was ever completed)."""
-    completed, no_official, mismatch, latest = 0, [], [], []
+    """Member-level view of the books' official open records (empty when none was ever completed).
+
+    ``unresolved`` lists every observation of every underlying -- the first one included, which no fill
+    covers -- whose open is still null without a named no-official-open reason; ``observations`` gives each
+    underlying's observation count and first session, so a reader can tell the coverage is complete."""
+    completed, no_official, mismatch, latest, unresolved, coverage = 0, [], [], [], [], []
     for book in books:
         record = book.get("official_open") or {}
+        named = record.get("no_official_open") or {}
         completed += len(record.get("completed") or {})
-        no_official += [{"symbol": book["symbol"], "event_time": t, **v}
-                        for t, v in sorted((record.get("no_official_open") or {}).items())]
+        no_official += [{"symbol": book["symbol"], "event_time": t, **v} for t, v in sorted(named.items())]
         mismatch += [{"symbol": book["symbol"], "event_time": t, **v}
                      for t, v in sorted((record.get("open_mismatch") or {}).items())]
         latest.append(record.get("latest_official_bar"))
+        rows = book.get("observations") or []
+        unresolved += [{"symbol": book["symbol"], "event_time": r["event_time"],
+                        "session": mark_session(r["event_time"])}
+                       for r in rows if usable_open(r.get("open")) is None and r["event_time"] not in named]
+        coverage.append({"symbol": book["symbol"], "count": len(rows),
+                         "first_session": mark_session(rows[0]["event_time"]) if rows else None})
     if not (completed or no_official or mismatch or any(latest)):
         return {}
     return {"official_open": {"completed": completed, "no_official_open": no_official,
-                              "latest_official_bar": min(latest) if all(latest) else None},
+                              "latest_official_bar": min(latest) if all(latest) else None,
+                              "unresolved": unresolved, "observations": coverage},
             "open_mismatch": mismatch}
 
 

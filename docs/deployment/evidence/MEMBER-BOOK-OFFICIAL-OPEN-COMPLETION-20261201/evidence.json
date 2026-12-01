@@ -103,9 +103,12 @@
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_never_proves_equality_from_an_incomplete_settlement_read",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_skips_before_the_first_official_bar_after_deploy",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_without_credentials_exits_77",
-        "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release"
+        "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_an_older_unresolved_first_observation_of_the_real_snapshot",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_passes_a_completed_or_named_first_observation_of_the_real_snapshot"
       ],
-      "real_bff_serialization": "test_official_open_probe_reads_the_settlement_price_from_the_real_bff_journey_detail serves the recorded hosted journey tj_e6eb7d82 (persona-6507750312870d03a241, 45 x 2317.TWSE at the 2026-11-27 official open 217.5) through the real create_trade_journeys_router list and detail routes over TradeJourneyProjectionStore._projection_from_journey. The probe passes at member price 217.5, fails with settlement=217.5 at 217.0, and the test asserts that the timeline serialization carries no price."
+      "real_bff_serialization": "test_official_open_probe_reads_the_settlement_price_from_the_real_bff_journey_detail serves the recorded hosted journey tj_e6eb7d82 (persona-6507750312870d03a241, 45 x 2317.TWSE at the 2026-11-27 official open 217.5) through the real create_trade_journeys_router list and detail routes over TradeJourneyProjectionStore._projection_from_journey. The probe passes at member price 217.5, fails with settlement=217.5 at 217.0, and the test asserts that the timeline serialization carries no price.",
+      "observation_coverage": "fills omit each underlying's first observation (next_open_fills starts at index 1), so the snapshot's official_open now carries unresolved (every observation, the first included, whose open is still null without a named no-official-open reason, with its session) and observations (per underlying count and first_session). The probe fails every unresolved entry older than the book's latest_official_bar as open_not_completed:...:reason=unresolved_null_open, and a book without both fields as official_open_coverage_missing."
     },
     "9_hosted_acceptance": {
       "status": "pending",
@@ -187,5 +190,10 @@
       }
     ],
     "runtime_budget": "Unchanged: no new rows, files or source reads; the pending set is pass-local and bounded by the rows compared in that pass."
+  },
+  "review_response_4": {
+    "finding": "P2 AC8 false pass at 38feacbace46ecd3f46ccd978bc8fa7c17608483: the probe judged only fills, which omit observation index 0, and the snapshot exposed no unresolved-observation coverage.",
+    "fix": "_official_open_summary adds official_open.unresolved and official_open.observations; check_book fails unresolved null opens older than latest_official_bar and books without the coverage fields.",
+    "regression": "The reviewer's repro through the real MemberVirtualBooks.snapshot (build 2026-11-26; 2330.TW 2026-11-27 open null without reason, 2026-11-30 open 2225; latest 2026-12-02) now fails with open_not_completed:...:2330.TW:2026-11-27:reason=unresolved_null_open; the same book with the 11-27 open completed (2190.0) or named not_traded passes."
   }
 }

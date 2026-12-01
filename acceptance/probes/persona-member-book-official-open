@@ -17,6 +17,10 @@ other book is judged:
 
 * every fill whose session (fill_time, Asia/Taipei) is older than the book's latest_official_bar is
   filled, or is unfilled with a named no_official_open_reason (not traded or suspended).
+* every observation of every underlying (the first one included, which no fill covers) older than the
+  book's latest_official_bar has a non-null open or a named no-official-open reason: the snapshot's
+  official_open.unresolved lists each one still null without a reason, and official_open.observations
+  states each underlying's coverage; a book without both is a failure (official_open_coverage_missing).
 * every filled fill on a session the paper settlement of the same persona filled for the same symbol has
   the settlement price. Settlement prices come from the authoritative journey detail DTO: each journey of
   GET /bff/management/trade-journeys (persona_id, environment=paper, include_probe=true, from=<a week
@@ -107,12 +111,13 @@ def check_book(ref, book, settlements):
     """(failures, mismatches) of one member book that has read an official bar after the build.
 
     ``settlements`` is {"prices": {(code, session): price}, "unverified": {code: reason} | {"*": reason}}."""
-    failures = []
+    failures, reported = [], set()
     prices = settlements.get("prices") or {}
     unverified = settlements.get("unverified") or {}
     for code, day, fill in judged_fills(book):
         if fill.get("filled") is not True:
             if not fill.get("no_official_open_reason"):
+                reported.add((str(fill.get("symbol")), day))
                 failures.append(f"open_not_completed:{ref}:{fill.get('symbol')}:{day}:reason={fill.get('reason')}")
             continue
         price = _number(fill.get("price"))
@@ -124,6 +129,22 @@ def check_book(ref, book, settlements):
         if settled is not None and (price is None or abs(price - settled) > 1e-6):
             failures.append(f"fill_price_not_settlement:{ref}:{fill.get('symbol')}:{day}:"
                             f"member={price}:settlement={settled}")
+    # Fills omit each underlying's first observation, so every observation is judged from the snapshot's
+    # per-observation coverage: a null open older than the latest official bar without a named reason fails.
+    summary = book.get("official_open") or {}
+    unresolved, coverage = summary.get("unresolved"), summary.get("observations")
+    if not isinstance(unresolved, list) or not isinstance(coverage, list):
+        failures.append(f"official_open_coverage_missing:{ref}")
+    else:
+        latest = _latest(book)
+        for row in unresolved:
+            symbol = str((row or {}).get("symbol")) if isinstance(row, dict) else "None"
+            day = (row.get("session") or _session(row.get("event_time"))) if isinstance(row, dict) else None
+            if day is None:
+                failures.append(f"open_not_completed:{ref}:{symbol}:unknown_session:reason=unresolved_null_open")
+            elif day < latest and (symbol, day) not in reported:
+                reported.add((symbol, day))
+                failures.append(f"open_not_completed:{ref}:{symbol}:{day}:reason=unresolved_null_open")
     mismatches = [f"{ref}:{m.get('symbol')}:{m.get('event_time')}:recorded={m.get('recorded_open')}:"
                   f"official={m.get('official_open')}" for m in book.get("open_mismatch") or [] if isinstance(m, dict)]
     return failures, mismatches

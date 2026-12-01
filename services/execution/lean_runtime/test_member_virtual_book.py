@@ -904,6 +904,8 @@ def test_relay_or_collector_open_is_never_accepted_as_the_completion(tmp_path):
     [book] = books.books.values()
     assert [r["open"] for r in book["observations"]] == [None, None]
     assert set(book.get("official_open") or {}) <= {"latest_official_bar"}  # nothing completed or named
+    # Both observations, the first one included (which no fill covers), are reported unresolved.
+    assert [u["session"] for u in books.snapshot()[0]["official_open"]["unresolved"]] == ["2026-11-27", "2026-11-30"]
     assert books.snapshot()[0]["fill_gaps"][0]["reason"] == "no_open_price"
 
 
@@ -992,6 +994,8 @@ def test_missing_official_bar_stays_null_and_completes_on_a_later_pass_then_a_pa
     assert books.complete_official_opens() == 1
     [book] = _stored(path)["books"].values()
     assert [r["open"] for r in book["observations"]] == [2190.0, None]  # 11-30 not stored yet: retried
+    assert books.snapshot()[0]["official_open"]["unresolved"] == [
+        {"symbol": "2330.TW", "event_time": "2026-11-30T05:30:00Z", "session": "2026-11-30"}]
     calls = len(source.calls)
     assert books.complete_official_opens() == 0
     assert source.calls[calls:] == [("2330.TW", ["2026-11-30"])]  # only the incomplete row, once per pass
@@ -1022,6 +1026,9 @@ def test_suspended_session_stays_no_open_price_with_its_named_reason(tmp_path):
     assert summary["official_open"]["no_official_open"] == [{
         "symbol": "2330.TW", "event_time": "2026-11-30T05:30:00Z", "reason": "not_traded",
         "source_ref": _official_ref("2026-11-30")}]
+    assert summary["official_open"]["unresolved"] == []  # completed or named: nothing left unresolved
+    assert summary["official_open"]["observations"] == [
+        {"symbol": "2330.TW", "count": 2, "first_session": "2026-11-27"}]
     calls, data = len(source.calls), path.read_bytes()
     assert books.complete_official_opens() == 0  # a named no-official-open session is not read again
     assert len(source.calls) == calls and path.read_bytes() == data

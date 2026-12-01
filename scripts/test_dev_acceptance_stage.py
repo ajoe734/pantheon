@@ -614,8 +614,15 @@ _OO_REF = "artifact-persona-paper-6507750312870d03a241-v1"
 _OO_BUILD = "2026-11-26T13:00:00Z"  # 2026-11-26 21:00 Asia/Taipei
 
 
-def _oo_book(latest, fills, mismatch=()):
-    return {"official_open": {"completed": 2, "no_official_open": [], "latest_official_bar": latest},
+def _oo_book(latest, fills, mismatch=(), unresolved=None):
+    """A served member book; ``unresolved`` defaults to the null-open fills without a named reason."""
+    if unresolved is None:
+        unresolved = [{"symbol": f["symbol"], "event_time": f["fill_time"], "session": f["fill_time"][:10]}
+                      for f in fills if not f["filled"] and not f.get("no_official_open_reason")]
+    return {"official_open": {"completed": 2, "no_official_open": [], "latest_official_bar": latest,
+                              "unresolved": unresolved,
+                              "observations": [{"symbol": "2317.TW", "count": len(fills) + 1,
+                                                "first_session": "2026-11-26"}]},
             "open_mismatch": list(mismatch), "fills": fills}
 
 
@@ -699,7 +706,7 @@ def test_official_open_probe_requires_a_completed_open_or_a_named_reason():
     # unfilled with no named reason, so it fails.
     assert report["passed"] is False and report["failed"][_OO_PID] == [
         f"open_not_completed:{_OO_REF}:2317.TW:2026-12-01:reason=no_open_price"]
-    book["fills"][0] = _oo_fill("2026-12-01", None, False, reason="not_traded")
+    book = _oo_book("2026-12-02", [_oo_fill("2026-12-01", None, False, reason="not_traded"), book["fills"][1]])
     report = probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})})[0])
     assert report["passed"] is True and report["books_checked"] == 1
 
@@ -814,6 +821,62 @@ def test_official_open_probe_skips_before_the_first_official_bar_after_deploy():
         report = probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})})[0])
         assert report["skipped"] is True and report["passed"] is False
         assert report["reason"] == probe_module.NO_BOOK
+
+
+def _oo_real_book(tmp_path, first_open, *, named=None):
+    """The real MemberVirtualBooks snapshot, served as the BFF memberVirtualBooks book (review P2 repro).
+
+    2330.TW is observed on 2026-11-27 (the book's first observation, which no fill covers) and 2026-11-30;
+    the official store has the 2026-11-30 open (2225.0), ``first_open`` for 2026-11-27 (None: not stored
+    or, with ``named``, a session without an official open) and its latest bar is 2026-12-02."""
+    from services.execution.lean_runtime.member_virtual_book import MemberVirtualBooks
+    from services.execution.lean_runtime.test_member_virtual_book import _mark, _official_ref, _OfficialOpens
+
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(tmp_path / "persona.json", official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-27", 2200.0)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0)
+    source.official("2330.TW", "2026-11-30", 2225.0)
+    if first_open is not None:
+        source.official("2330.TW", "2026-11-27", first_open)
+    elif named:
+        source.bars[("2330.TW", "2026-11-27")] = {"no_official_open": named,
+                                                  "source_ref": _official_ref("2026-11-27")}
+    source.bars[("0050.TW", "2026-12-02")] = {"open": 96.0, "source_ref": _official_ref("2026-12-02", "0050.TW")}
+    books.complete_official_opens()
+    [book] = books.snapshot()
+    assert book["official_open"]["latest_official_bar"] == "2026-12-02"
+    return book
+
+
+def test_official_open_probe_fails_an_older_unresolved_first_observation_of_the_real_snapshot(tmp_path):
+    """Review P2 (AC8): next_open_fills omits observation 0, so a null first open older than the latest
+    official bar used to pass with books_checked=1.  The snapshot's per-observation coverage now fails it."""
+    probe_module = _official_open_probe()
+    book = _oo_real_book(tmp_path, None)
+    assert [(f["fill_time"][:10], f["filled"], f["price"]) for f in book["fills"]] == [("2026-11-30", True, 2225.0)]
+    assert book["official_open"]["unresolved"] == [
+        {"symbol": "2330.TW", "event_time": "2026-11-27T05:30:00Z", "session": "2026-11-27"}]
+    assert book["official_open"]["observations"] == [
+        {"symbol": "2330.TW", "count": 2, "first_session": "2026-11-27"}]
+    report = probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})})[0])
+    assert report["passed"] is False and report["books_checked"] == 1
+    assert report["failed"] == {_OO_PID: [
+        f"open_not_completed:{_OO_REF}:2330.TW:2026-11-27:reason=unresolved_null_open"]}
+    # A served book without the per-observation coverage never passes either.
+    stripped = {**book, "official_open": {k: v for k, v in book["official_open"].items() if k != "unresolved"}}
+    report = probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: stripped})})[0])
+    assert report["passed"] is False
+    assert report["failed"] == {_OO_PID: [f"official_open_coverage_missing:{_OO_REF}"]}
+
+
+def test_official_open_probe_passes_a_completed_or_named_first_observation_of_the_real_snapshot(tmp_path):
+    probe_module = _official_open_probe()
+    for book in (_oo_real_book(tmp_path / "completed", 2190.0),
+                 _oo_real_book(tmp_path / "named", None, named="not_traded")):
+        assert book["official_open"]["unresolved"] == []
+        report = probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})})[0])
+        assert report["passed"] is True and report["failed"] == {} and report["books_checked"] == 1
 
 
 def test_official_open_probe_without_credentials_exits_77():
