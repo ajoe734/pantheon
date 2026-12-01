@@ -4749,3 +4749,364 @@ def test_runtime_state_snapshot_account_and_policy_facts_are_bounded_and_replay_
     served = store.get("rt-paper-001")
     assert served["pool_risk_snapshots"][0]["equity"] == 100000.0
     assert served["pool_risk_snapshots"][0]["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}
+
+
+class TestValuationFailureReasonWithoutQuote(unittest.TestCase):
+    """TELEMETRY-MARK-REASON-NO-QUOTE-20261201: keep failure reason without a quote."""
+
+    _FORBIDDEN_QUOTE_KEYS = (
+        "mark_price",
+        "mark_as_of",
+        "mark_source_ref",
+        "mark_observed_at",
+        "mark_lineage",
+        "mark_calendar_evidence",
+        "market_value",
+        "unrealized_pnl",
+        "mark_stale",
+        "last_known_mark_price",
+        "last_known_mark_as_of",
+        "last_known_mark_source_ref",
+        "last_known_mark_observed_at",
+        "last_known_mark_lineage",
+        "last_known_mark_calendar_evidence",
+    )
+
+    # Recorded 2026-12-01 hosted paper summaries (hosted_telemetry_summaries_20261201T0535Z.json)
+    # with _marks_by_symbol dropped to construct the no-quote state.
+    _RECORDED_HOSTED_CASES = (
+        {
+            "runtime_id": "rt-3252fa75",
+            "binding_id": "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
+            "symbol": "2317.TWSE",
+            "instrument_id": "eq:2317",
+            "quantity": 45.0,
+            "average_price": 217.5,
+            "costs": 13.947188,
+            "gross_realized_pnl": 0.0,
+            "realized_pnl": -13.947188,
+            "decision_id": "dec-rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4-0279d62d7b1d7abc9ec9dc15",
+            "failure_at": "2026-12-01T05:30:03Z",
+            "last_event_at": "2026-12-01T05:30:19Z",
+        },
+        {
+            "runtime_id": "rt-ad81501b",
+            "binding_id": "rb-eb74118dd3ca4b169496b1c239087512",
+            "symbol": "2330.TWSE",
+            "instrument_id": "eq:2330",
+            "quantity": 6.0,
+            "average_price": 2225.0,
+            "costs": 30.914625,
+            "gross_realized_pnl": -175.0,
+            "realized_pnl": -205.914625,
+            "decision_id": "dec-rb-eb74118dd3ca4b169496b1c239087512-81dde1272972327a5f9ad0ba",
+            "failure_at": "2026-12-01T05:30:01Z",
+            "last_event_at": "2026-12-01T05:30:17Z",
+        },
+        {
+            "runtime_id": "rt-3b65a843",
+            "binding_id": "rb-2b0df30559154a93902c209b0318d95c",
+            "symbol": "0050.TWSE",
+            "instrument_id": "eq:0050",
+            "quantity": 215.0,
+            "average_price": 92.8,
+            "costs": 28.770291,
+            "gross_realized_pnl": -9.65,
+            "realized_pnl": -38.420291,
+            "decision_id": "dec-rb-2b0df30559154a93902c209b0318d95c-9d17dba79fd300fa0a35ac89",
+            "failure_at": "2026-12-01T05:30:03Z",
+            "last_event_at": "2026-12-01T05:30:20Z",
+        },
+    )
+
+    def _assert_no_quote_fields(self, row: dict[str, Any]) -> None:
+        for key in self._FORBIDDEN_QUOTE_KEYS:
+            self.assertNotIn(key, row, f"unexpected quote/mark key {key!r} on no-quote row")
+
+    @classmethod
+    def _recorded_cash_summary_without_quote(
+        cls,
+        case: dict[str, Any],
+        *,
+        failure: dict[str, Any] | None = None,
+        marks_by_symbol: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        symbol = case["symbol"]
+        summary: dict[str, Any] = {
+            "runtime_id": case["runtime_id"],
+            "binding_id": case["binding_id"],
+            "state": "active",
+            "connectivity_status": "connected",
+            "last_event_at": case["last_event_at"],
+            "last_heartbeat_at": case["last_event_at"],
+            "_valuation_attempt_at": case["failure_at"],
+            "executed_trade_count": 1,
+            "_cost_applied_fill_count": 1,
+            "ledger_fill_count": 1,
+            "_positions_by_symbol": {symbol: case["quantity"]},
+            "_instrument_by_key": {
+                symbol: {
+                    "symbol": symbol,
+                    "instrument_id": case["instrument_id"],
+                    "kind": "cash_share",
+                    "multiplier": 1.0,
+                }
+            },
+            "_cost_by_symbol": {
+                symbol: {
+                    "average_price": case["average_price"],
+                    "realized_pnl": case["gross_realized_pnl"],
+                    "costs": case["costs"],
+                    "costs_known": True,
+                }
+            },
+            "_currency_by_symbol": {symbol: "TWD"},
+            "_broker_by_symbol": {symbol: "shioaji_paper"},
+            "_decision_by_key": {
+                symbol: {
+                    "decision_id": case["decision_id"],
+                    "reason_code": "long_cash",
+                }
+            },
+        }
+        if failure is not None:
+            summary["_valuation_failure"] = failure
+        if marks_by_symbol is not None:
+            summary["_marks_by_symbol"] = marks_by_symbol
+        return summary
+
+    def test_recorded_hosted_cash_shares_without_quote_keep_failure_reason(self) -> None:
+        from services.telemetry.runtime_summary import _rebuild_positions
+
+        for case in self._RECORDED_HOSTED_CASES:
+            with self.subTest(runtime_id=case["runtime_id"]):
+                summary = self._recorded_cash_summary_without_quote(
+                    case,
+                    failure={
+                        "at": case["failure_at"],
+                        "code": "missing_market_marks",
+                        "status": "marks_unavailable",
+                        "symbols": [case["symbol"]],
+                    },
+                )
+                _rebuild_positions(summary)
+                (row,) = summary["positions"]
+                self.assertEqual(row["symbol"], case["symbol"])
+                self.assertEqual(row["instrument_id"], case["instrument_id"])
+                self.assertEqual(row["quantity"], case["quantity"])
+                self.assertEqual(row["average_price"], case["average_price"])
+                self.assertEqual(row["realized_pnl"], case["realized_pnl"])
+                self.assertEqual(row["mark_unavailable_reason"], "missing_market_marks")
+                self._assert_no_quote_fields(row)
+
+    def test_recorded_cash_share_event_stream_without_quote_keeps_reason_and_clears_on_recovery(self) -> None:
+        case = self._RECORDED_HOSTED_CASES[0]
+        store = RuntimeSummaryProjectionStore()
+        fill = TestPositionCostCurrencyBrokerProjection._ledger_fill(
+            runtime_id=case["runtime_id"],
+            binding_id=case["binding_id"],
+            symbol=case["symbol"],
+            quantity=case["quantity"],
+            price=case["average_price"],
+            ledger_fill_count=1,
+            created_at="2026-12-01T01:05:00Z",
+            extra_metadata={
+                "instrument_id": case["instrument_id"],
+                "kind": "cash_share",
+                "multiplier": 1.0,
+                "currency": "TWD",
+                "broker_id": "shioaji_paper",
+                "fee": case["costs"],
+                "tax": 0.0,
+            },
+        )
+        store.project_event(fill)
+        failed = store.project_event(
+            {
+                "event_id": "evt-hb-no-quote-20261201",
+                "event_type": "heartbeat",
+                "created_at": case["last_event_at"],
+                "tenant_id": "tenant-dev",
+                "environment": "paper",
+                "deployment_stage": "paper",
+                "runtime_id": case["runtime_id"],
+                "binding_id": case["binding_id"],
+                "metrics": {"heartbeat": 1},
+                "metadata": {
+                    "performance_telemetry": {
+                        "status": "marks_unavailable",
+                        "code": "missing_market_marks",
+                        "attempted_at": case["failure_at"],
+                        "missing_symbols": [case["symbol"]],
+                    }
+                },
+            }
+        )
+        (row,) = failed["positions"]
+        self.assertEqual(row["symbol"], "2317.TWSE")
+        self.assertEqual(row["mark_unavailable_reason"], "missing_market_marks")
+        self._assert_no_quote_fields(row)
+
+        recovered = store.project_event(
+            {
+                "event_id": "evt-hb-recovered-20261201",
+                "event_type": "heartbeat",
+                "created_at": "2026-12-01T06:00:00Z",
+                "tenant_id": "tenant-dev",
+                "environment": "paper",
+                "deployment_stage": "paper",
+                "runtime_id": case["runtime_id"],
+                "binding_id": case["binding_id"],
+                "metrics": {"heartbeat": 1},
+                "metadata": {
+                    "performance_telemetry": {
+                        "status": "valued",
+                        "attempted_at": "2026-12-01T06:00:00Z",
+                    }
+                },
+            }
+        )
+        (recovered_row,) = recovered["positions"]
+        self.assertNotIn("mark_unavailable_reason", recovered_row)
+        self._assert_no_quote_fields(recovered_row)
+
+    def test_stock_future_keyed_by_ssf_id_without_quote_keeps_failure_reason(self) -> None:
+        # Stock future keyed by its ssf instrument id on the 0050.TWSE binding
+        # with failure code missing_market_marks at 2026-12-01T05:30:03Z.
+        ssf_id = "ssf:SRF:202611"
+        for label, missing_symbols in (
+            ("listed_by_ssf_position_key", [ssf_id]),
+            ("listed_by_underlying_symbol", ["0050.TWSE"]),
+            ("empty_symbols_applies_to_all", []),
+        ):
+            with self.subTest(case=label):
+                store = RuntimeSummaryProjectionStore()
+                store.project_event(
+                    TestPositionCostCurrencyBrokerProjection._ledger_fill(
+                        runtime_id="rt-3b65a843",
+                        binding_id="rb-2b0df30559154a93902c209b0318d95c",
+                        symbol="0050.TWSE",
+                        quantity=2.0,
+                        price=97.1,
+                        ledger_fill_count=1,
+                        created_at="2026-12-01T01:05:00Z",
+                        extra_metadata={
+                            "instrument_id": ssf_id,
+                            "kind": "stock_future",
+                            "multiplier": 1000.0,
+                            "contract_month": "202611",
+                            "initial_margin_reserved": 17400.0,
+                            "currency": "TWD",
+                            "broker_id": "shioaji_paper",
+                            "fee": 16.0,
+                            "tax": 3.884,
+                        },
+                    )
+                )
+                summary = store.project_event(
+                    {
+                        "event_id": f"evt-hb-ssf-{label}",
+                        "event_type": "heartbeat",
+                        "created_at": "2026-12-01T05:30:20Z",
+                        "tenant_id": "tenant-dev",
+                        "environment": "paper",
+                        "deployment_stage": "paper",
+                        "runtime_id": "rt-3b65a843",
+                        "binding_id": "rb-2b0df30559154a93902c209b0318d95c",
+                        "metrics": {"heartbeat": 1},
+                        "metadata": {
+                            "performance_telemetry": {
+                                "status": "marks_unavailable",
+                                "code": "missing_market_marks",
+                                "attempted_at": "2026-12-01T05:30:03Z",
+                                "missing_symbols": missing_symbols,
+                            }
+                        },
+                    }
+                )
+                (row,) = summary["positions"]
+                self.assertEqual(row["symbol"], "0050.TWSE")
+                self.assertEqual(row["instrument_id"], ssf_id)
+                self.assertEqual(row["kind"], "stock_future")
+                self.assertEqual(row["margin_reserved"], 17400.0)
+                self.assertEqual(row["mark_unavailable_reason"], "missing_market_marks")
+                self._assert_no_quote_fields(row)
+
+    def test_symbols_excluding_row_or_no_failure_leaves_reason_absent(self) -> None:
+        from services.telemetry.runtime_summary import _rebuild_positions
+
+        case = self._RECORDED_HOSTED_CASES[0]
+        excluded_cash = self._recorded_cash_summary_without_quote(
+            case,
+            failure={
+                "at": "2026-12-01T05:30:03Z",
+                "code": "missing_market_marks",
+                "status": "marks_unavailable",
+                "symbols": ["2330.TWSE"],
+            },
+        )
+        _rebuild_positions(excluded_cash)
+        (cash_row,) = excluded_cash["positions"]
+        self.assertNotIn("mark_unavailable_reason", cash_row)
+        self._assert_no_quote_fields(cash_row)
+
+        no_failure_cash = self._recorded_cash_summary_without_quote(case, failure=None)
+        _rebuild_positions(no_failure_cash)
+        (plain_row,) = no_failure_cash["positions"]
+        self.assertNotIn("mark_unavailable_reason", plain_row)
+        self._assert_no_quote_fields(plain_row)
+
+        excluded_ssf: dict[str, Any] = {
+            "runtime_id": "rt-3b65a843",
+            "binding_id": "rb-2b0df30559154a93902c209b0318d95c",
+            "last_event_at": "2026-12-01T05:30:20Z",
+            "_positions_by_symbol": {"ssf:SRF:202611": 2.0},
+            "_instrument_by_key": {
+                "ssf:SRF:202611": {
+                    "symbol": "0050.TWSE",
+                    "instrument_id": "ssf:SRF:202611",
+                    "kind": "stock_future",
+                    "multiplier": 1000.0,
+                    "contract_month": "202611",
+                    "margin_reserved": 17400.0,
+                }
+            },
+            "_valuation_failure": {
+                "at": "2026-12-01T05:30:03Z",
+                "code": "missing_market_marks",
+                "status": "marks_unavailable",
+                "symbols": ["2317.TWSE", "ssf:QFF:202611"],
+            },
+        }
+        _rebuild_positions(excluded_ssf)
+        (ssf_row,) = excluded_ssf["positions"]
+        self.assertNotIn("mark_unavailable_reason", ssf_row)
+        self._assert_no_quote_fields(ssf_row)
+
+    def test_empty_code_falls_back_to_status_and_other_binding_quote_is_not_reused(self) -> None:
+        from services.telemetry.runtime_summary import _rebuild_positions
+
+        case = self._RECORDED_HOSTED_CASES[0]
+        for status in ("marks_unavailable", "invalid_ledger", "invalid_drawdown_series"):
+            with self.subTest(status=status):
+                summary = self._recorded_cash_summary_without_quote(
+                    case,
+                    failure={
+                        "at": "2026-12-01T05:30:03Z",
+                        "code": "",
+                        "status": status,
+                        "symbols": [],
+                    },
+                    marks_by_symbol={
+                        case["symbol"]: {
+                            "binding_id": "rb-previous-binding-other",
+                            "price": 227.5,
+                            "as_of": "2026-11-30T00:00:00Z",
+                            "source_ref": "source-ingest://snapshots/mss-1c7a7e3c08623fbb5d43ff46",
+                        }
+                    },
+                )
+                _rebuild_positions(summary)
+                (row,) = summary["positions"]
+                self.assertEqual(row["mark_unavailable_reason"], status)
+                self._assert_no_quote_fields(row)
