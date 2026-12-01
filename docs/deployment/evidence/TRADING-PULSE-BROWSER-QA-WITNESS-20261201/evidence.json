@@ -1,0 +1,190 @@
+{
+  "schema_version": "pantheon.task-review-evidence.v1",
+  "task_id": "TRADING-PULSE-BROWSER-QA-WITNESS-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "recorded_at": "2026-12-01T14:19:36.339835+00:00",
+  "problem_register": {
+    "root_cause_class": "RC6",
+    "work_package": "WP6.5",
+    "path": "docs/operations/problem-register.md"
+  },
+  "source_status": "ready_for_independent_review",
+  "hosted_acceptance": "pending both source changes merging and current Dev release workflow; coordinator records exact-pair result",
+  "anchor_commit": "a23348dde",
+  "composes_with": "FE-TRADING-PULSE-BROWSER-QA-SOURCE-20261201 (execute-plans; Antigravity2 / Codex)",
+  "changes": [
+    "Move the existing independent API probe ledger_currency/number parser into stdlib-only acceptance/probes/trading_pulse_facts.py; both existing entrypoints import it without PYTHONPATH.",
+    "Witness resolves ledger currency from the same independent raw summary, keeps mixed/unlabelled currency null, stops unproven on raw claim conflict (raw_pnl_currency_ledger_mismatch). No Pulse response supplies expected facts.",
+    "Add fill_rate_state known/stale/unavailable/no_orders/unknown and fill_rate_window; retain raw numerator and denominator even when stale, including measured 0/452. Known source units are localized; generic absolute_order_quantity uses shares only for an independently verified .TWSE/.TPEX equity symbol, otherwise neutral units.",
+    "Retain legacy pnl_period precedence and original ledger row PnL; add pnl_period_start_at, pnl_period_end_at, pnl_definition and source_status available/stale. Definition fallback requires matching known binding/as-of observation.",
+    "Both QA paths share exact PnL group construction: stage, verified currency, valid period start, end/as-of and definition. Exclude stale/valuation-failed observations, keep the stage-wide eligible persona denominator. Group period remains the exact start; period_start_at/period_end_at/as_of/pnl_definition are additive.",
+    "API probe additionally rejects duplicate scopes, wrong as_of, and sums/coverage across differing definitions or stale observations; existing assertions remain active."
+  ],
+  "incident_evidence": [
+    {
+      "root_run": "https://github.com/ajoe734/pantheon/actions/runs/46580225350",
+      "artifact": "https://github.com/ajoe734/pantheon/actions/runs/46580225350/artifacts/15460432888",
+      "pair": {
+        "bff": "974ba2921ae1b8c8d31388fd7a7fdd74c26a23d4",
+        "fe": "84ab1549435b122f5e553108b57211c26e55ae5c"
+      },
+      "outcome": "failed",
+      "identity_before_equals_after": true,
+      "summary_sha256": "d3fdee6d3208ad7efbcec92df6130022359bc00ecc2874be4376d81191fffbc4",
+      "masked_bundle_bytes": 363503,
+      "scenarios": [
+        {
+          "locale": "zh-TW",
+          "width": 1440,
+          "passed_checks": [
+            "masked_screenshot",
+            "diagnostics_expand_source_and_collapse",
+            "persona_detail_roundtrip_keyboard",
+            "historical_rejection_roundtrip"
+          ],
+          "failed_checks": [
+            "current_operator_content:fill_rate_percent/fill_rate_basis_unit",
+            "current_wire_roster_and_rankings:pnl_scope"
+          ]
+        },
+        {
+          "locale": "zh-TW",
+          "width": 390,
+          "passed_checks": [
+            "masked_screenshot",
+            "diagnostics_expand_source_and_collapse",
+            "persona_detail_roundtrip_keyboard",
+            "historical_rejection_roundtrip"
+          ],
+          "failed_checks": [
+            "current_operator_content:fill_rate_percent/fill_rate_basis_unit",
+            "current_wire_roster_and_rankings:pnl_scope"
+          ]
+        },
+        {
+          "locale": "en-US",
+          "width": 1440,
+          "passed_checks": [
+            "diagnostics_expand_source_and_collapse",
+            "persona_detail_roundtrip_keyboard",
+            "historical_rejection_roundtrip"
+          ],
+          "failed_checks": [
+            "current_operator_content:fill_rate_percent/fill_rate_basis_unit",
+            "current_wire_roster_and_rankings:pnl_scope"
+          ]
+        }
+      ]
+    },
+    {
+      "root_run": "https://github.com/ajoe734/pantheon/actions/runs/46602999841",
+      "artifact": "https://github.com/ajoe734/pantheon/actions/runs/46602999841/artifacts/15480883051",
+      "pair": {
+        "bff": "82426939a355e03bdd9babb41fb2f06290caf167",
+        "fe": "84ab1549435b122f5e553108b57211c26e55ae5c"
+      },
+      "outcome": "failed",
+      "identity_before_equals_after": true,
+      "summary_sha256": "7f148798cc3f02f01ee9f25a96bcb15d3a548f9fe2651fa8a379ad51619b2b06",
+      "masked_bundle_bytes": 363239,
+      "scenarios": [
+        {
+          "locale": "zh-TW",
+          "width": 1440,
+          "passed_checks": [
+            "masked_screenshot",
+            "diagnostics_expand_source_and_collapse",
+            "persona_detail_roundtrip_keyboard",
+            "historical_rejection_roundtrip"
+          ],
+          "failed_checks": [
+            "current_operator_content:fill_rate_percent/fill_rate_basis_unit",
+            "current_wire_roster_and_rankings:pnl_scope"
+          ]
+        },
+        {
+          "locale": "zh-TW",
+          "width": 390,
+          "passed_checks": [
+            "masked_screenshot",
+            "diagnostics_expand_source_and_collapse",
+            "persona_detail_roundtrip_keyboard",
+            "historical_rejection_roundtrip"
+          ],
+          "failed_checks": [
+            "current_operator_content:fill_rate_percent/fill_rate_basis_unit",
+            "current_wire_roster_and_rankings:pnl_scope"
+          ]
+        },
+        {
+          "locale": "en-US",
+          "width": 1440,
+          "passed_checks": [
+            "diagnostics_expand_source_and_collapse",
+            "persona_detail_roundtrip_keyboard",
+            "historical_rejection_roundtrip"
+          ],
+          "failed_checks": [
+            "current_operator_content:fill_rate_percent/fill_rate_basis_unit",
+            "current_wire_roster_and_rankings:pnl_scope"
+          ]
+        }
+      ]
+    }
+  ],
+  "existing_api_probe_on_root_46602999841": {
+    "detail": "{\"failed\": [], \"passed\": true, \"persona_count\": 3, \"runtime_count\": 3}",
+    "exit_code": 0,
+    "id": "probe:trading-pulse-operator",
+    "kind": "probe",
+    "owner": "BFF-TRADING-PULSE-OPERATOR-FACTS-20261122",
+    "seconds": 22.51,
+    "status": "passed"
+  },
+  "fixture_provenance": {
+    "raw_snippets": "Minimal sanitized projections of existing hosted wire shapes in acceptance/test_trading_pulse_operator.py (2026-11-26, #7872) and services/telemetry/runtime_summary.py quantity producer. Dec 1 artifacts are masked verdicts, not raw bodies; no claim that synthetic test records are a fresh hosted read.",
+    "exact_dates": {
+      "pnl_period_start_at": "2026-11-18T07:00:04Z",
+      "pnl_at": "2026-11-23T23:34:52Z",
+      "fill_window_start": "2026-11-19T00:00:00Z",
+      "fill_window_end_exclusive": "2026-11-20T00:00:00Z"
+    },
+    "initial_regression_run": "77 passed, 5 failed: old caller tests admitted s/e or label-only groups. Updated fixtures preserve legacy row period precedence while asserting incomplete scopes cannot form groups."
+  },
+  "validation": {
+    "command": "/tmp/claude2-review-venv/bin/python -m pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py scripts/test_run_dev_paired_readonly_qa.py scripts/test_cross_repo_release_controller.py::test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe",
+    "result": "182 passed in 4.64s",
+    "entrypoint_loading": "Subprocess tests from foreign cwd with PYTHONPATH removed: absolute target-checkout caller --help exits 0; executable discovered API probe exits 77 (missing environment), not import error.",
+    "workflow_contract": ".github/workflows/nonprod-deploy.yml existing supplementary browser QA invokes .target/scripts/run_dev_trading_pulse_readonly_qa.py; dev-acceptance-stage discovers the existing trading-pulse-operator probe. No workflow modified.",
+    "git_diff_check": "passed"
+  },
+  "runtime_budget": {
+    "new_job_or_workflow": false,
+    "new_endpoint_dependency_policy_or_persistent_writer": false,
+    "cadence": "existing supplementary read-only QA per Dev release, no recurring job added",
+    "hosted_scale": "at most 200 runtime bindings, same Registry and raw summary GETs; no extra request for shared currency/group facts",
+    "retained_proof_count": "one masked summary plus at most two masked screenshots per release",
+    "max_proof_bytes": 5242880,
+    "growth_per_day_outside_releases_bytes": 0,
+    "cleanup": "Existing release temporary/private output cleanup and artifact lifecycle unchanged; no raw source body, token, cookie, trace or new cache persisted."
+  },
+  "residual_findings": [
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "Trading Pulse operator readability / coordinator",
+      "finding": "Browser caller _is_probe excludes test/probe identities but lacks the API probe separate non_trading_identity_source exclusion. A future active Agora-servant binding without telemetry could therefore make the browser witness unproven (the API already tests the 404 case). Not reproduced in the two Dec 1 browser artifacts, which each excluded one probe.",
+      "disposition": "Record in original register row and review handoff for coordinator disposition; no new task or product-runtime change in this scope."
+    }
+  ],
+  "review": {
+    "status": "pending",
+    "assigned_reviewer": "Claude2",
+    "family_independence": "Codex2 owner, Claude2 reviewer; no exception requested"
+  },
+  "hosted_followup": [
+    "After both tasks merge, use the existing current Dev release workflow on the exact admitted FE/BFF pair.",
+    "Require the existing API probe and all three browser scenarios (zh-TW 1440/390, en-US 1440), Persona and immutable 2317 refusal round trips; collect terminal outputs.",
+    "Coordinator records deployed/accepted truth from hosted manifest, every expected steady service and acceptance evidence. This source review does not assert hosted acceptance."
+  ]
+}

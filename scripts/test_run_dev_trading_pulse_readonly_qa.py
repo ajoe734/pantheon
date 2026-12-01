@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import copy
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,7 +28,8 @@ BINDINGS = [
      "tenant_id": T, "status": "retired"},
 ]
 TELEMETRY = {"tenant_id": T, "binding_id": "rb-1", "ledger_fill_count": 0, "pnl": 0,
-             "pnl_currency": "TWD", "pnl_period_start_at": "s", "pnl_at": "e",
+             "pnl_currency": "TWD", "pnl_period_start_at": "2026-11-18T07:00:04Z",
+             "pnl_at": "2026-11-23T23:34:52Z", "pnl_definition": "fill_cash_ledger_mark_to_market",
              "fill_rate_details": {"numerator": 0, "denominator": 452}}
 JOURNEY = {"journey_id": "j1", "persona_id": "p1", "symbol": "2317.TWSE",
            "outcome": {"reason_code": "insufficient_cash", "submitted_to_broker": False,
@@ -269,10 +273,6 @@ def test_degraded_spec_surface_yields_no_symbol(tmp_path, status):
     assert ev["reason_code"] in {"identity_missing", "source_unavailable"} and ev["outcome"] == "unproven"
 
 
-def cli_period(row):
-    """Pinned copy of the frontend CLI basis: pnl_period, else pnl_period_label, else pnl_period_start_at."""
-    return row.get("pnl_period") or row.get("pnl_period_label") or row.get("pnl_period_start_at")
-
 
 @pytest.mark.parametrize("tele,expected", [
     ({"pnl_period_start_at": "2026-11-01T00:00:00Z", "pnl_at": "e"}, "2026-11-01T00:00:00Z"),
@@ -280,14 +280,14 @@ def cli_period(row):
     ({"pnl_period_start_at": "s", "pnl_period_label": "L", "pnl_period": "P"}, "P"),
     ({"pnl_period_start_at": "s", "pnl_period": {"start_at": "S0", "as_of": "A"}}, "S0"),
 ])
-def test_pnl_period_uses_cli_basis_and_groups_match(tmp_path, tele, expected):
+def test_legacy_pnl_period_preserved_but_incomplete_scope_is_not_a_group(tmp_path, tele, expected):
     base = {k: v for k, v in TELEMETRY.items() if k not in {"pnl_period_start_at", "pnl_at"}}
     ev, _, cli = run(tmp_path, net=Net(telemetry={**base, **tele}))
     assert ev["outcome"] == "pass", ev
     src = json.loads(cli.calls[-1][1])["sources"]
     assert src["rows"][0]["pnl_period"] == expected
     assert "/" not in str(src["rows"][0]["pnl_period"]) or expected.count("/") == 0
-    assert [g["period"] for g in src["pnl_groups"]] == [cli_period({"pnl_period": expected})]
+    assert src["pnl_groups"] == []  # labels and invalid dates cannot establish an economic interval
 
 
 def test_missing_period_stays_unproven_group(tmp_path):
@@ -295,3 +295,192 @@ def test_missing_period_stays_unproven_group(tmp_path):
     _, _, cli = run(tmp_path, net=Net(telemetry=base))
     src = json.loads(cli.calls[-1][1])["sources"]
     assert src["rows"][0]["pnl_period"] is None and src["pnl_groups"] == []
+
+
+# Minimal source projections from the existing hosted ledger wire shape (#7872,
+# 2026-11-26): raw pnl_currency null, dated PnL, known quantity evidence. The
+# December 1 release artifact holds masked verdicts, not raw owner bodies.
+START, END = "2026-11-18T07:00:04Z", "2026-11-23T23:34:52Z"
+WINDOW = {"start_at": "2026-11-19T00:00:00Z", "end_exclusive_at": "2026-11-20T00:00:00Z",
+          "timezone": "UTC", "basis": "submitted_orders"}
+LEDGER = {**TELEMETRY, "pnl": -168.0851249999978, "pnl_currency": None,
+          "positions": [{"symbol": "2317.TWSE", "quantity": 45, "currency": "TWD"}],
+          "last_fill": {"symbol": "2317.TWSE", "currency": "TWD"},
+          "_currency_by_symbol": {"2317.TWSE": "TWD"},
+          "fill_rate_details": {"status": "known", "numerator": 0, "denominator": 452,
+                                "unit": "absolute_order_quantity", "window": WINDOW}}
+
+
+def witness(tmp_path, raw):
+    result, net, cli = run(tmp_path, net=Net(telemetry=raw))
+    assert result["outcome"] == "pass", result
+    assert not any("trading-pulse" in path for _, path in net.calls)
+    return json.loads(cli.calls[-1][1])["sources"]
+
+
+@pytest.mark.parametrize("patch,state", [
+    ({}, "known"),  # verified 0/452 is a measured zero
+    ({"staleness": {"is_stale": True}}, "stale"),
+    ({"staleness": {"status": "stale"}}, "stale"),
+    ({"staleness": {"age_seconds": 301, "threshold_seconds": 300}}, "stale"),
+    ({"staleness": {"age_seconds": 300, "threshold_seconds": 300}}, "known"),
+    ({"_valuation_failure": {"code": "missing_market_marks"}}, "stale"),
+    ({"fill_rate_status": "unavailable"}, "unavailable"),
+    ({"fill_rate_reason": "telemetry_unavailable"}, "unavailable"),
+    ({"fill_rate_unavailable_reason": "source_unavailable"}, "unavailable"),
+    ({"fill_rate_reason": "telemetry_stale"}, "stale"),
+    ({"fill_rate_details": {"status": "unknown", "reason": "no_submitted_orders"}}, "no_orders"),
+    ({"fill_rate_details": {"status": "known", "numerator": 0, "denominator": 0}}, "no_orders"),
+    ({"fill_rate_details": {"status": "unknown", "reason": "missing_submitted_quantity",
+                            "numerator": 0, "denominator": 452}}, "unknown"),
+    ({"fill_rate_details": None}, "unknown"),
+    ({"fill_rate_details": {"status": "known", "numerator": 453, "denominator": 452}}, "unknown"),
+    ({"fill_rate_details": {"status": "known", "numerator": 226, "denominator": 452,
+                            "unit": "shares", "window": WINDOW}}, "known"),
+])
+def test_source_availability_does_not_rewrite_historical_quantities_or_pnl(tmp_path, patch, state):
+    raw = {**copy.deepcopy(LEDGER), **patch}
+    src = witness(tmp_path, raw)
+    row = src["rows"][0]
+    assert row["fill_rate_state"] == state
+    details = raw.get("fill_rate_details") or {}
+    assert row["filled_quantity"] == details.get("numerator")
+    assert row["requested_quantity"] == details.get("denominator")
+    assert row["fill_rate_window"] == details.get("window")
+    assert row["pnl"] == -168.0851249999978
+    assert row["pnl_currency"] == "TWD"
+    assert (row["pnl_period"], row["pnl_period_start_at"], row["pnl_period_end_at"], row["pnl_definition"]) == (
+        START, START, END, "fill_cash_ledger_mark_to_market")
+    source_stale = bool(raw.get("_valuation_failure") or patch.get("staleness") and state == "stale")
+    assert bool(src["pnl_groups"]) is not source_stale
+
+
+@pytest.mark.parametrize("unit,expected", [
+    ("absolute_order_quantity", {"zh-TW": "股", "en-US": "shares"}),
+    ("SHARES", {"zh-TW": "股", "en-US": "shares"}),
+    ("lots", {"zh-TW": "張", "en-US": "lots"}),
+    ("contracts", {"zh-TW": "口", "en-US": "contracts"}),
+    ({"zh-TW": "股", "en-US": "shares"}, {"zh-TW": "股", "en-US": "shares"}),
+])
+def test_source_confirmed_quantity_units_are_localized(tmp_path, unit, expected):
+    raw = copy.deepcopy(LEDGER)
+    raw["fill_rate_details"]["unit"] = unit
+    row = witness(tmp_path, raw)["rows"][0]
+    assert row["quantity_unit"] == expected
+    assert row["filled_quantity"] == 0 and row["requested_quantity"] == 452
+
+
+def test_absolute_quantity_of_unverified_instrument_uses_neutral_unit():
+    assert qa.fill_rate_facts(LEDGER, "AAPL")["quantity_unit"] == {"zh-TW": "單位", "en-US": "units"}
+    assert "quantity_unit" not in qa.fill_rate_facts({"fill_rate_details": {"numerator": 0, "denominator": 452}})
+
+
+@pytest.mark.parametrize("patch,currency,conflict", [
+    ({}, "TWD", False),
+    ({"pnl_currency": "twd"}, "TWD", False),
+    ({"pnl_currency": "USD"}, None, True),
+    ({"positions": [{"symbol": "2317.TWSE", "quantity": 45, "currency": "TWD"},
+                    {"symbol": "AAPL", "quantity": 1, "currency": "USD"}]}, None, False),
+    ({"positions": [{"symbol": "missing", "quantity": 1}], "last_fill": None,
+      "_currency_by_symbol": {}}, None, False),
+    ({"ledgers": [{"pnl_currency_status": "mixed"}]}, None, False),
+])
+def test_browser_reuses_api_currency_resolution_without_extra_reads(tmp_path, patch, currency, conflict):
+    raw = {**copy.deepcopy(LEDGER), **patch}
+    ev, net, cli = run(tmp_path, net=Net(telemetry=raw))
+    if conflict:
+        assert ev["outcome"] == "unproven" and ev["reason_code"] == "raw_pnl_currency_ledger_mismatch"
+        assert not any("--mode" in argv for argv, _ in cli.calls)
+    else:
+        src = json.loads(cli.calls[-1][1])["sources"]
+        assert src["rows"][0]["pnl_currency"] == currency
+        assert bool(src["pnl_groups"]) == bool(currency)
+    assert sum("/api/v1/telemetry/" in path for _, path in net.calls) == 1
+
+
+@pytest.mark.parametrize("binding,as_of,definition", [
+    ("rb-1", END, "fill_cash_ledger_mark_to_market"),
+    ("old-binding", END, None),
+    ("rb-1", "2026-11-24T00:00:00Z", None),
+])
+def test_definition_only_from_matching_known_binding_observation(tmp_path, binding, as_of, definition):
+    raw = copy.deepcopy(LEDGER)
+    raw.pop("pnl_definition")
+    raw["quarter_equity_observations"] = [{"status": "known", "binding_id": binding, "as_of": as_of,
+                                           "valuation_method": "fill_cash_ledger_mark_to_market"}]
+    src = witness(tmp_path, raw)
+    assert src["rows"][0]["pnl_definition"] == definition
+    assert bool(src["pnl_groups"]) == bool(definition)
+
+
+@pytest.mark.parametrize("patch", [
+    {"pnl_at": None}, {"pnl_definition": None}, {"pnl_period_start_at": None},
+    {"pnl_at": "2026-11-17T00:00:00Z"}, {"pnl_period_start_at": "2026Q4"},
+    {"pnl_period_start_at": "2026-11-18T07:00:04"},
+])
+def test_missing_invalid_or_reversed_scope_has_no_comparable_group(tmp_path, patch):
+    src = witness(tmp_path, {**copy.deepcopy(LEDGER), **patch})
+    assert src["pnl_groups"] == [] and src["rows"][0]["pnl"] == LEDGER["pnl"]
+
+
+@pytest.mark.parametrize("field,value,groups", [
+    (None, None, 1), ("pnl_at", "2026-11-24T23:34:52Z", 2),
+    ("pnl_period_start_at", "2026-11-19T07:00:04Z", 2),
+    ("pnl_definition", "net_ledger_pnl", 2), ("stage", "live", 2),
+    ("staleness", {"is_stale": True}, 1),
+    ("_valuation_failure", {"code": "missing_market_marks"}, 1),
+])
+def test_exact_scope_groups_and_stage_wide_eligible_denominator(tmp_path, field, value, groups):
+    people = [{"persona_id": f"p{i}", "tenant_id": T, "name": f"Operator{i}"} for i in (1, 2, 3)]
+    bindings = [{**BINDINGS[0], "persona_id": f"p{i}", "runtime_id": f"rt-{i}",
+                 "runtime_binding_id": f"rb-{i}"} for i in (1, 2, 3)]
+    raw = {f"rt-{i}": {**copy.deepcopy(LEDGER), "binding_id": f"rb-{i}", "pnl": float(i)} for i in (1, 2, 3)}
+    # The third persona has historical PnL but no established comparison scope.
+    raw["rt-3"].update(pnl_definition=None)
+    if field == "stage":
+        bindings[1]["deployment_stage"] = value
+    elif field:
+        raw["rt-2"][field] = value
+
+    class MultiNet(Net):
+        def __call__(self, url, method, headers, body, timeout):
+            path = url.split("mvl-cap.tw", 1)[1]
+            if path == "/api/v1/personas":
+                return 200, {"data": people}
+            if path == "/api/v1/runtime-bindings":
+                return 200, {"data": bindings}
+            if path.startswith("/api/v1/telemetry/"):
+                assert method == "GET" and headers["Authorization"] == f"Bearer {TOKEN}"
+                return 200, {"data": raw[path.split("/")[-2]]}
+            return super().__call__(url, method, headers, body, timeout)
+
+    ev, _, cli = run(tmp_path, net=MultiNet())
+    assert ev["outcome"] == "pass", ev
+    src = json.loads(cli.calls[-1][1])["sources"]
+    assert len(src["pnl_groups"]) == groups
+    if field is None:
+        assert src["pnl_groups"] == [{"stage": "paper", "currency": "TWD", "period": START,
+            "period_start_at": START, "period_end_at": END, "as_of": END,
+            "pnl_definition": "fill_cash_ledger_mark_to_market", "value": 3,
+            "covered_persona_count": 2, "eligible_persona_count": 3}]
+    else:
+        for group in src["pnl_groups"]:
+            assert group["covered_persona_count"] == 1
+            assert group["eligible_persona_count"] == (1 if group["stage"] == "live" else 2 if field == "stage" else 3)
+        if groups == 1:
+            assert src["pnl_groups"][0]["value"] == 1  # stale row cannot enter sum
+    assert [row["pnl"] for row in src["rows"]] == [1, 2, 3]
+
+
+def test_both_release_entrypoints_load_shared_facts_without_pythonpath(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH" and not k.startswith("ACCEPTANCE_")}
+    # Browser CI invokes the target checkout script by absolute path; stage CI
+    # discovers and executes the probe, potentially from an unrelated cwd.
+    caller = subprocess.run([sys.executable, str(root / "scripts/run_dev_trading_pulse_readonly_qa.py"), "--help"],
+                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    assert caller.returncode == 0, caller.stderr
+    stage = subprocess.run([str(root / "acceptance/probes/trading-pulse-operator")],
+                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    assert stage.returncode == 77, stage.stderr
+    assert json.loads(stage.stdout)["unverifiable"] == "missing_environment"

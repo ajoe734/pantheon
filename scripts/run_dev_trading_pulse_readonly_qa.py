@@ -276,7 +276,7 @@ class Caller:
                 "pnl_period_start_at": raw.get("pnl_period_start_at"),
                 "pnl_period_end_at": raw.get("pnl_at"), "pnl_definition": pnl_definition(raw),
                 "source_status": "stale" if source_stale(raw) else "available",
-                **fill_rate_facts(raw),
+                **fill_rate_facts(raw, symbol),
             }
             if not row["persona_name"]:
                 raise Unproven("identity_missing", f"persona name is missing for operator row {runtime}")

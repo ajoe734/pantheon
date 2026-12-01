@@ -5,6 +5,7 @@ Stdlib only. No Pulse response, requests, files, cache or runtime policy.
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime
 
 
@@ -160,22 +161,43 @@ def pnl_groups(facts):
             for k, g in sorted(groups.items())]
 
 
-def fill_rate_facts(raw):
+def _quantity_unit(unit, symbol):
+    if not isinstance(unit, str):
+        return unit
+    code = unit.strip().lower()
+    labels = {
+        "shares": {"zh-TW": "股", "en-US": "shares"},
+        "lots": {"zh-TW": "張", "en-US": "lots"},
+        "contracts": {"zh-TW": "口", "en-US": "contracts"},
+    }
+    aliases = {"share": "shares", "股": "shares", "lot": "lots", "張": "lots",
+               "contract": "contracts", "口": "contracts"}
+    if code in {"absolute_order_quantity", "order_quantity", "quantity"}:
+        # Same established unit semantics as the page. Symbol is from the
+        # independent strategy-spec owner read, never a Pulse label.
+        return labels["shares"] if re.fullmatch(r"[A-Za-z0-9]+\.(TWSE|TPEX)", symbol, re.I) else {
+            "zh-TW": "單位", "en-US": "units"}
+    return labels.get(aliases.get(code, code), unit)
+
+
+def fill_rate_facts(raw, symbol=""):
     """Availability of source quantity evidence, preserving its values and window.
 
     An absent status retains the old known-ratio interpretation only when both
-    quantities are established. No scalar or symbol suffix invents a unit.
+    quantities are established. Unit localization needs a source unit; a generic
+    quantity becomes shares only for independently verified TW equity symbols.
     """
     details = raw.get("fill_rate_details")
     details = details if isinstance(details, dict) else {}
     numerator, denominator = number(details.get("numerator")), number(details.get("denominator"))
     status = raw.get("fill_rate_status") or details.get("status")
-    reason = raw.get("fill_rate_reason") or details.get("reason")
-    if source_stale(raw) or status == "stale":
-        state = "stale"
-    elif status == "unavailable":
+    reason = raw.get("fill_rate_unavailable_reason") or raw.get("fill_rate_reason") or details.get("reason")
+    if status == "unavailable" or reason in {"source_unavailable", "telemetry_unavailable"}:
         state = "unavailable"
-    elif reason == "no_submitted_orders" or status == "no_orders":
+    elif source_stale(raw) or status == "stale" or reason in {"stale", "telemetry_stale"}:
+        state = "stale"
+    elif (reason == "no_submitted_orders" or status == "no_orders"
+          or (status == "known" and denominator == 0 and numerator in (None, 0))):
         state = "no_orders"
     elif (status in (None, "known") and numerator is not None and numerator >= 0
           and denominator is not None and denominator > 0 and numerator <= denominator):
@@ -185,5 +207,5 @@ def fill_rate_facts(raw):
     unit = raw.get("quantity_unit") or details.get("quantity_unit") or details.get("unit")
     return {"filled_quantity": numerator, "requested_quantity": denominator,
             "fill_rate_state": state, "fill_rate_window": details.get("window"),
-            **({"quantity_unit": unit} if unit else {})}
+            **({"quantity_unit": _quantity_unit(unit, symbol)} if unit else {})}
 
