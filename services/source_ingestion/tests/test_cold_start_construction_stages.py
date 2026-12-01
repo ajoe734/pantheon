@@ -262,7 +262,96 @@ def test_lazy_write_dedupe_reads_the_normalized_key_index(pg_table):
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute("SET enable_seqscan = off")
         plan = json.dumps(conn.execute(f"EXPLAIN (FORMAT JSON) {sql}", ("source_record", "shared", "pantheon-dev")).fetchone()[0])
-    assert "source_evidence_dedupe_norm_tenant_lookup_idx" in plan
+    assert "source_evidence_dedupe_pystr_tenant_lookup_idx" in plan
+    nontext_sql = f"SELECT payload FROM {table} WHERE record_type = %s AND {pg_store._NONTEXT_DEDUPE_PREDICATE} ORDER BY append_id DESC"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("SET enable_seqscan = off")
+        plan = json.dumps(conn.execute(f"EXPLAIN (FORMAT JSON) {nontext_sql}", ("source_record",)).fetchone()[0])
+    assert "source_evidence_dedupe_nontext_lookup_idx" in plan
+
+
+def _write_pair(repo, field: str, first, second, *, first_id: int = 1, second_id: int = 2) -> str:
+    """Store a record whose ``metadata[field]`` is ``first``, then add another with ``second``; return the winner id."""
+    from services.knowledge.evidence.models import EvidenceItem
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    if field == "evidence_dedupe_key":
+        if repo.get_source_record("src-000001", tenant_id="pantheon-dev") is None:
+            repo.add_source_record(SourceRecord.from_dict(_source_payload(1)))
+        a = _item_payload(1)
+        a["evidence_item_id"] = f"ev-{first_id:06d}"
+        a["metadata"][field] = first
+        if first is not None:
+            repo.add_evidence_item(EvidenceItem.from_dict(a))
+        b = {**a, "evidence_item_id": f"ev-{second_id:06d}", "metadata": {**a["metadata"], field: second}}
+        return repo.add_evidence_item(EvidenceItem.from_dict(b)).evidence_item_id
+    a = _source_payload(first_id, dedupe="same-key")
+    a["metadata"][field] = first
+    if first is not None:
+        repo.add_source_record(SourceRecord.from_dict(a))
+    b = _source_payload(second_id, dedupe="same-key")
+    b["metadata"][field] = second
+    return repo.add_source_record(SourceRecord.from_dict(b)).source_id
+
+
+_SCALAR_FIELDS = ["source_dedupe_key", "evidence_dedupe_key", "tenant_id"]
+# (stored value, later value): Python ``str(value).strip()`` equal, so the replay deduped them.
+_SCALAR_EQUAL_PAIRS = [(False, False), (True, True), (False, "False"), ("True", True), (" False ", False),
+                       (7, "7"), (7, 7), (1.5, "1.5"), (2.0, 2.0), ({"k": 1}, "{'k': 1}"), (["a"], ["a"])]
+# Different ``str()`` forms: the replay kept two owners (jsonb's ``false`` is not Python's ``False``).
+_SCALAR_DISTINCT_PAIRS = [(False, "false"), (True, False), (True, "true"), (1, True), (1.0, "1"), ({"k": 1}, '{"k": 1}')]
+
+
+def _winner(field: str, second_id: int) -> str:
+    return f"ev-{second_id:06d}" if field == "evidence_dedupe_key" else f"src-{second_id:06d}"
+
+
+@pytest.mark.parametrize("startup_replay", [True, False], ids=["replay", "lazy"])
+@pytest.mark.parametrize("field", _SCALAR_FIELDS)
+def test_non_string_stored_dedupe_values_dedupe_like_the_replay(pg_table, field, startup_replay):
+    """Review REJECT P2 at cec903534: jsonb ``->>`` prints ``false`` where Python's ``str`` prints ``False``.
+
+    Stored boolean/number/object keys and tenants must dedupe a later equal-``str`` write in the same process and
+    after a restart, exactly as the replay did, and keep distinct owners where ``str`` differs.
+    """
+    dsn, table = pg_table
+    PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=startup_replay)
+    next_id = 10
+    for first, second in _SCALAR_EQUAL_PAIRS:
+        # Each pair starts from an empty owner table and a fresh process.
+        _clear(dsn, table)
+        repo = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=startup_replay)
+        first_id, second_id = next_id, next_id + 1
+        next_id += 2
+        got = _write_pair(repo, field, first, second, first_id=first_id, second_id=second_id)
+        assert got == _winner(field, first_id), (first, second, "same process")
+        restarted = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=startup_replay)
+        # After a restart the stored owner still wins for a later write of either form.
+        for later in (first, second):
+            assert _write_pair(restarted, field, None, later, second_id=next_id) == _winner(field, first_id), (
+                first, later, "restart")
+            next_id += 1
+
+
+def _clear(dsn: str, table: str) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"DELETE FROM {table}")
+
+
+@pytest.mark.parametrize("startup_replay", [True, False], ids=["replay", "lazy"])
+@pytest.mark.parametrize("field", _SCALAR_FIELDS)
+def test_distinct_str_forms_keep_distinct_owners_like_the_replay(pg_table, field, startup_replay):
+    dsn, table = pg_table
+    PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=startup_replay)
+    next_id = 10
+    for first, second in _SCALAR_DISTINCT_PAIRS:
+        _clear(dsn, table)
+        repo = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=startup_replay)
+        first_id, second_id = next_id, next_id + 1
+        next_id += 2
+        assert _write_pair(repo, field, first, second, first_id=first_id, second_id=second_id) == _winner(field, second_id), (
+            first, second)
 
 
 @pytest.mark.parametrize("startup_replay", [True, False])

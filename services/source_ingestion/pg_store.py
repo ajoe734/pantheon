@@ -65,10 +65,60 @@ _PY_STRIP_CHARS_SQL = "E'" + "".join(
         *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
     )
 ) + "'"
-_NORMALIZED_DEDUPE_KEY_EXPR = f"BTRIM({_DEDUPE_KEY_EXPR}, {_PY_STRIP_CHARS_SQL})"
-# The models' ``tenant_id`` strips the stored metadata value (and blank means untenanted), and the inherited replay
-# keyed its dedupe index by that stripped tenant: a padded stored tenant must scope like its stripped form.
-_NORMALIZED_TENANT_SCOPE_EXPR = f"BTRIM({_TENANT_SCOPE_EXPR}, {_PY_STRIP_CHARS_SQL})"
+
+
+def _py_str_strip_sql(value: str, *, absent: str) -> str:
+    """SQL for Python ``str(json.loads(stored)).strip()`` of the stored jsonb ``value``, where it is exact.
+
+    The replay compared ``str(value).strip()`` of the stored metadata value as the models load it back.  Strings
+    strip; booleans are ``True``/``False`` (not jsonb's ``true``/``false``); integers print as stored.  ``absent``
+    is the result for a missing or JSON-null value.  A float (Python ``repr`` differs from any PostgreSQL text form)
+    or an object/array (``str(dict)`` quoting) yields NULL: those rows are found through the non-text fallback index
+    and compared in Python (``_NONTEXT_DEDUPE_PREDICATE``).
+    """
+    return (
+        f"(CASE WHEN {value} IS NULL OR jsonb_typeof({value}) = 'null' THEN {absent} "
+        f"WHEN jsonb_typeof({value}) = 'string' THEN BTRIM({value} #>> '{{}}', {_PY_STRIP_CHARS_SQL}) "
+        f"WHEN jsonb_typeof({value}) = 'boolean' THEN (CASE WHEN {value} = 'true'::jsonb THEN 'True' ELSE 'False' END) "
+        f"WHEN jsonb_typeof({value}) = 'number' AND ({value} #>> '{{}}') ~ '^-?[0-9]+$' THEN {value} #>> '{{}}' "
+        "END)"
+    )
+
+
+_DEDUPE_VALUE_EXPR = (
+    "(CASE record_type "
+    "WHEN 'source_record' THEN payload->'metadata'->'source_dedupe_key' "
+    "WHEN 'evidence_item' THEN payload->'metadata'->'evidence_dedupe_key' "
+    "END)"
+)
+_TENANT_VALUE_EXPR = "(payload->'metadata'->'tenant_id')"
+_NORMALIZED_DEDUPE_KEY_EXPR = _py_str_strip_sql(_DEDUPE_VALUE_EXPR, absent="NULL")
+# The models' ``tenant_id`` is ``str(value).strip()`` of the stored metadata value (blank is untenanted), and the
+# inherited replay keyed its dedupe index by that tenant: a padded or boolean stored tenant scopes like its str form.
+_NORMALIZED_TENANT_SCOPE_EXPR = _py_str_strip_sql(_TENANT_VALUE_EXPR, absent="''")
+# Stored dedupe rows whose key or tenant is a float or an object/array: the exact SQL form above is NULL for them,
+# so the write dedupe reads them from their own partial index and compares ``str(value).strip()`` in Python.
+_NONTEXT_DEDUPE_PREDICATE = (
+    "record_type IN ('source_record', 'evidence_item') AND ("
+    f"({_NORMALIZED_DEDUPE_KEY_EXPR} IS NULL AND jsonb_typeof({_DEDUPE_VALUE_EXPR}) IN ('number', 'object', 'array')) "
+    f"OR {_NORMALIZED_TENANT_SCOPE_EXPR} IS NULL)"
+)
+_PY_INT_TEXT_RE = re.compile(r"-?[0-9]+")
+
+
+def _may_be_nontext_str(text: str) -> bool:
+    """Whether ``text`` could be ``str()`` of a stored float or object/array (so the non-text rows must be read)."""
+    if not text or text[0] in "{[":
+        return bool(text)
+    if _PY_INT_TEXT_RE.fullmatch(text):
+        return False
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
 _OBJECT_ID_EXPR = (
     "(CASE record_type "
     "WHEN 'source_record' THEN payload->>'source_id' "
@@ -88,10 +138,15 @@ _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
         f"(record_type, {_DEDUPE_KEY_EXPR}, append_id DESC, {_TENANT_SCOPE_EXPR})",
     ),
     (
-        # Lazy write dedupe (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201): the stripped stored key per
-        # stripped stored tenant, so existing padded keys and tenants dedupe without replaying the table at start.
-        "source_evidence_dedupe_norm_tenant_lookup_idx",
+        # Lazy write dedupe (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201): ``str(value).strip()`` of the
+        # stored key per stored tenant, so existing padded/boolean keys and tenants dedupe without a start replay.
+        "source_evidence_dedupe_pystr_tenant_lookup_idx",
         f"(record_type, {_NORMALIZED_DEDUPE_KEY_EXPR}, {_NORMALIZED_TENANT_SCOPE_EXPR}, append_id DESC)",
+    ),
+    (
+        # The rows the exact form cannot express (float or object/array key or tenant); expected empty.
+        "source_evidence_dedupe_nontext_lookup_idx",
+        f"(record_type, append_id DESC) WHERE {_NONTEXT_DEDUPE_PREDICATE}",
     ),
     (
         "source_evidence_object_id_lookup_idx",
@@ -602,6 +657,14 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         tenant_id = _normalized_tenant(tenant_id)
         records = self._fetch_records(sql, (record_type, key, tenant_id or ""), record_type, tenant_id=tenant_id)
         existing = next((r for r in records if _metadata_dedupe_text(r.metadata, field) == key), None)
+        if existing is None and (_may_be_nontext_str(key) or _may_be_nontext_str(tenant_id or "")):
+            # A stored float or object/array key or tenant may print as this key/tenant (newest owner first).
+            nontext_sql = (
+                f"SELECT payload FROM {self.table} "
+                f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE} ORDER BY append_id DESC"
+            )
+            candidates = self._fetch_records(nontext_sql, (record_type,), record_type, tenant_id=tenant_id)
+            existing = next((r for r in candidates if _metadata_dedupe_text(r.metadata, field) == key), None)
         if existing is None:
             return None
         existing_id = existing.source_id if record_type == "source_record" else existing.evidence_item_id
