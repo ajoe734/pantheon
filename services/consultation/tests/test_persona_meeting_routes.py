@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -365,6 +366,99 @@ def test_budgets_and_insufficient_participants_refusals(client: TestClient) -> N
 
     # Verify unknown meeting_id returns 404
     assert client.get("/api/consult/meetings/mtg-does-not-exist", headers=_headers()).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "meeting_status,work_status,last_error,replay_count,expected",
+    [
+        ("convened", "dead_letter", "persona agent answer is not valid JSON", 0, 202),
+        ("convened", "dead_letter", "consultation agent ensure failed", 3, 202),
+        ("convened", "dead_letter", "consultation agent ensure failed", 2, 422),
+        ("closed", "completed", None, 3, 422),
+        ("in_progress", "pending", None, 3, 422),
+        ("in_round", "leased", None, 3, 422),
+        ("convened", "blocked", None, 3, 422),
+        ("convened", "missing", None, 0, 422),
+        ("convened", "unreadable", None, 0, 422),
+        ("convened", "dead_letter", "consultation agent ensure failed", "invalid", 422),
+        ("refused", "pending", None, 0, 202),
+    ],
+)
+def test_weekly_budget_uses_owner_recovery_state_once_without_rewriting_history(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    meeting_status: str,
+    work_status: str,
+    last_error: str | None,
+    replay_count: Any,
+    expected: int,
+) -> None:
+    store = consultation_main.store
+    workflow = consultation_main.workflow_state
+    for idx in range(3):
+        meeting_id = f"mtg-budget-{idx}"
+        store.put_meeting({
+            "meeting_id": meeting_id,
+            "tenant_id": TENANT,
+            "iso_week": "2026-W49",
+            "status": meeting_status if idx == 0 else "closed",
+            "participants": [{"persona_id": "persona-weekly"}],
+        })
+        workflow.ensure_request(tenant_id=TENANT, request_id=meeting_id)
+    original_meetings = store.list_meetings()
+    original_work = workflow.list_items(tenant_id=TENANT)
+    rows = copy.deepcopy(original_work)
+    target = next(row for row in rows if row["request_id"] == "mtg-budget-0")
+    target.update(status=work_status, last_error=last_error, replay_count=replay_count)
+    if work_status == "missing":
+        rows.remove(target)
+    supplied_rows = copy.deepcopy(rows)
+    reads = []
+
+    def read_items(*, tenant_id: str) -> list[dict[str, Any]]:
+        reads.append(tenant_id)
+        if work_status == "unreadable":
+            raise OSError("workflow state unreadable")
+        return rows
+
+    monkeypatch.setattr(workflow, "list_items", read_items)
+    response = client.post(
+        "/api/consult/meetings",
+        json={
+            "meeting_type": "MT-1",
+            "topic": "Fourth weekly meeting",
+            "convened_by": {"kind": "persona", "id": "persona-weekly"},
+            "participants": ["persona-weekly", "persona-risk-officer"],
+            "iso_week": "2026-W49",
+        },
+        headers=_headers("weekly-recovery"),
+    )
+    assert response.status_code == expected, response.text
+    if expected == 422:
+        assert response.json()["reason"] == "weekly_persona_budget_exceeded"
+    assert reads == [TENANT]
+    assert rows == supplied_rows
+    for meeting in original_meetings:
+        assert store.get_meeting(meeting["meeting_id"]) == meeting
+    for row in original_work:
+        assert workflow.get(tenant_id=TENANT, request_id=row["request_id"]) == row
+
+
+def test_weekly_budget_keeps_risk_and_red_team_exempt(client: TestClient) -> None:
+    for idx in range(4):
+        persona = f"persona-risk-exempt-{idx}"
+        response = client.post(
+            "/api/consult/meetings",
+            json={
+                "meeting_type": "MT-1",
+                "topic": "Shared risk and red team participants",
+                "convened_by": {"kind": "persona", "id": persona},
+                "participants": [persona, "persona-risk-officer", "persona-red-team"],
+                "iso_week": "2026-W49",
+            },
+            headers=_headers(f"risk-exempt-{idx}"),
+        )
+        assert response.status_code == 202, response.text
 
 
 def test_operator_review_route_persists_disposition_survives_restart_and_enforces_guards(
