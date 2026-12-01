@@ -352,3 +352,50 @@ def test_same_table_wrong_definition_fails_closed_unchanged(
     assert raised.value.phase == "preflight" and raised.value.index == FIRST
     after = _schema_state(postgres_dsn, schema)
     assert after == before and after[FIRST][1] == oid
+
+
+_LITERAL_CASES = [
+    ("idx_journeys_open_last_occurred",
+     "(last_occurred_at, tenant_id, environment, journey_id) WHERE status = 'OPEN'"),
+    ("idx_journeys_summary_gin",
+     "USING gin ((COALESCE(current_identity_summary -> 'IDENTIFIERS', "
+     "current_identity_summary)))"),
+]
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["valid", "invalid"])
+@pytest.mark.parametrize(
+    "name,definition", _LITERAL_CASES, ids=["predicate-literal", "expression-literal"]
+)
+def test_literal_case_difference_fails_closed_unchanged(
+    postgres_dsn: str, prepared_schema: str, valid: bool, name: str, definition: str
+) -> None:
+    """Literal contents are case-sensitive: a wrong literal is a wrong definition."""
+    import psycopg
+
+    schema = prepared_schema
+    blocker = None
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        conn.execute(f"DROP INDEX {schema}.{name}")
+        sql = f"CREATE INDEX CONCURRENTLY {name} ON {schema}.journeys {definition}"
+        if valid:
+            conn.execute(sql)
+        else:
+            blocker = psycopg.connect(postgres_dsn)
+            try:
+                blocker.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                blocker.execute(f"SELECT * FROM {schema}.journeys").fetchall()
+                conn.execute("SET statement_timeout=800")
+                with pytest.raises(psycopg.errors.QueryCanceled):
+                    conn.execute(sql)
+            finally:
+                blocker.close()
+            conn.execute("RESET statement_timeout")
+    before = _schema_state(postgres_dsn, schema)
+    assert before[name][0] is valid
+
+    store = ProjectionStore(postgres_dsn, schema=schema, bootstrap=False)
+    with pytest.raises(ProjectionConcurrentIndexError) as raised:
+        store.bootstrap_schema()
+    assert raised.value.phase == "preflight" and raised.value.index == name
+    assert _schema_state(postgres_dsn, schema) == before

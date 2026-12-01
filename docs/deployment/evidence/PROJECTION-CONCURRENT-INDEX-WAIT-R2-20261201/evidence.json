@@ -67,5 +67,6 @@
     "tests": "test_same_table_wrong_definition_fails_closed_unchanged[valid|invalid]: VALID same-table wrong definition and a real cancelled CIC under an older REPEATABLE READ snapshot both raise phase=preflight index=FIRST with schema state and oid unchanged.",
     "verification": "PostgreSQL 16 (postgres:16-alpine): concurrent_index_wait + no_index_churn + journey_search_migration => 24 passed (64.59s); test_projection_store.py => 46 passed (10.66s). no_index_churn passing confirms normalization matches real catalog deparse of all seven migration indexes (incl. gin_trgm_ops, COALESCE expression GIN, partial WHERE status='open').",
     "hosted": "AC7 hosted acceptance remains pending with deployment/coordinator; no hosted or merged claim."
-  }
+  },
+  "acceptance_3_literal_semantics": "_norm_sql preserves string-literal contents (case-sensitive) and non-trivial quoted identifiers; only casts, parens, whitespace, redundant quotes and case outside literals are normalized. test_literal_case_difference_fails_closed_unchanged (4 PG cases: valid/invalid x status='OPEN' predicate / 'IDENTIFIERS' gin key) requires phase=preflight and identical valid flag + oid afterwards. Focused run: concurrent_index_wait + no_index_churn 16 passed; test_projection_store + search_migration 51 passed 7 skipped."
 }

@@ -246,10 +246,30 @@ class _ExpectedIndex:
     predicate: str = ""
 
 
+_SQL_TOKEN_RE = re.compile(r"('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")")
+_SIMPLE_IDENT_RE = re.compile(r"[a-z_][a-z0-9_$]*")
+
+
 def _norm_sql(text: str) -> str:
-    """Compare-only normalization: drop casts, parens, quotes, whitespace, case."""
-    text = re.sub(r"::\s*[\w\s\[\]]+?(?=[\s,)=<>|\-]|$)", "", text)
-    return re.sub(r"[\s()\"]", "", text).lower()
+    """Compare-only normalization that preserves literal/quoted-identifier semantics.
+
+    Outside quotes: drop casts, parens, whitespace and case. String literals are
+    kept verbatim (case-sensitive); quoted identifiers are unquoted only when the
+    quotes are redundant (simple lowercase name), otherwise kept verbatim.
+    """
+    out: list[str] = []
+    for part in _SQL_TOKEN_RE.split(text):
+        if not part:
+            continue
+        if part[0] == "'":
+            out.append(part)
+        elif part[0] == '"':
+            inner = part[1:-1]
+            out.append(inner if _SIMPLE_IDENT_RE.fullmatch(inner) else part)
+        else:
+            part = re.sub(r"::\s*[\w\s\[\]]+?(?=[\s,)=<>|\-]|$)", "", part)
+            out.append(re.sub(r"[\s()]", "", part).lower())
+    return "".join(out)
 
 
 def _parse_key_item(item: str) -> tuple[str, bool, str | None]:
