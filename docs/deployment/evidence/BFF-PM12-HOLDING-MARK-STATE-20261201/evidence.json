@@ -69,6 +69,11 @@
       "command": "python3 scripts/git/diff_budget.py --base 74719df64 --head ddf8a67a0; git diff --check",
       "exit_code": 0,
       "result": "Evidence cap passes after rework anchor: 145 evidence lines (cap 400). No whitespace errors. Final changes add only fixture formatting and this verification summary."
+    },
+    {
+      "command": "git fetch --no-tags origin dev; git merge --no-ff --no-commit origin/dev; compare scoped product/test blobs to 9e73ad97c",
+      "exit_code": 0,
+      "result": "Handoff admission observed dev advance to bc958f5c5 (three commits changing only docs/operations/problem-register.md). Merged current dev without conflict; product, contract and tests identical to the verified 9e73ad97c head. No repeated tests needed for doc-only base movement."
     }
   ],
   "hosted_acceptance": {
