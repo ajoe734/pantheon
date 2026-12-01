@@ -2,7 +2,7 @@
   "task_id": "TW-CHIP-READBACK-PUBLISHED-SESSION-FRESHNESS-20261201",
   "owner": "Codex2",
   "reviewer": "Claude2",
-  "review_status": "pending independent exact-head review",
+  "review_status": "blocked before review admission: missing fixture artifact contract entry",
   "source_base": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
   "anchors": [
     "11b1ec039",
@@ -144,5 +144,21 @@
     "no_post_deploy_run_ids": "Fix is not merged or deployed during owner implementation. Pre-fix run IDs above cannot satisfy post-deploy acceptance."
   },
   "validation_summary": "610 distinct test cases passed across focused source (33), publication/controller/provenance/DLQ (321), runtime/registry/FinMind compatibility (50) and complete refresh/workflow (206). Extra focused chain (3) and DLQ (26) reruns overlap those counts. All batches collected to terminal exit 0. Environment emits existing pytest-asyncio and httpx/Starlette deprecation warnings.",
-  "initial_validation_failure": "Initial neighbor batch: 320 passed, 1 failed because the DLQ fixture supplied a generic row without the newly required stored session. Fixture repaired; focused file 26 passed and full 321-case neighbor batch then passed. Not counted as a passed initial batch."
+  "initial_validation_failure": "Initial neighbor batch: 320 passed, 1 failed because the DLQ fixture supplied a generic row without the newly required stored session. Fixture repaired; focused file 26 passed and full 321-case neighbor batch then passed. Not counted as a passed initial batch.",
+  "publication": {
+    "pr": 8145,
+    "url": "https://github.com/ajoe734/pantheon/pull/8145",
+    "auto_merge": false,
+    "merge_commit": null
+  },
+  "review_admission_hold": {
+    "command_actor": "Codex2",
+    "attempted_head": "5b49f792c4218a46218a018a4bc1a8a960bb7062",
+    "result": "exit 1, canonical task remained in_progress; no review approval or handoff binding created",
+    "error": "changed file 'services/source_ingestion/tests/test_controller_worker_dlq_backlog.py' is outside the task artifact contract for repository 'pantheon'",
+    "required_actor": "Human/Ops",
+    "required_correction": "Add services/source_ingestion/tests/test_controller_worker_dlq_backlog.py to this task artifacts using the existing governed artifact-contract command while the task is blocked, then resume the same task for exact-head handoff. It is the existing margin DLQ fixture that needed a stored chip session under the new validation; no new task or implementation is needed.",
+    "authority": "scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; active in_progress/review/review_approved rows cannot be revised. Worker does not impersonate Human/Ops, edit canonical JSON, remove the necessary fixture fix, or weaken the new record-session check.",
+    "disposition": "Owner records a canonical blocker waiting_for Human/Ops after publishing this evidence. Current PR remains open, review/merge and hosted proof pending."
+  }
 }
