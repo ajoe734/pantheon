@@ -2502,3 +2502,93 @@ def test_new_compile_fix_reuses_card_retires_only_old_cache_and_writes_matching_
     assert store.get_outcome(card_key(card))["status"] == "compiled"
     assert next(reversed(queue.get(job.source_id).defect_reattempts)) == COMPILER_NULL_EMPTY_MARKET_DEFECT
     assert worker.run_pending().processed == 0 and len(calls) == 1
+
+
+# L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201
+
+def _fixed_number_reason(key="neg_one", legacy=False):
+    machine = f"invalid_factor_rule:factor_rule_v1 numeric constant '{key}' must be a mutable control, not in immutable_parameters"
+    return "hypothesis_not_expressible: " + (machine[:90] if legacy else machine) + "; dataset=tw_price_daily; reason=model text"
+
+
+def test_fixed_numeric_selector_uses_machine_reason_not_model_context():
+    from services.source_ingestion import hypothesis_card as hc
+    for key in ("neg_one", "liquidity_window", "entry_threshold", "reclaim_threshold"):
+        for legacy in (False, True):
+            d = hc.fixed_defect_for_skip_reason(_fixed_number_reason(key, legacy))
+            assert d.code == hc.COMPILER_FIXED_NUMBERS_DEFECT
+            assert d.fix == "L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201"
+    for reason in (
+        "hypothesis_not_expressible: model_declared_not_expressible; dataset=; reason=" + _fixed_number_reason(),
+        "hypothesis_needs_data: " + _fixed_number_reason(),
+        "hypothesis_not_expressible: unknown_field; dataset=; reason=" + _fixed_number_reason(),
+        _fixed_number_reason().replace("must be a mutable control, not in immutable_parameters", "must be declared in mutation_surface.controls"),
+        _fixed_number_reason(legacy=True).replace("must be", "might be"),
+    ):
+        assert hc.fixed_defect_for_skip_reason(reason) is None
+
+
+def test_fixed_numeric_reopen_once_preserves_other_fix_history_and_limits(tmp_path, monkeypatch):
+    from services.source_ingestion import hypothesis_card as hc
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "l.sqlite", daily_cap=400)
+    jobs = [_closed_compile_job(queue, ledger, k, _fixed_number_reason(k, legacy=True))
+            for k in ("eligible", "daily", "total", "missing-card")]
+    # Existing card and compile attempts are shared with the new retry, never reset.
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-30")
+    for _ in range(3): assert ledger.reserve_attempt("total", step="compile") == hc.RESERVED
+    monkeypatch.setattr(hc, "_today", lambda: "2026-12-01")
+    for _ in range(3):
+        assert ledger.reserve_attempt("daily", step="compile") == hc.RESERVED
+        assert ledger.reserve_attempt("total", step="compile") == hc.RESERVED
+    with sqlite3.connect(tmp_path / "l.sqlite") as c:
+        c.execute("DELETE FROM cards WHERE source_id='missing-card'")
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET priority_reason=? WHERE job_id=?",
+                  ('fixed_defect_reattempt:compiler_contract_shape:ctl', jobs[0].job_id))
+    for i in range(393): assert ledger.reserve_attempt(f"other-{i}", step="compile") == hc.RESERVED
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200) == [jobs[0].job_id]
+    assert list(queue.get("eligible").defect_reattempts) == ["compiler_contract_shape", hc.COMPILER_FIXED_NUMBERS_DEFECT]
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                  (_fixed_number_reason("eligible"), jobs[0].job_id))
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=201) == []
+    assert all(queue.get(k).status == "skipped" for k in ("daily", "total", "missing-card"))
+    assert ledger.reserve_attempt("last", step="compile") == hc.RESERVED
+    _closed_compile_job(queue, ledger, "cap-blocked", _fixed_number_reason())
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=202) == []
+
+
+def test_fixed_numeric_worker_reuses_card_retires_cache_and_compiles_seed_once(tmp_path):
+    from services.source_ingestion.hypothesis_card import ExtractionLedger, HypothesisExtractor, COMPILER_FIXED_NUMBERS_DEFECT
+    from services.source_ingestion.hypothesis_compiler import CompilerStore, HypothesisCompiler, card_key, NOT_EXPRESSIBLE
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClient
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    seeds = StrategySpecSeedStore(tmp_path / "s.jsonl")
+    reason = _fixed_number_reason("z", legacy=True)
+    job = _closed_compile_job(queue, ledger, "fixed-number", reason)
+    card = ledger.get_card(job.source_id, job.source_digest)
+    store = CompilerStore()
+    store.record_outcome(card_key(card), NOT_EXPRESSIBLE, reason.split(": ", 1)[1])
+    calls = []
+    def propose(*_):
+        calls.append(1)
+        p = _proposal()
+        p["mutation_surface"]["controls"] = [c for c in p["mutation_surface"]["controls"] if c["parameter_key"] != "z"]
+        p["mutation_surface"]["immutable_parameters"] = ["z"]
+        return p
+    def card_transport(_): pytest.fail("fixed number retry must reuse retained card")
+    worker = DistillationWorker(queue, seeds,
+        hypothesis_extractor=HypothesisExtractor(SemanticExtractionClient(transport_fn=card_transport), ledger),
+        hypothesis_compiler=HypothesisCompiler(propose, store, ledger))
+    result = worker.run_pending()
+    assert result.defect_reattempted == 1 and len(calls) == ledger.calls_today() == 1
+    assert ledger.get_card(job.source_id, job.source_digest) == card
+    draft = store.drafts()[0]
+    assert draft["artifact"]["converted_one_point_controls"] == 1
+    assert draft["fingerprint"] in json.dumps(seeds.list_all()[0].to_dict())
+    assert store.get_outcome(card_key(card))["status"] == "compiled"
+    assert next(reversed(queue.get(job.source_id).defect_reattempts)) == COMPILER_FIXED_NUMBERS_DEFECT
+    assert worker.run_pending().processed == 0 and len(calls) == 1
