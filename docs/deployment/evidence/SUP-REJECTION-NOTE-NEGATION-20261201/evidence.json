@@ -108,6 +108,12 @@
     {
       "command": "git diff --check",
       "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "checked_head": "da29f103c",
+      "result": "production +17/-2 net +15; test +339/-1 net +338; docs/evidence +170/-1 net +169. Final subsequent edit adds only this verification record."
     }
   ],
   "test_integrity": {
