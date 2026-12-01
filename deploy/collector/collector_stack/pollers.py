@@ -691,14 +691,14 @@ class ArxivPaperPoller:
         *,
         transport: FetchTransport,
         contact_user_agent: str = "PantheonCollector/1.0 (+mailto:collector-ops@example.invalid)",
-        request_lock_path: Path | None = None,
+        request_gate_dir: Path | None = None,
     ) -> None:
         if policy.min_interval_seconds < 3.0:
             raise CollectorConfigError("arXiv export API requires min_interval_seconds >= 3.0")
         self.policy = policy
         self.fetcher = PolicyEnforcedFetcher(
             policy, transport=transport, contact_user_agent=contact_user_agent,
-            request_gate_dir=(request_lock_path.parent / "request-gates" if request_lock_path else None),
+            request_gate_dir=request_gate_dir,
         )
 
     @staticmethod

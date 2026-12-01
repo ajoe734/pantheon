@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 
 from .config import SourceFetchPolicy, load_collector_config
 from .privacy import assert_privacy_compliant, scrub_item_pii
+from .state import CollectorStateStore
 
 BUNDLE_SCHEMA_VERSION = "collector_bundle.v1"
 VALID_BUNDLE_STATUSES = frozenset({"complete", "partial", "paused"})
@@ -103,9 +104,6 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
-
-
-from .state import CollectorStateStore
 
 
 class BundleWriter:

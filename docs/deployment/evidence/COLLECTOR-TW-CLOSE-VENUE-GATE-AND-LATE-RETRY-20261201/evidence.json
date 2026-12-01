@@ -1,0 +1,98 @@
+{
+  "task_id": "COLLECTOR-TW-CLOSE-VENUE-GATE-AND-LATE-RETRY-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "source_review": "pending independent exact-head review",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "collector_host_access": "none; installation and journal proof belong to release owner 4d1476a3"
+  },
+  "root_cause": {
+    "class": "RC2 / Same-day close: the collector capture loses a session when the exchange refuses the collector host",
+    "domain_owner": "cb4f6795",
+    "register_pr": 8178,
+    "trigger": "Concurrent six-hourly TWSE units are a suspected trigger, not proven causation; per-instance spacing and the 17:00 cutoff are reproduced source defects."
+  },
+  "implementation": [
+    "One host-keyed flock/timestamp gate in PolicyEnforcedFetcher for TWSE/TPEx request hosts and export.arxiv.org; all runner units, listing and composite arXiv use state/request-gates. The separate arXiv lock implementation is removed. Hold single connection through response and reserve at least policy interval after completion, including exceptions.",
+    "Dynamic survivorship factory is composed inside the runner gate-wiring wrapper; config.py is a necessary additional routing artifact so trading-suspension cannot bypass the gate.",
+    "Missing venues retry every 20 minutes after 17:00 through the final 23:00 minute; already-captured venue has no further requests. Existing 429 daily retry/authorization pause logic unchanged. Resets and parse failures stay retryable.",
+    "Existing collector-state.json stores two latest-date venue snapshots; existing status.json and bundles/status.json publish captured/retrying/gave_up (plus disabled), last_reason, attempt_count, first_failure_at and last_attempt_at. bundle.py is a necessary publication artifact; source status writes and route-error updates share the existing state lock.",
+    "Each venue ledger atomically retains newest 400 dates on write using the existing JSON helper with temp cleanup; timer, service comment, CLI help, README and storage budgets updated."
+  ],
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_status": 0,
+      "result": "checkout-scoped .venv-pantheon provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON"
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector .venv-pantheon/bin/python -m pytest -q deploy/collector/tests",
+      "exit_status": 0,
+      "result": "342 passed, 6 skipped in 32.18s; optional Docker/browser tests skipped. Follow-up status route-error locking verified by the focused runs below."
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector .venv-pantheon/bin/python -m pytest -q deploy/collector/tests/test_close_capture_venue_gate.py deploy/collector/tests/test_spiders_and_pollers.py deploy/collector/tests/test_transient_recovery.py",
+      "exit_status": 0,
+      "result": "104 passed in 19.28s after final code edits"
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector .venv-pantheon/bin/python -m pytest -q deploy/collector/tests/test_auto_pause.py deploy/collector/tests/test_real_source_repair.py",
+      "exit_status": 0,
+      "result": "43 passed in 2.32s after final status route-error locking"
+    },
+    {
+      "command": "pytest new test_close_capture_venue_gate.py against git archive origin/dev 2de60b76917413c59628cd8e653e502400d36282 (collector package path set to archive)",
+      "exit_status": 1,
+      "expected_failure": true,
+      "result": "11 failed in 1.90s; all new regressions fail on unchanged dev. Cross-process tests assign gate directory after construction so baseline fails actual >=5/3 second spacing assertions, not an unsupported constructor argument."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/collector-gate-storage-final.json",
+      "exit_status": 0,
+      "result": "passed; zero failures; both new runtime budget bound_proof needles verified directly in their source files"
+    },
+    {
+      "command": "systemd-analyze calendar --iterations=3 'Mon..Fri *-*-* 17..22:00/20:00 Asia/Taipei'; systemd-analyze calendar --iterations=2 'Mon..Fri *-*-* 23:00:00 Asia/Taipei'",
+      "exit_status": 0,
+      "result": "both calendar expressions parse and produce the intended 20-minute late cadence and 23:00 final tick"
+    },
+    {
+      "command": "python3 -m compileall -q deploy/collector/collector_stack; git diff --check",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "15 original close ticks (14:40..17:00) + 18 late ticks (17:20..23:00), Mon-Fri excluding known holidays. Six-hourly timers unchanged.",
+    "requests": "Normal day remains one request per venue. Worst-case +18 requests/venue/trading day, +36 aggregate; one venue failing does not re-request the captured venue.",
+    "gate_files": "Five configured gated hosts x 50 B <=250 B; overwrite same locked inode, zero daily growth after creation. Remove obsolete gates only with collectors stopped; legacy arxiv-api.lock no longer used.",
+    "ledgers": "Two files x <=400 dates; standard close run-id shape measured 26824 B/file at 400 dates, ~134 B aggregate growth/captured trading day until cap; oldest ISO dates pruned on each successful write; atomic temp cleaned on error.",
+    "snapshots": "Two current venue/date records, ~1 KB per existing state/status copy; replacement, zero retained history growth/day; existing state lock reused.",
+    "bundles": "Continuous failure adds <=18 empty partial bundles/venue/day; measured offline 753 B TWSE, 787 B TPEx => +13554/+14166 B/day excluding shared index. Measurements, not hard byte caps. Existing daily 90-day pruner: <=2970 close runs/venue, <=1620 extra late runs. Successful capture volume unchanged.",
+    "manifest": "docs/operations/storage-manifest.json runtime_budgets entries Collector host request gates / Collector same-day-close ledgers and existing close status snapshots"
+  },
+  "hosted_acceptance": {
+    "status": "pending release-owner installation and natural trading-day observation; no hosted proof claimed",
+    "owner": "4d1476a3 (operator consent for installation)",
+    "read_only_checks": [
+      "journalctl -u 'pantheon-collector@*' -u pantheon-collector-close.service: quote gate_host/interval request timestamps from first trading-day six-hourly TWSE burst and close ticks; same host >= policy interval apart",
+      "Read existing collector status.json / bundles/status.json close_capture entries and same-day-close ledgers; verify per-venue trade date, state, attempts, failure time, <=400 dates and 50-byte gates",
+      "On next natural miss quote late request/capture time after 17:00 and skipped captured venue; if no miss occurs leave this conditional proof pending"
+    ]
+  },
+  "residual_findings": [
+    {
+      "class": "RC3 existing collector bundle/index retention",
+      "owner": "cb4f6795 / RC3 coordinator",
+      "finding": "Existing shared bundle index and aggregate bundle bytes have no hard cap. This task retains daily 90-day pruning and records incremental late-retry run/byte estimates; coordinator retains cap disposition."
+    },
+    {
+      "class": "Late-close-day persona pool publication fragility (existing class-row finding)",
+      "owner": "77b586b6",
+      "finding": "Late collector recovery does not itself replay the 10:00Z refused persona pool publications; persona-loop owner retains disposition recorded in register PR 8178."
+    }
+  ]
+}

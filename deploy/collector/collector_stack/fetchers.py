@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import fcntl
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import logging
 import re
 import time
@@ -280,14 +280,15 @@ def host_request_gate(directory: Path, url: str, interval: float):
                 delay = finished + max(interval, previous_interval) - time.time()
                 if delay > 0:
                     time.sleep(delay)
+
             def record():
                 lock.seek(0)
                 lock.truncate()
                 lock.write(f"{time.time():024.6f} {interval:024.6f}\n")
                 lock.flush()
+
             # Reserve before sending too: a killed process still leaves a cooldown.
             record()
-            logger.info("collector gate host=%s interval=%s", host, interval)
             try:
                 yield
             finally:
@@ -360,7 +361,11 @@ class PolicyEnforcedFetcher:
             raise CollectorConfigError(
                 f"source {self.policy.source_id} exceeded max_connections={self.max_connections}"
             )
-        if self.request_gate_dir is None and self.request_count > 0 and self.policy.min_interval_seconds > 0:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        shared_gate = self.request_gate_dir is not None and (
+            host.endswith(".twse.com.tw") or host.endswith(".tpex.org.tw") or host == "export.arxiv.org"
+        )
+        if not shared_gate and self.request_count > 0 and self.policy.min_interval_seconds > 0:
             self.sleep_calls.append(self.policy.min_interval_seconds)
             self.sleep_fn(self.policy.min_interval_seconds)
 
@@ -383,14 +388,15 @@ class PolicyEnforcedFetcher:
 
         self.request_count += 1
         self._active_connections += 1
-        logger.info("collector request source=%s kind=%s %s %s", self.policy.source_id, self.policy.fetcher, method, url)
         entry: dict[str, Any] = {"url": url, "status": None, "bytes": 0}
         self.request_log.append(entry)
         try:
-            from contextlib import nullcontext
             gate = (host_request_gate(self.request_gate_dir, url, self.policy.min_interval_seconds)
-                    if self.request_gate_dir is not None else nullcontext())
+                    if shared_gate else nullcontext())
             with gate:
+                logger.info("collector request source=%s kind=%s %s %s gate_host=%s interval=%s",
+                            self.policy.source_id, self.policy.fetcher, method, url,
+                            host if shared_gate else None, self.policy.min_interval_seconds)
                 response = self.transport.request(
                     url,
                     method=method,
