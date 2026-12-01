@@ -56,6 +56,16 @@ _DEDUPE_KEY_EXPR = (
     "END)"
 )
 _TENANT_SCOPE_EXPR = "COALESCE(payload->'metadata'->>'tenant_id', '')"
+# Python ``str.strip()`` whitespace, so a stored key matches the way the inherited in-memory dedupe normalizes it
+# (``_metadata_text``): replay mode indexed the stripped key, so a padded stored key must dedupe an unpadded new one.
+_PY_STRIP_CHARS_SQL = "E'" + "".join(
+    f"\\u{code:04x}"
+    for code in (
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x85, 0xA0, 0x1680,
+        *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+    )
+) + "'"
+_NORMALIZED_DEDUPE_KEY_EXPR = f"BTRIM({_DEDUPE_KEY_EXPR}, {_PY_STRIP_CHARS_SQL})"
 _OBJECT_ID_EXPR = (
     "(CASE record_type "
     "WHEN 'source_record' THEN payload->>'source_id' "
@@ -73,6 +83,12 @@ _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
     (
         "source_evidence_dedupe_lookup_idx",
         f"(record_type, {_DEDUPE_KEY_EXPR}, append_id DESC, {_TENANT_SCOPE_EXPR})",
+    ),
+    (
+        # Lazy write dedupe (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201): the stripped stored key per
+        # tenant, so existing padded keys dedupe without replaying the table at start.
+        "source_evidence_dedupe_norm_lookup_idx",
+        f"(record_type, {_NORMALIZED_DEDUPE_KEY_EXPR}, {_TENANT_SCOPE_EXPR}, append_id DESC)",
     ),
     (
         "source_evidence_object_id_lookup_idx",
@@ -95,6 +111,11 @@ SOURCE_RECORD_PAGE_MAX = 1000
 # writes, so writes now dedupe against the indexed owner rows instead.  "1" restores the full replay at start
 # (the behaviour before this task) as an operator fallback.
 EVIDENCE_STARTUP_REPLAY_ENV = "SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY"
+
+
+def _metadata_dedupe_text(metadata: Any, field: str) -> str:
+    value = metadata.get(field) if isinstance(metadata, dict) else None
+    return str(value).strip() if value not in (None, "") else ""
 
 
 def _startup_replay_enabled() -> bool:
@@ -561,11 +582,16 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
     def _lazy_dedupe_hit(self, record_type: str, metadata: Any, tenant_id: str | None, own_id: str) -> Any | None:
         """The stored record that already owns this dedupe key for this tenant, read from the indexed owner table."""
         field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
-        value = metadata.get(field) if isinstance(metadata, dict) else None
-        key = str(value).strip() if value not in (None, "") else ""
+        key = _metadata_dedupe_text(metadata, field)
         if not key:
             return None
-        existing = self._read_by_dedupe(record_type, field, key, tenant_id)
+        sql = (
+            f"SELECT payload FROM {self.table} "
+            f"WHERE record_type = %s AND {_NORMALIZED_DEDUPE_KEY_EXPR} = %s AND {_TENANT_SCOPE_EXPR} = %s "
+            "ORDER BY append_id DESC LIMIT 1"
+        )
+        records = self._fetch_records(sql, (record_type, key, tenant_id or ""), record_type, tenant_id=tenant_id)
+        existing = next((r for r in records if _metadata_dedupe_text(r.metadata, field) == key), None)
         if existing is None:
             return None
         existing_id = existing.source_id if record_type == "source_record" else existing.evidence_item_id

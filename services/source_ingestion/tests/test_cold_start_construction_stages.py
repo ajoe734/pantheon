@@ -209,6 +209,62 @@ def test_restarted_lazy_repository_dedupes_and_reads_like_the_replay(pg_table):
     assert _held(lazy) == len(lazy._source_records)
 
 
+@pytest.mark.parametrize("startup_replay", [True, False])
+def test_padded_stored_dedupe_keys_dedupe_like_the_replay_across_restart_and_tenants(pg_table, startup_replay):
+    """The inherited replay stripped stored dedupe keys; lazy write dedupe must match a padded stored key too."""
+    from services.knowledge.evidence.models import EvidenceItem
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    dsn, table = pg_table
+    padded = "  shared  "
+    writer = PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=startup_replay)
+    writer.add_source_record(SourceRecord.from_dict(_source_payload(1, dedupe=padded)))
+    writer.add_evidence_item(EvidenceItem.from_dict(
+        {**_item_payload(1), "metadata": {"tenant_id": "pantheon-dev", "evidence_dedupe_key": "\t" + padded}}))
+
+    # Same process: an unpadded key resolves to the padded stored owner.
+    assert writer.add_source_record(SourceRecord.from_dict(_source_payload(2, dedupe="shared"))).source_id == "src-000001"
+
+    # After a restart (no replay in lazy mode): source and evidence both dedupe against the padded stored key.
+    restarted = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=startup_replay)
+    assert restarted.add_source_record(SourceRecord.from_dict(_source_payload(3, dedupe=" shared"))).source_id == "src-000001"
+    second = EvidenceItem.from_dict(
+        {**_item_payload(1), "evidence_item_id": "ev-second", "metadata": {"tenant_id": "pantheon-dev", "evidence_dedupe_key": "shared"}})
+    assert restarted.add_evidence_item(second).evidence_item_id == "ev-000001"
+
+    # Another tenant with the same key owns its own record.
+    other = restarted.add_source_record(SourceRecord.from_dict(_source_payload(4, tenant="tenant-b", dedupe="shared")))
+    assert other.source_id == "src-000004"
+    other_item = EvidenceItem.from_dict(
+        {**_item_payload(4, tenant="tenant-b"), "metadata": {"tenant_id": "tenant-b", "evidence_dedupe_key": padded}})
+    assert restarted.add_evidence_item(other_item).evidence_item_id == "ev-000004"
+    # And a later padded write in that tenant dedupes to it, not to the first tenant's owner.
+    assert restarted.add_source_record(
+        SourceRecord.from_dict(_source_payload(5, tenant="tenant-b", dedupe="shared\n"))).source_id == "src-000004"
+
+    final = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=False)
+    assert sorted(s.source_id for s in final.list_source_records(tenant_id="pantheon-dev")) == ["src-000001"]
+    assert sorted(i.evidence_item_id for i in final.list_evidence_items(tenant_id="pantheon-dev")) == ["ev-000001"]
+    assert sorted(s.source_id for s in final.list_source_records(tenant_id="tenant-b")) == ["src-000004"]
+    assert sorted(i.evidence_item_id for i in final.list_evidence_items(tenant_id="tenant-b")) == ["ev-000004"]
+
+
+def test_lazy_write_dedupe_reads_the_normalized_key_index(pg_table):
+    psycopg = pytest.importorskip("psycopg")
+    from services.source_ingestion import pg_store
+
+    dsn, table = pg_table
+    PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=False)
+    sql = (
+        f"SELECT payload FROM {table} WHERE record_type = %s AND {pg_store._NORMALIZED_DEDUPE_KEY_EXPR} = %s "
+        f"AND {pg_store._TENANT_SCOPE_EXPR} = %s ORDER BY append_id DESC LIMIT 1"
+    )
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("SET enable_seqscan = off")
+        plan = json.dumps(conn.execute(f"EXPLAIN (FORMAT JSON) {sql}", ("source_record", "shared", "pantheon-dev")).fetchone()[0])
+    assert "source_evidence_dedupe_norm_lookup_idx" in plan
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Distillation queue: the constructing thread's SQLite work does not grow with the queue file.
 # ----------------------------------------------------------------------------------------------------------------
