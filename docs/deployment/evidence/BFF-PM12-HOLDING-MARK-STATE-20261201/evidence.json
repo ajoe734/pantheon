@@ -4,7 +4,33 @@
   "reviewer": "Claude2",
   "register_class": "RC6 WP6.3",
   "scope": "Holdings quote diagnostics and telemetry-only freshness; serving binding, cockpit, valuation producer and market admission unchanged.",
-  "validation": [],
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter provisioned; imports verified from foreign cwd."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py",
+      "exit_code": 2,
+      "result": "Initial collection failed on misplaced new assertions; corrected before final verification."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py",
+      "exit_code": 1,
+      "result": "76 passed, 8 new failure-reason cases failed because the fixture had no prior quote. Existing regressions and exact recorded rows passed."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py -k 'preserve_producer_valuation_failure_reason or recorded_20261201'",
+      "exit_code": 1,
+      "result": "2 passed, 8 failed; new quote fixture missing required source_ref, so producer ignored it. Fixed fixture provenance; no product or existing test relaxed."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py -k 'preserve_producer_valuation_failure_reason or recorded_20261201'",
+      "exit_code": 0,
+      "result": "10 passed, 74 deselected in 6.81s."
+    }
+  ],
   "hosted_acceptance": {
     "status": "pending",
     "owner": "coordinator",
@@ -18,8 +44,58 @@
     "cap": "No new retained runtime state.",
     "cleanup": "Response lifetime only; no storage registration required."
   },
-  "changed_assertions": [],
-  "residual_findings": [],
+  "changed_assertions": [
+    {
+      "test": "test_portfolio_holdings_valid_mark_then_failed_valuation_is_unavailable",
+      "assertion": "item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "unavailable; stale_or_future_market_marks; last known 2405.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_expired_mark_is_stale_not_available",
+      "assertion": "item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "stale; null failure reason; last known 2405.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_producer_value_portfolio_expired_counterexample",
+      "assertion": "entry[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "unavailable; stale_or_future_market_marks; last known 2405.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar_projection",
+      "assertion": "pre_item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "telemetry mark_stale; null failure reason; last known 2385.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar_projection",
+      "assertion": "missed_item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "BFF calendar rejection; null failure reason; last known 2385.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_stock_future_with_telemetry_mark_stale_stays_stale",
+      "assertion": "item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "stock future stale; null failure reason; last known 97.1",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    }
+  ],
+  "residual_findings": [
+    {
+      "finding": "Telemetry runtime_summary emits mark_unavailable_reason on a failed valuation only inside the matching prior-mark branch. With no prior quote, _valuation_failure is stored but the position row omits its reason, so this BFF change returns null as contracted.",
+      "source": "services/telemetry/runtime_summary.py:_rebuild_positions (matching mark branch around line 645)",
+      "reproduction": "_projected_paper_summary(marks=None, extra_events=[_failed_valuation_heartbeat()]) has a position with no mark_unavailable_reason.",
+      "disposition": "Out of scoped BFF artifacts; coordinator must attach the missing producer reason case to its owning register class before closing the chain. No producer edit in this task."
+    }
+  ],
   "fixture_provenance": {
     "source_files": [
       {
@@ -2983,5 +3059,11 @@
         "GET /api/v1/telemetry/{runtime_id}/summary"
       ]
     }
+  },
+  "implementation": {
+    "telemetry_stale": "True iff source_issues contains STALE_TELEMETRY. Existing stale_telemetry filter and stale_row_count already consume this flag and now follow its corrected meaning without duplicate filter logic.",
+    "mark_unavailable_reason": "Copy nullable position failure code only in existing failed-valuation branch; other mark states return null.",
+    "last_known_mark_price": "For nonavailable marks preserve position last_known_mark_price, or the quote price before BFF clears a stale mark; available marks return null.",
+    "null_rules": "Existing mark_price, market_value, notional and unrealized_pnl rules remain unchanged."
   }
 }

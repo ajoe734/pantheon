@@ -3,11 +3,10 @@ from __future__ import annotations
 import functools
 import json
 from pathlib import Path
-
-import pytest
 import tempfile
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from services.control_plane.bff.agora.performance import service as agora_perf_service
@@ -1942,9 +1941,9 @@ def test_portfolio_holdings_carry_projected_mark_and_signed_market_value(monkeyp
     assert item["currency"] is None
     assert item["average_price"] is None
     assert item["unrealized_pnl"] is None
-
     assert item["mark_unavailable_reason"] is None
     assert item["last_known_mark_price"] is None
+
 
 def test_portfolio_holdings_without_valuation_mark_stay_unavailable(monkeypatch) -> None:
     summary = _projected_paper_summary(marks=None)
@@ -1954,9 +1953,9 @@ def test_portfolio_holdings_without_valuation_mark_stay_unavailable(monkeypatch)
     assert item["market_value"] is None
     assert item["mark_status"] == "unavailable"
     assert item["last_mark_at"] is None
-
     assert item["mark_unavailable_reason"] is None
     assert item["last_known_mark_price"] is None
+
 
 def test_portfolio_holdings_ignore_cross_symbol_mark(monkeypatch) -> None:
     summary = _projected_paper_summary(
@@ -2009,6 +2008,116 @@ def test_portfolio_holdings_valid_mark_then_failed_valuation_is_unavailable(monk
     # The last known quote keeps its own as-of and provenance, never the heartbeat time.
     assert item["last_mark_at"] == as_of
     assert item["mark_source_ref"] == "source-ingest://snapshots/a"
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        ("marks_unavailable", "missing_market_marks"),
+        ("marks_unavailable", "invalid_market_mark"),
+        ("marks_unavailable", "stale_or_future_market_marks"),
+        ("invalid_ledger", "open_book_missing_fill_as_of"),
+        ("invalid_ledger", "invalid_cash_ledger"),
+        ("invalid_ledger", "futures_position_missing_entry_price"),
+        ("invalid_ledger", "flat_book_missing_fill_as_of"),
+        ("invalid_drawdown_series", None),
+    ],
+)
+def test_portfolio_holdings_preserve_producer_valuation_failure_reason(monkeypatch, status, code) -> None:
+    summary = _projected_paper_summary(
+        marks=[{
+            "symbol": "2330.TW", "price": 2405.0, "as_of": _recent_as_of(),
+            "source_ref": "source-ingest://snapshots/a",
+        }],
+        extra_events=[_failed_valuation_heartbeat(status=status, code=code)],
+    )
+    (position,) = summary["positions"]
+    assert position["mark_unavailable_reason"] == (code or status)
+    (item,) = _alpha_holdings(monkeypatch, summary)
+    assert item["mark_status"] == "unavailable"
+    assert item["mark_unavailable_reason"] == (code or status)
+    assert item["last_known_mark_price"] == 2405.0
+    assert item["last_mark_at"] == _recent_as_of()
+    assert item["telemetry_stale"] is False
+    assert item["mark_price"] is None
+    assert item["market_value"] is None
+    assert item["notional"] is None
+    assert item["unrealized_pnl"] is None
+
+
+@pytest.mark.parametrize("stale_summary", [False, True])
+def test_portfolio_holdings_recorded_20261201_rows_and_telemetry_only_filter(monkeypatch, stale_summary) -> None:
+    from services.control_plane.bff.pm12 import service as pm12_service
+
+    # These are the unmodified saved owner DTOs, including full position rows,
+    # valuation failures and quote provenance; no dependency on a local home dir.
+    evidence_path = Path(__file__).resolve().parents[3] / (
+        "docs/deployment/evidence/BFF-PM12-HOLDING-MARK-STATE-20261201/evidence.json"
+    )
+    evidence = json.loads(evidence_path.read_text())
+    telemetry = evidence["recorded_hosted_telemetry_summaries"]
+    saved_rows = evidence["recorded_hosted_bff_holdings"]["data"]["items"]
+    stale_runtime_id = "rt-3252fa75"
+    if stale_summary:
+        # Negative control: only the telemetry freshness flag is changed.
+        telemetry[stale_runtime_id]["stale"] = True
+    runtimes = []
+    for row in saved_rows:
+        summary = telemetry[row["runtime_id"]]
+        runtimes.append({
+            "id": summary["binding_id"],
+            "binding_id": summary["binding_id"],
+            "runtime_id": row["runtime_id"],
+            "capital_pool_id": row["capital_pool_id"],
+            "persona_id": row["persona_id"],
+            # Lookup metadata is absent from the saved responses, so provide a
+            # test-local reference; positions and summary DTOs stay unchanged.
+            "persona_capital_binding_id": f"binding-{row['runtime_id']}",
+            "status": "active",
+            "deployment_stage": "paper",
+        })
+    monkeypatch.setattr(pm12_service, "_default_utc_now", lambda: "2026-12-01T06:50:33Z")
+    client = _portfolio_store(monkeypatch, extra_runtime_bindings=runtimes, telemetry=telemetry)
+    params = {"runtime_id": ",".join(telemetry)}
+    response = client.get("/bff/management/portfolio-book/holdings", headers=HEADERS, params=params)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    items = {row["runtime_id"]: row for row in data["items"]}
+    assert len(items) == 3
+    expected_prices = {"rt-3252fa75": 227.5, "rt-ad81501b": 2280.0, "rt-3b65a843": 96.9}
+    for saved in saved_rows:
+        row = items[saved["runtime_id"]]
+        is_stale = stale_summary and row["runtime_id"] == stale_runtime_id
+        for field in ("holding_id", "symbol", "instrument_id", "quantity", "average_price", "realized_pnl"):
+            assert row[field] == saved[field]
+        assert row["telemetry_stale"] is is_stale
+        assert row["source_status"] == ("stale" if is_stale else "ok")
+        assert row["risk_state"] == ("stale_telemetry" if is_stale else "paper_exposure")
+        assert [issue["code"] for issue in row["source_issues"]] == (["STALE_TELEMETRY"] if is_stale else [])
+        assert row["mark_status"] == "unavailable"
+        assert row["mark_unavailable_reason"] == "missing_market_marks"
+        assert row["last_known_mark_price"] == expected_prices[row["runtime_id"]]
+        assert row["last_mark_at"] == "2026-11-30T00:00:00Z"
+        assert row["mark_source_ref"] == saved["mark_source_ref"]
+        for field in ("mark_price", "market_value", "notional", "unrealized_pnl"):
+            assert row[field] is None
+    assert data["summary"]["stale_row_count"] == int(stale_summary)
+    assert data["summary"]["source_coverage"]["stale_row_count"] == int(stale_summary)
+    for filter_value in (True, False):
+        filtered = client.get(
+            "/bff/management/portfolio-book/holdings", headers=HEADERS,
+            params={**params, "stale_telemetry": str(filter_value).lower()},
+        )
+        assert filtered.status_code == 200, filtered.text
+        filtered_data = filtered.json()["data"]
+        expected_ids = {stale_runtime_id} if stale_summary else set()
+        if not filter_value:
+            expected_ids = set(telemetry) - expected_ids
+        assert {row["runtime_id"] for row in filtered_data["items"]} == expected_ids
+        assert filtered_data["summary"]["holding_count"] == len(expected_ids)
+        expected_stale_count = int(stale_summary and filter_value)
+        assert filtered_data["summary"]["stale_row_count"] == expected_stale_count
+        assert filtered_data["summary"]["source_coverage"]["stale_row_count"] == expected_stale_count
 
 
 def test_portfolio_holdings_expired_mark_is_stale_not_available(monkeypatch) -> None:
@@ -2104,6 +2213,8 @@ def test_portfolio_holdings_later_valid_snapshot_recovers_after_failure(monkeypa
     (item,) = _alpha_holdings(monkeypatch, summary)
     assert item["mark_status"] == "available"
     assert item["mark_price"] == 2410.0
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] is None
 
 
 _CLOSING_FILL = {
@@ -2114,8 +2225,6 @@ _CLOSING_FILL = {
     "metadata": {"symbol": "2330.TW"},
 }
 
-    assert item["mark_unavailable_reason"] is None
-    assert item["last_known_mark_price"] is None
 
 def _alpha_holdings_response(monkeypatch, summary):
     client = _portfolio_store(monkeypatch, telemetry={"runtime-alpha": summary})
