@@ -925,35 +925,42 @@ def test_replay_lookup_does_not_expose_a_running_or_released_turn(tmp_path):
                               "participant_scope": "persona-chair:synthesis"}).status_code == 404
 
 
-def test_consultation_client_reads_and_verifies_the_replayed_contribution(tmp_path, monkeypatch):
+def test_recovery_reader_reads_and_verifies_the_replayed_contribution(tmp_path, monkeypatch):
     import io
+    import urllib.error
+    import urllib.parse
     import urllib.request
-    from services.consultation.provider import HttpContributionProvider, provider_idempotency_key
     from consultation_provider import CONSULTATION_REPLAY_PATH, replay_idempotency_key
-    app, _store, key, stored = _replay_app(tmp_path)
-    assert key == provider_idempotency_key("tenant-dev", "mtg-10c3352ec89c3bfd", "persona-chair:synthesis")
+    from scripts.recover_meeting_action_review import ProviderReplayReader, provider_replay_key
+    from services.consultation.provider import ContributionBlocked, HttpContributionProvider
+    app, _store, key, _stored = _replay_app(tmp_path)
     client = TestClient(app)
     seen = []
 
     def urlopen(request, timeout):
-        seen.append(request.full_url)
+        seen.append((request.full_url, request.get_header("Idempotency-key")))
+        if request.full_url.endswith("/contributions"):
+            raise urllib.error.URLError("stop after capturing the normal turn key")
         reply = client.post(urllib.parse.urlsplit(request.full_url).path, content=request.data,
                             headers=dict(request.header_items()))
         if reply.status_code >= 400:
             raise urllib.error.HTTPError(request.full_url, reply.status_code, "x", {}, None)
         return io.BytesIO(reply.content)
 
-    import urllib.error
-    import urllib.parse
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    provider = HttpContributionProvider(endpoint="http://adapter:8104" + CONSULTATION_CONTRIBUTION_PATH,
-                                        bearer_token=TOKEN, service_actor=ACTOR, timeout_seconds=5)
-    contribution, source = provider.read_completed(
+    endpoint = "http://adapter:8104" + CONSULTATION_CONTRIBUTION_PATH
+    # The reader derives exactly the key the normal Consultation client sends for the chair turn.
+    with pytest.raises(Exception):
+        HttpContributionProvider(endpoint=endpoint, bearer_token=TOKEN, service_actor=ACTOR, timeout_seconds=5).obtain(
+            tenant_id="tenant-dev", request={"request_id": "mtg-10c3352ec89c3bfd"},
+            participant_scope="persona-chair:synthesis")
+    assert seen.pop()[1] == key == provider_replay_key("tenant-dev", "mtg-10c3352ec89c3bfd", "persona-chair:synthesis")
+    assert replay_idempotency_key("a", "b", "c") == provider_replay_key("a", "b", "c")
+    reader = ProviderReplayReader(endpoint=endpoint, bearer_token=TOKEN, service_actor=ACTOR, timeout_seconds=5)
+    contribution, source = reader.read_completed(
         tenant_id="tenant-dev", request_id="mtg-10c3352ec89c3bfd", participant_scope="persona-chair:synthesis")
-    assert seen == ["http://adapter:8104" + CONSULTATION_REPLAY_PATH]
+    assert seen == [("http://adapter:8104" + CONSULTATION_REPLAY_PATH, None)]
     assert contribution.participant_ref == "persona-chair" and contribution.request_id == "mtg-10c3352ec89c3bfd"
     assert source["idempotency_key"] == key and len(source["response_sha256"]) == 64
-    from services.consultation.provider import ContributionBlocked
     with pytest.raises(ContributionBlocked):
-        provider.read_completed(tenant_id="tenant-dev", request_id="mtg-missing", participant_scope="persona-chair:synthesis")
-    assert replay_idempotency_key("a", "b", "c") == provider_idempotency_key("a", "b", "c")
+        reader.read_completed(tenant_id="tenant-dev", request_id="mtg-missing", participant_scope="persona-chair:synthesis")

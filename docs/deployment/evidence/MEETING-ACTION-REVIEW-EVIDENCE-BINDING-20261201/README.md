@@ -62,8 +62,10 @@ Added, on existing owner mechanisms:
 - adapter `POST /api/openclaw-adapter/consultation/contributions/replay`: service-token,
   service-actor and tenant-header checked; derives the key itself from tenant/meeting/scope;
   returns only a `completed` row; read-only (no claim, no release, no model turn).
-- `HttpContributionProvider.read_completed`: verifies the derived key and the qualified
-  contribution identity; returns the replay key and SHA-256 of the stored response as source.
+- `scripts/recover_meeting_action_review.py::ProviderReplayReader`: derives the same key the
+  normal `HttpContributionProvider.obtain` sends for the chair turn (tested), verifies it
+  against the adapter receipt and the qualified contribution identity, and returns the
+  replay key and SHA-256 of the stored response as the source.
 - `meetings.recover_filtered_chair_review` (preview/apply): on every call re-checks tenant,
   closed frozen meeting, chair, contribution identity (tenant/meeting/persona/chair),
   outcome equality with the frozen synthesis, the unique explicit review for this ticket,
