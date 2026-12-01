@@ -8,6 +8,13 @@
     "6c17f13b6",
     "2a9aab981"
   ],
+  "reviewer_regression_repair": {
+    "rejected_pr": 8169,
+    "rejected_head": "5b35c294ff35b69494f520a1079bd5c0d0084d7f",
+    "refreshed_base_commit": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+    "scope": "Only the existing privacy harness fixture changes: replace monkeypatches of deleted detail route helpers with empty capability_skill_catalog and capability_tool_catalog methods on the service double. All privacy assertions and production behavior remain unchanged.",
+    "artifact_authorization": "Human/Ops added test_persona_subroute_private_visibility.py to this task's canonical artifact contract on 2026-12-01 before redispatch."
+  },
   "delivery_state": {
     "source": "ready_for_independent_review",
     "hosted": "not_deployed_or_accepted_by_this_task"
@@ -34,6 +41,18 @@
     "boundaries": "No changes to main.py MCP readers, MCP routes, broker calls, write authorization, recurring jobs or persistent writers."
   },
   "validation": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_subroute_private_visibility.py --maxfail=1",
+      "exit_code": 1,
+      "result": "Reproduced the reviewer regression before the fixture repair: setup AttributeError on deleted detail_routes._merged_skill_records; 1 error in 0.47s.",
+      "log": "/tmp/bff-risk-private-before-fix.log"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_subroute_private_visibility.py",
+      "exit_code": 0,
+      "result": "102 passed, 3 dependency deprecation warnings in 14.61s after the fixture repair on the refreshed dev base; terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-private-after-fix.log"
+    },
     {
       "command": "python3 scripts/dev/provision_python_distribution.py",
       "exit_code": 0,
