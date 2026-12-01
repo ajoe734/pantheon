@@ -9,7 +9,7 @@
     "work_package": "WP6.5",
     "path": "docs/operations/problem-register.md"
   },
-  "source_status": "ready_for_independent_review_artifact_contract_corrected",
+  "source_status": "blocked_build_input_inventory_outside_artifact_contract",
   "hosted_acceptance": "pending both source changes merging and current Dev release workflow; coordinator records exact-pair result",
   "anchor_commit": "a23348dde",
   "composes_with": "FE-TRADING-PULSE-BROWSER-QA-SOURCE-20261201 (execute-plans; Antigravity2 / Codex)",
@@ -159,7 +159,8 @@
     "entrypoint_loading": "Subprocess tests from foreign cwd with PYTHONPATH removed: absolute target-checkout caller --help exits 0; executable discovered API probe exits 77 (missing environment), not import error.",
     "workflow_contract": ".github/workflows/nonprod-deploy.yml existing supplementary browser QA invokes .target/scripts/run_dev_trading_pulse_readonly_qa.py; dev-acceptance-stage discovers the existing trading-pulse-operator probe. No workflow modified.",
     "git_diff_check": "passed",
-    "after_base_refresh": "Previous refresh of dev 4babb5333327140b65d42a0868c2d7fcc5467b6f passed 223 tests in 13.38s. After Human/Ops corrected the artifact contract, merged dev 2b8a2d249 as 28a128016 and repeated the full 223-test batch: terminal exit 0 in 10.08s. Subsequent changes update this evidence only."
+    "after_base_refresh": "Previous refresh of dev 4babb5333327140b65d42a0868c2d7fcc5467b6f passed 223 tests in 13.38s. After Human/Ops corrected the artifact contract, merged dev 2b8a2d249 as 28a128016 and repeated the full 223-test batch: terminal exit 0 in 10.08s. Subsequent changes update this evidence only.",
+    "latest_dispatch_recheck": "2026-12-01 owner redispatch: same 223-test focused command passed in 9.90s, terminal exit 0; provisioning terminal exit 0. Required Smoke acceptance remains red on the separate build-input reader inventory guard."
   },
   "ci_return_repair": {
     "pr": "https://github.com/ajoe734/pantheon/pull/8200",
@@ -187,6 +188,12 @@
       "owning_work_package": "Trading Pulse operator readability / coordinator",
       "finding": "Browser caller _is_probe excludes test/probe identities but lacks the API probe separate non_trading_identity_source exclusion. A future active Agora-servant binding without telemetry could therefore make the browser witness unproven (the API already tests the 404 case). Not reproduced in the two Dec 1 browser artifacts, which each excluded one probe.",
       "disposition": "Record in original register row and review handoff for coordinator disposition; no new task or product-runtime change in this scope."
+    },
+    {
+      "class": "RC1 WP1.4 / build-input reader inventory",
+      "owning_work_package": "DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117; pipeline coordinator f4c32790",
+      "finding": "PR #8200 Smoke reader guard fails against both its exact dev base and source head (287 errors each). Base non-reader digest is already outside the committed audit; the shared-facts import also changes both caller output-glob scope fingerprints.",
+      "disposition": "Recorded in RC6 WP6.5 register instance and owner blocker for Human/Ops contract extension or existing pipeline-owner inventory repair; exact inventory path is outside this task contract. No new task or dependency created."
     }
   ],
   "review": {
@@ -208,5 +215,45 @@
     "authority": "AI_COLLABORATION_GUIDE.md artifact-contract rule: only Human/Ops can revise contracts, while task is todo or blocked",
     "required_correction": "Human/Ops adds pantheon:acceptance/trading_pulse_facts.py through the governed artifact-contract command, preserving the old path for its deletion; then reopen and repeat exact-head handoff after refreshing dev if needed.",
     "boundary": "No task JSON or command runtime edited; no review approval reused; no hosted acceptance claimed."
+  },
+  "smoke_ci_return_diagnosis": {
+    "recorded_at": "2026-12-01T18:40:47.332544+00:00",
+    "failed_head": "f615347ee4e657ac9d3a0bdc51adf0e10055873d",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46701324505/job/142862925568",
+    "failure": "Build-input reader inventory guard: test_repository_readers_are_covered_by_build_input_inventory and test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 failed; placement test passed. Job terminal conclusion FAILURE; direct job logs collected through GitHub API while the containing run was still in progress.",
+    "guard_inventory": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "inventory_audit": {
+      "count": 303,
+      "sha256": "2c621b60445526f67e468a940a8375922ba013882312eeb3e6e9960983ee31fb"
+    },
+    "base_replay": {
+      "base": "2b8a2d249f10ccd176b664873ee0696d4c558986",
+      "error_count": 287,
+      "audit": {
+        "count": 305,
+        "sha256": "abddab544b18a343b4fc62644b507a44e45178cb195a8c49f28f84da5375069d"
+      },
+      "method": "Read-only source substitution using existing _reader_sites/_reader_guard_errors: scan current tracked sources, remove all branch-diff files, restore their git-show base sources when included by the source filter; use base tracked candidates. No assertion, worktree source or inventory changed. This is a diagnostic replay, not a passing pytest run."
+    },
+    "head_scan": {
+      "error_count": 287,
+      "audit": {
+        "count": 305,
+        "sha256": "0ca1304bc4c9118fbe25507ea83982e327bea68843f436c7639ecee224d8d804"
+      }
+    },
+    "owned_scope_delta": {
+      "sites": [
+        "out_dir.glob('trading-pulse-*')",
+        "d.glob('*.png')"
+      ],
+      "before_sha256": "95657c9a7f0e78bad760beec9c5d98a951ddad4c4cbd428366a905981aa7366c",
+      "after_sha256": "015af3fccc991f0478c56d477f17f5c40df7677e427f1b4b371260afe2bff893",
+      "reason": "Existing output/screenshot globs unchanged; added shared-facts import changes the guard module-binding signature. These source-owned non-reader sites require review in addition to existing base drift; no glob refactor is used to avoid the guard."
+    },
+    "bounded_diagnostic": "timeout 120 .venv-pantheon/bin/python3 /tmp/trading-pulse-reader-diagnostic.py; terminal exit 0; Python 3.12.3. Diagnostic temp script/report are not runtime writers or retained repository artifacts.",
+    "owner_lookup": "Governed show: original inventory task DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 and guard task CI-READER-GUARD-ON-SCANNED-CHANGES-20261201 both archived done; original inventory owner Antigravity2, guard owner Claude2; WP1.4 pipeline coordinator f4c32790. Existing open tooling PR #8197 also refreshes the same inventory and must compose with any correction.",
+    "required_correction": "Human/Ops must either add the exact guard_inventory path above to this task artifact contract (then reopen for source-owned review/refresh), or route current-dev inventory drift plus these two source-site fingerprints to the existing WP1.4 owner. No declared task dependency exists; do not block on either archived done task. After correction, refresh dev, rerun the guard and focused suite, and hand off PR #8200 for fresh exact-head Claude2 review.",
+    "boundary": "No workflow, guard assertion, inventory, caller, command runtime, canonical JSON, secret or hosted service changed during this diagnosis. Not merged, deployed or accepted."
   }
 }
