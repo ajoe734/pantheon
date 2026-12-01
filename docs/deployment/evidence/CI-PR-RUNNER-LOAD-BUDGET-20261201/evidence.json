@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "task_id": "CI-PR-RUNNER-LOAD-BUDGET-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "delivery_state": "merged_pending_hosted_acceptance",
+  "anchor_inventory_commit": "1839e56b74bedea37bc1e6a0c99fcf113c2b99e4",
+  "inventory_path": "docs/deployment/evidence/CI-PR-RUNNER-LOAD-BUDGET-20261201/ci-job-inventory.json",
+  "coordinator_decision": "Option 3: optimize scripts/ci_test_inventory.py while preserving AC2 halving against actual started-on-runner PR minutes and AC3 unchanged required check names and test selection.",
+  "changes_summary": {
+    "stage_0_ci_yml": "Removed dev from on.pull_request.branches; retained schedule (17 3 * * * on dev), workflow_dispatch (promote PRs and hosted probes), and non-dev pull_request branches (backend-dev-publish-20260429, master, main).",
+    "branch_ci_yml": [
+      "Restricted non-required jobs packaging (Python packaging provision) and research-suite (Research suite) with if: github.event_name != 'pull_request' || github.base_ref != 'dev' so both skip dev PRs while still running unconditionally on every dev push (cancel-in-progress: false), master PRs, hotfix/publish/master pushes, and workflow_dispatch.",
+      "Consolidated test-sweep from 12 shards (--jobs 3, 1 pytest process per file) to 2 shards (--of 2 --jobs 4 --batch-size 10 --timeout 300) running the exact same 853 subtraction-selected test files.",
+      "Parallelized independent service-directory pytest commands across the 4-vCPU runner (with -p no:cacheprovider and isolated per-service processes) inside service-suites-heavy, service-suites-runtime, and service-suites-misc with unchanged check names and test selection.",
+      "Unchanged: required dev checks (Commit trailers, Runtime mirror guard, Smoke acceptance, Service suites), dev push trigger, concurrency cancel policy, nonprod-deploy.yml, nightly-publish-cut.yml, all deploy scripts, and GitHub-hosted ubuntu-24.04 runners."
+    ],
+    "ci_test_inventory_py": "Added deterministic same-directory batching (plan_batches, run_batch, --batch-size default 10), explicit solo isolation for 5 stateful/timing-sensitive BFF files (ISOLATED_STATE_FILES) and 11 slow files (HEAVY_SOLO_FILES), junitxml per-file accounting, and automatic per-file run_one fallback on any batch failure, collection error, or timeout.",
+    "guard_tests_and_docs": "Added AC5 workflow-trigger and batching-parity tests in scripts/test_ci_stage0.py and scripts/test_branch_ci_gate_selection.py; documented PR vs dev-push vs nightly triggers and guard pointers in docs/conventions/GIT_WORKFLOW.md § 7.3 and § 8."
+  },
+  "ac2_pr_runner_minute_budget": {
+    "baseline_window_utc": "2026-11-24T12:00:00Z..2026-12-01T12:00:00Z",
+    "pr_head_pushes_7d": 1036,
+    "baseline_started_on_runner_min_7d": 85762.65,
+    "baseline_min_per_push": 82.78,
+    "halving_target_min_7d": 42881.33,
+    "halving_target_min_per_push": 41.39,
+    "projected_started_on_runner_min_7d": 37234.05,
+    "projected_min_per_push": 35.94,
+    "projected_reduction_min_7d": 48528.60,
+    "projected_reduction_pct": 56.58,
+    "projected_without_service_suites_parallel_min_7d": 41446.27,
+    "projected_without_service_suites_parallel_min_per_push": 40.01,
+    "projected_without_service_suites_parallel_reduction_pct": 51.67,
+    "baseline_started_pr_jobs_7d": 36954,
+    "projected_started_pr_jobs_7d": 8147,
+    "started_pr_jobs_reduction_pct": 77.95,
+    "methodology": "Per-job baseline from ci-job-inventory.json (7-day Actions API started-on-runner minutes excluding runner_id=0 queued-until-cancelled jobs). Test sweep ratio (15.36m/33.15m = 0.4633) combines GitHub Actions run 46622255434 setup savings (12->2 shards: 7.22m->1.20m), measured 27.3% CPU reduction from directory batching (shard 0/12: 476.8s->346.8s), and 4-vCPU concurrency (--jobs 3->4: 2.78x->3.7x). Service suites heavy/runtime/misc ratios use run 46622255434 step timings across 4 vCPUs (140/212, 155/226, 270/550).",
+    "per_job_7d_pr_minutes": [
+      {"workflow": "stage-0-ci.yml", "job_id": "discover", "baseline_min": 519.57, "projected_min": 0.0, "delta_min": -519.57, "baseline_per_push": 0.502, "projected_per_push": 0.0},
+      {"workflow": "stage-0-ci.yml", "job_id": "baseline", "baseline_min": 6410.92, "projected_min": 0.0, "delta_min": -6410.92, "baseline_per_push": 6.188, "projected_per_push": 0.0},
+      {"workflow": "stage-0-ci.yml", "job_id": "import-smoke-plan", "baseline_min": 295.90, "projected_min": 0.0, "delta_min": -295.90, "baseline_per_push": 0.286, "projected_per_push": 0.0},
+      {"workflow": "stage-0-ci.yml", "job_id": "image-import-smoke", "baseline_min": 18155.28, "projected_min": 0.0, "delta_min": -18155.28, "baseline_per_push": 17.524, "projected_per_push": 0.0},
+      {"workflow": "branch-ci.yml", "job_id": "trailers", "baseline_min": 358.33, "projected_min": 358.33, "delta_min": 0.0, "baseline_per_push": 0.346, "projected_per_push": 0.346},
+      {"workflow": "branch-ci.yml", "job_id": "generated-files", "baseline_min": 333.50, "projected_min": 333.50, "delta_min": 0.0, "baseline_per_push": 0.322, "projected_per_push": 0.322},
+      {"workflow": "branch-ci.yml", "job_id": "packaging", "baseline_min": 477.95, "projected_min": 0.0, "delta_min": -477.95, "baseline_per_push": 0.461, "projected_per_push": 0.0},
+      {"workflow": "branch-ci.yml", "job_id": "smoke", "baseline_min": 16755.37, "projected_min": 16755.37, "delta_min": 0.0, "baseline_per_push": 16.173, "projected_per_push": 16.173},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-postgres", "baseline_min": 4680.68, "projected_min": 4680.68, "delta_min": 0.0, "baseline_per_push": 4.518, "projected_per_push": 4.518},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-heavy", "baseline_min": 2699.12, "projected_min": 1782.44, "delta_min": -916.68, "baseline_per_push": 2.605, "projected_per_push": 1.721},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-runtime", "baseline_min": 2745.00, "projected_min": 1882.63, "delta_min": -862.37, "baseline_per_push": 2.650, "projected_per_push": 1.817},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-misc", "baseline_min": 4779.45, "projected_min": 2346.28, "delta_min": -2433.17, "baseline_per_push": 4.613, "projected_per_push": 2.265},
+      {"workflow": "branch-ci.yml", "job_id": "test-inventory-guard", "baseline_min": 300.73, "projected_min": 300.73, "delta_min": 0.0, "baseline_per_push": 0.290, "projected_per_push": 0.290},
+      {"workflow": "branch-ci.yml", "job_id": "test-sweep", "baseline_min": 18851.02, "projected_min": 8734.59, "delta_min": -10116.43, "baseline_per_push": 18.196, "projected_per_push": 8.431},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites", "baseline_min": 59.50, "projected_min": 59.50, "delta_min": 0.0, "baseline_per_push": 0.057, "projected_per_push": 0.057},
+      {"workflow": "branch-ci.yml", "job_id": "research-suite", "baseline_min": 8340.33, "projected_min": 0.0, "delta_min": -8340.33, "baseline_per_push": 8.051, "projected_per_push": 0.0}
+    ]
+  },
+  "measured_sweep_improvement_and_parity": {
+    "github_run_46622255434_baseline": {
+      "shards": 12,
+      "files_parsed": 851,
+      "sum_runner_min": 33.15,
+      "setup_and_install_min": 7.22,
+      "run_sweep_shard_min": 25.93,
+      "sum_process_secs": 4323.5,
+      "pre_pytest_startup_secs": 820.6
+    },
+    "local_shard0_of_12_apples_to_apples": {
+      "files": 73,
+      "unbatched_jobs3_batch1": {"wall_secs": 161, "sum_process_secs": 476.8, "passed_files": 73, "failed_files": 0, "tests_passed": 1049, "tests_skipped": 37, "tests_total": 1086},
+      "batched_jobs4_batch10": {"wall_secs": 113, "batches": 26, "passed_files": 73, "failed_files": 0, "fallbacks": 0, "tests_passed": 1049, "tests_skipped": 37, "tests_total": 1086},
+      "wall_reduction_pct": 29.81,
+      "exact_test_count_parity": true
+    },
+    "full_853_file_isolation_discovery": {
+      "total_sweep_files": 853,
+      "total_tests_executed": 13977,
+      "batches_passed_first_try": "150/156 (16-file probe across shards 0/2 and 1/2)",
+      "isolated_state_files_identified_and_verified_solo": [
+        {"file": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py", "solo_result": "19 passed in 13.32s"},
+        {"file": "services/control-plane/bff/tests/test_bff_management_cockpit.py", "solo_result": "33 passed in 18.34s"},
+        {"file": "services/control-plane/bff/tests/test_management_nl_assistant_provider.py", "solo_result": "82 passed in 19.36s"},
+        {"file": "services/control-plane/bff/tests/test_persona_main_residue.py", "solo_result": "10 passed in 27.69s"},
+        {"file": "services/control-plane/bff/tests/test_list_scope_classification.py", "solo_result": "5 passed in 1.21s"}
+      ],
+      "bff_agora_sqlite_collision_8154_note": "Separate pre-existing fixture-isolation instance, not modified here."
+    },
+    "service_suites_misc_parallel_local_check": {
+      "exit_code": 0,
+      "parallel_wall_secs": 347,
+      "sum_serial_secs": 991.5,
+      "wall_reduction_pct": 65.0,
+      "suites": {
+        "evolution": "619 passed, 3 skipped (106.62s)",
+        "execution": "1040 passed, 13 skipped (258.57s)",
+        "registry": "654 passed, 62 skipped (239.67s)",
+        "policy-learning": "145 passed, 5 skipped (42.90s)",
+        "persona": "702 passed, 1 skipped (343.73s)"
+      }
+    }
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters_or_persistent_writers": 0,
+    "new_runtime_files_or_caches": 0,
+    "nightly_schedule_cadence": "unchanged (17 3 * * * in .github/workflows/stage-0-ci.yml)",
+    "added_runner_minutes_per_day": 0.0
+  },
+  "verification": {
+    "changed_existing_assertions": [],
+    "commands": [
+      "/usr/bin/python3 -m unittest scripts/test_ci_stage0.py",
+      ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_stage0 scripts.test_ci_worker_sandbox_provision",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py scripts/test_dev_green_commit_deploy_trigger.py",
+      ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py run-shard --shard 0 --of 12 --jobs 4 --batch-size 10 --timeout 300"
+    ]
+  },
+  "hosted_acceptance_ac8": {
+    "status": "pending_post_merge_first_weekday",
+    "owner": "deploy_pipeline_coordinator_f4c32790",
+    "baseline_root_46602999841_waits_min": {"cut": 28, "deploy": 33, "admit": 33, "verdict": 32},
+    "target": "PR runner minutes per head push of stage-0-ci.yml + branch-ci.yml <= 41.39 min (half of 82.78 min baseline) and next Root job runner waits reported against 28/33/33/32 min."
+  },
+  "residual_findings": [
+    {
+      "id": "RES-STAGE0-NIGHTLY-PREEXISTING-RED",
+      "description": "All 7 nightly scheduled stage-0-ci.yml runs (17 3 * * * on dev) failed on 5 pre-existing red targets (Verify changed services for persona/governance-api/bff/cron and Docker build dry run for research-base), masking Import smoke outcomes at the workflow-run level.",
+      "scope_disposition": "Recorded as residual finding for problem-register triage; outside CI-PR-RUNNER-LOAD-BUDGET-20261201 scope."
+    },
+    {
+      "id": "RES-CLEANUP-MARKET-RUN-FILES-PYARROW-READERS",
+      "description": "scripts/test_cleanup_market_run_files.py::test_every_run_file_reader_in_the_code_is_listed fails solo when pyarrow is installed (unlisted tw_price_daily readers: services/execution/lean_runtime/instrument_candidates.py, services/source_ingestion/daily_bars_completion.py, services/source_ingestion/survivorship_attestation.py). Currently skipped in CI test-sweep because pyarrow is not installed in that job.",
+      "scope_disposition": "Recorded as residual finding for market-data / source-ingestion domain triage; outside CI-PR-RUNNER-LOAD-BUDGET-20261201 scope."
+    }
+  ]
+}

@@ -199,8 +199,12 @@ jobs:
             echo "execute-plans is a separate repository; remove the embedded frontend mirror" >&2
             exit 1
           fi
+  # Not required on dev branch protection; still runs unconditionally on every
+  # dev push (visible on the dev commit and gating dev-pair deploy), non-dev
+  # PRs, hotfix/publish/master pushes, and workflow_dispatch.
   packaging:
     name: Python packaging provision
+    if: ${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -715,43 +719,34 @@ jobs:
           # search tests import qdrant_client; take the pin from its own lock.
           python3 -m pip install "$(grep -E '^qdrant-client==' services/search/requirements.lock)"
 
-      - name: Run training-session service tests
+      - name: Run heavy service tests (parallel per service)
         if: ${{ !cancelled() }}
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
-          python3 -m pytest -q services/training-session
-
-      - name: Run search service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/search
-
-      - name: Run incidents service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/incidents
-
-      - name: Run postmortems service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/postmortems
-
-      - name: Run control_plane service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/control_plane \
+          set -euo pipefail
+          # Same 6 independent service suites, each in its own isolated pytest
+          # process (no shared conftest or cache) across the 4-vCPU runner.
+          mkdir -p "$RUNNER_TEMP/heavy-logs"
+          python3 -m pytest -q -p no:cacheprovider services/training-session >"$RUNNER_TEMP/heavy-logs/training-session.log" 2>&1 & p_ts=$!
+          python3 -m pytest -q -p no:cacheprovider services/search >"$RUNNER_TEMP/heavy-logs/search.log" 2>&1 & p_search=$!
+          python3 -m pytest -q -p no:cacheprovider services/incidents >"$RUNNER_TEMP/heavy-logs/incidents.log" 2>&1 & p_inc=$!
+          python3 -m pytest -q -p no:cacheprovider services/postmortems >"$RUNNER_TEMP/heavy-logs/postmortems.log" 2>&1 & p_pm=$!
+          rc=0
+          wait "$p_pm" || rc=1
+          python3 -m pytest -q -p no:cacheprovider services/control_plane \
             services/control-plane/bff/pm12/test_holdings_serving_binding.py \
-            services/control-plane/bff/test_persona_provisioning_route_security.py
-
-      - name: Run promotion service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/promotion
+            services/control-plane/bff/test_persona_provisioning_route_security.py >"$RUNNER_TEMP/heavy-logs/control_plane.log" 2>&1 & p_cp=$!
+          wait "$p_inc" || rc=1
+          python3 -m pytest -q -p no:cacheprovider services/promotion >"$RUNNER_TEMP/heavy-logs/promotion.log" 2>&1 & p_prom=$!
+          for pid in "$p_ts" "$p_search" "$p_cp" "$p_prom"; do
+            wait "$pid" || rc=1
+          done
+          for suite in training-session search incidents postmortems control_plane promotion; do
+            echo "::group::services/$suite"
+            cat "$RUNNER_TEMP/heavy-logs/$suite.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
 
   service-suites-runtime:
     name: Service suites (runtime)
@@ -776,35 +771,32 @@ jobs:
           python3 -m pip install -r services/capital/requirements.txt
           python3 -m pip install -r services/telemetry/requirements.txt
 
-      - name: Run openclaw-gateway-adapter service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/openclaw-gateway-adapter
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Run pantheon-persona-tools plugin tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 5
-        working-directory: integrations/openclaw/plugins/pantheon-persona-tools
-        run: |
-          npm ci
-          npm test
-
-      - name: Run telemetry service tests
+      - name: Run runtime service tests (parallel per service)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: |
-          python3 -m pytest -q services/telemetry
-
-      - name: Run capital service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        run: |
-          python3 -m pytest -q services/capital
+          set -euo pipefail
+          # Same 4 independent suites, each in its own isolated process across
+          # the 4-vCPU runner (no shared conftest or pytest cache).
+          mkdir -p "$RUNNER_TEMP/runtime-logs"
+          python3 -m pytest -q -p no:cacheprovider services/telemetry >"$RUNNER_TEMP/runtime-logs/telemetry.log" 2>&1 & p_tel=$!
+          python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter >"$RUNNER_TEMP/runtime-logs/openclaw-gateway-adapter.log" 2>&1 & p_gw=$!
+          python3 -m pytest -q -p no:cacheprovider services/capital >"$RUNNER_TEMP/runtime-logs/capital.log" 2>&1 & p_cap=$!
+          (cd integrations/openclaw/plugins/pantheon-persona-tools && npm ci && npm test) >"$RUNNER_TEMP/runtime-logs/pantheon-persona-tools.log" 2>&1 & p_npm=$!
+          rc=0
+          for pid in "$p_tel" "$p_gw" "$p_cap" "$p_npm"; do
+            wait "$pid" || rc=1
+          done
+          for suite in openclaw-gateway-adapter pantheon-persona-tools telemetry capital; do
+            echo "::group::$suite"
+            cat "$RUNNER_TEMP/runtime-logs/$suite.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
 
   service-suites-misc:
     name: Service suites (misc)
@@ -829,39 +821,32 @@ jobs:
           python3 -m pip install -r services/policy-learning/requirements.txt
           python3 -m pip install -r services/evolution/requirements.txt
 
-      - name: Run evolution service tests
+      - name: Run misc service tests (parallel per service)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: |
-          python3 -m pytest -q services/evolution
-
-      - name: Run execution service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/execution
-
-      - name: Run registry service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/registry
-
-      - name: Run policy-learning service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/policy-learning
-
-      - name: Run persona service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        env:
+          set -euo pipefail
+          # Same 5 independent service suites, each in its own isolated pytest
+          # process (no shared conftest or cache) across the 4-vCPU runner.
           # persona's rendered-compose test reads the profile-gated persona
           # service from docker-compose.yml (profiles: core, root).
-          COMPOSE_PROFILES: core
-        run: |
-          python3 -m pytest -q services/persona
+          mkdir -p "$RUNNER_TEMP/misc-logs"
+          COMPOSE_PROFILES=core python3 -m pytest -q -p no:cacheprovider services/persona >"$RUNNER_TEMP/misc-logs/persona.log" 2>&1 & p_persona=$!
+          python3 -m pytest -q -p no:cacheprovider services/execution >"$RUNNER_TEMP/misc-logs/execution.log" 2>&1 & p_execution=$!
+          python3 -m pytest -q -p no:cacheprovider services/registry >"$RUNNER_TEMP/misc-logs/registry.log" 2>&1 & p_registry=$!
+          python3 -m pytest -q -p no:cacheprovider services/evolution >"$RUNNER_TEMP/misc-logs/evolution.log" 2>&1 & p_evolution=$!
+          rc=0
+          wait "$p_evolution" || rc=1
+          python3 -m pytest -q -p no:cacheprovider services/policy-learning >"$RUNNER_TEMP/misc-logs/policy-learning.log" 2>&1 & p_policy=$!
+          for pid in "$p_persona" "$p_execution" "$p_registry" "$p_policy"; do
+            wait "$pid" || rc=1
+          done
+          for suite in evolution execution registry policy-learning persona; do
+            echo "::group::services/$suite"
+            cat "$RUNNER_TEMP/misc-logs/$suite.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
 
   # Every tracked test file runs in a required job unless it is listed in
   # docs/operations/ci-test-inventory.json with a reason and an owner.
@@ -895,7 +880,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [0, 1]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -913,7 +898,7 @@ jobs:
       - name: Run sweep shard
         timeout-minutes: 25
         run: |
-          python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 12 --jobs 3 --timeout 300
+          python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 2 --jobs 4 --batch-size 10 --timeout 300
 
   # Aggregator: keeps the required check name "Service suites" stable for
   # branch protection and .orchestrator/config.json required_status_checks.
@@ -942,8 +927,12 @@ jobs:
   # Own job (and venv) so the research dependency set (QuantLib, mlflow,
   # vectorbt, each pinned by its own requirements file) never shares an
   # interpreter with another suite. No known-failures list, deselect or skip.
+  # Not required on dev branch protection; runs unconditionally on every dev
+  # push (visible on the dev commit and gating dev-pair deploy), non-dev PRs,
+  # hotfix/publish/master pushes, and workflow_dispatch.
   research-suite:
     name: Research suite
+    if: ${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     needs:
