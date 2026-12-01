@@ -6,8 +6,22 @@
   "base_commit": "74719df6447ba6e379836ee811c2a47a78088df3",
   "source_anchors": [
     "6c17f13b6",
-    "2a9aab981"
+    "2a9aab981",
+    "c1b728b89320ea325aa289e53c18b20daf518f6f"
   ],
+  "ci_regression_repair": {
+    "pr": 8169,
+    "failed_head": "cd698de0f56db1af604ad41a9981c82ae2297eaf",
+    "refreshed_base_commit": "48e374547ffe7bbb77b4fcfeb8360894afd0b279",
+    "ci_run": "https://github.com/ajoe734/pantheon/actions/runs/46607089424",
+    "failed_jobs": {
+      "Test sweep (shard 2)": "test_mcp_tool_import.py collection failed with a partially initialized capability_catalog",
+      "Test sweep (shard 6)": "test_openclaw_ops_surface.py collection failed with the same partially initialized capability_catalog"
+    },
+    "root_cause": "Importing tools_integrations first imports capability_catalog, whose eager personas classifier import initializes personas.service, which imports the still-initializing catalog. Persona-first collection masked this cycle in the original focused batch.",
+    "repair": "Defer the classifier import until uses_persona_agent_profile is called, after catalog initialization. Add fresh-interpreter regression cases for integrations-first and personas-first imports; preserve the classifier and catalog behavior.",
+    "review": "The prior approval does not apply to this changed head; resubmit the committed repair and manifest to Claude for fresh exact-head review."
+  },
   "reviewer_regression_repair": {
     "rejected_pr": 8169,
     "rejected_head": "5b35c294ff35b69494f520a1079bd5c0d0084d7f",
@@ -41,6 +55,24 @@
     "boundaries": "No changes to main.py MCP readers, MCP routes, broker calls, write authorization, recurring jobs or persistent writers."
   },
   "validation": [
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_persona_subroute_private_visibility.py",
+      "exit_code": 0,
+      "result": "221 passed, 3 dependency deprecation warnings in 102.81s on refreshed dev 48e374547; includes both fresh-process import-order regression cases and the original privacy assertions. Terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-resume-contracts.log"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_openclaw_ops_surface.py",
+      "exit_code": 0,
+      "result": "11 passed, 1 dependency deprecation warning in 5.48s; standalone process reproducing shard 6 import order; terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-resume-openclaw.log"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_mcp_tool_import.py",
+      "exit_code": 0,
+      "result": "6 passed, 1 dependency deprecation warning in 4.48s; standalone process reproducing shard 2 import order; terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-resume-mcp.log"
+    },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_subroute_private_visibility.py --maxfail=1",
       "exit_code": 1,
