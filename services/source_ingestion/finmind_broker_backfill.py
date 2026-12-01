@@ -18,9 +18,9 @@ dataset (SOURCE-BROKER-TWO-YEAR-BACKFILL-HOSTED-20261127).
 * FinMind data is licence ``vendor_research`` and not redistributable. Nothing
   here writes to ``normalized/tw_price_daily`` or a side directory.
 
-Daily whole-market run (SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127): ``run_whole_market_session`` uses the
-same storage_objects request and parquet decode for one published session and writes compact top-20 buy and
-sell rows for every symbol into ``keyed/tw_broker_top`` plus one run receipt.
+Daily whole-market run: ``run_whole_market_session`` defaults to resumable per-symbol requests on the
+current plan. SponsorPro storage_objects is opt-in via FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=true.
+Both modes write the same compact keyed rows. The two-year bulk backfill remains a separate disabled lane.
 
 Usage::
 
@@ -52,6 +52,8 @@ from .connectors.finmind_taiwan import (
     FinMindFetchError,
     FinMindLiveFetcher,
     FinMindQuotaError,
+    sanitize_finmind_message,
+    _quota_pause_until,
     FinMindTaiwanBrokerDailyReportAdapter,
 )
 
@@ -726,8 +728,7 @@ def aggregate_branch_rows(raw: bytes) -> list[dict[str, Any]]:
 
 
 def _safe_reason(exc: BaseException, token: str | None) -> str:
-    text = f"{type(exc).__name__}: {exc}"[:300]
-    return text.replace(token, "***") if token else text
+    return sanitize_finmind_message(f"{type(exc).__name__}: {exc}", token)
 
 
 def _emit_safe_traceback(day_s: str, token: str | None) -> None:
@@ -779,7 +780,7 @@ def _whole_market_readback(store: Any, trade_date: str, expected: set[str] | Non
             "partition_row_count": int(check.get("row_count") or 0)}
 
 
-def run_whole_market_session(
+def _run_whole_market_storage_objects(
     *,
     market_data_root: str | Path,
     trade_date: str,
@@ -855,7 +856,8 @@ def run_whole_market_session(
         agg = aggregate_branch_rows(raw)
     except FinMindCredentialError as exc:
         receipt["requests_made"] = max(receipt["requests_made"], WHOLE_MARKET_REQUESTS_PER_RUN)
-        return finish("provider_refused", _safe_reason(exc, token), provider_reason_code="credential_or_plan_rejected")
+        return finish("provider_refused", _safe_reason(exc, token), provider_reason_code="credential_or_plan_rejected",
+                      provider_msg=sanitize_finmind_message(getattr(exc, "provider_msg", "") or str(exc), token))
     except FinMindQuotaError as exc:
         receipt["requests_made"] = max(receipt["requests_made"], WHOLE_MARKET_REQUESTS_PER_RUN)
         return finish("provider_refused", _safe_reason(exc, token), provider_reason_code="quota_exhausted")
@@ -902,6 +904,231 @@ def run_whole_market_session(
         bytes_compressed=int(manifest.get("bytes") or 0),
         partition_written=bool(write.get("partitions_written")),
     )
+
+
+# SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201. These are collection bounds, not a larger runtime
+# profile: 480s of the existing 900s profile leaves 420s for recreation/readiness/cleanup.
+WHOLE_MARKET_MAX_WALL_SECONDS = 480.0
+WHOLE_MARKET_MAX_SYMBOLS = 3000
+WHOLE_MARKET_BATCH_SYMBOLS = 25
+CURSOR_RETENTION_SESSIONS = 10
+CURSOR_MAX_BYTES = 65536
+
+
+def broker_completion_due(trade_date: str, is_session_day: Any = None) -> datetime:
+    day = date.fromisoformat(trade_date) + timedelta(days=1)
+    for _ in range(30):
+        if day.weekday() < 5 and (is_session_day is None or is_session_day(day)):
+            return datetime.combine(day, datetime.min.time(), timezone.utc).replace(hour=9, minute=45)
+        day += timedelta(days=1)
+    raise ValueError("no next trading session within 30 days")
+
+
+def broker_collection_window_open(stamp: datetime, lookahead_seconds: float = 0) -> bool:
+    """No collection/lease budget may cross the 23:25Z..00:55Z quiet slot or morning market.
+
+    Restore gets its existing 600s allowance BEFORE the slot begins, on every calendar day.
+    The market-open guard additionally excludes 00:55Z..05:30Z on weekdays.
+    """
+    end = stamp.astimezone(timezone.utc) + timedelta(seconds=lookahead_seconds)
+    for point in (stamp.astimezone(timezone.utc), end):
+        minute = point.hour * 60 + point.minute
+        if minute >= 23 * 60 + 25 or minute < 55 or (point.weekday() < 5 and minute < 330):
+            return False
+    return stamp.date() == end.date()
+
+
+def _cursor_path(root: Path, trade_date: str) -> Path:
+    date.fromisoformat(trade_date)  # reject unsafe path components
+    return root / "progress" / "tw_broker_whole_market" / f"date={trade_date}.json"
+
+
+def _save_cursor(path: Path, cursor: dict[str, Any]) -> None:
+    raw = json.dumps(cursor, sort_keys=True, separators=(",", ":")).encode()
+    if len(raw) > CURSOR_MAX_BYTES:
+        raise ValueError("broker session cursor exceeds 64 KiB cap")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("wb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp.replace(path)
+    for stale in sorted(path.parent.glob("date=*.json"))[:-CURSOR_RETENTION_SESSIONS]:
+        stale.unlink(missing_ok=True)
+
+
+def oldest_pending_broker_session(root: Path, latest: str) -> str:
+    """Drain an unfinished session before advancing; a delayed session cannot disappear at 10:00Z."""
+    for path in sorted((root / "progress" / "tw_broker_whole_market").glob("date=*.json")):
+        cursor = json.loads(path.read_text())
+        day = str(cursor.get("trade_date") or "")
+        if day and day <= latest and not cursor.get("complete"):
+            return day
+    return latest
+
+
+def run_whole_market_session(
+    *, market_data_root: str | Path, trade_date: str, fetcher: FinMindLiveFetcher | None = None,
+    expected_symbols: set[str] | None = None, active_symbols: Sequence[str] = (), max_rank: int = 20,
+    run_id: str = "", now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    monotonic: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+    max_requests: int = BACKFILL_HOURLY_SELF_LIMIT, max_wall_seconds: float = WHOLE_MARKET_MAX_WALL_SECONDS,
+    min_interval_seconds: float = DEFAULT_MIN_INTERVAL_SECONDS, storage_objects_enabled: bool | None = None,
+    is_session_day: Any = None,
+) -> dict[str, Any]:
+    """Resume one session from verified keyed rows; the current plan NEVER calls storage_objects.
+
+    Each batch of <=25 symbols is committed through the existing keyed writer, then the cursor is
+    fsynced. On restart, persisted two-sided symbols win over the cursor, including after a crash between
+    partition and cursor commits. Empty/one-sided symbols rotate to the next window for publication retry.
+    """
+    from .daily_bars_store import keyed_dataset_store
+
+    use_bulk = (os.environ.get("FINMIND_BROKER_STORAGE_OBJECTS_ENABLED", "false").lower() == "true"
+                if storage_objects_enabled is None else storage_objects_enabled)
+    if use_bulk:
+        return _run_whole_market_storage_objects(market_data_root=market_data_root, trade_date=trade_date,
+            fetcher=fetcher, expected_symbols=expected_symbols, max_rank=max_rank, run_id=run_id, now=now)
+    root = Path(market_data_root)
+    started, tick = now(), monotonic()
+    fetcher = fetcher or FinMindLiveFetcher()
+    token = fetcher.resolve_token()
+    due = broker_completion_due(trade_date, is_session_day)
+    receipt: dict[str, Any] = {
+        "schema": WHOLE_MARKET_RECEIPT_SCHEMA, "connector_id": WHOLE_MARKET_CONNECTOR_ID,
+        "dataset": "tw_broker_top", "source_dataset": FINMIND_BROKER_REPORT_DATASET,
+        "collection_mode": "per_symbol", "trade_date": trade_date, "run_id": run_id,
+        "started_at": started.isoformat(), "completion_due_at": due.isoformat(), "requests_made": 0,
+        "plan_hourly_cap": FINMIND_PLAN_HOURLY_CAP, "hourly_self_limit": BACKFILL_HOURLY_SELF_LIMIT,
+        "min_interval_seconds": max(DEFAULT_MIN_INTERVAL_SECONDS, min_interval_seconds),
+        "max_wall_seconds": min(WHOLE_MARKET_MAX_WALL_SECONDS, max_wall_seconds),
+        "license_scope": "vendor_research", "redistribution_allowed": False,
+        "branch_detail_written": False, "fallback_required": False, "fresh": False,
+    }
+    path = _cursor_path(root, trade_date)
+    try:
+        cursor = json.loads(path.read_text())
+    except FileNotFoundError:
+        cursor = {"schema": "finmind_broker_per_symbol_cursor.v1", "trade_date": trade_date,
+                  "attempted_symbols": [], "first_observed_at": None, "last_empty_at": None}
+    expected: set[str] = set()
+    store = keyed_dataset_store(root, "tw_broker_top")
+
+    def finish(status: str, reason: str | None = None) -> dict[str, Any]:
+        if store is not None:
+            receipt.update(_whole_market_readback(store, trade_date, expected or None))
+            manifest = store.read_manifest(trade_date) or {}
+            receipt.update(rows=receipt.get("partition_row_count", 0), bytes_compressed=int(manifest.get("bytes") or 0))
+        cov = receipt.get("coverage", {})
+        receipt.update(status=status, reason=reason, finished_at=now().isoformat(),
+                       fresh=status in ("complete", "already_complete"),
+                       symbols_done=len(expected) - int(cov.get("missing_count", len(expected))),
+                       symbols_total=len(expected), first_observed_at=cursor.get("first_observed_at"),
+                       last_empty_at=cursor.get("last_empty_at"))
+        receipt["overdue"] = not receipt["fresh"] and now() >= due
+        _write_receipt(root, receipt)
+        return dict(receipt)
+
+    if not fetcher.credential_status().get("available"):
+        return finish("credential_unavailable", "missing FinMind credential")
+    expected = expected_symbols if expected_symbols is not None else (traded_share_symbols(root, trade_date) or set())
+    if not expected or store is None:
+        return finish("partial", "coverage_unverified: no traded shares or keyed store")
+    if len(expected) > WHOLE_MARKET_MAX_SYMBOLS:
+        return finish("failed", "traded share universe exceeds 3000-symbol cap")
+    readback = _whole_market_readback(store, trade_date, expected)
+    check = store.verify_partition(trade_date)
+    sides: dict[str, set[str]] = defaultdict(set)
+    if check.get("verified"):
+        for symbol, day, side, rank in check["keys"]:
+            if day == trade_date:
+                sides[symbol].add(side)
+    done = {sym for sym, values in sides.items() if values == {"buy", "sell"}}
+    attempted = set(cursor.get("attempted_symbols", [])) & expected
+    attempted.update(done & expected)
+    if readback["status"] == "complete" and attempted >= expected:
+        cursor["complete"] = True
+        _save_cursor(path, cursor)
+        return finish("already_complete", None)
+    pending = expected - done
+    active = [s.split(".", 1)[0].upper() for s in active_symbols]
+    remaining = sorted(pending - set(active))
+    after = str(cursor.get("after_symbol") or "")
+    remaining = [s for s in remaining if s > after] + [s for s in remaining if s <= after]
+    order = list(dict.fromkeys([s for s in active if s in pending] + remaining))
+    report = FinMindTaiwanBrokerDailyReportAdapter(max_rank=max_rank)
+    batch: list[dict[str, Any]] = []
+    batch_symbols = 0
+    stopped = "window_exhausted"
+    provider_status: str | None = None
+    next_request = monotonic()
+
+    def checkpoint() -> None:
+        nonlocal batch, batch_symbols
+        if batch:
+            store.write_records(batch, ingest_run_id=run_id)
+        cursor.update(attempted_symbols=sorted(attempted), updated_at=now().isoformat(), complete=False)
+        _save_cursor(path, cursor)
+        batch, batch_symbols = [], 0
+
+    try:
+        for symbol in order:
+            delay = max(0.0, next_request - monotonic())
+            # Budget the entire HTTP timeout plus a bounded batch write before starting a request.
+            reserve = delay + fetcher.timeout_seconds + 5
+            if (monotonic() - tick + reserve >= receipt["max_wall_seconds"]
+                    or receipt["requests_made"] >= min(max_requests, BACKFILL_HOURLY_SELF_LIMIT)):
+                break
+            if not broker_collection_window_open(now(), reserve + 600):
+                stopped = "quiet_or_market_window"
+                break
+            if delay:
+                sleep(delay)
+            receipt["requests_made"] += 1
+            payload, meta = fetcher.fetch_broker_report(symbol, trade_date)
+            receipt["provider_http_status"] = meta.get("http_status")
+            receipt["provider_quota"] = {k: v for k, v in meta.items() if k in {
+                "ratelimit_remaining", "ratelimit_limit", "ratelimit_reset", "retry_after_seconds",
+                "quota_remaining", "quota_limit", "quota_reset"}}
+            stamp = now()
+            next_request = monotonic() + receipt["min_interval_seconds"]
+            pause_until = _quota_pause_until(meta, stamp.timestamp())
+            rows = report.top_rows_from_payload(payload.get("data") or [], symbol=symbol,
+                                                trade_date=trade_date, available_time=stamp.isoformat())
+            batch.extend(report.compact_keyed_records(rows, run_id=run_id))
+            attempted.add(symbol)
+            cursor["after_symbol"] = symbol
+            if rows:
+                cursor["first_observed_at"] = cursor.get("first_observed_at") or stamp.isoformat()
+            else:
+                cursor["last_empty_at"] = stamp.isoformat()
+            batch_symbols += 1
+            if batch_symbols >= WHOLE_MARKET_BATCH_SYMBOLS:
+                checkpoint()
+            if pause_until > stamp.timestamp():
+                stopped = "provider_rate_limit_header"
+                break
+    except FinMindFetchError as exc:
+        provider_status = "provider_refused"
+        stopped = _safe_reason(exc, token)
+        receipt["provider_msg"] = sanitize_finmind_message(getattr(exc, "provider_msg", "") or str(exc), token)
+        receipt["provider_reason_code"] = ("credential_or_plan_rejected" if isinstance(exc, FinMindCredentialError)
+            else "quota_exhausted" if isinstance(exc, FinMindQuotaError) else "provider_error")
+        receipt["provider_http_status"] = getattr(exc, "quota_meta", {}).get("http_status")
+    except Exception as exc:
+        provider_status, stopped = "failed", _safe_reason(exc, token)
+    try:
+        checkpoint()
+    except Exception as exc:
+        return finish("failed", _safe_reason(exc, token))
+    readback = _whole_market_readback(store, trade_date, expected)
+    complete = readback["status"] == "complete" and attempted >= expected
+    cursor["complete"] = complete
+    _save_cursor(path, cursor)
+    receipt["stopped_reason"] = stopped
+    return finish("complete" if complete else provider_status or "partial",
+                  None if complete else stopped)
 
 
 def verify_two_year_backfill_coverage(
