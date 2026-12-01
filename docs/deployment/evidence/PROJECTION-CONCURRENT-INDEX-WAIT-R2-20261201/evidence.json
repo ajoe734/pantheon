@@ -68,5 +68,12 @@
     "verification": "PostgreSQL 16 (postgres:16-alpine): concurrent_index_wait + no_index_churn + journey_search_migration => 24 passed (64.59s); test_projection_store.py => 46 passed (10.66s). no_index_churn passing confirms normalization matches real catalog deparse of all seven migration indexes (incl. gin_trgm_ops, COALESCE expression GIN, partial WHERE status='open').",
     "hosted": "AC7 hosted acceptance remains pending with deployment/coordinator; no hosted or merged claim."
   },
-  "acceptance_3_literal_semantics": "_norm_sql preserves string-literal contents (case-sensitive) and non-trivial quoted identifiers; only casts, parens, whitespace, redundant quotes and case outside literals are normalized. test_literal_case_difference_fails_closed_unchanged (4 PG cases: valid/invalid x status='OPEN' predicate / 'IDENTIFIERS' gin key) requires phase=preflight and identical valid flag + oid afterwards. Focused run: concurrent_index_wait + no_index_churn 16 passed; test_projection_store + search_migration 51 passed 7 skipped."
+  "acceptance_3_literal_semantics": "_norm_sql preserves string-literal contents (case-sensitive) and non-trivial quoted identifiers; only casts, parens, whitespace, redundant quotes and case outside literals are normalized. test_literal_case_difference_fails_closed_unchanged (4 PG cases: valid/invalid x status='OPEN' predicate / 'IDENTIFIERS' gin key) requires phase=preflight and identical valid flag + oid afterwards. Focused run: concurrent_index_wait + no_index_churn 16 passed; test_projection_store + search_migration 51 passed 7 skipped.",
+  "identity_ordering_collation_include_fix_r4": {
+    "finding": "PR #8207 head ff139f5: three wrong VALID same-name indexes (NULLS LAST ordering, COLLATE \"C\" on tenant_id, INCLUDE (status)) were accepted unchanged.",
+    "fix": "Identity check now compares the indoption NULLS-FIRST bit (explicit or ASC/DESC default), actual key collation vs the column/type default (by catalog, no hardcoded OIDs), and indnatts == key columns + INCLUDE columns. Mismatch fails in phase preflight before any DDL for VALID and INVALID states.",
+    "tests": "test_ordering_collation_include_mismatch_fails_closed_unchanged: 3 cases x valid/invalid on PostgreSQL, asserts unchanged oid/validity/indexdef.",
+    "verification": "pytest of the four scoped files: 77 passed, 7 skipped, exit 0. No existing assertion weakened.",
+    "hosted": "AC7 hosted proof still pending; none claimed."
+  }
 }

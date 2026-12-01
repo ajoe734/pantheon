@@ -242,8 +242,10 @@ class _ExpectedIndex:
     method: str
     partial: bool
     key_columns: int
-    keys: tuple[tuple[str, bool, str | None], ...] = ()  # (normalized key, desc, opclass)
+    # (normalized key, desc, opclass, nulls_first, explicit collation)
+    keys: tuple[tuple[str, bool, str | None, bool, str | None], ...] = ()
     predicate: str = ""
+    include_columns: int = 0
 
 
 _SQL_TOKEN_RE = re.compile(r"('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")")
@@ -279,19 +281,29 @@ def _norm_sql(text: str) -> str:
     return "".join(out)
 
 
-def _parse_key_item(item: str) -> tuple[str, bool, str | None]:
+def _parse_key_item(item: str) -> tuple[str, bool, str | None, bool, str | None]:
     item = item.strip()
     desc = False
-    m = re.search(r"\s+(ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$", item, re.IGNORECASE)
-    if m:
-        desc = m.group(1).upper() == "DESC"
+    nulls_first: bool | None = None
+    m = re.search(r"\s+(ASC|DESC)?(?:\s*NULLS\s+(FIRST|LAST))?\s*$", item, re.IGNORECASE)
+    if m and (m.group(1) or m.group(2)):
+        desc = (m.group(1) or "").upper() == "DESC"
+        if m.group(2):
+            nulls_first = m.group(2).upper() == "FIRST"
         item = item[:m.start()].strip()
+    if nulls_first is None:
+        nulls_first = desc  # PostgreSQL default: ASC NULLS LAST, DESC NULLS FIRST
+    collation = None
+    m = re.search(r'\s+COLLATE\s+("(?:[^"]|"")*"|\w+)', item, re.IGNORECASE)
+    if m:
+        collation = m.group(1).strip('"')
+        item = (item[:m.start()] + item[m.end():]).strip()
     opclass = None
     m = re.search(r"\s+(\w+)\s*$", item)
     if m and not item.endswith(")") and re.search(r"\s", item):
         opclass = m.group(1).lower()
         item = item[:m.start()].strip()
-    return _norm_sql(item), desc, opclass
+    return _norm_sql(item), desc, opclass, nulls_first, collation
 
 
 def _split_top_level(text: str) -> list[str]:
@@ -322,6 +334,17 @@ _CONCURRENT_INDEX_SHAPE_RE = re.compile(
 )
 
 
+def _include_count(tail: str) -> int:
+    m = re.match(r"\s*INCLUDE\s*\(", tail, re.IGNORECASE)
+    if not m:
+        return 0
+    depth, pos = 1, m.end()
+    while pos < len(tail) and depth:
+        depth += {"(": 1, ")": -1}.get(tail[pos], 0)
+        pos += 1
+    return len(_split_top_level(tail[m.end():pos - 1]))
+
+
 def _expected_concurrent_index(statement: str) -> _ExpectedIndex | None:
     """Bind a CONCURRENTLY statement to the table and shape it must produce."""
     match = _CONCURRENT_INDEX_SHAPE_RE.search(statement)
@@ -343,6 +366,7 @@ def _expected_concurrent_index(statement: str) -> _ExpectedIndex | None:
         partial=bool(re.search(r"\bWHERE\b", tail, re.IGNORECASE)),
         key_columns=len(_split_top_level(key_text)),
         keys=tuple(_parse_key_item(k) for k in _split_top_level(key_text)),
+        include_columns=_include_count(tail),
         predicate=_norm_sql(where.group(1)) if (where := re.search(
             r"\bWHERE\b(.*)$", tail, re.IGNORECASE | re.DOTALL)) else "",
     )
@@ -935,6 +959,16 @@ class ProjectionStore:
                 "(SELECT array_agg(pg_get_indexdef(i.indexrelid, k, true) ORDER BY k) "
                 " FROM generate_series(1, i.indnkeyatts) k), "
                 "i.indoption::int2[], "
+                "(SELECT array_agg(CASE WHEN i.indcollation[k - 1] = COALESCE("
+                "  (SELECT a.attcollation FROM pg_attribute a WHERE a.attrelid = i.indrelid "
+                "   AND i.indkey[k - 1] > 0 AND a.attnum = i.indkey[k - 1]), "
+                "  (SELECT ty.typcollation FROM pg_opclass oc2 "
+                "   JOIN pg_type ty ON ty.oid = oc2.opcintype "
+                "   WHERE oc2.oid = i.indclass[k - 1])) "
+                " THEN NULL ELSE (SELECT co.collname FROM pg_collation co "
+                "   WHERE co.oid = i.indcollation[k - 1]) END ORDER BY k) "
+                " FROM generate_series(1, i.indnkeyatts) k), "
+                "i.indnatts, "
                 "(SELECT array_agg(oc.opcname || ':' || oc.opcdefault::text ORDER BY o.ord) "
                 " FROM unnest(i.indclass::oid[]) WITH ORDINALITY o(oid, ord) "
                 " JOIN pg_opclass oc ON oc.oid = o.oid), "
@@ -951,20 +985,22 @@ class ProjectionStore:
             bad: list[str] = []
             seen: set[str] = set()
             for (relname, table, uniq, method, partial, nkeys,
-                 keydefs, indopt, opcs, pred) in cur.fetchall():
+                 keydefs, indopt, colls, natts, opcs, pred) in cur.fetchall():
                 seen.add(relname)
                 exp = expected[relname]
                 if (table, bool(uniq), method, bool(partial), nkeys) != (
                     exp.table, exp.unique, exp.method, exp.partial, exp.key_columns,
-                ):
+                ) or natts != exp.key_columns + exp.include_columns:
                     bad.append(relname)
                     continue
                 actual_keys = []
-                for kdef, opt, opc in zip(keydefs, indopt, opcs):
+                for kdef, opt, coll, opc in zip(keydefs, indopt, colls, opcs):
                     opname, is_default = opc.rsplit(":", 1)
                     actual_keys.append((
-                        _norm_sql(kdef), bool(opt & 1),
+                        _norm_sql(re.sub(r'\s+COLLATE\s+("(?:[^"]|"")*"|\w+)', "", kdef,
+                                         flags=re.IGNORECASE)), bool(opt & 1),
                         None if is_default == "true" else opname.lower(),
+                        bool(opt & 2), coll,
                     ))
                 if tuple(actual_keys) != exp.keys or _norm_sql(pred or "") != exp.predicate:
                     bad.append(relname)

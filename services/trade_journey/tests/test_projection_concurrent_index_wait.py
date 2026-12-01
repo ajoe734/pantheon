@@ -395,6 +395,42 @@ def test_same_table_wrong_definition_fails_closed_unchanged(
     assert after == before and after[FIRST][1] == oid
 
 
+_IDENTITY_CASES = [
+    ("nulls-order", "tenant_id, environment, last_occurred_at DESC NULLS LAST, journey_id DESC"),
+    ("collation", 'tenant_id COLLATE "C", environment, last_occurred_at DESC, journey_id DESC'),
+    ("include", "tenant_id, environment, last_occurred_at DESC, journey_id DESC) INCLUDE (status"),
+]
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["valid", "invalid"])
+@pytest.mark.parametrize("case,definition", _IDENTITY_CASES, ids=[c[0] for c in _IDENTITY_CASES])
+def test_ordering_collation_include_mismatch_fails_closed_unchanged(
+    postgres_dsn: str, prepared_schema: str, valid: bool, case: str, definition: str
+) -> None:
+    import psycopg
+
+    schema = prepared_schema
+    if valid:
+        with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+            conn.execute(f"CREATE INDEX {FIRST} ON {schema}.journeys ({definition})")
+    else:
+        _cancelled_create(postgres_dsn, schema, FIRST, definition)
+    state = _schema_state(postgres_dsn, schema)
+    assert state[FIRST][0] is valid
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        defn = conn.execute("SELECT pg_get_indexdef(%s::int::oid)", (state[FIRST][1],)).fetchone()[0]
+
+    store = ProjectionStore(postgres_dsn, schema=schema, bootstrap=False)
+    with pytest.raises(ProjectionConcurrentIndexError) as raised:
+        store.bootstrap_schema()
+    assert raised.value.phase == "preflight" and raised.value.index == FIRST
+    assert _schema_state(postgres_dsn, schema) == state
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        assert conn.execute(
+            "SELECT pg_get_indexdef(%s::int::oid)", (state[FIRST][1],)
+        ).fetchone()[0] == defn
+
+
 _LITERAL_CASES = [
     ("idx_journeys_open_last_occurred",
      "(last_occurred_at, tenant_id, environment, journey_id) WHERE status = 'OPEN'"),
