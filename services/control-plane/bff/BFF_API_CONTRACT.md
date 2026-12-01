@@ -1237,12 +1237,15 @@ Read-only; no new route. These fields extend the existing `GET /bff/management/p
 | `holding_id` | `{runtime_id}:{key}`; the key is the position's own id, else the `instrument_id` of a non-cash instrument, else the symbol, so a future never shares an id with its underlying's cash row. |
 | `reason_code` | Reason code of the decision that opened or last changed the position (`long_cash`, `long_lever`, ...), folded by the telemetry runtime summary from the `trade_decision` event (`metadata.expression_decision.reason_code`, else `metadata.reason_code`) for the fill's instrument, falling back to the fill's own `reason_code`; `null` when the runtime summary row has none. Served under this snake case key; the frontend reads it as `reasonCode`. |
 | `decision_id` | `metadata.decision_id` of the same decision; `null` when none. Attribution facts are unchanged. |
+| `telemetry_stale` | `true` only when this row has a `STALE_TELEMETRY` source issue. A stale or unavailable quote alone leaves it `false` (BFF-PM12-HOLDING-MARK-STATE-20261201 replaces the quote-derived meaning from PORTFOLIO-VALUATION-PROJECTION-20261021). The `stale_telemetry` query filter and `summary.source_coverage.stale_row_count` / `summary.stale_row_count` use this same telemetry-only meaning. |
+| `mark_unavailable_reason` | Nullable valuation failure code from the telemetry position row when failure makes `mark_status=unavailable`, e.g. `missing_market_marks`, `invalid_market_mark`, `stale_or_future_market_marks`, or an `invalid_ledger` code. If the producer falls back to a failure status, that value is preserved. Otherwise `null`, including a quote the BFF judges stale. |
+| `last_known_mark_price` | Last known quote price for a stale or unavailable quote, from the telemetry position row or the price the BFF judges stale; `null` when no previous quote exists or `mark_status=available`. Historical context only; never a usable valuation. |
 
 ### Valuation
 
 - `market_value` = `quantity` x `multiplier` x `mark_price`, signed by quantity. `unrealized_pnl` is taken from the telemetry row, which computes `quantity` x `multiplier` x (`mark_price` - `average_price`).
 - `average_price` is the cost per unit (a share or a contract). Realized PnL is in currency and is scaled by the fill multiplier when the position is reduced.
-- When the mark is stale or unavailable (`mark_status` is `stale` or `unavailable`), `mark_price`, `market_value` **and `unrealized_pnl`** are all `null`; only the last known quote provenance (`last_mark_at`, `mark_source_ref`) is kept.
+- When the mark is stale or unavailable (`mark_status` is `stale` or `unavailable`), `mark_price`, `market_value` **and `unrealized_pnl`** are all `null`; the last known quote provenance (`last_mark_at`, `mark_source_ref`) and nullable `last_known_mark_price` are kept as historical context. Existing `notional` null rules are unchanged: an explicitly reported notional is retained; a derived notional is cleared.
 - Expiry settlement (`paper_futures_settled`) closes the contract row and books the ledger's realized PnL; it is not a fill and does not change fill counts.
 
 ### Performance attribution
