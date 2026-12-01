@@ -320,7 +320,10 @@
       "request": "Claude2: shrink the 470-line evidence file below the 400-line cap; preserve bulky output by digest.",
       "change": "Replace only the verbose EXPLAIN root with measured plan fields and immutable original-commit references. Production code, tests, benchmark results, runtime budget and hosted probe remain unchanged.",
       "validation": "Original manifest byte SHA-256 and canonical plan root SHA-256 verified against git show; all other evidence equal; summary values checked; embedded probe compiles; git diff --check passes.",
-      "exit_code": 0
+      "exit_code": 0,
+      "focused_rerun_command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/test_postgres_store.py services/source_ingestion/tests/test_distillation_controller.py --tb=short",
+      "focused_rerun_result": "72 passed, 6 skipped, 2 existing deprecation warnings in 25.86s; terminal exit 0. No test DSN supplied: four database tests plus two opt-in benchmarks skipped. Original recorded database and capacity runs above remain unchanged.",
+      "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD: exit 0 at 382 evidence lines before adding these three verification fields; final evidence has 385 lines."
     }
   },
   "residual_findings": [
