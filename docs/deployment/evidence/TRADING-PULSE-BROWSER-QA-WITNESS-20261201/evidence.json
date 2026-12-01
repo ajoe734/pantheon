@@ -9,7 +9,7 @@
     "work_package": "WP6.5",
     "path": "docs/operations/problem-register.md"
   },
-  "source_status": "ready_for_independent_review",
+  "source_status": "ready_for_independent_review_pending_artifact_contract",
   "hosted_acceptance": "pending both source changes merging and current Dev release workflow; coordinator records exact-pair result",
   "anchor_commit": "a23348dde",
   "composes_with": "FE-TRADING-PULSE-BROWSER-QA-SOURCE-20261201 (execute-plans; Antigravity2 / Codex)",
@@ -157,7 +157,8 @@
     "result": "223 passed in 9.52s; terminal exit 0",
     "entrypoint_loading": "Subprocess tests from foreign cwd with PYTHONPATH removed: absolute target-checkout caller --help exits 0; executable discovered API probe exits 77 (missing environment), not import error.",
     "workflow_contract": ".github/workflows/nonprod-deploy.yml existing supplementary browser QA invokes .target/scripts/run_dev_trading_pulse_readonly_qa.py; dev-acceptance-stage discovers the existing trading-pulse-operator probe. No workflow modified.",
-    "git_diff_check": "passed"
+    "git_diff_check": "passed",
+    "after_base_refresh": "Repeated the same bounded batch after merging dev 4babb5333327140b65d42a0868c2d7fcc5467b6f: 223 passed in 13.38s, terminal exit 0. Subsequent edits only trim a trailing blank line and record this delivery hold."
   },
   "ci_return_repair": {
     "pr": "https://github.com/ajoe734/pantheon/pull/8200",
@@ -196,5 +197,13 @@
     "After both tasks merge, use the existing current Dev release workflow on the exact admitted FE/BFF pair.",
     "Require the existing API probe and all three browser scenarios (zh-TW 1440/390, en-US 1440), Persona and immutable 2317 refusal round trips; collect terminal outputs.",
     "Coordinator records deployed/accepted truth from hosted manifest, every expected steady service and acceptance evidence. This source review does not assert hosted acceptance."
-  ]
+  ],
+  "delivery_hold": {
+    "attempted_head": "08fce3b61c4934ad79d9ae604a586813efc2a711",
+    "step": "governed exact-head handoff",
+    "rejection": "changed file acceptance/trading_pulse_facts.py is outside the task artifact contract for repository pantheon",
+    "authority": "AI_COLLABORATION_GUIDE.md artifact-contract rule: only Human/Ops can revise contracts, while task is todo or blocked",
+    "required_correction": "Human/Ops adds pantheon:acceptance/trading_pulse_facts.py through the governed artifact-contract command, preserving the old path for its deletion; then reopen and repeat exact-head handoff after refreshing dev if needed.",
+    "boundary": "No task JSON or command runtime edited; no review approval reused; no hosted acceptance claimed."
+  }
 }

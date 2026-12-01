@@ -210,4 +210,3 @@ def fill_rate_facts(raw, symbol=""):
     return {"filled_quantity": numerator, "requested_quantity": denominator,
             "fill_rate_state": state, "fill_rate_window": details.get("window"),
             **({"quantity_unit": _quantity_unit(unit, symbol)} if unit else {})}
-
