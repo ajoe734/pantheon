@@ -61,9 +61,31 @@
   },
   "release_hold": {
     "authority": "Release coordinator 6b39a12c, relayed by task opener f4c32790 in canonical task next.",
-    "reason": "waiting for Root 35 dispatch (release coordinator)",
+    "status": "released",
+    "reason": "Historical hold waiting for Root 35 dispatch; task opener released it in canonical next and reopened this task at 2026-12-01T02:48:52Z after Root 35 was dispatched as 46559577049.",
     "handoff_not_before": "2026-12-01T10:47:00Z",
-    "required_action": "Finish and push normally; do not hand off for independent review before the hold. Coordinator reopens after Root 35 dispatch; then bind a fresh exact-head review to Claude2. This is a release attribution hold, not a declared task dependency."
+    "required_action": "Publish normally, observe the original implementation CI, then bind the fresh exact head and this manifest to Claude2. The historical handoff_not_before is superseded by the explicit coordinator release; no new authorization hold."
+  },
+  "root33_ci_return": {
+    "returned_head": "a896b6be171008448516bafc7dd5f4fcf9138e2e",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46552123998/job/142334307946",
+    "also_failed_in": "https://github.com/ajoe734/pantheon/actions/runs/46552123998/job/142334307951",
+    "failed_test": "services/execution/lean_runtime/test_paper_signal_producer.py::test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_utc_instant",
+    "actual_failure": "At line 5970 the inherited assertion `assert not valid and \"after binding retired_at\" in error` fails with `assert (not True)`. Completed CI job logs were read directly through the GitHub jobs/logs API. The execution step reported 5 failed, 1013 passed, 14 skipped, 99 subtests passed; four failures were expired Paper runtime fixtures and this fifth failure was the stale E-4 assertion.",
+    "artifact_authority": "Human/Ops added this existing test file to this task's artifacts at 2026-12-01T02:48:15Z and explicitly requested this single assertion correction in the task brief/canonical next.",
+    "base_refresh": {
+      "dev_base": "380f04dd840a842af3564854180f937e02a57009",
+      "integration_commit": "785cdcf9e980df928b9da69ee71146ebeafa5817",
+      "method": "Merged current origin/dev without rewriting the published task branch.",
+      "fixture_repair": "Independently verified #8146 fixes the four expired Paper runtime fixtures. No Paper runtime fixture or runtime production source is changed in this task's diff against dev."
+    },
+    "assertion_justification": "All four original recorded events are after effective_at=2026-11-01T00:00:00Z and before their retirements. Parsed UTC created_at minus retired_at is respectively -541, -25964, -25966 and -25968 seconds. The old refusal assertion encodes the lexical bug this task fixes. Replacing it with `assert valid and error is None` enforces the E-4 window contract on the original offset payloads; it does not permit real out-of-window events.",
+    "preserved_guarantees": "The four recorded payloads, settlement records and emitter mock validation are unchanged. Producer emits exactly once across two calls, preserves the created_at instant, changes no other payload field, leaves the original event and settlement unmodified, and writes the original lifecycle marker. Dedicated E-4 before-effective and after-retirement refusals remain unchanged. Production producer normalization from #8131, event schema and the independent #8147 hold remain outside this change.",
+    "pre_correction_reproduction": {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py::test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_utc_instant",
+      "exit_code": 1,
+      "result": "1 failed in 1.82s at the same line 5970 with assert (not True), after refreshing to dev containing #8146 and before changing the assertion."
+    }
   },
   "ci_return_investigation": {
     "returned_head": "90238b4d1e21c1acde8d38924d44ecbd825112c4",
@@ -165,7 +187,19 @@
     "Each field rejects unreadable, empty, whitespace and zero values; required stamps reject missing values",
     "Malformed stamp DLQ tag verified through actual ingest on ordinary and duplicate-retry paths"
   ],
-  "existing_tests": "No existing test file or assertion was changed, weakened or deleted.",
+  "root33_return_verification": [
+    {
+      "command": "timeout 120s python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter provisioned from the supervisor dependency interpreter; imports verified from a foreign cwd."
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_evidence_temporal_window.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_runtime.py",
+      "exit_code": 0,
+      "result": "355 passed, 47 existing dependency deprecation warnings, 53 subtests passed in 48.03s. Includes all 36 E-4 cases, the four recorded Root33 payloads, producer normalization/single-emission checks and the four Paper lifecycle fixture failures repaired independently by #8146. Bounded foreground batch collected to terminal exit."
+    }
+  ],
+  "existing_tests": "One inherited Root33 assertion in test_paper_signal_producer.py now requires admission with error=None instead of the old lexical temporal refusal; justification and actual CI failure are recorded in root33_ci_return. No other existing test or assertion is changed, weakened or deleted. Payload preservation, UTC normalization and single-emission assertions remain intact.",
   "runtime_budget": {
     "cadence": "Per evidence validation only; at most three timestamp parses, constant additional work per event.",
     "size_and_count_at_hosted_scale": "At most three transient datetime values and three dictionary entries per validation; no persistent allocation.",

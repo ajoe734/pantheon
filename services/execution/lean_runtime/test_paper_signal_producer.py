@@ -5967,7 +5967,8 @@ def test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_ut
                                     retired_at=settlement["retired_at"], deployment_mode="paper", execution_mode="paper")
         ingest._binding_store = SimpleNamespace(get_binding=lambda _: canonical)
         valid, error, _ = ingest._validate_evidence_contract(event)
-        assert not valid and "after binding retired_at" in error
+        # E-4 compares UTC instants; these offset stamps are within the window.
+        assert valid and error is None
         emitter = MagicMock(enabled=True)
         def accept(payload):
             Draft7Validator(schema).validate(payload)
