@@ -279,8 +279,6 @@ jobs:
       - generated-files
       - docs-only
     if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
-      - docs-only
-    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     services:
       postgres:
         image: postgres:16

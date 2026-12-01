@@ -190,9 +190,23 @@ def evaluate(expr: str, results: dict[str, str], docs_only: str) -> bool:
     return bool(eval(body.replace("&&", " and ")))  # noqa: S307 - our own workflow file
 
 
+class UniqueKeyLoader(yaml.SafeLoader):
+    """GitHub rejects a workflow with a duplicate key; PyYAML keeps the last one."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = [self.construct_object(key, deep=deep) for key, _ in node.value]
+        duplicates = sorted({str(k) for k in keys if keys.count(k) > 1})
+        assert not duplicates, f"duplicate keys {duplicates} at line {node.start_mark.line + 1}"
+        return super().construct_mapping(node, deep=deep)
+
+
+def load_workflow(path: Path) -> dict:
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)  # noqa: S506
+
+
 @pytest.fixture(scope="module")
 def branch_jobs() -> dict:
-    return yaml.safe_load(BRANCH_CI.read_text(encoding="utf-8"))["jobs"]
+    return load_workflow(BRANCH_CI)["jobs"]
 
 
 def test_every_branch_ci_job_is_classified(branch_jobs):
@@ -254,7 +268,7 @@ def test_service_suites_accepts_skipped_legs_only_for_docs_only(branch_jobs):
 
 
 def test_stage0_baseline_skips_only_on_a_docs_only_answer():
-    jobs = yaml.safe_load(STAGE0_CI.read_text(encoding="utf-8"))["jobs"]
+    jobs = load_workflow(STAGE0_CI)["jobs"]
     discover = jobs["discover"]
     assert discover["outputs"]["docs_only"] == "${{ steps.docs_only.outputs.docs_only }}"
     step = next(s for s in discover["steps"] if s.get("id") == "docs_only")
