@@ -190,6 +190,17 @@ def _is_paper_forward_replace(saga: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_operator_paused_paper_binding(binding: Mapping[str, Any]) -> bool:
+    metadata = binding.get("metadata")
+    admission = metadata.get("session_admission") if isinstance(metadata, Mapping) else None
+    return (
+        binding.get("deployment_mode") == "paper"
+        and binding.get("status") == "paused"
+        and isinstance(admission, Mapping)
+        and admission.get("reason_code") == "operator_requested_pause"
+    )
+
+
 def _verify_replace_source(
     *, saga: Mapping[str, Any], deploy_context: Mapping[str, Any], source: Any
 ) -> Optional[str]:
@@ -197,7 +208,10 @@ def _verify_replace_source(
     if not isinstance(source, Mapping):
         return "current binding was not found"
     expected = {
-        "status": _ACTIVE_BINDING_STATUS,
+        "status": (
+            "paused" if _is_paper_forward_replace(saga)
+            and _is_operator_paused_paper_binding(source) else _ACTIVE_BINDING_STATUS
+        ),
         "deployment_mode": "paper",
         "capital_pool_id": saga.get("capital_pool_id"),
         "persona_capital_binding_id": deploy_context.get("persona_capital_binding_id"),
@@ -290,8 +304,8 @@ def validate_authoritative_readback(
 
     A successful POST response is only a dispatch receipt.  The deployment saga
     may advance after a separate GET proves that runtime-manager persisted the
-    expected active binding and that its immutable deployment identity matches
-    the approved saga.
+    expected active binding (or an operator-paused paper forward replacement)
+    and that its immutable deployment identity matches the approved saga.
     """
     expected = {
         "binding_id": expected_binding_id,
@@ -301,7 +315,10 @@ def validate_authoritative_readback(
         "artifact_version": saga.get("artifact_version"),
         "deployment_mode": saga.get("target_stage"),
         "execution_mode": saga.get("target_stage"),
-        "status": _ACTIVE_BINDING_STATUS,
+        "status": (
+            "paused" if _is_paper_forward_replace(saga)
+            and _is_operator_paused_paper_binding(binding) else _ACTIVE_BINDING_STATUS
+        ),
     }
     if expected_persona_capital_binding_id:
         expected["persona_capital_binding_id"] = expected_persona_capital_binding_id
