@@ -3934,6 +3934,83 @@ def test_coordinator_ref_only_creation_and_stale_custom_policy_repair_preserve_a
     assert repaired_sector["after_resolution"]["effective_limits"]["max_sector_exposure"] == {"tech": 0.9}
 
 
+def _operator_paused_pool_publication(monkeypatch):
+    from services.control_plane.bff.tests.test_persona_pool_publish_route import (
+        PERSONA, TENANT, World, _PERSONA_DIR,
+    )
+
+    monkeypatch.syspath_prepend(_PERSONA_DIR)
+    world = World()
+    binding = next(iter(world.runtime.bindings.values()))
+    binding["status"] = "paused"
+    binding["metadata"]["session_admission"] = {
+        "reason_code": "operator_requested_pause",
+        "paused_at": "2026-12-01T06:31:00Z",
+        "paused_by": "pantheon-dev-operator-a",
+    }
+    envelope = deepcopy(world.transport.objects[
+        ("registry", f"/api/registry/strategy-artifacts/{binding['artifact_id']}")
+    ]["entry"]["metadata"]["strategy_artifact"])
+    envelope.update(artifact_id="artifact-paused-pool-next", version="2.0.0")
+    publication = {
+        "tenant_id": TENANT, "persona_id": PERSONA, "stage": "paper",
+        "pool_version": 1, "pool_digest": "sha256:" + "a" * 64,
+        "request_hash": "paused-pool-publication", "requested_by": "operator-a",
+        "envelope": envelope,
+        "previous": {"artifact_id": binding["artifact_id"],
+                     "version": binding["artifact_version"], "plan_id": binding["plan_id"]},
+        "require_risk_policy": True,
+    }
+    world.transport.calls.clear()
+    return world, binding, publication
+
+
+@pytest.mark.parametrize("change", [
+    "market_input_stale", "market_input_missing", "unknown_pause", "pending_pause",
+    "live_binding", "foreign_pool", "foreign_pcb", "foreign_tenant",
+    "previous_artifact", "previous_version", "live_publication", "two_current_bindings",
+])
+def test_operator_paused_pool_publication_preserves_admission_guards(monkeypatch, change):
+    world, binding, publication = _operator_paused_pool_publication(monkeypatch)
+    if change.startswith("market_input_") or change == "unknown_pause":
+        binding["metadata"]["session_admission"]["reason_code"] = change
+    elif change == "pending_pause":
+        binding["status"] = "pending_pause"
+    elif change == "live_binding":
+        binding["deployment_mode"] = "live"
+    elif change == "foreign_pool":
+        binding["capital_pool_id"] = "other-pool"
+    elif change == "foreign_pcb":
+        binding["persona_capital_binding_id"] = "other-pcb"
+    elif change == "foreign_tenant":
+        publication["tenant_id"] = "other-tenant"
+    elif change == "previous_artifact":
+        publication["previous"]["artifact_id"] = "other-artifact"
+    elif change == "previous_version":
+        publication["previous"]["version"] = "9.9.9"
+    elif change == "live_publication":
+        publication["stage"] = "live"
+    else:
+        world.runtime.bindings["rb-other"] = {**deepcopy(binding), "binding_id": "rb-other"}
+    before = deepcopy(world.runtime.bindings)
+    with pytest.raises(PersonaProvisioningCoordinationError):
+        world.coordinator.publish_pool_envelope(publication)
+    assert world.runtime.bindings == before
+    assert not world.transport.calls  # refusal precedes any owner write/read
+
+
+def test_operator_paused_pool_publication_still_requires_resolved_risk_policy(monkeypatch):
+    world, binding, publication = _operator_paused_pool_publication(monkeypatch)
+    pool_path = f"/api/capital-pools/{binding['capital_pool_id']}"
+    world.transport.objects[("capital", pool_path)]["metadata"]["risk_policy"]["status"] = "stale"
+    before = deepcopy(world.runtime.bindings)
+    with pytest.raises(PersonaProvisioningCoordinationError, match="risk_policy_stale"):
+        world.coordinator.publish_pool_envelope(publication)
+    assert world.runtime.bindings == before
+    assert world.transport.calls
+    assert all(call[0] == "GET" for call in world.transport.calls)
+
+
 def test_coordinator_ref_only_policies_validated_on_deployment_rebinding_and_publish_pool_envelope_renewal(
     tmp_path, monkeypatch
 ) -> None:

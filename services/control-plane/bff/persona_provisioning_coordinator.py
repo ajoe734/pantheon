@@ -6009,14 +6009,21 @@ class PersonaProvisioningCoordinator:
             artifact_id,
             version,
         )
+        # An operator pause remains in force through the Deployment owner's
+        # forward replacement. Market-admission pauses are not publication-ready.
+        operator_paused = (
+            binding.get("status") == "paused"
+            and ((binding.get("metadata") or {}).get("session_admission") or {}).get("reason_code")
+            == "operator_requested_pause"
+        )
         if not already_moved and (
             binding.get("artifact_id") != previous_id
             or binding.get("artifact_version") != previous_version
             or binding.get("deployment_mode") != "paper"
-            or binding.get("status") != "active"
+            or (binding.get("status") != "active" and not operator_paused)
         ):
             raise PersonaProvisioningCoordinationError(
-                "current RuntimeBinding does not run the previous envelope in active paper"
+                "current RuntimeBinding does not run the previous envelope in active or operator-paused paper"
             )
 
         # 1b. If the bound CapitalPool exists at the Capital owner, verify its bound RiskPolicy

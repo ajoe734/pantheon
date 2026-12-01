@@ -79,6 +79,10 @@ def test_daily_joined_at_republish_confirms_real_operator_paused_replacement(wor
     assert dispatched["status"] == "unconfirmed", repr(dispatched)
     assert dispatched["republished_version"] == 2
     confirmed = cycle._publish(persona, "daily-confirm")
+    if confirmed["status"] != "unchanged":
+        for (owner_name, owner_path), value in world.transport.objects.items():
+            if owner_name == "deployment" and "/sagas/" in owner_path and value.get("failure_reason"):
+                print("Daily-cycle saga:", value.get("status"), value.get("failure_reason"))
     assert confirmed["status"] == "unchanged", confirmed
     assert cycle._publish(persona, "daily-settled")["status"] == "unchanged"
     history = world.publisher.history(TENANT, PERSONA)
