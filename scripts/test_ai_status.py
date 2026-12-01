@@ -3753,6 +3753,7 @@ class StatusRootRoutingTests(unittest.TestCase):
             "scripts/git/check_commit_trailers.py",
             ".orchestrator/common.py",
             ".orchestrator/dispatch_policy.py",
+            ".orchestrator/review_independence.py",
             ".orchestrator/runtime_state.py",
             ".orchestrator/task_archive.py",
             ".orchestrator/multi_repo_registry.py",

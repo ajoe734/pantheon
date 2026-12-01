@@ -63,7 +63,8 @@ carry the record on their `assign` event, including `TASK_ASSIGN_CREATE_ONLY`:
   assignments read no evidence snapshot. Daily added bytes are that per-event
   size times the number of successful same-family assignments; idle growth is
   zero. There is no new retained file, queue, cache, or cleanup path: existing
-  canonical activity audit rotation/retention owns these events, and no new
+  canonical activity audit rotation/retention owns these events (the existing
+  default rotation threshold is 50 MiB; audit archives remain retained). No new
   storage cap or deletion policy is introduced.
 
 ## 2. Handoff admission
