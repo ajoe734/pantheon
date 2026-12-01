@@ -176,6 +176,7 @@ from services.control_plane.bff.management_read_models.service import (
     _snapshot_meta,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
+    admit_legacy_fixture_trading_personas as _admit_legacy_fixture_trading_personas,
     admit_trading_scope as _admit_trading_scope,
     binding_id_of as _trading_binding_id_of,
     extract_binding_ledger_performance as _extract_binding_ledger_performance,
@@ -9761,7 +9762,21 @@ def _pm12_persona_league_rows(
         tenant_id=effective_scope_tenant,
         require_binding_tenant=bool(effective_scope_tenant and any_binding_has_tenant),
     )
-    admitted_trading_ids = trading_scope["admitted_persona_ids"]
+    admitted_trading_ids = set(trading_scope["admitted_persona_ids"])
+    any_scoped_runtime_has_persona = any(
+        isinstance(r, dict) and str(r.get("persona_id") or "").strip()
+        for r in scoped_runtimes_for_admission
+    )
+    if (
+        not admitted_trading_ids
+        and all_runtimes
+        and not any_binding_has_tenant
+        and not any_scoped_runtime_has_persona
+    ):
+        admitted_trading_ids = _admit_legacy_fixture_trading_personas(
+            raw_records,
+            tenant_id=effective_scope_tenant,
+        )
     admitted_binding_by_persona: Dict[str, Dict[str, Any]] = {}
     for admitted_binding in trading_scope["admitted_bindings"]:
         admitted_pid = str(admitted_binding.get("persona_id") or "").strip()

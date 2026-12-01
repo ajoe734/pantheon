@@ -25,11 +25,6 @@ except (ImportError, ValueError):
     from models import ErrorCode, utc_now as _default_utc_now
 
 from . import evaluator_results
-from ..core.owner_reads import (
-    authorization as _owner_authorization,
-    selected_tenant as _owner_selected_tenant,
-    shared_persona_directory_list as _shared_persona_directory_list,
-)
 from ..persona_provisioning_coordinator import TERMINAL_RUNTIME_BINDING_STATUSES
 from ..governance.promotion_review import (
     _promotion_review_clean_id,
@@ -1858,6 +1853,13 @@ def _pm12_portfolio_book_response(
     telemetry_by_runtime_id = sources["telemetry_by_runtime_id"]
 
     # Resolve caller tenant and persona directory once (reusing request-scoped snapshots).
+    from ..core.owner_reads import (
+        authorization as _owner_authorization,
+        selected_tenant as _owner_selected_tenant,
+        shared_persona_directory_list as _shared_persona_directory_list,
+        verified_caller_tenant as _verified_caller_tenant,
+    )
+
     raw_personas: List[Dict[str, Any]] = []
     if hasattr(read_store, "list_personas"):
         try:
@@ -1879,8 +1881,6 @@ def _pm12_portfolio_book_response(
     caller_tenant = _owner_selected_tenant.get()
     if _owner_authorization.get():
         try:
-            from ..core.owner_reads import verified_caller_tenant as _verified_caller_tenant
-
             caller_tenant = _verified_caller_tenant()
         except Exception:
             pass

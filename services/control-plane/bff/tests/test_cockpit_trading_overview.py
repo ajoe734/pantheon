@@ -998,3 +998,65 @@ def test_cockpit_names_incomplete_sections_when_not_completed() -> None:
     assert "attention" in incomplete
     assert "trading_pulse" in incomplete
     assert composed["meta"]["incomplete_sections"] == incomplete
+
+
+def test_legacy_fixture_fallback_never_activates_on_hosted_tenant_bindings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.control_plane.bff.management_read_models.trading_performance import (
+        admit_legacy_fixture_trading_personas,
+    )
+
+    admitted = admit_legacy_fixture_trading_personas(
+        [
+            {
+                "id": "p-paper",
+                "tenant_id": TENANT_ID,
+                "lifecycle_state": "active",
+                "metadata": {"deployment_stage": "paper", "capital_mode": "paper"},
+            },
+            {
+                "id": "p-other-tenant",
+                "tenant_id": "other-tenant",
+                "lifecycle_state": "active",
+                "metadata": {"deployment_stage": "paper", "capital_mode": "paper"},
+            },
+            {
+                "id": "p-retired",
+                "tenant_id": TENANT_ID,
+                "lifecycle_state": "retired",
+                "metadata": {"deployment_stage": "paper", "capital_mode": "paper"},
+            },
+            {
+                "id": "p-probe",
+                "tenant_id": TENANT_ID,
+                "lifecycle_state": "active",
+                "metadata": {
+                    "deployment_stage": "paper",
+                    "strategy_family": "dev_paper_baseline",
+                    "provisioning_idempotency_key": "dev-paper-release-001",
+                    "data_scope": "test",
+                },
+            },
+            {
+                "id": "p-servant",
+                "tenant_id": TENANT_ID,
+                "lifecycle_state": "consultable",
+                "metadata": {"deployment_stage": "paper", "persona_class": "agora_servant"},
+            },
+        ],
+        tenant_id=TENANT_ID,
+    )
+    assert admitted == {"p-paper"}
+
+    # Hosted-shape store where all trading bindings are retired must stay fail-closed (0 items).
+    store = _build_hosted_dev_store()
+    retired_rbs = [
+        {**rb, "status": "retired", "retired_at": "2026-12-01T00:00:00Z"}
+        for rb in store.list_runtime_bindings()
+    ]
+    store.list_runtime_bindings = lambda *a, **kw: copy.deepcopy(retired_rbs)
+    client = _build_client(monkeypatch, store)
+    resp = client.get("/bff/management/quarterly-ranking?quarter=2026-Q4", headers=OPERATOR_HEADERS)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["items"] == []
