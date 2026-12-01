@@ -2194,9 +2194,10 @@ def test_controller_and_discovery_probe_report_only_actionable_dead_letters_and_
     assert extractor_state["order"][0] == "fresh-news-1"
     assert "timeout-newest" in extractor_state["order"]
     assert "budget-closed" in extractor_state["order"]
-    assert len(extractor_state["order"]) == 1 + 1 + 44 + 1 + 29
-    assert "live-schema" not in extractor_state["order"]
-    assert queue.get("live-schema").status == "skipped"
+    assert len(extractor_state["order"]) == 1 + 1 + 44 + 1 + 29 + 1
+    assert extractor_state["order"].count("live-schema") == 1
+    assert queue.get("live-schema").status == "done"
+    assert queue.get("live-schema").defect_reattempts.keys() == {"model_answer_shape_retry"}
     for job in citation_jobs:
         assert queue.get(job.source_id).defect_reattempts.keys() == {"citation_verbatim_offsets_untrusted"}
     verdict2 = probe_verdict()
@@ -2260,3 +2261,34 @@ def test_per_fix_hosted_probe_reads_durable_history_and_limits_without_writes(tm
         assert result["live_schema_mismatches_reopened_as_adapter_anyof"] == []
         assert result["source_invariants_passed"]
     assert {p:hashlib.sha256(p.read_bytes()).hexdigest() for p in before} == before
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_answer_shape_hosted_probe_counts_outcomes_and_fails_duplicate(tmp_path, monkeypatch, capsys, duplicate):
+    import sqlite3
+    from services.source_ingestion.hypothesis_card import ExtractionLedger
+    from services.source_ingestion.distillation_worker import _record_fix
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    job = queue.enqueue_source_record(_normalized_source("shape-probe"), enqueued_at=100)
+    start = datetime(2026, 11, 28, tzinfo=timezone.utc)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("INSERT INTO release_switch(singleton,deployment_sha,switched_at) VALUES(1,'tested',?)", (start.isoformat(),))
+        c.execute("UPDATE distillation_outbox SET status='skipped',priority_reason=?",
+                  (_record_fix(None, "model_answer_shape_retry", start.timestamp()+10),))
+    with sqlite3.connect(ledger._path) as c:
+        for _ in range(2 if duplicate else 1):
+            c.execute("INSERT INTO events(ts,source_id,outcome,detail) VALUES(?,?,?,?)", (
+                "2026-11-28T00:00:11Z", job.source_id, "card",
+                f"model_answer_shape_retry:{job.job_id}: needs_data; reanchored_spans=0"))
+    evidence = Path(__file__).resolve().parents[3] / "docs/deployment/evidence/L2-CARD-ANSWER-SHAPE-RETRY-ONCE-20261130/evidence.json"
+    script = json.loads(evidence.read_text())["hosted_acceptance"]["read_only_python"]
+    monkeypatch.setattr("sys.argv", ["probe", "--queue", str(queue.path), "--ledger", str(ledger._path),
+                                    "--start", start.isoformat(), "--expected-sha", "tested"])
+    with pytest.raises(SystemExit) as exc:
+        exec(compile(script, "answer-shape-hosted-probe", "exec"), {"__name__": "__main__"})
+    result = json.loads(capsys.readouterr().out)
+    assert exc.value.code == (1 if duplicate else 0)
+    assert result["accepted"] is not duplicate
+    assert result["retry_outcomes"] == {"card:needs_data": 2 if duplicate else 1}
+    assert bool(result["rows_retried_twice"]) is duplicate

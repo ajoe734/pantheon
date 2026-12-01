@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import copy
 import time
 from pathlib import Path
@@ -2783,3 +2784,80 @@ def test_compile_column_additive_migration_and_absent_summary(tmp_path):
     with sqlite3.connect(path) as conn:
         col = next(r for r in conn.execute("PRAGMA table_info(calls)") if r[1] == "compile_calls")
         assert col[2:5] == ("INTEGER", 1, "0")
+
+
+@pytest.mark.parametrize("code", ["OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH", "OPENCLAW_TOOL_ARGS_INVALID_JSON"])
+def test_answer_shape_one_paid_retry_same_prompt_then_closed(tmp_path, code):
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.hypothesis_card import MODEL_ANSWER_SHAPE_RETRY
+
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        raise SemanticExtractionClientError(
+            code + ": arbitrary wording", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            usage={"input_tokens": 1200, "output_tokens": 80},
+        )
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport)
+    worker.enqueue_from_source_record(_source("src-1"))
+    assert worker.run_pending().skipped == 1
+    result = worker.run_pending()
+    assert result.model_answer_shape_retried == 1 and result.defect_reattempted == 0
+    assert result.to_dict()["model_answer_shape_retried"] == 1
+    assert result.skipped == 1 and len(calls) == ledger.calls_today() == 2
+    assert calls[0]["prompt"] == calls[1]["prompt"]
+    assert calls[0]["extraction_schema"] == calls[1]["extraction_schema"]
+    assert queue.get("src-1").skip_reason.endswith(code + ": arbitrary wording")
+    queue = DistillationJobQueue(queue.path)  # durable across worker restart
+    assert MODEL_ANSWER_SHAPE_RETRY in queue.get("src-1").defect_reattempts
+    assert queue.reattempt_model_answer_shape_records(requested_by="test", ledger=ledger) == []
+    assert worker.run_pending().processed == 0 and len(calls) == 2
+    assert all(e["usage"] == {"input_tokens": 1200, "output_tokens": 80}
+               for e in ledger.events("src-1") if e["outcome"] == "failed")
+    tagged = [e for e in ledger.events("src-1") if e["detail"].startswith(MODEL_ANSWER_SHAPE_RETRY + ":")]
+    assert len(tagged) == 1 and tagged[0]["outcome"] == "failed"
+    assert queue.get("src-1").job_id in tagged[0]["detail"]
+
+
+@pytest.mark.parametrize("with_usage", [False, True])
+def test_http_validation_failure_retains_available_usage(tmp_path, monkeypatch, with_usage):
+    from services.source_ingestion import semantic_extraction_client as mod
+    error = {"status": "error", "error_code": "OPENCLAW_TOOL_ARGS_INVALID_JSON", "message": "bad answer"}
+    if with_usage:
+        error["usage"] = {"input_tokens": 1234, "output_tokens": 56}
+    monkeypatch.setattr(mod, "_perform_http_request", lambda *a, **k: (422, json.dumps(error).encode(), {}))
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    extractor = HypothesisExtractor(SemanticExtractionClient(adapter_url="http://adapter.test"), ledger)
+    assert extractor.extract(_source("src-1")).status == "failed"
+    (event,) = [e for e in ledger.events("src-1") if e["outcome"] == "failed"]
+    if with_usage:
+        assert event["usage"] == error["usage"]
+    else:
+        assert "usage" not in event
+
+
+def test_answer_shape_retry_runs_after_fresh_and_bypasses_cached_answer(tmp_path):
+    from services.source_ingestion.hypothesis_card import MODEL_ANSWER_SHAPE_RETRY
+    calls = []
+    def transport(payload):
+        calls.append(payload["prompt"])
+        return {"output": {"structured_data": {"is_abstained": True,
+                "abstention_reason": "no_testable_mechanism", "hypothesis_card": None}}}
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, cap=2)
+    old = _source("old-shape")
+    # An earlier input answer must not suppress the deliberate paid retry.
+    assert worker._hypothesis_extractor.extract(old).status == "no_hypothesis"
+    job = queue.enqueue_source_record(old, enqueued_at=100)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped', skip_reason=? WHERE job_id=?",
+                  ('hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_INVALID_JSON', job.job_id))
+    worker.enqueue_from_source_record(_source("fresh"))
+    result = worker.run_pending()
+    assert "source_record_id='fresh'" in calls[-1]
+    assert result.model_answer_shape_retried == 0  # fresh uses remaining cap
+    ledger._daily_cap = 3
+    result = worker.run_pending()
+    assert result.model_answer_shape_retried == 1 and len(calls) == 3
+    assert "source_record_id='old-shape'" in calls[-1]
+    assert MODEL_ANSWER_SHAPE_RETRY in queue.get("old-shape").defect_reattempts

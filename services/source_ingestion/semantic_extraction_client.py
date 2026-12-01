@@ -279,12 +279,13 @@ class SemanticExtractionClientError(RuntimeError):
 
     def __init__(
         self, message: str, failure_code: ExtractionFailureCode, status_code: int = 500,
-        *, unsent_reason: Optional[str] = None,
+        *, unsent_reason: Optional[str] = None, usage: Optional[Mapping[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.failure_code = failure_code
         self.status_code = status_code
+        self.usage = dict(usage) if usage is not None else None
         if unsent_reason is not None and unsent_reason not in UNSENT_CALL_REASONS:
             raise ValueError(f"Unknown unsent reason: {unsent_reason}")
         self.unsent_reason = unsent_reason
@@ -552,6 +553,10 @@ class SemanticExtractionClient:
             except SemanticExtractionClientError as exc:
                 last_error_code = exc.failure_code
                 last_error_msg = exc.message
+                if exc.usage is not None:
+                    for key in accumulated_usage:
+                        accumulated_usage[key] += int(exc.usage.get(key) or 0)
+                    has_accumulated_usage = True
                 # L2 has exactly one dispatch. Multi-attempt interactive calls
                 # cannot refund based only on their final attempt.
                 unsent_reason = exc.unsent_reason if max_attempts == 1 else None
@@ -764,7 +769,11 @@ class SemanticExtractionClient:
                 if is_provider_billing_failure(err_body) or status == 402:
                     raise SemanticExtractionClientError(err_body, ExtractionFailureCode.PROVIDER_BILLING, status)
                 if status == 422:
-                    raise SemanticExtractionClientError(err_body, ExtractionFailureCode.INVALID_SCHEMA, 422)
+                    raise SemanticExtractionClientError(
+                        err_body, ExtractionFailureCode.INVALID_SCHEMA, 422,
+                        usage=adapter_error.get("usage") if isinstance(adapter_error, dict)
+                        and isinstance(adapter_error.get("usage"), Mapping) else None,
+                    )
                 if status == 504:
                     raise SemanticExtractionClientError(err_body, ExtractionFailureCode.TIMEOUT, 504)
                 if status == 502:
