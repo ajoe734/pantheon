@@ -1,0 +1,96 @@
+{
+  "task_id": "TELEMETRY-MARK-REASON-NO-QUOTE-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "register_class": "RC6 WP6.3",
+  "origin": "Residual finding of BFF-PM12-HOLDING-MARK-STATE-20261201 (PR #8168, merge commit 32db7f497).",
+  "scope": "Emit mark_unavailable_reason on telemetry position rows when the latest valuation attempt failed for that position and no current-binding quote exists; stored-quote branches, BFF, frontend, problem-register, and shared contract test file unchanged.",
+  "implementation": {
+    "file": "services/telemetry/runtime_summary.py",
+    "function": "_rebuild_positions",
+    "behavior": "Computes failure_applies once per row (empty symbols list, or row symbol or position_key in symbols). In the no-current-binding-quote branch (elif failure_applies), sets row['mark_unavailable_reason'] = failure.get('code') or failure.get('status') when non-empty and writes no mark_price, market_value, unrealized_pnl, mark_stale, or last_known_mark* field. All branches with a current-binding stored quote are unchanged and no new failure code is introduced."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped .venv-pantheon provisioned from $PANTHEON_DEPENDENCY_PYTHON and verified from a foreign cwd with no PYTHONPATH."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -c 'reproduce _projected_paper_summary(marks=None, extra_events=[_failed_valuation_heartbeat(code=\"missing_market_marks\")])'",
+      "exit_code": 0,
+      "result": "Pre-fix reproduction confirmed position row {'symbol': '2330.TW', 'quantity': -1.0} omitted mark_unavailable_reason despite _valuation_failure code missing_market_marks."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/control-plane/bff/test_bff_pm12_holding_mark_reason_no_quote.py",
+      "exit_code": 1,
+      "result": "140 passed, 3 subtests failed on initial run because _recorded_cash_summary_without_quote omitted executed_trade_count/_cost_applied_fill_count/ledger_fill_count required by _cost_is_available; fixed test fixture without relaxing assertions."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/control-plane/bff/test_bff_pm12_holding_mark_reason_no_quote.py",
+      "exit_code": 0,
+      "result": "140 passed, 3 existing dependency deprecation warnings, 28 subtests passed in 14.97s."
+    },
+    {
+      "command": "Field-by-field comparison of TestValuationFailureReasonWithoutQuote._RECORDED_HOSTED_CASES against hosted_telemetry_summaries_20261201T0535Z.json",
+      "exit_code": 0,
+      "result": "All 3 recorded hosted cases (rt-3252fa75 2317.TWSE, rt-ad81501b 2330.TWSE, rt-3b65a843 0050.TWSE) matched capture values 100%."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "123 passed, 3 existing dependency deprecation warnings in 64.42s; confirms shared PM12 portfolio book contract and BFF test architecture invariants pass with the new BFF test file."
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_runtime_summary_persist_cost.py",
+      "exit_code": 0,
+      "result": "76 passed, 1 skipped, 15 subtests passed in 36.39s."
+    },
+    {
+      "command": "git fetch --no-tags origin dev && git rebase origin/dev",
+      "exit_code": 0,
+      "result": "Rebased cleanly onto origin/dev 0d682bec8 (only docs/operations/problem-register.md changed on dev)."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only && timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/control-plane/bff/test_bff_pm12_holding_mark_reason_no_quote.py",
+      "exit_code": 0,
+      "result": "Post-rebase verification on commit 2e7c64c41: 140 passed, 3 warnings, 28 subtests passed in 15.41s."
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "result": "No whitespace issues. Production +11/-6 (+5 net), tests +476/-0; evidence manifest kept well below the 400-line cap."
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Existing position projection rebuilds (_rebuild_positions) only; no new recurring job, emitter, request, or file.",
+    "size": "One optional short text field (mark_unavailable_reason) on an existing position row in the existing runtime summary store; under 64 bytes per affected row.",
+    "count": "Zero affected rows when current-binding quotes exist; at most the existing open position rows lacking a current-binding quote during a valuation failure.",
+    "growth_per_day": 0,
+    "cap": "Bounded by existing open position count and producer failure code length (< 64 bytes per affected row); no new persistent writer, table, queue, cache, or file.",
+    "cleanup": "Overwritten in place on rebuild; cleared automatically when valuation recovers (valued/unchanged/emitted or newer pnl_snapshot/drawdown_snapshot), when the position closes, or on binding change."
+  },
+  "fixture_provenance": {
+    "source_files": [
+      {
+        "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/portfolio-mark-label-20261201/hosted_telemetry_summaries_20261201T0535Z.json",
+        "sha256": "f7fb77264d71525e6ce9cbb613e02bce42ededc1fc2f4c4504486988345afb0c"
+      }
+    ],
+    "note": "Recorded 2026-12-01 hosted paper summaries (rt-3252fa75 2317.TWSE, rt-ad81501b 2330.TWSE, rt-3b65a843 0050.TWSE) with _valuation_failure code missing_market_marks at 2026-12-01T05:30:03Z / 05:30:01Z; _marks_by_symbol is dropped in tests to construct the no-quote state. No full capture payload is embedded in this manifest."
+  },
+  "changed_assertions": [],
+  "residual_findings": [],
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "coordinator",
+    "probe": "~/claude-evidence/portfolio-mark-label-20261201/probe_holdings.mjs",
+    "check": "reason_present_when_unavailable",
+    "requires": "Release containing TELEMETRY-MARK-REASON-NO-QUOTE-20261201 deployed to hosted dev; coordinator runs the read-only probe and verifies reason_present_when_unavailable passes on every unavailable row. No hosted or VM/SSH access by this worker."
+  },
+  "review": {
+    "status": "pending",
+    "reviewer": "Claude2",
+    "manifest": "Committed exact-head review manifest for independent review; no independent approval or hosted acceptance claimed."
+  }
+}
