@@ -1,0 +1,263 @@
+"""CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201: markdown-only pull requests skip test jobs.
+
+The classifier runs against throwaway git repositories whose merge commit has
+the same shape as GitHub's pull request merge ref. The workflow tests read the
+two workflow files and evaluate the job conditions they actually contain.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts import ci_docs_only_change as docs
+
+ROOT = Path(__file__).resolve().parents[1]
+BRANCH_CI = ROOT / ".github" / "workflows" / "branch-ci.yml"
+STAGE0_CI = ROOT / ".github" / "workflows" / "stage-0-ci.yml"
+REQUIRED_UNGUARDED = {"trailers", "generated-files"}
+TEST_JOBS_AFTER_GATES = {
+    "smoke", "service-suites-postgres", "service-suites-heavy", "service-suites-runtime",
+    "service-suites-misc", "test-sweep", "research-suite",
+}
+TEST_JOBS_WITHOUT_GATES = {"packaging", "test-inventory-guard"}
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], check=True, text=True,
+                          capture_output=True).stdout.strip()
+
+
+def write(root: Path, rel: str, text: str = "x\n") -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+@pytest.fixture
+def repo(tmp_path: Path):
+    git(tmp_path, "init", "-q", "-b", "dev")
+    git(tmp_path, "config", "user.email", "ci@example.invalid")
+    git(tmp_path, "config", "user.name", "ci")
+    write(tmp_path, "docs/operations/problem-register.md", "| a | b | c |\n")
+    write(tmp_path, "docs/guide.md")
+    write(tmp_path, "README.md")
+    write(tmp_path, "services/app.py", "print('hello')\n")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-q", "-m", "base")
+
+    def pull_request(change) -> tuple[str, str]:
+        """Commit ``change`` on a branch, then merge it like refs/pull/N/merge."""
+        git(tmp_path, "checkout", "-q", "-b", "pr")
+        change(tmp_path)
+        git(tmp_path, "add", "-A")
+        git(tmp_path, "commit", "-q", "-m", "pr")
+        head = git(tmp_path, "rev-parse", "HEAD")
+        git(tmp_path, "checkout", "-q", "dev")
+        write(tmp_path, "services/other.py", "print('base moved')\n")  # base advanced
+        git(tmp_path, "add", "-A")
+        git(tmp_path, "commit", "-q", "-m", "base moved")
+        git(tmp_path, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+        return git(tmp_path, "rev-parse", "HEAD"), head
+
+    def classify(change, event: str = "pull_request") -> dict:
+        merge, head = pull_request(change)
+        return docs.classify(event, merge, head, tmp_path)
+
+    return tmp_path, classify
+
+
+def test_markdown_only_change_under_docs_is_docs_only(repo):
+    _, classify = repo
+    result = classify(lambda r: write(r, "docs/guide.md", "new text\n"))
+    assert result["docs_only"] is True
+    assert result["files"] == ["docs/guide.md"]  # the base commit's own change is not counted
+
+
+def test_new_top_level_and_review_evidence_markdown_is_docs_only(repo):
+    _, classify = repo
+    result = classify(lambda r: (write(r, "NOTES.md"),
+                                 write(r, ".orchestrator/review-evidence/x.md")))
+    assert result["docs_only"] is True
+
+
+@pytest.mark.parametrize("event", ["push", "workflow_dispatch", "schedule", ""])
+def test_only_pull_requests_qualify(repo, event):
+    _, classify = repo
+    assert classify(lambda r: write(r, "docs/guide.md", "y\n"), event)["docs_only"] is False
+
+
+def test_merge_that_is_not_of_the_pull_request_head_is_not_docs_only(repo):
+    root, _ = repo
+    git(root, "checkout", "-q", "-b", "pr")
+    write(root, "docs/guide.md", "y\n")
+    git(root, "commit", "-qam", "pr")
+    head = git(root, "rev-parse", "HEAD")
+    assert docs.classify("pull_request", "HEAD", head, root)["docs_only"] is False  # not a merge
+    assert docs.classify("pull_request", "HEAD", "", root)["docs_only"] is False
+    git(root, "checkout", "-q", "dev")
+    git(root, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    assert docs.classify("pull_request", "HEAD", "0" * 40, root)["docs_only"] is False
+    assert docs.classify("pull_request", "HEAD", head, root)["docs_only"] is True
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: write(r, "services/app.py", "print('changed')\n"),
+    lambda r: (write(r, "docs/guide.md", "y\n"), write(r, "docs/data.json", "{}\n")),
+    lambda r: (r / "docs/guide.md").unlink(),
+    lambda r: (r / "docs/guide.md").rename(r / "docs/moved.md"),
+    lambda r: write(r, "docs/research/notes/idea.md"),
+    lambda r: write(r, "docs/x/fixtures/case.md"),
+    lambda r: write(r, "docs/tests/case.md"),
+    lambda r: write(r, "services/research/README.md"),
+    lambda r: write(r, "integrations/qlib/proof.md"),
+], ids=["code", "markdown-and-json", "removed", "renamed", "distiller-notes", "fixtures",
+        "tests-dir", "service-readme", "outside-docs"])
+def test_changes_that_a_check_may_read_are_not_docs_only(repo, change):
+    _, classify = repo
+    assert classify(change)["docs_only"] is False
+
+
+@pytest.mark.parametrize("reader,text", [
+    ("scripts/check_docs.py", "Path('docs/guide.md').read_text()"),
+    ("tests/test_guide.py", "ROOT / 'docs' / 'guide.md'"),  # by file name only
+    ("config/sources.json", '{"doc": "docs/guide.md"}'),
+    (".github/workflows/x.yml", "run: cat docs/guide.md"),
+])
+def test_markdown_named_by_a_non_markdown_file_is_not_docs_only(repo, reader, text):
+    root, classify = repo
+    write(root, reader, text)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "reader")
+    result = classify(lambda r: write(r, "docs/guide.md", "y\n"))
+    assert result["docs_only"] is False
+    assert reader in result["reason"]
+
+
+def test_mentions_in_records_and_ownership_patterns_are_not_reads(repo):
+    root, classify = repo
+    write(root, "docs/deployment/evidence/T-1/evidence.json", '{"changed": ["docs/guide.md"]}')
+    write(root, "docs/02-architecture/component-boundary.yaml", "paths:\n  - docs/guide.md\n")
+    write(root, "docs/index.md", "see docs/guide.md\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "records")
+    assert classify(lambda r: write(r, "docs/guide.md", "y\n"))["docs_only"] is True
+
+
+def test_reviewed_data_only_mention_applies_to_its_file_pair_only(repo):
+    root, classify = repo
+    write(root, "scripts/test_auto_deploy_dev_pair.py", '"docs/operations/problem-register.md"\n')
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "fixture names")
+    assert classify(lambda r: write(r, "docs/operations/problem-register.md", "| d | e | f |\n"))[
+        "docs_only"] is True
+    git(root, "reset", "-q", "--hard", "HEAD~2")  # drop the merge and the moved base
+    write(root, "scripts/register_rows.py", "open('docs/operations/problem-register.md')\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "a real reader")
+    git(root, "branch", "-q", "-D", "pr")
+    assert classify(lambda r: write(r, "docs/operations/problem-register.md", "| g | h | i |\n"))[
+        "docs_only"] is False
+
+
+def test_more_than_the_file_limit_is_not_docs_only(repo):
+    _, classify = repo
+    result = classify(lambda r: [write(r, f"docs/bulk/{i}.md") for i in range(docs.MAX_FILES + 1)])
+    assert result["docs_only"] is False
+
+
+def test_main_appends_the_github_output(tmp_path):
+    out = tmp_path / "github_output"
+    out.write_text("earlier=1\n")
+    assert docs.main(["--event", "push", "--github-output", str(out)]) == 0
+    assert out.read_text() == "earlier=1\ndocs_only=false\n"
+
+
+# ---- workflow contract -------------------------------------------------------------
+
+def evaluate(expr: str, results: dict[str, str], docs_only: str) -> bool:
+    """Evaluate the condition subset these jobs use: !cancelled(), ==, !=, &&."""
+    body = expr.strip()
+    body = body[3:-2].strip() if body.startswith("${{") else body
+    assert set(re.findall(r"[a-z]+\(\)", body)) <= {"cancelled()"}, body
+    body = body.replace("!cancelled()", "True")
+    body = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(results[m.group(1)]), body)
+    body = body.replace("needs.docs-only.outputs.docs_only", repr(docs_only))
+    assert "needs." not in body and "||" not in body and "!(" not in body, body
+    return bool(eval(body.replace("&&", " and ")))  # noqa: S307 - our own workflow file
+
+
+@pytest.fixture(scope="module")
+def branch_jobs() -> dict:
+    return yaml.safe_load(BRANCH_CI.read_text(encoding="utf-8"))["jobs"]
+
+
+def test_every_branch_ci_job_is_classified(branch_jobs):
+    assert set(branch_jobs) == (REQUIRED_UNGUARDED | TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES
+                                | {"docs-only", "service-suites"})
+
+
+def test_required_trailer_and_mirror_checks_always_run(branch_jobs):
+    for job in REQUIRED_UNGUARDED:
+        assert "if" not in branch_jobs[job] and "needs" not in branch_jobs[job]
+
+
+def test_classifier_job_runs_only_for_pull_requests(branch_jobs):
+    job = branch_jobs["docs-only"]
+    assert job["if"] == "github.event_name == 'pull_request'"
+    assert job["outputs"]["docs_only"] == "${{ steps.classify.outputs.docs_only }}"
+    run = next(s for s in job["steps"] if s.get("id") == "classify")["run"]
+    assert "scripts/ci_docs_only_change.py" in run and '--github-output "$GITHUB_OUTPUT"' in run
+
+
+@pytest.mark.parametrize("job", sorted(TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES))
+def test_test_jobs_skip_only_on_a_docs_only_answer(branch_jobs, job):
+    spec = branch_jobs[job]
+    assert "docs-only" in spec["needs"]
+    gates = sorted(REQUIRED_UNGUARDED) if job in TEST_JOBS_AFTER_GATES else []
+    assert sorted(n for n in spec["needs"] if n != "docs-only") == gates
+    passed = {"trailers": "success", "generated-files": "success"}
+    for classifier in ("success", "skipped", "failure"):
+        results = dict(passed, **{"docs-only": classifier})
+        # an empty output (push, skipped or failed classifier) runs the job
+        assert evaluate(spec["if"], results, "") is True
+        assert evaluate(spec["if"], results, "false") is True
+    assert evaluate(spec["if"], dict(passed, **{"docs-only": "success"}), "true") is False
+    for gate in gates:  # unchanged: a failed gate still skips the tests
+        assert evaluate(spec["if"], dict(passed, **{gate: "failure", "docs-only": "success"}),
+                        "false") is False
+
+
+def run_aggregator(branch_jobs, leg_results: str, docs_only: str) -> int:
+    step = branch_jobs["service-suites"]["steps"][0]
+    env = {"LEG_RESULTS": leg_results, "DOCS_ONLY": docs_only, "PATH": "/usr/bin:/bin"}
+    return subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True).returncode
+
+
+def test_service_suites_accepts_skipped_legs_only_for_docs_only(branch_jobs):
+    spec = branch_jobs["service-suites"]
+    assert spec["if"] == "${{ always() }}"
+    legs = set(spec["needs"]) - {"docs-only"}
+    leg_expr = spec["steps"][0]["env"]["LEG_RESULTS"]
+    assert {f"${{{{ needs.{leg}.result }}}}" for leg in legs} <= set(re.findall(r"\$\{\{[^}]+\}\}", leg_expr))
+    assert "needs.*" not in leg_expr and "docs-only.result" not in leg_expr
+    assert run_aggregator(branch_jobs, "success success", "") == 0
+    assert run_aggregator(branch_jobs, "skipped skipped", "true") == 0
+    assert run_aggregator(branch_jobs, "success skipped", "true") == 0
+    assert run_aggregator(branch_jobs, "skipped success", "") == 1
+    assert run_aggregator(branch_jobs, "skipped success", "false") == 1
+    assert run_aggregator(branch_jobs, "failure skipped", "true") == 1
+    assert run_aggregator(branch_jobs, "cancelled", "true") == 1
+
+
+def test_stage0_baseline_skips_only_on_a_docs_only_answer():
+    jobs = yaml.safe_load(STAGE0_CI.read_text(encoding="utf-8"))["jobs"]
+    discover = jobs["discover"]
+    assert discover["outputs"]["docs_only"] == "${{ steps.docs_only.outputs.docs_only }}"
+    step = next(s for s in discover["steps"] if s.get("id") == "docs_only")
+    assert "scripts/ci_docs_only_change.py" in step["run"]
+    assert "--event \"$EVENT\"" in step["run"]
+    assert jobs["baseline"]["if"].endswith("&& needs.discover.outputs.docs_only != 'true' }}")

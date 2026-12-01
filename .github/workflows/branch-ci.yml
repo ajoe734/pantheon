@@ -8,6 +8,12 @@ name: Branch CI Gate
 # The jobs "Commit trailers", "Runtime mirror guard", "Smoke acceptance" and
 # "Service suites" are the four required status checks on the dev branch
 # protection; master protection still requires only the first three.
+#
+# A pull request that changes only markdown no check reads (see
+# scripts/ci_docs_only_change.py, CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201) runs
+# only "Commit trailers" and "Runtime mirror guard": every test job is skipped,
+# "Smoke acceptance" reports skipped and "Service suites" passes with skipped
+# legs. Pushes, including every dev merge, always run everything.
 
 on:
   push:
@@ -199,9 +205,34 @@ jobs:
             echo "execute-plans is a separate repository; remove the embedded frontend mirror" >&2
             exit 1
           fi
+  # Not a required check. Its output is empty on pushes (job skipped) and when
+  # it fails, and every test job below then runs.
+  docs-only:
+    name: Classify docs-only change
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2  # the merge commit and both parents
+      - name: Classify the pull request diff
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
   packaging:
     name: Python packaging provision
     runs-on: ubuntu-24.04
+    needs:
+      - docs-only
+    if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -246,6 +277,10 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     services:
       postgres:
         image: postgres:16
@@ -613,6 +648,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -693,6 +730,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -760,6 +799,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -813,6 +854,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -872,6 +915,9 @@ jobs:
     name: Test inventory guard
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    needs:
+      - docs-only
+    if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -892,6 +938,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -929,14 +977,22 @@ jobs:
       - service-suites-misc
       - test-inventory-guard
       - test-sweep
+      - docs-only
     steps:
+      # A leg may be skipped only when the docs-only classifier said so.
       - name: Require every leg to succeed
         env:
-          LEG_RESULTS: ${{ join(needs.*.result, ' ') }}
+          LEG_RESULTS: >-
+            ${{ needs.service-suites-postgres.result }} ${{ needs.service-suites-heavy.result }}
+            ${{ needs.service-suites-runtime.result }} ${{ needs.service-suites-misc.result }}
+            ${{ needs.test-inventory-guard.result }} ${{ needs.test-sweep.result }}
+          DOCS_ONLY: ${{ needs.docs-only.outputs.docs_only }}
         run: |
-          echo "leg results: $LEG_RESULTS"
+          echo "leg results: $LEG_RESULTS (docs_only=${DOCS_ONLY:-false})"
           for r in $LEG_RESULTS; do
-            [[ "$r" == "success" ]] || { echo "a Service suites leg did not succeed"; exit 1; }
+            [[ "$r" == "success" ]] && continue
+            [[ "$DOCS_ONLY" == "true" && "$r" == "skipped" ]] && continue
+            echo "a Service suites leg did not succeed"; exit 1
           done
 
   # Own job (and venv) so the research dependency set (QuantLib, mlflow,
@@ -949,6 +1005,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
