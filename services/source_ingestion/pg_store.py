@@ -146,7 +146,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         table: str = "source_ingest.source_evidence",
         bootstrap: bool = True,
         max_connections: int = 5,
-        startup_replay: bool | None = None,
+        startup_replay: bool = True,
     ) -> None:
         if not dsn:
             raise ValueError("Postgres DSN is required for PostgresSourceEvidenceRepository")
@@ -156,8 +156,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self.path = f"postgres:{table}"
         self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=max_connections)
         self._replaying = False
-        # Lazy (default): nothing is held in process memory; reads and write dedupe query the owner table.
-        self.startup_replay = _startup_replay_enabled() if startup_replay is None else bool(startup_replay)
+        # startup_replay=False (lazy; what ``build_source_evidence_repository`` selects unless the operator fallback env
+        # is set): nothing is held in process memory, reads and write dedupe query the owner table.  The constructor
+        # default stays the full replay so direct callers and their tests keep the behaviour they were written for.
+        self.startup_replay = bool(startup_replay)
         self.startup_facts: Dict[str, Any] = {}
         super().__init__()
         if bootstrap:
@@ -1230,4 +1232,6 @@ def build_source_evidence_repository(
         os.getenv("SOURCE_INGEST_EVIDENCE_BOOTSTRAP", "1").strip().lower()
         not in ("0", "false", "no")
     )
-    return PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=bootstrap)
+    return PostgresSourceEvidenceRepository(
+        dsn=dsn, table=table, bootstrap=bootstrap, startup_replay=_startup_replay_enabled()
+    )

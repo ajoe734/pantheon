@@ -29,7 +29,7 @@ from fastapi.testclient import TestClient
 
 from services.source_ingestion import pipeline
 from services.source_ingestion import runtime as rt
-from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
+from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository, build_source_evidence_repository
 from services.source_ingestion.pipeline import IngestDistillationJobQueue
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -103,7 +103,7 @@ def _construct_on_fake(monkeypatch, stored: int) -> tuple[PostgresSourceEvidence
     monkeypatch.delenv("SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY", raising=False)
     fake = _CountingFakePg(stored)
     monkeypatch.setitem(sys.modules, "psycopg", fake.module())
-    repo = PostgresSourceEvidenceRepository(dsn="postgresql://fake@example/db", bootstrap=False)
+    repo = PostgresSourceEvidenceRepository(dsn="postgresql://fake@example/db", bootstrap=False, startup_replay=False)
     return repo, fake
 
 
@@ -124,11 +124,25 @@ def test_doubling_stored_evidence_rows_does_not_double_construction_reads_or_hel
     assert facts["stored_rows_estimate"] == 800
 
 
+def test_factory_builds_the_lazy_repository_unless_the_operator_asks_for_the_replay(monkeypatch):
+    monkeypatch.delenv("SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY", raising=False)
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "postgres")
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_DSN", "postgresql://fake@example/db")
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BOOTSTRAP", "0")
+    fake = _CountingFakePg(50)
+    monkeypatch.setitem(sys.modules, "psycopg", fake.module())
+    repo = build_source_evidence_repository(Path("unused.jsonl"))
+    assert repo.startup_facts["mode"] == "lazy" and fake.rows_returned <= 1
+
+
 def test_operator_replay_fallback_reads_everything_and_says_so(monkeypatch):
     monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY", "1")
     fake = _CountingFakePg(50)
     monkeypatch.setitem(sys.modules, "psycopg", fake.module())
-    repo = PostgresSourceEvidenceRepository(dsn="postgresql://fake@example/db", bootstrap=False)
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "postgres")
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_DSN", "postgresql://fake@example/db")
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BOOTSTRAP", "0")
+    repo = build_source_evidence_repository(Path("unused.jsonl"))
     assert repo.startup_facts["mode"] == "replay"
     assert repo.startup_facts["rows_read"] == 100 and repo.startup_facts["bytes_read"] > 0
     assert len(repo._source_records) == 50 and len(repo._evidence_items) == 50

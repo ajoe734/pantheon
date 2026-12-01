@@ -363,7 +363,7 @@ def test_postgres_evidence_repository_reload_preserves_reference_validation():
         mock.patch.dict(sys.modules, {"psycopg": fake_psycopg}),
         pytest.raises(EvidenceValidationError, match="unknown source_id"),
     ):
-        PostgresSourceEvidenceRepository(dsn="postgresql://test@example/db", bootstrap=False, startup_replay=True)
+        PostgresSourceEvidenceRepository(dsn="postgresql://test@example/db", bootstrap=False)
 
 
 def test_postgres_evidence_repository_enforces_write_ownership():
