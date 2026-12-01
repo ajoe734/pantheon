@@ -40,6 +40,10 @@ EXPECTED_MARKET_DATA_BUDGET_COMMANDS = (
     "python3 -m pytest -q scripts/test_check_market_data_budget.py",
     "python3 scripts/check_market_data_budget.py --output /tmp/market-data-budget-report.json",
 )
+# CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201: the one condition a pinned "unconditional"
+# step may carry. It is true on every push and on every pull request the docs-only
+# classifier did not answer true for (scripts/test_ci_docs_only_change.py).
+DOCS_ONLY_GATE = "steps.docs_only.outputs.docs_only != 'true'"
 COMPOSE_CONTRACT_STEP_NAME = "Run compose contract tests"
 COMPOSE_CONTRACT_TEST_FILES = (
     "scripts/test_paper_runtime_topology_contract.py",
@@ -68,7 +72,7 @@ def _load_smoke_step_conditions() -> dict[str, str]:
 
 def _evaluate_condition(expr: str, outputs: dict[str, bool]) -> bool:
     """Evaluate the subset of GitHub Actions expression syntax this workflow uses."""
-    py_expr = expr
+    py_expr = expr.replace("steps.docs_only.outputs.docs_only", repr(""))  # not docs-only
     for key, value in outputs.items():
         token = f"steps.boundary.outputs.{key}"
         py_expr = py_expr.replace(token, repr(str(value).lower()))
@@ -103,9 +107,9 @@ class BranchCiGateSelectionTests(unittest.TestCase):
             contract_step,
             f"Step {WORKFLOW_CONTRACT_STEP_NAME!r} not found in smoke job steps",
         )
-        self.assertNotIn(
-            "if",
-            contract_step,
+        self.assertIn(
+            contract_step.get("if"),
+            (None, DOCS_ONLY_GATE),
             f"Step {WORKFLOW_CONTRACT_STEP_NAME!r} must execute unconditionally without 'if'",
         )
         self.assertFalse(
@@ -137,7 +141,7 @@ class BranchCiGateSelectionTests(unittest.TestCase):
         names = [s.get("name") for s in self.smoke_steps]
         self.assertIn(TENANT_FALLBACK_AUDIT_STEP_NAME, names)
         step = self.smoke_steps[names.index(TENANT_FALLBACK_AUDIT_STEP_NAME)]
-        self.assertNotIn("if", step, "BFF tenant fallback audit gate must run unconditionally")
+        self.assertIn(step.get("if"), (None, DOCS_ONLY_GATE), "BFF tenant fallback audit gate must run unconditionally")
         self.assertFalse(step.get("continue-on-error", False))
         self.assertGreater(
             names.index(TENANT_FALLBACK_AUDIT_STEP_NAME),
@@ -154,7 +158,7 @@ class BranchCiGateSelectionTests(unittest.TestCase):
         self.assertIn(MARKET_DATA_BUDGET_STEP_NAME, names)
         index = names.index(MARKET_DATA_BUDGET_STEP_NAME)
         step = self.smoke_steps[index]
-        self.assertNotIn("if", step, "market data budget check must run unconditionally")
+        self.assertIn(step.get("if"), (None, DOCS_ONLY_GATE), "market data budget check must run unconditionally")
         self.assertFalse(step.get("continue-on-error", False))
         self.assertLessEqual(step.get("timeout-minutes", 0), 5)
         self.assertGreater(step.get("timeout-minutes", 0), 0)
@@ -169,7 +173,7 @@ class BranchCiGateSelectionTests(unittest.TestCase):
         names = [s.get("name") for s in self.smoke_steps]
         self.assertIn(SOURCE_INGESTION_STEP_NAME, names)
         step = self.smoke_steps[names.index(SOURCE_INGESTION_STEP_NAME)]
-        self.assertNotIn("if", step, "source ingestion tests must run unconditionally")
+        self.assertIn(step.get("if"), (None, DOCS_ONLY_GATE), "source ingestion tests must run unconditionally")
         self.assertFalse(step.get("continue-on-error", False))
         self.assertEqual(step.get("timeout-minutes"), 25)
         self.assertGreater(names.index(SOURCE_INGESTION_STEP_NAME), names.index("Install test dependencies"))
@@ -249,7 +253,7 @@ class BranchCiGateSelectionTests(unittest.TestCase):
         names = [s.get("name") for s in self.smoke_steps]
         self.assertIn(COMPOSE_CONTRACT_STEP_NAME, names)
         step = self.smoke_steps[names.index(COMPOSE_CONTRACT_STEP_NAME)]
-        self.assertNotIn("if", step, "compose contract tests must run unconditionally")
+        self.assertIn(step.get("if"), (None, DOCS_ONLY_GATE), "compose contract tests must run unconditionally")
         self.assertFalse(step.get("continue-on-error", False))
         self.assertGreater(names.index(COMPOSE_CONTRACT_STEP_NAME), names.index("Install test dependencies"))
         run = step.get("run", "")
@@ -346,8 +350,15 @@ def _workflow_on(workflow: dict) -> dict:
     return triggers if isinstance(triggers, dict) else {}
 
 
-def _evaluate_job_event_if(expr: str | None, *, event_name: str, base_ref: str = "") -> bool:
-    """Evaluate a job-level GitHub Actions event/base_ref condition."""
+def _evaluate_job_event_if(
+    expr: str | None,
+    *,
+    event_name: str,
+    base_ref: str = "",
+    docs_only: str = "false",
+    needs_results: dict[str, str] | None = None,
+) -> bool:
+    """Evaluate a job-level GitHub Actions event/base_ref/docs-only condition."""
     if not expr:
         return True
     cleaned = expr.strip()
@@ -355,9 +366,19 @@ def _evaluate_job_event_if(expr: str | None, *, event_name: str, base_ref: str =
         cleaned = cleaned[3:-2].strip()
     if cleaned == "always()":
         return True
+    results = {"trailers": "success", "generated-files": "success"}
+    if needs_results:
+        results.update(needs_results)
     py_expr = cleaned
+    py_expr = py_expr.replace("!cancelled()", "True")
     py_expr = py_expr.replace("github.event_name", repr(event_name))
     py_expr = py_expr.replace("github.base_ref", repr(base_ref))
+    py_expr = py_expr.replace("needs.docs-only.outputs.docs_only", repr(docs_only))
+    py_expr = re.sub(
+        r"needs\.([\w-]+)\.result",
+        lambda m: repr(results.get(m.group(1), "success")),
+        py_expr,
+    )
     py_expr = py_expr.replace("||", " or ").replace("&&", " and ")
     if "github." in py_expr or "inputs." in py_expr or "needs." in py_expr:
         raise AssertionError(f"unsupported expression token in job condition: {expr!r}")
@@ -435,9 +456,10 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
             cond = job.get("if")
             with self.subTest(job_id=job_id):
                 self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="dev"))
-                self.assertTrue(_evaluate_job_event_if(cond, event_name="push", base_ref=""))
-                self.assertTrue(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master"))
-                self.assertTrue(_evaluate_job_event_if(cond, event_name="workflow_dispatch", base_ref=""))
+                self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master", docs_only="true"))
+                self.assertTrue(_evaluate_job_event_if(cond, event_name="push", base_ref="", docs_only=""))
+                self.assertTrue(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master", docs_only="false"))
+                self.assertTrue(_evaluate_job_event_if(cond, event_name="workflow_dispatch", base_ref="", docs_only=""))
 
     def test_dev_push_trigger_and_cancel_policy_remain_unchanged(self) -> None:
         triggers = _workflow_on(self.branch_ci)

@@ -46,6 +46,7 @@ from services.registry.strategy_artifact import (
     validate_strategy_artifact,
 )
 from services.registry.storage import get_store as get_registry_store
+from services.research.alpha_templates import list_alpha_template_views, summarize_alpha_template_evaluation
 from services.research.alpha_replication.admission import ReplicationAdmissionStore
 from services.research.alpha_replication.queue import AlphaReplicationQueue
 from services.research.experiments import (
@@ -5717,8 +5718,6 @@ def list_alpha_template_evaluations_endpoint(
     registry_service = RegistryService(get_registry_store())
     # Off the request path: a no-op once the built-in library is ensured for this store and library digest.
     builtin_library = schedule_builtin_alpha_templates_ensure(registry_service)
-    from services.research.alpha_templates import list_alpha_template_views
-
     entries = list_alpha_template_views(registry_service)
     items: List[Dict[str, Any]] = []
     for view in entries:
@@ -5741,7 +5740,12 @@ def list_alpha_template_evaluations_endpoint(
                 "status": tmpl.get("status"),
                 "evaluation_ref": tmpl.get("evaluation_ref"),
                 "duplicate_of": tmpl.get("duplicate_of"),
-                "evaluation": eval_meta,
+                "evaluation": summarize_alpha_template_evaluation(eval_meta),
+                "evaluation_detail": "summary",
+                "evaluation_detail_path": (
+                    "/api/research/alpha-templates/evaluations/"
+                    + urllib.parse.quote(str(tmpl.get("template_id")), safe="")
+                ),
             }
         )
     return {"count": len(items), "items": items, "builtin_library": builtin_library}
