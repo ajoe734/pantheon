@@ -14,6 +14,7 @@ import queue
 import re
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict
 
@@ -967,6 +968,31 @@ def read_source_records_page(
     return matching[start:end], (end if end < len(matching) else None)
 
 
+@dataclass
+class SourceAdmissionCache:
+    """Disposable receipt memo, owned by one controller/queue configuration.
+
+    Only confirmed durable admissions are cached. Clearing/restarting is safe:
+    the queue's version receipts remain authoritative. Beyond the cap, reads
+    fall back to checking receipts, never to dropping sources.
+    """
+
+    max_entries: int = 1_000_000
+    checked: dict[int, str] = field(default_factory=dict)
+    pending: dict[int, str] = field(default_factory=dict)
+    scope: tuple[str, str, str] | None = None
+
+    def remember(self, append_id: int, fingerprint: str) -> None:
+        if append_id in self.checked or len(self.checked) < self.max_entries:
+            self.checked[append_id] = fingerprint
+
+    def confirm_admitted(self) -> None:
+        """Call only after catch_up returned and admitted the whole batch."""
+        for append_id, fingerprint in self.pending.items():
+            self.remember(append_id, fingerprint)
+        self.pending.clear()
+
+
 def read_source_records_for_tenant(
     *,
     jsonl_path: Path,
@@ -974,16 +1000,19 @@ def read_source_records_for_tenant(
     limit: int | None = None,
     already_admitted: Callable[[SourceRecord], bool] | None = None,
     summary: dict[str, Any] | None = None,
+    admission_cache: SourceAdmissionCache | None = None,
 ) -> list[SourceRecord]:
     """Read normalized records for one tenant without taking source write ownership.
 
-    Postgres reads query the owner table directly in an explicitly read-only
-    transaction and constrain rows by their persisted tenant claim. JSONL is
+    Postgres reads query the owner table directly with read-only autocommit
+    statements and constrain rows by their persisted tenant claim. JSONL is
     retained for local/test configurations, but the caller still supplies an
     explicit tenant and the repository's tenant index enforces that scope.
-    With ``limit``, SQL filters eligibility and each payload query is limited to
-    that batch size. ``already_admitted`` uses the existing durable version
-    receipts; ``summary`` receives a scalar eligible count from the same snapshot.
+    With ``limit``, a compact fingerprint projection detects old-id revisions;
+    only unknown/changed rows need payloads, Python decoding or receipt reads.
+    Each payload query fetches at most that batch size. The projection also
+    supplies the eligible count, without a second full COUNT. Concurrent writes
+    after the projection are observed next tick; fetches recheck eligibility.
     Without ``limit`` the original read API remains available to other callers.
     """
     tenant = str(tenant_id or "").strip()
@@ -1026,9 +1055,6 @@ def read_source_records_for_tenant(
     except ImportError as exc:
         raise RuntimeError("psycopg is required when SOURCE_INGEST_EVIDENCE_BACKEND=postgres") from exc
 
-    # No schema or writes belong to this consumer. A bounded catch-up read
-    # pages eligible rows by append order. Known versions do not consume the
-    # admission budget; a revised payload at an old append_id is seen next tick.
     records: list[SourceRecord] = []
     where = "record_type = %s AND payload->'metadata'->>'tenant_id' = %s"
     params: tuple[Any, ...] = ("source_record", tenant)
@@ -1042,78 +1068,79 @@ def read_source_records_for_tenant(
             "NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, "
             "'\"\"'::jsonb, '[]'::jsonb, '{}'::jsonb))"
         )
+    def read_rows(sql: str, values: tuple[Any, ...]) -> list[Any]:
+        # execute() consumes the result before returning; autocommit releases
+        # its snapshot immediately. No transaction spans Python processing,
+        # receipt lookups, or a subsequent payload batch. No schema changes.
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET default_transaction_read_only = on")
+            conn.execute("SET statement_timeout = '4500ms'")
+            return conn.execute(sql, values).fetchall()
+
+    def decode(row: Any) -> SourceRecord:
+        payload = row[0] if isinstance(row, tuple) else row.get("payload")
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            raise EvidenceValidationError("Source evidence owner returned a malformed source record")
+        source = SourceRecord.from_dict(payload)
+        if source.tenant_id != tenant:
+            raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
+        return source
+
     try:
-        with psycopg.connect(dsn) as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            if limit is not None and summary is not None:
-                count_row = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", params).fetchone()
-                total = count_row[0] if isinstance(count_row, tuple) else next(iter(count_row.values()))
-                summary.update(eligible_source_count=int(total), source_read_limit=limit,
-                               source_summary_origin="source-ingest.postgres.tenant_eligible_count")
-            if limit is not None and hasattr(conn, "cursor"):
-                # One read-only server-side cursor in the same snapshot replaces
-                # a Limit/Sort/Seq Scan per keyset page; still bounded to 100.
-                with conn.cursor(name="distillation_eligible_sources") as cur:
-                    cur.execute(
-                        f"SELECT payload, append_id FROM {table} WHERE {where} ORDER BY append_id ASC",
-                        params,
-                    )
-                    while True:
-                        rows = cur.fetchmany(limit)
-                        if not rows:
-                            break
-                        for row in rows:
-                            payload = row[0] if isinstance(row, tuple) else row.get("payload")
-                            if isinstance(payload, str):
-                                payload = json.loads(payload)
-                            if not isinstance(payload, dict):
-                                raise EvidenceValidationError("Source evidence owner returned a malformed source record")
-                            source = SourceRecord.from_dict(payload)
-                            if source.tenant_id != tenant:
-                                raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
-                            if eligible(source) and (
-                                already_admitted is None or not already_admitted(source)
-                            ):
-                                records.append(source)
-                                if len(records) == limit:
-                                    return records
-                        del rows
-                return records
-            after = -1
-            while True:
-                if limit is None:
-                    rows = conn.execute(
-                        f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params,
-                    ).fetchall()
+        if limit is None:
+            rows = read_rows(f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params)
+            return [decode(row) for row in rows]
+
+        cache = admission_cache if admission_cache is not None else SourceAdmissionCache()
+        scope = (dsn, table, tenant)
+        if cache.scope != scope:
+            cache.checked.clear()
+            cache.scope = scope
+        cache.pending.clear()
+        projection = read_rows(
+            f"SELECT append_id, md5(payload::text) AS payload_fingerprint FROM {table} "
+            f"WHERE {where} ORDER BY append_id ASC", params,
+        )
+        live_ids = set()
+        changed = []
+        for row in projection:
+            append_id, fingerprint = ((row[0], row[1]) if isinstance(row, tuple)
+                                      else (row["append_id"], row["payload_fingerprint"]))
+            live_ids.add(append_id)
+            if cache.checked.get(append_id) != fingerprint:
+                changed.append(append_id)
+        # Prune deleted/ineligible rows so the memo cannot retain old history.
+        for append_id in cache.checked.keys() - live_ids:
+            del cache.checked[append_id]
+        if summary is not None:
+            summary.update(eligible_source_count=len(projection), source_read_limit=limit,
+                           source_summary_origin="source-ingest.postgres.eligible_fingerprints",
+                           source_changed_count=len(changed), source_payloads_decoded=0,
+                           source_cached_count=len(cache.checked))
+        del projection, live_ids
+        for start in range(0, len(changed), limit):
+            rows = read_rows(
+                f"SELECT payload, append_id, md5(payload::text) AS payload_fingerprint FROM {table} "
+                f"WHERE {where} AND append_id = ANY(%s) ORDER BY append_id ASC",
+                (*params, changed[start:start + limit]),
+            )
+            for row in rows:
+                source = decode(row)
+                if summary is not None:
+                    summary["source_payloads_decoded"] += 1
+                append_id, fingerprint = ((row[1], row[2]) if isinstance(row, tuple)
+                                          else (row["append_id"], row["payload_fingerprint"]))
+                if not eligible(source):
+                    continue
+                if already_admitted is not None and already_admitted(source):
+                    cache.remember(append_id, fingerprint)
                 else:
-                    rows = conn.execute(
-                        f"SELECT payload, append_id FROM {table} WHERE {where} "
-                        "AND append_id > %s ORDER BY append_id ASC LIMIT %s",
-                        (*params, after, limit),
-                    ).fetchall()
-                if not rows:
-                    break
-                for row in rows:
-                    payload = row[0] if isinstance(row, tuple) else row.get("payload")
-                    if isinstance(payload, str):
-                        payload = json.loads(payload)
-                    if not isinstance(payload, dict):
-                        raise EvidenceValidationError("Source evidence owner returned a malformed source record")
-                    source = SourceRecord.from_dict(payload)
-                    if source.tenant_id != tenant:
-                        raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
-                    if limit is None or (eligible(source) and (
-                        already_admitted is None or not already_admitted(source)
-                    )):
-                        records.append(source)
-                        if limit is not None and len(records) == limit:
-                            return records
-                if limit is None:
-                    break
-                last = rows[-1]
-                after = int(last[1] if isinstance(last, tuple) else last["append_id"])
-                # Release this payload batch before fetching another.
-                del rows, row, last, payload, source
+                    records.append(source)
+                    cache.pending[append_id] = fingerprint
+                    if len(records) == limit:
+                        return records
     except EvidenceValidationError:
         raise
     except Exception as exc:
