@@ -1,0 +1,40 @@
+{
+  "task_id": "OPS-MERGED-REVIEW-RECOVERY-WEEKEND-OFFICIAL-20261201",
+  "source_task_id": "TW-REFRESH-STALE-STATE-AND-WEEKEND-OFFICIAL-20261128",
+  "record": ".orchestrator/review-evidence/tw_refresh_weekend_official_merged_recovery_20261201.md",
+  "read_only_sources": [
+    {
+      "command": "gh pr view 8015 --json state,headRefOid,mergeCommit,mergedAt,author; gh api repos/ajoe734/pantheon/pulls/8015/reviews",
+      "output": "MERGED 2026-11-28T05:25:34Z, author ajoe734, head 04cbcdac61816d1624899d8c8d0389b091f3175d, merge 549efa01fb2866be9463a210a432bde91b135723; only review 6095696805 by ajoe734, state COMMENTED, on commit 04cbcdac6181 submitted 2026-11-28T04:09:20Z, body 'Pantheon governed reviewer Antigravity approved ... at exact head 04cbcdac61816d1624899d8c8d0389b091f3175d' with bridge marker actor=Antigravity decision=approve intent=07c72f65abeae3b9fc112658b5a0f4f9"
+    },
+    {
+      "command": "git ls-remote origin 'refs/tags/pantheon-review/*'; git cat-file -p f56ec15cb2c4c93fe4d8c8faa94257be8ac56c87",
+      "output": "annotated tag pantheon-review/approve/04cbcdac61816d1624899d8c8d0389b091f3175d -> commit 04cbcdac6181, tagger Pantheon Review Bridge 2026-11-28T04:09:22Z, payload actor Antigravity decision approve pr 8015 nonce 07c72f65abeae3b9fc112658b5a0f4f9, message names manifest blob 77f786f9e01133ad471fc1ad0486b7dce77a28b0; no revoke tag for this head"
+    },
+    {
+      "command": "git show 04cbcdac61816d1624899d8c8d0389b091f3175d:docs/deployment/evidence/TW-REFRESH-STALE-STATE-AND-WEEKEND-OFFICIAL-20261128/evidence.json | git hash-object --stdin",
+      "output": "77f786f9e01133ad471fc1ad0486b7dce77a28b0"
+    },
+    {
+      "command": "git show -s --format='%H %P %cI' 549efa01fb2866be9463a210a432bde91b135723; git merge-base --is-ancestor <sha> origin/dev for merge and head; git merge-base --is-ancestor 549efa01f 287701d460de11ef8a2cc6b0323c45417d10d48f",
+      "output": "parents 63283d41e749905c14a50deda2a88df7f9886059 04cbcdac61816d1624899d8c8d0389b091f3175d, 2026-11-28T13:25:34+08:00; both ancestors of origin/dev; Saturday run head 287701d4 descends from the merge; head trailers LLM-Agent: Codex, Reviewer: Antigravity"
+    },
+    {
+      "command": "python3 over ~/pantheon-ci-deploy/runtime/task-state/task-state-events-v2.jsonl status_activity_outbox events for the source id",
+      "output": "87237 assign Codex/Antigravity; 87307 handoff delivery_binding pr 8015 head 04cbcdac6181 base 9cf0aeff70d7 manifest blob 77f786f9e011; 87327 2026-11-28T04:09:31Z approval by Antigravity (github_review_id 6095696805, nonce 07c72f65); 87449 functional done at 549efa01f; 90759 2026-11-30T23:37:46Z task_reassigned human-ops-task-reassigned-837426b9b45fe9dd54f89ab3d1400e24233f9f8d5b8951192a001892718a154e reviewer Antigravity -> Claude generation 1 -> 2; 92247 hosted done; 92270 note (resume_integration refused); no reopen or revocation"
+    },
+    {
+      "command": "read coordination-root/ai-status.json row and ai-task-archive for the source id",
+      "output": "row status blocked, owner Codex, reviewer Claude, generation 2, functional and hosted tracks done; not archived"
+    },
+    {
+      "command": "gh run view 46114700528 --json conclusion,headSha,event,createdAt,jobs",
+      "output": "workflow_dispatch 2026-11-28T06:01:32Z on 287701d460de11ef8a2cc6b0323c45417d10d48f, conclusion failure; failed steps only 'Verify and restore steady source-ingest posture' and 'Summarize refresh outcomes and fail on any failed step'; not re-run"
+    },
+    {
+      "command": "sha256sum ~/pantheon-acceptance-evidence/tw-weekend-reconciliation-20261201.tkps5hym/hosted-reconciliation.json",
+      "output": "3af6092db39fb0b95e02229e02308c1d5c44245ca1089387212e772f52514681 (matches the hosted milestone); 2330.TWSE 2026-11-27 collector close 2180 no open (ingest-cafcb01370ce) -> official close 2180 open 2145 (ingest-f9fb59ffc412, job receipt completed, started 2026-11-28T06:17:37Z)"
+    }
+  ],
+  "scope": "record, problem-register line and this manifest only; no product code, no source task row, no hosted write, reconcile_merged_done not run"
+}

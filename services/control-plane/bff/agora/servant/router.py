@@ -1451,7 +1451,14 @@ def create_servant_router(
             )
         except PersonaProvisioningCoordinationError as exc:
             extra: Dict[str, Any] = {"error": str(exc)[:300]}
-            owner_down = False
+            owner_status = getattr(exc, "owner_status", None)
+            owner_down = isinstance(owner_status, int) and owner_status >= 500
+            if getattr(exc, "reason_code", None):
+                extra["reason_code"] = exc.reason_code
+            if owner_status is not None:
+                extra.update(owner_status=owner_status, owner_message=str(exc.owner_message or "")[:300])
+            if exc.owner:
+                extra["owner"] = exc.owner
             if isinstance(exc, PaperBookCapitalStatusRefusal):
                 owner_down = exc.owner_status >= 500
                 extra.update(
