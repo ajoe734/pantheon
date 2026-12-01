@@ -1187,7 +1187,29 @@ COMPILER_CONTRACT_SHAPE_PREFIXES = (
 )
 
 
+COMPILER_NULL_EMPTY_MARKET_DEFECT = "l2_compiler_null_abstention_empty_nodes_market_20261201"
+COMPILER_ONLY_DEFECTS = frozenset({COMPILER_CONTRACT_DEFECT, COMPILER_NULL_EMPTY_MARKET_DEFECT})
+COMPILER_EMPTY_MARKET_PREFIXES = (
+    "hypothesis_not_expressible: invalid_factor_rule:factor expression node must have keys",
+    "hypothesis_not_expressible: invalid_factor_rule:screen market must be TW",
+)
+
+
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
+    FixedDefectOutcome(
+        code=COMPILER_NULL_EMPTY_MARKET_DEFECT,
+        fix="L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201",
+        description="Compiler empty expression siblings or missing screen market; reuse ledger card",
+        skip_reason_prefixes=COMPILER_EMPTY_MARKET_PREFIXES,
+    ),
+    FixedDefectOutcome(
+        code=COMPILER_NULL_EMPTY_MARKET_DEFECT,
+        fix="L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201",
+        description="Compiler adapter refused nullable abstention objects; reuse ledger card",
+        prefix="hypothesis_compiler_failed:",
+        required_substrings=("OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",),
+        any_substrings=("'parameters' expected type 'object'", "'mutation_surface' expected type 'object'"),
+    ),
     FixedDefectOutcome(
         code=COMPILER_CONTRACT_DEFECT,
         fix="L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130",

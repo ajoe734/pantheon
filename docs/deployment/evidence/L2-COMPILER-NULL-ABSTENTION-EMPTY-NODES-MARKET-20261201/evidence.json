@@ -1,0 +1,302 @@
+{
+  "task_id": "L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC2 / existing discovery class; repair merged #8106; no register edits",
+  "implementation": {
+    "nullable_abstentions": "parameters, mutation_surface, strategy_logic and dataset allow null/absence; factor_rule requires all three objects; needs_data with no dataset retains outcome without inventing dataset demand",
+    "expressions": "Recursively remove only empty alternative keys when exactly one complete alternative remains; preserve unknown keys, values and const=0; reject multiple nonempty alternatives with ambiguous_expression_node before schema validation",
+    "market": "Always set TW on copied factor_rule parameters, with explicit conflicting_market rejection; kind and screen.version continue to be code-owned",
+    "reattempt_code": "l2_compiler_null_abstention_empty_nodes_market_20261201",
+    "reattempt": "Existing history carrier, latest retained version only; skipped shape failures, null adapter failures (including deferred, exhausted, dead letter); retained ledger card mandatory; retire only old shape cache; no card call; no reset of ledger limits",
+    "model_declared": "Stable model_declared_not_expressible machine marker prevents content text being mistaken for a repaired machine defect; bounded model reason remains attached"
+  },
+  "recorded_answers": {
+    "fixture": "services/source_ingestion/tests/fixtures/hypothesis_compile_live_recorded.json",
+    "section": "post_8106_answers / post_8106_cards",
+    "replays": [
+      {
+        "gateway_log_ts": "2026-12-01T03:58:31.735+00:00",
+        "source_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+        "outcome": "not_expressible",
+        "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'neg_one' must be a mutable control, n; dataset=tw_margin_transactions; reason=",
+        "prompt_bytes_before": 20219,
+        "prompt_bytes_after": 22277,
+        "prompt_delta_bytes": 2058
+      },
+      {
+        "gateway_log_ts": "2026-12-01T03:59:24.843+00:00",
+        "source_id": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+        "outcome": "not_expressible",
+        "reason": "model_declared_not_expressible; dataset=; reason=The card has no entry_idea and no screen_idea; only a narrative rule_sketch tied to specific named event dates (Dec 1/Dec 3 congressional hearings) and an untradeable qualitative basket of 'Taiwan AI supply-chain names'. The catalogue provides no event-calendar/hearing-date input and no field identi",
+        "prompt_bytes_before": 18939,
+        "prompt_bytes_after": 20997,
+        "prompt_delta_bytes": 2058
+      },
+      {
+        "gateway_log_ts": "2026-12-01T04:10:34.537+00:00",
+        "source_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+        "outcome": "not_expressible",
+        "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'liquidity_window' must be a mutable c; dataset=tw_price_daily; reason=Entry idea: go long at the Taiwan session open after a night-session futures surge following an AI/SOX catalyst, conditioned on cleaner positioning (lower margin balance). Signal proxied by prior-day index change_points; screen selects a semiconductor-heavy universe via industry grouping and ranks b",
+        "prompt_bytes_before": 20344,
+        "prompt_bytes_after": 22402,
+        "prompt_delta_bytes": 2058
+      },
+      {
+        "gateway_log_ts": "2026-12-01T04:35:06.939+00:00",
+        "source_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+        "outcome": "not_expressible",
+        "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'liquidity_window' must be a mutable c; dataset=tw_price_daily; reason=Compiled entry_idea into signal/entry/exit/strength using short-term PE-ratio compression and price momentum; screen_idea into an industry-grouped liquidity screen. The event-date timing (Dec 1/Dec 3) and 'AI supply chain / Nvidia ecosystem' concept are not expressible as catalogue inputs, so they a",
+        "prompt_bytes_before": 21086,
+        "prompt_bytes_after": 23144,
+        "prompt_delta_bytes": 2058
+      },
+      {
+        "gateway_log_ts": "2026-12-01T04:40:57.653+00:00",
+        "source_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+        "outcome": "not_expressible",
+        "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'entry_threshold' must be a mutable co; dataset=tw_price_daily; reason=Screen filters by deepest 3-month cumulative decline within an industry group and ranks the most-declined; entry buys on a rebound reclaiming the 20-day MA with rising volume. Catalyst of US-tech rebound is not in catalogue and is omitted.",
+        "prompt_bytes_before": 21048,
+        "prompt_bytes_after": 23106,
+        "prompt_delta_bytes": 2058
+      },
+      {
+        "gateway_log_ts": "2026-12-01T04:50:45.799+00:00",
+        "source_id": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+        "outcome": "not_expressible",
+        "reason": "model_declared_not_expressible; dataset=; reason=The card's thesis is a discretionary, event-driven bet tied to specific calendar dates (Jensen Huang's Dec 1/Dec 3 congressional hearings) and an exogenous political catalyst that cannot be encoded as a factor rule. The card provides no entry_idea and no screen_idea, and its rule_sketch only says to",
+        "prompt_bytes_before": 18939,
+        "prompt_bytes_after": 20997,
+        "prompt_delta_bytes": 2058
+      },
+      {
+        "gateway_log_ts": "2026-12-01T04:56:10.298+00:00",
+        "source_id": "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a",
+        "outcome": "not_expressible",
+        "reason": "model_declared_not_expressible; dataset=; reason=The card is an index-level (大盤) view on TAIEX anchored to a fixed 35,442-point support level, long only when the index holds above that line with a KD-oversold rebound and short on an effective break below. The factor_rule_v1 contract compiles per-candidate cross-sectional screen and signal logic; i",
+        "prompt_bytes_before": 19688,
+        "prompt_bytes_after": 21746,
+        "prompt_delta_bytes": 2058
+      }
+    ]
+  },
+  "fixed_value_audit": [
+    {
+      "required": "strategy_logic.kind=factor_rule_v1",
+      "disposition": "code-owned; conflicting value named rejection"
+    },
+    {
+      "required": "screen.version=candidate_screen.v1",
+      "disposition": "code-owned; conflicting value named rejection"
+    },
+    {
+      "required": "parameters.market=TW",
+      "disposition": "code-owned in this change for all rules, including supplied screen"
+    },
+    {
+      "required": "minute-unit input availability_lag_days=0; minimum lag per catalogue",
+      "disposition": "conditional data contract, kept explicit and validated; do not change supplied availability facts"
+    },
+    {
+      "required": "screen group_by uses tw_industry_classification.industry_code",
+      "disposition": "conditional catalogue identity, explicit model input validated; not injected"
+    },
+    {
+      "required": "rank side top/bottom; step kind filter/rank; refresh daily/weekly/monthly/quarterly; mutation value_type integer/number",
+      "disposition": "choices stated by schema; preserve model intent and reject invalid choices"
+    },
+    {
+      "required": "numeric const_param controls, positive windows/counts, screen eligibility/min_size, valid entry and exit",
+      "disposition": "validated trading semantics, never fabricate controls or numeric content"
+    }
+  ],
+  "predeploy_readonly_measurement": {
+    "captured_at": "2026-12-01T05:25:17.096888+00:00",
+    "read_only": true,
+    "counts": {
+      "empty_sibling:eligible": 2,
+      "null_abstention_adapter:daily_limit": 1,
+      "missing_market:eligible": 3
+    },
+    "rows": [
+      {
+        "job_id": "distill-159863304a12f947e4970baa",
+        "source_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+        "source_digest": "sha256:5af8a7fc6cfd1bdde7fb997bfdf2e632c19ec5662cd9a8246a7f689686bb2db2",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:factor expression node must have keys {'op', 'args'}, {'ref'}, or {'co; dataset=tw_margin_transactions; reason=",
+        "last_error": null,
+        "deferred_since": null,
+        "priority_reason": "open_demand",
+        "pruned_at": null,
+        "rule": "empty_sibling",
+        "disposition": "eligible",
+        "calls_total": 2,
+        "calls_today": 2
+      },
+      {
+        "job_id": "distill-2e0f63197989a4a66b3a04d8",
+        "source_id": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+        "source_digest": "sha256:c91661293c8164e96d1641d5d94f308514c7335ef7e2ab27217ffe7512f32bdc",
+        "status": "retry_wait",
+        "skip_reason": "attempts_deferred: deferred to next cap window",
+        "last_error": "attempts_deferred",
+        "deferred_since": 1796100862.1625078,
+        "priority_reason": "open_demand",
+        "pruned_at": null,
+        "rule": "null_abstention_adapter",
+        "disposition": "daily_limit",
+        "calls_total": 3,
+        "calls_today": 3
+      },
+      {
+        "job_id": "distill-67fcc38d047580ff70031f1a",
+        "source_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+        "source_digest": "sha256:1b19adf03d5f5423d7ee459fbbcb15699539f3678c6b06713bda304bc36e1878",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:factor expression node must have keys {'op', 'args'}, {'ref'}, or {'co; dataset=tw_price_daily; reason=Entry idea: go long at the Taiwan session open after a night-session futures surge following an AI/SOX catalyst, conditioned on cleaner positioning (lower margin balance). Signal proxied by prior-day index change_points; screen selects a semiconductor-heavy universe via industry grouping and ranks b",
+        "last_error": null,
+        "deferred_since": null,
+        "priority_reason": "open_demand",
+        "pruned_at": null,
+        "rule": "empty_sibling",
+        "disposition": "eligible",
+        "calls_total": 2,
+        "calls_today": 2
+      },
+      {
+        "job_id": "distill-bb1301a770f288c1bc439f84",
+        "source_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+        "source_digest": "sha256:a3cc07e6a088c6e7f66af9a9782b8371b4feefa9b3e7ca84f622ae595e6159ad",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:screen market must be TW; dataset=tw_price_daily; reason=Compiled entry_idea into signal/entry/exit/strength using short-term PE-ratio compression and price momentum; screen_idea into an industry-grouped liquidity screen. The event-date timing (Dec 1/Dec 3) and 'AI supply chain / Nvidia ecosystem' concept are not expressible as catalogue inputs, so they a",
+        "last_error": null,
+        "deferred_since": null,
+        "priority_reason": "open_demand",
+        "pruned_at": null,
+        "rule": "missing_market",
+        "disposition": "eligible",
+        "calls_total": 2,
+        "calls_today": 2
+      },
+      {
+        "job_id": "distill-b9decd5a56a7f2b4922a1cda",
+        "source_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+        "source_digest": "sha256:1a17bafc8ff2eb2bc6bf9caa058352626ce6a7b5386d443e6ece0a78caddde5a",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:screen market must be TW; dataset=tw_price_daily; reason=Screen filters by deepest 3-month cumulative decline within an industry group and ranks the most-declined; entry buys on a rebound reclaiming the 20-day MA with rising volume. Catalyst of US-tech rebound is not in catalogue and is omitted.",
+        "last_error": null,
+        "deferred_since": null,
+        "priority_reason": "open_demand",
+        "pruned_at": null,
+        "rule": "missing_market",
+        "disposition": "eligible",
+        "calls_total": 2,
+        "calls_today": 2
+      },
+      {
+        "job_id": "distill-c31d53ca38ed2cc14f18cdc6",
+        "source_id": "collector:collector-news-rss:news-udn-9912631:7bf396345f01",
+        "source_digest": "sha256:04a22259f07f267265a46189443d8f8b0baab9d85a423be011457ded1a73d17f",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:screen market must be TW; dataset=tw_valuation_bwibbu; reason=Screen ranks by dividend_yield (tw_valuation_bwibbu) grouped-capable via industry_classification; entry uses index change_percent as the seasonal signal proxy. Calendar-month (December) gating is not expressible with catalogue operators/fields, so the month condition cannot be encoded and is omitted",
+        "last_error": null,
+        "deferred_since": null,
+        "priority_reason": "open_demand",
+        "pruned_at": null,
+        "rule": "missing_market",
+        "disposition": "eligible",
+        "calls_total": 2,
+        "calls_today": 2
+      }
+    ],
+    "daily_calls": [
+      {
+        "day": "2026-12-01",
+        "n": 294,
+        "timeouts": 0,
+        "billing": 0,
+        "unavailable": 5,
+        "cap": 400,
+        "sources": 258,
+        "unsent": 0,
+        "compile_calls": 37
+      }
+    ],
+    "global_remaining": 106,
+    "capture_query_python": "import sqlite3,json,datetime\nfrom pathlib import Path\ndef ro(name):\n c=sqlite3.connect(Path('/data/source-ingest',name).as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row;c.execute('PRAGMA query_only=ON');return c\nl,q,c=ro('l2_extraction_ledger.sqlite'),ro('distill_job_queue.jsonl'),ro('hypothesis_compiler.sqlite')\nevents=[dict(r) for r in l.execute(\"SELECT * FROM events WHERE ts >= '2026-12-01T03:10:54' ORDER BY ts\")]\nrows=[dict(r) for r in q.execute(\"\"\"SELECT job_id,source_id,source_digest,status,skip_reason,last_error,deferred_since,priority_reason,pruned_at FROM distillation_outbox o WHERE status IN ('skipped','retry_wait','dead_letter') AND pruned_at IS NULL AND (skip_reason LIKE 'hypothesis_not_expressible:%' OR skip_reason LIKE 'hypothesis_compiler_failed:%' OR skip_reason LIKE 'l2_extraction_attempts_exhausted:%' OR last_error='attempts_deferred' OR last_error LIKE 'hypothesis_compiler_failed:%') AND NOT EXISTS (SELECT 1 FROM distillation_outbox n WHERE n.source_id=o.source_id AND (n.enqueued_at>o.enqueued_at OR (n.enqueued_at=o.enqueued_at AND n.rowid>o.rowid))) ORDER BY enqueued_at,job_id\"\"\")]\nsids={r['source_id'] for r in rows}|{r['source_id'] for r in events}\ncards={sid:[dict(r) for r in l.execute('SELECT source_id,digest,card FROM cards WHERE source_id=?',(sid,))] for sid in sids}\nattempts={sid:[dict(r) for r in l.execute('SELECT * FROM record_attempts WHERE source_id=? ORDER BY day DESC,digest',(sid,))] for sid in sids}\ncounts=[dict(r) for r in l.execute(\"SELECT * FROM calls WHERE day='2026-12-01'\")]\nprint(json.dumps({'captured_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'events':events,'rows':rows,'cards':cards,'attempts':attempts,'daily_calls':counts,'drafts':[dict(r) for r in c.execute('SELECT * FROM rule_drafts')]},ensure_ascii=False))\n",
+    "capture_command": "timeout 50 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/google_compute_engine chloe_ong_dev_cctech_support_com@35.194.154.62 sudo docker exec -i pantheon-strategy-distillation-worker-1 python - < capture_query_python; classify locally with task-head fixed_defect_for_skip_reason and existing ledger limits",
+    "capture_sha256": "e00a14dbd963ed1844bb2a7e430ab172cda70a8220be1449c53bbecd1839fc8c",
+    "scope": "Newest retained rows only, already filtered against newer source versions; null refusal in ordinary retry_wait without a budget deferral is already due through normal retries, and is not counted as a reopen."
+  },
+  "prompt_budget": {
+    "delta_utf8_bytes": 2058,
+    "estimated_delta_tokens_ceil_bytes_over_3": 686,
+    "samples": 7,
+    "before_range_bytes": [
+      18939,
+      21086
+    ],
+    "after_range_bytes": [
+      20997,
+      23144
+    ],
+    "output_limit": "unchanged 3072 default"
+  },
+  "runtime_budget": {
+    "new_writer_table_file_job_or_cadence": false,
+    "cadence": "existing distillation ticks only",
+    "hosted_scale": "one new fix marker per newest eligible source; max 3 total card+compile calls/source/day, 6 lifetime; 400 all-model calls/day",
+    "growth_per_day": "No new writer. At most 400 existing compiler outcome/event writes per day under the unchanged shared cap; one bounded fix-code timestamp per reopened existing queue row; predeploy eligible 5 calls (plus one daily-limited source when allowed)",
+    "size_and_count": "Fix marker adds about 80 bytes per selected existing queue row; at most one marker for this code per source/version carrier; existing compile outcome remains one row/card, reason <=500 characters",
+    "cap_and_cleanup": "Existing queue terminal retention 7d, resolved dead letters 30d, deferred TTL 14d and record-attempt retention 30d; history uses existing carrier. Existing general ledger events/draft rows lack retention; this change adds no store or cadence."
+  },
+  "validation": {
+    "status": "passed",
+    "commands": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_hypothesis_extraction.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "370 passed, 3 warnings in 144.18s"
+      },
+      {
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_semantic_extraction_admission.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "32 passed, 3 warnings in 12.04s"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto",
+        "exit_code": 0
+      }
+    ],
+    "provisioning": "python3 scripts/dev/provision_python_distribution.py; checkout-scoped .venv-pantheon with supervisor dependency interpreter"
+  },
+  "hosted_acceptance": {
+    "status": "pending deployment and first full 24h observation; local replay is not hosted acceptance",
+    "required_env": [
+      "SWITCH_AT",
+      "END_AT",
+      "L2_LEDGER",
+      "COMPILER_DB",
+      "QUEUE_DB",
+      "SEED_STORE"
+    ],
+    "run": "Extract read_only_python and execute inside deployed strategy-distillation-worker with SWITCH_AT=exact manifest switch and END_AT=SWITCH_AT+24h. Set paths to its existing stores. No calls or mutations.",
+    "read_only_python": "\"\"\"Read-only hosted observation of completed compiler calls in the first 24h.\nRun with SWITCH_AT, END_AT, L2_LEDGER, COMPILER_DB, QUEUE_DB, SEED_STORE.\nNo store constructors, paid calls, migrations, queue reopens or writes.\n\"\"\"\nimport collections, datetime, json, os, re, sqlite3, time\nfrom pathlib import Path\nfrom services.source_ingestion.hypothesis_compiler import card_key\nfrom services.source_ingestion.hypothesis_card import COMPILER_ONLY_DEFECTS, COMPILER_NULL_EMPTY_MARKET_DEFECT, fixed_defect_for_skip_reason\nfrom services.source_ingestion.distillation_worker import _fix_history\n\nstart, end = [datetime.datetime.fromisoformat(os.environ[k].replace('Z', '+00:00')) for k in ('SWITCH_AT','END_AT')]\nassert start.tzinfo and end.tzinfo and 0 < (end-start).total_seconds() <= 86400\nwindow = (start.isoformat(), end.isoformat())\ndeadline = time.monotonic() + 30\nconnections = []\ndef ro(key):\n    c = sqlite3.connect(Path(os.environ[key]).resolve().as_uri() + '?mode=ro', uri=True)\n    c.row_factory = sqlite3.Row\n    c.execute('PRAGMA query_only=ON')\n    c.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)\n    c.execute('BEGIN')\n    connections.append(c)\n    return c\n\ndef bounded(cursor, cap=5000):\n    rows = cursor.fetchmany(cap+1)\n    assert len(rows) <= cap, 'read bound exceeded; no partial proof'\n    return rows\n\ndef category(outcome, detail):\n    if outcome != 'not_expressible':\n        return outcome\n    defect = fixed_defect_for_skip_reason('hypothesis_not_expressible: ' + detail)\n    shape = ('missing_inputs', 'invalid_proposal_shape:', 'conflicting_strategy_logic_kind',\n             'conflicting_screen_version', 'conflicting_market', 'ambiguous_expression_node',\n             'invalid_factor_rule:screen market must be TW', 'invalid_pairing_missing_field', 'invalid_pairing:invalid_pairing_type',\n             'invalid_factor_rule:factor expression node',\n             'invalid_factor_rule:factor_rule_v1 strategy_logic keys',\n             'invalid_factor_rule:factor_rule_v1 entry must',\n             'invalid_factor_rule:factor_rule_v1 exit must')\n    if (defect and defect.code in COMPILER_ONLY_DEFECTS) or detail.startswith(shape):\n        return 'shape_defect'\n    if detail.startswith('invalid_factor_rule:') or detail.startswith('invalid_pairing:'):\n        return 'content_or_other_validation'\n    return 'model_declared_not_expressible'\n\ntry:\n    ledger, compiler, queue = [ro(k) for k in ('L2_LEDGER','COMPILER_DB','QUEUE_DB')]\n    events = bounded(ledger.execute(\"SELECT id,ts,source_id,outcome,detail FROM events WHERE julianday(ts)>=julianday(?) AND julianday(ts)<julianday(?) AND outcome IN ('compiled','support_added','not_expressible','needs_data','proposer_failed') ORDER BY id\", window))\n    outcomes = collections.Counter(category(r['outcome'],r['detail']) for r in events)\n    drafts = bounded(compiler.execute('SELECT fingerprint,support_count,first_seen FROM rule_drafts WHERE julianday(first_seen)>=julianday(?) AND julianday(first_seen)<julianday(?)', window))\n    candidate_recompiles = bounded(queue.execute(\"SELECT job_id,source_id,source_digest,status,skip_reason,seed_id,processed_at,priority_reason FROM distillation_outbox WHERE priority_reason LIKE ?\", ('%'+COMPILER_NULL_EMPTY_MARKET_DEFECT+'%',)))\n    recompiles = [r for r in candidate_recompiles\n                  if start.timestamp() <= _fix_history(r['priority_reason']).get(COMPILER_NULL_EMPTY_MARKET_DEFECT, 0) < end.timestamp()]\n    mapping = {}\n    sources = {r['source_id'] for r in events} | {r['source_id'] for r in recompiles}\n    for sid in sorted(sources):\n        for row in bounded(ledger.execute('SELECT digest,card FROM cards WHERE source_id=?',(sid,)),100):\n            card = json.loads(row['card'])\n            mapping[card_key(card)] = {'source_id':sid,'source_digest':row['digest'],'claim':card.get('claim')}\n    draft_rows = []\n    fingerprints = {r['fingerprint'] for r in drafts}\n    for draft in drafts:\n        supports = bounded(compiler.execute('SELECT card_key FROM draft_support WHERE fingerprint=?',(draft['fingerprint'],)))\n        draft_rows.append({**dict(draft),'card_sources':[mapping.get(r[0],{'unresolved_card_key':r[0]}) for r in supports]})\n    recompile_rows = []\n    for row in recompiles:\n        item = dict(row)\n        card_row = ledger.execute('SELECT card FROM cards WHERE source_id=? AND digest=?',(row['source_id'],row['source_digest'])).fetchone()\n        cached = compiler.execute('SELECT status,reason,fingerprint FROM compile_outcomes WHERE card_key=?',(card_key(json.loads(card_row[0])),)).fetchone() if card_row else None\n        item['compile_outcome'] = dict(cached) if cached else None\n        item['completed_compile_events'] = [dict(e) for e in events if e['source_id']==row['source_id']]\n        recompile_rows.append(item)\n    seed_matches = []\n    seed_path = Path(os.environ['SEED_STORE'])\n    assert seed_path.stat().st_size <= 128*1024*1024, 'seed read bound exceeded'\n    with seed_path.open() as stream:\n        for n,line in enumerate(stream,1):\n            assert n <= 20000 and time.monotonic() <= deadline, 'seed read bound exceeded'\n            seed = json.loads(line)\n            fp = seed.get('metadata',{}).get('hypothesis_card',{}).get('factor_rule_v1',{}).get('rule_fingerprint')\n            if fp in fingerprints:\n                seed_matches.append({'seed_id':seed.get('seed_id'),'rule_fingerprint':fp,'source_ids':seed.get('source_ids')})\n    failures = collections.Counter((re.search(r'OPENCLAW_[A-Z_]+', r['detail']).group(0)\n                                    if re.search(r'OPENCLAW_[A-Z_]+', r['detail']) else r['detail'].split(':',1)[0])\n                                   for r in events if r['outcome']=='proposer_failed')\n    shape_reasons = collections.Counter(r['detail'].split('; dataset=',1)[0] for r in events\n                                       if category(r['outcome'],r['detail'])=='shape_defect')\n    schema_refusals = sum(n for code,n in failures.items() if code in\n                          {'OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH','OPENCLAW_TOOL_ARGS_INVALID_JSON'})\n    full_day = ((end-start).total_seconds()==86400 and datetime.datetime.now(datetime.timezone.utc)>=end)\n    matching_fps = {m['rule_fingerprint'] for m in seed_matches}\n    print(json.dumps({'window':window,'full_24h_observed':full_day,\n        'proposer_failed_by_error_code':dict(failures),'shape_defects_by_named_reason':dict(shape_reasons),\n        'adapter_shape_refusals':schema_refusals,\n        'baseline_12_gateway_answers':{'compiled':2,'null_refusals':3,'empty_siblings':2,'missing_market':2,'model_declared':3},'completed_compile_calls':len(events),'outcomes':dict(outcomes),\n        'remaining_reasons':dict(collections.Counter(r['detail'] for r in events if r['outcome']=='not_expressible')),\n        'rule_drafts_created':len(draft_rows),'drafts':draft_rows,'reopened_rows_observed':len(recompile_rows),\n        'recompiles':recompile_rows,'strategy_seed_matches':seed_matches,\n        'daily_calls':[dict(r) for r in ledger.execute('SELECT day,n,compile_calls,cap FROM calls WHERE day>=? AND day<=?',(start.date().isoformat(),end.date().isoformat()))],\n        'stage_passed': bool(events) and full_day and outcomes['shape_defect']==0 and schema_refusals==0 and fingerprints <= matching_fps},ensure_ascii=False))\nfinally:\n    for c in connections:\n        c.close()\n",
+    "pass_rule": "full first 24h observed; no shape defect or adapter schema/JSON refusal; each new rule draft fingerprint matches a strategy seed; report support_added, model refusals, needs_data and errors plus every reopened row/outcome",
+    "limits": "SQLite mode=ro and query_only; 30s deadline; bounded rows (5000, cards 100/source), seed read <=128MiB/20000 rows; exceeding any bound fails without partial proof",
+    "call_count_limit": "Completed compile outcomes are timestamped exactly in the window. Calls.compile_calls is only a UTC-day aggregate; report it alongside completed calls, not as an exact arbitrary-window count. Compare boundary snapshots or gateway logs for in-flight/unsent reconciliation.",
+    "baseline_caveat": "Source document groups 12 gateway answers as 2 compiled + 7 defects + 3 model-declared. One of those 3 is needs_data (04:45:58Z); additional ledger needs_data events are outside that gateway sample. Keep scopes separate.",
+    "observed": null
+  },
+  "residual_findings": [
+    "Four non-null captured factor_rule answers now reach semantic validation but still fail numeric constant/control pairing (neg_one, liquidity_window, entry_threshold). Their immutable/missing mutable controls are not invented; full results are in recorded_answers.replays. Coordinator should attach this residual to the discovery class.",
+    "Historic cached expression-node reasons are truncated before actual node keys; selector can identify the machine reason class, not reconstruct unseen model content. Genuine future model refusals are explicitly marked and excluded.",
+    "General ledger events, rule_drafts and draft_support have no retention in existing code; no new unbounded writer is added here.",
+    "The first 24h hosted proof requires a deployed merge and elapsed observation window; task must not be marked accepted before that evidence exists."
+  ]
+}
