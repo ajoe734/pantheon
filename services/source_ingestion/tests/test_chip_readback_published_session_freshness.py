@@ -128,3 +128,44 @@ def test_unrelated_connector_keeps_source_age_rule():
     now = datetime.fromisoformat("2026-11-29T23:40:00+00:00")
     result, _ = freshness("unrelated-daily", now, "2026-11-27")
     assert result["status"] == "stale"
+
+
+@pytest.mark.parametrize("path", ["single", "registry", "controller"])
+def test_runtime_projects_receipt_bound_record_session_on_every_read_path(tmp_path, monkeypatch, path):
+    from dataclasses import replace
+    from services.source_ingestion import runtime as runtime_module
+    from services.source_ingestion.connectors import TaifexDerivativesChipAdapter
+    from services.source_ingestion.tests.test_runtime_latest_source_record import _make_record
+
+    now = datetime.fromisoformat("2026-11-29T23:40:00+00:00")
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    runtime = SourceIngestionRuntime(data_dir=tmp_path)
+    cid = "tw-taifex-tx-daily"
+    connector = replace(TaifexDerivativesChipAdapter().connector(), connector_id=cid)
+    runtime.manager.register_connector(connector)
+    runtime.connector_store.upsert_config(connector, {"mode": "static_records", "records": []})
+    runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+    _, receipt = freshness(cid, now, "2026-11-27")
+    runtime.store.upsert_receipt(receipt)
+    runtime.evidence_repository.add_source_record(_make_record(
+        "chip-friday", cid, dataset="taifex_tx_daily", run_id="run-chip", trade_date="2026-11-27",
+        available_time="2026-11-27T16:30:00Z", created_at=now.isoformat(),
+    ))
+    # A later row from an unaccepted run must not hide the successful receipt's row.
+    runtime.evidence_repository.add_source_record(_make_record(
+        "chip-unaccepted", cid, dataset="taifex_tx_daily", run_id="unaccepted", trade_date="2026-11-26",
+        available_time=now.isoformat(), created_at=now.isoformat(),
+    ))
+    monkeypatch.setattr(runtime_module, "datetime", FrozenDateTime)
+    if path == "single":
+        result = runtime._connector_freshness_summary(cid)
+    else:
+        entries = runtime._source_connector_entries() if path == "registry" else runtime._controller_connector_readbacks()
+        result = next(item["freshness"] for item in entries if item["connector_id"] == cid)
+    assert result["status"] == "fresh"
+    assert result["chip_publication"]["provider_session"] == "2026-11-27"

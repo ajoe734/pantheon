@@ -2373,7 +2373,7 @@ for requested_symbol in spot_symbols:
     )
 if chip_verdict is not None and chip_verdict.status == "not_yet_published":
     print(chip_verdict.detail, file=sys.stderr)
-    print(chip_verdict.detail)
+    print("::notice::" + chip_verdict.detail)
     raise SystemExit(0)
 print(
     "bounded source refresh accepted "
