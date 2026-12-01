@@ -7,7 +7,7 @@
   "register_class": "RC6",
   "work_package": "WP6.1/WP6.3 trade journey abnormal/no-trade reasons",
   "coordinator": "fb22ff9f",
-  "base_dev_commit": "e2ea916a12c9fff34c91e1f11838ae80c0e5b6df",
+  "base_dev_commit": "7a57baabf0aff55b20497953c446a96165a83a18",
   "source_status": "validated_locally_pending_ci_and_independent_review",
   "review_decision": "pending_assigned_reviewer",
   "implementation": {
