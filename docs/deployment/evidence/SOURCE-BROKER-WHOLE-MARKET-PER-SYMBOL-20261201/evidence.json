@@ -4,7 +4,7 @@
   "owner": "Codex",
   "reviewer": "Claude",
   "register_class": "WP3.1/WP3.3 tw_broker_top whole market (market-data owner cb4f6795)",
-  "delivery_state": "Unmerged PR #8175; source-owned stage-0 CI repair prepared for new exact-head Claude review. No merge, deployment or hosted acceptance claimed.",
+  "delivery_state": "Unmerged PR #8175; current dev integrated and mechanical register conflict resolved; fresh exact-head Claude review and CI required. No deployment or hosted acceptance claimed.",
   "operator_decision": "2026-12-01: use per-symbol collection on the current FinMind plan; no upgrade. Hosted workers are read-only and must not dispatch deployment/refresh workflows. Two-year bulk backfill stays disabled and out of scope.",
   "acceptance": {
     "1_current_plan_collection": {
@@ -369,5 +369,35 @@
     ],
     "hosted_proof": "Still pending normal deployment and scheduled collection; no deploy/refresh dispatch authorized or performed by this worker.",
     "review_status": "Ready for fresh exact-head Claude review; prior approval is not reused. CI checks on the pushed new head and canonical integrator merge remain pending."
+  },
+  "dev_composition_20261201": {
+    "previous_reviewed_head": "b18b6feb3d0fb98462836126f4377119f2effe08",
+    "integrated_dev": "48e374547ffe7bbb77b4fcfeb8360894afd0b279",
+    "merge_commit": "706bcade586ffe49f6123af8ddaa4481f9a929db",
+    "resolution": "Only docs/operations/problem-register.md conflicted. Preserve latest dev provider-plan diagnosis and separate backfill decision; append the existing per-symbol task instance unchanged. A byte comparison against latest dev after removing that instance passes. All existing source/test/workflow/quota/storage-manifest artifacts are byte-identical to previous reviewed head.",
+    "validation": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
+        "result": "160 passed in 38.09s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings",
+        "result": "21 passed, 145 deselected in 11.82s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings",
+        "result": "4 passed, 291 deselected in 4.42s",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --task-id SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201",
+        "result": "All checks passed; storage failures=[]; latest dev is an ancestor; reviewed implementation unchanged",
+        "exit_code": 0
+      }
+    ],
+    "residual_findings": "Existing hosted measurement and shared-lease residual findings remain open under the same owning chain; no new defect found during composition. Worker performed no deploy/refresh dispatch.",
+    "review_status": "Fresh exact-head review required from Claude; previous head approval is not reused."
   }
 }
