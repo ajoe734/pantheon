@@ -31,6 +31,7 @@ from services.execution.lean_runtime.paper_signal_producer import (
     SignalDecisionUnavailable,
     SmokeStrategy,
     _runner_strategy,
+    healthcheck,
     main,
 )
 from services.execution.lean_runtime.pending_signal_store import (
@@ -357,7 +358,7 @@ class CurrentArtifactSignalTest(unittest.TestCase):
         with patch.dict(os.environ, {"PAPER_SIGNAL_STRATEGY": "smoke"}):
             self.assertIsInstance(_runner_strategy(), BoundedPaperStrategy)
 
-    def test_missing_artifact_health_is_degraded_with_zero_signals(self) -> None:
+    def test_missing_artifact_function_degrades_with_live_health_and_zero_signals(self) -> None:
         binding = _binding(
             _artifact(),
             binding_id="rb-health-missing-checksum",
@@ -385,12 +386,19 @@ class CurrentArtifactSignalTest(unittest.TestCase):
                 return_value=lambda _: store,
             ):
                 self.assertEqual(main(), 0)
+                self.assertEqual(healthcheck(), 0)
 
             health = json.loads(health_file.read_text(encoding="utf-8"))
-            self.assertEqual(health["status"], "degraded")
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["functional_status"], "degraded")
+            reason = health["degraded_bindings"][binding["binding_id"]]
+            self.assertTrue(reason.startswith("artifact_unavailable:"), reason)
+            self.assertEqual(
+                health["functional_reasons"],
+                {binding["binding_id"]: reason},
+            )
             self.assertEqual(health["enqueued_signal_count"], 0)
             self.assertEqual(health["degraded_binding_count"], 1)
-            self.assertIn(binding["binding_id"], health["degraded_bindings"])
             self.assertEqual(store.queue_depth(), 0)
 
     def test_approved_artifact_drives_order_fill_and_heartbeat(self) -> None:

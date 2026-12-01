@@ -455,6 +455,15 @@ def _probe_file_health(
                     "live_order_submission_enabled": False,
                 },
             )
+            # Docker validates completed-loop liveness above. BFF observes
+            # functionality immediately; the release probe owns its own grace.
+            # Older producer snapshots have no separate functional status.
+            if (rc == 0 and "functional_status" in payload
+                    and payload["functional_status"] != "ok"):
+                reasons = payload.get("functional_reasons")
+                reason = (json.dumps(reasons, sort_keys=True) if reasons
+                          else f"functional_status={payload['functional_status']}")
+                return False, 500, f"paper-signal-producer functional_degraded: {reason}"
         elif resolved_target in {"shadow-eval-scheduler", "policy-learning-shadow-eval-scheduler"}:
             interval = max(1, int(_env_float("SHADOW_EVAL_SCHEDULER_INTERVAL_SECONDS", 3600.0)))
             max_age = max(60.0, float(interval * 3))
