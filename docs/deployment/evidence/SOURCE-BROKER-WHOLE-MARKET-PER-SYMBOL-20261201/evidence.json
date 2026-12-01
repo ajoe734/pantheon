@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Claude",
   "register_class": "WP3.1/WP3.3 tw_broker_top whole market (market-data owner cb4f6795)",
-  "delivery_state": "Unmerged PR #8175; Smoke acceptance test-only fixture isolation applied under audited artifact-contract addition and latest dev synced; fresh exact-head Claude review and CI required. No deployment or hosted acceptance claimed.",
+  "delivery_state": "Unmerged PR #8175; latest dev synced and scoped build-input-inventory.json audit refreshed under governed exact-file artifact-contract addition; fresh exact-head Claude review and CI required. No deployment or hosted acceptance claimed.",
   "operator_decision": "2026-12-01: use per-symbol collection on the current FinMind plan; no upgrade. Hosted workers are read-only and must not dispatch deployment/refresh workflows. Two-year bulk backfill stays disabled and out of scope.",
   "acceptance": {
     "1_current_plan_collection": {
@@ -277,6 +277,34 @@
       {"command": "timeout 480 .venv-pantheon/bin/python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --python .venv-pantheon/bin/python3 -- --disable-warnings", "result": "Timed out at exit 124 (NOT counted as passed); shards reached 65-89% with 0 failures observed and shard-0/1/3 budget=NO; full 4-shard CI run will complete in Branch CI Gate on pushed head.", "exit_code": 124}
     ],
     "residual_findings": "Existing hosted measurement and shared-lease residual findings remain open under the same owning chain; no new defect found. Worker performed no deploy/refresh dispatch.",
+    "review_status": "Superseded by ci_reader_inventory_audit_20261201 after Build-input reader inventory guard required scoped audit refresh."
+  },
+  "ci_reader_inventory_audit_20261201": {
+    "failed_check": "Required CI 142826397769 / Build-input reader inventory guard (scripts/test_auto_deploy_dev_pair.py)",
+    "artifact_contract_amendment": "Human/Ops added docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json via governed exact-file artifact-contract and reopened task for Antigravity.",
+    "dev_base": "f4171d032a3b0e71ab471711f6cf8313e861798e",
+    "dev_merge_commit": "aa7dd4ddc2a531c823b453e3d0fdeaf51d039091",
+    "audited_site_changes": {
+      "task_scoped_finmind_broker_backfill": "Retired old line 654 receipt walk (scope 8afaaacd...); added 3 audited outside_candidates runtime market_data_root walks: line 660 _receipt_dir(root).glob('date=*.json') (bb60ec90...), line 962 path.parent.glob('date=*.json') (9d209089...), and line 968 (root / 'progress' / 'tw_broker_whole_market').glob('date=*.json') (df36c91a...). Net +2 outside_candidates.",
+      "origin_dev_drift_reconciled": "Between PR #8199 head 9858bf0bf and origin/dev f4171d032, PR #8169 (efd3bd5ee) changed module bindings in services/control-plane/bff/personas/service.py (2 retained_reader RANKING-PNL-NORMALISATION-20261112 rows updated in place: lines 7721/15026, scope 44424c63... -> 45457536..., never folded into non_reader_audit) and PR #8184 (6a7c1b22b) refingerprinted 3 outside_candidates runtime walks in deploy/collector/collector_stack/{bundle.py:436,439,pollers.py:1352} (net +0)."
+    },
+    "inventory_update": {
+      "file": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+      "non_reader_audit_old": {"count": 303, "sha256": "2c621b60445526f67e468a940a8375922ba013882312eeb3e6e9960983ee31fb"},
+      "non_reader_audit_new": {"count": 305, "sha256": "a105d878bc9548be21d3d9426693abffc00556c39727a8afef76d71d0563c074"},
+      "non_reader_summary_outside_candidates": "121 -> 123 (sum 305)",
+      "policy_unchanged": "RETAINED_BUILD_INPUTS, scan policy, and all production/test/workflow code unchanged vs d7bb98c74 (zero production diff)."
+    },
+    "validation": [
+      {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_auto_deploy_dev_pair.py -q --disable-warnings (before inventory refresh on synced aa7dd4ddc)", "result": "Reproduced failure: 2 failed (test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201), 204 passed in 39.79s", "exit_code": 1},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request", "result": "3 passed in 37.18s (exact Branch CI unconditional reader guard step)", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_auto_deploy_dev_pair.py", "result": "206 passed in 42.82s", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py", "result": "160 passed in 31.99s", "exit_code": 0},
+      {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_tw_market_refresh.py -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker'; timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_deploy_nonprod_vm.py -k whole_market", "result": "21 passed (9.02s) and 4 passed (2.69s)", "exit_code": 0},
+      {"command": "SOURCE_INGEST_DATA_DIR=<tmp> timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_readback_provenance.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py", "result": "57 passed in 6.72s; shared_budget_written=NO", "exit_code": 0},
+      {"command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev..HEAD", "result": "Passed; storage manifest failures=[]; zero production diff vs d7bb98c74", "exit_code": 0}
+    ],
+    "residual_findings": "Pre-existing origin/dev build-input-inventory drift between PR #8199 head 9858bf0bf and origin/dev f4171d032 (PR #8169 service.py retained_reader scope + PR #8184 collector non-reader scopes) was audited and reconciled in build-input-inventory.json (related to WP1.4 / DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 / CI-READER-GUARD-ON-SCANNED-CHANGES-20261201). Existing hosted measurement and shared-lease residual findings remain open under WP3.1/WP3.3; worker performed no deploy/refresh dispatch.",
     "review_status": "Ready for fresh exact-head Claude review; prior approval is not reused."
   }
 }
