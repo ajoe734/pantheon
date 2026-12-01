@@ -1,6 +1,8 @@
 """Independent raw-ledger facts shared by the two existing release QA paths.
 
 Stdlib only. No Pulse response, requests, files, cache or runtime policy.
+Keep this helper outside probes/: release discovery treats every direct,
+non-hidden regular file there as a probe declaration.
 """
 from __future__ import annotations
 

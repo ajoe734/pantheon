@@ -43,7 +43,7 @@ from urllib.parse import quote, urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_dev_paired_readonly_qa as base  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from acceptance.probes.trading_pulse_facts import (  # noqa: E402
+from acceptance.trading_pulse_facts import (  # noqa: E402
     fill_rate_facts, ledger_currency, pnl_definition, pnl_groups, source_stale,
 )
 

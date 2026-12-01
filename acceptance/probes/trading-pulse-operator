@@ -24,7 +24,7 @@ from urllib.parse import urlencode, quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from runpy import run_path
-from acceptance.probes.trading_pulse_facts import (
+from acceptance.trading_pulse_facts import (
     number, ledger_currency, pnl_scope, source_stale, pnl_groups,
 )
 
