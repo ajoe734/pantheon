@@ -1,0 +1,68 @@
+{
+  "task_id": "CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "base": "origin/dev 126a8a0d8 (contains 34a397c92; no change to services/execution/lean_runtime/ since d1a21275a)",
+  "problem_register": "docs/operations/problem-register.md RC1 'Same class, retention window on the required path' row (class owner cb4f6795; row text as in register PR #8142, status column updated by this task)",
+  "reported_by_prs": [
+    8141,
+    8142
+  ],
+  "ci_failures": {
+    "smoke_acceptance_pr_8142": "job 142303625112 of run 46547418969"
+  },
+  "failing_tests": [
+    "TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_same_process_replay (KeyError tj_...)",
+    "TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_restart_replay (KeyError tj_...)",
+    "TestCommittedCloseLifecycleRecovery::test_replay_after_many_batches_same_process (StopIteration)",
+    "TestCommittedCloseLifecycleRecovery::test_replay_after_many_batches_restart (StopIteration)"
+  ],
+  "root_cause": "LifecycleTelemetryOutbox._prune_expired_chains drops a non-pending chain whose correlation_envelope.event_time (= payload created_at) is older than now - 35 days (_LIFECYCLE_CHAIN_RETENTION_DEFAULT_SECONDS, real clock). The replay helpers emitted with a hard-coded created_at 2026-10-27T01:00:05Z (and the signal market event_time 2026-10-27T01:00:00Z), so from 2026-12-01T01:00:05Z the chain written by the replay is pruned at the next state write; the next lookup by journey id raises KeyError, or the sequence_no>=7 search raises StopIteration.",
+  "pre_edit_reproduction": {
+    "real_clock_2026-12-01": "python3 -m unittest services.execution.lean_runtime.test_paper_runtime.TestCommittedCloseLifecycleRecovery on the unmodified branch head -> Ran 7, FAILED (errors=4)",
+    "injected_clock_base": {
+      "2026-12-01T01:00:01Z": "Ran 7 OK (before the cutoff crosses 01:00:05Z; the brief's 01:00:01Z probe is 4 s too early to show the failure)",
+      "2026-12-01T01:00:06Z": "Ran 7 FAILED (errors=4): the same 4 tests",
+      "2027-06-01T00:00:00Z": "Ran 7 FAILED (errors=4): the same 4 tests"
+    },
+    "base_method": "git show HEAD:services/execution/lean_runtime/test_paper_runtime.py written to a temporary sibling module test_paper_runtime_basecopy_tmp.py (deleted after the run) and run through the harness below"
+  },
+  "fix": {
+    "services/execution/lean_runtime/test_paper_runtime.py": "TestCommittedCloseLifecycleRecovery.setUp pins self.clock = datetime.now(UTC) once; self.event_time (signal timestamp and market_data event_time) and self.created_at (= clock + 5 s, replay created_at in both helpers) derive from it. Assertions unchanged. The edit is confined to this class's setUp, _signal and the two replay helpers so the open paper tasks that touch the same file (PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130, PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130) merge cleanly."
+  },
+  "not_changed": [
+    "services/execution/lean_runtime/paper_runtime.py (retention default, env override and prune logic)",
+    "any workflow, gate or other test class"
+  ],
+  "verification": {
+    "clock_injection_harness": {
+      "description": "Binds the datetime name of every imported services.* module (production paper_runtime, signal producer, test module, ...) to a datetime subclass whose now()/utcnow() return a fixed instant, then runs the unittest target. libfaketime, freezegun and time_machine are not installed on this worker. time.time()/time.monotonic() are not frozen.",
+      "command": "PYTHONPATH=. python3 run_at.py <ISO-instant> <unittest target | discover:services/execution/lean_runtime>",
+      "source": "\"\"\"Run a unittest target with every services.* module's `datetime` name bound to a fixed clock.\"\"\"\nimport sys, unittest, importlib\nfrom datetime import datetime as _dt, timezone\n\nFIXED = _dt.fromisoformat(sys.argv[1].replace(\"Z\", \"+00:00\"))\n\nclass FrozenDatetime(_dt):\n    @classmethod\n    def now(cls, tz=None):\n        aware = FIXED.astimezone(tz) if tz else FIXED\n        base = cls.fromtimestamp(aware.timestamp(), aware.tzinfo)\n        return base if tz else base.replace(tzinfo=None)\n\n    @classmethod\n    def utcnow(cls):\n        return cls.now(timezone.utc).replace(tzinfo=None)\n\ntarget = sys.argv[2]\nif target.startswith(\"discover:\"):\n    suite = unittest.defaultTestLoader.discover(target.split(\":\", 1)[1], pattern=\"test_*.py\", top_level_dir=\".\")\nelse:\n    parts = target.split(\".\")\n    for i in range(len(parts), 0, -1):\n        try:\n            importlib.import_module(\".\".join(parts[:i]))\n            break\n        except ImportError:\n            continue\n    suite = None\npatched = []\nfor name, mod in list(sys.modules.items()):\n    if name.startswith(\"services.\") and getattr(mod, \"datetime\", None) is _dt:\n        mod.datetime = FrozenDatetime\n        patched.append(name)\nprint(\"clock\", FIXED.isoformat(), \"patched_modules\", len(patched), file=sys.stderr)\nif suite is None:\n    suite = unittest.defaultTestLoader.loadTestsFromName(target)\nr = unittest.TextTestRunner(verbosity=1).run(suite)\nsys.exit(0 if r.wasSuccessful() else 1)\n"
+    },
+    "class_after_fix": {
+      "real_clock 2026-12-01": "python3 -m unittest services.execution.lean_runtime.test_paper_runtime.TestCommittedCloseLifecycleRecovery -> Ran 7 tests, OK",
+      "2026-12-01T01:00:01Z": "PYTHONPATH=. python3 run_at.py 2026-12-01T01:00:01Z services.execution.lean_runtime.test_paper_runtime.TestCommittedCloseLifecycleRecovery -> Ran 7 tests, OK, exit 0",
+      "2026-12-01T01:00:06Z": "PYTHONPATH=. python3 run_at.py 2026-12-01T01:00:06Z services.execution.lean_runtime.test_paper_runtime.TestCommittedCloseLifecycleRecovery -> Ran 7 tests, OK, exit 0",
+      "2027-06-01T00:00:00Z": "PYTHONPATH=. python3 run_at.py 2027-06-01T00:00:00Z services.execution.lean_runtime.test_paper_runtime.TestCommittedCloseLifecycleRecovery -> Ran 7 tests, OK, exit 0"
+    },
+    "whole_file_real_clock": "python3 -m unittest services.execution.lean_runtime.test_paper_runtime -> Ran 152, errors=13, all ModuleNotFoundError: pydantic (TestPaperSizingBoundRiskPolicySubmissionRecheck; local worker lacks pydantic and pytest, CI has them); no failure in TestCommittedCloseLifecycleRecovery",
+    "ac3_sweep": {
+      "method": "run all 35 services/execution/lean_runtime/test_*.py (657 tests) by unittest discovery at the real clock and under the harness at 2027-03-01T00:00:00Z, then diff the failing test ids",
+      "real_clock": "Ran 657, failures=2, errors=111 (environment: missing pytest/pydantic modules in this worker)",
+      "at_2027-03-01": "Ran 657, failures=8, errors=111; the 111+2 real-clock failures are identical, 4 tests fail only at 2027-03-01",
+      "only_at_2027-03-01_classified": {
+        "test_paper_runtime.PaperRuntimeServiceTest.test_lifecycle_outbox_prunes_only_idle_chains_without_pending": "harness artifact: the test imports datetime locally (real clock) for fixture ages while prune uses the injected clock; ages are relative to now, no fixed date",
+        "test_paper_runtime.PaperRuntimeServiceTest.test_lifecycle_outbox_growth_bound_on_hosted_shape": "harness artifact: same local real-clock import; ages relative to now",
+        "test_paper_runtime.TestPaperRuntimeObservabilityEnvelope.test_real_store_to_signal_consumer_to_paper_runtime_measured_heartbeat_and_snapshot": "harness artifact: asserts queue lag > 0 after time.sleep, which a frozen clock cannot advance",
+        "test_devloop_wire.TestDevloopWire.test_15_bindings_each_emit_paper_fill_telemetry": "harness artifact: module constant _NOW is computed at import time from the real clock before the injection, so fixtures are real-now while the runtime sees 2027; no fixed date"
+      },
+      "result": "no other fixed event date in services/execution/lean_runtime/test_*.py ages out of a real-clock window before 2027-03-01; nothing else to fix on the required path",
+      "residual_findings": [
+        "the sweep cannot see windows measured with time.time()/time.monotonic(), and the 111 environment errors (missing pytest/pydantic locally) were not exercised under the injected clock; CI Smoke acceptance on the PR head is the authority for those"
+      ]
+    }
+  },
+  "hosted_behavior_claimed": false,
+  "no_service_restart_deploy_or_recurring_writer": true
+}
