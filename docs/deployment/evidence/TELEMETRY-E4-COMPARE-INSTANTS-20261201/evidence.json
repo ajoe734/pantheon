@@ -1,0 +1,92 @@
+{
+  "task_id": "TELEMETRY-E4-COMPARE-INSTANTS-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "recorded_on": "2026-12-01",
+  "root_cause_class": "RC2: Telemetry evidence check E-4 compares timestamps as strings",
+  "scope": "Only E-4 in TelemetryIngestService._validate_evidence_contract changes in production code.",
+  "source_baseline": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
+  "implementation_anchor": "8a954cabaf8777221399fa104ab2075bcbf3c192",
+  "behaviour": {
+    "parsing": "Reuses _coerce_postgres_created_at for event.created_at, binding.effective_at, and a present binding.retired_at: datetime inputs are accepted directly, ISO 8601 Z/numeric offsets normalize to UTC, and naive timestamps are interpreted as UTC. Raw event and binding values remain unchanged.",
+    "window": "Both endpoints remain inclusive; only retired_at=None leaves the upper bound open. Missing created_at/effective_at and empty, whitespace or unreadable stamps are refused.",
+    "violation": "Existing refusal text, including temporal violation (Evidence E-4) and both raw values, is preserved exactly.",
+    "unparseable": "Invalid temporal timestamp <field> <raw repr> (Evidence E-4). Existing classification tags this temporal_violation on ordinary and duplicate-retry paths because the message contains temporal. No tags or classification code changed."
+  },
+  "hosted_input_provenance": {
+    "source": "Task-scoped brief, read-only incident from Root 46486694825 on 2026-11-30; no hosted access performed by this worker.",
+    "pairs": [
+      {
+        "created_at": "2026-11-16T15:05:57+08:00",
+        "created_at_utc": "2026-11-16T07:05:57Z",
+        "retired_at": "2026-11-16T07:14:58Z",
+        "expected": "admit"
+      },
+      {
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "created_at_utc": "2026-11-17T23:47:14Z",
+        "retired_at": "2026-11-18T06:59:58Z",
+        "expected": "admit"
+      }
+    ],
+    "row_shapes": "Tests instantiate the actual registry RuntimeBinding model, resolve it through the get_binding protocol, and pass a full paper trade_decision event with metadata.decision_status=pending_settlement and metrics.action=trade_decision_recorded through the real validator. Identity strings are explicitly local fixtures, not claims about hosted identities. The brief supplies the timestamp pairs, not complete hosted payloads; the second effective_at is a local earlier bound."
+  },
+  "verification": [
+    {
+      "command": "timeout 120s python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped .venv-pantheon provisioned from supervisor dependency interpreter; imports verified from foreign cwd."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_evidence_temporal_window.py",
+      "code_under_test": "Unmodified production code at source_baseline with the final new regression tests added",
+      "exit_code": 1,
+      "result": "26 failed, 10 passed in 2.44s. Both hosted pairs fail, the pre-effective offset case fails, datetime comparisons raise TypeError, and malformed/missing stamp and DLQ cases expose the old fail-open/string behaviour."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_evidence_temporal_window.py",
+      "code_under_test": "E-4 implementation anchor",
+      "exit_code": 0,
+      "result": "36 passed in 1.64s"
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_evidence_temporal_window.py services/telemetry/test_ingest_shock_absorption.py services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_replay_authorization_boundary.py services/telemetry/test_lineage_write_path.py services/telemetry/test_ingest_schema_fail_closed.py services/telemetry/test_tel001_rebaseline_schema.py",
+      "exit_code": 0,
+      "result": "145 passed, 5 dependency deprecation warnings (Starlette/httpx, jsonschema.RefResolver, FastAPI on_event) in 37.44s"
+    },
+    {
+      "command": "git diff --check HEAD^ HEAD && git show 34a397c92dba06c3c7ec0a64e9e8d0640c594621:services/telemetry/ingest_svc.py > /tmp/telemetry-e4-original.py && python3 -c 'from pathlib import Path; old=Path(\"/tmp/telemetry-e4-original.py\").read_text(); new=Path(\"services/telemetry/ingest_svc.py\").read_text(); a=\"            # E-4: Temporal window\"; b=\"            return True, None, binding\"; assert old.split(a)[0] == new.split(a)[0]; assert old.split(a)[1].split(b,1)[1] == new.split(a)[1].split(b,1)[1]'",
+      "exit_code": 0,
+      "result": "No whitespace errors; every production byte outside E-4 unchanged. Event schema, E-1 through E-3, duplicate/retry and dead-letter paths, and producer normalization from #8131 unchanged."
+    }
+  ],
+  "test_coverage": [
+    "Both hosted stamp pairs",
+    "Offset event 30 minutes after retired_at refused",
+    "2026-11-16T15:00:00+08:00 before effective_at=2026-11-16T07:05:24Z refused",
+    "Both inclusive ends across positive and negative offsets, including offset binding bounds",
+    "Naive ISO text and naive/aware datetime values on all three fields",
+    "Each field rejects unreadable, empty, whitespace and zero values; required stamps reject missing values",
+    "Malformed stamp DLQ tag verified through actual ingest on ordinary and duplicate-retry paths"
+  ],
+  "existing_tests": "No existing test file or assertion was changed, weakened or deleted.",
+  "runtime_budget": {
+    "cadence": "Per evidence validation only; at most three timestamp parses, constant additional work per event.",
+    "size_and_count_at_hosted_scale": "At most three transient datetime values and three dictionary entries per validation; no persistent allocation.",
+    "growth_per_day": "0 additional persistent bytes/rows/files/jobs per day.",
+    "cap": "Three transient parsed timestamps per validation; existing event admission, buffer and DLQ limits unchanged.",
+    "cleanup": "Transient values released after validation; no new runtime writer, recurring job, table, queue, cache or file, so no new retention/cleanup registration is required."
+  },
+  "hosted_acceptance": {
+    "status": "pending_operator_acceptance",
+    "performed": false,
+    "procedure": "After the Root deploying the merged fix, perform a read-only count over the next 24 hours of temporal_violation dead letters whose parsed created_at falls within the authoritative binding window. Expected count: 0. Bind evidence to the exact deployed Root and version.",
+    "delivery_claim": "This is functional source evidence only. After merge the chain remains merged until hosted read evidence exists; this worker makes no deployed or accepted claim."
+  },
+  "residual_findings": [
+    {
+      "finding": "The existing telemetry_event.schema.json created_at description says the retirement bound is exclusive (<), while the existing implementation and this task acceptance require inclusive endpoints.",
+      "disposition": "Left unchanged under the explicit event-schema scope exclusion. Coordinator should attach this documentation discrepancy to the existing RC2 E-4 class; runtime inclusive behaviour is preserved and tested."
+    }
+  ]
+}
