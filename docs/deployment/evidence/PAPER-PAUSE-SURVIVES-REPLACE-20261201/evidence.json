@@ -3,27 +3,12 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "date": "2026-12-01",
-  "result": "blocked_incomplete_source",
+  "result": "source_ready_pending_independent_review",
   "root_cause_class": "RC2",
   "hosted_acceptance": "not_run; reserved for the operator acceptance task",
-  "blocker": {
-    "required_artifacts_missing_from_contract": [
-      "services/deployment/runtime_manager_dispatch_adapter.py",
-      "services/deployment/test_runtime_manager_dispatch_adapter.py"
-    ],
-    "location": "Deployment _verify_replace_source at line 193 (expected.status line 200) requires active; validate_authoritative_readback (expected.status line 304) also requires active",
-    "condition": "The scoped coordinator now admits an operator-paused paper binding, but the real Deployment dispatch adapter rejects its source before calling RuntimeManagerService.replace. A paused replacement child would also fail the adapter's authoritative readback guard.",
-    "observed_saga_status": "failed",
-    "observed_reason": "paper forward replace source binding rejected: status expected 'active', got 'paused'",
-    "daily_cycle_result": "joined_at republish appended version 2 and reached Deployment; confirmation remains publication_dispatch_unconfirmed after its saga failed before replacement",
-    "required_action": "Coordinator/operator must add the Deployment adapter and focused tests to this existing task's canonical artifact contract and check its owning domain/live tasks, then reopen the same task. Retain paper-only stage, operator-vs-market pause, tenant, risk, authority and lineage checks. No replacement task or dependency is needed.",
-    "scope_rule": "Task brief explicitly requires blocking if a needed file is missing from the artifact contract, instead of working around it.",
-    "workaround_used": false,
-    "test_retained_failing": "services/control-plane/bff/test_persona_pool_publisher.py::test_daily_joined_at_republish_confirms_real_operator_paused_replacement"
-  },
   "preserved_implementation": [
     "RuntimeManagerService forward cutover copies the complete operator session_admission into a paused immutable child before atomic persistence. No active child is ever published. Market-input pause replacement keeps its existing active-child behavior.",
-    "Pool publisher binding readback and previous-still-live permit exactly one operator-paused paper binding, while rejecting a market-input pause. Coordinator admission now permits the same operator pause and retains stage, previous artifact/version, unique binding identity and capital risk-policy guards. Deployment's out-of-contract active-only guards still prevent the complete daily-cycle acceptance.",
+    "Pool publisher readback and previous-still-live permit exactly one operator-paused paper binding. Coordinator admission and Deployment source/child/replay validation now admit the same paper forward replacement, preserving stage, artifact/version, pool/capital binding, risk, authority and immutable parent-lineage guards. The outbox runtime-load path uses the same authoritative validator.",
     "Persona detail overlays the owner binding and paperRuntime using one existing request-cached binding read. A port-swallowed owner failure reports runtime_manager_read_failed, distinct from no_paper_binding.",
     "Duration-less pause records until_resume with null expiry, actor and timestamp. Explicit durations retain their recorded expiry behavior; no expiry-enforcing job was added.",
     "Operator resume rejects market_input_* pauses and clears operator pause fields. Runtime adapter skips retired lookup results after replacement and rejects multiple current fallback candidates."
@@ -43,14 +28,7 @@
     {
       "command": "git diff --check",
       "exit_code": 0
-    }
-  ],
-  "resolved_prior_blocker": {
-    "file": "services/control-plane/bff/persona_provisioning_coordinator.py",
-    "disposition": "Human/Ops expanded the existing artifact contract and reopened the same task at 2026-12-01T06:55:39Z. Anchor 128701543 repairs the scoped admission guard; it does not bypass Deployment or claim full acceptance.",
-    "tests": "13 new coordinator admission/risk-policy guard tests pass. The retained daily-cycle test only adds failure diagnostics. One existing exact overlay equality is extended with the new paperRuntime and paperRuntimeUnavailableReason fields, retaining every original identity expectation."
-  },
-  "validation": [
+    },
     {
       "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/test_persona_provisioning_coordinator.py -q -k operator_paused_pool_publication",
       "exit_code": 0,
@@ -76,6 +54,11 @@
       "exit_code": 0
     }
   ],
+  "resolved_prior_blocker": {
+    "file": "services/control-plane/bff/persona_provisioning_coordinator.py",
+    "disposition": "Human/Ops expanded the existing artifact contract and reopened the same task at 2026-12-01T06:55:39Z. Anchor 128701543 repairs the scoped admission guard; it does not bypass Deployment or claim full acceptance.",
+    "tests": "13 new coordinator admission/risk-policy guard tests pass. The retained daily-cycle test only adds failure diagnostics. One existing exact overlay equality is extended with the new paperRuntime and paperRuntimeUnavailableReason fields, retaining every original identity expectation."
+  },
   "mfa_evidence": {
     "real_dev_login": "Tests obtain an operator_a JWT from the actual /bff/auth/dev-login router with synthetic fixture credentials, then execute the runtime adapter and actual internal Flask pause endpoint against a real RuntimeManagerService/store. No fabricated MFA claims or operator credentials are used.",
     "default_configuration": "docker-compose.yml runtime-manager does not set PANTHEON_RUNTIME_MFA_REQUIRED; validate_request_auth defaults that gate to false. The dev-login pause path succeeds under this existing default without changing MFA policy.",
@@ -84,7 +67,7 @@
   },
   "acceptance_status": {
     "1_operator_pause_atomic_replacement": "local_pass",
-    "2_daily_cycle_publication": "blocked_failed_reproduction_at_deployment_source_guard",
+    "2_daily_cycle_publication": "local_pass; real daily joined_at republish reaches published with the new binding paused, stable repeat confirmation and previous-still-live; market pause is rejected",
     "3_persona_detail": "local_pass",
     "4_optional_expiry": "local_pass",
     "5_resume_producer_read_and_market_pause_guard": "local_pass",
@@ -111,8 +94,60 @@
   ],
   "delivery": {
     "branch": "task/PAPER-PAUSE-SURVIVES-REPLACE-20261201",
-    "anchor_commit": "128701543",
+    "anchor_commit": "e68a44a02e7c779781f28bc72b7b381ef253f4df",
     "pr": "https://github.com/ajoe734/pantheon/pull/8161",
-    "intent": "Preserve partial backend source and failing acceptance in a draft PR; no review handoff, merge, done, deployment or accepted claim."
-  }
+    "intent": "Source-only review of existing PR #8161 by assigned reviewer Claude2; supervisor integration after approval. No hosted deployment/acceptance or terminal done claim."
+  },
+  "resolved_deployment_blocker": {
+    "location": "Deployment _verify_replace_source at line 193 (expected.status line 200) requires active; validate_authoritative_readback (expected.status line 304) also requires active",
+    "condition": "The scoped coordinator now admits an operator-paused paper binding, but the real Deployment dispatch adapter rejects its source before calling RuntimeManagerService.replace. A paused replacement child would also fail the adapter's authoritative readback guard.",
+    "observed_saga_status": "failed",
+    "observed_reason": "paper forward replace source binding rejected: status expected 'active', got 'paused'",
+    "daily_cycle_result": "joined_at republish appended version 2 and reached Deployment; confirmation remains publication_dispatch_unconfirmed after its saga failed before replacement",
+    "required_action": "Coordinator/operator must add the Deployment adapter and focused tests to this existing task's canonical artifact contract and check its owning domain/live tasks, then reopen the same task. Retain paper-only stage, operator-vs-market pause, tenant, risk, authority and lineage checks. No replacement task or dependency is needed.",
+    "scope_rule": "Task brief explicitly requires blocking if a needed file is missing from the artifact contract, instead of working around it.",
+    "workaround_used": false,
+    "test_retained_failing": "services/control-plane/bff/test_persona_pool_publisher.py::test_daily_joined_at_republish_confirms_real_operator_paused_replacement",
+    "disposition": "Human/Ops added both Deployment paths to the existing contract and reopened at 2026-12-01T07:14:45Z. Anchor e68a44a02 repairs the source and shared authoritative readback guards, restricted to operator-paused paper forward replacement. The retained real daily-cycle acceptance now passes.",
+    "required_artifacts_missing_from_contract_at_prior_dispatch": [
+      "services/deployment/runtime_manager_dispatch_adapter.py",
+      "services/deployment/test_runtime_manager_dispatch_adapter.py"
+    ]
+  },
+  "validation": [
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest services/deployment/test_runtime_manager_dispatch_adapter.py -q",
+      "exit_code": 0,
+      "result": "89 passed in 2.26s"
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/test_persona_pool_publisher.py -q -k daily_joined_at_republish",
+      "exit_code": 0,
+      "result": "1 passed, 20 deselected, 1 warning in 4.16s"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/runtime_manager/test_runtime_binding.py services/runtime-manager/test_runtime_manager.py services/control-plane/bff/test_persona_pool_publisher.py services/control-plane/bff/test_persona_provisioning_coordinator.py services/control-plane/bff/tests/test_runtime_pause_operator_expiry.py services/control-plane/bff/tests/test_persona_detail_paper_pause.py services/control-plane/bff/tests/test_persona_list_private_visibility.py services/control-plane/internal/test_internal_api_incident.py services/deployment/test_runtime_manager_dispatch_adapter.py -q",
+      "exit_code": 0,
+      "result": "455 passed, 47 warnings, 6 subtests passed in 127.79s"
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest services/deployment/test_outbox_consumer_worker.py -q -k 'readback or replace or lineage or binding_created'",
+      "exit_code": 0,
+      "result": "18 passed, 96 deselected in 2.05s"
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
+      "exit_code": 0,
+      "result": "Checkout imports verified from foreign cwd without PYTHONPATH"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m json.tool docs/deployment/evidence/PAPER-PAUSE-SURVIVES-REPLACE-20261201/evidence.json",
+      "exit_code": 0
+    }
+  ],
+  "test_changes": "No existing test removed or weakened. Added 20 Deployment cases for operator pause dispatch and plan-mutated replay, non-operator rejection, source identity guards and the shared outbox readback validator including non-paper/new-deploy, market/missing/malformed pause, pool/artifact/lineage/authority drift. The retained daily-cycle regression passes unchanged."
 }
