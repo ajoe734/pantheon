@@ -59,6 +59,7 @@ from services.control_plane.bff.core.owner_reads import (
     request_read_scope, selected_tenant, shared_persona_directory_list, submit_owner_read,
     reusable_read_snapshot, read_model_snapshot, cockpit_read_reuse,
 )
+from ..tools_integrations.capability_catalog import tool_records, skill_records
 
 from ..models import (
     ActionCommandStatus,
@@ -18295,6 +18296,16 @@ class PersonaService:
     def get_capability_snapshot_for_persona(self, persona_id: str) -> Optional[Dict[str, Any]]:
         read_store = self.get_read_store()
         return read_store.get_capability_snapshot_for_persona(persona_id)
+
+    def capability_tool_catalog(self, *, include_stored: bool = False) -> List[Dict[str, Any]]:
+        """Resolve catalog metadata without exposing the read store to routes."""
+        return tool_records(
+            self.get_read_store(),
+            stored_records=_tool_fixture_records() if include_stored else (),
+        )
+
+    def capability_skill_catalog(self) -> List[Dict[str, Any]]:
+        return skill_records(stored_records=_skill_fixture_records())
 
     def get_capital_pool(self, capital_pool_id: Optional[str]) -> Optional[Dict[str, Any]]:
         read_store = self.get_read_store()

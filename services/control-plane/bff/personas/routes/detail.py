@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, Header, HTTPException, Query
 from services.control_plane.bff.core.owner_reads import request_read_scope
 from services.control_plane.bff.models import ErrorCode
 from ...tools_integrations.capability_catalog import (
-    tool_records, skill_records, uses_persona_agent_profile, catalog_meta,
+    uses_persona_agent_profile, catalog_meta,
 )
 from ..service import (
     _PERSONA_PATCH_SERVER_MANAGED_FIELDS,
@@ -871,7 +871,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
         effective_skill_ids = list((snapshot or {}).get("effective_skills") or [])
         fallback = _profile_fallback(persona_id, snapshot)
-        all_skills = skill_records()
+        all_skills = _service.capability_skill_catalog() if snapshot is not None else []
         skill_by_id: Dict[str, Dict[str, Any]] = {
             str(s.get("skill_id") or s.get("id") or ""): s
             for s in all_skills
@@ -907,7 +907,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
         effective_tool_ids = list((snapshot or {}).get("effective_tools") or [])
         fallback = _profile_fallback(persona_id, snapshot)
-        all_tools = tool_records(_service.get_read_store())
+        all_tools = _service.capability_tool_catalog(include_stored=snapshot is not None)
         if fallback:
             effective_tool_ids = [t["id"] for t in all_tools]
         tool_by_id: Dict[str, Dict[str, Any]] = {
@@ -944,7 +944,10 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         snapshot_at = utc_now()
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
         fallback = _profile_fallback(persona_id, snapshot)
-        effective_tools = [t["id"] for t in tool_records(_service.get_read_store())] if fallback else (snapshot or {}).get("effective_tools") or []
+        effective_tools = (
+            [t["id"] for t in _service.capability_tool_catalog()]
+            if fallback else (snapshot or {}).get("effective_tools") or []
+        )
         data: Dict[str, Any] = {
             "personaId": persona_id,
             "effectiveSkills": (snapshot or {}).get("effective_skills") or [],
