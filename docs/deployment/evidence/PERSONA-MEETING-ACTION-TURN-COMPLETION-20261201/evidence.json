@@ -23,7 +23,8 @@
     "next_genuine_run": "pending existing coordinator observation; not triggered by this task",
     "acceptance_owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
     "deployed_claim": false,
-    "accepted_claim": false
+    "accepted_claim": false,
+    "broker_config": "hosted-broker-config-readonly.json"
   },
   "validation": [
     {
@@ -31,6 +32,12 @@
       "exit_code": 0,
       "result": "230 passed, 1 warning in 194.51s",
       "log": "focused-tests.log"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py -k 'whole_turn or daily_terminal or daily_failure or normal_daily_multi_action or actual_http_deadline or run_is_registered or blocked_tools or turn_input_size or cron_dispatched_cycle_turn'",
+      "exit_code": 0,
+      "result": "36 passed, 99 deselected, 1 warning in 28.19s",
+      "log": "post-rebase-tests.log"
     }
   ],
   "coverage": [
@@ -63,7 +70,8 @@
     "hosted_file_bytes": 3527686,
     "hosted_index_bytes": 2958,
     "measured_daily_compact_bytes": 370857,
-    "cleanup": "existing write-time and startup compaction; dedupe by packet_id and retain replay watermarks; unchanged identity count"
+    "cleanup": "existing write-time and startup compaction; dedupe by packet_id and retain replay watermarks; unchanged identity count",
+    "effective_broker_run_ttl_seconds": 3600
   },
   "residual_findings": [
     {
@@ -105,5 +113,12 @@
   "read_only_acceptance_probes": [
     "acceptance/probes/meeting-action-followthrough",
     "docs/deployment/evidence/PERSONA-MEETING-ACTION-EXECUTION-20261123/probe.py"
-  ]
+  ],
+  "validated_base_sha": "2de60b76917413c59628cd8e653e502400d36282",
+  "source_sha256": {
+    "integrations/openclaw/persona_ooda_runtime.py": "898e7753697b7dacba5f84b0b28c099dbb50f3c65effe9c57bd3f138d0766b39",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "de87a9717a2d8c156203033d7300a1b4b6a05b9a5de4e6e7521c9cbafa49418e",
+    "services/persona/persona_cycle_controller.py": "b564a1367983f571046a5d351c9f9b7c2abfda76c1bc0427712805e8262e9a64",
+    "services/persona/test_persona_cycle_controller.py": "555af7ae90f60ed6d3010c53007caa1851ba09c9e56052b06cb2f8fc3e4b4547"
+  }
 }

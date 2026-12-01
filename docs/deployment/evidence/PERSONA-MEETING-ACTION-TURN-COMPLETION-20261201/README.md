@@ -47,7 +47,10 @@ and a final reply, within the verified gateway allowance, with a finite caller
 bound. The existing optional decision-case revision is also bounded to 180
 seconds and is reached only after a successful original turn; it is never a
 retry of a failed or ambiguous turn. All other callers retain their original
-120-second default and transport behavior.
+120-second default and transport behavior. The separate installed-caller
+inspection confirms the old daily call and its effective 120-second default;
+`hosted-broker-config-readonly.json` confirms the enabled broker's 3600-second
+run TTL, above the new turn budget.
 
 Daily HTTP/HTTPS uses request-local sockets with an absolute recv deadline
 through response headers, success/error body reads and final parsing checks.
@@ -76,7 +79,9 @@ safe failure text, and a later normal run without duplicate notes/actions.
 Separate real HTTP and certificate-verified HTTPS slow drips cover headers,
 success bodies and error bodies. These are local fixtures, not hosted model
 or original-ticket execution evidence. Exact terminal test results are in
-`evidence.json` and the committed test log.
+`evidence.json` and the committed test logs: all 230 related tests passed;
+after rebasing on current dev, 36 focused transport/normal-entry/broker cases
+passed again. No hosted original-ticket completion is claimed by these tests.
 
 ## Runtime budget and storage
 
