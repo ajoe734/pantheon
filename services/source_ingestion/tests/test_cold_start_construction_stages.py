@@ -453,26 +453,29 @@ def test_padded_stored_tenant_ids_scope_dedupe_like_the_replay(pg_table, startup
 _RESTART = object()
 
 
-def _scripted_write(repo, kind: str, i: int, tenant, key):
-    """Write record ``i`` with ``metadata.tenant_id = tenant`` and its dedupe key = ``key``; return what the add returned
-    as (id, tenant, dedupe text)."""
+def _scripted_write(repo, kind: str, i: int, tenant, key, close: int = 100):
+    """Write record ``i`` with ``metadata.tenant_id = tenant``, its dedupe key = ``key`` and ``normalized_row.close =
+    close``; return what the add returned as (id, tenant, dedupe text, returned close)."""
     from services.knowledge.evidence.models import EvidenceItem
     from services.source_ingestion.connectors.base import SourceRecord
 
     if kind == "source":
         payload = _source_payload(i)
-        payload["metadata"].update({"tenant_id": tenant, "source_dedupe_key": key})
+        payload["metadata"].update({"tenant_id": tenant, "source_dedupe_key": key,
+                                    "normalized_row": {"close": close, "symbol": f"{1000 + i}.TW"}})
         got = repo.add_source_record(SourceRecord.from_dict(payload))
-        return got.source_id, got.tenant_id, str(got.metadata.get("source_dedupe_key"))
+        return (got.source_id, got.tenant_id, str(got.metadata.get("source_dedupe_key")),
+                got.metadata["normalized_row"]["close"])
     parent = _source_payload(900000)
     parent["metadata"].update({"tenant_id": tenant, "source_dedupe_key": f"parent-{tenant!r}"})
     if repo.get_source_record("src-900000", tenant_id=SourceRecord.from_dict(parent).tenant_id) is None:
         repo.add_source_record(SourceRecord.from_dict(parent))
     payload = _item_payload(i)
     payload["source_id"] = "src-900000"
-    payload["metadata"].update({"tenant_id": tenant, "evidence_dedupe_key": key})
+    payload["metadata"].update({"tenant_id": tenant, "evidence_dedupe_key": key, "normalized_row": {"close": close}})
     got = repo.add_evidence_item(EvidenceItem.from_dict(payload))
-    return got.evidence_item_id, got.tenant_id, str(got.metadata.get("evidence_dedupe_key"))
+    return (got.evidence_item_id, got.tenant_id, str(got.metadata.get("evidence_dedupe_key")),
+            got.metadata["normalized_row"]["close"])
 
 
 def _run_script(dsn: str, table: str, startup_replay: bool, kind: str, script: list) -> list:
@@ -580,6 +583,22 @@ _TENANT_ALIAS_SCRIPTS = {
                           (4, "{'a': 2, 'zz': 1}", "new-key")],
 }
 
+# Review REJECT P2 at 50f6d2b54: after a restart two physical rows alias one loaded-back (tenant, id); the replay answers
+# a dedupe hit with the object its map holds for that pair -- the later-appended row, or this process's later write --
+# so the returned payload (normalized_row.close), not only the id, must match.
+_TENANT_ALIAS_PAYLOAD_SCRIPTS = {
+    "later_alias_row_answers": [(1, "{'a': 2, 'zz': 1}", "new-key", 100), (1, {"zz": 1, "a": 2}, "old-key", 200),
+                                _RESTART, (2, "{'a': 2, 'zz': 1}", "new-key", 300),
+                                (3, "{'a': 2, 'zz': 1}", "old-key", 400)],
+    "inprocess_rewrite_of_older_row_answers": [
+        (1, "{'a': 2, 'zz': 1}", "new-key", 100), (1, {"zz": 1, "a": 2}, "old-key", 200), _RESTART,
+        (1, "{'a': 2, 'zz': 1}", "new-key", 500), (2, "{'a': 2, 'zz': 1}", "new-key", 300),
+        (3, "{'a': 2, 'zz': 1}", "old-key", 400), _RESTART, (4, "{'a': 2, 'zz': 1}", "new-key", 600)],
+    "inprocess_object_tenant_answers": [
+        (1, "{'a': 2, 'zz': 1}", "new-key", 100), _RESTART, (1, {"a": 2, "zz": 1}, "obj-key", 700),
+        (2, "{'a': 2, 'zz': 1}", "new-key", 300), (3, {"a": 2, "zz": 1}, "obj-key", 800)],
+}
+
 
 @pytest.mark.parametrize("script", list(_TENANT_ALIAS_SCRIPTS), ids=list(_TENANT_ALIAS_SCRIPTS))
 def test_masked_tenant_alias_does_not_hide_a_distinct_scoped_row(pg_table, script):
@@ -587,13 +606,22 @@ def test_masked_tenant_alias_does_not_hide_a_distinct_scoped_row(pg_table, scrip
     steps = _TENANT_ALIAS_SCRIPTS[script]
     replay = _run_script(dsn, f"{table}_replay", True, "source", steps)
     lazy = _run_script(dsn, f"{table}_lazy", False, "source", steps)
-    # The dedupe decision (which id each write resolves to) and the stored physical rows match the replay.  After a
-    # restart two physical rows can alias one loaded-back (tenant, id); the replay then answers with the later row's
-    # payload, a readback-aliasing residual recorded in the task evidence, so the payload fields are not compared.
-    assert [a if isinstance(a, str) else a[0] for a in lazy] == [a if isinstance(a, str) else a[0] for a in replay]
-    assert lazy[-1] == replay[-1]
-    if script == "alias_after_mask":
-        assert lazy == replay
+    # The full answer: which id each write resolves to, the returned record's tenant/key/payload, and the stored rows.
+    assert lazy == replay
+
+
+# Source records only: an evidence item under an object tenant cannot find its parent source once the tenant round-trips
+# to another str() (in both modes), so the aliased pair cannot be built for items.
+@pytest.mark.parametrize("script", list(_TENANT_ALIAS_PAYLOAD_SCRIPTS), ids=list(_TENANT_ALIAS_PAYLOAD_SCRIPTS))
+def test_aliased_tenant_dedupe_returns_the_replays_payload(pg_table, script):
+    dsn, table = pg_table
+    steps = _TENANT_ALIAS_PAYLOAD_SCRIPTS[script]
+    replay = _run_script(dsn, f"{table}_replay", True, "source", steps)
+    lazy = _run_script(dsn, f"{table}_lazy", False, "source", steps)
+    assert lazy == replay
+    # The replay itself answers with a later write's payload, not the oldest owner row's.
+    hits = [a for a in replay if isinstance(a, tuple) and a[0] == "src-000001" and a[3] != 100]
+    assert hits, replay
 
 
 # ----------------------------------------------------------------------------------------------------------------
