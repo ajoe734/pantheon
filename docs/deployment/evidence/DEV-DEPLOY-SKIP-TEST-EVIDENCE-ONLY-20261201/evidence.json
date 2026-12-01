@@ -1,0 +1,130 @@
+{
+  "task_id": "DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201",
+  "status": "blocked",
+  "delivery_state": "unmerged",
+  "inventory": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+  "origin_dev_sha": "82426939a355e03bdd9babb41fb2f06290caf167",
+  "implementation": "No selector rule change: required service-class safety conflicts with six-file skip acceptance. Inventory only.",
+  "blocker": "Acceptance 2 requires each service-test class with any reader or parent walk to stay a build input. The controller runtime hashes both service test classes. Acceptance 5 nevertheless requires a six-file compare containing both classes to skip with count 6. The brief forbids working around an incorrect item; an operator clarification is required before implementing finer per-service exceptions or changing acceptance 5.",
+  "validation": [
+    {
+      "command": "timeout 120s python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
+      "exit_status": 1,
+      "result": "System Python has no pytest; not counted as passed."
+    },
+    {
+      "command": "timeout 120s python3 scripts/dev/provision_python_distribution.py",
+      "exit_status": 0,
+      "result": "Checkout-scoped interpreter provisioned from supervisor dependency Python."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
+      "exit_status": 0,
+      "result": "124 passed in 3.69s; existing suite unchanged."
+    },
+    {
+      "command": "gh api repos/ajoe734/pantheon/compare/d1a21275a...974ba2921",
+      "exit_status": 0,
+      "result": "Real compare: 9 commits, 6 files, ahead, behind_by=0."
+    },
+    {
+      "command": "timeout 60s .venv-pantheon/bin/python3 /tmp/dev-deploy-inventory-probe.py",
+      "exit_status": 0,
+      "result": "Real-row reconciliation dispatches in the mock only; in-memory change to an existing nested service test changes the exact runtime digest."
+    }
+  ],
+  "functional_probe": {
+    "source": "GitHub compare API response; no synthetic filename or status rows",
+    "base_sha": "d1a21275ae3acb8ab38feac63a91d67623f09136",
+    "candidate_sha": "974ba2921ae1b8c8d31388fd7a7fdd74c26a23d4",
+    "compare": {
+      "status": "ahead",
+      "ahead_by": 9,
+      "behind_by": 0,
+      "total_commits": 9
+    },
+    "files": [
+      {
+        "sha": "6ec4035a1d0f266cb9be15a88f912efa09c773dd",
+        "filename": "acceptance/test_paper_risk_journey_day.py",
+        "status": "modified",
+        "current_is_non_build_input": false
+      },
+      {
+        "sha": "e66fcfb74b288ed4cc7b28d235c00b7025ee1fa1",
+        "filename": "docs/deployment/evidence/CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201/evidence.json",
+        "status": "added",
+        "current_is_non_build_input": false
+      },
+      {
+        "sha": "6e40861239a9cb721a736b282681eea213d12696",
+        "filename": "docs/deployment/evidence/CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201/evidence.json",
+        "status": "added",
+        "current_is_non_build_input": false
+      },
+      {
+        "sha": "a091f8bd4a661bbc13685f5bf2779524a3d0ee57",
+        "filename": "docs/operations/problem-register.md",
+        "status": "modified",
+        "current_is_non_build_input": true
+      },
+      {
+        "sha": "d1d009d3ef1ebaeca4f712413a1c09a8554c30d7",
+        "filename": "services/consultation/tests/test_meeting_outputs.py",
+        "status": "modified",
+        "current_is_non_build_input": false
+      },
+      {
+        "sha": "cdf3036f563e35c48b53bd583a31e6ab2a730560",
+        "filename": "services/execution/lean_runtime/test_paper_runtime.py",
+        "status": "modified",
+        "current_is_non_build_input": false
+      }
+    ],
+    "non_runtime_change_count": null,
+    "reconcile_state": "dispatched",
+    "mock_dispatch_count": 1,
+    "hosted_dispatch_performed": false,
+    "runtime_identity_probe": {
+      "method": "Extract and execute the exact _runtime_deployment AST function, read repository files, then intercept read_bytes for one real test path in memory. No service import, filesystem edit, VM, SSH, or runtime writer.",
+      "reader": "services/source_ingestion/controller_worker.py:2124-2133",
+      "test_file_count_in_recursive_walk": 155,
+      "example_nested_test": "services/source_ingestion/tests/test_active_universe.py",
+      "example_direct_test": "services/source_ingestion/test_compose_activation.py",
+      "digest_before": "application-sha256:a503748b3566135bb351e2b0726e7de4b53e79087467dbe3673b983f7f8e7c64",
+      "digest_after_in_memory_test_change": "application-sha256:d2bd1af58017aea83d7a1f5c8462f3449c45a6cfb89aadeccc4f3d3a276c6997",
+      "digest_changed": true
+    }
+  },
+  "reproduce_probe": {
+    "instructions": "Fetch the compare API response to /tmp/dev-deploy-real-compare.json, save python_source below to /tmp/dev-deploy-inventory-probe.py, run with the provisioned interpreter from repository root. Only temporary local output files are written.",
+    "python_source": "import ast\nimport json\nimport os\nimport socket\nfrom datetime import datetime, timezone\nfrom hashlib import sha256\nfrom pathlib import Path\nfrom unittest.mock import patch\n\nfrom scripts.auto_deploy_dev_pair import is_non_build_input, non_runtime_change_count\nfrom scripts.test_auto_deploy_dev_pair import F, setup_pair\n\nroot = Path.cwd()\ncomparison = json.loads(Path('/tmp/dev-deploy-real-compare.json').read_text())\nbase = comparison['base_commit']['sha']\nhead = comparison['commits'][-1]['sha']\nbackend, _, _, _, run = setup_pair(base, F)\nbackend.sha = head\nbackend.comparisons[f'{base}...{head}'] = comparison\ncount = non_runtime_change_count(backend, base, head)\nresult = run(apply=True)\nassert count is None and result['state'] == 'dispatched'\nassert len(backend.dispatches) == 1\n\nsource = root / 'services/source_ingestion/controller_worker.py'\ntree = ast.parse(source.read_text())\nfn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_runtime_deployment')\nnamespace = dict(__file__=str(source), Path=Path, os=os, socket=socket,\n                 sha256=sha256, datetime=datetime, timezone=timezone,\n                 DEFAULT_DESIRED_STATE_PATH=source.with_name('default_desired_state.json'),\n                 utc_now=lambda: 'read-only-inventory-probe', Any=object)\nexec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), 'exec'), namespace)\ntest_paths = sorted(source.parent.rglob('test_*.py'))\ntest_under_tests = next(p for p in test_paths if 'tests' in p.parts)\ndirect_test = next(p for p in test_paths if p.parent == source.parent)\nread_bytes = Path.read_bytes\ndef changed_bytes(path):\n    data = read_bytes(path)\n    return data + b'\\n# in-memory inventory probe\\n' if path == test_under_tests else data\n\nwith patch.dict(os.environ, {'IMAGE_DIGEST': ''}):\n    before = namespace['_runtime_deployment']()['image_digest']\n    with patch.object(Path, 'read_bytes', changed_bytes):\n        after = namespace['_runtime_deployment']()['image_digest']\nassert before != after\npayload = {\n    'source': 'GitHub compare API response; no synthetic filename or status rows',\n    'base_sha': base, 'candidate_sha': head,\n    'compare': {key: comparison.get(key) for key in ('status', 'ahead_by', 'behind_by', 'total_commits')},\n    'files': [{key: row[key] for key in ('sha', 'filename', 'status', 'previous_filename') if key in row}\n              | {'current_is_non_build_input': is_non_build_input(row['filename'])}\n              for row in comparison['files']],\n    'non_runtime_change_count': count,\n    'reconcile_state': result['state'], 'mock_dispatch_count': len(backend.dispatches),\n    'hosted_dispatch_performed': False,\n    'runtime_identity_probe': {\n        'method': 'Extract and execute the exact _runtime_deployment AST function, read repository files, then intercept read_bytes for one real test path in memory. No service import, filesystem edit, VM, SSH, or runtime writer.',\n        'reader': 'services/source_ingestion/controller_worker.py:2124-2133',\n        'test_file_count_in_recursive_walk': len(test_paths),\n        'example_nested_test': str(test_under_tests.relative_to(root)),\n        'example_direct_test': str(direct_test.relative_to(root)),\n        'digest_before': before, 'digest_after_in_memory_test_change': after,\n        'digest_changed': before != after,\n    },\n}\nPath('/tmp/dev-deploy-inventory-probe-result.json').write_text(json.dumps(payload, indent=2) + '\\n')\nprint(json.dumps(payload, indent=2))\n"
+  },
+  "existing_tests_changed": [],
+  "existing_assertions_changed": [],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_runtime_writers": 0,
+    "new_runtime_files": 0,
+    "runtime_growth_bytes_per_day": 0,
+    "runtime_count_growth_per_day": 0,
+    "cap_and_cleanup": "Not applicable: no new runtime writer.",
+    "compare_calls": "Unchanged: one compare call per served-to-candidate classification.",
+    "cadence": "Unchanged hourly reconciler and existing workflow_run triggers."
+  },
+  "hosted_acceptance": {
+    "status": "not_run",
+    "reason": "Operator acceptance task owns hosted verification after a reviewed source change; this inventory does not claim a deployed or accepted rule."
+  },
+  "residual_findings": [
+    {
+      "finding": "Source controller runtime artifact digest includes service tests.",
+      "disposition": "In-scope blocker for WP1.4; no product identity-policy modification authorized. Pipeline coordinator must clarify class granularity or real-row expected result."
+    },
+    {
+      "finding": "Controller config lists evidence root without a found consumer.",
+      "disposition": "Unverified reader lead only, not a declared active scan or a separately diagnosed defect."
+    }
+  ],
+  "next_action": "Operator/pipeline owner resolves acceptance 2 versus 5, then existing task resumes. Claude2 remains assigned reviewer. Do not mark done or fabricate hosted evidence."
+}
