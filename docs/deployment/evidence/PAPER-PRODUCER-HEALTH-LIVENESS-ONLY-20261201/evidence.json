@@ -2,10 +2,10 @@
   "task_id": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
   "owner": "Codex2",
   "reviewer": "Claude",
-  "recorded_at": "2026-12-01T01:19:57.925516+00:00",
-  "delivery_state": "unmerged; source validated, independent review not requested pending required Root readback and artifact contract revision",
+  "recorded_at": "2026-12-01T03:30:05.647828+00:00",
+  "delivery_state": "unmerged; refreshed source validated and published for exact-head independent Claude review; hosted AC7 pending",
   "register_class": "RC1 / WP1.3 paper-signal-producer health row; precedent CONSULTATION-HEALTHCHECK-DEAD-LETTER-NOT-LIVENESS-20261118 (#7582)",
-  "base_commit": "126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b",
+  "base_commit": "380f04dd840a842af3564854180f937e02a57009",
   "scope": [
     "Container status ok after each completed iteration, including caught binding/dependency failures; startup_gap remains degraded and shared worker_health still enforces first tick, mtime TTL and paper-only markers.",
     "functional_status, functional_reasons keyed by active binding id plus one tick/startup key, functional_degraded_since for continuous failure (unchanged across reason changes, cleared on recovery).",
@@ -17,16 +17,16 @@
   ],
   "verification": [
     {
-      "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py scripts/test_dev_acceptance_stage.py",
+      "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "234 passed, 3 warnings, 15 subtests passed in 27.49s",
-      "output_sha256": "e84b060036f44b6427ccc96fe24ced90929d2652579e095cdd78bfc6cc9f4f7f"
+      "result": "244 passed, 3 warnings, 15 subtests passed in 25.39s",
+      "output_sha256": "b4e2088b67614c9e8268b065d729ad594e13a7ff44069a774f349f328cd947f2"
     },
     {
       "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py -k paper_signal_producer",
       "exit_code": 0,
-      "result": "3 passed, 292 deselected in 8.13s",
-      "output_sha256": "338074db963e1fa12faa10dce04fdad6cc5fb2678a304de998cc493d0f5114bc"
+      "result": "3 passed, 292 deselected in 7.57s",
+      "output_sha256": "15d9c946043cc8b1314f00e852b859ff8da81e45173c254de3b17f32220985da"
     },
     {
       "command": "git diff --check",
@@ -72,7 +72,8 @@
     "test_shared_settlement_exception_is_still_failure_and_startup_gap_degrades: active settlement fault becomes functional degraded; startup_gap still makes status degraded.",
     "Runner health/startup/inventory tests: active/tick faults now pass healthcheck with functional degraded; tick failures clear the three diagnostic collections; startup_gap still fails.",
     "scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle: preserve artifact_unavailable reason while asserting passing container health; empty discovery clears functional reasons. Discovery test doubles accept the new optional snapshot parameter.",
-    "scripts/test_dev_acceptance_stage.py: new executable probe listed with existing paper probes and configuration-missing exit 77 checked."
+    "scripts/test_dev_acceptance_stage.py: new executable probe listed with existing paper probes and configuration-missing exit 77 checked.",
+    "services/execution/lean_runtime/test_current_artifact_signal.py: missing approved artifact still produces zero queued/enqueued signals; producer healthcheck passes, functional_status is degraded and functional_reasons maps the actual binding to its unchanged artifact_unavailable detail."
   ],
   "runtime_budget": {
     "new_job_emitter_or_persistent_writer": false,
@@ -86,18 +87,17 @@
   },
   "hosted_acceptance": {
     "status": "pending; not deployed or accepted",
-    "required_ordering": "Do not hand off this source for review before the 2026-12-01 Root readback of #8131 is recorded in PAPER-PRODUCER-HEALTH-RETIRED-AND-WAITING-NOT-DEGRADED-20261130. No requirement that that Root pass. That record currently has only the 2026-11-30 quiet-window hold.",
+    "required_ordering": "Fulfilled: canonical predecessor Human/Ops readback recorded Root #35 run 46559577049 job 142343297343 success on BFF d1a21275ae3acb8ab38feac63a91d67623f09136, descendant of #8131 merge 78fcd4b38; at 03:19:30Z all 57 expected steady services verified including producer. Restart artifact 15448677871: producer image sha256:bdbe43d544639628a2abb7d7821c6014d135edbe1825d61f1de364d3f11795f6 running in samples 94s apart, zero restarts/OOM false; result SHA256 95034a724fb2ccce5d7545af8ba3764001607eb5bd2b200b94a9a0e76aa072d7. This is ordering readback of #8131, not acceptance of #8147 or an overall Root success claim.",
     "required_after_merge": "A later ordinary Root must serve this change; record Root/run and exact producer image revision/health plus probe verdict from its post-switch acceptance stage. Observe next nightly source-ingest refresh restart without initiating writes/replay: container stays healthy, functional_status degraded with market_input_unavailable, then returns ok; record timestamps and change/recovery log lines.",
-    "deployment_request": "None; retain existing scheduled release authority and quiet windows."
+    "deployment_request": "None; retain existing scheduled release authority and quiet windows.",
+    "probe_transport_evidence": "Pending a later Root serving this PR: quote the native verdict-artifact detail for probe:paper-producer-functional and establish DEV_DEPLOY_SSH_HOST / DEV_DEPLOY_SSH_KEY_FILE route executed (not a silent exit77 skip). Root35 predates this source and cannot satisfy AC7.",
+    "probe_timeout_budget": "Remote timeout10s docker exec runs inside subprocess timeout20s covering SSH plus remote read; the existing stage DEFAULT_TIMEOUT=300s at scripts/dev_acceptance_stage.py feature-probe execution contains that20s bound. A full10s read leaves under10s for successful SSH setup; SSH default ConnectTimeout12s/ConnectionAttempts3 is not an additive allowance and slow connection/read fails at the outer20s bound. No unbounded wait is granted and timeout is not a pass. Later hosted verdict must demonstrate successful transport within this budget."
   },
   "review": {
     "status": "pending independent Claude review",
     "manifest": "docs/deployment/evidence/PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201/evidence.json"
   },
-  "contract_additions_required": [
-    "scripts/test_deploy_nonprod_vm.py",
-    "docs/operations/storage-manifest.json"
-  ],
+  "contract_additions_required": [],
   "residual_findings": [
     {
       "finding": "General telemetry E-4 timestamp comparison still lexical; #8131 superseded-park normalization is deliberately unchanged.",
@@ -117,9 +117,10 @@
     },
     {
       "finding": "Two necessary files were missing from the dispatch artifact contract.",
-      "disposition": "Before handoff Human/Ops must use artifact-contract add for scripts/test_deploy_nonprod_vm.py and docs/operations/storage-manifest.json while blocked, then reopen. Codex2 must not impersonate Human/Ops or edit canonical JSON."
+      "disposition": "Resolved by Human/Ops artifact-contract additions and resume on 2026-12-01; no remaining contract hold."
     }
   ],
-  "tested_base_commit": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
-  "rebase_validation": "Rebased cleanly onto origin/dev 126a8a0d8. Intervening files: acceptance/test_paper_risk_journey_day.py, services/consultation/tests/test_meeting_outputs.py, their evidence and problem-register; no task-owned implementation/test/probe blobs changed. Final local results retained; no unnecessary rerun."
+  "tested_base_commit": "380f04dd840a842af3564854180f937e02a57009",
+  "rebase_validation": "Published history preserved with normal dev merge. Base 380f04dd8 contains merged #8146 fixture clock. Focused producer/current-artifact/settlement/stage and deployment health suites rerun on composed tree.",
+  "contract_resolution": "Human/Ops added scripts/test_deploy_nonprod_vm.py, docs/operations/storage-manifest.json and services/execution/lean_runtime/test_current_artifact_signal.py; canonical task readback 2026-12-01 confirms all eight scoped paths."
 }
