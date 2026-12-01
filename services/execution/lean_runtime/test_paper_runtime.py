@@ -4363,6 +4363,14 @@ class TestCommittedCloseLifecycleRecovery(unittest.TestCase):
         self.outbox_path = str(Path(self._dir.name) / "outbox.json")
         self.captured = []
         self.broker_calls = []
+        # One pinned clock for every fixture timestamp: the lifecycle chain
+        # retention window (35 days by default) is measured against the real
+        # clock, so a hard-coded fixture date ages out and the chain is pruned.
+        self.clock = datetime.now(timezone.utc).replace(microsecond=0)
+        self.event_time = self.clock.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.created_at = (self.clock + timedelta(seconds=5)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
 
     def _service(self, *, fail_build_for=()):
         import types
@@ -4421,13 +4429,13 @@ class TestCommittedCloseLifecycleRecovery(unittest.TestCase):
         [signal] = build_decision_signals({
             "decision_id": f"d{suffix}", "signal_id": f"s{suffix}",
             "strategy_id": "st",
-            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp": self.event_time,
             "tenant_id": "t", "environment": "paper", "symbol": "2330.TW",
             "action": action, "direction": direction, "quantity": 1,
             "quantity_type": "SHARES", "run_id": f"r{suffix}",
             "order_type": "MARKET",
             "metadata": {"market_data": {
-                "close": price, "event_time": "2026-10-27T01:00:00Z",
+                "close": price, "event_time": self.event_time,
                 "source_ref": "source-ingest://snapshots/x",
             }},
         }, binding_id=self.binding_id, runtime_id="rt-p")
@@ -4564,7 +4572,7 @@ class TestCommittedCloseLifecycleRecovery(unittest.TestCase):
             {"action": "noop"},
             metadata,
             event_id=str(uuid.uuid4()),
-            created_at="2026-10-27T01:00:05Z",
+            created_at=self.created_at,
         )
         self.assertIsNotNone(nxt)
         self.assertEqual(
@@ -4605,7 +4613,7 @@ class TestCommittedCloseLifecycleRecovery(unittest.TestCase):
                 {"action": "noop"},
                 metadata,
                 event_id=str(uuid.uuid4()),
-                created_at="2026-10-27T01:00:05Z",
+                created_at=self.created_at,
                 batch=batch,
             )
             service._admit_lifecycle_batch(batch, batch_id=str(uuid.uuid4()))
