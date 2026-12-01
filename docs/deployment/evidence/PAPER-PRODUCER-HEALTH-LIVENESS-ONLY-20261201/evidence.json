@@ -5,7 +5,7 @@
   "recorded_at": "2026-12-01T01:19:57.925516+00:00",
   "delivery_state": "unmerged; source validated, independent review not requested pending required Root readback and artifact contract revision",
   "register_class": "RC1 / WP1.3 paper-signal-producer health row; precedent CONSULTATION-HEALTHCHECK-DEAD-LETTER-NOT-LIVENESS-20261118 (#7582)",
-  "base_commit": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
+  "base_commit": "126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b",
   "scope": [
     "Container status ok after each completed iteration, including caught binding/dependency failures; startup_gap remains degraded and shared worker_health still enforces first tick, mtime TTL and paper-only markers.",
     "functional_status, functional_reasons keyed by active binding id plus one tick/startup key, functional_degraded_since for continuous failure (unchanged across reason changes, cleared on recovery).",
@@ -42,6 +42,16 @@
       "command": "git diff <task-base> -- services/worker_health.py services/execution/lean_runtime/intraday_settlement.py",
       "exit_code": 0,
       "result": "no changes"
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev",
+      "exit_code": 0,
+      "result": "production +256/-72 net184; tests +287/-21 net266; docs/evidence +133 before this final base note; evidence below400-line cap"
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
+      "exit_code": 0,
+      "result": "required owner/task/reviewer trailers valid"
     }
   ],
   "test_environment": {
@@ -109,5 +119,7 @@
       "finding": "Two necessary files were missing from the dispatch artifact contract.",
       "disposition": "Before handoff Human/Ops must use artifact-contract add for scripts/test_deploy_nonprod_vm.py and docs/operations/storage-manifest.json while blocked, then reopen. Codex2 must not impersonate Human/Ops or edit canonical JSON."
     }
-  ]
+  ],
+  "tested_base_commit": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
+  "rebase_validation": "Rebased cleanly onto origin/dev 126a8a0d8. Intervening files: acceptance/test_paper_risk_journey_day.py, services/consultation/tests/test_meeting_outputs.py, their evidence and problem-register; no task-owned implementation/test/probe blobs changed. Final local results retained; no unnecessary rerun."
 }
