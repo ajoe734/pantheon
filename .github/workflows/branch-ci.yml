@@ -323,6 +323,29 @@ jobs:
         run: |
           python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision
 
+      # CI-READER-GUARD-ON-SCANNED-CHANGES-20261201: the build-input reader guard
+      # scans every non-test source file COPY . puts in the image, so any diff can
+      # change its result. No path or boundary condition: it runs on every pull
+      # request and fails it. On a push it reports but does not fail the run,
+      # because the dev pair selector reads the dev push Branch CI run conclusion.
+      - name: Build-input reader inventory guard
+        continue-on-error: ${{ github.event_name == 'push' }}
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          status=0
+          python3 -m pytest -q \
+            scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory \
+            scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 \
+            scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request \
+            || status=$?
+          if [[ "$status" -ne 0 ]]; then
+            message="Build-input reader inventory guard failed on ${EVENT}; refresh docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json"
+            echo "::error title=Build-input reader inventory guard::${message}"
+            echo "### ${message}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
       # RC3 WP3.2: a persistent writer in code with no entry in docs/operations/storage-manifest.json
       # (or a manifest entry the code no longer has) fails the pull request.
       - name: Storage manifest check
@@ -603,6 +626,8 @@ jobs:
             scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_feeds_the_existing_compensation_step_only \
             scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_has_its_own_run_name \
             scripts/test_auto_deploy_dev_pair.py \
+            --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory \
+            --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 \
             scripts/test_cross_repo_release_controller.py \
             scripts/test_capture_dev_artifact_baseline.py \
             scripts/test_dev_release_artifact_driver.py \

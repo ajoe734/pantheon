@@ -78,3 +78,81 @@ def test_client_forwards_include_failed_and_summary(monkeypatch):
     assert out["summary"] == {"dead_letter_count": 1}
     MeetingsOwnerClient("t", "a").list_meetings(status="upcoming")
     assert "include_failed" not in calls[1]
+
+
+# Synthetic W48-shaped record: no hosted identities or user credentials.
+def anonymous_reference_meeting():
+    actor = 'persona-synthetic-chair'
+    review = f'Next MT-1 pool evolution review for {actor}.'
+    action = {
+        'action_id': 'rt-action-synthetic', 'ticket_id': 'rt-action-synthetic',
+        'assignee': actor, 'assignee_kind': 'persona', 'state': 'open', 'revision': 0,
+        'deliverable': 'research_note', 'acceptance_criterion': 'Compare pool v7 baseline and artifact-paper-synthetic.',
+        'next_review': review,
+        'source_refs': [f'pool:{actor}:v7', 'artifact-paper-synthetic', 'pool:persona-unrelated:v3',
+                        f'pool:{actor}-extended:v2'],
+        'evidence_refs': [
+            {'id': 'evidence-safe', 'href': '/management/evidence/evidence-safe', 'tenant_id': 'tenant-a'},
+            {'id': f'pool:{actor}:v7', 'href': f'/management/personas/{actor}'},
+            {'id': 'evidence-safe-2', 'href': f'/management/evidence/evidence-safe-2?actor={actor}',
+             'technical_details': {'summary': f'Checked by {actor}', 'digest': 'digest-synthetic'}},
+            {'href': f'/management/personas/{actor}'},
+            {'id': 'foreign', 'tenant_id': 'tenant-b'},
+            {'id': 'private', 'memory_layer': 'private'},
+        ],
+        'live_owner_status': {'status': 'ok', 'ticket': {
+            'ticket_id': 'rt-action-synthetic', 'state': 'open', 'revision': 0,
+            'assignee': actor, 'assignee_kind': 'persona', 'required_actor': actor,
+            'next_review': review, 'downstream': {'id': 'rt-action-synthetic',
+                'href': '/api/v1/research/tickets/rt-action-synthetic'},
+        }},
+    }
+    return {
+        'meeting_id': 'mtg-synthetic-w48', 'tenant_id': 'tenant-a', 'status': 'closed',
+        'participants': [
+            {'persona_id': actor, 'role': 'chair', 'style': 'analytical'},
+            {'persona_id': 'persona-synthetic-risk', 'role': 'risk_reviewer', 'style': 'cautious'},
+        ],
+        'rounds': [{'round': 1, 'positions': [{'persona_id': actor, 'label': 'A',
+            'summary': 'Check the baseline', 'stance': 'hold', 'citations': ['evidence-safe']}]}],
+        'participant_action_capabilities': [
+            {'persona_id': actor, 'can_receive_persona_action': True, 'allowed_deliverables': ['research_note']},
+            {'persona_id': 'persona-synthetic-risk', 'can_receive_persona_action': False,
+             'allowed_deliverables': [], 'restrictions': ['advisory_only']},
+        ],
+        'synthesis': {'actions': [action]},
+    }
+
+
+def test_anonymous_reference_projection_handles_nested_snapshot_without_root_actor():
+    raw = anonymous_reference_meeting()
+    action = raw['synthesis']['actions'][0]
+    # An archived/projection record may retain identity only in its owner snapshot.
+    action.pop('assignee')
+    raw['participants'] = []
+    result = shape_meeting_detail(raw, is_operator=False, caller_user_id='viewer', snapshot_at='t')
+    shaped = result['actions'][0]
+    assert shaped['next_review'] == 'Next MT-1 pool evolution review for #?.'
+    assert shaped['source_refs'] == ['artifact-paper-synthetic', 'pool:persona-unrelated:v3',
+                                     'pool:persona-synthetic-chair-extended:v2']
+    assert shaped['live_owner_status']['ticket']['next_review'] == shaped['next_review']
+
+
+def test_reference_projection_never_synthesizes_a_target_or_changes_relative_timing():
+    import copy
+
+    raw = anonymous_reference_meeting()
+    action = raw['synthesis']['actions'][0]
+    actor = action.pop('assignee')
+    action['owner'] = {'kind': 'persona', 'id': actor}
+    action['next_review'] = f'Next MT-1 pool evolution review for {actor} after the 2026-W48 review.'
+    action['source_refs'].extend([f'/management/personas/{actor.replace("p", "%70", 1)}',
+                                 'artifact-persona-paper-synthetic'])
+    raw['series_subject_ref'] = f'pool:{actor}'
+    original = copy.deepcopy(raw)
+    result = shape_meeting_detail(raw, is_operator=False, caller_user_id='reader', snapshot_at='t')
+    assert result['actions'][0]['next_review'] == 'Next MT-1 pool evolution review for #? after the 2026-W48 review.'
+    assert result['series_subject_ref'] is None
+    assert result['actions'][0]['source_refs'] == ['artifact-paper-synthetic', 'pool:persona-unrelated:v3',
+        'pool:persona-synthetic-chair-extended:v2', 'artifact-persona-paper-synthetic']
+    assert raw == original

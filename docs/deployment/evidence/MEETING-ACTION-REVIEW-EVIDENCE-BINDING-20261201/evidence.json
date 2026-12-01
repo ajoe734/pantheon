@@ -1,0 +1,109 @@
+{
+  "task_id": "MEETING-ACTION-REVIEW-EVIDENCE-BINDING-20261201",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "base": "origin/dev 58a048171529d3994576da48da035c71ae0839ad",
+  "incident": {
+    "tenant": "tenant-dev",
+    "meeting": "mtg-10c3352ec89c3bfd",
+    "chair": "persona-ee7112a829d38b9135ac",
+    "ticket": "rt-action-16f4b51de06f6629684a6ab4402dbc5a",
+    "submitted_revision": 3,
+    "evidence": {
+      "artifact_id": "note-action-035ada7c5703b7e094ccde58d46069f2",
+      "checksum": "80cde747e5b5beafaf37d76089ce3688e18130462385d7276e9686e07648e083"
+    },
+    "chair_refs": [
+      {
+        "artifact_id": "note-action-035ada7c5703b7e094ccde58d46069f2"
+      },
+      {
+        "item_id": "meeting_action:rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+      }
+    ],
+    "root_cause": "services/consultation/meetings.py _validate_adopted_actions compared model citation list to Research envelope by equality (refs != expected)",
+    "sources": [
+      "original-w49-chair-accept-not-recorded.json",
+      "hengyue-actual-chair-review-20261201.json"
+    ]
+  },
+  "changed_files": [
+    "services/consultation/meetings.py",
+    "services/consultation/meeting_outputs.py",
+    "services/consultation/provider.py",
+    "services/openclaw-gateway-adapter/consultation_provider.py",
+    "scripts/recover_meeting_action_review.py",
+    "services/consultation/tests/test_meeting_action_review_evidence_binding.py",
+    "services/consultation/tests/test_persona_meetings.py",
+    "services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
+    "docs/deployment/evidence/MEETING-ACTION-REVIEW-EVIDENCE-BINDING-20261201/README.md",
+    "services/consultation/main.py",
+    "services/consultation/workflow_executor.py",
+    "services/consultation/tests/test_meeting_action_review_recovery_http.py"
+  ],
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation",
+      "result": "414 passed, 6 skipped",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/tests services/persona/test_meeting_action_execution.py scripts/test_ci_test_inventory.py",
+      "result": "454 passed",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider <reviewer fixture test_dec1_chair_frozen_http.py> services/consultation/tests/test_meeting_action_review_recovery_http.py",
+      "result": "7 passed (reviewer's frozen-original HTTP fixture 2/2 + 5 in-repo HTTP cases)",
+      "exit": 0,
+      "note": "frozen_original_http: recovery merges only the three review fields on the owner's stored record"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "result": "test inventory ok",
+      "exit": 0
+    }
+  ],
+  "hosted_repair": {
+    "status": "pending_managed_deployment",
+    "executor": "coordinator",
+    "requires_deployed": [
+      "consultation-svc",
+      "openclaw-gateway-adapter"
+    ],
+    "commands": [
+      "docker compose exec -T consultation-svc python scripts/recover_meeting_action_review.py preview $ARGS",
+      "docker compose exec -T consultation-svc python scripts/recover_meeting_action_review.py apply $ARGS",
+      "docker compose exec -T consultation-svc python scripts/recover_meeting_action_review.py probe $ARGS"
+    ],
+    "args": "--tenant tenant-dev --meeting mtg-10c3352ec89c3bfd --ticket rt-action-16f4b51de06f6629684a6ab4402dbc5a --chair persona-ee7112a829d38b9135ac --expected-revision 3 --evidence-checksum 80cde747e5b5beafaf37d76089ce3688e18130462385d7276e9686e07648e083",
+    "postcondition_probe": "probe mode, read-only, exit 0 only when ok=true"
+  },
+  "bounds": {
+    "bound_review_bytes": 1654,
+    "recovery_record_bytes": 698,
+    "recoveries_cap_per_meeting": 8,
+    "unchanged": [
+      "8 actions/reviews per meeting",
+      "8 evidence refs",
+      "8192 snapshot cap",
+      "256 history / 262144 byte ticket caps",
+      "cleanup",
+      "periodic traffic"
+    ]
+  },
+  "residuals": [
+    "Worker host has no isolated Research Postgres DSN; the coordinator has independently verified the local cross-owner Research evidence, so this is no longer an open residual for the worker.",
+    "Hosted recovery requires deployment of this change, then coordinator-run preview/apply/probe.",
+    "A distinct later Persona decision citing the approved result is left to natural occurrence; probe keeps it pending."
+  ],
+  "single_provider_client": {
+    "key_derivation": "services/consultation/provider.py::provider_idempotency_key (obtain, read_completed, adapter replay lookup)",
+    "replay_read": "HttpContributionProvider.read_completed",
+    "removed": [
+      "scripts ProviderReplayReader/provider_replay_key",
+      "adapter replay_idempotency_key"
+    ],
+    "legacy_keys": "scoped and unscoped key bytes pinned by test_provider_key_derivation_is_byte_for_byte_stable"
+  }
+}

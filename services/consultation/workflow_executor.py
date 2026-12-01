@@ -1703,6 +1703,22 @@ class _HttpMeetingStoreProxy:
             {"meeting": dict(meeting)},
         )
 
+    def sync_action_review_recovery(self, update: Mapping[str, Any]) -> Any:
+        """Send only a recovered chair review; the owner merges it into its stored record."""
+        from .meetings import ReviewRecoveryRefused
+        self._cached_meeting = None  # the owner record changes; never write back a stale projection
+        try:
+            return _api_post(self.config, f"/api/consult/meetings/{self.meeting_id}/sync",
+                             {"action_review_recovery": dict(update)})
+        except urllib.error.HTTPError as exc:
+            if exc.code != 409:
+                raise
+            try:
+                reason = json.loads(exc.read().decode("utf-8")).get("reason")
+            except Exception:  # noqa: BLE001 - refusal body is advisory
+                reason = None
+            raise ReviewRecoveryRefused("owner_refused:" + str(reason or "conflict")) from exc
+
     def put_meeting_schedule(self, schedule_entry: Mapping[str, Any]) -> None:
         _api_post(
             self.config,

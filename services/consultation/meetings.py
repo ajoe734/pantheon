@@ -32,6 +32,7 @@ import importlib
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import urllib.error
@@ -41,6 +42,7 @@ import uuid
 
 from services.persona import consult_triggers
 
+from .workflow_state import recovery_exhausted
 from .models import (
     ActorRef,
     AuthorType,
@@ -782,6 +784,7 @@ def check_meeting_budgets(
     existing_meetings: Sequence[Mapping[str, Any]],
     tenant_id: str,
     iso_week: str,
+    execution_states: Optional[Mapping[str, Mapping[str, Any]]] = None,
     rounds_requested: Optional[int] = None,
     calls_requested: Optional[int] = None,
     has_new_evidence: bool = False,
@@ -827,7 +830,7 @@ def check_meeting_budgets(
             meeting_type=meeting_code,
         )
 
-    # Count deliberative meetings per persona in the same ISO week (excluding refused meetings)
+    # Refused and recovery-exhausted work never consume weekly attendance.
     weekly_counts: Dict[str, int] = {}
     for m in existing_meetings:
         if str(m.get("tenant_id") or "default") != tenant_id:
@@ -837,6 +840,13 @@ def check_meeting_budgets(
         m_week = str(m.get("iso_week") or iso_week_key(m.get("created_at")))
         if m_week != iso_week:
             continue
+        execution_state = (execution_states or {}).get(str(m.get("meeting_id") or ""))
+        if isinstance(execution_state, Mapping):
+            try:
+                if recovery_exhausted(execution_state):
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                pass  # Unreadable recovery state still consumes budget.
         for p in m.get("participants") or []:
             pid = str(p.get("persona_id") or "")
             if pid and pid not in {RISK_PERSONA_ID, RED_TEAM_PERSONA_ID}:
@@ -2228,11 +2238,16 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
             continue
         source_ids.add(action["source_action_id"])
         actions.append({**action, "source_refs": list(refs), "state": "dispatch_pending"})
-    seen_reviews = set()
     raw_reviews = raw.get("action_reviews") or []
     if not isinstance(raw_reviews, list) or len(raw_reviews) > 8:
         rejected.append({"reason": "action_reviews_must_be_bounded_list"})
         return actions, [], rejected
+    # A ticket reviewed more than once in one chair turn is ambiguous: reject
+    # every review for it (order-independent) so none is dispatched.
+    review_counts: Dict[str, int] = {}
+    for item in raw_reviews:
+        if isinstance(item, Mapping) and isinstance(item.get("action_id"), str):
+            review_counts[item["action_id"]] = review_counts.get(item["action_id"], 0) + 1
     for item in raw_reviews:
         if not isinstance(item, Mapping):
             continue
@@ -2241,22 +2256,300 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
             rejected.append({"reason": "invalid_review_action_id"})
             continue
         snapshot = prior.get(tid, {})
-        refs = item.get("evidence_refs")
         # The model must compare the actual prior criterion and cite the submitted evidence it saw.
-        expected = snapshot.get("evidence_refs") or []
         reason = item.get("reason")
-        if (tid in seen_reviews or snapshot.get("state") != "submitted" or snapshot.get("evidence_omitted")
-                or snapshot.get("evidence_available") is not True
-                or item.get("decision") not in {"accept", "return"}
-                or not isinstance(reason, str) or not reason.strip() or len(reason) > 2000
-                or item.get("acceptance_criterion") != snapshot.get("acceptance_criterion")
-                or not expected or refs != expected):
-            rejected.append({"action_id": tid, "reason": "invalid_review_criterion_or_evidence"})
+        detail = None
+        if review_counts[tid] > 1:
+            detail = "duplicate_review"
+        elif (snapshot.get("state") != "submitted" or type(snapshot.get("revision")) is not int
+              or ("submitted_revision" in item and item.get("submitted_revision") != snapshot.get("revision"))):
+            detail = "not_the_submitted_revision"
+        elif snapshot.get("evidence_omitted") or snapshot.get("evidence_available") is not True:
+            detail = "evidence_not_read"
+        elif item.get("decision") not in {"accept", "return"}:
+            detail = "missing_chair_disposition"
+        elif not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
+            detail = "missing_or_unbounded_reason"
+        elif item.get("acceptance_criterion") != snapshot.get("acceptance_criterion"):
+            detail = "criterion_changed"
+        bound = None
+        if detail is None:
+            bound, detail = bind_review_evidence(item.get("evidence_refs"), snapshot,
+                                                 meeting.get("prior_action_evidence") or [],
+                                                 str(meeting.get("tenant_id") or ""))
+        if detail is not None:
+            rejected.append({"action_id": tid, "reason": "invalid_review_criterion_or_evidence", "detail": detail})
             continue
-        seen_reviews.add(tid)
+        # Persist the owner's trusted envelopes (not the model's citation shape),
+        # bound to the exact submitted revision and verified digests it read.
         reviews.append({"action_id": tid, "decision": item["decision"], "reason": reason,
-                        "acceptance_criterion": item["acceptance_criterion"], "evidence_refs": refs})
+                        "acceptance_criterion": item["acceptance_criterion"], "evidence_refs": bound,
+                        "submitted_revision": snapshot["revision"]})
     return actions, reviews, rejected
+
+
+_REVIEW_ENVELOPE_KEYS = frozenset({"kind", "artifact_id", "tenant_id", "checksum"})
+
+
+def bind_review_evidence(refs: Any, snapshot: Mapping[str, Any], verified: Sequence[Any],
+                         tenant_id: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """Bind a chair's cited evidence to the frozen trusted owner snapshot.
+
+    Returns ``(trusted_envelopes, None)`` or ``(None, rejection_detail)``.
+    The chair must identify every submitted artifact exactly once. A citation
+    may be Research's full envelope or an ``artifact_id`` with any subset of
+    its trusted fields; each supplied field must equal the owner's value. The
+    contextual ``meeting_action:<same ticket>`` case item may corroborate but
+    never substitutes for evidence. The content must have been verified in
+    this meeting against the same digest.
+    """
+    tid = str(snapshot.get("action_id") or "")
+    expected = snapshot.get("evidence_refs")
+    if not isinstance(refs, list) or not refs or len(refs) > 8:
+        return None, "evidence_refs_missing_or_unbounded"
+    if not isinstance(expected, list) or not expected:
+        return None, "no_submitted_evidence"
+    by_id: Dict[str, Mapping[str, Any]] = {}
+    for env in expected:
+        aid = env.get("artifact_id") if isinstance(env, Mapping) else None
+        if (not isinstance(aid, str) or not aid or aid in by_id or set(env) != _REVIEW_ENVELOPE_KEYS
+                or not isinstance(env.get("checksum"), str) or not env["checksum"]):
+            return None, "ambiguous_or_malformed_submitted_evidence"
+        if env.get("tenant_id") != tenant_id:
+            return None, "alien_tenant_evidence"
+        by_id[aid] = env
+    covered: set[str] = set()
+    context_seen = False
+    for ref in refs:
+        if not isinstance(ref, Mapping):
+            return None, "evidence_ref_not_object"
+        if set(ref) == {"item_id"}:
+            if ref.get("item_id") != f"meeting_action:{tid}":
+                return None, "alien_context_ref"
+            if context_seen:
+                return None, "duplicate_evidence_ref"
+            context_seen = True
+            continue
+        if "artifact_id" not in ref or set(ref) - _REVIEW_ENVELOPE_KEYS:
+            return None, "unsupported_evidence_ref_shape"
+        env = by_id.get(ref.get("artifact_id")) if isinstance(ref.get("artifact_id"), str) else None
+        if env is None:
+            return None, "alien_evidence_ref"
+        if any(ref[k] != env[k] for k in ref):
+            return None, "evidence_ref_field_mismatch"
+        if env["artifact_id"] in covered:
+            return None, "duplicate_evidence_ref"
+        covered.add(env["artifact_id"])
+    if covered != set(by_id):
+        return None, "incomplete_evidence_set"
+    for aid, env in by_id.items():
+        reads = [r for r in verified if isinstance(r, Mapping) and r.get("action_id") == tid
+                 and r.get("artifact_id") == aid]
+        if (len(reads) != 1 or reads[0].get("status") != "ok"
+                or reads[0].get("checksum") != env["checksum"]):
+            return None, "evidence_not_verified"
+    return [dict(env) for env in expected], None
+
+
+class ReviewRecoveryRefused(ValueError):
+    """A filtered chair review cannot be recovered without inventing a decision."""
+
+
+MAX_REVIEW_RECOVERIES = 8
+_REVIEW_RECOVERY_LOCK = threading.RLock()
+
+
+def recover_filtered_chair_review(
+    *,
+    store: Any,
+    tenant_id: str,
+    meeting_id: str,
+    ticket_id: str,
+    chair_persona_id: str,
+    expected_revision: int,
+    expected_checksums: Sequence[str],
+    contribution: Any,
+    source: Mapping[str, Any],
+    apply: bool = False,
+    transport: Any = None,
+    store_path: Any = None,
+) -> Dict[str, Any]:
+    """Preview/apply one explicit chair review that an earlier validator filtered.
+
+    ``contribution`` must be the provider's immutable stored synthesis turn for
+    this tenant/meeting/chair. The frozen meeting snapshot, the normal
+    validator and the live Research ticket are all checked on every call, so
+    apply re-verifies everything preview saw. Apply records the decision via
+    ``review_meeting_actions`` (same idempotency key and CAS revision as a
+    normal close) and keeps the historical rejection as history.
+    """
+    def refuse(reason: str) -> None:
+        raise ReviewRecoveryRefused(reason)
+
+    meeting = store.get_meeting(meeting_id)
+    if not meeting or meeting.get("tenant_id") != tenant_id:
+        refuse("meeting_not_found_for_tenant")
+    meeting = copy.deepcopy(meeting)
+    # A detail projection adds live fields to the frozen snapshots; verify against the snapshot only.
+    for prior_action in meeting.get("prior_actions") or []:
+        if isinstance(prior_action, dict):
+            prior_action.pop("live_owner_status", None)
+    if (meeting.get("status") != "closed" or not meeting.get("action_decision_frozen")
+            or meeting.get("chair_persona_id") != chair_persona_id or not meeting.get("meeting_series")):
+        refuse("meeting_not_a_closed_frozen_decision_of_this_chair")
+    for field, expected in (("tenant_id", tenant_id), ("request_id", meeting_id),
+                            ("participant_type", "persona"), ("participant_ref", chair_persona_id)):
+        if getattr(contribution, field, None) != expected:
+            refuse(f"contribution_{field}_mismatch")
+    content = dict(getattr(contribution, "event_content", None) or {})
+    raw = dict(content["synthesis"]) if isinstance(content.get("synthesis"), Mapping) else content
+    synthesis = meeting.get("synthesis") or {}
+    if (synthesis.get("outcome") == "REVIEW" or synthesis.get("unreadable_reason")
+            or str(raw.get("outcome") or "") != str(synthesis.get("outcome") or "")
+            or raw.get("unreadable") or content.get("unreadable")):
+        refuse("contribution_does_not_match_frozen_synthesis")
+    raw_reviews = raw.get("action_reviews")
+    if not isinstance(raw_reviews, list):
+        refuse("no_explicit_chair_review")
+    items = [r for r in raw_reviews if isinstance(r, Mapping) and r.get("action_id") == ticket_id]
+    if len(items) != 1:
+        refuse("no_unique_explicit_chair_review_for_ticket")
+    # Only this ticket's own explicit review; other entries stay as decided.
+    _a, reviews, rejected = _validate_adopted_actions(
+        {"actions": [], "action_reviews": items}, meeting, set())
+    if len(reviews) != 1:
+        refuse("chair_review_fails_binding:" + str((rejected[:1] or [{}])[0].get("detail")))
+    review = reviews[0]
+    if review["submitted_revision"] != expected_revision:
+        refuse("submitted_revision_mismatch")
+    if sorted(e["checksum"] for e in review["evidence_refs"]) != sorted(expected_checksums):
+        refuse("evidence_digest_mismatch")
+    history = _filtered_review_history(meeting, ticket_id)
+    prior_recovery = next((r for r in meeting.get("action_review_recoveries") or []
+                           if isinstance(r, Mapping) and r.get("action_id") == ticket_id), None)
+    existing = [r for r in synthesis.get("action_reviews") or [] if r.get("action_id") == ticket_id]
+    if existing and (prior_recovery is None or existing != [review]):
+        refuse("conflicting_prior_disposition_in_meeting")
+    if not history and prior_recovery is None:
+        refuse("no_historical_filtered_review")
+    from .meeting_outputs import read_action_status, review_meeting_actions
+    live = read_action_status(tenant_id, ticket_id, transport=transport)
+    if live.get("status") != "ok":
+        refuse("research_ticket_unavailable:" + str(live.get("reason") or live.get("status")))
+    ticket = live["ticket"]
+    decision = ticket.get("review_decision") or {}
+    if ticket.get("state") == "submitted":
+        if ticket.get("revision") != expected_revision or ticket.get("evidence_refs") != review["evidence_refs"]:
+            refuse("research_ticket_changed")
+    elif not (ticket.get("state") == ("accepted" if review["decision"] == "accept" else "returned")
+              and decision.get("review_source") == meeting_id and decision.get("decision") == review["decision"]
+              and decision.get("submission_revision") == expected_revision):
+        refuse("conflicting_prior_disposition_or_later_edit")
+    plan = {"tenant_id": tenant_id, "meeting_id": meeting_id, "ticket_id": ticket_id,
+            "chair_persona_id": chair_persona_id, "decision": review["decision"],
+            "submitted_revision": expected_revision, "evidence_refs": review["evidence_refs"],
+            "historical_rejection": history[:1], "source": dict(source),
+            "ticket_state": ticket.get("state"), "already_recovered": prior_recovery is not None}
+    if not apply:
+        return {"mode": "preview", **plan}
+    # The read above may be a display projection (HTTP detail view); it is used
+    # only to verify. Persistence sends just the review fields to the
+    # Consultation owner, which re-validates and merges them into its
+    # authoritative frozen record (apply_action_review_recovery).
+    update: Dict[str, Any] = {"action_review": review, "recovery": prior_recovery or {
+        "action_id": ticket_id, "recovered_at": utc_now(), "source": dict(source),
+        "decision": review["decision"], "submitted_revision": expected_revision,
+        "evidence_checksums": sorted(expected_checksums), "historical_rejection": history[:1]}}
+    persist = getattr(store, "sync_action_review_recovery", None)
+    if persist is None:
+        def persist(body: Mapping[str, Any]) -> Dict[str, Any]:
+            return apply_action_review_recovery(store, tenant_id=tenant_id, meeting_id=meeting_id, update=body)
+    persist(update)  # the decision is durable in the meeting before the Research write
+    snapshot = next(p for p in meeting.get("prior_actions") or []
+                    if isinstance(p, Mapping) and p.get("action_id") == ticket_id)
+    # Only this ticket's review is dispatched (same key/CAS as a normal close).
+    dispatches = review_meeting_actions(
+        {"tenant_id": tenant_id, "meeting_id": meeting_id, "prior_actions": [snapshot],
+         "synthesis": {"action_reviews": [review]}}, store_path=store_path, transport=transport)
+    receipt = next((r for r in dispatches if r.get("action_id") == ticket_id), {})
+    persist({**update, "dispatch": receipt})
+    return {"mode": "apply", **plan, "dispatch": receipt}
+
+
+def _filtered_review_history(meeting: Mapping[str, Any], ticket_id: str) -> List[Mapping[str, Any]]:
+    return [r for r in (meeting.get("synthesis") or {}).get("rejected_actions") or []
+            if isinstance(r, Mapping) and r.get("action_id") == ticket_id
+            and r.get("reason") == "invalid_review_criterion_or_evidence"]
+
+
+_REVIEW_RECOVERY_KEYS = ("action_id", "decision", "reason", "acceptance_criterion", "evidence_refs",
+                         "submitted_revision")
+
+
+def apply_action_review_recovery(store: Any, *, tenant_id: str, meeting_id: str,
+                                 update: Mapping[str, Any]) -> Dict[str, Any]:
+    """Consultation-owner merge of one recovered chair review into the stored meeting.
+
+    Reads the authoritative stored record (never a detail projection),
+    re-validates the review against its frozen snapshot and filtered history,
+    and changes only ``synthesis.action_reviews``, ``action_review_recoveries``
+    and ``action_review_dispatches`` for that ticket. Idempotent under retry
+    and concurrent callers; anything conflicting is refused unchanged.
+    """
+    def refuse(reason: str) -> None:
+        raise ReviewRecoveryRefused(reason)
+
+    review, recovery, dispatch = update.get("action_review"), update.get("recovery"), update.get("dispatch")
+    if (not isinstance(review, Mapping) or set(review) != set(_REVIEW_RECOVERY_KEYS)
+            or not isinstance(recovery, Mapping) or (dispatch is not None and not isinstance(dispatch, Mapping))):
+        refuse("malformed_review_recovery")
+    tid = review.get("action_id")
+    with _REVIEW_RECOVERY_LOCK:
+        stored = store.get_meeting(meeting_id)
+        if not stored or stored.get("tenant_id") != tenant_id:
+            refuse("meeting_not_found_for_tenant")
+        meeting = copy.deepcopy(stored)
+        synthesis = meeting.get("synthesis") or {}
+        if (meeting.get("status") != "closed" or not meeting.get("action_decision_frozen")
+                or synthesis.get("outcome") == "REVIEW" or synthesis.get("unreadable_reason")):
+            refuse("meeting_not_a_closed_frozen_decision")
+        _a, reviews, _r = _validate_adopted_actions(
+            {"actions": [], "action_reviews": [dict(review)]}, meeting, set())
+        if reviews != [dict(review)]:
+            refuse("review_does_not_bind_to_frozen_snapshot")
+        if (recovery.get("action_id") != tid or recovery.get("decision") != review["decision"]
+                or recovery.get("submitted_revision") != review["submitted_revision"]
+                or (dispatch is not None and dispatch.get("action_id") != tid)):
+            refuse("recovery_record_mismatch")
+        recoveries = list(meeting.get("action_review_recoveries") or [])
+        prior_recovery = next((r for r in recoveries if isinstance(r, Mapping) and r.get("action_id") == tid), None)
+        existing = [r for r in synthesis.get("action_reviews") or [] if r.get("action_id") == tid]
+        if existing and (prior_recovery is None or existing != [dict(review)]):
+            refuse("conflicting_prior_disposition_in_meeting")
+        if prior_recovery is None:
+            if not _filtered_review_history(meeting, tid):
+                refuse("no_historical_filtered_review")
+            if len(recoveries) >= MAX_REVIEW_RECOVERIES:
+                refuse("recovery_history_capacity_reached")
+            recoveries.append(dict(recovery))
+            meeting["action_review_recoveries"] = recoveries
+        if not existing:
+            meeting["synthesis"] = {**synthesis,
+                                    "action_reviews": [*(synthesis.get("action_reviews") or []), dict(review)]}
+        if dispatch is not None:
+            dispatches = list(meeting.get("action_review_dispatches") or [])
+            index = next((i for i, r in enumerate(dispatches)
+                          if isinstance(r, Mapping) and r.get("action_id") == tid), None)
+            if index is None:
+                dispatches.append(dict(dispatch))
+            elif dispatches[index].get("status") != "recorded":  # never downgrade a recorded receipt
+                dispatches[index] = dict(dispatch)
+            meeting["action_review_dispatches"] = dispatches
+        if meeting != stored:
+            store.put_meeting(meeting)
+        return {"action_id": tid, "changed": meeting != stored,
+                "dispatch_status": next((r.get("status") for r in meeting.get("action_review_dispatches") or []
+                                         if isinstance(r, Mapping) and r.get("action_id") == tid), None)}
 
 
 def convene_persona_meeting(
@@ -2352,12 +2645,18 @@ def convene_persona_meeting(
 
         new_evidence = list(payload.get("new_evidence") or meta.get("new_evidence") or [])
         week_str = str(payload.get("iso_week") or meta.get("iso_week") or iso_week_key(now))
+        try:
+            execution_states = _execution_states_by_request(workflow_state, tenant_id)
+        except Exception:
+            # Missing/unreadable owner state must not release weekly capacity.
+            execution_states = {}
         budget_info = check_meeting_budgets(
             spec=spec,
             participants=participants,
             existing_meetings=store.list_meetings(),
             tenant_id=tenant_id,
             iso_week=week_str,
+            execution_states=execution_states,
             rounds_requested=payload.get("rounds_requested") or meta.get("rounds_requested"),
             calls_requested=payload.get("calls_requested") or meta.get("calls_requested"),
             has_new_evidence=bool(new_evidence),

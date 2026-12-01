@@ -551,7 +551,7 @@ def _ensure_survivorship_spiders_registered() -> None:
     runner_cls = getattr(runner_mod, "CollectorRunner", None)
     if runner_cls is None or getattr(runner_cls, "_survivorship_spiders_registered", False):
         return
-    orig_build = runner_cls.build_collector
+    orig_build = runner_cls._build_collector
 
     def _build_collector(self: Any, policy: SourceFetchPolicy) -> Any:
         sid = policy.source_id
@@ -566,7 +566,7 @@ def _ensure_survivorship_spiders_registered() -> None:
             return cls(policy, transport=self.transport, contact_user_agent=self.config.contact_user_agent)
         return orig_build(self, policy)
 
-    runner_cls.build_collector = _build_collector  # type: ignore[method-assign]
+    runner_cls._build_collector = _build_collector  # type: ignore[method-assign]
     runner_cls._survivorship_spiders_registered = True  # type: ignore[attr-defined]
 
 

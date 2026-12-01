@@ -180,6 +180,23 @@ def classify_persona_list_scope(
     return LIST_SCOPE_CURRENT
 
 
+def classify_runtime_list_scope(
+    binding: Mapping[str, Any],
+    *,
+    persona_directory_ok: bool,
+    personas_by_id: Mapping[str, Mapping[str, Any]],
+) -> str:
+    """Classify each binding independently, with test provenance taking priority."""
+    if not persona_directory_ok:
+        return LIST_SCOPE_UNKNOWN
+    persona = personas_by_id.get(str(binding.get("persona_id") or ""), {})
+    if is_persona_test_scoped(persona):
+        return LIST_SCOPE_TEST
+    if str(binding.get("status") or "").lower() == "retired" or binding.get("retired_at"):
+        return LIST_SCOPE_RETIRED
+    return LIST_SCOPE_CURRENT
+
+
 def classify_artifact_row_list_scope(
     row: Mapping[str, Any],
     *,

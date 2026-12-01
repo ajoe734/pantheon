@@ -239,6 +239,23 @@ _CASH_MARGIN_REJECT_REASONS = frozenset(
 _POSITION_REJECT_REASONS = frozenset(
     {"insufficient_position", "sell_without_holdings"}
 )
+_AT_TARGET_NO_TRADE_REASON = "already_at_target"
+_NO_TRADE_AT_SUBMISSION_STATUS = "no_trade_at_submission"
+_AT_TARGET_NO_TRADE_NUMERIC_EVIDENCE_KEYS = (
+    "target_notional",
+    "existing_same_direction_exposure",
+    "existing_same_direction_weight",
+)
+_AT_TARGET_NO_TRADE_MAX_CAPS = 8
+_AT_TARGET_NO_TRADE_MAX_CAP_CHARS = 64
+_AT_TARGET_NO_TRADE_MAX_DETAIL_BYTES = 512
+_CONTRADICTORY_NONFILL_ID_FIELDS = (
+    "broker_order_id",
+    "fill_id",
+    "broker_trade_id",
+    "ledger_entry_id",
+    "reconciliation_id",
+)
 
 
 class LifecycleProjectionError(RuntimeError):
@@ -323,6 +340,128 @@ def _first(*values: Any) -> Any:
         if cleaned is not None:
             return cleaned
     return None
+
+
+def _finite_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if not math.isfinite(value):
+            return None
+    except OverflowError:
+        return None
+    return 0.0 if isinstance(value, float) and value == 0.0 else value
+
+
+def _is_at_target_no_trade_with_sizing_evidence(
+    source: Mapping[str, Any], metadata: Mapping[str, Any]
+) -> bool:
+    if source.get("event_type") != "paper_order_simulated":
+        return False
+    broker_status = str(
+        _first(
+            source.get("broker_submission_status"),
+            metadata.get("broker_submission_status"),
+        )
+        or ""
+    ).strip()
+    if broker_status != _NO_TRADE_AT_SUBMISSION_STATUS:
+        return False
+    if str(metadata.get("reason_code") or "").strip() != _AT_TARGET_NO_TRADE_REASON:
+        return False
+    effective_reason = str(
+        _first(
+            source.get("noop_reason"),
+            metadata.get("noop_reason"),
+            source.get("filter_reason"),
+            metadata.get("filter_reason"),
+            source.get("reason_code"),
+            metadata.get("reason_code"),
+        )
+        or ""
+    ).strip()
+    if effective_reason != _AT_TARGET_NO_TRADE_REASON:
+        return False
+    if not isinstance(metadata.get("no_trade_sizing_evidence"), Mapping):
+        return False
+    if not is_noop_order(source, metadata):
+        return False
+    metrics_map = (
+        source.get("metrics") if isinstance(source.get("metrics"), Mapping) else {}
+    )
+    for id_field in _CONTRADICTORY_NONFILL_ID_FIELDS:
+        if (
+            _first(
+                source.get(id_field),
+                metadata.get(id_field),
+                metrics_map.get(id_field),
+            )
+            is not None
+        ):
+            return False
+    return True
+
+
+def _at_target_no_trade_reason_detail(
+    metadata: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    evidence = metadata.get("no_trade_sizing_evidence")
+    if not isinstance(evidence, Mapping):
+        return None
+    detail: dict[str, Any] = {}
+    for key in _AT_TARGET_NO_TRADE_NUMERIC_EVIDENCE_KEYS:
+        num = _finite_number(evidence.get(key))
+        if num is not None:
+            detail[key] = num
+    raw_caps = evidence.get("also_zero_caps")
+    if isinstance(raw_caps, (list, tuple)):
+        caps: list[str] = []
+        for item in raw_caps:
+            if not isinstance(item, str):
+                continue
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            caps.append(cleaned[:_AT_TARGET_NO_TRADE_MAX_CAP_CHARS])
+            if len(caps) >= _AT_TARGET_NO_TRADE_MAX_CAPS:
+                break
+        detail["also_zero_caps"] = caps
+    requested = _finite_number(metadata.get("requested_quantity"))
+    if requested is not None:
+        detail["requested_quantity"] = requested
+    if not detail:
+        return None
+
+    def _encoded_size(payload: Mapping[str, Any]) -> int:
+        return max(
+            len(_canonical_json(payload).encode("utf-8")),
+            len(json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")),
+            len(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")),
+        )
+
+    if _encoded_size(detail) > _AT_TARGET_NO_TRADE_MAX_DETAIL_BYTES:
+        caps_list = detail.get("also_zero_caps")
+        if isinstance(caps_list, list):
+            while (
+                caps_list
+                and _encoded_size(detail) > _AT_TARGET_NO_TRADE_MAX_DETAIL_BYTES
+            ):
+                caps_list.pop()
+            if (
+                not caps_list
+                and _encoded_size(detail) > _AT_TARGET_NO_TRADE_MAX_DETAIL_BYTES
+            ):
+                detail.pop("also_zero_caps", None)
+        for drop_key in (
+            "requested_quantity",
+            "existing_same_direction_weight",
+            "existing_same_direction_exposure",
+            "target_notional",
+        ):
+            if _encoded_size(detail) <= _AT_TARGET_NO_TRADE_MAX_DETAIL_BYTES:
+                break
+            detail.pop(drop_key, None)
+    return detail or None
 
 
 def _stage_status(value: Any) -> str:
@@ -1285,6 +1424,16 @@ class RelationalLifecycleProjector:
                 event["risk_status"] = "skipped"
                 event["submitted_to_broker"] = False
                 event["quantity"] = 0.0
+                if (
+                    stage == "order_submission"
+                    and event["reason_code"] == _AT_TARGET_NO_TRADE_REASON
+                    and _is_at_target_no_trade_with_sizing_evidence(source, metadata)
+                ):
+                    at_target_detail = _at_target_no_trade_reason_detail(metadata)
+                    if at_target_detail is not None:
+                        event["reason_detail"] = at_target_detail
+                    else:
+                        event.pop("reason_detail", None)
             elif (
                 source.get("event_type") == "trade_decision"
                 and not has_contradictory_fill_or_broker
@@ -1358,6 +1507,11 @@ class RelationalLifecycleProjector:
         if event_type == "risk_evaluation":
             return [("risk_evaluation", _stage_status(metadata.get("risk_status") or "succeeded"))]
         if event_type == "paper_order_simulated":
+            if (
+                _clean(metadata.get("order_status")) is None
+                and _is_at_target_no_trade_with_sizing_evidence(event, metadata)
+            ):
+                return [("order_submission", "skipped")]
             return [
                 ("order_submission", _stage_status(metadata.get("order_status") or "succeeded")),
             ]
