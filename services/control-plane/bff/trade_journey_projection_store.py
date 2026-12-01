@@ -28,11 +28,12 @@ DEFAULT_CONTROLLER_ID = "canonical-lifecycle-projector"
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
 _SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Public sort names refer to business event instants, as returned in each row.
 _SORTS = {
-    "updated_at_desc": ("updated_at", "DESC", "<"),
-    "updated_at_asc": ("updated_at", "ASC", ">"),
-    "created_at_desc": ("created_at", "DESC", "<"),
-    "created_at_asc": ("created_at", "ASC", ">"),
+    "updated_at_desc": ("last_occurred_at", "DESC", "<"),
+    "updated_at_asc": ("last_occurred_at", "ASC", ">"),
+    "created_at_desc": ("first_occurred_at", "DESC", "<"),
+    "created_at_asc": ("first_occurred_at", "ASC", ">"),
 }
 
 
@@ -248,7 +249,7 @@ class TradeJourneyProjectionStore:
                 params.append(str(filters[key]))
         for key in ("date_from", "date_to"):
             if filters.get(key):
-                clauses.append(f"updated_at {'>=' if key == 'date_from' else '<='} %s::timestamptz")
+                clauses.append(f"last_occurred_at {'>=' if key == 'date_from' else '<='} %s::timestamptz")
                 params.append(str(filters[key]))
         if filters.get("stage"):
             clauses.append("stage_coverage ? %s")
@@ -398,6 +399,13 @@ class TradeJourneyProjectionStore:
                         params.extend([tenant_id, environment, pat, tenant_id, environment, pat])
         return clauses, params
 
+    def _journey_page_query(self, clauses: Sequence[str], params: Sequence[Any], *, sort: str, page_size: int) -> tuple[str, list[Any]]:
+        """Build the actual bounded list read, also used by capacity EXPLAIN."""
+        field, direction, _ = _SORTS[sort]
+        where = " AND ".join(clauses)
+        sql = f"SELECT tenant_id, environment, journey_id, status, stage_coverage, is_terminal, first_occurred_at, last_occurred_at, current_identity_summary, evidence_summary, diagnostic_summary, loop_run_id, projection_revision, created_at, updated_at FROM {self.schema}.journeys WHERE {where} ORDER BY {field} {direction}, journey_id {direction} LIMIT %s"
+        return sql, [*params, int(page_size) + 1]
+
     def page_journeys(self, *, tenant_id: str, environment: str, filters: Optional[Mapping[str, Any]] = None, sort: str = "updated_at_desc", page_size: int = DEFAULT_PAGE_SIZE, page_token: Optional[str] = None) -> ProjectionPage:
         self._require_scope(tenant_id, environment)
         if sort not in _SORTS:
@@ -418,9 +426,8 @@ class TradeJourneyProjectionStore:
                 raise InvalidPageToken("invalid journey cursor")
             clauses.append(f"({field}, journey_id) {comparator} (%s::timestamptz, %s)")
             params.extend((values[0], values[1]))
-        where = " AND ".join(clauses)
-        sql = f"SELECT tenant_id, environment, journey_id, status, stage_coverage, is_terminal, first_occurred_at, last_occurred_at, current_identity_summary, evidence_summary, diagnostic_summary, loop_run_id, projection_revision, created_at, updated_at FROM {self.schema}.journeys WHERE {where} ORDER BY {field} {direction}, journey_id {direction} LIMIT %s"
-        rows = self._rows(sql, [*params, int(page_size) + 1])
+        sql, query_params = self._journey_page_query(clauses, params, sort=sort, page_size=page_size)
+        rows = self._rows(sql, query_params)
         count_row = self._one(f"SELECT COUNT(*) AS total FROM {self.schema}.journeys WHERE {' AND '.join(base_clauses)}", base_params)
         total = int((count_row or {}).get("total") or 0)
         page_rows, has_more = rows[: int(page_size)], len(rows) > int(page_size)
