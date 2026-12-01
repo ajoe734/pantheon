@@ -6711,6 +6711,10 @@ docker() {{
             "SOURCE_INGEST_BOUNDED_DATASET": dataset,
             "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": hosts,
             "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "300",
+            # These lifecycle scenarios exercise the active-symbol controller/readback
+            # path (including interrupts there). Whole-market collection has its own
+            # harness below; this fake Docker host does not execute its Python payload.
+            "BROKER_WHOLE_MARKET_DISABLED": "true",
             "PANTHEON_BOUNDED_REFRESH_RESTORE_LOG": str(self.dir / "restore.log"),
         }
         env.update(extra or {})
