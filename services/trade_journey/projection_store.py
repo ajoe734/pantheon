@@ -253,7 +253,7 @@ _SIMPLE_IDENT_RE = re.compile(r"[a-z_][a-z0-9_$]*")
 def _norm_sql(text: str) -> str:
     """Compare-only normalization that preserves literal/quoted-identifier semantics.
 
-    Outside quotes: drop casts, parens, whitespace and case. String literals are
+    Outside quotes: drop deparse-noise text casts, parens, whitespace and case. String literals are
     kept verbatim (case-sensitive); quoted identifiers are unquoted only when the
     quotes are redundant (simple lowercase name), otherwise kept verbatim.
     """
@@ -267,7 +267,14 @@ def _norm_sql(text: str) -> str:
             inner = part[1:-1]
             out.append(inner if _SIMPLE_IDENT_RE.fullmatch(inner) else part)
         else:
-            part = re.sub(r"::\s*[\w\s\[\]]+?(?=[\s,)=<>|\-]|$)", "", part)
+            # Only the text cast PostgreSQL's deparse adds to varchar/text
+            # columns and string literals is proven noise; every other cast
+            # (e.g. ::name) changes semantics and is preserved.
+            part = re.sub(
+                r"::\s*(?:text|character\s+varying|varchar)\b(?!\s*\[)", "", part,
+                flags=re.IGNORECASE,
+            )
+            part = re.sub(r"::\s*", "::", part)
             out.append(re.sub(r"[\s()]", "", part).lower())
     return "".join(out)
 

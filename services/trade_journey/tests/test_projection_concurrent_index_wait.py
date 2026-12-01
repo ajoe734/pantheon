@@ -399,3 +399,24 @@ def test_literal_case_difference_fails_closed_unchanged(
         store.bootstrap_schema()
     assert raised.value.phase == "preflight" and raised.value.index == name
     assert _schema_state(postgres_dsn, schema) == before
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["valid", "invalid"])
+def test_semantically_different_cast_fails_closed_unchanged(
+    postgres_dsn: str, prepared_schema: str, valid: bool,
+) -> None:
+    import psycopg
+
+    schema = prepared_schema
+    keys = "(tenant_id::name), environment, last_occurred_at DESC, journey_id DESC"
+    if valid:
+        with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+            conn.execute(f"CREATE INDEX {FIRST} ON {schema}.journeys ({keys})")
+    else:
+        _cancelled_create(postgres_dsn, schema, FIRST, keys)
+    before = _schema_state(postgres_dsn, schema)
+    store = ProjectionStore(postgres_dsn, schema=schema, bootstrap=False)
+    with pytest.raises(ProjectionConcurrentIndexError) as raised:
+        store.bootstrap_schema()
+    assert raised.value.phase == "preflight"
+    assert _schema_state(postgres_dsn, schema) == before
