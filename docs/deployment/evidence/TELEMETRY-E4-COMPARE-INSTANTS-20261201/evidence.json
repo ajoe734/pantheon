@@ -7,6 +7,16 @@
   "scope": "Only E-4 in TelemetryIngestService._validate_evidence_contract changes in production code.",
   "source_baseline": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
   "implementation_anchor": "8a954cabaf8777221399fa104ab2075bcbf3c192",
+  "ci_return_investigation": {
+    "returned_head": "90238b4d1e21c1acde8d38924d44ecbd825112c4",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8143",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46548449743/job/142307042364",
+    "failed_test": "acceptance/test_paper_risk_journey_day.py::test_main_exit_code_follows_the_verdict_for_pending[probe-77]",
+    "ci_result": "Shard 8/12: 68 test files passed, 1 failed. The failed file reports 1 failed, 14 passed; expected exit 77, actual 1.",
+    "cause": "The test patches day.datetime only. The separate rj.probe module still uses the real clock, which is passed to the policy-binding check. Its fixture approval expires at 2026-12-01T00:00:00Z; after that instant the unresolved mapping correctly makes the probe fail instead of returning pending. This test-clock defect predates the E-4 changes.",
+    "scope_proof": "git diff --exit-code 34a397c92dba06c3c7ec0a64e9e8d0640c594621 -- acceptance returned 0. The failing test also fails using the baseline acceptance tree exported with git archive. No acceptance source or existing assertion was edited.",
+    "disposition": "Record a canonical blocker for Claude, owner of RC2 PAPER-RISK-JOURNEY-DAILY-RUNS-20261125, to repair the test clock through that owning chain. Do not broaden this E-4 artifact contract or bypass CI. After that repair lands, refresh this branch and resubmit the exact head to Claude2; the old approval does not cover this evidence update."
+  },
   "behaviour": {
     "parsing": "Reuses _coerce_postgres_created_at for event.created_at, binding.effective_at, and a present binding.retired_at: datetime inputs are accepted directly, ISO 8601 Z/numeric offsets normalize to UTC, and naive timestamps are interpreted as UTC. Raw event and binding values remain unchanged.",
     "window": "Both endpoints remain inclusive; only retired_at=None leaves the upper bound open. Missing created_at/effective_at and empty, whitespace or unreadable stamps are refused.",
@@ -60,6 +70,33 @@
       "result": "No whitespace errors; every production byte outside E-4 unchanged. Event schema, E-1 through E-3, duplicate/retry and dead-letter paths, and producer normalization from #8131 unchanged."
     }
   ],
+  "ci_return_verification": [
+    {
+      "command": "timeout 120s python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter reprovisioned from the supervisor dependency interpreter."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_risk_journey_day.py services/telemetry/test_ingest_evidence_temporal_window.py",
+      "exit_code": 1,
+      "result": "1 failed, 50 passed in 2.24s. The same probe-77 test fails; all 36 E-4 tests pass."
+    },
+    {
+      "command": "baseline_dir=$(mktemp -d /tmp/telemetry-e4-baseline.XXXXXX); git archive --output=/tmp/telemetry-e4-baseline.tar 34a397c92dba06c3c7ec0a64e9e8d0640c594621 acceptance && tar -xf /tmp/telemetry-e4-baseline.tar -C \"$baseline_dir\" && timeout 60s .venv-pantheon/bin/python3 -m pytest -q \"$baseline_dir/acceptance/test_paper_risk_journey_day.py::test_main_exit_code_follows_the_verdict_for_pending[probe-77]\"",
+      "exit_code": 1,
+      "result": "1 failed in 0.87s with the identical expected-77/actual-1 assertion on the unmodified baseline acceptance tree."
+    },
+    {
+      "command": "timeout 60s .venv-pantheon/bin/python3 -c 'import sys; from pathlib import Path; from datetime import datetime; from unittest.mock import patch; import pytest; sys.path.insert(0, str(Path(\"acceptance\").resolve())); import test_paper_risk_journey as rj; Clock = type(\"Clock\", (datetime,), {\"now\": classmethod(lambda cls, tz=None: rj.NOW)}); fixed = patch.object(rj.probe, \"datetime\", Clock); fixed.start(); sys.exit(pytest.main([\"-q\", \"acceptance/test_paper_risk_journey_day.py::test_main_exit_code_follows_the_verdict_for_pending[probe-77]\"]))'",
+      "exit_code": 0,
+      "result": "1 passed in 0.12s. Diagnostic in-memory clock patch only; no repository edits. Confirms that pinning the actual probe clock fixes the failure without changing an assertion or product expiry enforcement."
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_evidence_temporal_window.py services/telemetry/test_ingest_shock_absorption.py services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_replay_authorization_boundary.py services/telemetry/test_lineage_write_path.py services/telemetry/test_ingest_schema_fail_closed.py services/telemetry/test_tel001_rebaseline_schema.py",
+      "exit_code": 0,
+      "result": "145 passed, 5 existing dependency deprecation warnings in 28.29s."
+    }
+  ],
   "test_coverage": [
     "Both hosted stamp pairs",
     "Offset event 30 minutes after retired_at refused",
@@ -84,6 +121,13 @@
     "delivery_claim": "This is functional source evidence only. After merge the chain remains merged until hosted read evidence exists; this worker makes no deployed or accepted claim."
   },
   "residual_findings": [
+    {
+      "finding": "PR #8143 is blocked by the pre-existing paper-risk daily test clock defect described in ci_return_investigation; the fixture expires at 2026-12-01T00:00:00Z while the release probe uses the real clock.",
+      "owning_class": "RC2: daily paper risk journey check, problem-register.md paper-risk-journey daily row",
+      "owning_task": "PAPER-RISK-JOURNEY-DAILY-RUNS-20261125",
+      "owner": "Claude",
+      "disposition": "Canonical blocker to the owning chain; coordinator must attach this incident to the existing RC2 work package and arrange its focused test-clock repair. Baseline failure and an in-memory fixed-clock pass are recorded above. No new task or cross-domain source edit made by this worker."
+    },
     {
       "finding": "The existing telemetry_event.schema.json created_at description says the retirement bound is exclusive (<), while the existing implementation and this task acceptance require inclusive endpoints.",
       "disposition": "Left unchanged under the explicit event-schema scope exclusion. Coordinator should attach this documentation discrepancy to the existing RC2 E-4 class; runtime inclusive behaviour is preserved and tested."
