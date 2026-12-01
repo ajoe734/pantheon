@@ -60,9 +60,10 @@ def run(root, fetcher, symbols, clock=None, **kwargs):
 
 
 @pytest.fixture(autouse=True)
-def small_market(monkeypatch):
+def small_market(monkeypatch, tmp_path):
     monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 2)
     monkeypatch.delenv("FINMIND_BROKER_STORAGE_OBJECTS_ENABLED", raising=False)
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "_finmind_budget_root"))
 
 
 def test_current_plan_never_calls_refused_storage_objects(tmp_path):

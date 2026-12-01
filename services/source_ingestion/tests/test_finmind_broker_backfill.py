@@ -17,8 +17,9 @@ from services.source_ingestion.finmind_broker_backfill import run_backfill, week
 
 
 @pytest.fixture(autouse=True)
-def _outside_taiwan_market_hours(monkeypatch) -> None:
+def _outside_taiwan_market_hours(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("PANTHEON_REFRESH_NOW", "2026-11-27T10:30:00Z")
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "_finmind_budget_root"))
 
 ROWS = [
     {"date": "2026-06-08", "stock_id": "2330", "securities_trader_id": "9200",
