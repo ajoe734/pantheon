@@ -11,12 +11,12 @@
     "stage_0_ci_yml": "Removed dev from on.pull_request.branches; retained schedule (17 3 * * * on dev), workflow_dispatch (promote PRs and hosted probes), and non-dev pull_request branches (backend-dev-publish-20260429, master, main).",
     "branch_ci_yml": [
       "Restricted non-required jobs packaging (Python packaging provision) and research-suite (Research suite) with if: github.event_name != 'pull_request' || github.base_ref != 'dev' so both skip dev PRs while still running unconditionally on every dev push (cancel-in-progress: false), master PRs, hotfix/publish/master pushes, and workflow_dispatch.",
-      "Consolidated test-sweep from 12 shards (--jobs 3, 1 pytest process per file) to 2 shards (--of 2 --jobs 4 --batch-size 10 --timeout 300) running the exact same 853 subtraction-selected test files.",
-      "Parallelized independent service-directory pytest commands across the 4-vCPU runner (with -p no:cacheprovider and isolated per-service processes) inside service-suites-heavy, service-suites-runtime, and service-suites-misc with unchanged check names and test selection.",
+      "Consolidated test-sweep from 12 shards (--jobs 3, 1 pytest process per file) to 2 shards (--of 2 --jobs 4 --batch-size 10 --timeout 300) running the exact same subtraction-selected test files.",
+      "Parallelized independent service-directory pytest processes with per-suite isolated TMPDIR, data-dir env vars, and dedicated Postgres databases across service-suites-{postgres,heavy,runtime,misc} and smoke standalone service suites / tooling smoke gate with unchanged check names and test selection. Specifically fixed the PR #8198 CI-red collision in service-suites-heavy where services/incidents and services/postmortems shared default /tmp/pantheon/incidents/incidents.json by running incidents -> postmortems -> promotion sequentially in slot 3 and isolating INCIDENTS_DATA_DIR/POSTMORTEMS_DATA_DIR per suite (and likewise isolating persona vs evolution data dirs in service-suites-misc and dedicated DBs in service-suites-postgres).",
       "Unchanged: required dev checks (Commit trailers, Runtime mirror guard, Smoke acceptance, Service suites), dev push trigger, concurrency cancel policy, nonprod-deploy.yml, nightly-publish-cut.yml, all deploy scripts, and GitHub-hosted ubuntu-24.04 runners."
     ],
-    "ci_test_inventory_py": "Added deterministic same-directory batching (plan_batches, run_batch, --batch-size default 10), explicit solo isolation for 5 stateful/timing-sensitive BFF files (ISOLATED_STATE_FILES) and 11 slow files (HEAVY_SOLO_FILES), junitxml per-file accounting, and automatic per-file run_one fallback on any batch failure, collection error, or timeout.",
-    "guard_tests_and_docs": "Added AC5 workflow-trigger and batching-parity tests in scripts/test_ci_stage0.py and scripts/test_branch_ci_gate_selection.py; documented PR vs dev-push vs nightly triggers and guard pointers in docs/conventions/GIT_WORKFLOW.md § 7.3 and § 8."
+    "ci_test_inventory_py": "Added deterministic same-directory batching (plan_batches, run_batch, --batch-size default 10), explicit solo isolation for 6 stateful/timing-sensitive BFF files (ISOLATED_STATE_FILES, including test_cockpit_idle_and_routes_cpu.py identified from hosted shard 0 run 46662610013) and 13 slow files (HEAVY_SOLO_FILES), junitxml per-file accounting, and automatic per-file run_one fallback on any batch failure, collection error, or timeout.",
+    "guard_tests_and_docs": "Added AC5 workflow-trigger, batching-parity, and shared-store/DB isolation guard tests in scripts/test_ci_stage0.py and scripts/test_branch_ci_gate_selection.py; documented PR vs dev-push vs nightly triggers and guard pointers in docs/conventions/GIT_WORKFLOW.md § 7.3 and § 8."
   },
   "ac2_pr_runner_minute_budget": {
     "baseline_window_utc": "2026-11-24T12:00:00Z..2026-12-01T12:00:00Z",
@@ -25,17 +25,17 @@
     "baseline_min_per_push": 82.78,
     "halving_target_min_7d": 42881.33,
     "halving_target_min_per_push": 41.39,
-    "projected_started_on_runner_min_7d": 37234.05,
-    "projected_min_per_push": 35.94,
-    "projected_reduction_min_7d": 48528.60,
-    "projected_reduction_pct": 56.58,
-    "projected_without_service_suites_parallel_min_7d": 41446.27,
-    "projected_without_service_suites_parallel_min_per_push": 40.01,
-    "projected_without_service_suites_parallel_reduction_pct": 51.67,
+    "projected_started_on_runner_min_7d": 37409.80,
+    "projected_min_per_push": 36.11,
+    "projected_reduction_min_7d": 48352.85,
+    "projected_reduction_pct": 56.38,
+    "measured_only_without_smoke_and_postgres_parallel_min_7d": 40928.56,
+    "measured_only_without_smoke_and_postgres_parallel_min_per_push": 39.51,
+    "measured_only_without_smoke_and_postgres_parallel_reduction_pct": 52.28,
     "baseline_started_pr_jobs_7d": 36954,
     "projected_started_pr_jobs_7d": 8147,
     "started_pr_jobs_reduction_pct": 77.95,
-    "methodology": "Per-job baseline from ci-job-inventory.json (7-day Actions API started-on-runner minutes excluding runner_id=0 queued-until-cancelled jobs). Test sweep ratio (15.36m/33.15m = 0.4633) combines GitHub Actions run 46622255434 setup savings (12->2 shards: 7.22m->1.20m), measured 27.3% CPU reduction from directory batching (shard 0/12: 476.8s->346.8s), and 4-vCPU concurrency (--jobs 3->4: 2.78x->3.7x). Service suites heavy/runtime/misc ratios use run 46622255434 step timings across 4 vCPUs (140/212, 155/226, 270/550).",
+    "methodology": "Per-job baseline from ci-job-inventory.json (7-day Actions API started-on-runner minutes excluding runner_id=0 queued-until-cancelled jobs). Heavy (133s/212s), runtime (167s/226s), misc (296s/550s), and test-sweep (21.36m/33.15m: shard 0 14.28m + shard 1 7.08m) use actual measured hosted GitHub Actions run 46662610013 vs baseline run 46622255434 (conservative because shard 0's single 10-file fallback batch is now proactively isolated). Service suites (postgres) (240s/393s) and Smoke acceptance (1580s/1758s) use run 46622255434 step timings with isolated-DB and 3-slot standalone-suite parallelization; even without crediting those two jobs, hosted-measured savings alone reach 52.28%.",
     "per_job_7d_pr_minutes": [
       {"workflow": "stage-0-ci.yml", "job_id": "discover", "baseline_min": 519.57, "projected_min": 0.0, "delta_min": -519.57, "baseline_per_push": 0.502, "projected_per_push": 0.0},
       {"workflow": "stage-0-ci.yml", "job_id": "baseline", "baseline_min": 6410.92, "projected_min": 0.0, "delta_min": -6410.92, "baseline_per_push": 6.188, "projected_per_push": 0.0},
@@ -44,13 +44,13 @@
       {"workflow": "branch-ci.yml", "job_id": "trailers", "baseline_min": 358.33, "projected_min": 358.33, "delta_min": 0.0, "baseline_per_push": 0.346, "projected_per_push": 0.346},
       {"workflow": "branch-ci.yml", "job_id": "generated-files", "baseline_min": 333.50, "projected_min": 333.50, "delta_min": 0.0, "baseline_per_push": 0.322, "projected_per_push": 0.322},
       {"workflow": "branch-ci.yml", "job_id": "packaging", "baseline_min": 477.95, "projected_min": 0.0, "delta_min": -477.95, "baseline_per_push": 0.461, "projected_per_push": 0.0},
-      {"workflow": "branch-ci.yml", "job_id": "smoke", "baseline_min": 16755.37, "projected_min": 16755.37, "delta_min": 0.0, "baseline_per_push": 16.173, "projected_per_push": 16.173},
-      {"workflow": "branch-ci.yml", "job_id": "service-suites-postgres", "baseline_min": 4680.68, "projected_min": 4680.68, "delta_min": 0.0, "baseline_per_push": 4.518, "projected_per_push": 4.518},
-      {"workflow": "branch-ci.yml", "job_id": "service-suites-heavy", "baseline_min": 2699.12, "projected_min": 1782.44, "delta_min": -916.68, "baseline_per_push": 2.605, "projected_per_push": 1.721},
-      {"workflow": "branch-ci.yml", "job_id": "service-suites-runtime", "baseline_min": 2745.00, "projected_min": 1882.63, "delta_min": -862.37, "baseline_per_push": 2.650, "projected_per_push": 1.817},
-      {"workflow": "branch-ci.yml", "job_id": "service-suites-misc", "baseline_min": 4779.45, "projected_min": 2346.28, "delta_min": -2433.17, "baseline_per_push": 4.613, "projected_per_push": 2.265},
+      {"workflow": "branch-ci.yml", "job_id": "smoke", "baseline_min": 16755.37, "projected_min": 15058.86, "delta_min": -1696.51, "baseline_per_push": 16.173, "projected_per_push": 14.536},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-postgres", "baseline_min": 4680.68, "projected_min": 2858.43, "delta_min": -1822.25, "baseline_per_push": 4.518, "projected_per_push": 2.759},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-heavy", "baseline_min": 2699.12, "projected_min": 1693.32, "delta_min": -1005.80, "baseline_per_push": 2.605, "projected_per_push": 1.634},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-runtime", "baseline_min": 2745.00, "projected_min": 2028.38, "delta_min": -716.62, "baseline_per_push": 2.650, "projected_per_push": 1.958},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-misc", "baseline_min": 4779.45, "projected_min": 2572.21, "delta_min": -2207.24, "baseline_per_push": 4.613, "projected_per_push": 2.483},
       {"workflow": "branch-ci.yml", "job_id": "test-inventory-guard", "baseline_min": 300.73, "projected_min": 300.73, "delta_min": 0.0, "baseline_per_push": 0.290, "projected_per_push": 0.290},
-      {"workflow": "branch-ci.yml", "job_id": "test-sweep", "baseline_min": 18851.02, "projected_min": 8734.59, "delta_min": -10116.43, "baseline_per_push": 18.196, "projected_per_push": 8.431},
+      {"workflow": "branch-ci.yml", "job_id": "test-sweep", "baseline_min": 18851.02, "projected_min": 12146.54, "delta_min": -6704.48, "baseline_per_push": 18.196, "projected_per_push": 11.724},
       {"workflow": "branch-ci.yml", "job_id": "service-suites", "baseline_min": 59.50, "projected_min": 59.50, "delta_min": 0.0, "baseline_per_push": 0.057, "projected_per_push": 0.057},
       {"workflow": "branch-ci.yml", "job_id": "research-suite", "baseline_min": 8340.33, "projected_min": 0.0, "delta_min": -8340.33, "baseline_per_push": 8.051, "projected_per_push": 0.0}
     ]
@@ -79,11 +79,24 @@
       "isolated_state_files_identified_and_verified_solo": [
         {"file": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py", "solo_result": "19 passed in 13.32s"},
         {"file": "services/control-plane/bff/tests/test_bff_management_cockpit.py", "solo_result": "33 passed in 18.34s"},
+        {"file": "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py", "solo_result": "cold-fanout cache test identified from hosted run 46662610013 shard 0 fallback and moved to ISOLATED_STATE_FILES + HEAVY_SOLO_FILES"},
         {"file": "services/control-plane/bff/tests/test_management_nl_assistant_provider.py", "solo_result": "82 passed in 19.36s"},
         {"file": "services/control-plane/bff/tests/test_persona_main_residue.py", "solo_result": "10 passed in 27.69s"},
         {"file": "services/control-plane/bff/tests/test_list_scope_classification.py", "solo_result": "5 passed in 1.21s"}
       ],
       "bff_agora_sqlite_collision_8154_note": "Separate pre-existing fixture-isolation instance, not modified here."
+    },
+    "hosted_pr_run_46662610013_measurements_and_ci_red_repair": {
+      "run_id": 46662610013,
+      "measured_jobs_vs_46622255434": {
+        "service_suites_heavy_s": {"before": 212, "after": 133, "ci_red_root_cause": "services/incidents and services/postmortems both defaulted to /tmp/pantheon/incidents/incidents.json; fixed by running incidents -> postmortems -> promotion sequentially in slot 3 with distinct INCIDENTS_DATA_DIR/POSTMORTEMS_DATA_DIR/TMPDIR"},
+        "service_suites_runtime_s": {"before": 226, "after": 167, "conclusion": "success"},
+        "service_suites_misc_s": {"before": 550, "after": 296, "conclusion": "success"},
+        "test_sweep_min": {"before_12_shards": 33.15, "after_shard0": 14.28, "after_shard1": 7.08, "after_total": 21.36, "shard0_fallbacks": 1, "shard1_fallbacks": 0, "conclusion": "success"}
+      },
+      "local_repair_verification": {
+        "heavy_isolated_slot_run": "incidents 137 passed (36.8s), postmortems 67 passed (15.3s), promotion 9 passed (1.8s), control_plane 36 passed (22.1s)"
+      }
     },
     "service_suites_misc_parallel_local_check": {
       "exit_code": 0,

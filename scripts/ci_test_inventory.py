@@ -361,6 +361,7 @@ DEFAULT_BATCH_SIZE = 10
 ISOLATED_STATE_FILES: frozenset[str] = frozenset({
     "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
     "services/control-plane/bff/tests/test_bff_management_cockpit.py",
+    "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
     "services/control-plane/bff/tests/test_list_scope_classification.py",
     "services/control-plane/bff/tests/test_management_nl_assistant_provider.py",
     "services/control-plane/bff/tests/test_persona_main_residue.py",
@@ -379,6 +380,8 @@ HEAVY_SOLO_FILES: frozenset[str] = frozenset({
     "services/control-plane/bff/test_downstream_health_monitor.py",
     "services/control-plane/bff/tests/test_persona_lifecycle_forward.py",
     "services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+    "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+    "services/control-plane/bff/tests/test_bff_main_composition.py",
     "services/control-plane/bff/tests/test_ports_namespace_consolidation.py",
 })
 

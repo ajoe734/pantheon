@@ -473,6 +473,42 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
             _assert_dev_pr_and_moved_job_contract(self.branch_ci, mutated_stage0)
 
+    def test_parallel_service_suites_isolate_shared_stores_and_databases(self) -> None:
+        # Heavy leg: incidents and postmortems share /tmp/pantheon/incidents by default,
+        # so they must have distinct data dirs and must not launch concurrently.
+        heavy_steps = self.branch_ci["jobs"]["service-suites-heavy"]["steps"]
+        heavy_run = next(
+            s["run"] for s in heavy_steps
+            if "pytest" in s.get("run", "") and "services/incidents" in s.get("run", "")
+        )
+        self.assertIn("INCIDENTS_DATA_DIR=\"$RUNNER_TEMP/heavy-data/incidents/data\"", heavy_run)
+        self.assertIn("POSTMORTEMS_DATA_DIR=\"$RUNNER_TEMP/heavy-data/postmortems/data\"", heavy_run)
+        for line in heavy_run.splitlines():
+            if "services/incidents" in line or "services/postmortems" in line:
+                self.assertNotIn("& ", line, f"incidents/postmortems must not run concurrently: {line}")
+
+        # Misc leg: persona and evolution both read EVOLUTION_DATA_DIR and INCIDENT_DATA_DIR.
+        misc_steps = self.branch_ci["jobs"]["service-suites-misc"]["steps"]
+        misc_run = next(s["run"] for s in misc_steps if "services/persona" in s.get("run", ""))
+        self.assertIn("EVOLUTION_DATA_DIR=\"$RUNNER_TEMP/misc-data/persona/evo\"", misc_run)
+        self.assertIn("EVOLUTION_DATA_DIR=\"$RUNNER_TEMP/misc-data/evolution/evo\"", misc_run)
+        self.assertIn("INCIDENT_DATA_DIR=\"$RUNNER_TEMP/misc-data/persona/inc\"", misc_run)
+        self.assertIn("INCIDENT_DATA_DIR=\"$RUNNER_TEMP/misc-data/evolution/inc\"", misc_run)
+
+        # Postgres leg: dedicated DBs per concurrent slot while keeping gov_approval_test
+        # for deployment and governance (sequential in one slot).
+        pg_steps = self.branch_ci["jobs"]["service-suites-postgres"]["steps"]
+        pg_create = next(s["run"] for s in pg_steps if "CREATE DATABASE consultation_test" in s.get("run", ""))
+        pg_run = next(s["run"] for s in pg_steps if "services/governance" in s.get("run", ""))
+        self.assertIn("CREATE DATABASE trade_journey_test", pg_create)
+        self.assertIn("CREATE DATABASE trade_journey_rankings_test", pg_create)
+        self.assertIn("GOV_APPROVAL_TEST_DSN=postgresql://postgres@127.0.0.1:5432/gov_approval_test", pg_run)
+        self.assertIn("TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_test", pg_run)
+        self.assertIn("DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_rankings_test", pg_run)
+        for line in pg_run.splitlines():
+            if "services/deployment" in line or "services/governance" in line:
+                self.assertNotIn("& ", line, f"deployment/governance share gov_approval_test: {line}")
+
 
 class CiTestInventoryBatchingParityTests(unittest.TestCase):
     """Prove ci_test_inventory batching keeps selection, failure/timeout, and isolation parity."""
