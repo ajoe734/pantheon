@@ -3,11 +3,12 @@
   "owner": "Codex2",
   "reviewer": "Claude2",
   "review_status": "ready for renewed exact-head handoff to assigned reviewer Claude2; independent review pending",
-  "source_base": "126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b",
+  "source_base": "380f04dd840a842af3564854180f937e02a57009",
   "anchors": [
     "11b1ec039",
     "d888affa5",
-    "1bfe229d5"
+    "1bfe229d5",
+    "459a75444"
   ],
   "delivery_state": {
     "merged": false,
@@ -206,7 +207,44 @@
     "canonical_verification": "AI_NAME=Codex2 \"$PANTHEON_COMMAND_ROOT/scripts/ai-status.sh\" show TW-CHIP-READBACK-PUBLISHED-SESSION-FRESHNESS-20261201",
     "verified_status": "in_progress, owner Codex2, reviewer Claude2, no declared dependencies; services/source_ingestion/tests/test_controller_worker_dlq_backlog.py included in artifacts",
     "product_changes": "None in this resumption; preserve the existing source implementation and focused fixture repair.",
-    "base_check": "git fetch origin dev; origin/dev remains 34a397c92dba06c3c7ec0a64e9e8d0640c594621 and is an ancestor of the owner head. Shared base clock-fixture PR #8140 is still OPEN as checked before handoff; no unmerged fix copied. If dev advances, refresh through the normal owner/reviewer lifecycle.",
+    "base_check": "Current resumption: git fetch origin dev; origin/dev is 380f04dd840a842af3564854180f937e02a57009, containing merged #8140 and #8146, and is an ancestor of owner head after composition anchor 459a75444. No unmerged fix copied. Earlier resumption base observations are superseded by this check. If dev advances, refresh through the normal owner/reviewer lifecycle.",
     "hosted_disposition": "Post-deploy weekday and Monday natural-run proof remains pending; no workflow dispatch, deployment or hosted mutation performed."
+  },
+  "ci_misc_red_resumption": {
+    "dispatch": "owned_in_progress_dispatch after auto-integrator source-owned ci-red return at 2026-12-01T02:41:04Z",
+    "failed_head": "482139d95d05f9d72c4fec3dc39466fbc73a016e",
+    "failed_check": "Service suites (misc), Run execution service tests",
+    "run_id": 46553816044,
+    "job_id": 142343546491,
+    "log_source": "gh api repos/ajoe734/pantheon/actions/jobs/142343546491/logs",
+    "log_quotes": [
+      "2026-12-01T02:33:41.4270946Z FAILED services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_restart_replay - KeyError: 'tj_02180a6f-b7aa-50a8-b243-8cefaa9a2d22'",
+      "2026-12-01T02:33:41.4273603Z FAILED services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_same_process_replay - KeyError: 'tj_02180a6f-b7aa-50a8-b243-8cefaa9a2d22'",
+      "2026-12-01T02:33:41.4275866Z FAILED services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_replay_after_many_batches_restart - StopIteration",
+      "2026-12-01T02:33:41.4278073Z FAILED services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_replay_after_many_batches_same_process - StopIteration",
+      "2026-12-01T02:33:41.4279612Z 4 failed, 1014 passed, 14 skipped, 103 warnings, 99 subtests passed in 68.33s (0:01:08)"
+    ],
+    "cause": "The class hard-coded replay created_at=2026-10-27T01:00:05Z. Against the real CI clock after 2026-12-01T01:00:05Z the production 35-day chain retention prunes that fixture. This is an existing RC1 retention-window fixture instance, owned by CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201, not chip session freshness.",
+    "upstream_repair": "PR #8146 merged at 2026-12-01T02:40:30Z as dev 380f04dd840a842af3564854180f937e02a57009. Fetched dev and merged it unchanged with anchor 459a75444c2873ce4c8359416b7451d4719b8552. The repaired fixture class derives all timestamps from one current clock. No duplicate execution-layer edit, retention change or scope expansion. PR diff against current dev still has only the ten declared task artifacts.",
+    "residual_disposition": "Outside-scope execution fixture failure is attached to its existing RC1 class/owner by merged #8146, whose register row and evidence remain unchanged. No new task needed. Existing market-data source_timestamp residual and pending hosted proof remain above.",
+    "validation": [
+      {
+        "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_controller_worker_dlq_backlog.py scripts/test_dev_tw_market_refresh.py -q -k 'chip_readback_published_session_freshness or controller_worker_dlq_backlog or chip_session_scheduler_proof_and_run_summary' --tb=short",
+        "result": "62 passed, 153 deselected, 1 warning in 11.41s",
+        "exit_status": 0
+      },
+      {
+        "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery -q --tb=short",
+        "result": "7 passed in 13.70s; includes all four previously failing replay cases",
+        "exit_status": 0
+      },
+      {
+        "command": "git diff --check && bash -n scripts/deploy_nonprod_vm.sh && git merge-base --is-ancestor origin/dev HEAD",
+        "result": "passed; current dev 380f04dd8 contained in owner head",
+        "exit_status": 0
+      }
+    ],
+    "review_disposition": "Previous approval is invalid for the changed head. Publish the new task head and renew exact-head handoff to Claude2 with this committed evidence manifest. Required checks must pass and the supervisor integrator must merge the reviewed head before owner finalization.",
+    "hosted_disposition": "Pending deployment and natural weekday/Monday refreshes; no deployment, refresh dispatch, restart or hosted mutation performed. Source resubmission is neither deployed nor accepted."
   }
 }
