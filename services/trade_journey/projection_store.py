@@ -234,6 +234,67 @@ def _concurrent_index_name(statement: str) -> str | None:
     return match.group(1) if match else None
 
 
+@dataclass(frozen=True)
+class _ExpectedIndex:
+    name: str
+    table: str
+    unique: bool
+    method: str
+    partial: bool
+    key_columns: int
+
+
+def _split_top_level(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    cur = ""
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur)
+    return parts
+
+
+_CONCURRENT_INDEX_SHAPE_RE = re.compile(
+    r"\bCREATE\s+(?P<unique>UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:\"?\w+\"?\s*\.\s*)?\"?(?P<name>\w+)\"?\s+ON\s+(?:ONLY\s+)?"
+    r"(?:\"?\w+\"?\s*\.\s*)?\"?(?P<table>\w+)\"?\s*"
+    r"(?:USING\s+(?P<method>\w+)\s*)?\(",
+    re.IGNORECASE,
+)
+
+
+def _expected_concurrent_index(statement: str) -> _ExpectedIndex | None:
+    """Bind a CONCURRENTLY statement to the table and shape it must produce."""
+    match = _CONCURRENT_INDEX_SHAPE_RE.search(statement)
+    if not match:
+        return None
+    start = match.end()
+    depth = 1
+    pos = start
+    while pos < len(statement) and depth:
+        depth += {"(": 1, ")": -1}.get(statement[pos], 0)
+        pos += 1
+    key_text = statement[start:pos - 1]
+    tail = statement[pos:]
+    return _ExpectedIndex(
+        name=match.group("name"),
+        table=match.group("table"),
+        unique=bool(match.group("unique")),
+        method=(match.group("method") or "btree").lower(),
+        partial=bool(re.search(r"\bWHERE\b", tail, re.IGNORECASE)),
+        key_columns=len(_split_top_level(key_text)),
+    )
+
+
 def _is_timeout_error(exc: BaseException) -> bool:
     return getattr(exc, "sqlstate", None) in {"55P03", "57014"}
 
@@ -808,10 +869,47 @@ class ProjectionStore:
         main_deadline = final_deadline - reserve
         schema = self.schema
         known: list[str] = []
+        expected: dict[str, _ExpectedIndex] = {}
         for stmt in statements:
-            name = _concurrent_index_name(stmt)
-            if name and name not in known:
-                known.append(name)
+            exp = _expected_concurrent_index(stmt)
+            if exp and exp.name not in expected:
+                expected[exp.name] = exp
+                known.append(exp.name)
+
+        def _mismatches(deadline: float) -> list[str]:
+            """Existing objects with a migration index name but another identity."""
+            _run(
+                "SELECT c.relname, t.relname, i.indisunique, am.amname, "
+                "i.indpred IS NOT NULL, i.indnkeyatts "
+                "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "JOIN pg_class t ON t.oid = i.indrelid "
+                "JOIN pg_am am ON am.oid = c.relam "
+                "WHERE n.nspname = %s AND t.relnamespace = n.oid AND c.relname = ANY(%s) "
+                "ORDER BY c.relname",
+                (schema, known),
+                deadline=deadline,
+            )
+            bad: list[str] = []
+            seen: set[str] = set()
+            for relname, table, uniq, method, partial, nkeys in cur.fetchall():
+                seen.add(relname)
+                exp = expected[relname]
+                if (table, bool(uniq), method, bool(partial), nkeys) != (
+                    exp.table, exp.unique, exp.method, exp.partial, exp.key_columns,
+                ):
+                    bad.append(relname)
+            # An index of that name on a table in another schema cannot exist
+            # (names are schema-scoped), but a non-index relation could.
+            _run(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relname = ANY(%s) AND c.relkind NOT IN ('i','I') "
+                "ORDER BY 1",
+                (schema, known),
+                deadline=deadline,
+            )
+            bad += [r[0] for r in cur.fetchall() if r[0] not in bad]
+            return bad
 
         def _fail(message: str, *, index: str | None, phase: str, cleanup: str,
                   residue: tuple[str, ...] = (), cause: BaseException | None = None) -> None:
@@ -862,6 +960,18 @@ class ProjectionStore:
             except Exception as exc:  # noqa: BLE001
                 _fail("Could not read index validity.", index=None, phase="preflight",
                       cleanup="not_attempted", cause=exc)
+            try:
+                mismatched = _mismatches(main_deadline)
+            except Exception as exc:  # noqa: BLE001
+                _fail("Could not read index identity.", index=None, phase="preflight",
+                      cleanup="not_attempted", cause=exc)
+            if mismatched:
+                _fail(
+                    "Existing objects use a migration index name but are not the expected index "
+                    f"(wrong table or definition): {', '.join(mismatched)}. Nothing was changed; "
+                    "inspect and resolve them manually.",
+                    index=mismatched[0], phase="preflight", cleanup="not_attempted",
+                )
             unexpected = [name for name in invalid if name not in known]
             if unexpected:
                 _fail(
@@ -913,13 +1023,16 @@ class ProjectionStore:
                     "SELECT m.name FROM unnest(%s::text[]) AS m(name) WHERE NOT EXISTS ("
                     "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
                     "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE n.nspname = %s AND c.relname = m.name AND i.indisvalid AND i.indisready) "
+                    "JOIN pg_class t ON t.oid = i.indrelid "
+                    "WHERE n.nspname = %s AND c.relname = m.name AND i.indisvalid AND i.indisready "
+                    "AND t.relnamespace = n.oid AND t.relname = (SELECT x.tbl FROM unnest(%s::text[], %s::text[]) AS x(nm, tbl) WHERE x.nm = m.name)) "
                     "ORDER BY 1",
-                    (known, schema),
+                    (known, schema, known, [expected[n].table for n in known]),
                     deadline=final_deadline,
                 )
                 not_valid = [row[0] for row in cur.fetchall()]
                 not_valid += [n for n in _invalid_indexes(None, deadline=final_deadline) if n not in not_valid]
+                not_valid += [n for n in _mismatches(final_deadline) if n not in not_valid]
             except Exception as exc:  # noqa: BLE001
                 _fail("Could not verify index validity.", index=None, phase="verify",
                       cleanup="not_needed", cause=exc)

@@ -53,5 +53,12 @@
     "status": "not_run",
     "reason": "VM/SSH and hosted database changes are out of scope. Acceptance 7 belongs to the deployment and hosted verification owners after a release containing this change: projection_bootstrap passes and both 004 indexes are valid with no _ccnew index in trade_journey_projection."
   },
-  "runtime_budget": "No new job, emitter or global database limit. One bounded step on the existing bootstrap connection."
+  "runtime_budget": "No new job, emitter or global database limit. One bounded step on the existing bootstrap connection.",
+  "identity_binding_fix": {
+    "finding": "Migration index ownership/success was decided by relname alone; a same-named INVALID/VALID index on loop_runs was silently dropped or accepted.",
+    "change": "Each CONCURRENTLY statement is bound to its expected table, uniqueness, access method, partial-ness and key-column count (_expected_concurrent_index). Preflight fails closed (phase=preflight, nothing changed) on a mismatching existing object before any DROP/CREATE; final verify also requires the valid index on the expected table.",
+    "tests": "test_same_name_index_on_other_table_fails_closed_unchanged[invalid|valid] assert error, schema state unchanged and original loop_runs index oid preserved.",
+    "verification": "PostgreSQL 16: concurrent_index_wait + journey_search_migration + no_index_churn => 22 passed; test_projection_store.py => 46 passed.",
+    "hosted": "Acceptance 7 still pending after release; no hosted claim."
+  }
 }

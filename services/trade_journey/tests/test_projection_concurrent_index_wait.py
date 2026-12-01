@@ -260,3 +260,57 @@ def test_unexpected_invalid_index_fails_closed_without_changes(
         store.bootstrap_schema()
     assert raised.value.phase == "preflight" and raised.value.index == stray
     assert _schema_state(postgres_dsn, schema) == before  # nothing dropped or built
+
+
+def _other_table_index(dsn: str, schema: str, *, valid: bool) -> int:
+    """Create a same-named migration index on loop_runs; return its oid."""
+    import psycopg
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"DROP INDEX IF EXISTS {schema}.{FIRST}")
+        if valid:
+            conn.execute(f"CREATE INDEX {FIRST} ON {schema}.loop_runs (tenant_id)")
+        else:
+            for run_id in ("one", "two"):
+                conn.execute(
+                    f"INSERT INTO {schema}.loop_runs (tenant_id, environment, loop_run_id) "
+                    f"VALUES ('t', 'paper', %s)",
+                    (run_id,),
+                )
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                conn.execute(
+                    f"CREATE UNIQUE INDEX CONCURRENTLY {FIRST} ON {schema}.loop_runs (tenant_id)"
+                )
+        row = conn.execute(
+            "SELECT c.oid::int, i.indisvalid, t.relname FROM pg_class c "
+            "JOIN pg_index i ON i.indexrelid = c.oid JOIN pg_class t ON t.oid = i.indrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s AND c.relname = %s",
+            (schema, FIRST),
+        ).fetchone()
+    assert row[1] is valid and row[2] == "loop_runs"
+    return row[0]
+
+
+@pytest.mark.parametrize("valid", [False, True], ids=["invalid", "valid"])
+def test_same_name_index_on_other_table_fails_closed_unchanged(
+    postgres_dsn: str, prepared_schema: str, valid: bool
+) -> None:
+    import psycopg
+
+    schema = prepared_schema
+    oid = _other_table_index(postgres_dsn, schema, valid=valid)
+    before = _schema_state(postgres_dsn, schema)
+
+    store = ProjectionStore(postgres_dsn, schema=schema, bootstrap=False)
+    with pytest.raises(ProjectionConcurrentIndexError) as raised:
+        store.bootstrap_schema()
+    assert raised.value.phase == "preflight" and raised.value.index == FIRST
+    assert _schema_state(postgres_dsn, schema) == before
+    with psycopg.connect(postgres_dsn) as conn:
+        row = conn.execute(
+            "SELECT c.oid::int, t.relname FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid "
+            "JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname=%s AND c.relname=%s",
+            (schema, FIRST),
+        ).fetchone()
+    assert row == (oid, "loop_runs")
