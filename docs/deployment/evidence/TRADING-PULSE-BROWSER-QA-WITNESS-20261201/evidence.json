@@ -9,7 +9,7 @@
     "work_package": "WP6.5",
     "path": "docs/operations/problem-register.md"
   },
-  "source_status": "ready_for_independent_review_pending_artifact_contract",
+  "source_status": "ready_for_independent_review_artifact_contract_corrected",
   "hosted_acceptance": "pending both source changes merging and current Dev release workflow; coordinator records exact-pair result",
   "anchor_commit": "a23348dde",
   "composes_with": "FE-TRADING-PULSE-BROWSER-QA-SOURCE-20261201 (execute-plans; Antigravity2 / Codex)",
@@ -153,12 +153,13 @@
     "initial_regression_run": "77 passed, 5 failed: old caller tests admitted s/e or label-only groups. Updated fixtures preserve legacy row period precedence while asserting incomplete scopes cannot form groups."
   },
   "validation": {
-    "command": "timeout 180 /tmp/claude2-review-venv/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py scripts/test_run_dev_paired_readonly_qa.py scripts/test_cross_repo_release_controller.py::test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe",
-    "result": "223 passed in 9.52s; terminal exit 0",
+    "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py scripts/test_run_dev_paired_readonly_qa.py scripts/test_cross_repo_release_controller.py::test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe",
+    "result": "223 passed in 10.08s; terminal exit 0 after current dev refresh",
+    "provisioning": "timeout 60 python3 scripts/dev/provision_python_distribution.py: exit 0; checkout-scoped interpreter verified from foreign cwd with no PYTHONPATH using supervisor-provided dependency interpreter",
     "entrypoint_loading": "Subprocess tests from foreign cwd with PYTHONPATH removed: absolute target-checkout caller --help exits 0; executable discovered API probe exits 77 (missing environment), not import error.",
     "workflow_contract": ".github/workflows/nonprod-deploy.yml existing supplementary browser QA invokes .target/scripts/run_dev_trading_pulse_readonly_qa.py; dev-acceptance-stage discovers the existing trading-pulse-operator probe. No workflow modified.",
     "git_diff_check": "passed",
-    "after_base_refresh": "Repeated the same bounded batch after merging dev 4babb5333327140b65d42a0868c2d7fcc5467b6f: 223 passed in 13.38s, terminal exit 0. Subsequent edits only trim a trailing blank line and record this delivery hold."
+    "after_base_refresh": "Previous refresh of dev 4babb5333327140b65d42a0868c2d7fcc5467b6f passed 223 tests in 13.38s. After Human/Ops corrected the artifact contract, merged dev 2b8a2d249 as 28a128016 and repeated the full 223-test batch: terminal exit 0 in 10.08s. Subsequent changes update this evidence only."
   },
   "ci_return_repair": {
     "pr": "https://github.com/ajoe734/pantheon/pull/8200",
@@ -199,6 +200,8 @@
     "Coordinator records deployed/accepted truth from hosted manifest, every expected steady service and acceptance evidence. This source review does not assert hosted acceptance."
   ],
   "delivery_hold": {
+    "status": "resolved",
+    "resolution": "Human/Ops governed artifact-contract add at 2026-12-01T17:07:42Z includes pantheon:acceptance/trading_pulse_facts.py and preserves the old path. Human/Ops reopened at 17:08:19Z; owner confirmed via governed show, refreshed dev and repeated validation before fresh exact-head handoff on the existing PR #8200.",
     "attempted_head": "08fce3b61c4934ad79d9ae604a586813efc2a711",
     "step": "governed exact-head handoff",
     "rejection": "changed file acceptance/trading_pulse_facts.py is outside the task artifact contract for repository pantheon",
