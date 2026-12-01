@@ -1190,8 +1190,13 @@ COMPILER_CONTRACT_SHAPE_PREFIXES = (
 COMPILER_NULL_EMPTY_MARKET_DEFECT = "l2_compiler_null_abstention_empty_nodes_market_20261201"
 COMPILER_FIXED_NUMBERS_DEFECT = "l2_compiler_fixed_numbers_as_point_range_controls_20261201"
 COMPILER_FIXED_NUMBERS_REASON = "must be a mutable control, not in immutable_parameters"
-COMPILER_ONLY_DEFECTS = frozenset({COMPILER_CONTRACT_DEFECT, COMPILER_NULL_EMPTY_MARKET_DEFECT,
-                                   COMPILER_FIXED_NUMBERS_DEFECT})
+COMPILER_GOVERNED_INPUT_LAG_DEFECT = "l2_compiler_governed_input_lag_owned_20261201"
+COMPILER_ONLY_DEFECTS = frozenset({
+    COMPILER_CONTRACT_DEFECT,
+    COMPILER_NULL_EMPTY_MARKET_DEFECT,
+    COMPILER_FIXED_NUMBERS_DEFECT,
+    COMPILER_GOVERNED_INPUT_LAG_DEFECT,
+})
 COMPILER_EMPTY_MARKET_PREFIXES = (
     "hypothesis_not_expressible: invalid_factor_rule:factor expression node must have keys",
     "hypothesis_not_expressible: invalid_factor_rule:screen market must be TW",
@@ -1199,6 +1204,13 @@ COMPILER_EMPTY_MARKET_PREFIXES = (
 
 
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
+    FixedDefectOutcome(
+        code=COMPILER_GOVERNED_INPUT_LAG_DEFECT,
+        fix="L2-COMPILER-GOVERNED-INPUT-LAG-OWNED-20261201",
+        description="Governed catalogue availability lags told to proposer and raised in code; reuse ledger card",
+        prefix="hypothesis_not_expressible: invalid_factor_rule:inputs[",
+        required_substrings=("is below governed minimum",),
+    ),
     FixedDefectOutcome(
         code=COMPILER_FIXED_NUMBERS_DEFECT,
         fix="L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201",
@@ -1295,6 +1307,44 @@ FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
 )
 
 
+def _matches_governed_lag_machine_reason(machine: str) -> bool:
+    """Match day- or minute-unit below-governed-minimum lag errors, including 90-char legacy truncations."""
+    match = re.fullmatch(
+        r"invalid_factor_rule:inputs\[(\d+)\] \(([A-Za-z0-9_.\-]+)\.([A-Za-z0-9_.\-]+)\) (.*)",
+        machine,
+    )
+    if not match:
+        return False
+    tail = match.group(4)
+    if tail == "availability_lag_days":
+        return True
+    if re.fullmatch(r"availability_lag_days=\d+ is below governed minimum \d+", tail):
+        return True
+    if re.fullmatch(r"availability_lag_minutes=\d+ is below governed minimum \d+ minutes", tail):
+        return True
+    if len(machine) == 90:
+        for field_key in ("availability_lag_days", "availability_lag_minutes"):
+            if tail and field_key.startswith(tail) and tail.startswith("availability_lag_"):
+                return True
+            if tail == field_key + "=" or re.fullmatch(rf"{field_key}=\d+", tail):
+                return True
+            m_val = re.fullmatch(rf"{field_key}=\d+(.*)", tail)
+            if m_val:
+                rest = m_val.group(1)
+                suffix = " is below governed minimum "
+                if suffix.startswith(rest):
+                    return True
+                if rest.startswith(suffix):
+                    after = rest[len(suffix):]
+                    if re.fullmatch(r"\d+", after):
+                        return True
+                    if field_key == "availability_lag_minutes":
+                        m_min = re.fullmatch(r"\d+( .*)", after)
+                        if m_min and " minutes".startswith(m_min.group(1)):
+                            return True
+    return False
+
+
 def fixed_defect_for_skip_reason(skip_reason: str | None) -> Optional[FixedDefectOutcome]:
     """Return the FixedDefectOutcome that matches ``skip_reason``, or None.
 
@@ -1303,17 +1353,23 @@ def fixed_defect_for_skip_reason(skip_reason: str | None) -> Optional[FixedDefec
     untraced citation-rejected and unfixed schema/JSON failures never match.
     """
     text = str(skip_reason or "").strip()
-    # Before this fix validate_proposal retained only 90 machine-reason chars.
-    # Accept only that exact historical truncation, anchored before model text.
+    # Before #8167 validate_proposal retained only 90 machine-reason chars.
+    # Accept only exact historical truncations, anchored before model text.
     # Reconstruct the known reason, never infer a match from narrative context.
     prefix = "hypothesis_not_expressible: "
     machine = text.removeprefix(prefix).split("; dataset=", 1)[0]
+    if text.startswith(prefix) and _matches_governed_lag_machine_reason(machine):
+        for outcome in FIXED_DEFECT_REATTEMPT_OUTCOMES:
+            if outcome.code == COMPILER_GOVERNED_INPUT_LAG_DEFECT:
+                return outcome
     match = re.match(r"invalid_factor_rule:factor_rule_v1 numeric constant '([^']+)' ", machine)
     if text.startswith(prefix) and match:
         full = match[0] + COMPILER_FIXED_NUMBERS_REASON
         if machine == full[:90]:
             text = prefix + full
     for outcome in FIXED_DEFECT_REATTEMPT_OUTCOMES:
+        if outcome.code == COMPILER_GOVERNED_INPUT_LAG_DEFECT:
+            continue
         # Machine reasons only; model-provided dataset/reason cannot select a fix.
         candidate = text.split("; dataset=", 1)[0]
         if outcome.matches(candidate if outcome.code == COMPILER_FIXED_NUMBERS_DEFECT else text):
