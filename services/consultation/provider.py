@@ -204,6 +204,17 @@ class QualifiedContribution:
         }
 
 
+def provider_idempotency_key(tenant_id: str, request_id: str, participant_scope: str = "") -> str:
+    """The provider Idempotency-Key for one ask; the adapter replay store is keyed by it.
+
+    Unscoped (legacy single-ask) keys omit the scope segment; stored rows of
+    both shapes must keep resolving, so this derivation is byte-for-byte fixed.
+    """
+    material = (f"{tenant_id}\0{request_id}\0{participant_scope}" if participant_scope
+                else f"{tenant_id}\0{request_id}")
+    return "consultation-provider:" + sha256(material.encode("utf-8")).hexdigest()
+
+
 class HttpContributionProvider:
     """Fetch a qualified contribution from a configured provider boundary."""
 
@@ -281,11 +292,7 @@ class HttpContributionProvider:
                 retryable=False,
             )
         request_id = str(request.get("request_id") or "")
-        idempotency_key = "consultation-provider:" + sha256(
-            f"{tenant_id}\0{request_id}\0{participant_scope}".encode("utf-8")
-            if participant_scope
-            else f"{tenant_id}\0{request_id}".encode("utf-8")
-        ).hexdigest()
+        idempotency_key = provider_idempotency_key(tenant_id, request_id, participant_scope)
         payload = json.dumps(
             {
                 "tenant_id": tenant_id,
@@ -345,3 +352,48 @@ class HttpContributionProvider:
             expected_tenant_id=tenant_id,
             expected_request_id=request_id,
         )
+
+    def read_completed(
+        self,
+        *,
+        tenant_id: str,
+        request_id: str,
+        participant_scope: str,
+    ) -> tuple[QualifiedContribution, dict[str, Any]]:
+        """Read the provider's immutable completed turn for one ask; never starts a model turn.
+
+        Used only by bounded recovery of an already-qualified contribution. The
+        adapter derives the same key from tenant/request/scope, and the receipt
+        must echo exactly the key ``obtain`` would have sent.
+        """
+        from urllib.parse import urlsplit, urlunsplit
+        if not self.endpoint or not self.bearer_token:
+            raise ContributionBlocked("provider URL/token is not configured", retryable=False)
+        idempotency_key = provider_idempotency_key(tenant_id, request_id, participant_scope)
+        parts = urlsplit(self.endpoint)
+        http_request = urllib.request.Request(
+            urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/") + "/replay", "", "")),
+            data=json.dumps({"tenant_id": tenant_id, "request_id": request_id,
+                             "participant_scope": participant_scope}).encode("utf-8"),
+            headers={"Accept": "application/json", "Authorization": f"Bearer {self.bearer_token}",
+                     "Content-Type": "application/json", "X-Pantheon-Service-Actor": self.service_actor,
+                     "X-Pantheon-Tenant-Id": tenant_id},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(http_request, timeout=self.timeout_seconds) as response:  # noqa: S310
+                parsed = json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise ContributionBlocked(f"provider replay read failed: HTTP {exc.code}", retryable=False) from exc
+        except (OSError, ValueError) as exc:
+            raise ContributionBlocked(f"provider replay read failed: {exc}", retryable=True) from exc
+        stored = parsed.get("response") if isinstance(parsed, Mapping) else None
+        if (not isinstance(parsed, Mapping) or parsed.get("status") != "replayed"
+                or parsed.get("idempotency_key") != idempotency_key or not isinstance(stored, Mapping)):
+            raise ContributionProviderError("provider replay receipt does not match the derived key")
+        payload = stored["contribution"] if isinstance(stored.get("contribution"), Mapping) else stored
+        contribution = QualifiedContribution.from_payload(
+            payload, expected_tenant_id=tenant_id, expected_request_id=request_id)
+        digest = sha256(json.dumps(stored, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        return contribution, {"kind": "consultation_provider_replay", "idempotency_key": idempotency_key,
+                              "participant_scope": participant_scope, "response_sha256": digest}
