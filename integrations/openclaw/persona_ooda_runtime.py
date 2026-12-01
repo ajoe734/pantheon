@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+from integrations.openclaw.deadline_transport import _urlopen_with_deadline
 from typing import Literal
 
 DEFAULT_GATEWAY_HTTP_URL = "http://openclaw-gateway:18789"
@@ -166,6 +167,9 @@ class PersonaOodaTurn:
     provider: str = ""
     # Named cause when the agent says its Pantheon tools were blocked; classification only, never proposal data.
     blocked_reason: str = ""
+    # Fixed classifications only; raw transport/provider text is never packet evidence.
+    failure_reason: str = ""
+    response_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -353,6 +357,14 @@ def _default_post(url: str, body: bytes, headers: Dict[str, str], timeout: float
         return resp.read()
 
 
+def _whole_turn_post(url: str, body: bytes, headers: Dict[str, str], timeout: float) -> bytes:
+    # Preserve the Persona post injection seam; share the adapter's verified
+    # request-scoped HTTP/HTTPS transport, including bounded HTTPError reads.
+    request = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    with _urlopen_with_deadline(request, timeout=timeout, deadline=time.monotonic() + timeout) as response:
+        return response.read()
+
+
 def _extract_text(responses_json: Mapping[str, Any]) -> str:
     """Pull the assistant text out of an OpenResponses non-stream payload."""
     for item in responses_json.get("output", []) or []:
@@ -378,6 +390,7 @@ def run_persona_ooda_turn(
     timeout_seconds: float = 120.0,
     post: Optional[HttpPost] = None,
     session_user: Optional[str] = None,
+    whole_turn_timeout: bool = False,
 ) -> PersonaOodaTurn:
     """Run ONE real OODA turn on the persona's OpenClaw agent and return its
     decision. Never raises — failures come back as status="error".
@@ -395,9 +408,14 @@ def run_persona_ooda_turn(
         request["user"] = session_user
     body = json.dumps(request).encode("utf-8")
     headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
-    do_post = post or _default_post
+    do_post = post or (_whole_turn_post if whole_turn_timeout else _default_post)
 
     started = time.monotonic()
+
+    def failed(reason: str) -> PersonaOodaTurn:
+        return PersonaOodaTurn(persona_id, "error", "", int((time.monotonic() - started) * 1000),
+                               model, error=reason, failure_reason=reason)
+
     try:
         raw = do_post(f"{base}/v1/responses", body, headers, timeout_seconds)
     except urllib.error.HTTPError as exc:
@@ -405,6 +423,9 @@ def run_persona_ooda_turn(
             err_body = exc.read().decode("utf-8", errors="replace")[:4000]
         except Exception:  # noqa: BLE001
             err_body = ""
+        finally:
+            if whole_turn_timeout:
+                exc.close()
         err = ("model_auth_failed" if exc.code in (401, 403)
                else AGENT_TURN_TIMEOUT if exc.code in (408, 504) or is_turn_timeout(err_body)
                else TURN_CONTEXT_OVERFLOW if detect_context_overflow(err_body)
@@ -414,28 +435,62 @@ def run_persona_ooda_turn(
                 err = AGENT_TURN_TIMEOUT
         except ValueError:
             pass
+        if whole_turn_timeout:
+            if time.monotonic() - started >= timeout_seconds:
+                return failed(AGENT_TURN_TIMEOUT)
+            return failed(err if err in {"model_auth_failed", TURN_CONTEXT_OVERFLOW, AGENT_TURN_TIMEOUT}
+                          else "turn_failed")
         return PersonaOodaTurn(persona_id, "error", "", int((time.monotonic() - started) * 1000), model,
                                error=err)
     except Exception as exc:  # noqa: BLE001
+        if whole_turn_timeout:
+            return failed(AGENT_TURN_TIMEOUT if is_turn_timeout(exc)
+                          else TURN_CONTEXT_OVERFLOW if detect_context_overflow(str(exc))
+                          else "turn_transport_unavailable")
         return PersonaOodaTurn(persona_id, "error", "", int((time.monotonic() - started) * 1000), model,
                                error=AGENT_TURN_TIMEOUT if is_turn_timeout(exc)
                                else TURN_CONTEXT_OVERFLOW if detect_context_overflow(str(exc))
                                else f"/v1/responses failed: {exc}")
     elapsed = int((time.monotonic() - started) * 1000)
+    if whole_turn_timeout and time.monotonic() - started >= timeout_seconds:
+        return failed(AGENT_TURN_TIMEOUT)  # even a late injected transport reply cannot authorize work
     try:
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except (ValueError, TypeError) as exc:
+        if whole_turn_timeout:
+            return failed("turn_response_invalid")
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=f"bad json: {exc}")
     if is_turn_timeout(data):
+        if whole_turn_timeout:
+            return failed(AGENT_TURN_TIMEOUT)
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=AGENT_TURN_TIMEOUT)
+    if whole_turn_timeout:
+        if not isinstance(data, dict):
+            return failed("turn_response_invalid")
+        status = data.get("status")
+        if status in {"cancelled", "canceled"}:
+            return failed("turn_aborted")
+        if status == "failed" or data.get("error"):
+            return failed("turn_failed")
+        if status != "completed" or data.get("incomplete_details"):
+            return failed("turn_incomplete")
+        if data.get("model") not in (None, model):
+            return failed("turn_identity_mismatch")
     text = _extract_text(data)
     if is_turn_timeout(text):
+        if whole_turn_timeout:
+            return failed(AGENT_TURN_TIMEOUT)
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=AGENT_TURN_TIMEOUT)
     if not text:
+        if whole_turn_timeout:
+            return failed("turn_empty_reply")
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error="empty decision text")
     used = data.get("model") if isinstance(data, dict) else None
     prov = data.get("provider") if isinstance(data, dict) else None
+    if whole_turn_timeout and time.monotonic() - started >= timeout_seconds:
+        return failed(AGENT_TURN_TIMEOUT)
     return PersonaOodaTurn(persona_id, "completed", text, elapsed, model,
+                           response_id=data.get("id", "") if isinstance(data.get("id", ""), str) else "",
                            model_used=used if isinstance(used, str) else "",
                            provider=prov if isinstance(prov, str) else "",
                            blocked_reason=(TURN_CONTEXT_OVERFLOW if detect_context_overflow(text)

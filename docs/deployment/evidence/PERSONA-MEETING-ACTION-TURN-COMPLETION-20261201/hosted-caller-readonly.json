@@ -1,0 +1,8 @@
+{
+  "turn_signature": "(persona_id: 'str', prompt: 'str', *, gateway_url: 'Optional[str]' = None, token: 'Optional[str]' = None, timeout_seconds: 'float' = 120.0, post: 'Optional[HttpPost]' = None, session_user: 'Optional[str]' = None) -> 'PersonaOodaTurn'",
+  "daily_turn_calls": [
+    "self.turn_runner(persona_id, prompt, session_user=session_user)"
+  ],
+  "poll_seconds": 120.0,
+  "observed_at": "2026-12-01T10:47:06.247319+00:00"
+}

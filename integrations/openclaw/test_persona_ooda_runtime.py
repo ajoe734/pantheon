@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 from typing import Dict
 
 import persona_ooda_runtime as rt
@@ -60,6 +61,116 @@ def test_transport_failure_is_captured():
 
     turn = rt.run_persona_ooda_turn("persona-crypto", "p", token="t", post=fake_post)
     assert turn.status == "error" and "connection refused" in (turn.error or "")
+
+
+def test_daily_whole_turn_budget_allows_slow_completion_and_discards_late_reply(monkeypatch):
+    from types import SimpleNamespace
+    clock = [0.0]
+    seen = []
+    monkeypatch.setattr(rt, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def post(url, body, headers, timeout):
+        seen.append(timeout)
+        clock[0] += 165
+        return json.dumps({"id": "resp-1", "status": "completed", "output": [
+            {"content": [{"type": "output_text", "text": "Two proposals submitted"}]}]}).encode()
+
+    turn = rt.run_persona_ooda_turn("p", "prompt", post=post, timeout_seconds=180, whole_turn_timeout=True)
+    assert turn.status == "completed" and turn.elapsed_ms == 165000 and turn.response_id == "resp-1"
+    late = rt.run_persona_ooda_turn("p", "prompt", post=post, timeout_seconds=160, whole_turn_timeout=True)
+    assert late.status == "error" and late.failure_reason == "agent_turn_timeout" and not late.decision
+    rt.run_persona_ooda_turn("p", "prompt", post=post)
+    assert seen == [180, 160, 120.0]  # other callers retain their existing socket timeout behavior
+
+
+@pytest.mark.parametrize("payload,reason", [
+    ({"status": "aborted"}, "agent_turn_timeout"),
+    ({"status": "cancelled"}, "turn_aborted"),
+    ({"status": "failed", "error": {"message": "Bearer PRIVATE"}}, "turn_failed"),
+    ({"status": "incomplete"}, "turn_incomplete"),
+    ({"status": "in_progress"}, "turn_incomplete"),
+    ({}, "turn_incomplete"),
+    ({"status": "completed", "incomplete_details": {"reason": "max_output_tokens"}}, "turn_incomplete"),
+    ({"status": "completed", "model": "openclaw/another-persona"}, "turn_identity_mismatch"),
+    ([], "turn_response_invalid"),
+])
+def test_daily_terminal_status_must_be_success_even_with_partial_text(payload, reason):
+    if isinstance(payload, dict):
+        payload["output"] = [{"content": [{"type": "output_text", "text": "PRIVATE partial proposal"}]}]
+    turn = rt.run_persona_ooda_turn("p", "prompt", whole_turn_timeout=True,
+                                   post=lambda *args: json.dumps(payload).encode())
+    assert turn.status == "error" and turn.failure_reason == reason and not turn.decision
+    assert "PRIVATE" not in json.dumps(turn.to_dict())
+
+
+@pytest.mark.parametrize("error,reason", [
+    (TimeoutError("SECRET token in URL"), "agent_turn_timeout"),
+    (__import__("urllib.error").error.URLError(TimeoutError("SECRET")), "agent_turn_timeout"),
+    (OSError("SECRET bearer"), "turn_transport_unavailable"),
+])
+def test_daily_failure_classification_redacts_exception_text(error, reason):
+    def post(*args):
+        raise error
+    turn = rt.run_persona_ooda_turn("p", "prompt", whole_turn_timeout=True, post=post)
+    assert turn.failure_reason == turn.error == reason
+    assert "SECRET" not in json.dumps(turn.to_dict())
+
+
+@pytest.mark.parametrize("secure", [False, True])
+@pytest.mark.parametrize("phase", ["headers", "body", "error_body"])
+def test_whole_turn_deadline_closes_actual_slow_drip_http(phase, secure, tmp_path, monkeypatch):
+    import threading
+    import ssl
+    import subprocess
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    disconnected = threading.Event()
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            try:
+                if phase == "headers":
+                    self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                else:
+                    self.send_response(504 if phase == "error_body" else 200)
+                    self.send_header("Content-Length", "100000")
+                    self.end_headers()
+                for _ in range(200):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    if disconnected.wait(0.01):
+                        break
+            except OSError:
+                disconnected.set()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if secure:
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", str(key), "-out", str(cert)],
+                       check=True, capture_output=True, timeout=15)
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(cert, key)
+        server.socket = server_context.wrap_socket(server.socket, server_side=True)
+        trusted = ssl.create_default_context(cafile=str(cert))
+        from integrations.openclaw import deadline_transport
+        monkeypatch.setattr(deadline_transport.ssl, "_create_default_https_context", lambda *args, **kwargs: trusted)
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        turn = rt.run_persona_ooda_turn("p", "prompt", timeout_seconds=0.1, whole_turn_timeout=True,
+                                       gateway_url=f"{'https' if secure else 'http'}://127.0.0.1:{server.server_port}")
+        assert turn.status == "error" and turn.failure_reason == "agent_turn_timeout"
+        assert disconnected.wait(3), "deadline must close the request, aborting gateway work"
+    finally:
+        disconnected.set()
+        server.shutdown()
+        worker.join(5)
+        server.server_close()
+        assert not worker.is_alive()
 
 
 def test_brokered_prompt_names_the_tools_and_has_no_json_reply_contract():

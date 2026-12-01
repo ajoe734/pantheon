@@ -192,6 +192,190 @@ class QuarantineEventException(ProjectionStoreException):
     """Raised or recorded when an event is quarantined."""
 
 
+class ProjectionConcurrentIndexError(ProjectionStoreException):
+    """The bounded CONCURRENTLY migration step failed closed.
+
+    ``phase`` is one of ``preflight``, ``drop_invalid``, ``create``, ``verify``.
+    ``cleanup`` is ``completed``, ``not_needed``, ``not_attempted`` or
+    ``not_completed``. ``residue`` names the only INVALID index this attempt may
+    leave behind; the next bootstrap drops and rebuilds it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        index: str | None,
+        phase: str,
+        cleanup: str,
+        residue: tuple[str, ...] = (),
+        budget_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.index = index
+        self.phase = phase
+        self.cleanup = cleanup
+        self.residue = residue
+        self.budget_seconds = budget_seconds
+
+
+# Only the index a CONCURRENTLY migration statement itself creates is ever
+# dropped by the runner. Schema-qualified names are accepted; the bare name is
+# what pg_class stores inside the projection schema.
+_CONCURRENT_CREATE_INDEX_RE = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:\"?\w+\"?\s*\.\s*)?\"?(\w+)\"?\s+ON\b",
+    re.IGNORECASE,
+)
+
+
+def _concurrent_index_name(statement: str) -> str | None:
+    match = _CONCURRENT_CREATE_INDEX_RE.search(statement)
+    return match.group(1) if match else None
+
+
+@dataclass(frozen=True)
+class _ExpectedIndex:
+    name: str
+    table: str
+    unique: bool
+    method: str
+    partial: bool
+    key_columns: int
+    # (normalized key, desc, opclass, nulls_first, explicit collation)
+    keys: tuple[tuple[str, bool, str | None, bool, str | None], ...] = ()
+    predicate: str = ""
+    include_columns: int = 0
+
+
+_SQL_TOKEN_RE = re.compile(r"('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")")
+_SIMPLE_IDENT_RE = re.compile(r"[a-z_][a-z0-9_$]*")
+
+
+def _norm_sql(text: str) -> str:
+    """Compare-only normalization that preserves literal/quoted-identifier semantics.
+
+    Outside quotes: drop deparse-noise text casts, parens, whitespace and case. String literals are
+    kept verbatim (case-sensitive); quoted identifiers are unquoted only when the
+    quotes are redundant (simple lowercase name), otherwise kept verbatim.
+    """
+    out: list[str] = []
+    for part in _SQL_TOKEN_RE.split(text):
+        if not part:
+            continue
+        if part[0] == "'":
+            out.append(part)
+        elif part[0] == '"':
+            inner = part[1:-1]
+            out.append(inner if _SIMPLE_IDENT_RE.fullmatch(inner) else part)
+        else:
+            # Only the text cast PostgreSQL's deparse adds to varchar/text
+            # columns and string literals is proven noise; every other cast
+            # (e.g. ::name) changes semantics and is preserved.
+            part = re.sub(
+                r"::\s*(?:text|character\s+varying|varchar)\b(?!\s*\[)", "", part,
+                flags=re.IGNORECASE,
+            )
+            part = re.sub(r"::\s*", "::", part)
+            out.append(re.sub(r"[\s()]", "", part).lower())
+    return "".join(out)
+
+
+def _parse_key_item(item: str) -> tuple[str, bool, str | None, bool, str | None]:
+    item = item.strip()
+    desc = False
+    nulls_first: bool | None = None
+    m = re.search(r"\s+(ASC|DESC)?(?:\s*NULLS\s+(FIRST|LAST))?\s*$", item, re.IGNORECASE)
+    if m and (m.group(1) or m.group(2)):
+        desc = (m.group(1) or "").upper() == "DESC"
+        if m.group(2):
+            nulls_first = m.group(2).upper() == "FIRST"
+        item = item[:m.start()].strip()
+    if nulls_first is None:
+        nulls_first = desc  # PostgreSQL default: ASC NULLS LAST, DESC NULLS FIRST
+    collation = None
+    m = re.search(r'\s+COLLATE\s+("(?:[^"]|"")*"|\w+)', item, re.IGNORECASE)
+    if m:
+        collation = m.group(1).strip('"')
+        item = (item[:m.start()] + item[m.end():]).strip()
+    opclass = None
+    m = re.search(r"\s+(\w+)\s*$", item)
+    if m and not item.endswith(")") and re.search(r"\s", item):
+        opclass = m.group(1).lower()
+        item = item[:m.start()].strip()
+    return _norm_sql(item), desc, opclass, nulls_first, collation
+
+
+def _split_top_level(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    cur = ""
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur)
+    return parts
+
+
+_CONCURRENT_INDEX_SHAPE_RE = re.compile(
+    r"\bCREATE\s+(?P<unique>UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:\"?\w+\"?\s*\.\s*)?\"?(?P<name>\w+)\"?\s+ON\s+(?:ONLY\s+)?"
+    r"(?:\"?\w+\"?\s*\.\s*)?\"?(?P<table>\w+)\"?\s*"
+    r"(?:USING\s+(?P<method>\w+)\s*)?\(",
+    re.IGNORECASE,
+)
+
+
+def _include_count(tail: str) -> int:
+    m = re.match(r"\s*INCLUDE\s*\(", tail, re.IGNORECASE)
+    if not m:
+        return 0
+    depth, pos = 1, m.end()
+    while pos < len(tail) and depth:
+        depth += {"(": 1, ")": -1}.get(tail[pos], 0)
+        pos += 1
+    return len(_split_top_level(tail[m.end():pos - 1]))
+
+
+def _expected_concurrent_index(statement: str) -> _ExpectedIndex | None:
+    """Bind a CONCURRENTLY statement to the table and shape it must produce."""
+    match = _CONCURRENT_INDEX_SHAPE_RE.search(statement)
+    if not match:
+        return None
+    start = match.end()
+    depth = 1
+    pos = start
+    while pos < len(statement) and depth:
+        depth += {"(": 1, ")": -1}.get(statement[pos], 0)
+        pos += 1
+    key_text = statement[start:pos - 1]
+    tail = statement[pos:]
+    return _ExpectedIndex(
+        name=match.group("name"),
+        table=match.group("table"),
+        unique=bool(match.group("unique")),
+        method=(match.group("method") or "btree").lower(),
+        partial=bool(re.search(r"\bWHERE\b", tail, re.IGNORECASE)),
+        key_columns=len(_split_top_level(key_text)),
+        keys=tuple(_parse_key_item(k) for k in _split_top_level(key_text)),
+        include_columns=_include_count(tail),
+        predicate=_norm_sql(where.group(1)) if (where := re.search(
+            r"\bWHERE\b(.*)$", tail, re.IGNORECASE | re.DOTALL)) else "",
+    )
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    return getattr(exc, "sqlstate", None) in {"55P03", "57014"}
+
+
 @dataclass(frozen=True)
 class ControllerStateRow:
     controller_id: str
@@ -724,25 +908,277 @@ class ProjectionStore:
                 _apply_grants(cur, runtime_role)
 
         if concurrent_files:
+            statements = []
+            for migration_file in concurrent_files:
+                content = migration_file.read_text(encoding="utf-8").replace(DEFAULT_PROJECTION_SCHEMA, self.schema)
+                statements.extend(stmt.strip() for stmt in content.split(";") if stmt.strip())
             with self._connect_db(
                 statement_timeout_seconds=stmt_timeout,
                 lock_timeout_seconds=lk_timeout,
                 autocommit=True,
             ) as conn, conn.cursor() as cur:
-                cur.execute(
-                    "SELECT c.relname FROM pg_index i "
-                    "JOIN pg_class c ON c.oid = i.indexrelid "
-                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE n.nspname = %s AND NOT i.indisvalid",
-                    (self.schema,),
+                self._apply_concurrent_statements(cur, statements, budget_seconds=stmt_timeout)
+
+    def _apply_concurrent_statements(
+        self,
+        cur: Any,
+        statements: Sequence[str],
+        *,
+        budget_seconds: float,
+    ) -> None:
+        """Run CONCURRENTLY migration statements under one absolute deadline.
+
+        CREATE/DROP INDEX CONCURRENTLY wait for writers and for every older
+        snapshot in the database through lock waits, so a short lock_timeout
+        fails them whenever any transaction stays open briefly. Each statement
+        instead gets statement_timeout = lock_timeout = the time left in the
+        step. The whole step (catalog reads, repair, SQL, cleanup, verification)
+        ends by ``budget_seconds``. A CREATE may use all of it so a blocker that
+        ends anywhere inside the budget still lets the build succeed; if the
+        budget is spent no cleanup time remains and the statement's own named
+        INVALID index is reported as residue for the next bootstrap. Only indexes these
+        statements name are ever dropped; any other INVALID index fails closed.
+        """
+        started = time.monotonic()
+        final_deadline = started + budget_seconds
+        main_deadline = final_deadline
+        schema = self.schema
+        known: list[str] = []
+        expected: dict[str, _ExpectedIndex] = {}
+        for stmt in statements:
+            exp = _expected_concurrent_index(stmt)
+            if exp and exp.name not in expected:
+                expected[exp.name] = exp
+                known.append(exp.name)
+
+        def _mismatches(deadline: float) -> list[str]:
+            """Existing objects with a migration index name but another identity."""
+            _run(
+                "SELECT c.relname, t.relname, i.indisunique, am.amname, "
+                "i.indpred IS NOT NULL, i.indnkeyatts, "
+                "(SELECT array_agg(pg_get_indexdef(i.indexrelid, k, true) ORDER BY k) "
+                " FROM generate_series(1, i.indnkeyatts) k), "
+                "i.indoption::int2[], "
+                "(SELECT array_agg(CASE WHEN i.indcollation[k - 1] = COALESCE("
+                "  (SELECT a.attcollation FROM pg_attribute a WHERE a.attrelid = i.indrelid "
+                "   AND i.indkey[k - 1] > 0 AND a.attnum = i.indkey[k - 1]), "
+                "  (SELECT ty.typcollation FROM pg_opclass oc2 "
+                "   JOIN pg_type ty ON ty.oid = oc2.opcintype "
+                "   WHERE oc2.oid = i.indclass[k - 1])) "
+                " THEN NULL ELSE (SELECT co.collname FROM pg_collation co "
+                "   WHERE co.oid = i.indcollation[k - 1]) END ORDER BY k) "
+                " FROM generate_series(1, i.indnkeyatts) k), "
+                "i.indnatts, "
+                "(SELECT array_agg(oc.opcname || ':' || oc.opcdefault::text ORDER BY o.ord) "
+                " FROM unnest(i.indclass::oid[]) WITH ORDINALITY o(oid, ord) "
+                " JOIN pg_opclass oc ON oc.oid = o.oid), "
+                "pg_get_expr(i.indpred, i.indrelid) "
+                "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "JOIN pg_class t ON t.oid = i.indrelid "
+                "JOIN pg_am am ON am.oid = c.relam "
+                "WHERE n.nspname = %s AND t.relnamespace = n.oid AND c.relname = ANY(%s) "
+                "ORDER BY c.relname",
+                (schema, known),
+                deadline=deadline,
+            )
+            bad: list[str] = []
+            seen: set[str] = set()
+            for (relname, table, uniq, method, partial, nkeys,
+                 keydefs, indopt, colls, natts, opcs, pred) in cur.fetchall():
+                seen.add(relname)
+                exp = expected[relname]
+                if (table, bool(uniq), method, bool(partial), nkeys) != (
+                    exp.table, exp.unique, exp.method, exp.partial, exp.key_columns,
+                ) or natts != exp.key_columns + exp.include_columns:
+                    bad.append(relname)
+                    continue
+                actual_keys = []
+                for kdef, opt, coll, opc in zip(keydefs, indopt, colls, opcs):
+                    opname, is_default = opc.rsplit(":", 1)
+                    actual_keys.append((
+                        _norm_sql(re.sub(r'\s+COLLATE\s+("(?:[^"]|"")*"|\w+)', "", kdef,
+                                         flags=re.IGNORECASE)), bool(opt & 1),
+                        None if is_default == "true" else opname.lower(),
+                        bool(opt & 2), coll,
+                    ))
+                if tuple(actual_keys) != exp.keys or _norm_sql(pred or "") != exp.predicate:
+                    bad.append(relname)
+            # An index of that name on a table in another schema cannot exist
+            # (names are schema-scoped), but a non-index relation could.
+            _run(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relname = ANY(%s) AND c.relkind NOT IN ('i','I') "
+                "ORDER BY 1",
+                (schema, known),
+                deadline=deadline,
+            )
+            bad += [r[0] for r in cur.fetchall() if r[0] not in bad]
+            return bad
+
+        def _fail(message: str, *, index: str | None, phase: str, cleanup: str,
+                  residue: tuple[str, ...] = (), cause: BaseException | None = None) -> None:
+            elapsed = time.monotonic() - started
+            full = (
+                f"Projection concurrent migration failed closed: phase={phase} "
+                f"index={index or '-'} cleanup={cleanup} "
+                f"residue={','.join(residue) or 'none'} elapsed={elapsed:.1f}s "
+                f"budget={budget_seconds:.1f}s. {message}"
+            )
+            logger.error(full)
+            raise ProjectionConcurrentIndexError(
+                full, index=index, phase=phase, cleanup=cleanup,
+                residue=residue, budget_seconds=budget_seconds,
+            ) from cause
+
+        def _run(sql: str, params: Any = None, *, deadline: float) -> None:
+            remaining_ms = int((deadline - time.monotonic()) * 1000.0)
+            if remaining_ms < 1:
+                raise TimeoutError("concurrent migration budget exhausted before statement")
+            cur.execute(f"SET statement_timeout = {remaining_ms}")
+            cur.execute(f"SET lock_timeout = {remaining_ms}")
+            if params is None:
+                cur.execute(sql)
+            else:
+                cur.execute(sql, params)
+
+        def _invalid_indexes(names: Sequence[str] | None, *, deadline: float) -> list[str]:
+            sql = (
+                "SELECT c.relname FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND NOT i.indisvalid"
+            )
+            params: tuple[Any, ...] = (schema,)
+            if names is not None:
+                sql += " AND c.relname = ANY(%s)"
+                params = (schema, list(names))
+            _run(sql + " ORDER BY c.relname", params, deadline=deadline)
+            return [row[0] for row in cur.fetchall()]
+
+        def _reindex_residue(*, deadline: float) -> list[str]:
+            # REINDEX CONCURRENTLY leftovers, valid or not, are never expected.
+            _run(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relkind IN ('i','I') "
+                "AND c.relname ~ '_cc(new|old)[0-9]*$' ORDER BY 1",
+                (schema,),
+                deadline=deadline,
+            )
+            return [row[0] for row in cur.fetchall()]
+
+        def _drop(name: str, *, deadline: float) -> None:
+            _run(f'DROP INDEX CONCURRENTLY IF EXISTS "{schema}"."{name}"', deadline=deadline)
+
+        try:
+            try:
+                invalid = _invalid_indexes(None, deadline=main_deadline)
+            except Exception as exc:  # noqa: BLE001
+                _fail("Could not read index validity.", index=None, phase="preflight",
+                      cleanup="not_attempted", cause=exc)
+            try:
+                mismatched = _mismatches(main_deadline)
+            except Exception as exc:  # noqa: BLE001
+                _fail("Could not read index identity.", index=None, phase="preflight",
+                      cleanup="not_attempted", cause=exc)
+            if mismatched:
+                _fail(
+                    "Existing objects use a migration index name but are not the expected index "
+                    f"(wrong table or definition): {', '.join(mismatched)}. Nothing was changed; "
+                    "inspect and resolve them manually.",
+                    index=mismatched[0], phase="preflight", cleanup="not_attempted",
                 )
-                for (idx_name,) in cur.fetchall():
-                    cur.execute(f'REINDEX INDEX CONCURRENTLY "{self.schema}"."{idx_name}"')
-                for migration_file in concurrent_files:
-                    content = migration_file.read_text(encoding="utf-8").replace(DEFAULT_PROJECTION_SCHEMA, self.schema)
-                    for stmt in content.split(";"):
-                        if stmt.strip():
-                            cur.execute(stmt.strip())
+            try:
+                residue_idx = _reindex_residue(deadline=main_deadline)
+            except Exception as exc:  # noqa: BLE001
+                _fail("Could not read _ccnew/_ccold residue.", index=None, phase="preflight",
+                      cleanup="not_attempted", cause=exc)
+            if residue_idx:
+                _fail(
+                    "REINDEX _ccnew/_ccold index residue exists (valid or INVALID): "
+                    f"{', '.join(residue_idx)}. Nothing was changed; inspect and resolve it manually.",
+                    index=residue_idx[0], phase="preflight", cleanup="not_attempted",
+                )
+            unexpected = [name for name in invalid if name not in known]
+            if unexpected:
+                _fail(
+                    "INVALID indexes not named by any CONCURRENTLY migration statement "
+                    f"(possibly REINDEX _ccnew/_ccold leftovers): {', '.join(unexpected)}. "
+                    "Nothing was changed; inspect and resolve them manually.",
+                    index=unexpected[0], phase="preflight", cleanup="not_attempted",
+                )
+            for name in invalid:
+                # A failed CONCURRENTLY build leaves its named entry INVALID.
+                # Drop and recreate it instead of REINDEX, which would add _ccnew.
+                logger.warning("Dropping INVALID migration index %s.%s before rebuild", schema, name)
+                try:
+                    _drop(name, deadline=main_deadline)
+                except Exception as exc:  # noqa: BLE001
+                    _fail(
+                        f"Could not drop pre-existing INVALID index ({exc}). It is unchanged "
+                        "and the next bootstrap retries after the blocking transaction ends.",
+                        index=name, phase="drop_invalid", cleanup="not_attempted",
+                        residue=(name,), cause=exc,
+                    )
+            for stmt in statements:
+                name = _concurrent_index_name(stmt)
+                if name is None:
+                    _run(stmt, deadline=main_deadline)
+                    continue
+                try:
+                    _run(stmt, deadline=main_deadline)
+                except Exception as exc:  # noqa: BLE001
+                    wait = "lock/snapshot wait" if _is_timeout_error(exc) or isinstance(exc, TimeoutError) else "error"
+                    cleanup = "not_needed"
+                    residue: tuple[str, ...] = ()
+                    try:
+                        if _invalid_indexes([name], deadline=final_deadline):
+                            _drop(name, deadline=final_deadline)
+                            cleanup = "completed"
+                    except Exception:  # noqa: BLE001
+                        cleanup = "not_completed"
+                        residue = (name,)
+                    _fail(
+                        f"CREATE INDEX CONCURRENTLY ended by {wait}: {exc}. "
+                        + ("The INVALID index remains and is never treated as deployed; the next "
+                           "bootstrap drops and rebuilds it after the blocking transaction ends."
+                           if residue else "No INVALID index from this attempt remains."),
+                        index=name, phase="create", cleanup=cleanup, residue=residue, cause=exc,
+                    )
+            try:
+                _run(
+                    "SELECT m.name FROM unnest(%s::text[]) AS m(name) WHERE NOT EXISTS ("
+                    "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "JOIN pg_class t ON t.oid = i.indrelid "
+                    "WHERE n.nspname = %s AND c.relname = m.name AND i.indisvalid AND i.indisready "
+                    "AND t.relnamespace = n.oid AND t.relname = (SELECT x.tbl FROM unnest(%s::text[], %s::text[]) AS x(nm, tbl) WHERE x.nm = m.name)) "
+                    "ORDER BY 1",
+                    (known, schema, known, [expected[n].table for n in known]),
+                    deadline=final_deadline,
+                )
+                not_valid = [row[0] for row in cur.fetchall()]
+                not_valid += [n for n in _invalid_indexes(None, deadline=final_deadline) if n not in not_valid]
+                not_valid += [n for n in _mismatches(final_deadline) if n not in not_valid]
+                not_valid += [n for n in _reindex_residue(deadline=final_deadline) if n not in not_valid]
+            except Exception as exc:  # noqa: BLE001
+                _fail("Could not verify index validity.", index=None, phase="verify",
+                      cleanup="not_needed", cause=exc)
+            if not_valid:
+                _fail(
+                    f"Indexes missing or INVALID after apply: {', '.join(not_valid)}.",
+                    index=not_valid[0], phase="verify", cleanup="not_needed",
+                )
+            logger.info(
+                "Projection concurrent migration step complete in %.1fs (budget %.1fs)",
+                time.monotonic() - started, budget_seconds,
+            )
+        finally:
+            try:
+                cur.execute("RESET statement_timeout")
+                cur.execute("RESET lock_timeout")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _controller_query(self, *, for_update: bool = False) -> str:
         lock_clause = " FOR UPDATE" if for_update else ""
