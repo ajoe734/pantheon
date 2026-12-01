@@ -376,7 +376,7 @@ def test_mock_unit_reload_uses_constant_connection(monkeypatch):
         mock.MagicMock(connect=lambda dsn: CountingFakeConn()),
     )
 
-    repo = PostgresSourceEvidenceRepository(dsn="postgresql://test@example/db", bootstrap=False)
+    repo = PostgresSourceEvidenceRepository(dsn="postgresql://test@example/db", bootstrap=False, startup_replay=True)
 
     # Exactly 1 connection was opened during reload, even with 1000 bundles!
     assert connect_count == 1

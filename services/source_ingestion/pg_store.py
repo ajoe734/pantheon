@@ -90,6 +90,16 @@ _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
 # Hard owner cap for one connector-scoped source-record page.
 SOURCE_RECORD_PAGE_MAX = 1000
 
+# SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201: construction no longer replays every stored row into
+# process memory.  Every read already goes to PostgreSQL; the replay only fed the inherited in-memory dedupe on
+# writes, so writes now dedupe against the indexed owner rows instead.  "1" restores the full replay at start
+# (the behaviour before this task) as an operator fallback.
+EVIDENCE_STARTUP_REPLAY_ENV = "SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY"
+
+
+def _startup_replay_enabled() -> bool:
+    return os.getenv(EVIDENCE_STARTUP_REPLAY_ENV, "0").strip().lower() in ("1", "true", "yes")
+
 
 def _quote_pg(identifier: str) -> str:
     parts = identifier.split(".")
@@ -136,6 +146,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         table: str = "source_ingest.source_evidence",
         bootstrap: bool = True,
         max_connections: int = 5,
+        startup_replay: bool | None = None,
     ) -> None:
         if not dsn:
             raise ValueError("Postgres DSN is required for PostgresSourceEvidenceRepository")
@@ -145,6 +156,9 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self.path = f"postgres:{table}"
         self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=max_connections)
         self._replaying = False
+        # Lazy (default): nothing is held in process memory; reads and write dedupe query the owner table.
+        self.startup_replay = _startup_replay_enabled() if startup_replay is None else bool(startup_replay)
+        self.startup_facts: Dict[str, Any] = {}
         super().__init__()
         if bootstrap:
             self._bootstrap()
@@ -431,8 +445,31 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} ON {self.table} {index_expr}"
             )
 
+    def _stored_size_facts(self) -> Dict[str, Any]:
+        """Planner row estimate and on-disk bytes: catalogue reads whose cost does not grow with the table."""
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT GREATEST(c.reltuples, 0)::bigint, pg_total_relation_size(c.oid) "
+                    "FROM pg_class c WHERE c.oid = %s::regclass",
+                    (self.table,),
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 - facts only; never fails construction
+            return {"stored_size_error": type(exc).__name__}
+        row = row[0] if row else None
+        if not isinstance(row, (tuple, list, dict)) or len(row) < 2:
+            return {}
+        values = list(row.values()) if isinstance(row, dict) else list(row)
+        return {"stored_rows_estimate": int(values[0] or 0), "table_bytes": int(values[1] or 0)}
+
     def reload(self) -> None:
         self.clear()
+        facts: Dict[str, Any] = {"mode": "replay" if self.startup_replay else "lazy"}
+        facts.update(self._stored_size_facts())
+        if not self.startup_replay:
+            facts.update({"rows_read": 0, "bytes_read": 0, "source_records": 0, "evidence_items": 0})
+            self.startup_facts = facts
+            return
         self._replaying = True
         try:
             with self._get_connection() as conn:
@@ -440,6 +477,11 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                     f"SELECT record_type, payload FROM {self.table} ORDER BY append_id ASC"
                 )
                 rows = cursor.fetchall()
+            facts["rows_read"] = len(rows)
+            facts["bytes_read"] = sum(
+                len(p) if isinstance(p, (str, bytes)) else 0
+                for p in ((r[1] if isinstance(r, tuple) else r.get("payload")) for r in rows)
+            )
             records_by_type: Dict[str, list[Any]] = {
                 record_type: [] for record_type in _EVIDENCE_REPLAY_ORDER
             }
@@ -465,8 +507,11 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                         InMemoryEvidenceRepository.add_bundle(self, obj)
                     elif isinstance(obj, KnowledgeObject):
                         InMemoryEvidenceRepository.add_knowledge_object(self, obj)
+            facts["source_records"] = len(self._source_records)
+            facts["evidence_items"] = len(self._evidence_items)
         finally:
             self._replaying = False
+            self.startup_facts = facts
 
     def _upsert(self, record_type: str, record_id: str, payload: Dict[str, Any], tenant_id: str | None = None) -> None:
         scoped_id = _scoped_record_id(tenant_id, record_id)
@@ -509,7 +554,31 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self._knowledge_objects.pop(knowledge_object.knowledge_object_id, None)
         self._knowledge_objects_by_tenant.pop((knowledge_object.tenant_id, knowledge_object.knowledge_object_id), None)
 
+    def _lazy_dedupe_hit(self, record_type: str, metadata: Any, tenant_id: str | None, own_id: str) -> Any | None:
+        """The stored record that already owns this dedupe key for this tenant, read from the indexed owner table."""
+        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
+        value = metadata.get(field) if isinstance(metadata, dict) else None
+        key = str(value).strip() if value not in (None, "") else ""
+        if not key:
+            return None
+        existing = self._read_by_dedupe(record_type, field, key, tenant_id)
+        if existing is None:
+            return None
+        existing_id = existing.source_id if record_type == "source_record" else existing.evidence_item_id
+        return existing if existing_id != own_id else None
+
     def add_source_record(self, source: SourceRecord) -> SourceRecord:
+        if not self.startup_replay:
+            existing = self._lazy_dedupe_hit("source_record", source.metadata, source.tenant_id, source.source_id)
+            if existing is not None:
+                return existing
+            self._upsert("source_record", source.source_id, source.to_dict(), tenant_id=source.tenant_id)
+            # Mirror the write into the source-record map the runtime's latest-record readback keeps
+            # (``_sync_and_list_source_records``): an upsert keeps its append_id, so the readback's
+            # append_id cursor would not see an in-place update.  No dedupe index is kept here.
+            self._source_records[source.source_id] = source
+            self._source_records_by_tenant[(source.tenant_id, source.source_id)] = source
+            return source
         stored = super().add_source_record(source)
         if stored.source_id == source.source_id:
             try:
@@ -520,6 +589,14 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         return stored
 
     def add_evidence_item(self, item: EvidenceItem) -> EvidenceItem:
+        if not self.startup_replay:
+            if self.get_source_record(item.source_id, tenant_id=item.tenant_id) is None:
+                raise EvidenceValidationError(f"EvidenceItem references unknown source_id: {item.source_id}")
+            existing = self._lazy_dedupe_hit("evidence_item", item.metadata, item.tenant_id, item.evidence_item_id)
+            if existing is not None:
+                return existing
+            self._upsert("evidence_item", item.evidence_item_id, item.to_dict(), tenant_id=item.tenant_id)
+            return item
         stored = super().add_evidence_item(item)
         if stored.evidence_item_id == item.evidence_item_id:
             try:
@@ -530,6 +607,12 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         return stored
 
     def add_bundle(self, bundle: EvidenceBundle) -> EvidenceBundle:
+        if not self.startup_replay:
+            # The inherited checks read every reference through this class (PostgreSQL); nothing is retained.
+            stored = super().add_bundle(bundle)
+            self._rollback_bundle(stored)
+            self._upsert("evidence_bundle", stored.evidence_bundle_id, stored.to_dict(), tenant_id=stored.tenant_id)
+            return stored
         stored = super().add_bundle(bundle)
         try:
             self._upsert("evidence_bundle", stored.evidence_bundle_id, stored.to_dict(), tenant_id=stored.tenant_id)
@@ -539,6 +622,11 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         return stored
 
     def add_knowledge_object(self, knowledge_object: KnowledgeObject) -> KnowledgeObject:
+        if not self.startup_replay:
+            stored = super().add_knowledge_object(knowledge_object)
+            self._rollback_knowledge_object(stored)
+            self._upsert("knowledge_object", stored.knowledge_object_id, stored.to_dict(), tenant_id=stored.tenant_id)
+            return stored
         stored = super().add_knowledge_object(knowledge_object)
         try:
             self._upsert("knowledge_object", stored.knowledge_object_id, stored.to_dict(), tenant_id=stored.tenant_id)

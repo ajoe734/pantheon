@@ -798,15 +798,23 @@ class DistillationJobQueue:
             with connection:
                 yield connection
 
+    def _open_integrity_check(self, connection: sqlite3.Connection) -> None:
+        """Whole-file check before any schema write (reads every page, so its cost grows with the file).
+
+        ``IngestDistillationJobQueue`` (source-ingest runtime) replaces it with a bounded open check and runs this
+        same whole-file check after construction (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201).
+        """
+        # Never rename a live SQLite family or silently discard its outbox,
+        # inbox, leases and DLQ. Recovery requires all users to be quiesced.
+        checks = connection.execute("PRAGMA quick_check").fetchall()
+        if len(checks) != 1 or checks[0][0] != "ok":
+            raise sqlite3.DatabaseError(
+                "distillation queue integrity check failed; offline recovery required"
+            )
+
     def _bootstrap(self) -> None:
         with self._connect() as connection:
-            # Never rename a live SQLite family or silently discard its outbox,
-            # inbox, leases and DLQ. Recovery requires all users to be quiesced.
-            checks = connection.execute("PRAGMA quick_check").fetchall()
-            if len(checks) != 1 or checks[0][0] != "ok":
-                raise sqlite3.DatabaseError(
-                    "distillation queue integrity check failed; offline recovery required"
-                )
+            self._open_integrity_check(connection)
             # First-time rollback->WAL conversion returns SQLITE_BUSY at once
             # (the busy handler is not consulted) when a peer is initializing
             # the same fresh file. Retry only that, within the 30s busy bound.
