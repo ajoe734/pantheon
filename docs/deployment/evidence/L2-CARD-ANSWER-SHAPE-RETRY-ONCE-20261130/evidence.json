@@ -15,6 +15,23 @@
     "outcome_audit": "Prefix existing paid-outcome event detail with model_answer_shape_retry:<job_id>: ; outcome, usage and 500-character detail cap preserved. No extra event/table."
   },
   "validation": {
+    "fixture_dependency_refresh_20261201": {
+      "base": "380f04dd840a842af3564854180f937e02a57009",
+      "tested_head": "151a4384baa2c21be4cb95124814ed9e2efad3b5",
+      "refresh": "Merged current origin/dev without conflicts, preserving published history and normal non-force publication. Includes completed Paper fixture dependency #8146. Requires fresh Claude2 review of the published head including this manifest.",
+      "provision": "timeout 90s python3 scripts/dev/provision_python_distribution.py; exit 0; checkout-scoped interpreter verified from foreign cwd without PYTHONPATH.",
+      "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_semantic_extraction.py",
+      "exit_code": 0,
+      "passed": 410,
+      "seconds": 119.27,
+      "log_sha256": "8c0ae1ef21f573586eb17a2ec293b8e6c9706bf824d63867fd2f393eca6c10ee",
+      "register_awk_output": "144 7\n333 6\n334 6\n812 6",
+      "register_discovery_row": "375 5",
+      "register_disposition": "Four pre-existing non-five-field rows remain unchanged relative to the refreshed base; only task-owned discovery residual clause differs.",
+      "whitespace": "git diff --check origin/dev...HEAD and git diff --check: exit 0",
+      "ci_plan": "One normal PR synchronization run at the newly published exact head. Preserve the 500 ms market snapshot threshold and every required check. Prior failed results remain failures; if the budget fails again, hand the new run to its existing owner without repeated reruns. Terminal CI results belong in the governed handoff against the frozen head.",
+      "hosted": "No deployment or hosted acceptance claimed. First-24h proof and separate post-#8121 backlog readback remain pending."
+    },
     "focused": "15 passed (answer_shape or http_validation); includes event annotation assertions",
     "full_command": "timeout 300s /tmp/l2-answer-shape-venv/bin/python -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py",
     "earlier_runs": [
@@ -219,6 +236,14 @@
     "limitations": "Probe exits nonzero until a full 24h window has elapsed and at least one retry has a paid outcome. A crash between existing event recording and tagging leaves missing evidence, never a fabricated pass."
   },
   "residual_findings": [
+    {
+      "class": "Required check that fails under CI load",
+      "owner": "market-data coordinator cb4f6795",
+      "finding": "PR #8137 head 5e9df6c51de5110981313954157a2da1448a7f66 failed Smoke acceptance: snapshot writer max 734 ms exceeds the unchanged 500 ms threshold. Cause remains unresolved; local passing measurements and passing identical checks on other heads do not erase the failure. Budget implementation/tests/design limits are outside this task scope and unchanged. Keep the existing coordination finding open after this branch refresh.",
+      "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46552679849/job/142329032395",
+      "unchanged_budget_script_blob": "af0ceaba23304dd3da4dcba83d6ab514ba848e86",
+      "unchanged_budget_test_blob": "2efaaf9473fddab2e0dd40aa6233e3a5e213de0d"
+    },
     {
       "class": "discovery/source_ingestion",
       "finding": "Adapter omits validation-failure token usage; exact shape above. Do not change adapter in this task."
