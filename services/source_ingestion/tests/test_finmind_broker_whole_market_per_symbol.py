@@ -257,3 +257,33 @@ def test_per_symbol_publication_observations_survive_retry(tmp_path):
     cursor = json.loads(fbb._cursor_path(tmp_path, DAY).read_text())
     assert cursor["first_observed_unix_by_symbol"] == {"2330": int(NOW.timestamp()) + 1, "1101": int(NOW.timestamp()) + 3600}
     assert cursor["last_empty_unix_by_symbol"]["1101"] == int(NOW.timestamp())
+
+
+def test_evening_window_explicit_budget_and_manual_default(tmp_path):
+    symbols = {str(1101 + i) for i in range(400)}
+    default = run(tmp_path / "manual", Fetcher(), symbols)
+    evening = run(tmp_path / "evening", Fetcher(), symbols, max_wall_seconds=2400)
+    assert default["max_wall_seconds"] == 480
+    assert default["status"] == "partial"
+    assert evening["max_wall_seconds"] == 2400
+    assert evening["status"] == "complete"
+    capped = run(tmp_path / "cap", Fetcher(), {"1101", "2330"}, max_wall_seconds=999999)
+    assert capped["max_wall_seconds"] == 2400
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_prelease_probe_checks_real_persisted_coverage_without_writes(tmp_path, monkeypatch, complete):
+    from scripts.tw_refresh_outcome_summary import broker_prelease_python
+    from datetime import date
+    expected = {"1101", "2330"}
+    run(tmp_path, Fetcher(), expected, max_requests=2 if complete else 1)
+    monkeypatch.setattr(fm, "latest_published_broker_session", lambda *a, **kw: date.fromisoformat(DAY))
+    monkeypatch.setattr(fbb, "traded_share_symbols", lambda *a: expected)
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setattr(fm.FinMindLiveFetcher, "fetch_broker_report", lambda *a: pytest.fail("provider request in prelease check"))
+    before = {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(SystemExit) as result:
+        exec(compile(broker_prelease_python(), "<broker-prelease>", "exec"), {})
+    assert result.value.code == (0 if complete else 1)
+    after = {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
+    assert before == after

@@ -95,7 +95,7 @@ def _profile_max_records(connector: str) -> int:
 def plan_run(schedule: str, finmind_token_present: bool) -> dict[str, object]:
     """Profiles, egress union and FinMind token flag of one run of the given cron schedule.
 
-    Morning crons skip the FinMind steps, afternoon crons skip TAIFEX/official/chip steps, a manual
+    Morning crons skip the FinMind steps, afternoon crons run fundamentals only, a manual
     dispatch (empty schedule) runs everything. FinMind profiles without the secret are skipped by their
     steps (missing_credential) and so do not count.
     """

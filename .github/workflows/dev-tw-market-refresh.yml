@@ -259,13 +259,13 @@ jobs:
         if: ${{ steps.broker_preflight.outputs.complete != 'true' && (github.event.schedule == '30 11,13 * * 1-5' || github.event_name == 'workflow_dispatch') }}
         id: finmind_refresh
         continue-on-error: true
-        timeout-minutes: ${{ github.event.schedule == '30 11,13 * * 1-5' && 47 || 15 }}
+        timeout-minutes: ${{ github.event.schedule == '30 11,13 * * 1-5' && 48 || 15 }}
         env:
           PANTHEON_DEPLOY_WORKTREE_ROOT: ${{ vars.DEV_DEPLOY_WORKTREE_ROOT }}
           TARGET_ENV: dev
-          SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2760 || 900 }}
-          DEV_DEPLOY_DEADLINE_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2760 || 840 }}
-          SOURCE_INGEST_BOUNDED_READY_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 240 || 600 }}
+          SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2820 || 900 }}
+          DEV_DEPLOY_DEADLINE_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2820 || 840 }}
+          SOURCE_INGEST_BOUNDED_READY_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 300 || 600 }}
           BROKER_WHOLE_MARKET_MAX_WALL_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2400 || 480 }}
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
           PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.ld }}/state.json

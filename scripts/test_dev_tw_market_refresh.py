@@ -62,21 +62,16 @@ def test_finmind_refresh_skipped_before_broker_publication_crons():
     cond = str(fm.get("if") or "")
 
     def runs(schedule):
-        # Evaluate the simple `!=` / `&&` condition for a given schedule value.
-        expr = cond.replace("${{", "").replace("}}", "").strip()
-        parts = [p.strip() for p in expr.split("&&")]
-        for part in parts:
-            m = re.fullmatch(r"github\.event\.schedule != '([^']+)'", part)
-            assert m, f"unexpected condition term: {part}"
-            if schedule == m.group(1):
-                return False
-        return True
+        expr = cond.removeprefix("${{").removesuffix("}}").strip()
+        expr = expr.replace("steps.broker_preflight.outputs.complete", "'false'")
+        expr = expr.replace("github.event.schedule", repr(schedule))
+        expr = expr.replace("github.event_name", repr("workflow_dispatch" if schedule is None else "schedule"))
+        return eval(expr.replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
 
-    assert not runs("0 7 * * 1-5")
-    assert not runs("0 8 * * 1-5")
-    assert runs("30 10 * * 1-5")
-    assert runs("30 12 * * 1-5")
-    assert runs(None)  # workflow_dispatch
+    for schedule in ("0 7 * * 1-5", "0 8 * * 1-5", "30 10 * * 1-5", "30 12 * * 1-5"):
+        assert not runs(schedule)
+    assert runs("30 11,13 * * 1-5")
+    assert runs(None)  # workflow_dispatch keeps the original short profile
 
 
 def test_workflow_strict_absence_of_hardcoded_ips_and_fallbacks():
@@ -4128,8 +4123,14 @@ def test_broker_only_resume_schedules_match_workflow_and_preserve_other_profile_
             if step.get("id") in {"refresh", "taifex_refresh", "chip_refresh", "finmind_fundamentals_refresh"}:
                 assert f"github.event.schedule != '{cron}'" in step["if"]
     fm = next(s for s in steps if s.get("id") == "finmind_refresh")
-    assert fm["timeout-minutes"] == 15
-    assert fm["env"]["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] == 900
+    assert "48 || 15" in fm["timeout-minutes"]
+    assert "2820 || 900" in fm["env"]["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"]
+    assert "2400 || 480" in fm["env"]["BROKER_WHOLE_MARKET_MAX_WALL_SECONDS"]
+    assert len(BROKER_RESUME_SCHEDULES) == 1
+    assert schedules == {"0 7 * * 1-5", "0 8 * * 1-5", "30 10 * * 1-5", "30 12 * * 1-5", "30 11,13 * * 1-5"}
+    for cron in ("30 10 * * 1-5", "30 12 * * 1-5"):
+        assert "tw-finmind-broker-daily-report" not in plan_run(cron, True)["profiles"]
+    assert "github.event.schedule == '30 11,13 * * 1-5'" in fm["if"]
     acquire = next(s for s in steps if s.get("id") == "lease")
     assert acquire["run"].index("--broker-lease-window") < acquire["run"].index("--ttl-seconds")
     assert workflow["jobs"]["refresh"]["timeout-minutes"] == 150
@@ -4142,5 +4143,38 @@ def test_delayed_broker_run_refuses_lease_before_quiet_window(monkeypatch, capsy
         def now(cls, tz=None):
             return cls(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(summary, "datetime", Delayed)
-    assert summary.main(["--broker-lease-window", "0 22 * * 1-5"]) == 75
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 75
     assert "not acquired" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stamp,allowed", [("2026-12-01T22:19:59+00:00", True),
+                                           ("2026-12-01T22:20:00+00:00", False)])
+def test_dedicated_broker_lease_admission_reserves_3900_seconds(monkeypatch, stamp, allowed):
+    from scripts import tw_refresh_outcome_summary as summary
+    class Delayed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+    monkeypatch.setattr(summary, "datetime", Delayed)
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == (0 if allowed else 75)
+
+
+def test_completed_broker_preflight_skips_lease_and_runtime(tmp_path):
+    import subprocess
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+    steps = workflow["jobs"]["refresh"]["steps"]
+    preflight = next(s for s in steps if s.get("id") == "broker_preflight")
+    assert steps.index(preflight) < next(i for i,s in enumerate(steps) if s.get("id") == "lease")
+    for step_id in ("lease", "finmind_refresh"):
+        assert "steps.broker_preflight.outputs.complete != 'true'" in next(s for s in steps if s.get("id") == step_id)["if"]
+    # Execute the actual workflow step, replacing only the remote transport. Both success and
+    # unknown/old-image/SSH-error outcomes must map to the right lease admission decision.
+    for rc, expected in ((0, "true"), (1, "false"), (124, "false")):
+        output, summary = tmp_path / f"out-{rc}", tmp_path / f"summary-{rc}"
+        shell = preflight["run"].replace("timeout 90 scripts/dev_vm_ssh.sh exec", "remote_probe")
+        shell = f"remote_probe() {{ cat >/dev/null; return {rc}; }}\n" + shell
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", shell], cwd=ROOT,
+            env={**os.environ, "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)},
+            capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        assert output.read_text().strip() == f"complete={expected}"
