@@ -140,6 +140,9 @@ def project_template_evaluation(item: Any) -> Optional[Dict[str, Any]]:
     }
     if isinstance(row.get("attribution"), str):
         out["template_attribution"] = row["attribution"]
+    for key in ("evaluation_detail", "evaluation_detail_path"):
+        if isinstance(row.get(key), str):
+            out[key] = row[key]
     return out
 
 

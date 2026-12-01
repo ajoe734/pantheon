@@ -9,6 +9,8 @@ generation.
 from __future__ import annotations
 
 import hashlib
+import fcntl
+import re
 import json
 import os
 import threading
@@ -18,6 +20,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, date as _date_cls, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+from pathlib import Path
+from email.utils import parsedate_to_datetime
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -881,7 +885,14 @@ class FinMindTaiwanBrokerBulkBackfillAdapter(SourceConnectorProvider):
 
 
 class FinMindFetchError(RuntimeError):
-    """Raised when a FinMind live fetch fails for a non-credential reason."""
+    """A bounded, sanitized provider refusal, with safe quota metadata."""
+
+    def __init__(self, message: str, *, provider_msg: str = "", quota_meta: Mapping[str, Any] | None = None,
+                 request_sent: bool = True):
+        super().__init__(message)
+        self.request_sent = request_sent
+        self.provider_msg = provider_msg
+        self.quota_meta = dict(quota_meta or {})
 
 
 class FinMindCredentialError(FinMindFetchError):
@@ -930,6 +941,95 @@ def _extract_quota_meta(headers: Any) -> dict[str, Any]:
                     meta[meta_key] = str(raw_value).strip()
                 break
     return meta
+
+
+def sanitize_finmind_message(value: Any, token: str | None = None) -> str:
+    """Remove credentials BEFORE bounding the message (including provider token_tail echoes)."""
+    text = str(value)
+    if token:
+        text = text.replace(token, "[redacted]")
+    text = re.sub(r"(?i)[\"']?token_tail[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
+                  "[redacted]", text)
+    return text[:300]
+
+
+def _quota_pause_until(meta: Mapping[str, Any], stamp: float) -> float:
+    until = stamp
+    retry = meta.get("retry_after_seconds")
+    if retry is not None:
+        try:
+            until = max(until, stamp + float(retry))
+        except (ValueError, TypeError):
+            try:
+                until = max(until, parsedate_to_datetime(str(retry)).timestamp())
+            except (ValueError, TypeError, OverflowError):
+                until = max(until, stamp + 3600)
+    if any(str(meta.get(k)) == "0" for k in ("ratelimit_remaining", "quota_remaining")):
+        # Without a documented reset representation, conservatively wait a full rolling hour.
+        until = max(until, stamp + 3600)
+    return until
+
+
+def _shared_finmind_budget() -> Any:
+    data_root = os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT")
+    if not data_root and os.environ.get("SOURCE_INGEST_DATA_DIR"):
+        data_root = str(Path(os.environ["SOURCE_INGEST_DATA_DIR"]) / "market_data_store")
+    return FinMindSharedRequestBudget(Path(data_root)) if data_root else None
+
+
+class FinMindSharedRequestBudget:
+    """All hosted FinMind callers share a rolling 6000/h ledger; broker takes <=2400/h.
+
+    The dev lease excludes simultaneous refresh jobs, and flock also fences concurrent API workers.
+    A reservation is durable before network I/O, so crashes/restarts never refund a request. No tokens
+    or request URLs are persisted. Provider remaining/retry headers can only tighten this budget.
+    """
+
+    def __init__(self, root: Path, clock: Any = _time_mod.time):
+        self.path = root / "progress" / "finmind_request_budget.json"
+        self.clock = clock
+
+    def _update(self, *, broker: bool | None = None, meta: Mapping[str, Any] | None = None,
+                quota_refused: bool = False) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_suffix(".lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            stamp = self.clock()
+            try:
+                state = json.loads(self.path.read_text())
+            except FileNotFoundError:
+                state = {}
+            except (ValueError, OSError) as exc:
+                raise FinMindQuotaError("FinMind shared request ledger unreadable; no request sent", request_sent=False) from exc
+            events = [e for e in state.get("events", []) if float(e[0]) > stamp - 3600]
+            if broker is not None:
+                if (len(events) >= 6000 or (broker and sum(bool(e[1]) for e in events) >= 2400)
+                        or float(state.get("blocked_until", 0)) > stamp
+                        or (float(state.get("observed_until", 0)) > stamp and int(state.get("remaining", 6000)) <= 0)):
+                    raise FinMindQuotaError("FinMind rolling account (6000/h) or broker self-limit (2400/h) exhausted; no request sent", request_sent=False)
+                events.append([stamp, int(broker)])
+                if float(state.get("observed_until", 0)) > stamp:
+                    state["remaining"] = max(0, int(state.get("remaining", 6000)) - 1)
+            if meta is not None:
+                state["blocked_until"] = max(float(state.get("blocked_until", 0)), _quota_pause_until(meta, stamp),
+                                             stamp + 3600 if quota_refused else stamp)
+                remaining = [int(meta[k]) for k in ("ratelimit_remaining", "quota_remaining")
+                             if str(meta.get(k, "")).isdigit()]
+                if remaining:
+                    state.update(remaining=min(remaining), observed_until=stamp + 3600)
+            state["events"] = events
+            tmp = self.path.with_suffix(".tmp")
+            with tmp.open("w") as handle:
+                json.dump(state, handle, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp.replace(self.path)
+
+    def acquire(self, *, broker: bool) -> None:
+        self._update(broker=broker)
+
+    def observe(self, meta: Mapping[str, Any], *, quota_refused: bool = False) -> None:
+        self._update(meta=meta, quota_refused=quota_refused)
 
 
 # ---------------------------------------------------------------------------
@@ -1211,7 +1311,13 @@ class FinMindLiveFetcher:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """HTTP GET against FinMind API. Token is sent only as Authorization header."""
         raw, quota_meta = self._get_raw(url, token=token)
-        return self.parse_json_payload(raw, quota_meta)
+        try:
+            return self.parse_json_payload(raw, quota_meta)
+        except FinMindQuotaError:
+            budget = _shared_finmind_budget()
+            if budget:
+                budget.observe(quota_meta, quota_refused=True)
+            raise
 
     def _get_raw(
         self,
@@ -1220,6 +1326,9 @@ class FinMindLiveFetcher:
         token: str,
         max_bytes: int = _FINMIND_MAX_RESPONSE_BYTES,
     ) -> tuple[bytes, dict[str, Any]]:
+        budget = _shared_finmind_budget()
+        if budget:
+            budget.acquire(broker=urlsplit(url).path.endswith(FINMIND_BROKER_DAILY_REPORT_ENDPOINT))
         request = urllib.request.Request(
             url,
             headers={
@@ -1258,19 +1367,21 @@ class FinMindLiveFetcher:
         except urllib.error.HTTPError as exc:
             quota_meta.update(_extract_quota_meta(exc.headers))
             quota_meta["http_status"] = exc.code
-            if exc.code in (401, 403):
-                raise FinMindCredentialError(
-                    f"FinMind API rejected credentials (HTTP {exc.code}); "
-                    f"secret_ref_id={self.secret_ref_id!r}"
-                ) from exc
-            if exc.code == 402:
-                raise FinMindQuotaError(
-                    f"FinMind API quota exceeded (HTTP 402); "
-                    f"secret_ref_id={self.secret_ref_id!r}"
-                ) from exc
-            raise FinMindFetchError(f"FinMind API error HTTP {exc.code}: {exc.reason}") from exc
+            try:
+                body = json.loads(exc.read(16384).decode("utf-8"))
+                msg = sanitize_finmind_message(body.get("msg", "") if isinstance(body, Mapping) else "", token)
+            except (ValueError, UnicodeDecodeError, OSError):
+                msg = ""
+            if budget:
+                budget.observe(quota_meta, quota_refused=exc.code in (402, 429))
+            error = (FinMindCredentialError if exc.code in (401, 403) or "your level is" in msg.lower()
+                     else FinMindQuotaError if exc.code in (402, 429) else FinMindFetchError)
+            raise error(f"FinMind API error HTTP {exc.code}: {msg or sanitize_finmind_message(exc.reason, token)}",
+                        provider_msg=msg, quota_meta=quota_meta) from None
         except urllib.error.URLError as exc:
             raise FinMindFetchError(f"FinMind connection error: {exc.reason}") from exc
+        if budget:
+            budget.observe(quota_meta)
         return raw, quota_meta
 
     def parse_json_payload(
@@ -1294,12 +1405,10 @@ class FinMindLiveFetcher:
             except (ValueError, TypeError):
                 app_code = 0
             if app_code not in (200, 201):
-                msg = str(payload.get("msg") or f"FinMind API returned status {app_code}")
-                if app_code in (401, 403):
-                    raise FinMindCredentialError(f"FinMind auth error: {msg}")
-                if app_code == 402:
-                    raise FinMindQuotaError(f"FinMind quota error: {msg}")
-                raise FinMindFetchError(f"FinMind API status {app_code}: {msg}")
+                msg = sanitize_finmind_message(payload.get("msg") or f"FinMind API returned status {app_code}", self.resolve_token())
+                error = (FinMindCredentialError if app_code in (401, 403) or "your level is" in msg.lower()
+                         else FinMindQuotaError if app_code in (402, 429) else FinMindFetchError)
+                raise error(f"FinMind API status {app_code}: {msg}", provider_msg=msg, quota_meta=quota_meta)
             quota_meta["api_status"] = app_code
 
         return dict(payload), quota_meta

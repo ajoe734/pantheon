@@ -1,0 +1,125 @@
+{
+  "observed_at": "2026-12-01T10:40:18.831920+00:00",
+  "gateway_timeout_override": null,
+  "responses": {
+    "enabled": true
+  },
+  "pantheon-openclaw-gateway-1": {
+    "image_id": "sha256:f026384e42a59a0349c99d55a75315f05c4111cf54e40c2d180796d3806ece43",
+    "started_at": "2026-12-01T09:16:01.935730614Z",
+    "relevant_env": {}
+  },
+  "pantheon-persona-1": {
+    "image_id": "sha256:b30ddcc52e4e49462246611763e2d0b56be424ae5cfbe977052f19139b9e7d38",
+    "started_at": "2026-12-01T09:10:37.441781007Z",
+    "relevant_env": {
+      "PANTHEON_BFF_OODA_PACKET_STORE": "/data/bff/ooda_packets.json",
+      "PERSONA_DAILY_CYCLE_ENABLED": "true"
+    }
+  },
+  "timeout-0Cw4kcol.js": {
+    "sha256": "886d004daf70578e3a48642aaed69bab242186edbff2eaa53449d4e680f76dc2",
+    "selected_source": [
+      {
+        "line": 8,
+        "text": "const DEFAULT_AGENT_TIMEOUT_SECONDS = 2880 * 60;"
+      }
+    ]
+  },
+  "openresponses-http-w_kw_YU5.js": {
+    "sha256": "2c5aab9388e3915a53dd7fabdd2346f903d94018f3fdfbc241b68f6eb48c4c2a",
+    "selected_source": [
+      {
+        "line": 814,
+        "text": "const stopWatchingDisconnect = watchClientDisconnect(req, res, abortController);"
+      },
+      {
+        "line": 1092,
+        "text": "stopWatchingDisconnect = watchClientDisconnect(req, res, abortController, () => {"
+      }
+    ]
+  },
+  "http-common-CX1WCKcv.js": {
+    "sha256": "29b04545c0b5019de2df321b6d440302cdd4e07ca9023c9b86b10b6ed20222f7",
+    "selected_source": [
+      {
+        "line": 120,
+        "text": "if (!abortController.signal.aborted) abortController.abort(new ClientDisconnectError());"
+      },
+      {
+        "line": 122,
+        "text": "for (const socket of sockets) socket.on(\"close\", handleClose);"
+      }
+    ]
+  },
+  "selection-8ixiqbew.js": {
+    "sha256": "96da64e2fb37445820f468075dc445cc90767d41823db67261ec34f0d90b7995",
+    "selected_source": [
+      {
+        "line": 8633,
+        "text": "const override = parseStrictPositiveInteger(env.OPENCLAW_EMBEDDED_ABORT_SETTLE_TIMEOUT_MS);"
+      },
+      {
+        "line": 8635,
+        "text": "return env.OPENCLAW_TEST_FAST === \"1\" ? 250 : 2e3;"
+      }
+    ]
+  },
+  "packet_store": {
+    "path": "/data/bff/ooda_packets.json",
+    "bytes": 3527686,
+    "packet_count": 35,
+    "max_packet_bytes": 125846,
+    "mean_packet_bytes": 64610,
+    "index_bytes": 2958,
+    "dec1_daily": [
+      {
+        "packet_id": "ooda-persona-5a4f312b372a844dad1134b68a043bdcfae89b2004657fb5d64e32b2e662895e",
+        "failure_reason": null,
+        "bytes": 125846
+      },
+      {
+        "packet_id": "ooda-persona-774b342caefe38054b1f35e0c702c2c9acec7f1c8cbd7853681f7d297883c62c",
+        "failure_reason": "agent_turn_or_schema_unavailable:ValueError",
+        "bytes": 123258
+      },
+      {
+        "packet_id": "ooda-persona-1729294da824eb8bf2bc24c368e7619d3ed60a9fe43a8ac084ce31fa0b426e21",
+        "failure_reason": null,
+        "bytes": 121753
+      }
+    ]
+  },
+  "cron_config": {
+    "store": null
+  },
+  "daily_jobs": {
+    "has_more": false,
+    "jobs": [
+      {
+        "schedule": {
+          "kind": "cron",
+          "expr": "0 10 * * 1-5"
+        },
+        "enabled": true,
+        "job_id": "05fa410f-a979-4cb5-b0e5-0b2006753895"
+      },
+      {
+        "schedule": {
+          "kind": "cron",
+          "expr": "0 10 * * 1-5"
+        },
+        "enabled": true,
+        "job_id": "24f9c590-ede0-4f66-81ee-0aac7b7997ec"
+      },
+      {
+        "schedule": {
+          "kind": "cron",
+          "expr": "0 10 * * 1-5"
+        },
+        "enabled": true,
+        "job_id": "d3f55fd8-c797-436d-aa69-437a93eeb1e6"
+      }
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "source_commit": "63d210939",
+  "exit_code": 1,
+  "result": "1 failed, 450 passed, 4 skipped, 1209 warnings in 240.28s",
+  "command": "RESEARCH_MEETING_TEST_DSN=<disposable PostgreSQL> timeout 420 /tmp/claude2-review-venv/bin/python -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py services/persona/test_pool_autonomy_cycle.py services/persona/test_lesson_cycle.py services/persona/test_risk_policy_draft.py services/consultation/tests/test_persona_meeting_action_loop.py services/research/tests/test_meeting_action_tickets.py",
+  "failure": "test_client_deadline_and_gateway_abort_are_named_without_raw_errors: extra monotonic call exhausted the pre-existing two-tick clock for non-daily callers. Fixed at 257a52490 by preserving the original non-daily elapsed return; runtime subsequently 38/38 passed.",
+  "log": {
+    "path": "/tmp/8179-composed-combined.log",
+    "sha256": "9472b69786b7dc70cb1dcc675a86dd631c683d39df7e98f725afedcb08011153",
+    "bytes": 12366
+  },
+  "other_exploratory_check": "Initial reader-inventory collection exited 4: shared test venv lacked yaml. Repeated with system PyYAML via PYTHONPATH=/usr/lib/python3/dist-packages: 3 passed.",
+  "counted_as_passed": false
+}
