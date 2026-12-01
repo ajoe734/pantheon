@@ -308,25 +308,83 @@ _ANONYMOUS_PERSONA_KEYS = frozenset({
 })
 
 
-def _anonymous_actor_data(value: Any, *, human_work: bool = False, withhold_trader: bool = False) -> Any:
-    """Remove identity side channels from anonymous discussion/action subtrees.
+def _anonymous_actor_data(
+    value: Any, *, human_work: bool = False, withhold_trader: bool = False,
+    protected_actor_ids: Sequence[str] = (), reference: bool = False,
+    _actor_pattern: Optional[re.Pattern[str]] = None,
+) -> Any:
+    """Project anonymous work, including identities embedded in prose and refs.
 
-    Keep role/style labels and all work state. Apply recursively because owner
-    snapshots and metadata can carry stale names even after the root id is gone.
-    Human work retains its ordinary actor contract.
+    Relative review conditions remain readable. Actor-qualified references are
+    withheld rather than rewritten into nonexistent evidence IDs or URLs.
+    Human work retains its ordinary actor contract; public rosters are shaped
+    separately and never passed through this discussion/action projection.
     """
+    if _actor_pattern is None:
+        identities = set(protected_actor_ids)
+
+        def collect(node: Any, human: bool = False) -> None:
+            if isinstance(node, Mapping):
+                kind = str(node.get("owner_kind") or node.get("assignee_kind") or node.get("kind") or "").lower()
+                if human or kind == "human":
+                    return
+                for key in ("persona_id", "revealed_persona_id", "owner", "owner_id", "assignee",
+                            "assignee_id", "required_actor", "required_actor_id", "next_actor", "next_actor_id", "actor_id"):
+                    identity = node.get(key)
+                    if isinstance(identity, str) and identity.strip():
+                        identities.add(identity.strip())
+                if str(node.get("kind") or node.get("actor_type") or "").lower() == "persona":
+                    if isinstance(node.get("id"), str) and node["id"].strip():
+                        identities.add(node["id"].strip())
+                for child in node.values():
+                    collect(child)
+            elif isinstance(node, list):
+                for child in node:
+                    collect(child)
+
+        collect(value, human_work)
+        # Match complete identifiers, not other artifacts sharing their prefix.
+        _actor_pattern = re.compile(
+            r"(?<![\w-])(?:" + "|".join(re.escape(i) for i in sorted(identities, key=lambda i: (-len(i), i))) + r")(?![\w-])"
+            if identities else r"(?!)"
+        )
+
+    def project(child: Any, *, human: bool = human_work, ref: bool = False) -> Any:
+        return _anonymous_actor_data(child, human_work=human, withhold_trader=withhold_trader,
+                                     reference=ref, _actor_pattern=_actor_pattern)
+
     if isinstance(value, Mapping):
         actor_kind = str(value.get("owner_kind") or value.get("assignee_kind") or value.get("kind") or "").lower()
         human = human_work or actor_kind == "human"
+        if reference and not human:
+            ref_ids = _extract_item_ref_ids(value)
+            if any(_actor_pattern.search(urllib.parse.unquote(ref)) for ref in ref_ids):
+                return None
+            if not ref_ids and any(
+                isinstance(value.get(key), str) and _actor_pattern.search(urllib.parse.unquote(value[key]))
+                for key in ("href", "url", "uri")
+            ):
+                return None
         keys = _ANONYMOUS_PERSONA_KEYS if human else _ANONYMOUS_ACTOR_KEYS
         if withhold_trader:
             keys = keys | _TRADER_IDENTITY_KEYS
         if value.get("persona_id") or str(value.get("kind") or value.get("actor_type") or "").lower() == "persona":
             keys = keys | {"id", "name", "display_name"}
-        return {k: _anonymous_actor_data(v, human_work=human, withhold_trader=withhold_trader)
-                for k, v in value.items() if k not in keys}
+        out = {}
+        for k, v in value.items():
+            if k in keys:
+                continue
+            is_ref = k in {"citations", "href", "url", "uri", "ref", "refs"} or k.endswith(("_ref", "_refs", "_href", "_url"))
+            cleaned = project(v, human=human, ref=is_ref or (reference and k in {"id", "item_id", "source_id", "ref_id", "entry_id", "record_id"}))
+            if cleaned is not None or v is None:
+                out[k] = cleaned
+        return out
     if isinstance(value, list):
-        return [_anonymous_actor_data(v, human_work=human_work, withhold_trader=withhold_trader) for v in value]
+        return [cleaned for v in value if (cleaned := project(v, ref=reference)) is not None]
+    if isinstance(value, str) and not human_work:
+        if reference and _actor_pattern.search(urllib.parse.unquote(value)):
+            return None
+        return _actor_pattern.sub("#?", value)
     return value
 
 
@@ -1094,7 +1152,9 @@ def shape_meeting_detail(
     def visible_action_data(value: Any) -> Any:
         cleaned = _visible_action_data(value, tenant_id=tenant_id or raw.get("tenant_id"),
             is_operator=is_operator, caller_user_id=caller_user_id, withheld_ids=withheld_ids)
-        return cleaned if is_operator else _anonymous_actor_data(cleaned)
+        return cleaned if is_operator else _anonymous_actor_data(
+            cleaned, protected_actor_ids=[str(p["persona_id"]) for p in participants_raw
+                                          if isinstance(p, Mapping) and p.get("persona_id")])
 
     # Consultation's recorded contract uses these names. Filter the entire
     # source container before extracting a nested value, so parent visibility
