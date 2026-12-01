@@ -10396,24 +10396,6 @@ _ADVANCE_LIFECYCLE_VALID_TARGETS = frozenset({"paper_owner", "live_owner", "reti
 _ADVANCE_LIFECYCLE_LIVE_ROLES = frozenset({"approver", "admin"})
 
 
-# --- _merged_tool_records ---
-def _merged_tool_records() -> List[Dict[str, Any]]:
-    return _merge_registry_records(
-        _tool_fixture_records(),
-        [dict(record) for record in _TOOL_REGISTRY.values()],
-        ("tool_id", "id"),
-    )
-
-
-# --- _merged_skill_records ---
-def _merged_skill_records() -> List[Dict[str, Any]]:
-    return _merge_registry_records(
-        _skill_fixture_records(),
-        [dict(record) for record in _SKILL_REGISTRY.values()],
-        ("skill_id", "id"),
-    )
-
-
 # --- _persona_id ---
 def _persona_id(record: Dict[str, Any]) -> str:
     return str(record.get("persona_id") or record.get("id") or "").strip()
