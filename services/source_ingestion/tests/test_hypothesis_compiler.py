@@ -754,7 +754,7 @@ def test_malformed_content_and_controls_are_named_not_python_exceptions():
         mutate(proposal)
         kind, reason, _, _ = validate_proposal(proposal, card=_card())
         assert kind == NOT_EXPRESSIBLE
-        assert reason.startswith(("missing_inputs", "invalid_proposal_shape"))
+        assert reason.startswith(("missing_inputs", "invalid_proposal_shape", "invalid_factor_rule"))
         assert not any(x in reason for x in ("KeyError", "TypeError", "invalid_pairing:'"))
 
 
@@ -836,3 +836,186 @@ def test_compiler_contract_acceptance_probe_is_read_only_and_reports_draft_sourc
     assert len(output["strategy_seed_matches"]) == 1
     assert output["stage_passed"] is False  # A remaining shape defect cannot pass.
     assert before == [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths]
+
+
+# L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201
+
+def _post_8106_recording():
+    from pathlib import Path
+    return json.loads(Path(__file__).with_name("fixtures").joinpath(
+        "hypothesis_compile_live_recorded.json").read_text())
+
+
+def test_seven_hosted_answers_pass_adapter_and_preserve_refusal_or_content_reason(monkeypatch):
+    from pathlib import Path
+    from services.source_ingestion import hypothesis_compiler as hc
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "openclaw-gateway-adapter"))
+    from assistant_openclaw_provider import _validate_extraction_arguments
+
+    recording = _post_8106_recording()
+    assert len(recording["post_8106_answers"]) == 7
+    for answer in recording["post_8106_answers"]:
+        proposal = answer["proposal"]
+        card = recording["post_8106_cards"][answer["sid"]][0]["card"]
+        assert answer["gateway_log_ts"] and answer["model"] and answer["ledger_event_ts"]
+        _validate_extraction_arguments(proposal, hc._PROPOSAL_SCHEMA)
+        kind, reason, _, artifact = hc.validate_proposal(proposal, card=card)
+        assert kind in {COMPILED, NOT_EXPRESSIBLE, NEEDS_DATA}
+        assert "factor expression node must have keys" not in reason
+        assert "screen market must be TW" not in reason
+        assert "proposer_failed" not in reason
+        if proposal["outcome"] == NOT_EXPRESSIBLE:
+            assert kind == NOT_EXPRESSIBLE and proposal["reason"][:300] in reason
+            out = _compiler(proposal).compile(_card())
+            assert out.status == NOT_EXPRESSIBLE and proposal["reason"][:300] in out.reason
+        if artifact:
+            assert artifact["parameters"]["market"] == "TW"
+
+
+def test_null_or_absent_abstention_objects_pass_exact_adapter_check(monkeypatch):
+    from pathlib import Path
+    from services.source_ingestion import hypothesis_compiler as hc
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "openclaw-gateway-adapter"))
+    from assistant_openclaw_provider import _validate_extraction_arguments
+    import jsonschema
+    for outcome in (NOT_EXPRESSIBLE, NEEDS_DATA):
+        for include_nulls in (False, True):
+            p = {"outcome": outcome, "reason": "missing event trigger"}
+            if include_nulls:
+                p.update(strategy_logic=None, parameters=None, mutation_surface=None, dataset=None)
+            _validate_extraction_arguments(p, hc._PROPOSAL_SCHEMA)
+            assert hc.validate_proposal(p)[0] == outcome
+            if outcome == NEEDS_DATA:
+                compiler = _compiler(p)
+                result = compiler.compile(_card())
+                assert result.status == NEEDS_DATA and result.dataset == ""
+                assert compiler.store.needs_data_report() == []
+            p["dataset"] = "missing_events"
+            assert hc.validate_proposal(p)[0] == outcome
+    for key in ("strategy_logic", "parameters", "mutation_surface"):
+        p = _proposal()
+        p[key] = None
+        assert list(jsonschema.Draft7Validator(hc._PROPOSAL_SCHEMA).iter_errors(p))
+        assert hc.validate_proposal(p)[0] == NOT_EXPRESSIBLE
+
+
+def test_empty_expression_alternatives_are_normalized_in_all_positions_without_mutation():
+    from services.source_ingestion import hypothesis_compiler as hc
+    p = hc.proposal_contract_example()
+    original = copy.deepcopy(p)
+
+    def fill(node):
+        if isinstance(node, list):
+            for v in node: fill(v)
+        elif isinstance(node, dict):
+            for v in list(node.values()): fill(v)
+            if set(node) in ({"op", "args"}, {"ref"}, {"const_param"}):
+                for k, v in {"op": "", "args": [], "ref": None, "const_param": "", "const": None}.items():
+                    node.setdefault(k, v)
+    fill(p["strategy_logic"])
+    before = copy.deepcopy(p)
+    actual = hc.validate_proposal(p)
+    expected = hc.validate_proposal(original)
+    assert actual[0] == COMPILED and actual[3] == expected[3]
+    assert p == before
+    assert "Unused expression node keys MUST be omitted" in hc.build_compile_prompt({}, {})
+    for empty in ("", [], None):
+        assert hc._canonical_expression_siblings({"const": 0, "ref": empty}) == {"const": 0}
+        assert hc._canonical_expression_siblings({"ref": "x", "args": empty, "op": empty}) == {"ref": "x"}
+    # An incomplete alternative or an unknown key is preserved for validation.
+    incomplete = {"ref": 7, "args": []}
+    assert hc._canonical_expression_siblings(incomplete) == incomplete
+    assert hc._canonical_expression_siblings({"ref": "x", "unknown": ""}) == {"ref": "x", "unknown": ""}
+
+
+def test_nonempty_expression_alternatives_fail_by_name_before_schema():
+    from services.source_ingestion import hypothesis_compiler as hc
+    for second in ({"const_param": "w"}, {"const": 0}, {"op": "abs", "args": [{"ref": "x"}]},
+                   {"args": [{"ref": "x"}]}):
+        p = _proposal()
+        p["strategy_logic"]["signal"] = {"ref": "x", **second}
+        before = copy.deepcopy(p)
+        assert hc.validate_proposal(p)[1].startswith("ambiguous_expression_node")
+        assert p == before
+
+
+def test_market_is_owned_for_model_screen_and_default_and_conflicts_are_named():
+    from services.source_ingestion import hypothesis_compiler as hc
+    for p, card in ((hc.proposal_contract_example(), None), (_proposal(), _card())):
+        p["parameters"].pop("market", None)
+        assert hc.validate_proposal(p, card=card)[3]["parameters"]["market"] == "TW"
+        assert "market" not in p["parameters"]
+        for conflict in (None, "US", "", 0):
+            p["parameters"]["market"] = conflict
+            assert hc.validate_proposal(p, card=card)[1].startswith("conflicting_market")
+
+
+def test_new_fixed_defect_cache_retirement_excludes_declared_content_and_needs_data():
+    from services.source_ingestion import hypothesis_compiler as hc
+    from services.source_ingestion.hypothesis_card import COMPILER_EMPTY_MARKET_PREFIXES
+    store = CompilerStore()
+    card = _card()
+    for prefix in COMPILER_EMPTY_MARKET_PREFIXES:
+        reason = prefix.split(": ", 1)[1]
+        store.record_outcome(hc.card_key(card), NOT_EXPRESSIBLE, reason)
+        assert store.retire_fixed_shape_outcome(card)
+        assert not store.retire_fixed_shape_outcome(card)
+        store.record_outcome(hc.card_key(card), NEEDS_DATA, reason)
+        assert not store.retire_fixed_shape_outcome(card)
+        # Even a model that repeats a machine reason has a declared refusal marker.
+        kind, detail, _, _ = hc.validate_proposal({"outcome": NOT_EXPRESSIBLE, "reason": reason})
+        store.record_outcome(hc.card_key(card), kind, detail)
+        assert not store.retire_fixed_shape_outcome(card)
+
+
+def test_null_empty_market_acceptance_probe_is_read_only_and_reports_named_failures(tmp_path, monkeypatch, capsys):
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    evidence = Path(__file__).resolve().parents[3] / "docs/deployment/evidence/L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201/evidence.json"
+    script = json.loads(evidence.read_text())["hosted_acceptance"]["read_only_python"]
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    store = CompilerStore(tmp_path / "c.sqlite")
+    compiler = HypothesisCompiler(lambda *_: _proposal(), store, ledger)
+    seeds = StrategySpecSeedStore(tmp_path / "s.jsonl")
+    # A normal worker round produces a real seed in the existing store format.
+    transport = _Transport({"is_abstained": False, "abstention_reason": None,
+                            "hypothesis_card": _ext_card(testability="testable")})
+    worker = DistillationWorker(queue, seeds,
+        hypothesis_extractor=HypothesisExtractor(SemanticExtractionClient(transport_fn=transport), ledger),
+        hypothesis_compiler=compiler)
+    result = _run(worker, _source())
+    assert result.created == 1
+    ledger.record("shape-source", NOT_EXPRESSIBLE, "missing_inputs; dataset=; reason=")
+    ledger.record("ast-source", NOT_EXPRESSIBLE, "invalid_factor_rule:factor expression node must be a JSON object")
+    ledger.record("content-source", NOT_EXPRESSIBLE, "event-driven; dataset=; reason=event-driven")
+    ledger.record("data-source", NEEDS_DATA, "missing event data")
+    ledger.record("failed-source", "proposer_failed", "transport_error")
+    with queue._connect() as c:
+        c.execute("UPDATE distillation_outbox SET defect_reattempted=1,priority_reason=? WHERE source_id=?",
+                  ("fixed_defect_reattempt_history:" + json.dumps({"fixes": {
+                      "l2_compiler_null_abstention_empty_nodes_market_20261201": datetime.now(timezone.utc).timestamp()},
+                      "priority": None}), "src-1"))
+    now = datetime.now(timezone.utc)
+    paths = [ledger._path, str(tmp_path / "c.sqlite"), str(queue.path), str(seeds.path)]
+    for k,v in {"SWITCH_AT":(now-timedelta(minutes=1)).isoformat(),
+                "END_AT":(now+timedelta(minutes=1)).isoformat(),
+                **dict(zip(("L2_LEDGER","COMPILER_DB","QUEUE_DB","SEED_STORE"),paths))}.items():
+        monkeypatch.setenv(k,v)
+    before = [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths]
+    exec(compile(script, str(evidence), "exec"), {})
+    output = json.loads(capsys.readouterr().out)
+    assert output["completed_compile_calls"] == 6
+    assert output["outcomes"] == {"compiled":1,"shape_defect":2,"model_declared_not_expressible":1,
+                                   NEEDS_DATA:1,"proposer_failed":1}
+    assert output["rule_drafts_created"] == 1 and output["drafts"][0]["support_count"] == 1
+    assert output["drafts"][0]["card_sources"][0]["source_id"] == "src-1"
+    assert output["reopened_rows_observed"] == 1
+    assert output["recompiles"][0]["compile_outcome"]["status"] == COMPILED
+    assert len(output["strategy_seed_matches"]) == 1
+    assert output["full_24h_observed"] is False
+    assert output["proposer_failed_by_error_code"] == {"transport_error": 1}
+    assert output["stage_passed"] is False  # A remaining shape defect cannot pass.
+    assert before == [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths]
+
