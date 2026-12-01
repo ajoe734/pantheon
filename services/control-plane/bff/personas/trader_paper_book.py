@@ -1013,7 +1013,13 @@ def _ensure_paper_book_risk_policy(
         require_limits=("gross_limit",),
         raise_on_error=False,
     )
-    if current_resolution.resolved and current_resolution.profile_mapping_approval_id:
+    pool_metadata = capital_pool.get("metadata")
+    bound_approval_id = pool_metadata.get("profile_mapping_approval_id") if isinstance(pool_metadata, Mapping) else None
+    if (
+        current_resolution.resolved
+        and current_resolution.profile_mapping_approval_id
+        and bound_approval_id == current_resolution.profile_mapping_approval_id
+    ):
         return deepcopy(dict(capital_pool)), current_resolution.to_dict()
 
     original_owner_provider = coordinator.persona_owner_provider

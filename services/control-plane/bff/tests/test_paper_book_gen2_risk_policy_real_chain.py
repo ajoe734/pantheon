@@ -74,3 +74,70 @@ def test_gen2_twd_hosted_shape(world):
     c, ids, r = _make_gen2_pool(world, 2, "TWD", 10_000_000.0)
     pool, resolution = _apply(c, ids, r)
     assert resolution["resolved"] is True
+
+
+def _hosted_draft(monkeypatch):
+    from services.control_plane.bff.persona_provisioning_coordinator import DraftResult, PersonaProvisioningCoordinator
+    from .test_paper_risk_policy_gate_real_chain import DRAFT
+
+    policy = {**DRAFT, "max_sector_exposure": 0.3, "liquidity_constraints": {"max_order_pct_adv": 0.05}}
+    monkeypatch.setattr(PersonaProvisioningCoordinator, "_drafter", lambda self: lambda inputs: DraftResult(
+        True, policy=dict(policy), provenance={"source": "risk_officer_draft", "agent_id": "risk-officer",
+                                               "input_digest": "hosted-gen2-sector-liquidity"}))
+    return policy
+
+
+def _repair_gen2(coordinator, ids):
+    return coordinator.repair_paper_pool_risk_policy(
+        tenant_id=TENANT, persona_id=PERSONA, capital_pool_id=ids.capital_pool_id,
+        requested_by="operator-1", requested_profile="low", diagnose_capital_refusal=True)
+
+
+def _prepare_hosted_draft(world, monkeypatch):
+    from .test_paper_risk_policy_gate_real_chain import _proposals
+
+    policy = _hosted_draft(monkeypatch)
+    c, ids, receipt = _make_gen2_pool(world, 2, "TWD", 10_000_000.0)
+    first = _repair_gen2(c, ids)
+    assert first["owner_decision_request"]["paper_gate_status"] == "decided_approved_by_automated_gate"
+    approval = next(p for p in _proposals(world) if p["target_id"] == ids.capital_pool_id)
+    pool = c._owner_get("capital", f"/api/capital-pools/{ids.capital_pool_id}")
+    assert not pool["metadata"].get("profile_mapping_approval_id")
+    return c, ids, receipt, policy, approval
+
+
+def test_gen2_hosted_sector_liquidity_draft_two_step_with_real_authority(world, monkeypatch):
+    c, ids, receipt, policy, approval = _prepare_hosted_draft(world, monkeypatch)
+    second = _repair_gen2(c, ids)
+    assert second["repaired"] and second["after_resolution"]["resolved"]
+    pool = c._owner_get("capital", f"/api/capital-pools/{ids.capital_pool_id}")
+    assert pool["metadata"]["profile_mapping_approval_id"] == approval["decision_id"]
+    assert pool["metadata"]["risk_policy"]["max_sector_exposure"] == policy["max_sector_exposure"]
+    assert pool["metadata"]["risk_policy"]["liquidity_constraints"] == policy["liquidity_constraints"]
+
+
+def test_expired_unapplied_gen2_draft_is_reproposed_then_applied(world, monkeypatch):
+    from services.governance import main as gov_main
+    from .test_paper_risk_policy_gate_real_chain import _proposals
+
+    c, ids, receipt, policy, approval = _prepare_hosted_draft(world, monkeypatch)
+    old_id = approval["decision_id"]
+    # Owner persistence contains the hosted failure shape: approved, expired,
+    # and never bound to the pool because the activating PATCH failed.
+    gov_main.store.rows[old_id]["expires_at"] = "2026-11-30T09:46:07Z"
+    renewal = _repair_gen2(c, ids)
+    req = renewal["owner_decision_request"]
+    new_id = req["governance_proposal_id"]
+    assert new_id == c._renewal_decision_id(old_id) != old_id
+    assert req["paper_gate_status"] == "decided_approved_by_automated_gate"
+    approved = [p for p in _proposals(world) if p["target_id"] == ids.capital_pool_id]
+    assert len(approved) == 2
+    fresh = next(p for p in approved if p["decision_id"] == new_id)
+    assert fresh["metadata"]["subject"]["renewal_of"] == old_id
+    assert fresh["metadata"]["subject"]["risk_officer_draft"]["policy"] == policy
+    assert gov_main.store.rows[old_id]["expires_at"] == "2026-11-30T09:46:07Z"
+    pool, resolution = _apply(c, ids, receipt)
+    assert resolution["resolved"]
+    assert pool["metadata"]["profile_mapping_approval_id"] == new_id
+    assert _repair_gen2(c, ids)["idempotent_noop"]
+    assert len([p for p in _proposals(world) if p["target_id"] == ids.capital_pool_id]) == 2

@@ -234,7 +234,8 @@ class PaperBookCapitalStatusRefusal(PersonaProvisioningCoordinationError):
             "paper_book_owner_conflict" if self.owner_status == 409 else
             "paper_book_owner_rejected"
         )
-        super().__init__(self.owner_message, reason_code=code)
+        super().__init__(self.owner_message, reason_code=code, owner="capital",
+                         owner_status=self.owner_status, owner_message=self.owner_message)
 
 
 @dataclass(frozen=True)
@@ -2569,6 +2570,41 @@ class PersonaProvisioningCoordinator:
             decision_req["deterministic_proposal_id"] = deterministic_proposal_id
             decision_req["retried_after_missing_draft_rejection"] = refused_id
 
+        # A gate-approved draft may have expired before Capital applied it.
+        # Re-propose through the same proposer and P-4 gate, never extend the
+        # old decision or treat expiry as approval. Follow deterministic IDs
+        # GET-first so retries/concurrent requests reuse the same renewal.
+        for _ in range(16):
+            if not isinstance(existing_prop, Mapping) or not matches_request(existing_prop):
+                break
+            if (
+                existing_prop.get("decision_state") != "decided"
+                or existing_prop.get("decision") != "approved"
+                or existing_prop.get("revoked_at") not in (None, "")
+                or existing_prop.get("superseded_by") not in (None, "")
+            ):
+                break
+            try:
+                expires = _parse_owner_time(existing_prop.get("expires_at"), label="approval expires_at")
+            except PersonaProvisioningCoordinationError:
+                break
+            if expires > datetime.now(timezone.utc):
+                break
+            expired_id = str(existing_prop.get("decision_id") or deterministic_proposal_id)
+            deterministic_proposal_id = self._renewal_decision_id(expired_id)
+            decision_req["deterministic_proposal_id"] = deterministic_proposal_id
+            decision_req["renewal_of"] = expired_id
+            existing_prop = self._owner_get(
+                "governance", f"/api/governance/approvals/{_path_id(deterministic_proposal_id)}")
+        else:
+            decision_req["governance_proposal_status"] = "expired_approval_history_limit"
+            return decision_req
+
+        if isinstance(existing_prop, Mapping) and not matches_request(existing_prop):
+            decision_req["governance_proposal_status"] = "existing_proposal_request_mismatch"
+            decision_req["conflicting_governance_proposal_id"] = existing_prop.get("decision_id")
+            return decision_req
+
         if isinstance(existing_prop, Mapping):
             found_id = str(existing_prop.get("decision_id") or deterministic_proposal_id)
             found_state = str(existing_prop.get("decision_state") or "proposed")
@@ -2645,6 +2681,7 @@ class PersonaProvisioningCoordinator:
                     "risk_policy_version": cand_pol_ver,
                     "risk_policy_digest": cand_pol_digest,
                     "absence_source": absence_source,
+                    **({"renewal_of": decision_req["renewal_of"]} if decision_req.get("renewal_of") else {}),
                     "disposition_task_id": "PAPER-RISK-LOW-POLICY-OWNER-DISPOSITION-20261122",
                     "hosted_proof_task_id": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
                     **(
