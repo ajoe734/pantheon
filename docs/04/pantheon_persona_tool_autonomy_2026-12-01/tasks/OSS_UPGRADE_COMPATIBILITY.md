@@ -17,7 +17,7 @@
 | 學習、實驗與執行交接 | DSPy、imitation、TRL、FinRL、RLlib／Ray Tune、MLflow、W&B、Lean handoff；各服務核對自身容器、啟用狀態與外部服務契約 | Learning／Experiment／既有 execution owner；研究帳號只驗交接 |
 | 建置及其他 runtime 依賴 | Compose/Dockerfile 的 base images、inline installs、CI Actions 及其實際 revision。前端 npm direct/transitive lock 由 execute-plans owner 在其 repo 解算，只傳已核對 SHA／回報；無讀取權限列未知 | 各 repo／映像、前端及 CI owner |
 
-1. 在既有每日 CI 的固定每週一次排程執行完整版本盤點，另保留手動補跑。建議週一 04:17 UTC／12:17 臺灣，重用既有 scheduled workflow，以目前週次、commit 和 environment 去重。逐環境擷取宣告、lock 實解、已建置版本、部署讀回、官方最新穩定版／受支援修補分支、發行日期、撤版或 EOL、來源、advisory、變更幅度及依賴群。無 stable、來源失聯、供應商未公開、未部署或讀不到都以獨立欄位表示。
+1. 在既有每日 CI 的固定每週一次排程執行完整版本盤點，另保留手動補跑。建議週二 01:00 UTC／09:00 臺灣，與每週 OSS 報告節奏對齊，重用既有 scheduled workflow，以目前週次、commit 和 environment 去重。逐環境擷取宣告、lock 實解、已建置版本、部署讀回、官方最新穩定版／受支援修補分支、發行日期、撤版或 EOL、來源、advisory、變更幅度及依賴群。無 stable、來源失聯、供應商未公開、未部署或讀不到都以獨立欄位表示。
 2. 每週交付可讀摘要與機器可讀明細，包含首次觀察時間、最後驗證、owner、處置（保留、測候選、可升級、受阻、緩解）、最小相容群、原因、下次檢查日期、PR／issue／CI run 連結。週報應使用唯讀 CI artifact 與工作摘要；驗收由另一個具 actions-read 身分的 reviewer 使用 run ID 獨立下載，比對 report 中的 head SHA、lock digest、筆數、時間及部份失敗狀態。每週預期一份；排程延遲、缺 artifact 或超過八天，標「過期／缺報」由 CI owner 補跑；過期成功結果不可當成本週證明。
 3. Critical／High 不等週報。沿用 GitHub security 通知及每日 reachability；收到重大上游公告或確知已遭利用即由值班 owner 手動觸發既有路徑。核對受影響 lock、組建與 deployed digest、曝露部位及修補方案。priority、期限採既有資安事件政策；若無明文，建議 Critical／確知遭利用在當日分派並訂緩解、High 在兩個工作日內完成初判。未有相容修補時停用受影響能力、限制流量或隔離暴露面，由 owner 記錄回查日期。持有 security-alert 唯讀權限的報表不自行發版或核准。以 advisory ID＋元件＋部署/lock 作用範圍去重並關聯既有修補單。
 4. 版本資訊來自官方套件登錄、發行公告／release notes、受信任映像及 project advisory，設定 allowlist、timeout、bounded retries 和回應大小。沿用 upload-artifact 30 日到期；每次保留一份摘要與壓縮明細（建議最多 10 MiB，明列截斷／缺漏，缺關鍵項不能判完成），同週重跑標 superseded。升級決策所需結論、checksum、測試摘要與 rollback ref 另隨 PR 留存；不把每週原始掃描、secret、原樣私有 advisory 或無界歷史寫入 repo。

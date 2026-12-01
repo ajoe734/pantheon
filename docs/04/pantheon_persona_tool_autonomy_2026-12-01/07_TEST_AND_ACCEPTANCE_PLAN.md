@@ -1,6 +1,6 @@
 # 測試與驗收｜由研究者之外的程序驗證結果
 
-版本 1.0 · 2026-12-01 · 執行環境為受控整合租戶，hosted 結果另外記錄。設計 PR 驗證文件與基線，實作 PR 執行以下情境。
+版本 1.1 · 2026-12-01 · 執行環境為受控整合租戶，hosted 結果另外記錄。設計 PR 驗證文件與基線，實作 PR 執行以下情境。
 
 ## 測試情境與判定
 
@@ -19,6 +19,10 @@
 | L01 工具經驗與學習 | 固定 Observe、程式、候選工具版本與 seed，保留一組失敗研究，對照前後 Harness。追蹤下一輪 Persona 讀到哪筆經驗 | 成本、失敗、重現與證據品質可追溯；有一筆採用或拒絕的具體理由；工具偏好無法替換授權，prompt 採用仍經既有門檻 |
 | L02 工具退役 | 提出替換建議，用真實授權流程試新版本／撤銷舊版；在途與歷史研究各讀一次 | 新工作只可用生效版本，歷史 artifact 維持原版本參照，owner 可說明在途處置；舊 connector 已退役或有可驗證的限期依賴 |
 | M01 OSS 版本衝突 | 同一基線與資料執行現行組合、單獨候選及相依配套候選，含有意不相容及資料源無法查詢的測例 | 結果能區分可升級、確有衝突、待測；標出最小衝突組、consumer、重現步驟、替代版與上一個通過組合，下一次不重開同一問題 |
+| V05 Runtime state machine | 對 parent/child work、request、grant、invoke 各狀態做延遲、重送、重啟、取消及 revoke 競態測試 | 狀態只能合法前進；runtime completion 與 owner artifact verification 分開；重送不重複產生結果或 grant |
+| C01 Connector onboarding | 使用已核准與未核准 MCP server、同名不同 schema、redirect、prompt injection、secret request | 只有經維運審核及治理核准的 server/tool 可綁定；schema digest 變更重新評估；拒絕結果可追溯 |
+| L03 Artifact lineage | 以新假說走 exploratory evidence，再以已核准 StrategySpec 走 formal Experiment | 兩條路徑的 owner、approval、artifact refs 不混淆；未核准 spec 無法建立 formal Experiment；paper/capital 不由 Agent 操作 |
+| T01 Traceability | 從每個 REQ ID 反查 SA/SD、Execution Task、測試與 owner，再從每個 PR 反查 legacy report | 不存在無 owner/無驗收的需求；每個 task 的變更與刪除證據可回讀 |
 
 ## 證據最小集合
 

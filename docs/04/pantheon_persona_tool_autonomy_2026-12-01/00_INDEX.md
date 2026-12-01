@@ -1,6 +1,6 @@
 # Persona 自主管理研究工具｜開發規格索引
 
-版本 1.0 · 2026-12-01 · 規格提案 · 適用於 Pantheon 的普通工作 Persona 與受限研究子代理。
+版本 1.1 · 2026-12-01 · 規格提案 · 適用於 Pantheon 的普通工作 Persona 與受限研究子代理。
 
 **交付物是開發規格。** 實作與 hosted 驗收狀態，應透過個別任務、發布清單與服務端回讀查證。本文件組的原始碼基線為 [Pantheon dev 7a57baab](https://github.com/ajoe734/pantheon/commit/7a57baabf0aff55b20497953c446a96165a83a18)。日期指規格日期。下列 task ID 是工程工作包識別碼，正式派工時再映射至現有 TaskStore。
 
@@ -15,6 +15,11 @@
 | 如何證明 Persona 確實完成了策略研究？ | [07 整合測試與驗收](07_TEST_AND_ACCEPTANCE_PLAN.md) |
 | 舊程式、舊測試、舊設定何時刪？ | [08 遷移與退役](08_MIGRATION_AND_LEGACY_CLEANUP.md) |
 | 如何逐步開放、監控及回復？ | [09 推出與回滾](09_DEPLOYMENT_AND_ROLLBACK.md) |
+| Runtime 如何回收子代理回件、處理撤權與重試？ | [Runtime 序列與狀態機](10_RUNTIME_SEQUENCES_AND_STATE_MACHINES.md) |
+| 工具目錄由誰管理？新 MCP connector 如何安全接入？ | [Tool Catalog 與 Connector Onboarding](11_TOOL_CATALOG_AND_CONNECTOR_ONBOARDING.md) |
+| 新假說如何形成探索證據，再進入正式 Experiment？ | [策略工作流與 Artifact Lineage](12_STRATEGY_WORKFLOW_AND_ARTIFACT_LINEAGE.md) |
+| 需求、任務、測試、RACI 及 release gate 如何追溯？ | [追溯、責任矩陣與 Release Gates](13_TRACEABILITY_RACI_AND_RELEASE_GATES.md) |
+| 開工前哪些基線已證實、哪些仍須 live probe？ | [基線查核與未決事項](14_BASELINE_UNKNOWNS_AND_PREIMPLEMENTATION_CHECKLIST.md) |
 | 哪些開源元件可更新？如何確認相容性衝突？ | [OSS 維護工作單](tasks/OSS_UPGRADE_COMPATIBILITY.md) |
 
 ## 交付判定

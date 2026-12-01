@@ -1,6 +1,6 @@
 # Execution Tasks｜派工順序、交付範圍與驗收責任
 
-版本 1.0 · 2026-12-01。每一列可獨立指派並交付一個 PR。表內是計畫，任務進度以正式 TaskStore 及對應 PR 為準。派工前查目前 dev 與同模組進行中工作；已存在的任務直接補驗收契約，避免重複派工。
+版本 1.1 · 2026-12-01。每一列可獨立指派並交付一個 PR。表內是計畫，任務進度以正式 TaskStore 及對應 PR 為準。派工前查目前 dev 與同模組進行中工作；已存在的任務直接補驗收契約，避免重複派工。
 
 | ID | 前置 | 實作主責 | 要交給下一棒的東西 | 工作單 |
 |---|---|---|---|---|
@@ -16,6 +16,7 @@
 | P3-B | P3-A | Persona Harness／Memory | 下一輪 OODA 實際用到經驗；固定 Observe 可作新舊 Harness 比較 | [經驗及學習](tasks/P3_TOOL_USAGE_LEARNING.md) |
 | P3-C | P3-B、P1-B | Governance／Persona | 保留、降低優先、停用、替換、新增 connector；決議與實際權限回讀一致 | [生命週期](tasks/P3_TOOL_LIFECYCLE_GOVERNANCE.md) |
 | OSS-A | 可隨文件先行盤點，P0-A 提供部署資訊 | OSS 整合維護者＋各元件 owner | 定期版本差異、相容性矩陣、衝突根因、可升級群組與回滾證據 | [定期 OSS 升級檢查](tasks/OSS_UPGRADE_COMPATIBILITY.md) |
+| DESIGN-SUPP | 本文件組 | 架構協調者／各 owner | Runtime state machine、connector onboarding、策略 artifact lineage、RACI/traceability、開工前未知事項 | [補充設計文件 10–14](00_INDEX.md) |
 
 ## 交接方式
 
