@@ -311,7 +311,7 @@ def test_build_live_config_projects_repository_claude_foreground_policy(
         )
 
 
-def test_build_live_config_pins_high_reasoning_antigravity_models(tmp_path: Path) -> None:
+def test_build_live_config_uses_native_default_antigravity_primary(tmp_path: Path) -> None:
     command, status = _roots(tmp_path)
     repo_config = json.loads(
         (command / ".orchestrator" / "config.json").read_text(encoding="utf-8")
@@ -328,12 +328,14 @@ def test_build_live_config_pins_high_reasoning_antigravity_models(tmp_path: Path
 
     for provider_id in ("antigravity", "antigravity2"):
         provider = rendered["providers"][provider_id]
-        assert provider["antigravity"]["model"] == "gemini-4-argon-high"
+        # The retired gemini-4-argon-high pin left the AGY CLI catalog
+        # (OPS-AGY-RETIRED-MODEL-DEFAULT-20261201); no primary pin means the
+        # existing primary slot dispatches with the native CLI default model.
+        assert "model" not in provider["antigravity"]
         assert provider["antigravity"]["output_format"] == "stream-json"
         assert provider["runtime"]["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
         assert provider["model_rotation"] == {
             "enabled": True,
-            "primary": "gemini-4-argon-high",
             "fallback": "claude-sonnet-5-5-medium",
             "cooldown_seconds": 900,
         }
