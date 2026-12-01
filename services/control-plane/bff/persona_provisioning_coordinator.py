@@ -2113,7 +2113,7 @@ class PersonaProvisioningCoordinator:
             detail = f" after mutation error: {mutation_error}" if mutation_error else ""
             raise PersonaProvisioningCoordinationError(
                 f"{owner} did not persist {get_path}{detail}"
-            )
+            ) from mutation_error
         validate(receipt)
         return receipt
 
@@ -2143,7 +2143,7 @@ class PersonaProvisioningCoordinator:
             detail = f" after mutation error: {mutation_error}" if mutation_error else ""
             raise PersonaProvisioningCoordinationError(
                 f"{owner} transition has no readback at {get_path}{detail}"
-            )
+            ) from mutation_error
         try:
             validate(receipt)
         except _PaperGateFailure:
@@ -2153,7 +2153,7 @@ class PersonaProvisioningCoordinator:
                 raise PersonaProvisioningCoordinationError(
                     f"{owner} transition failed ({mutation_error}) and readback "
                     f"was not ready: {exc}"
-                ) from exc
+                ) from mutation_error
             raise
         return receipt
 

@@ -218,8 +218,10 @@ def _post_ensure(owner_stack: Dict[str, Any], key: str) -> Any:
 @pytest.mark.parametrize(
     ("owner_status", "expected_http", "reason_code"),
     [
+        (401, 409, "paper_book_owner_refused"),
         (403, 409, "paper_book_owner_refused"),
         (409, 409, "paper_book_owner_conflict"),
+        (500, 503, "paper_book_owner_unavailable"),
         (503, 503, "paper_book_owner_unavailable"),
         (None, 503, "paper_book_owner_unavailable"),  # transport unavailable
     ],
@@ -260,3 +262,84 @@ def test_runtime_manager_client_refusal_keeps_owner_status_through_route(
         assert details["owner_message"] == "runtime owner detail"
     else:
         assert "runtime-manager unavailable" in details["owner_message"]
+
+
+def test_recorded_generation_two_replay_with_expired_unapplied_approval(owner_stack, monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+
+    seeded = _seed_recorded_legacy_book(
+        owner_stack, monkeypatch, status="paused", session_admission=MARKET_INPUT_MISSING_PAUSE)
+    c = seeded["coordinator"]
+    gen2 = trader_paper_book_generation_ids(HOSTED_TENANT, HOSTED_PERSONA, 2)
+    retire_calls = []
+    original_retire = c.retire_case
+    monkeypatch.setattr(c, "retire_case", lambda *a, **k: (retire_calls.append(1), original_retire(*a, **k))[1])
+    original_drafter = c.risk_policy_drafter
+
+    def draft(inputs):
+        result = original_drafter(inputs)
+        return replace(result, policy={**result.policy, "max_sector_exposure": 0.3,
+                                       "liquidity_constraints": {"max_order_pct_adv": 0.05}})
+
+    c.risk_policy_drafter = draft
+    original_ensure_policy = trader_paper_book._ensure_paper_book_risk_policy
+    expired_ids = []
+
+    def stop_after_first_patch(*args, **kwargs):
+        if kwargs["ids"] == gen2 and not expired_ids:
+            first = c.repair_paper_pool_risk_policy(
+                tenant_id=HOSTED_TENANT, persona_id=HOSTED_PERSONA, capital_pool_id=gen2.capital_pool_id,
+                requested_by="operator-1", requested_profile="low", require_approved_profile_mapping=True)
+            req = first["owner_decision_request"]
+            assert req["paper_gate_status"] == "decided_approved_by_automated_gate"
+            old_id = req["governance_proposal_id"]
+            expired_ids.append(old_id)
+            stored = owner_stack["authority_transport"].objects[("governance", f"/api/governance/approvals/{old_id}")]
+            stored["expires_at"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+            raise _http_error(403, "Risk policy unavailable: max_sector_exposure cannot be evaluated")
+        return original_ensure_policy(*args, **kwargs)
+
+    monkeypatch.setattr(trader_paper_book, "_ensure_paper_book_risk_policy", stop_after_first_patch)
+    with pytest.raises(PersonaProvisioningCoordinationError):
+        _ensure_hosted(owner_stack, c)
+    key = seeded["legacy"].idempotency_key
+    stuck = c.store.get(HOSTED_TENANT, key)
+    assert stuck.current_step == "trader_paper_book_generation_started"
+    assert stuck.references["book_generation"]["generation"] == 2
+    pools_before = _reload_capital_pools(owner_stack["capital_dir"])
+    assert not pools_before[gen2.capital_pool_id].metadata.get("profile_mapping_approval_id")
+    capital_creates_before = [call for call in owner_stack["capital_calls"] if call[0] == "POST"]
+
+    book = _ensure_hosted(owner_stack, c)
+    assert book["book_generation"] == 2
+    assert retire_calls == [1]
+    assert [call for call in owner_stack["capital_calls"] if call[0] == "POST"] == capital_creates_before
+    pools_after = _reload_capital_pools(owner_stack["capital_dir"])
+    assert set(pools_after) == set(pools_before)
+    assert pools_after[gen2.capital_pool_id].metadata["profile_mapping_approval_id"] == c._renewal_decision_id(expired_ids[0])
+    bindings = [b for b in owner_stack["rm_service"].find_bindings_for_pool(gen2.capital_pool_id)
+                if b.status not in {"retired", "revoked"}]
+    assert len(bindings) == 1 and bindings[0].status == "active"
+    assert bindings[0].metadata["symbol"] == "2330.TW"
+    final = c.store.get(HOSTED_TENANT, key)
+    assert final.state == "succeeded" and final.current_step == TRADER_PAPER_BOOK_PROVISIONED_STEP
+    assert list(final.references["book_generations"]) == ["1"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 409, 500, 503])
+def test_wrapped_owner_create_refusal_keeps_status_through_route(owner_stack, monkeypatch, status):
+    transport = owner_stack["authority_transport"]
+    original_post = transport.post
+
+    def refuse(owner, path, payload):
+        if owner == "registry" and path == "/api/registry/strategy-specs":
+            raise _http_error(status, "registry create owner detail")
+        return original_post(owner, path, payload)
+
+    monkeypatch.setattr(transport, "post", refuse)
+    response = _post_ensure(owner_stack, f"registry-create-refused-{status}")
+    assert response.status_code == (503 if status >= 500 else 409), response.text
+    details = response.json()["detail"]["error"]["details"]
+    assert details["owner_status"] == status
+    assert details["owner_message"] == "registry create owner detail"

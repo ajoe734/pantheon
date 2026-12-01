@@ -1090,6 +1090,19 @@ def _ensure_paper_book_risk_policy(
             if isinstance(after_res, Mapping)
             else "paper risk policy mapping unresolved"
         )
+        if isinstance(owner_req, Mapping):
+            refusal = owner_req.get("paper_gate_error") or owner_req.get("governance_proposal_error")
+            if isinstance(refusal, Mapping):
+                status = refusal.get("http_status")
+                if status is None and ("unavailable" in gate_status):
+                    status = 503
+                if isinstance(status, int):
+                    message = str(refusal.get("reason") or reason)[:500]
+                    raise PersonaProvisioningCoordinationError(
+                        f"Governance refused the trader paper book risk policy step: {message}",
+                        reason_code=_owner_refusal_code(status), owner="governance",
+                        owner_status=status, owner_message=message,
+                    )
         raise PersonaProvisioningCoordinationError(
             f"Trader paper book risk policy gate did not resolve for pool {ids.capital_pool_id}: "
             f"{reason} (gate_status={gate_status or 'unresolved'})",
@@ -1589,6 +1602,13 @@ def _finalize_trader_paper_book_ledger_record(
     return leased.state
 
 
+def _owner_refusal_code(status: int) -> str:
+    if status >= 500:
+        return "paper_book_owner_unavailable"
+    return {401: "paper_book_owner_refused", 403: "paper_book_owner_refused",
+            409: "paper_book_owner_conflict"}.get(status, "paper_book_owner_rejected")
+
+
 def _owner_refusal_error(exc: BaseException) -> Optional[PersonaProvisioningCoordinationError]:
     """Type an owner HTTP refusal or an unreachable owner; ``None`` for anything else."""
     if isinstance(exc, urllib.error.HTTPError):
@@ -1609,14 +1629,7 @@ def _owner_refusal_error(exc: BaseException) -> Optional[PersonaProvisioningCoor
             message = str(detail if detail not in (None, "") else raw)
         message = (message or str(exc.reason or exc.msg or "")).strip()[:500]
         url = str(getattr(exc, "url", "") or getattr(exc, "filename", "") or "")
-        if status >= 500:
-            code = "paper_book_owner_unavailable"
-        elif status in (401, 403):
-            code = "paper_book_owner_refused"
-        elif status == 409:
-            code = "paper_book_owner_conflict"
-        else:
-            code = "paper_book_owner_rejected"
+        code = _owner_refusal_code(status)
         return PersonaProvisioningCoordinationError(
             f"Owner refused the trader paper book step with HTTP {status}"
             f"{' at ' + url if url else ''}: {message or exc}",
@@ -1632,9 +1645,7 @@ def _owner_refusal_error(exc: BaseException) -> Optional[PersonaProvisioningCoor
         if not isinstance(status, int) and not unavailable:
             return None
         status = status if isinstance(status, int) else 503
-        code = {401: "paper_book_owner_refused", 403: "paper_book_owner_refused", 409: "paper_book_owner_conflict"}.get(
-            status, "paper_book_owner_unavailable" if status >= 500 else "paper_book_owner_rejected"
-        )
+        code = _owner_refusal_code(status)
         return PersonaProvisioningCoordinationError(
             f"Runtime-Manager refused the trader paper book step with HTTP {status}: {exc}",
             reason_code=code,
@@ -1663,7 +1674,15 @@ def _typed_owner_refusals(fn: Callable[..., Dict[str, Any]]) -> Callable[..., Di
     def wrapper(*args: Any, **kwargs: Any) -> Dict[str, Any]:
         try:
             return fn(*args, **kwargs)
-        except PersonaProvisioningCoordinationError:
+        except PersonaProvisioningCoordinationError as exc:
+            if exc.owner_status is not None:
+                raise
+            cause = exc.__cause__
+            while cause is not None:
+                typed = _owner_refusal_error(cause)
+                if typed is not None:
+                    raise typed from exc
+                cause = cause.__cause__
             raise
         except Exception as exc:
             typed = _owner_refusal_error(exc)

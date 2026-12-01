@@ -1457,6 +1457,8 @@ def create_servant_router(
                 extra["reason_code"] = exc.reason_code
             if owner_status is not None:
                 extra.update(owner_status=owner_status, owner_message=str(exc.owner_message or "")[:300])
+            if exc.owner:
+                extra["owner"] = exc.owner
             if isinstance(exc, PaperBookCapitalStatusRefusal):
                 owner_down = exc.owner_status >= 500
                 extra.update(

@@ -94,8 +94,10 @@ def _repair_gen2(coordinator, ids):
 
 
 def _prepare_hosted_draft(world, monkeypatch):
+    import sys
     from .test_paper_risk_policy_gate_real_chain import _proposals
 
+    monkeypatch.setattr(sys.modules[__name__], "PERSONA", "agora-servant-799a3ce8c021b91cbb54")
     policy = _hosted_draft(monkeypatch)
     c, ids, receipt = _make_gen2_pool(world, 2, "TWD", 10_000_000.0)
     first = _repair_gen2(c, ids)
@@ -141,3 +143,36 @@ def test_expired_unapplied_gen2_draft_is_reproposed_then_applied(world, monkeypa
     assert pool["metadata"]["profile_mapping_approval_id"] == new_id
     assert _repair_gen2(c, ids)["idempotent_noop"]
     assert len([p for p in _proposals(world) if p["target_id"] == ids.capital_pool_id]) == 2
+
+
+@pytest.mark.parametrize("invalid", [{"revoked_at": "2026-11-30T00:00:00Z"},
+                                     {"superseded_by": "other-decision"},
+                                     {"decision": "rejected"}])
+def test_expiry_never_renews_non_authoritative_approval(world, monkeypatch, invalid):
+    from services.governance import main as gov_main
+    from .test_paper_risk_policy_gate_real_chain import _proposals
+
+    c, ids, receipt, policy, approval = _prepare_hosted_draft(world, monkeypatch)
+    old_id = approval["decision_id"]
+    gov_main.store.rows[old_id].update(expires_at="2026-11-30T09:46:07Z", **invalid)
+    result = _repair_gen2(c, ids)
+    assert not result["after_resolution"]["resolved"]
+    assert len([p for p in _proposals(world) if p["target_id"] == ids.capital_pool_id]) == 1
+    assert gov_main.store.get(c._renewal_decision_id(old_id)) is None
+
+
+@pytest.mark.parametrize("suffix", ["/review", "/decide"])
+@pytest.mark.parametrize("status", [401, 403, 409, 500, 503])
+def test_real_governance_gate_refusal_keeps_owner_status(world, monkeypatch, suffix, status):
+    from services.control_plane.bff.persona_provisioning_coordinator import PersonaProvisioningCoordinationError
+
+    _hosted_draft(monkeypatch)
+    c, ids, receipt = _make_gen2_pool(world, 2, "TWD", 10_000_000.0)
+    world.faults[suffix] = (status, "governance owner detail")
+    with pytest.raises(PersonaProvisioningCoordinationError) as caught:
+        _apply(c, ids, receipt)
+    assert caught.value.owner_status == status
+    assert caught.value.owner_message == "governance owner detail"
+    assert caught.value.owner == "governance"
+    assert caught.value.reason_code == ("paper_book_owner_unavailable" if status >= 500 else
+                                       "paper_book_owner_conflict" if status == 409 else "paper_book_owner_refused")
