@@ -502,6 +502,7 @@ class MemberVirtualBooks:
         if bar_frequency not in {"1d", "d", "daily", "1day"}:
             raise ValueError("virtual book annualisation requires daily bar cadence")
         candidate = copy.deepcopy(self.books)
+        current_keys = set()
         for member_id, member in members.items():
             key = json.dumps([binding_id, envelope_checksum, member_id, symbol])
             if key not in candidate:
@@ -513,16 +514,33 @@ class MemberVirtualBooks:
                          and b["version"] == member["version"] and b["symbol"] == symbol
                          and b["underlying_count"] == member.get("underlying_count", 1)]
                 if prior:
-                    carried = copy.deepcopy(max(prior, key=lambda b: b["observations"][-1]["event_time"]))
-                    carried.update(binding_id=binding_id, envelope_checksum=envelope_checksum,
-                                   virtual_only=member["virtual_only"])
-                    candidate[key] = carried
+                    latest = max(prior, key=lambda b: b["observations"][-1]["event_time"])
+                    latest_at = datetime.fromisoformat(latest["observations"][-1]["event_time"].replace("Z", "+00:00"))
+                    if at <= latest_at:
+                        # Duplicate/noop observation of a retired envelope must not
+                        # move the current book back to its obsolete scope.
+                        key = json.dumps([latest["binding_id"], latest["envelope_checksum"], member_id, symbol])
+                    else:
+                        carried = copy.deepcopy(latest)
+                        carried.update(binding_id=binding_id, envelope_checksum=envelope_checksum,
+                                       virtual_only=member["virtual_only"])
+                        candidate[key] = carried
                 else:
+                    # A replay of a replaced member version cannot reconstruct its
+                    # discarded scope and delete that member's newer current book.
+                    newer = [b for b in candidate.values() if b["member_id"] == member_id
+                             and b["symbol"] == symbol and b["observations"]
+                             and at <= datetime.fromisoformat(b["observations"][-1]["event_time"].replace("Z", "+00:00"))]
+                    if newer:
+                        current_keys.update(json.dumps([b["binding_id"], b["envelope_checksum"], member_id, symbol])
+                                            for b in newer)
+                        continue
                     legacy = self._carry_legacy(member_id, member, symbol)
                     if legacy is not None:
                         legacy.update(binding_id=binding_id, envelope_checksum=envelope_checksum,
                                       virtual_only=member["virtual_only"], admitted_at=member.get("joined_at"))
                         candidate[key] = legacy
+            current_keys.add(key)
             book = candidate.setdefault(key, {"binding_id": binding_id,
                 "envelope_checksum": envelope_checksum, "member_id": member_id,
                 "artifact_id": member["artifact_id"], "version": member["version"],
@@ -553,6 +571,10 @@ class MemberVirtualBooks:
                     raise ValueError("out-of-order virtual mark")
             rows.append(observation)
             self._fill_admission(key, book, member_id, member, symbol)
+        # This is a persona store: publication moves the current member/symbol book,
+        # rather than retaining a second envelope-scoped copy in unfiltered reads.
+        candidate = {key: book for key, book in candidate.items()
+                     if book["symbol"] != symbol or book["member_id"] not in members or key in current_keys}
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(self.path, json.dumps(

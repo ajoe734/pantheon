@@ -5,6 +5,7 @@
 Logs in as the viewer (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET via /bff/auth/dev-login; the
 token stays in memory and is never printed), reads the first page of
 GET /bff/management/trade-journeys and checks that
+  * the default page is ordered by updated_at descending, then journey_id descending;
   * a row of a named persona carries persona_name (a row whose persona is named exists
     only when the persona owner is readable; rows without any persona_id are ignored);
   * no row has persona_is_probe true (probe personas are excluded by default);
@@ -15,6 +16,8 @@ GET /bff/management/trade-journeys and checks that
 GET only apart from the login. Exit 0 passed, 1 failed, 77 skipped (a variable is missing).
 """
 from __future__ import annotations
+
+from datetime import datetime
 
 import json
 import os
@@ -107,6 +110,17 @@ def check(fetch) -> dict:
     failures = []
     if not rows:
         failures.append("no_rows_read")
+    try:
+        order = []
+        for row in rows:
+            instant = datetime.fromisoformat(str(row.get("updated_at") or "").replace("Z", "+00:00"))
+            if instant.tzinfo is None or not row.get("journey_id"):
+                raise ValueError("missing timezone or journey identity")
+            order.append((instant, str(row["journey_id"])))
+        if order != sorted(order, reverse=True):
+            failures.append("default_page_not_event_time_desc")
+    except (TypeError, ValueError):
+        failures.append("default_page_invalid_order_key")
     with_persona = [r for r in rows if r.get("persona_id")]
     if with_persona and not any(r.get("persona_name") for r in with_persona):
         failures.append("persona_name_missing")

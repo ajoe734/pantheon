@@ -1,0 +1,281 @@
+{
+  "task_id": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "RC2",
+  "predecessor": {
+    "pr": 8101,
+    "merge_commit": "2653735d43610fafa90ce4cdb1a120442cc2347c",
+    "dependency_track": "functional"
+  },
+  "delivery": {
+    "source": "PR #8124 refreshed with dev 9a6ad75a5 and Collector repair #8125; Claude's AC6 health regression return addressed in anchor e1954f854; fresh exact-head Claude review and required GitHub checks remain mandatory before supervisor integration",
+    "hosted": "pending deployment and first natural publication after switch",
+    "no_hosted_mutation_performed": true,
+    "pr": "https://github.com/ajoe734/pantheon/pull/8124"
+  },
+  "behavior": [
+    "Only explicit publication-successor lineage with matching nonempty runtime_id/capital_pool_id and tenant/persona identity can forward a retired paper decision.",
+    "Targets strictly before retired_at use the unchanged reconciled-only open reader, original expires_at and SET NX settlement. Existing terminal settlements are never rewritten or newly released.",
+    "Targets at/after retirement, or without a compatible active successor, keep superseded_by_publication and target_open_before_retirement. Servant paper-book bindings remain excluded.",
+    "Release retains decision_id/signal_id/journey_id, pinned member views and artifact provenance in metadata.decision_origin; only execution binding and execution timestamp change. Original decision timestamp stays in the immutable pending/journey and decision_origin.",
+    "A shared queue receives retired and replacement pending decisions sorted by execution_target_bar_start, independent of discovery order. An unavailable earlier target holds later marks until it settles or expires; current decision generation and unrelated queues continue. The ordering hold reports degraded only if that target is due and a strictly later target is scheduled; future targets and pending targets without a later mark retain ordinary active-binding health.",
+    "Missing official prices expire normally. Expiry after retirement emits under the frozen replacement binding identity while retaining the original journey/parent and retired decision origin.",
+    "Member books migrate immutable member/symbol history into the current binding/envelope key and delete obsolete scope copies. Duplicate/noop replay cannot restore an obsolete scope. admitted_at is first supplied by replacement-version joined_at and is write-once.",
+    "Replacement expiry snapshots reuse the lifecycle identity whitelist; opaque binding configuration is not copied into settlement records. Replay of an obsolete member version/checksum cannot replace its newer current book."
+  ],
+  "runtime_admission": {
+    "paper_runtime_code_changed": false,
+    "signal_consumer_code_changed": false,
+    "ledger_or_publication_code_changed": false,
+    "reason": "Producer addresses the successor queue and binding, preserving the runtime/pool identity. Retired releases receive the release clock to satisfy existing staleness admission; original clock remains in provenance. No guard is weakened.",
+    "integration_test": "test_r2_mixed_release_real_runtime_ordering_member_books_and_admission",
+    "local_observation": "Real PaperRuntimeService + SignalConsumer + paper sizing with explicitly synthetic local approval: first 46-share BUY at official open 220 resizes to 45 under max_single_name_weight=0.1; next request is constrained by existing holdings. Duplicate first signal changes neither processed count nor book mark count."
+  },
+  "member_books": {
+    "before_keys": [
+      [
+        "old",
+        "old-envelope",
+        "member-a",
+        "2317.TWSE"
+      ]
+    ],
+    "after_retired_release_keys": [
+      [
+        "new",
+        "old-envelope",
+        "member-a",
+        "2317.TWSE"
+      ]
+    ],
+    "after_replacement_keys": [
+      [
+        "new",
+        "new-envelope",
+        "member-a",
+        "2317.TWSE"
+      ]
+    ],
+    "decision_shape": {
+      "retired": "D=2026-11-30 -> 2026-12-01 open",
+      "replacement": "D=2026-12-01 -> 2026-12-02 open"
+    },
+    "integration_observed_marks": [
+      "2026-12-01",
+      "2026-12-02"
+    ],
+    "admitted_at": "2026-11-18T07:00:00Z, first supplied by replacement view; absent on retired view",
+    "bff_proof": "Integration test passes the actual persisted owner snapshot through PersonaPoolViewsPort.read: memberVirtualBooks contains one unchanged owner book. BFF transport/owner packet are local fixtures, not hosted proof."
+  },
+  "validation": [
+    {
+      "command": "timeout 180 /tmp/agy2venv/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --disable-warnings --maxfail=3",
+      "exit_code": 0,
+      "result": "351 passed, 1 skipped, 47 warnings, 53 subtests passed in 43.42s",
+      "skip_reason": "Existing optional vectorbt cross-check: vectorbt not installed."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true; 382 entries, 4 waivers, failures=[]"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 30 /tmp/agy2venv/bin/python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+      "exit_code": 77,
+      "result": "status=skipped; missing_read_configuration; local invocation only, no hosted observation"
+    },
+    {
+      "command": "timeout 120 /tmp/agy2venv/bin/python -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k r2_mixed --disable-warnings --maxfail=1",
+      "exit_code": 0,
+      "result": "1 passed, 154 deselected in 2.74s; final probe regression rejects duplicate fill/rejection and accepts real dedup noop"
+    }
+  ],
+  "refresh_validation": {
+    "reason": "CI_FIXTURE_SOURCE_AVAILABLE redispatch; preserve the existing PR, source scope and hosted AC9",
+    "imported_dev": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "source_merge_commit": "11f0509daae19d590e9a50989c5c2671ab29e924",
+    "provisioning": "python3 scripts/dev/provision_python_distribution.py: exit 0; checkout-scoped .venv-pantheon with supervisor-selected worker-test-python dependencies; foreign-cwd import ownership verified",
+    "validation": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --disable-warnings --maxfail=3",
+        "exit_code": 1,
+        "result": "350 passed, 2 fixture setup errors, 47 warnings, 59 subtests passed in 127.89s; pytest base directory disappeared under inherited worker TMPDIR. Not counted as passed."
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --basetemp=/tmp/paper-r2-validation.7jwXgK --disable-warnings --maxfail=3 --tb=short",
+        "exit_code": 1,
+        "result": "3 failed, 108 passed, 1 warning, 9 subtests passed in 20.69s; ordinary tempfile.TemporaryDirectory still used the disappearing inherited worker TMPDIR. Not counted as passed."
+      },
+      {
+        "command": "env TMPDIR=/tmp/paper-r2-isolated.aumR3U TMP=/tmp/paper-r2-isolated.aumR3U TEMP=/tmp/paper-r2-isolated.aumR3U timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --basetemp=/tmp/paper-r2-isolated.aumR3U/pytest --disable-warnings --maxfail=3 --tb=short",
+        "exit_code": 0,
+        "result": "352 passed, 47 warnings, 59 subtests passed in 106.95s; includes real-runtime R2 mixed release, sizing, dedup, ordered member marks and BFF readback. No test or product source changed for this rerun."
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent --tb=short",
+        "exit_code": 0,
+        "result": "1 passed, 85 deselected in 0.40s at the real December Taipei clock; no diagnostic clock plugin or assertion change"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed=true; 382 entries, 4 waivers, failures=[]"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 30 .venv-pantheon/bin/python3 -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+        "exit_code": 77,
+        "result": "skipped: missing_read_configuration; local CLI verification only, no hosted observation"
+      }
+    ],
+    "ci": "Publishing this evidence triggers required checks on the fresh PR head. Their actual terminal results must be read from GitHub; prior-head successes and expected pre-review canonical-gate failures are not fresh-head approval. No gate waiver or auto-merge is authorized.",
+    "hosted": "Original AC9 remains external_wait; exact deployment identity, first natural retirement and decision-by-decision runtime readback are still required."
+  },
+  "review_return_ac6": {
+    "reviewed_head": "9435afd2b3997214983ee858b79591061869d028",
+    "reviewer": "Claude",
+    "anchor_commit": "e1954f8547faab05f237359f6e39292152f603e6",
+    "finding": "The shared-successor schedule unconditionally degraded the replacement binding on its normal future next-open decision after successfully releasing the retired decision, and repeated the false alarm on subsequent ticks.",
+    "repair": "Keep the first unsettled target's ordering break. Report earlier_target_settlement_pending only when target_open <= now and the sorted schedule contains a strictly later target. No settlement, expiry, admission, writer, cadence, retention, ledger or publication semantics changed.",
+    "tests": [
+      "test_r2_replacement_pending_next_open_preserves_healthy_binding: Dec 1 23:30Z releases the retired order once, keeps the replacement's Dec 2 open pending, and reports degraded_bindings == {}; repeat at 23:45Z stays healthy with one queued order.",
+      "test_r2_missing_open_without_later_target_is_ordinary_pending: a due missing official open without a later scheduled decision stays pending with no degraded binding.",
+      "test_r2_missing_open_waits_without_overtaking_then_expires_or_uses_timely_official_row: missing earlier official open still reports the ordering hold and leaves the replacement unsettled; expiry unblocks it and clears degraded health."
+    ],
+    "validation": [
+      {
+        "command": "env TMPDIR=/tmp/paper-r2-health-suite.vWI4RH TMP=/tmp/paper-r2-health-suite.vWI4RH TEMP=/tmp/paper-r2-health-suite.vWI4RH timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py --basetemp=/tmp/paper-r2-health-suite.vWI4RH/pytest --disable-warnings --maxfail=3 --tb=short",
+        "exit_code": 0,
+        "result": "354 passed, 47 warnings, 59 subtests passed in 100.87s; includes real runtime admission, sizing, dedup, ordered member marks and BFF readback"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed=true; 382 entries, 4 waivers, failures=[]"
+      },
+      {
+        "command": "env TMPDIR=<isolated mktemp root> TMP=<same> TEMP=<same> timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py -k r2 --basetemp=<same>/pytest --disable-warnings --maxfail=1 --tb=short",
+        "exit_code": 0,
+        "result": "8 passed, 150 deselected in 2.99s"
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head e1954f854",
+        "exit_code": 0,
+        "result": "production +390/-112 net +278; test +318/-0 net +318; docs/evidence +265/-0 net +265 before this evidence update"
+      },
+      {
+        "command": "timeout 30 .venv-pantheon/bin/python3 -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+        "exit_code": 77,
+        "result": "skipped: missing_read_configuration; local CLI verification only, no hosted observation"
+      }
+    ],
+    "hosted": "AC9 remains external_wait for the exact deployment and first natural qualifying publication; this source fix does not claim hosted acceptance or terminal completion."
+  },
+  "runtime_budget": {
+    "task": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+    "register_class": "RC2",
+    "owner": "paper execution / persona-loop",
+    "writers": [
+      "existing binding-scoped #intraday-settlement and #intraday-enqueued records",
+      "existing replacement signal queue and normal lifecycle emitter",
+      "existing persona-scoped MemberVirtualBooks JSON atomic replacement"
+    ],
+    "cadence": "Existing PAPER_PRODUCER_INTERVAL_SECONDS=60 tick. No new job, emitter, queue or key family. Retired discovery is limited to PENDING_DISCOVERY_DAYS=45; decision records retain the existing 30-day TTL.",
+    "count_at_hosted_scale": "Three paper personas, one member/symbol and one daily decision each: at most three newly released retired-binding decisions per trading day. Release is once per parked decision; existing signal-id fences cover transport replay.",
+    "size": "Recorded hosted-shape synthetic-retimed fixture: settlement 18263 B including 687 B retirement context, pending 17378 B unchanged, release marker 90 B, queued signal 21436 B including the existing imported park payload. Variable payload size follows the existing decision/artifact shape; these are measurements, not enforced byte caps.",
+    "growth_per_day": "At the current three-decision daily scale: about 2.07 KB/day added settlement context, <=270 B/day release markers and <=64.4 KB/day transient queued signals. Existing normal order lifecycle event families are reused, at most one execution chain per decision; no new emitter. Member observations remain one mark/member/symbol/session; key migration removes superseded envelope copies.",
+    "cap": "One settlement and enqueue marker per original decision via SET NX; approximately 90 retained decisions / 30 days at current scale (context about 61.9 KB, markers <=8.1 KB). No new aggregate Redis/queue byte cap. One current book key per observed member/symbol; existing per-book observations have no retention/count cap (RC3 residual, not introduced by R2).",
+    "cleanup": "Redis SET NX uses the existing 30-day TTL without refresh on reads; queues drain through existing ack/fences. Member JSON replaces atomically and removes obsolete observed-member scope keys after successful validation. Existing atomic temp cleanup and lifecycle/telemetry retention are unchanged.",
+    "readers": [
+      "services/execution/lean_runtime/paper_signal_producer.py",
+      "services/execution/lean_runtime/member_virtual_book.py",
+      "services/execution/lean_runtime/paper_runtime.py"
+    ],
+    "bound_proof": {
+      "file": "services/execution/lean_runtime/intraday_settlement.py",
+      "contains": "PENDING_DISCOVERY_DAYS = 45"
+    }
+  },
+  "hosted_acceptance": {
+    "status": "pending; must not mark task accepted/done on source tests",
+    "command": "python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+    "configuration": [
+      "SIGNAL_STORE_URL (existing producer read authority)",
+      "PANTHEON_RUNTIME_MANAGER_URL plus existing runtime-manager read auth",
+      "ACCEPTANCE_RETIREMENTS_SINCE=actual deployment switch timestamp",
+      "ACCEPTANCE_PAPER_RUNTIME_URLS=JSON map of runtime_id to current worker base URL"
+    ],
+    "reads_only": [
+      "Runtime-manager desired-state and binding detail HTTP GET",
+      "Redis GET / is_processed (no dequeue, tick, enqueue, write or token mint)",
+      "Paper worker GET /api/runtime/state"
+    ],
+    "bounds": "45 daily index partitions and at most 2000 indexed decisions per binding; worker recent_order_events is already capped at 20.",
+    "exit_codes": {
+      "0": "Observed eligible post-deploy retirement settled and released with one matching runtime fill or recorded zero-quantity resize; post-retirement decisions superseded. Every read decision id/outcome is printed.",
+      "77": "Skipped until a real qualifying publication and retained runtime outcome exist (also missing configuration).",
+      "1": "Identity, immutable outcome or duplicate runtime execution mismatch; read failure fails closed."
+    },
+    "limitations": "Run after the first post-deploy publication/official-open reconciliation while its events remain among the worker last 20. The command is executable in the producer image; no acceptance catalog/job/deploy gate was added."
+  },
+  "residual_findings": [
+    {
+      "class": "RC1 required-check calendar-clock class",
+      "disposition": "Source repair merged independently in Collector PR #8125, dev 9a6ad75a5. Imported without Collector edits in R2; actual-clock reproducer now passes. Historical failure below retained for audit; required CI must still run on the new R2 head.",
+      "owner": "remediation mechanisms coordinator; market-data/source-storage domain cb4f6795",
+      "finding": "PR #8124 Branch CI Gate run 46456356771 job 142002104088 (Test sweep shard 9) failed only deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent. The test expects the fixed 202611 fixture to remain the current Taipei month, but at 2026-11-30T16:00:00Z Taipei becomes December. TaifexVixSpider.collect correctly marks daily:202611 complete on the first pass, leaving zero second-pass items instead of the asserted one. Collector files are unchanged from origin/dev ee2459581. This is outside the R2 artifact contract; coordinator must attach it to the existing RC1 calendar-clock required-check class and route to the market-data owner. No collector behavior, assertion or CI gate changed here.",
+      "ci": "https://github.com/ajoe734/pantheon/actions/runs/46456356771/job/142002104088",
+      "ci_terminal_result": "exit 1; 70 test files passed, 1 failed; failed file 85 passed and 1 failed",
+      "identical_blobs_on_task_and_dev": {
+        "deploy/collector/tests/test_spiders_and_pollers.py": "18a960611ce3364783d833c923a2ea33d1c2574b",
+        "deploy/collector/collector_stack/spiders.py": "1d1b0c598c9681d127d4ef61b8ec022605cbb83e"
+      },
+      "local_reproduction": {
+        "command": "timeout 45 /tmp/agy2venv/bin/python -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent --tb=short",
+        "exit_code": 1,
+        "result": "1 failed, 85 deselected in 1.90s; ids2=set()"
+      },
+      "boundary_diagnostic": {
+        "method": "Temporary /tmp pytest plugin replaces collector_stack.runner.utc_iso only for None inputs with DIAGNOSTIC_COLLECTOR_CLOCK; explicit timestamps retain the original function. This is local diagnostic evidence, not a passing CI check or committed collector fix.",
+        "command": "PYTHONPATH=/tmp DIAGNOSTIC_COLLECTOR_CLOCK=<clock> timeout 45 /tmp/agy2venv/bin/python -m pytest -q -p paper_r2_calendar_probe deploy/collector/tests/test_spiders_and_pollers.py -k taifex_vix_is_incremental_and_idempotent --tb=short",
+        "before": {"clock": "2026-11-30T15:59:59Z", "exit_code": 0, "result": "1 passed, 85 deselected in 1.07s"},
+        "after": {"clock": "2026-11-30T16:00:00Z", "exit_code": 1, "result": "1 failed, 85 deselected in 0.98s; ids2=set()"}
+      },
+      "required_next_action": "Existing coordinator routes deterministic collector clock coverage through its owning class. Once merged upstream, refresh this branch, validate, push and hand off a fresh exact head to Claude. Do not waive or blindly rerun the failed required check. Hosted AC9 remains external_wait."
+    },
+    {
+      "class": "RC3 worker temporary-directory lifecycle (routing proposed; root cause unconfirmed)",
+      "owner": "development-tooling / worker runtime coordinator",
+      "current_dispatch_observation": "The AC6 source/evidence head a1026ddd5 was pushed successfully by task_finalize.sh, but the helper then exited 1: mktemp could not create its default PR-body file because inherited TMPDIR=/tmp/pantheon-worker-temp/2277037-codex-20261130T175921Z-96795950 no longer existed. No review handoff or merge occurred from that invocation. Continue with an independent mktemp root and explicit --body-file; no cleanup policy or tooling source changes are in this task.",
+      "finding": "Two refreshed local batches lost directories beneath inherited TMPDIR=/tmp/pantheon-worker-temp/2228930-codex-20261130T174251Z-e6c93b4a during execution: pytest fixture setup first, then ordinary tempfile.TemporaryDirectory. The deleting actor was not captured. An independent mktemp root used for TMPDIR/TMP/TEMP and pytest --basetemp allowed all 352 tests to pass. No repository runtime or cleanup policy was modified. Coordinator must attach this residual to the existing worker-temp storage/lifetime owner before chain closeout; do not infer a product defect or treat the failed batches as passing evidence."
+    },
+    {
+      "class": "RC3",
+      "owner": "storage budget coordinator / persona-loop coordinator",
+      "finding": "Existing member virtual-book observation arrays have no age/count/byte cap. R2 removes duplicate envelope keys and does not create this growth. Coordinator must attach this residual to the existing RC3 storage class before closing the chain."
+    },
+    {
+      "class": "RC2",
+      "owner": "persona-loop coordinator",
+      "finding": "Predecessor #8101 hosted probe assumes every retired pending decision is superseded. R2 intentionally settles compatible pre-retirement targets. Keep its original acceptance obligation and restrict its proof to non-forwardable/post-retirement cases, or compose with this R2 probe; do not use its old blanket expectation to reject valid R2 outcomes."
+    }
+  ],
+  "review_admission_blocker": {
+    "status": "resolved by Human/Ops artifact-contract addition at 2026-11-30T16:02:18Z; retained as historical evidence only",
+    "failed_action": "Codex handoff to assigned reviewer Claude",
+    "failed_gate": "changed file docs/operations/storage-manifest.json is outside the task artifact contract for repository pantheon",
+    "why_file_is_required": "Repository AGENTS.md requires changes to persistent writers to register their runtime budget in the existing storage manifest. This task changes settlement/release records and the persona book writer.",
+    "required_actor": "Human/Ops",
+    "governed_repair": "While task is blocked, Human/Ops uses artifact-contract <TASK-ID> add docs/operations/storage-manifest.json <reason>, then normal reopen/redispatch and owner handoff of the current exact PR head.",
+    "source": "AI_COLLABORATION_GUIDE.md artifact-contract rules; active command runtime scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; only todo/blocked allowed.",
+    "no_bypass_performed": true
+  }
+}

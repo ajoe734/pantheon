@@ -1,0 +1,302 @@
+{
+  "task_id": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130",
+  "status": "source_ready_for_fresh_exact_head_review",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "register": {
+    "class": "RC2",
+    "domain_owner": "persona-loop 77b586b6",
+    "work_package": "Existing pool reweight / member-book admission row updated by PR #8010",
+    "path": "docs/operations/problem-register.md",
+    "instance_attached": true
+  },
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "implementation": {
+    "discovery": "Active desired-state/detail hydration retains existing all-or-nothing admission. Each retired paper summary is independently filtered by its authoritative retired_at before any detail GET, then hydrated at most once and rechecked; failure logs and skips that retired binding without suppressing active bindings, including raise_on_error=True. Missing/invalid retirement dates skip without detail reads. The existing runtime-manager ExcludedBinding projection now carries stored RuntimeBinding.retired_at verbatim (null when absent), enabling the bounded lookback without new reads. Active projection and default response remain unchanged. The read-only probe requires complete retired discovery and fails on malformed/missing dates or detail failure.",
+    "replacement_identity": "Explicit metadata.replacement_kind=forward and replacement_parent_binding_id from that same desired-state snapshot. No pool-id inference. Null when not named. Production retired pass never opens the replacement store.",
+    "termination": "Existing #intraday-settlement wins, including a concurrent first writer. Otherwise copy immutable pending to a SET NX settlement with expired_no_price, fill=null, reason=superseded_by_publication, retired_at, retired_binding_id, replacement_binding_id and target_day (the day with no mark). Pending stays byte-identical. Target-open time never permits a retired fill.",
+    "event_time": "expired_at and lifecycle created_at equal the authoritative retired_at verbatim: termination takes effect at cutover, though first observed on the next producer pass. Processing time would fail the telemetry owner temporal admission guard. Test invokes the real TelemetryIngestService evidence contract for acceptance at cutover and rejection at later processing time.",
+    "lifecycle": "Existing #journey, deterministic per-decision/state event UUID and #lifecycle-sent:expired_no_price marker. Event reason is read from settlement. Ordinary expiry reason and payload remain unchanged. Park and expiry payloads retry unchanged until accepted; no sent marker on failure. Successful second pass performs no writes.",
+    "grading": "Same as ordinary expired_no_price: advance_decision does not write #intraday-grade for any non-settled record; grade() returns not_gradable with reason decision is expired_no_price, not settled. No new grading path, price read or grading_marks write. Existing _carrier_still_holds treats either expiry identically, releasing held counterfactual rows; no ledger or member-book write.",
+    "boundaries": "Active settlement/production retained; retired branches precede any price/strategy/queue operation, including direct settle_pending_intraday calls. Main filters retired bindings out of Agora intent consumption and active_binding_count. paper_runtime, member_virtual_book and publication cycle unchanged.",
+    "supporting_artifacts": [
+      "acceptance/probes/paper-parked-decision-superseded (required executable read-only hosted acceptance)",
+      "docs/operations/problem-register.md (required attachment to existing RC2 class)"
+    ]
+  },
+  "validation": [
+    {
+      "command": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+      "exit_code": 0,
+      "result": "162 passed, 15 subtests passed, 3 existing deprecation warnings, 23.75 seconds",
+      "log_path": "/tmp/paper-retire-final-pytest.log",
+      "log_sha256": "c47f62b401c79e5dca77893dfbaa51526e90fe99c92441b521a4ba3492242a2d"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed; 382 entries, 4 waivers, no failures"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 acceptance/probes/paper-parked-decision-superseded",
+      "exit_code": 77,
+      "result": "missing read-only hosted configuration; skipped, not passed"
+    },
+    {
+      "check": "rebase",
+      "result": "Rebased onto dd23f0f49 (current dev); incoming changes only consultation re-ask code/tests/evidence, no overlap with the tested source files."
+    },
+    {
+      "command": "timeout 90s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+      "exit_code": 0,
+      "result": "163 passed, 15 subtests passed, 3 existing deprecation warnings, 38.99 seconds",
+      "log_path": "/tmp/paper-retire-ci-repair-focused.log",
+      "log_sha256": "1d245440087cc202fb3e5a7523d569d4edd2b1d1ac3c911cad90a6cb166d7cd4"
+    },
+    {
+      "command": "timeout 360s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest scripts/test_deploy_nonprod_vm.py -q",
+      "exit_code": 124,
+      "result": "Timed out at the bounded 360 second limit without a terminal pytest summary. Not passed. Focused failing health-lifecycle regression passed in the separate 163-test batch; full baseline CI must still pass on the repaired PR head.",
+      "log_path": "/tmp/paper-retire-ci-repair-deploy.log",
+      "log_sha256": "680540a57aeca2c22bc26091e15859e6d2919daa5e4cd0618925a6dba908012b"
+    },
+    {
+      "command": "timeout 90s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+      "exit_code": 0,
+      "result": "166 passed, 15 subtests passed, 3 existing deprecation warnings, 19.49 seconds",
+      "log_path": "/tmp/paper-retire-review-repair-final.log",
+      "log_sha256": "70148793804f2b8210d11cfc1bbf841781a3adc1ea9a265727942979609792c0",
+      "scope": "Only admitted producer/probe isolation and timestamp-prefilter changes; runtime-manager projection proposal is unapplied and unvalidated. No hosted or integrated acceptance claim."
+    },
+    {
+      "command": "python3 -m py_compile services/execution/lean_runtime/paper_signal_producer.py acceptance/probes/paper-parked-decision-superseded; git diff --check; python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "Compilation and whitespace checks passed; storage manifest passed, 382 entries and 4 waivers."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python -m pytest services/runtime-manager/test_fleet_desired_state.py scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+      "exit_code": 0,
+      "result": "210 passed, 3 warnings, 15 subtests passed in 24.34s",
+      "log_path": "/tmp/paper-retire-projection-final-pytest.log",
+      "log_sha256": "65fa57be85fbc8537daca65d3ff89b6134f2e7e82960f5b9efd2887d5e177239",
+      "scope": "Post-dev-refresh projection, original producer/settlement, lifecycle stage-0 regression and daily settlement integration. Historical timed-out full deploy suite remains not passed; GitHub checks still required."
+    },
+    {
+      "command": "timeout 30s python3 acceptance/probes/paper-parked-decision-superseded",
+      "exit_code": 77,
+      "result": "Missing read-only hosted probe configuration; skipped, not passed. No hosted mutations or credential minting."
+    }
+  ],
+  "validated_source_sha256": {
+    "services/execution/lean_runtime/paper_signal_producer.py": "c5ad1d19f3e9a085c30ec410db60bc05eb938032bfeb9aa8886d75b7feb9cc7e",
+    "services/execution/lean_runtime/intraday_settlement.py": "a2107ccdc15b004e01b160fc8dc907fd8231c8f5706d797c65fa6c5895271562",
+    "services/execution/lean_runtime/test_paper_signal_producer.py": "5c44f42856a2e19e07cc5b42d49bbb172328461ec60a1bffb59b33d0a61d0a83",
+    "services/execution/lean_runtime/test_intraday_settlement.py": "3de72de5d92c8b231693ffe225b821167807815c5b20a1d75491a9c6610b366e",
+    "acceptance/probes/paper-parked-decision-superseded": "7743bd161faeafbc083071c1119b9ed2b1e7c37a58e7b15b8c6490eb43ff765f",
+    "services/runtime-manager/fleet_desired_state.py": "d8c6669594353f9cf79ceab0a13708d85f635419d65d60d0a36bba0e629f8e91",
+    "services/runtime-manager/test_fleet_desired_state.py": "0374021ea9ffb3f4b0ff5f69823c0979ebc7af67c8abfa67b56aa5483f26f832",
+    "services/execution/lean_runtime/test_agora_paper_intent_consumer.py": "2352bb520405c390d488f59dc8f0dfb9d217a58cb765e3be807efa53f72559d4",
+    "scripts/test_dev_acceptance_stage.py": "a64f53f095d31db7def91bd3fb8bf2afb50bb97317b56ff6fd4abb6e3a749d0c"
+  },
+  "runtime_budget": {
+    "cadence": "Existing producer pass, default 60 seconds; no new recurring job, emitter, key family, queue or temporary runtime directory.",
+    "hosted_scale": "Task brief reports 3 retired paper bindings from 2026-11-18 plus 3 expected from publication on 2026-12-01. Worker did not independently probe hosted.",
+    "reads": "One desired-state GET and unchanged active detail GETs per pass. At most one detail GET per in-window retired paper binding; zero detail GETs for missing, malformed, future or outside-window retirement timestamps. No historical probing, full-binding list GET, cache or new persistent writer. Requires excluded.retired_at projection from the existing authoritative RuntimeBinding. Same 45 date-index walks / 45+N slot GETs and existing constant-count decision-record reads; no market reads.",
+    "writes_and_size": "At most 1 write-once settlement plus 1 existing expired sent marker per superseded decision and 1 distinct expiry lifecycle event. Recorded hosted-shaped pending fixture measured 18093 B settlement, 52 B marker, 3975 B event. If legacy journey is absent, existing park repair may additionally create 6399 B #journey, a park marker and a park event. Replays do not extend record TTL.",
+    "growth_per_day": "Event driven by retirement, zero incremental writes on unchanged passes. At current 3 daily decisions/day, up to about 54.4 KB Redis settlement+marker and 11.9 KB telemetry per day of decisions superseded; a publication may close several days at once. 90 retained decisions at this rate would be about 1.63 MB Redis settlement+marker and 0.36 MB telemetry once, plus existing legacy park repair only if absent. These are shape/rate estimates, not a new global admission cap.",
+    "cap_and_cleanup": "One terminal settlement per decision; 30-day Redis SET NX TTL via existing RedisPendingSignalStore, never refreshed on retry; decisions/slots expire through the same existing retention. Work bounded by decisions parked within 45-day discovery and current store retention. Telemetry deduplicates deterministic UUIDs and uses existing lifecycle/decision retention (canonical decision events are permanent); no new telemetry retention rule or global cap.",
+    "storage_manifest": "Existing docs/operations/storage-manifest.json entry task=TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127 already registers #journey, lifecycle sent markers and existing lifecycle ingest; settlement uses existing decision record writer. No new writer kind.",
+    "acceptance_wording_clarification": "AC7 says 45 index reads. Existing immutable slotted layout actually requires 45+N slot reads, not literally 45 Redis GETs. The implementation keeps that existing layout and no extra key family. Reviewer should assess this explicit cost rather than accept a false 45-GET claim."
+  },
+  "hosted_acceptance": {
+    "probe": "acceptance/probes/paper-parked-decision-superseded",
+    "mode": "Read-only runtime-manager desired-state/detail GET; signal-store decision-record GET; exact accepted lifecycle event GET from telemetry. Never runs producer, mutates Redis, consults queues or mints credentials.",
+    "configuration": "Existing producer service environment plus ACCEPTANCE_TELEMETRY_READ_TOKEN with existing tenant-scoped read authority. No new principal or gate. Default ACCEPTANCE_RETIREMENTS_SINCE=2026-12-01T00:00:00Z.",
+    "proof": "Lists retired binding, each decision id, unmarked target day, replacement identity; checks expiry settlement and exact owner-accepted lifecycle event, no enqueue marker; separately reads replacement indexes for normal settled fills. Settlements already terminal at cutover are exempt.",
+    "bounds": "45 date indexes and max 2000 indexed decisions per binding; excess fails. No output files or persistent probe writer.",
+    "outcome": "Pending deployment and first qualifying publication. Exit 77 waits for retirement/pending sample/normal replacement settlement. Missing or wrong retirement settlement/event fails (exit 1); pass is exit 0 only with all proof."
+  },
+  "residual_findings": [
+    {
+      "finding": "BFF trade_journeys._outcome hard-codes target_session_not_reconciled_by_expiry for every expired decision; the existing trade-journey-parked-expired probe also only accepts that reason. New raw lifecycle reason is correct, but the operator outcome would still misdescribe publication supersession and the old probe cannot validate it.",
+      "owner": "Trade journey chain fb22ff9f / RC6 WP6.1 and WP6.3 existing parked/expired work package",
+      "disposition": "Explicit handoff to owning coordinator for BFF outcome/probe compatibility follow-through; this task leaves BFF and UI untouched and uses exact raw telemetry event readback."
+    },
+    {
+      "finding": "Official target-open data may arrive after a binding is retired or expiry cutoff.",
+      "owner": "RC2 market-data cb4f6795, TW-REFRESH-OFFICIAL-MARKET-FIRST-20261127",
+      "disposition": "Existing root-cause owner. No price transfer, guessed fill, replacement mark or ledger repair is introduced."
+    }
+  ],
+  "governance_hold": {
+    "status": "resolved_by_human_ops_artifact_contract_add_2026-11-30",
+    "failed_gate": "Canonical handoff rejects changed files outside declared task artifacts",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8101",
+    "required_actor": "Human/Ops (artifact-contract is actor restricted and only allowed on todo/blocked)",
+    "required_artifacts": [
+      "acceptance/probes/paper-parked-decision-superseded",
+      "docs/operations/problem-register.md"
+    ],
+    "reason": "Repository rules require an executable read-only acceptance probe and attachment to the existing RC2 register class, but the original task artifact contract omits both supporting files.",
+    "recovery": "After owner blocker transition, authorized coordinator uses governed artifact-contract add for each path, then reopens the existing task and repeats exact-head handoff to Claude2. Do not edit canonical JSON, impersonate Human/Ops or patch the guard."
+  },
+  "handoff_recovery": {
+    "authorization": "Canonical show confirms Human/Ops admitted both supporting artifact paths and reopened the existing task on 2026-11-30 at 12:22:50Z; owner and reviewer remain Codex2 / Claude2.",
+    "original_head": "2ea39c68e3284c1c7ece8b41a2f84c232ed52754",
+    "original_head_handoff_result": "Rejected without transition: PR #8101 did not contain current dev 291b55b194a523adf380c6d01afd0b74a37e1536, behind_by=18. No artifact-contract rejection remains.",
+    "base_refresh": "Merged origin/dev 291b55b194a523adf380c6d01afd0b74a37e1536 without conflicts in 8e331d7a8cb1ac2a185dbf4991e6860add42595b; incoming source daily-bar lineage and meeting observation work retained. All validated_source_sha256 entries remain unchanged.",
+    "validation_command": "timeout 90s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+    "validation_exit_code": 0,
+    "validation_result": "162 passed, 15 subtests passed, 3 existing deprecation warnings, 17.96 seconds",
+    "validation_log": "/tmp/paper-retire-base-refresh-pytest.log",
+    "validation_log_sha256": "d87524ce74c78b1ca067c4f9dc80f08ac9d6f94ae0179f8f0eb3eaab98ab1cd4",
+    "other_checks": "python3 scripts/check_storage_manifest.py passed (382 entries, 4 waivers); git diff --check passed; source/probe SHA256 verification passed.",
+    "delivery_boundary": "Same PR #8101; independent Claude2 review, supervisor integration and hosted proof remain pending. Historical hold and residual findings retained. No merge, deployment or acceptance claim."
+  },
+  "ci_repair": {
+    "returned_head": "0d45587326b2ab5dc7fdbd1fffadbf2ca3538160",
+    "failed_check": "Run baseline stage-0 gate",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46418786040/job/141850537965",
+    "root_cause": "The runner supplied the newly optional now_iso keyword to discovery, breaking the existing strict discovery doubles in test_paper_signal_producer_binding_recovery_and_health_lifecycle. Both ticks failed before producer.tick, so the health record never acquired rb-stale-001.",
+    "repair": "Keep the runner discovery call shape unchanged (URL, auth, raise_on_error=True). Discovery already defaults to its own UTC clock, with now_iso retained for deterministic discovery tests. The runner retired/active consumer regression now uses the legacy strict discovery signature. No deployment tooling/test edits or settlement semantic changes.",
+    "anchor_commit": "d34c74cfb",
+    "base_refresh_commit": "a0425a719",
+    "base_sha": "a51ff49ba",
+    "base_refresh": "Merged current origin/dev without conflicts; incoming template-search register observations do not change tested code.",
+    "review": "Canonical task generation 2 assigns Codex2 / Claude. Prior exact-head approval cannot authorize the repaired head. Fresh independent handoff required.",
+    "delivery_boundary": "Same PR #8101. Not merged, deployed or accepted. Hosted retirement/replacement proof remains pending as documented; existing cross-domain residual findings remain in force.",
+    "checks": "git diff --check and python3 scripts/check_storage_manifest.py passed (382 entries, 4 waivers, no failures). Full deploy-file bounded batch timed out, not passed; new-head CI remains required."
+  },
+  "review_repair_hold": {
+    "reviewed_head": "c4e73868e7f60df56a2967ddfabc47d99d74ed33",
+    "reviewer": "Claude",
+    "reason": "Reviewer requires isolation of retired hydration failures and detail reads bounded to in-window retired bindings. Failure isolation and producer/probe tests implemented within admitted scope; authoritative retirement timestamp projection still requires two undeclared artifacts.",
+    "required_actor": "Human/Ops",
+    "required_artifacts": [
+      "services/runtime-manager/fleet_desired_state.py",
+      "services/runtime-manager/test_fleet_desired_state.py"
+    ],
+    "authority": "scripts/ai_status.py command_artifact_contract permits only Human/Ops and only todo/blocked. No impersonation, canonical JSON edit, runtime patch or new task was used.",
+    "validation_of_proposal": "Applied minimal source projection and expanded JSON wire test; final focused batch recorded below.",
+    "recovery": "While blocked, Human/Ops adds these two artifact paths through the governed artifact-contract command and reopens this same task. Owner applies the embedded minimal projection/test patch, validates runtime-manager and producer suites, updates this evidence, pushes PR #8101 and hands off its exact head to Claude. No replacement task is needed.",
+    "remaining_acceptance": "Fresh Claude exact-head review and supervisor integration; hosted read-only proof after a qualifying publication and normal replacement settlement remain pending.",
+    "delivery_boundary": "Historical partial-anchor hold is resolved. Existing PR #8101 remains open for independent review; no merge, deploy, acceptance or done claim.",
+    "status": "resolved_with_authorized_projection_and_wire_test",
+    "historical_proposed_changes_not_applied": [
+      {
+        "path": "services/runtime-manager/fleet_desired_state.py",
+        "unified_diff": "--- a/services/runtime-manager/fleet_desired_state.py\n+++ b/services/runtime-manager/fleet_desired_state.py\n@@ -175,6 +175,7 @@\n     # Kill-switch safe mode of capital_pool_id as read by the runtime-manager\n     # service; \"\" when not resolved (consumers keep their legacy behaviour).\n     safe_mode: str = \"\"\n+    retired_at: Optional[str] = None\n \n     def to_dict(self) -> Dict[str, Any]:\n         return {\n@@ -191,6 +192,7 @@\n             \"persona_capital_binding_id\": self.persona_capital_binding_id,\n             \"effective_at\": self.effective_at,\n             \"safe_mode\": self.safe_mode,\n+            \"retired_at\": self.retired_at,\n         }\n \n \n@@ -558,6 +560,7 @@\n                     persona_capital_binding_id=str(b.get(\"persona_capital_binding_id\") or \"\"),\n                     effective_at=str(b.get(\"effective_at\") or \"\"),\n                     safe_mode=_safe_mode_for(str(b.get(\"capital_pool_id\") or \"\")),\n+                    retired_at=b.get(\"retired_at\"),\n                 )\n             )\n \n"
+      },
+      {
+        "path": "services/runtime-manager/test_fleet_desired_state.py",
+        "unified_diff": "--- a/services/runtime-manager/test_fleet_desired_state.py\n+++ b/services/runtime-manager/test_fleet_desired_state.py\n@@ -169,9 +169,13 @@\n         self.assertEqual(state.excluded[0].exclusion_reason, \"non_fleet_stage\")\n \n     def test_retired_paper_is_excluded_terminal(self):\n-        state = build_fleet_desired_state([_b(status=\"retired\")])\n+        retired_at = \"2026-11-27T04:00:00Z\"\n+        state = build_fleet_desired_state([_b(status=\"retired\", retired_at=retired_at)])\n         self.assertEqual(state.active_count, 0)\n         self.assertEqual(state.excluded[0].exclusion_reason, \"terminal_status\")\n+        wire = state.to_dict(include_excluded=True)\n+        self.assertEqual(wire[\"excluded\"][0][\"retired_at\"], retired_at)\n+        self.assertNotIn(\"excluded\", state.to_dict())\n \n     def test_failed_paper_is_excluded_terminal(self):\n         state = build_fleet_desired_state([_b(status=\"failed\")])\n"
+      }
+    ]
+  },
+  "projection_repair": {
+    "authority": "Human/Ops artifact-contract additions at 2026-11-30T13:09:28Z and reopen at 13:09:35Z, confirmed through governed show; Codex2 owner / Claude reviewer, generation 2.",
+    "scope": "Existing excluded desired-state projection and JSON wire regression only. Three additive source lines; no change to active projection, producer, ledger, member virtual book, replacement records, queues, recurring jobs or storage writers.",
+    "anchor_commit": "2b4b57c11",
+    "base_refresh_commit": "8745e77dc",
+    "base_sha": "18ebbbf6d7689be8fb1c8c17ff9021ac8d11a1c5",
+    "base_resolution": "Register-only adjacent-row conflict: retained task RC2 retirement instance and incoming discovery hosted-evidence row; all other incoming dev changes retained. No tested source changes arrived.",
+    "wire_test": "test_excluded_retirement_timestamp_survives_wire_projection verifies JSON roundtrip of exact stored retired_at; missing legacy retired and paused values are null; active row does not acquire retired_at; default response omits excluded.",
+    "existing_filter_test": "test_discovery_skips_historical_or_unknown_retirement_dates_without_detail_reads: 100 historical summaries plus missing, invalid, exclusive 45-day boundary and future timestamps produce zero retired detail GETs (only desired-state and active detail calls). Existing mixed active/recent-retired regression hydrates only the recent retired detail.",
+    "original_acceptance": "All eight original acceptance items, read-only hosted probe and downstream R2 dependency remain in force. No canonical dependency or downstream task was modified. R2 still requires qualifying retirement and normal replacement settlement proof after deploy.",
+    "residual_findings": "Existing BFF journey reason/probe compatibility (RC6) and official target-open lateness (RC2 market-data) remain assigned as listed in residual_findings.",
+    "runtime_budget": "Projection copies one existing nullable timestamp into each requested excluded summary. No new storage, API reads, job, emitter, key family or cleanup. Original cadence/size/growth/cap/retention budget remains unchanged."
+  },
+  "ci_return_20261130": {
+    "returned_head": "f565e1aae8b42f6ae4eb8f68b9bd45d6e33de12b",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8101",
+    "source_ready": true,
+    "failures": [
+      {
+        "check": "Service suites (misc)",
+        "job": "https://github.com/ajoe734/pantheon/actions/runs/46426541111/job/141896953033",
+        "test": "services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_producer_main_runs_the_consumer_in_its_cycle",
+        "cause": "Source-text test still demands the old single-line consume(bindings, now_iso). The task intentionally filters retired bindings before Agora consume, preserving AC1 no queue access. The existing executable test_runner_keeps_retired_bindings_out_of_agora_consumer_and_active_count proves active-only consumer behavior and passed again. Keep that behavior and relax only the legacy source-text call-shape assertion."
+      },
+      {
+        "check": "Test sweep (shard 11)",
+        "job": "https://github.com/ajoe734/pantheon/actions/runs/46426541111/job/141896953431",
+        "test": "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+        "cause": "The fixed repository probe inventory omits the new required executable paper-parked-decision-superseded probe. Add its discovered id and check its unconfigured exit-77/skipped result. Preserve discovery, execution, executable bit and acceptance behavior."
+      }
+    ],
+    "scope_hold": {
+      "required_actor": "Human/Ops",
+      "required_artifacts": [
+        "services/execution/lean_runtime/test_agora_paper_intent_consumer.py",
+        "scripts/test_dev_acceptance_stage.py"
+      ],
+      "authority": "AI_COLLABORATION_GUIDE.md artifact-contract rule; bound scripts/ai_status.py command_artifact_contract: only Human/Ops, task must be todo/blocked. Canonical show at this dispatch lists neither required test path. No impersonation or canonical JSON edits.",
+      "recovery": "Human/Ops adds both test paths to THIS existing task with governed artifact-contract add while blocked, then reopens it, preserving Codex2 / Claude and PR #8101. Owner applies the embedded proposed patch, refreshes current dev, runs both full affected test files plus focused regression, pushes and repeats exact-head handoff. Prior approval does not carry. No replacement task or tooling repair is needed.",
+      "status": "resolved_by_human_ops_artifact_contract_add_and_reopen_20261130T143346Z",
+      "resolution": "Governed show confirms both test artifacts admitted, no dependencies, Codex2 / Claude retained. Applied both embedded proposed changes without product source changes."
+    },
+    "validation": [
+      {
+        "command": "timeout 60s .venv-pantheon/bin/python -m pytest services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_producer_main_runs_the_consumer_in_its_cycle scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release -q",
+        "exit_code": 1,
+        "result": "Both CI failures reproduced locally: 2 failed, 1 warning in 4.89s; expected reproduction, not a pass.",
+        "log_path": "/tmp/paper-retire-ci-return-repro.log",
+        "log_sha256": "7b52dee619e22ee302c197a6a60cc7bd2608387ffe480037eed1056bd63b3482"
+      },
+      {
+        "command": "timeout 45s .venv-pantheon/bin/python /tmp/paper-retire-ci-test-proposal.py",
+        "exit_code": 0,
+        "result": "Both proposed test bodies pass when compiled/executed in memory with original __file__ paths. Repository test files untouched. This validates the narrow proposal only; not the repaired PR or full test files.",
+        "log_path": "/tmp/paper-retire-ci-proposal-validation.log",
+        "log_sha256": "c263e104a45d315477e2c7cfa1e02f62770beb63d8b061ff527fad80872ba8d2"
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python -m pytest services/runtime-manager/test_fleet_desired_state.py scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py -q",
+        "exit_code": 0,
+        "result": "210 passed, 3 warnings, 15 subtests passed in 32.32s. All terminal output and exit codes collected.",
+        "log_path": "/tmp/paper-retire-ci-return-focused.log",
+        "log_sha256": "e9c00be948d453875f2f20f63d260eef8b09af4874a089200f03729c35853842"
+      },
+      {
+        "command": "timeout 60s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest services/execution/lean_runtime/test_agora_paper_intent_consumer.py scripts/test_dev_acceptance_stage.py -q",
+        "exit_code": 0,
+        "result": "77 passed, 3 warnings in 14.24s; terminal output and exit status collected.",
+        "log_path": "/tmp/paper-retire-admitted-ci-tests.log",
+        "log_sha256": "0fc6b59fb23d207a7b15c531d8e05a2e991edf76ba161403c79dd9b726592b20"
+      },
+      {
+        "command": "timeout 120s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python -m pytest services/runtime-manager/test_fleet_desired_state.py scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_daily_settlement_integration.py services/execution/lean_runtime/test_agora_paper_intent_consumer.py scripts/test_dev_acceptance_stage.py -q",
+        "exit_code": 0,
+        "result": "287 passed, 3 warnings, 15 subtests passed in 34.89s; terminal output and exit status collected.",
+        "log_path": "/tmp/paper-retire-admitted-final-tests.log",
+        "log_sha256": "7ba9373f9270d15ce9d7564b0c870377d7313fc07bc232e8289d90a3671d75ac"
+      }
+    ],
+    "delivery_boundary": "Authorized two-test repair committed and original acceptance regressions pass after current-dev refresh. Ready for fresh Claude review of the new exact head on existing PR #8101. Previous approval does not carry. Required GitHub checks, supervisor integration and hosted proof remain pending; historical full deploy suite timeout is not passed. No merged/deployed/accepted/done claim. Runtime budget and assigned residual findings unchanged.",
+    "residual_findings": "Existing RC6 BFF journey reason/probe compatibility and RC2 market-data lateness remain assigned in residual_findings above; no additional out-of-scope product defect found.",
+    "historical_proposed_changes_not_applied": [
+      {
+        "path": "services/execution/lean_runtime/test_agora_paper_intent_consumer.py",
+        "unified_diff": "--- a/services/execution/lean_runtime/test_agora_paper_intent_consumer.py\n+++ b/services/execution/lean_runtime/test_agora_paper_intent_consumer.py\n@@ -467,7 +467,7 @@\n     source = (ROOT / \"services/execution/lean_runtime/paper_signal_producer.py\").read_text()\n     main_src = source[source.index(\"def main() -> int:\"):]\n     assert \"consumer_status_from_env(store_for)\" in main_src\n-    assert \"agora_intents.consume(bindings, now_iso)\" in main_src\n+    assert \"agora_intents.consume(\" in main_src\n     assert \"_require_paper_only_configuration()\" in main_src\n \n \n"
+      },
+      {
+        "path": "scripts/test_dev_acceptance_stage.py",
+        "unified_diff": "--- a/scripts/test_dev_acceptance_stage.py\n+++ b/scripts/test_dev_acceptance_stage.py\n@@ -158,6 +158,7 @@\n         \"probe:mgmt-evolution-pages-readable\",\n         \"probe:mgmt-registry-pages-readable\",\n         \"probe:mgmt-strategy-meeting-research-readable\",\n+        \"probe:paper-parked-decision-superseded\",\n         \"probe:paper-risk-journey\",\n         \"probe:paper-risk-policy-binding\",\n         \"probe:persona-member-book-admission\",\n@@ -168,7 +169,8 @@\n         \"probe:trade-journey-readable\",\n         \"probe:trading-pulse-operator\",\n     ]\n-    for probe_id in (\"probe:paper-risk-journey\", \"probe:paper-risk-policy-binding\",\n+    for probe_id in (\"probe:paper-parked-decision-superseded\",\n+                     \"probe:paper-risk-journey\", \"probe:paper-risk-policy-binding\",\n                      \"probe:persona-risk-profile-change\", \"probe:trade-journey-parked-expired\",\n                      \"probe:trade-journey-quantity-adjustment\"):\n         risk_probe = next(r for r in results if r[\"id\"] == probe_id)\n"
+      }
+    ],
+    "repair": "Relax the legacy source-text consume call-shape assertion; existing executable runner regression remains the active-only behavior proof. Add the required retirement probe to the fixed discovered inventory and existing exit-77/skipped assertions. Probe discovery, execution, executable bit and release acceptance behavior unchanged.",
+    "anchor_commit": "2f0841251",
+    "base_refresh_commit": "39d2accfba6a7a32bc195a4d68f72708333f2693",
+    "base_sha": "f5ac1848cea773b18bd97c9ddf898e96c80cabd7",
+    "base_refresh": "Clean merge of current dev; all incoming changes preserved. Original validated product source, probe and runtime-manager hashes are unchanged. Post-merge batch includes the changed deployment health test plus both full repaired test files.",
+    "other_checks": "git diff --check passed; storage manifest passed (382 entries, 4 waivers, no failures); original validated source/probe hashes unchanged; dev ancestor verified."
+  }
+}

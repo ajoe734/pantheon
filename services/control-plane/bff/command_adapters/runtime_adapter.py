@@ -163,16 +163,20 @@ class RuntimeCommandAdapter(DomainCommandAdapter):
             store = _get_read_store()
             if store and hasattr(store, "get_runtime_binding_by_runtime_id"):
                 binding = store.get_runtime_binding_by_runtime_id(target_runtime_id)
+                if binding and binding.get("status") in {"retired", "failed"}:
+                    binding = None
 
             if not binding:
                 try:
                     rm_client = _get_runtime_manager_client()
-                    for candidate in rm_client.list_all():
-                        if candidate.get("runtime_id") == target_runtime_id:
-                            binding = candidate
-                            break
+                    candidates = [candidate for candidate in rm_client.list_all()
+                                  if candidate.get("runtime_id") == target_runtime_id
+                                  and candidate.get("status") not in {"retired", "failed"}]
                 except Exception:
-                    pass
+                    candidates = []
+                if len(candidates) > 1:
+                    raise ActionUnavailableError("Runtime has multiple current bindings", error_code="AMBIGUOUS_RUNTIME_BINDING")
+                binding = candidates[0] if candidates else None
 
             if not binding:
                 raise ActionUnavailableError(
@@ -243,14 +247,12 @@ class RuntimeCommandAdapter(DomainCommandAdapter):
                 duration_seconds = int(bounded_duration_minutes) * 60
             except (ValueError, TypeError):
                 pass
-        if duration_seconds is None:
-            duration_seconds = 3600
-
         payload = {
             "pause_action": pause_action,
-            "duration_seconds": duration_seconds,
             "reason": params.get("reason", f"Operator {pause_action}"),
         }
+        if duration_seconds is not None:
+            payload["duration_seconds"] = duration_seconds
         if "pause_new_entries" in params:
             payload["pause_new_entries"] = params.get("pause_new_entries")
         if "cancel_open_orders" in params:
@@ -414,6 +416,7 @@ class RuntimeCommandAdapter(DomainCommandAdapter):
             "status_after": readback_status,
             "tenant_id": readback_tenant or expected_tenant,
             "pause_expires_at": body.get("pause_expires_at") or (body.get("result") or {}).get("pause_expires_at"),
+            "pause_policy": ((readback_binding.get("metadata") or {}).get("session_admission") or {}).get("pause_policy"),
         }
 
         return build_domain_receipt(

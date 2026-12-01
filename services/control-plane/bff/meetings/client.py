@@ -6,8 +6,12 @@ forward to the consultation service (`services/consultation`).
 from __future__ import annotations
 
 import re
+import errno
+import http.client
 import json
+import math
 import os
+import socket
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -29,6 +33,18 @@ from services.control_plane.bff.core.owner_reads import (
 )
 
 MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000
+MEETING_OWNER_WRITE_TIMEOUT_SECONDS = 30.0
+
+
+def _meeting_owner_write_timeout_seconds() -> float:
+    try:
+        value = float(os.getenv(
+            "PANTHEON_BFF_MEETING_OWNER_WRITE_TIMEOUT_SECONDS",
+            str(MEETING_OWNER_WRITE_TIMEOUT_SECONDS),
+        ))
+    except ValueError:
+        return MEETING_OWNER_WRITE_TIMEOUT_SECONDS
+    return value if math.isfinite(value) and value > 0 else MEETING_OWNER_WRITE_TIMEOUT_SECONDS
 
 # Four concurrent inbox reads, each with three independent consultation GETs.
 # Slots bound outstanding work as well as threads; there is no growing queue.
@@ -131,6 +147,23 @@ class MeetingsOwnerUnavailableError(RuntimeError):
         self.reason = reason
         self.status_code = status_code
         self.payload = payload or {}
+
+
+class MeetingsOwnerWriteOutcomeUnknownError(MeetingsOwnerUnavailableError):
+    """The owner may have committed the write; a new key could duplicate it."""
+
+    def __init__(self, idempotency_key: Optional[str]) -> None:
+        super().__init__("owner_write_outcome_unknown", status_code=504, payload={
+            "reason": "owner_write_outcome_unknown",
+            "idempotency_key": idempotency_key,
+            "message": (
+                "The consultation owner may have accepted this write. Retry with the same "
+                "Idempotency-Key and body to return the original meeting or review."
+                if idempotency_key else
+                "The consultation owner may have accepted this review. Read the meeting "
+                "before retrying: no Idempotency-Key was supplied."
+            ),
+        })
 
 
 class MeetingsOwnerNotFoundError(RuntimeError):
@@ -260,6 +293,56 @@ def _can_view_trader(
     return False
 
 
+_ANONYMOUS_ACTOR_KEYS = frozenset({
+    "persona_id", "revealed_persona_id", "persona_display_name", "persona_name_missing",
+    "owner", "owner_id", "owner_label", "owner_display_name", "assignee", "assignee_id",
+    "assignee_label", "assignee_display_name", "required_actor", "required_actor_id",
+    "required_actor_label", "required_actor_display_name", "next_actor", "next_actor_id",
+    "next_actor_label", "next_actor_display_name", "actor_id", "actor_label",
+    "actor_display_name", "persona_name", "owner_name", "assignee_name",
+    "required_actor_name", "next_actor_name", "actor_name", "label_reveal",
+    "name", "display_name",
+})
+_ANONYMOUS_PERSONA_KEYS = frozenset({
+    "persona_id", "revealed_persona_id", "persona_display_name", "persona_name_missing", "label_reveal",
+})
+
+
+def _anonymous_actor_data(value: Any, *, human_work: bool = False, withhold_trader: bool = False) -> Any:
+    """Remove identity side channels from anonymous discussion/action subtrees.
+
+    Keep role/style labels and all work state. Apply recursively because owner
+    snapshots and metadata can carry stale names even after the root id is gone.
+    Human work retains its ordinary actor contract.
+    """
+    if isinstance(value, Mapping):
+        actor_kind = str(value.get("owner_kind") or value.get("assignee_kind") or value.get("kind") or "").lower()
+        human = human_work or actor_kind == "human"
+        keys = _ANONYMOUS_PERSONA_KEYS if human else _ANONYMOUS_ACTOR_KEYS
+        if withhold_trader:
+            keys = keys | _TRADER_IDENTITY_KEYS
+        if value.get("persona_id") or str(value.get("kind") or value.get("actor_type") or "").lower() == "persona":
+            keys = keys | {"id", "name", "display_name"}
+        return {k: _anonymous_actor_data(v, human_work=human, withhold_trader=withhold_trader)
+                for k, v in value.items() if k not in keys}
+    if isinstance(value, list):
+        return [_anonymous_actor_data(v, human_work=human_work, withhold_trader=withhold_trader) for v in value]
+    return value
+
+
+def _redacted_trader_data(value: Any) -> Any:
+    """A redacted trader reference must not retain a stale identity name."""
+    if isinstance(value, Mapping):
+        return {k: _redacted_trader_data(v) for k, v in value.items()
+                if k not in _TRADER_IDENTITY_KEYS | {
+                    "id", "subject_id", "name", "display_name", "trader_name",
+                    "trader_display_name", "user_name", "user_display_name", "raw_text",
+                }}
+    if isinstance(value, list):
+        return [_redacted_trader_data(v) for v in value]
+    return value
+
+
 def _shape_participant(
     participant: Mapping[str, Any],
     *,
@@ -276,6 +359,13 @@ def _shape_participant(
         for k in list(shaped.keys()):
             if k in _TRADER_IDENTITY_KEYS:
                 shaped.pop(k, None)
+        if origin == "private_servant":
+            # Preserve the existing roster id/role, but withhold private names,
+            # including stale names supplied by the owner under metadata.
+            roster_id = shaped.get("persona_id")
+            shaped = _anonymous_actor_data(shaped, withhold_trader=True)
+            if roster_id is not None:
+                shaped["persona_id"] = roster_id
     return shaped
 
 
@@ -292,10 +382,7 @@ def _shape_convened_by(
     if kind in {"agora_user", "trader"}:
         trader_id = str(out.get("id") or out.get("agora_user_id") or out.get("trader_id") or "").strip() or None
         if not _can_view_trader(trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
-            out.pop("id", None)
-            for k in list(out.keys()):
-                if k in _TRADER_IDENTITY_KEYS:
-                    out.pop(k, None)
+            out = _redacted_trader_data(out)
             out["redacted"] = True
     return out
 
@@ -314,11 +401,7 @@ def _shape_subject_ref(
     if kind in {"agora_user", "trader"} or trader_id:
         eff_trader = trader_id or str(out.get("id") or "").strip() or None
         if not _can_view_trader(eff_trader, is_operator=is_operator, caller_user_id=caller_user_id):
-            out.pop("id", None)
-            out.pop("subject_id", None)
-            for k in list(out.keys()):
-                if k in _TRADER_IDENTITY_KEYS or k == "raw_text":
-                    out.pop(k, None)
+            out = _redacted_trader_data(out)
             out["redacted"] = True
     return out
 
@@ -978,13 +1061,9 @@ def shape_meeting_detail(
                 if persona_id:
                     p_copy["revealed_persona_id"] = persona_id
             else:
-                p_copy.pop("persona_id", None)
-                p_copy.pop("revealed_persona_id", None)
                 pos_trader = _extract_trader_id(p_copy, default_trader_id=meeting_trader_id)
-                if not _can_view_trader(pos_trader, is_operator=is_operator, caller_user_id=caller_user_id):
-                    for k in list(p_copy.keys()):
-                        if k in _TRADER_IDENTITY_KEYS:
-                            p_copy.pop(k, None)
+                p_copy = _anonymous_actor_data(p_copy, withhold_trader=not _can_view_trader(
+                    pos_trader, is_operator=is_operator, caller_user_id=caller_user_id))
             positions.append(p_copy)
         r_copy = _strip_private_fields({k: v for k, v in r.items() if k != "positions"}) or {}
         r_copy["round"] = round_no
@@ -1013,8 +1092,9 @@ def shape_meeting_detail(
         synthesis["cause"] = review_cause
 
     def visible_action_data(value: Any) -> Any:
-        return _visible_action_data(value, tenant_id=tenant_id or raw.get("tenant_id"),
+        cleaned = _visible_action_data(value, tenant_id=tenant_id or raw.get("tenant_id"),
             is_operator=is_operator, caller_user_id=caller_user_id, withheld_ids=withheld_ids)
+        return cleaned if is_operator else _anonymous_actor_data(cleaned)
 
     # Consultation's recorded contract uses these names. Filter the entire
     # source container before extracting a nested value, so parent visibility
@@ -1353,7 +1433,7 @@ def unavailable_meetings_envelope(
 
 
 class MeetingsOwnerClient:
-    """Thin BFF adapter forwarding meetings reads and operator convening to Consultation."""
+    """Forward owner reads and operator writes with independent timeout budgets."""
 
     def __init__(
         self,
@@ -1368,6 +1448,7 @@ class MeetingsOwnerClient:
         eff_timeout = float(budget if budget is not None else (timeout_seconds or 5.0))
         self.tenant_id = str(tenant_id or "").strip()
         self.actor_id = str(actor_id or "operator").strip()
+        self.write_timeout_seconds = _meeting_owner_write_timeout_seconds()
         self.client = ConsultationServiceClient(
             base_url=base_url,
             timeout_seconds=max(0.05, eff_timeout),
@@ -1376,8 +1457,8 @@ class MeetingsOwnerClient:
             tenant_id=self.tenant_id,
         )
 
-    def _ensure_ready(self) -> None:
-        rem = remaining_management_read_budget()
+    def _ensure_ready(self, *, owner_write: bool = False) -> None:
+        rem = None if owner_write else remaining_management_read_budget()
         if rem is not None and rem <= 0.0:
             raise MeetingsOwnerUnavailableError("read_timeout", status_code=504)
         if rem is not None:
@@ -1398,9 +1479,10 @@ class MeetingsOwnerClient:
         payload: Optional[Dict[str, Any]] = None,
         *,
         extra_headers: Optional[Dict[str, str]] = None,
+        owner_write: bool = False,
     ) -> Any:
-        self._ensure_ready()
-        if not extra_headers:
+        self._ensure_ready(owner_write=owner_write)
+        if not extra_headers and not owner_write:
             try:
                 return self.client._request_json(
                     method,
@@ -1431,7 +1513,8 @@ class MeetingsOwnerClient:
             request.add_unredirected_header("Authorization", f"Bearer {self.client._token}")
         request.add_unredirected_header("X-Pantheon-Service-Actor", f"bff:{self.actor_id}")
         try:
-            with urllib.request.urlopen(request, timeout=self.client._timeout_seconds) as response:
+            timeout = self.write_timeout_seconds if owner_write else self.client._timeout_seconds
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 text = response.read().decode("utf-8").strip()
                 return json.loads(text) if text else None
         except urllib.error.HTTPError as exc:
@@ -1447,7 +1530,21 @@ class MeetingsOwnerClient:
                 payload=error_payload if isinstance(error_payload, dict) else {},
             )
             self._raise_mapped_error(c_err, path=path)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            # Only definite pre-connection failures prove the write was not sent.
+            # Timeouts, reset/closed connections and truncated replies are ambiguous.
+            not_sent = isinstance(cause, (ConnectionRefusedError, socket.gaierror)) or (
+                isinstance(cause, OSError) and cause.errno in {
+                    errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH,
+                }
+            )
+            if owner_write and not not_sent and isinstance(cause, (OSError, http.client.HTTPException)):
+                raise MeetingsOwnerWriteOutcomeUnknownError(
+                    (extra_headers or {}).get("Idempotency-Key"),
+                ) from exc
+            raise MeetingsOwnerUnavailableError("consultation_owner_unavailable") from exc
+        except ValueError as exc:
             raise MeetingsOwnerUnavailableError("consultation_owner_unavailable") from exc
 
     def _raise_mapped_error(self, exc: ConsultationClientError, *, path: str) -> None:
@@ -1671,6 +1768,7 @@ class MeetingsOwnerClient:
             "/api/consult/meetings",
             payload,
             extra_headers={"Idempotency-Key": idempotency_key},
+            owner_write=True,
         )
         if not isinstance(raw, Mapping) or not raw.get("meeting_id"):
             raise MeetingsOwnerUnavailableError("invalid_meeting_convene_response")
@@ -1700,6 +1798,7 @@ class MeetingsOwnerClient:
             f"/api/consult/meetings/{quote(clean_id, safe='')}/review",
             payload,
             extra_headers=extra_headers,
+            owner_write=True,
         )
         if not isinstance(raw, Mapping) or not isinstance(raw.get("operator_review"), Mapping):
             raise MeetingsOwnerUnavailableError("invalid_meeting_review_response")

@@ -145,7 +145,13 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
                 f.write(json.dumps({"event": "readyz", "status": status}) + "\n")
             self.send_response(status)
             self.end_headers()
-            self.wfile.write(b'{"ready": true}' if status == 200 else b'{"ready": false}')
+            # Match foundation.health: HTTP status and the JSON verdict are one contract.
+            self.wfile.write(json.dumps({
+                "status": "ok" if status == 200 else "degraded",
+                "live": True,
+                "ready": status == 200,
+                "dependencies": {} if status == 200 else {"snapshot_lookup": {"status": "degraded", "warm": False}},
+            }).encode())
         elif self.path.startswith("/api/source-ingest/snapshots/latest"):
             import urllib.parse
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -914,7 +920,9 @@ def _run_exact_restore_helper(tmp_path: Path, *, root_value=None, compose_defaul
     script = tmp_path / "restore.sh"
     script.write_text(
         "set -euo pipefail\n"
+        + "info() { echo \"[remote-deploy] $*\"; }\n"
         + injected_clock
+        + "source_ingest_readyz_failure_summary() {" + function("source_ingest_readyz_failure_summary") + "\n}\n"
         + "wait_for_source_ingest_restore_readiness() {" + function("wait_for_source_ingest_restore_readiness") + "\n}\n"
         + "manage_source_ingest_refresh_runtime() {" + function("manage_source_ingest_refresh_runtime") + "\n}\n"
         + 'manage_source_ingest_refresh_runtime "$1" restore "$2" || exit $?\n'
@@ -952,7 +960,7 @@ def test_exact_restore_waits_for_api_before_next_connector_readback(tmp_path):
 def test_exact_restore_readiness_timeout_prevents_success_and_next_connector(tmp_path):
     proc, _, events, _ = _run_exact_restore_helper(tmp_path, compose_defaults_match_capture=True, readiness_always_fails=True)
     assert proc.returncode != 0
-    assert len([e for e in events if e["event"] == "readyz"]) == 60  # injected 300s deadline / 5s polling
+    assert len([e for e in events if e["event"] == "readyz"]) == 85  # 420s deadline / 5s polling + one diagnostic read
     assert not any(e["event"] == "connector_readback" for e in events)
 
 
@@ -1007,7 +1015,8 @@ def test_exact_restore_readiness_failure_is_not_nonblocking_connector_success(tm
     assert proc.returncode != 0
     assert json.loads(output.read_text())["status"] == "failed"
     events = [json.loads(line) for line in events_file.read_text().splitlines()]
-    assert [e["status"] for e in events if e["event"] == "readyz"] == [200, 200] + [503] * 60
+    # 420s restore deadline / 5s polling plus one diagnostic read after it.
+    assert [e["status"] for e in events if e["event"] == "readyz"] == [200, 200] + [503] * 85
     assert any(e["event"] == "docker_start" for e in events)  # steady scheduler restored
 
 
@@ -3410,7 +3419,7 @@ def _latest_closed_taipei_session(now: datetime) -> str:
     return _latest_eligible_session("tw-taifex-futures-options-chip", now).isoformat()
 
 
-def _run_embedded_readback_verifier(tmp_path: Path, *, started: str, record_meta: dict, symbols: str = "2330.TW") -> subprocess.CompletedProcess:
+def _run_embedded_readback_verifier(tmp_path: Path, *, started: str, record_meta: dict, symbols: str = "2330.TW", freshness_payload: dict | None = None) -> subprocess.CompletedProcess:
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     start = script.index("<<'PY'\nimport json\nimport math\n", script.index("verify_bounded_source_refresh_readback() {"))
     body = script[start + len("<<'PY'\n"):].split("\nPY\n", 1)[0]
@@ -3424,7 +3433,7 @@ def _run_embedded_readback_verifier(tmp_path: Path, *, started: str, record_meta
     }]}
     readback = {"connectors": [{
         "connector_id": "tw-taifex-futures-options-chip",
-        "freshness": {"latest_receipt": {"ingest_run_id": run}, "source_timestamp_status": "valid"},
+        "freshness": {**(freshness_payload or {}), "latest_receipt": {"ingest_run_id": run}, "source_timestamp_status": "valid"},
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:CDF:202611:abc", "status": "normalized",
             "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **record_meta},
@@ -4022,3 +4031,63 @@ def test_restore_acceptance_probe_requires_the_merged_refresh_and_healthy_postur
         assert verdict["record_disposition"] == "unproven"
     if case == "retired":
         assert verdict["restored_in_place_receipts"] == 1
+
+
+@pytest.mark.parametrize("started,expected_status", [
+    ("2026-11-29T23:40:00Z", "completed"),  # Monday 07:40, provider has Friday
+    ("2026-11-30T23:40:00Z", "not_yet_published"),  # Tuesday 07:40, still Friday
+    ("2026-12-01T01:30:00Z", "provider_publication_late"),  # Tuesday 09:30
+])
+def test_chip_session_scheduler_proof_and_run_summary(tmp_path, monkeypatch, capsys, started, expected_status):
+    from services.source_ingestion.tests.test_chip_readback_published_session_freshness import freshness, terminal
+    from services.source_ingestion.controller_worker import ControllerTickError
+    from scripts.tw_refresh_outcome_summary import main as summary_main
+
+    connector = "tw-taifex-futures-options-chip"
+    now = datetime.fromisoformat(started.replace("Z", "+00:00"))
+    result, _ = freshness(connector, now, "2026-11-27")
+    if expected_status == "provider_publication_late":
+        with pytest.raises(ControllerTickError, match="provider_publication_late"):
+            terminal(connector, now, "2026-11-27", result)
+    else:
+        terminal(connector, now, "2026-11-27", result)
+    verdict_path = tmp_path / "verdict.json"
+    monkeypatch.setenv("BOUNDED_REFRESH_VERDICT_PATH", str(verdict_path))
+    proof = _run_embedded_readback_verifier(
+        tmp_path, started=started,
+        record_meta={"date": "2026-11-27", "underlying_code": "2330"},
+        freshness_payload=result,
+    )
+    assert (proof.returncode == 0) == (expected_status != "provider_publication_late"), proof.stderr
+    if expected_status != "completed":
+        verdict = json.loads(verdict_path.read_text())
+        assert verdict["status"] == expected_status
+        assert verdict["expected_session"] == "2026-11-30"
+    else:
+        verdict = {}
+    if expected_status == "not_yet_published":
+        assert "::notice::not_yet_published" in proof.stdout
+
+    # Execute the real bounded outcome writer (no Docker/SSH or hosted mutation).
+    script = DEPLOY_SCRIPT.read_text()
+    writer = script.split("  write_bounded_refresh_outcome() {", 1)[1].split("  handle_pre_mutation_refresh_exit() {", 1)[0]
+    writer = "write_bounded_refresh_outcome() {" + writer
+    outcome = tmp_path / "taifex-ssf-refresh-outcome.json"
+    writer_script = tmp_path / "outcome-writer.sh"
+    writer_script.write_text(writer + '\noutput_path="$1"\nwrite_bounded_refresh_outcome "$2" "$2" "$3"\n')
+    write = subprocess.run(
+        ["bash", str(writer_script), str(outcome), expected_status, json.dumps(verdict)],
+        env={**os.environ, "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": connector,
+             "SOURCE_INGEST_BOUNDED_DATASET": "taifex_ssf_contracts"},
+        capture_output=True, text=True, timeout=20,
+    )
+    assert write.returncode == 0, write.stderr
+    (tmp_path / "steady-restore-check.json").write_text('{"status": "healthy"}')
+    summary_rc = summary_main(["--outcomes-dir", str(tmp_path), "--step", "steady_check=success",
+                              "--step", "taifex_refresh=" + ("success" if proof.returncode == 0 else "failure")])
+    summary = capsys.readouterr().out
+    assert summary_rc == (1 if expected_status == "provider_publication_late" else 0)
+    assert connector in summary
+    if expected_status == "not_yet_published":
+        assert "::notice::Taiwan refresh" in summary
+        assert "**Result: all statuses passing**" in summary

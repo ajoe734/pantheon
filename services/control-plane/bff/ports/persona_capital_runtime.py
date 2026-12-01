@@ -60,11 +60,9 @@ def _parse_rfc3339(val: Any) -> Optional[datetime]:
 
 def _deep_copy(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: _deep_copy(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_deep_copy(v) for v in value]
-    if isinstance(value, tuple):
-        return [_deep_copy(v) for v in value]
+        return {k: _deep_copy(v) if isinstance(v, (dict, list, tuple)) else v for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_deep_copy(v) if isinstance(v, (dict, list, tuple)) else v for v in value]
     return value
 
 

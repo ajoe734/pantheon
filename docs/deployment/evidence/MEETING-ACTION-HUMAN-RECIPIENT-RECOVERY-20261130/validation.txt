@@ -1,0 +1,174 @@
+Environment: scripts/dev/provision_python_distribution.py --quiet (exit 0),
+worktree-scoped .venv-pantheon, disposable PostgreSQL 16, isolated test-only
+RESEARCH_MEETING_TEST_DSN. Every database test uses a unique schema. No hosted
+credentials supplied or hosted writes performed. Commands use foreground timeout
+batches; every recorded pass below has a collected terminal exit 0.
+
+Final source suites (split after a broad 300-second batch timed out):
+
+1. timeout 180s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+ .venv-pantheon/bin/python -m pytest \
+ services/research/tests/test_meeting_action_tickets.py \
+ services/consultation/tests/test_persona_meeting_action_loop.py \
+ services/control-plane/bff/tests/test_meeting_action_human_response.py \
+ -q --tb=short --disable-warnings
+........................................................................ [ 25%]
+........................................................................ [ 50%]
+........................................................................ [ 76%]
+...................................................................      [100%]
+283 passed, 1155 warnings in 133.31s (0:02:13)
+
+Exit 0. Real authenticated Research HTTP routes and PostgreSQL; BFF inbox and
+operator recovery/reply forwarded to the actual owner. No skips.
+
+2. timeout 180s .venv-pantheon/bin/python -m pytest \
+ services/persona/test_meeting_action_execution.py \
+ acceptance/test_meeting_action_followthrough.py \
+ -q --tb=short --disable-warnings
+........................................................................ [ 33%]
+........................................................................ [ 66%]
+........................................................................ [ 99%]
+.                                                                        [100%]
+217 passed, 1 warning in 91.61s (0:01:31)
+
+Exit 0. No skips. Adapter/model fixtures are local component evidence.
+
+3. timeout 240s .venv-pantheon/bin/python -m pytest \
+ services/persona/test_persona_cycle_controller.py \
+ integrations/openclaw/test_persona_ooda_runtime.py \
+ -q --tb=short --disable-warnings
+........................................................................ [ 69%]
+................................                                         [100%]
+104 passed, 1 warning in 85.39s (0:01:25)
+
+Exit 0. No skips. Total across the three disjoint suites: 604 passed.
+
+Additional focused checks (overlap the suites, not added to that total):
+- Persona receipt/recipient/request-resume + Research prior review preservation:
+..........                                                               [100%]
+10 passed, 168 deselected, 13 warnings in 14.64s
+
+- BFF actual inbox detail joined by shared probe, original/new ticket:
+..                                                                       [100%]
+2 passed, 187 deselected, 27 warnings in 3.32s
+
+- Recovery authority/capacity/replay and multi-byte measurements:
+...........RECIPIENT_BUDGET {"resolution": "retry_persona", "event_encoded_bytes": 12799, "row_growth_encoded_bytes": 12788, "row_postgres_text_bytes": 8734, "row_encoded_bytes": 14734, "history_entries": 3}
+.RECIPIENT_BUDGET {"resolution": "operator_input", "event_encoded_bytes": 16332, "row_growth_encoded_bytes": 28253, "row_postgres_text_bytes": 16399, "row_encoded_bytes": 30199, "history_entries": 3}
+........
+20 passed, 62 deselected, 241 warnings in 11.11s
+
+These batches exited 0. Capacity printouts are captured in runtime-budget.json.
+
+Intermediate outcomes (not passes): first affected batch 7 failed / 164 passed:
+old named-request test setup lacked operator authority, private other-service
+expected 403 rather than visibility-preserving 404, and shared probe matched an
+operator alias to actual provider. Fixed test setup and actual provider binding.
+Initial BFF/probe batch 1 failed / 310 passed: new test incorrectly chose creation
+event instead of request event; fixed fixture selection. All were rerun in the
+final terminal suites above. Expanded seven-file 300-second batch exited 124,
+with no terminal suite summary, and is NOT counted as passed. Its coverage was
+split into the three terminal batches above.
+
+The branch was refreshed to dev b59160d0b (#8092 query attribution; controller
+Caller now records source_event_id). Post-rebase ordinary-cycle/inbox/recipient/
+shared-probe composition verification is recorded below after terminal output.
+
+Post-rebase command (exit 0, zero skips):
+timeout 150s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+ .venv-pantheon/bin/python -m pytest \
+ services/consultation/tests/test_persona_meeting_action_loop.py \
+ services/persona/test_meeting_action_execution.py::test_model_recipient_never_selects_the_required_human \
+ services/persona/test_meeting_action_execution.py::test_request_receipt_must_bind_trusted_recipient \
+ services/control-plane/bff/tests/test_meeting_action_human_response.py::test_operator_inbox_real_research_recipient_recovery_and_response \
+ acceptance/test_meeting_action_followthrough.py \
+ -q --tb=short --disable-warnings
+........................................................................ [ 52%]
+..................................................................       [100%]
+138 passed, 99 warnings in 34.63s
+
+Final guards:
+ git diff --check: exit 0
+ python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto: exit 0
+ timeout 30s docker stop --time 10 pantheon-human-recipient-test: exit 0
+The --rm task container is removed; no required test process remains running.
+No hosted write or post-deploy acceptance is claimed.
+
+2026-11-30 retry-current-request correction after coordinator rejection of
+f4cf0edc2 (same task and PR #8094):
+
+Before fix, expanded regression batch exited 1: 2 failed, 2 passed.
+Both the actual Research HTTP/PostgreSQL response and public BFF response kept
+consultation-svc/HTTP 400 input_request after retry_persona. This was a genuine
+current projection failure, not a failure to preserve historical evidence.
+
+Fix clears effective input_request only for recover_input_recipient with
+resolution=retry_persona. Prior request event stays byte-for-byte identical;
+recovery records the actual operator, from/to actor, reason and resolution.
+
+Focused command (exit 0, no skips):
+timeout 90s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+ .venv-pantheon/bin/python -m pytest \
+ services/research/tests/test_meeting_action_tickets.py::test_recovery_source_retry_is_not_human_evidence_or_acceptance \
+ services/research/tests/test_meeting_action_tickets.py::test_recovery_budget_and_capacity_preserve_original \
+ services/control-plane/bff/tests/test_meeting_action_human_response.py::test_operator_inbox_real_research_recipient_recovery_and_response \
+ -q -s --tb=short --disable-warnings
+6 passed, 75 warnings in 6.65s
+
+Retry-persona measurement: event 12646 encoded bytes, row growth 12482 bytes,
+PostgreSQL text 8428 bytes, row 14428 encoded bytes, 3 history events.
+Operator-input measurement unchanged: event 16332, growth 28253, PostgreSQL
+text 16399, row 30199 encoded bytes, 3 history events.
+
+Coordinator external regression (exit 0, no skips):
+timeout 60s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+ .venv-pantheon/bin/python -m pytest \
+ /tmp/pantheon-meeting-w49-read.xCn9dcKw/test_recovered_current_input.py \
+ -q --tb=short --disable-warnings
+1 passed, 13 warnings in 2.59s
+
+Shared read-only acceptance tests (exit 0, no skips):
+timeout 90s .venv-pantheon/bin/python -m pytest \
+ acceptance/test_meeting_action_followthrough.py \
+ -q --tb=short --disable-warnings
+122 passed in 3.04s
+
+The published branch was composed with current dev 0b7825993 using a normal
+merge (8e9d9012a), preserving the existing PR and published commit history.
+No force push or unrelated source edit was used.
+
+Post-dev-refresh full affected HTTP/PostgreSQL suites (exit 0, no skips):
+timeout 180s env RESEARCH_MEETING_TEST_DSN=<isolated-local-test-dsn> \
+ .venv-pantheon/bin/python -m pytest \
+ services/research/tests/test_meeting_action_tickets.py \
+ services/consultation/tests/test_persona_meeting_action_loop.py \
+ services/control-plane/bff/tests/test_meeting_action_human_response.py \
+ -q --tb=short --disable-warnings
+284 passed, 1167 warnings in 110.17s (0:01:50)
+
+Coverage includes actual public owner and BFF detail/list current request,
+empty recovered Human Inbox, unchanged rev1 history, six concurrent retries,
+exact replay after Persona submission, operator_input and genuine human reply.
+The action card uses the tested current request/required_actor/action_state;
+no hosted browser, write, live-row recovery or acceptance is claimed here.
+Earlier 604-case suites describe the pre-correction source; the affected full
+284-case suite and shared 122-case probe above supersede their relevant checks.
+
+Correction final guards and cleanup (all exit 0):
+ git diff --check
+ python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto
+ timeout 30s docker stop --time 10 pantheon-human-recipient-retry-test
+The task-owned --rm PostgreSQL container has been removed; every required
+validation batch above has a collected terminal exit status. Other tasks'
+containers were left alone. Independent exact-head review must be repeated.
+
+Before publication dev advanced to 151fde231 (#8093 coordinator incident
+register only). Normal merge includes that base; no product-source difference
+from the already tested tree, so the successful suites were not repeated.
+
+Environment residual: git fetch/commit triggered automatic housekeeping against
+read-only shared .git refs/reflogs and printed gc errors. Fetch refs and the
+scoped commit were verified present; subsequent delivery Git invocations disable
+automatic housekeeping only for that process (gc.auto=0, maintenance.auto=false).
+No repository config, command runtime, shared refs or filesystem permissions
+were changed as a repair. Coordinator development-tooling disposition required.

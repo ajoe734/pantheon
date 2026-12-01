@@ -4363,6 +4363,14 @@ class TestCommittedCloseLifecycleRecovery(unittest.TestCase):
         self.outbox_path = str(Path(self._dir.name) / "outbox.json")
         self.captured = []
         self.broker_calls = []
+        # One pinned clock for every fixture timestamp: the lifecycle chain
+        # retention window (35 days by default) is measured against the real
+        # clock, so a hard-coded fixture date ages out and the chain is pruned.
+        self.clock = datetime.now(timezone.utc).replace(microsecond=0)
+        self.event_time = self.clock.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.created_at = (self.clock + timedelta(seconds=5)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
 
     def _service(self, *, fail_build_for=()):
         import types
@@ -4421,13 +4429,13 @@ class TestCommittedCloseLifecycleRecovery(unittest.TestCase):
         [signal] = build_decision_signals({
             "decision_id": f"d{suffix}", "signal_id": f"s{suffix}",
             "strategy_id": "st",
-            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp": self.event_time,
             "tenant_id": "t", "environment": "paper", "symbol": "2330.TW",
             "action": action, "direction": direction, "quantity": 1,
             "quantity_type": "SHARES", "run_id": f"r{suffix}",
             "order_type": "MARKET",
             "metadata": {"market_data": {
-                "close": price, "event_time": "2026-10-27T01:00:00Z",
+                "close": price, "event_time": self.event_time,
                 "source_ref": "source-ingest://snapshots/x",
             }},
         }, binding_id=self.binding_id, runtime_id="rt-p")
@@ -4564,7 +4572,7 @@ class TestCommittedCloseLifecycleRecovery(unittest.TestCase):
             {"action": "noop"},
             metadata,
             event_id=str(uuid.uuid4()),
-            created_at="2026-10-27T01:00:05Z",
+            created_at=self.created_at,
         )
         self.assertIsNotNone(nxt)
         self.assertEqual(
@@ -4605,7 +4613,7 @@ class TestCommittedCloseLifecycleRecovery(unittest.TestCase):
                 {"action": "noop"},
                 metadata,
                 event_id=str(uuid.uuid4()),
-                created_at="2026-10-27T01:00:05Z",
+                created_at=self.created_at,
                 batch=batch,
             )
             service._admit_lifecycle_batch(batch, batch_id=str(uuid.uuid4()))
@@ -7300,6 +7308,111 @@ class TestPaperSizingBoundRiskPolicySubmissionRecheck(unittest.TestCase):
         self.assertTrue(events_hold[-1].metadata["no_trade_at_submission"])
         self.assertEqual(events_hold[-1].metadata["reason_code"], "already_at_target")
 
+    def test_reached_buy_target_wins_over_exhausted_single_name_cap(self):
+        events = []
+        algo, _ = self._make_2317_algo(events, policy_dict={"max_single_name_weight": .1})
+        algo.resolve_starting_cash()
+        algo._holding("2317.TW").Quantity = 45.0
+        algo._cash = 100309.1246875 - 45 * 225
+        self._set_2317_signal_context(algo, price=225, target_notional=10000)
+        # The signal's own reservation must be released, not counted as another
+        # position, and an idempotent retry must not submit another order.
+        algo.reserve_order("sig-at-target", symbol="2317.TW", side="buy", quantity=45, price=225)
+        with patch.object(PaperExecutionAlgorithm, "_post_broker_paper_order") as broker:
+            for _ in range(2):
+                algo.SubmitTaiwanBrokerOrder(
+                    "2317.TW", signal_id="sig-at-target", side="buy", quantity=45,
+                    quantity_type="SHARES", action="BUY",
+                )
+            broker.assert_not_called()
+        self.assertEqual(len(events), 2)
+        self.assertTrue(events[1].metadata["duplicate_retry"])
+        self.assertTrue(all(e.event_type == "paper_order_simulated" for e in events))
+        event = events[0]
+        self.assertEqual(event.event_type, "paper_order_simulated")
+        self.assertEqual(event.broker_submission_status, "no_trade_at_submission")
+        self.assertEqual(event.metadata["reason_code"], "already_at_target")
+        self.assertEqual(event.metadata["permitted_units"], 0)
+        self.assertFalse(event.submitted_to_broker)
+        self.assertEqual(algo.active_order_reservations(), [])
+        self.assertEqual(algo._holding("2317.TW").Quantity, 45.0)
+        evidence = event.metadata["no_trade_sizing_evidence"]
+        self.assertEqual(evidence["target_notional"], 10000)
+        self.assertEqual(evidence["existing_same_direction_exposure"], 10125)
+        self.assertAlmostEqual(evidence["existing_same_direction_weight"], .100938, places=6)
+        self.assertEqual(evidence["also_zero_caps"], ["max_single_name_weight"])
+
+    def test_below_target_retains_whole_share_rounding_resize_and_rejection(self):
+        # At 217.5 the 212.5 remainder cannot buy a share. At 217 it can
+        # buy one. A larger target with no single-name room remains rejected.
+        cases = (
+            (217.5, 10000, .1, "paper_order_simulated", "already_at_target", 45),
+            (217, 10000, .1, "paper_fill_simulated", "max_single_name_weight", 46),
+            (225, 20000, .1, "order_rejection", "single_name_limit", 45),
+            (217.5, 10000, .09, "order_rejection", "single_name_limit", 45),
+        )
+        for price, target, limit, event_type, reason, expected_holding in cases:
+            with self.subTest(price=price, target=target, limit=limit):
+                events = []
+                algo, _ = self._make_2317_algo(events, policy_dict={"max_single_name_weight": limit})
+                algo.resolve_starting_cash()
+                algo._holding("2317.TW").Quantity = 45.0
+                algo._cash = 100309.1246875 - 45 * price
+                self._set_2317_signal_context(algo, price=price, target_notional=target)
+                algo.SubmitTaiwanBrokerOrder(
+                    "2317.TW", signal_id="sig-below-target", side="buy", quantity=45,
+                    quantity_type="SHARES", action="BUY",
+                )
+                self.assertEqual(events[-1].event_type, event_type)
+                key = "reason" if event_type == "order_rejection" else "binding_limit"
+                self.assertEqual(events[-1].metadata[key], reason)
+                self.assertEqual(algo._holding("2317.TW").Quantity, expected_holding)
+
+    def test_reached_target_sizing_reports_all_zero_caps_including_margin(self):
+        from services.capital.risk_policy import RiskPolicy
+
+        algo, _ = self._make_2317_algo([])
+        for kind in ("cash_share", "stock_future"):
+            for side in ("buy", "sell"):
+                for pyramiding in (False, True):
+                    with self.subTest(kind=kind, side=side, pyramiding=pyramiding):
+                        self._set_2317_signal_context(
+                            algo, target_notional=10000, allow_pyramiding=pyramiding,
+                        )
+                        with patch.object(algo, "compute_futures_margin_per_contract", return_value={
+                            "initial_margin_per_contract": 1000,
+                        }):
+                            ev = algo._compute_submission_sizing_evidence(
+                                symbol="2317.TW", underlying="2317", instrument_id="eq:2317",
+                                kind=kind, side=side, requested_quantity=45, ref_price=225,
+                                multiplier=1, contract=None,
+                                policy=RiskPolicy.from_mapping(self._observed_historical_inline_v1_policy_dict(
+                                    gross_limit=.1, net_limit=.1, max_leverage=.1, max_single_name_weight=.1,
+                                )),
+                                q_before=45 if side == "buy" else -45,
+                                is_opening_or_increasing=True, raw_cash_before=0,
+                                effective_cash_before=0, spendable_cash_before=0,
+                                cash_reserve_required=0, reserved_cash=0, reserved_margin=0,
+                                equity_before=100309.1246875, gross_before=10125,
+                                signed_net_before=10125 if side == "buy" else -10125,
+                                underlying_before=10125, underlying_same_dir_before=10125,
+                                sector_before=10125, sector_limit_mult=.1,
+                                margin_reserved_before=100309.1246875, active_reservations_count=0,
+                            )
+                        self.assertEqual(ev["permitted_units"], 0)
+                        self.assertEqual(ev["binding_limit"], "already_at_target" if side == "buy" else "max_sector_exposure")
+                        expected = ["max_single_name_weight", "max_sector_exposure", "gross_limit", "net_limit", "max_leverage"]
+                        if kind == "stock_future":
+                            expected.append("initial_margin")
+                        elif side == "buy":
+                            expected.append("available_cash_after_fees")
+                        self.assertEqual(ev["also_zero_caps"], expected)
+                        diagnostic = {k: ev[k] for k in (
+                            "target_notional", "existing_same_direction_exposure",
+                            "existing_same_direction_weight", "also_zero_caps",
+                        )}
+                        self.assertLessEqual(len(json.dumps(diagnostic, separators=(",", ":")).encode()), 384)
+
     def test_risk_reducing_exits_are_preserved_and_resized_or_no_traded_when_holdings_change(self):
         events = []
         algo, _ = self._make_2317_algo(events)
@@ -8338,3 +8451,92 @@ class TestPaperSizingBoundRiskPolicySubmissionRecheck(unittest.TestCase):
 
 
 
+
+def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_path, monkeypatch):
+    from services.capital.risk_policy import capital_pool_approval_digest
+    from services.execution.lean_runtime.test_paper_signal_producer import retirement_r2_case
+    from services.execution.lean_runtime.member_virtual_book import MemberVirtualBooks
+    producer, stores, old, new, pending = retirement_r2_case()
+    now = "2026-12-02T09:00:00Z"
+    producer.tick([new, old], now)
+    destination = stores[new["binding_id"]]
+    signals = destination.get_pending()
+    for signal in signals:
+        destination.enqueue(signal)
+    # Reuse the genuine submission path with explicitly synthetic local approval evidence.
+    fixture = TestPaperSizingBoundRiskPolicySubmissionRecheck()
+    try:
+        _, pool = fixture._make_2317_algo([], policy_dict={"max_single_name_weight": .1})
+        monkeypatch.setenv("PANTHEON_MEMBER_VIRTUAL_BOOKS_PATH", str(tmp_path / "books.json"))
+        identity = RuntimeIdentity.from_env({
+            "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime", "PANTHEON_RUNTIME_MODE": "paper",
+            "PANTHEON_RUNTIME_ID": new["runtime_id"], "PANTHEON_RUNTIME_BINDING_ID": new["binding_id"],
+            "PANTHEON_CAPITAL_POOL_ID": new["capital_pool_id"], "PANTHEON_PERSONA_ID": new["persona_id"],
+        })
+        service = PaperRuntimeService(store=destination, identity=identity,
+            runtime_manager_client=_FakeRuntimeManagerClient([new]), telemetry_emitter=_FakeTelemetryEmitter(),
+            capital_pool_reader=lambda _: {**pool, "approval_digest": capital_pool_approval_digest(pool)},
+            lifecycle_outbox_path=tmp_path / "lifecycle.json")
+        service._member_virtual_books = MemberVirtualBooks(tmp_path / "books.json")
+        service._algo._member_virtual_books = service._member_virtual_books
+        service._member_entry_reader = lambda *_: None
+        service._algo.Time = datetime.fromisoformat(now.replace("Z", "+00:00"))
+        service._algo._in_process_broker = True
+        before = list(service._member_virtual_books.books)
+        assert before == []
+        snapshot = service.drain_once()
+        assert snapshot["paper_state"]["processed_signal_count"] == 2
+        # The first 46-share request is capped at 45; the next request has no remaining allocation.
+        fills = [event for event in snapshot["paper_state"]["recent_order_events"] if event["event_type"] == "paper_fill_simulated"]
+        assert len(fills) == 1, snapshot["paper_state"]["recent_order_events"]
+        assert fills[0]["quantity"] == 45
+        book_store = MemberVirtualBooks(tmp_path / "books.json")
+        assert len(book_store.books) == 1
+        [key] = book_store.books
+        [book] = book_store.books.values()
+        member_id = next(iter(pending[0]["decision_out"]["metadata"]["portfolio_member_views"]))
+        assert json.loads(key) == [new["binding_id"], "sha256:new-envelope", member_id, pending[0]["symbol"]]
+        assert [r["event_time"][:10] for r in book["observations"]] == ["2026-12-01", "2026-12-02"]
+        assert book["admitted_at"] == "2026-11-18T07:00:00Z"
+        assert len(book_store.snapshot(binding_id=new["binding_id"], envelope_checksum="sha256:new-envelope")) == 1
+        # Read-only hosted probe consumes real runtime output and cannot count a duplicate as proof.
+        from services.execution.lean_runtime.paper_signal_producer import retirement_acceptance_report
+        def report(runtime):
+            return retirement_acceptance_report([new, old], lambda bid: stores[bid], lambda _: runtime,
+                now=datetime.fromisoformat(now.replace("Z", "+00:00")),
+                since=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        result = report(snapshot)
+        assert result["exit_code"] == 0, (result, fills[0]["metadata"])
+        corrupt = json.loads(json.dumps(snapshot))
+        corrupt["paper_state"]["recent_order_events"].append(fills[0])
+        assert report(corrupt)["exit_code"] == 1
+        corrupt["paper_state"]["recent_order_events"] = []
+        assert report(corrupt)["exit_code"] == 77
+        corrupt["paper_state"]["recent_order_events"] = [{**fills[0], "event_type": "order_rejection"}]
+        assert report(corrupt)["exit_code"] == 1
+        # The BFF's actual read port returns this one owner book for the persona.
+        from types import SimpleNamespace
+        from services.control_plane.bff.ports.persona_pool import PersonaPoolViewsPort
+        pool_view = {"persona_id": new["persona_id"], "tenant_id": "tenant-dev", "pool_version": 3,
+                     "digest": "recorded-test-pool", "members": [{"artifact_ref": member_id,
+                     "checksum": book["checksum"], "stage": "active", "risk_weight": 1., "baseline_ref": None}]}
+        summary = book_store.snapshot()[0]
+        packet = {"packet_id": "cycle-r2", "tenant_id": "tenant-dev", "persona_ids": [new["persona_id"]],
+                  "environment": "paper", "persona_cycle": {"observe_bundle": {
+                  "tenant_id": "tenant-dev", "persona_id": new["persona_id"], "pool": pool_view,
+                  "books": {member_id: summary}}}}
+        read_store = SimpleNamespace(ooda_management=SimpleNamespace(ooda=SimpleNamespace(
+            get_surface_status=lambda: {"status": "ok"}, list_ooda_packets=lambda: [packet])))
+        port = PersonaPoolViewsPort(read_store=read_store, authorization=None)
+        port._get = lambda owner, path, tenant: {"versions": [pool_view]} if path.endswith("/versions") else pool_view
+        bff, _ = port.read(new["persona_id"], "tenant-dev", snapshot_at=now)
+        assert len(bff["memberVirtualBooks"]) == 1
+        assert bff["memberVirtualBooks"][0]["book"] == summary
+        destination.enqueue(signals[0])  # transport replay uses the original signal-id fence
+        repeated = service.drain_once()
+        assert repeated["paper_state"]["processed_signal_count"] == 2
+        assert report(repeated)["exit_code"] == 0
+        assert len(MemberVirtualBooks(tmp_path / "books.json").books) == 1
+        assert len(MemberVirtualBooks(tmp_path / "books.json").books[key]["observations"]) == 2
+    finally:
+        fixture.doCleanups()

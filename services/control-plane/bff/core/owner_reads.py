@@ -21,6 +21,8 @@ selected_tenant: ContextVar[Optional[str]] = ContextVar("owner_read_selected_ten
 request_read_cache: ContextVar[Optional[dict[Any, Any]]] = ContextVar("owner_read_request_cache", default=None)
 management_read_deadline: ContextVar[Optional[float]] = ContextVar("management_read_deadline", default=None)
 cockpit_read_reuse: ContextVar[bool] = ContextVar("cockpit_read_reuse", default=False)
+fresh_telemetry_reads: ContextVar[bool] = ContextVar("fresh_telemetry_reads", default=False)
+_retaining_port_source: ContextVar[bool] = ContextVar("retaining_port_source", default=False)
 
 _COCKPIT_READ_PATHS = frozenset(
     "/bff/management/" + suffix for suffix in (
@@ -31,14 +33,35 @@ _COCKPIT_READ_PATHS = frozenset(
 )
 
 
+_snapshot_pools = weakref.WeakSet()
+_snapshot_pools_lock = threading.Lock()
+
+
 def _snapshot_size(value: Any) -> int:
-    """Account retained JSON containers and keys once, without recursive calls."""
+    """Conservatively charge borrowed subtrees without walking them again.
+
+    An existing entry's charge includes its key and the complete value graph,
+    so using it for a nested root can overcount, never undercount. The local
+    references survive concurrent eviction; no sizing index is retained.
+    """
+    with _snapshot_pools_lock:
+        pools = list(_snapshot_pools)
+    roots = {}
+    for pool in pools:
+        with pool.lock:
+            for expires, root, charge in pool.entries.values():
+                if expires > pool.clock() and isinstance(root, (dict, list, tuple)):
+                    roots[id(root)] = (root, charge)
     size, seen, pending = 0, set(), [value]
     while pending:
         item = pending.pop()
         if id(item) in seen:
             continue
         seen.add(id(item))
+        known = roots.get(id(item))
+        if known is not None and known[0] is item:
+            size += known[1]
+            continue
         size += sys.getsizeof(item)
         if isinstance(item, dict):
             pending.extend(item.keys())
@@ -64,6 +87,8 @@ class ReadSnapshots:
         self.entries = OrderedDict()
         self.inflight = {}
         self.bytes = 0
+        with _snapshot_pools_lock:
+            _snapshot_pools.add(self)
 
     def clear(self):
         with self.lock:
@@ -155,7 +180,18 @@ def reusable_read_snapshot(key: Any, compute: Any) -> Any:
     if not cockpit_read_reuse.get() or not authorization.get():
         return compute()
     caller = hashlib.sha256(authorization.get().encode()).digest()
-    value = cockpit_snapshots.read((caller, selected_tenant.get(), key), compute)
+    def load():
+        # The port owns the retained collection and its failure semantics.
+        # Its nested transport read stays request-local; retaining both
+        # snapshots walks and charges the same large JSON graph twice.
+        token = _retaining_port_source.set(
+            isinstance(key, tuple) and bool(key) and str(key[0]).startswith("pcr_")
+        )
+        try:
+            return compute()
+        finally:
+            _retaining_port_source.reset(token)
+    value = cockpit_snapshots.read((caller, selected_tenant.get(), key), load)
     _seed_request_sources(caller)
     return value
 
@@ -301,10 +337,23 @@ def cached_owner_call(key: Any, fn: Any) -> Any:
                     # request keys (which may hold mutable command state).
                     reusable = isinstance(key, tuple) and key and key[0] in {
                         "http_records", "pcr_personas", "pcr_bindings", "pcr_runtime_bindings",
-                        "pcr_pools", "pcr_plans", "persona_directory_list_shared",
+                        "pcr_pools", "pcr_plans",
                         "rsp_sessions", "rsp_cap_snaps", "rsp_paper_monitoring",
                         "rsp_strategy_persona_binding_counts", "persona_records_merged",
                     }
+                    # The directory wrapper borrows the pcr_personas source
+                    # already retained above. Keep its request-local single
+                    # flight, without retaining and sizing a second copy of
+                    # the complete directory for the same reuse window.
+                    if reusable and key[0] == "http_records" and _retaining_port_source.get():
+                        reusable = False
+                    # Pulse DTOs are rebuilt from the current owner summaries.
+                    # Other cockpit routes retain their existing source reuse.
+                    if (reusable and fresh_telemetry_reads.get() and key[0] == "http_records"
+                            and key[1].split("?", 1)[0] in {
+                                "/api/telemetry/runtime-summaries", "/api/telemetry/summaries",
+                            }):
+                        reusable = False
                     cache[key] = (True, reusable_read_snapshot(key, fn) if reusable else fn())
                 except Exception as exc:
                     cache[key] = (False, exc)
@@ -410,9 +459,15 @@ class OwnerReadContextMiddleware:
         reuse_token = cockpit_read_reuse.set(
             scope.get("method") == "GET" and scope.get("path") in _COCKPIT_READ_PATHS
         )
+        telemetry_token = fresh_telemetry_reads.set(
+            scope.get("method") == "GET" and scope.get("path") in {
+                "/bff/management/trading-pulse", "/bff/management/trading-pulse/rankings",
+            }
+        )
         try:
             await self.app(scope, receive, send)
         finally:
+            fresh_telemetry_reads.reset(telemetry_token)
             cockpit_read_reuse.reset(reuse_token)
             request_read_cache.reset(cache_token)
             selected_tenant.reset(tenant_token)

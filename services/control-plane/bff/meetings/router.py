@@ -20,6 +20,7 @@ from .client import (
     MeetingsOwnerNotFoundError,
     MeetingsOwnerUnavailableError,
     MeetingsOwnerValidationError,
+    MeetingsOwnerWriteOutcomeUnknownError,
     gate_panel_matches,
     shape_gate_panel_detail,
     shape_gate_panel_item,
@@ -80,6 +81,22 @@ def _default_bff_error(
     )
 
 
+def _owner_write_outcome_error(exc: MeetingsOwnerWriteOutcomeUnknownError) -> HTTPException:
+    # Keep the retry guidance in the deployed Pack D error.message as well as
+    # preserving reason/key for callers consuming the meetings error contract.
+    return HTTPException(status_code=504, detail={
+        **exc.payload,
+        "error": {
+            "code": ErrorCode.UPSTREAM_TIMEOUT.value,
+            "message": exc.payload["message"],
+            "details": {
+                "reason": exc.reason,
+                "idempotency_key": exc.payload["idempotency_key"],
+            },
+        },
+    })
+
+
 def _caller_context(
     request: Request,
     *,
@@ -138,16 +155,30 @@ def _caller_context(
     return identity, scope.tenant_id, is_operator, caller_user_id
 
 
-def _annotate_meeting_names(meeting: Any, names: DisplayNameResolver) -> None:
+def _annotate_meeting_names(meeting: Any, names: DisplayNameResolver, *, is_operator: bool) -> None:
     """Add persona display names to a shaped meeting row or detail, in place."""
     if not isinstance(meeting, dict):
         return
-    names.annotate(
-        meeting,
-        persona_keys=("chair_persona_id", "persona_id", "sponsor_persona_id", "subject_persona_id"),
-        strategy_keys=("strategy_id",),
-    )
+    hidden_servants = {
+        p.get("persona_id") for p in meeting.get("participants") or []
+        if not is_operator and isinstance(p, dict) and p.get("servant") and not any(
+            p.get(key) for key in ("agora_user_id", "trader_id", "user_id")
+        ) and isinstance(p.get("persona_id"), str)
+    }
+    persona_keys = []
+    for key in ("chair_persona_id", "persona_id", "sponsor_persona_id", "subject_persona_id"):
+        value = meeting.get(key)
+        if isinstance(value, str) and value in hidden_servants:
+            meeting.pop(f"{key[:-3]}_display_name", None)
+            meeting.pop(f"{key[:-3]}_name_missing", None)
+        else:
+            persona_keys.append(key)
+    names.annotate(meeting, persona_keys=persona_keys, strategy_keys=("strategy_id",))
     for participant in meeting.get("participants") or []:
+        # The roster can retain a servant slot while its trader identity is
+        # withheld. Do not turn that slot into a directory identity lookup.
+        if isinstance(participant, dict) and isinstance(participant.get("persona_id"), str) and participant["persona_id"] in hidden_servants:
+            continue
         names.annotate(participant, persona_keys=("persona_id",), strategy_keys=())
     for rnd in meeting.get("rounds") or []:
         if isinstance(rnd, dict):
@@ -155,18 +186,24 @@ def _annotate_meeting_names(meeting: Any, names: DisplayNameResolver) -> None:
                 names.annotate(pos, persona_keys=("persona_id",), strategy_keys=())
 
 
-def _annotate_meeting_envelope(payload: Any) -> Any:
-    if not isinstance(payload, dict) or payload.get("status") != "ok":
+def _annotate_meeting_envelope(payload: Any, *, is_operator: bool = True) -> Any:
+    if not isinstance(payload, dict):
+        return payload
+    # Detail status is the meeting lifecycle (closed/open/published), whereas
+    # meta.status records read availability. List envelopes also use status=ok.
+    meta = payload.get("meta")
+    read_status = meta.get("status") if isinstance(meta, dict) else payload.get("status")
+    if read_status != "ok":
         return payload
     names = current_resolver()
     data = payload.get("data") if isinstance(payload.get("data"), dict) else None
     if isinstance(payload.get("items"), list):  # list envelope; data.items shares the same row objects
         for row in payload["items"]:
-            _annotate_meeting_names(row, names)
+            _annotate_meeting_names(row, names, is_operator=is_operator)
         return payload
-    _annotate_meeting_names(payload, names)
+    _annotate_meeting_names(payload, names, is_operator=is_operator)
     if data is not None:
-        _annotate_meeting_names(data, names)
+        _annotate_meeting_names(data, names, is_operator=is_operator)
     return payload
 
 
@@ -284,7 +321,7 @@ def create_meetings_router(
             except (MeetingsOwnerUnavailableError, MeetingsOwnerNotFoundError) as exc:
                 surface = {"status": "unavailable", "source": "consultation", "snapshot_at": snap,
                            "reason": getattr(exc, "reason", "consultation_owner_unavailable")}
-        return _annotate_meeting_envelope(_merge_gate_panels(shaped, panels, surface))
+        return _annotate_meeting_envelope(_merge_gate_panels(shaped, panels, surface), is_operator=is_operator)
 
     def _read_gate_panels(
         client: MeetingsOwnerClient,
@@ -375,7 +412,7 @@ def create_meetings_router(
         except MeetingsOwnerNotFoundError as exc:
             # Not a deliberative meeting: a persona gate panel is served here too.
             try:
-                return _annotate_meeting_envelope(_gate_panel_detail(owner_client, meeting_id, tenant_id, snap))
+                return _annotate_meeting_envelope(_gate_panel_detail(owner_client, meeting_id, tenant_id, snap), is_operator=is_operator)
             except MeetingsOwnerNotFoundError:
                 pass
             except MeetingsOwnerUnavailableError as panel_exc:
@@ -400,7 +437,7 @@ def create_meetings_router(
             caller_user_id=caller_user_id,
             snapshot_at=snap,
             tenant_id=tenant_id,
-        ))
+        ), is_operator=is_operator)
 
     def _gate_panel_detail(
         client: MeetingsOwnerClient, panel_id: str, tenant_id: str, snap: str
@@ -428,8 +465,8 @@ def create_meetings_router(
             utc_now=now_fn,
             write=True,
         )
-        clean_idem = str(idempotency_key or "").strip()
-        if not clean_idem:
+        clean_idem = idempotency_key
+        if not str(clean_idem or "").strip():
             raise err_fn(
                 400,
                 ErrorCode.VALIDATION_FAILED,
@@ -465,6 +502,8 @@ def create_meetings_router(
                 evidence_refs=body.evidence_refs,
                 attribution_record_id=body.attribution_record_id,
             )
+        except MeetingsOwnerWriteOutcomeUnknownError as exc:
+            raise _owner_write_outcome_error(exc) from exc
         except MeetingsOwnerValidationError as exc:
             raise err_fn(
                 exc.status_code,
@@ -543,7 +582,7 @@ def create_meetings_router(
                 "Authenticated operator identity is required to review a meeting",
                 "operator_required",
             )
-        clean_idem = str(idempotency_key or "").strip() or None
+        clean_idem = idempotency_key if str(idempotency_key or "").strip() else None
         snap = now_fn()
         try:
             reviewed_raw = make_client(tenant_id, operator_id).review_meeting(
@@ -552,6 +591,8 @@ def create_meetings_router(
                 reviewed_by=operator_id,
                 idempotency_key=clean_idem,
             )
+        except MeetingsOwnerWriteOutcomeUnknownError as exc:
+            raise _owner_write_outcome_error(exc) from exc
         except MeetingsOwnerNotFoundError as exc:
             raise err_fn(
                 404,
@@ -587,7 +628,7 @@ def create_meetings_router(
                 is_operator=is_operator,
                 caller_user_id=caller_user_id,
                 snapshot_at=snap,
-            )
+            ), is_operator=is_operator,
         )
         replayed = bool(reviewed_raw.get("replayed"))
         envelope["replayed"] = replayed

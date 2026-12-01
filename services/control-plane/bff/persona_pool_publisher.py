@@ -677,7 +677,7 @@ class PersonaPoolPublisher:
             len(live) == 1
             and live[0].get("artifact_id") == previous["artifact_id"]
             and live[0].get("artifact_version") == previous["version"]
-            and live[0].get("status") == "active"
+            and self._publication_binding_ready(live[0])
         )
 
     def _confirm_dispatched(self, tenant_id, persona_id, pending):
@@ -708,13 +708,22 @@ class PersonaPoolPublisher:
                 and b.get("capital_pool_id") == ids.capital_pool_id]
         return bool(
             len(live) == 1
-            and live[0].get("status") == "active"
+            and self._publication_binding_ready(live[0])
             and live[0].get("deployment_mode") == "paper"
             and live[0].get("artifact_id") == receipt["envelope_artifact_id"]
             and live[0].get("artifact_version") == receipt["envelope_version"]
             and live[0].get("runtime_id")
             and (not receipt.get("runtime_id") or live[0].get("runtime_id") == receipt["runtime_id"])
             and live[0].get("persona_capital_binding_id") == ids.persona_capital_binding_id
+        )
+
+    @staticmethod
+    def _publication_binding_ready(binding) -> bool:
+        return binding.get("status") == "active" or (
+            binding.get("status") == "paused"
+            and binding.get("deployment_mode") == "paper"
+            and ((binding.get("metadata") or {}).get("session_admission") or {}).get("reason_code")
+            == "operator_requested_pause"
         )
 
     def _build_envelope(self, tenant_id, ids, pool, artifact_id, version, number, digest, previous):

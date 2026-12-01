@@ -60,6 +60,11 @@ def _connector_readback(connector_id: str) -> dict[str, Any]:
     item["schedule"]["connector_id"] = connector_id
     item["latest_source_record"]["connector_id"] = connector_id
     item["latest_source_record"]["source_id"] = f"{connector_id}:latest"
+    # The template is a generic price row; chip readback needs its stored session.
+    observed = datetime.fromisoformat(item["latest_source_record"]["provenance"]["available_time"].replace("Z", "+00:00"))
+    item["latest_source_record"]["metadata"] = {"date": chip_publication_schedule.latest_published_chip_session(
+        connector_id, observed, is_session_day=chip_publication_schedule.governed_chip_session_day,
+    ).isoformat()}
     item["source_health"]["source_id"] = connector_id
     return item
 

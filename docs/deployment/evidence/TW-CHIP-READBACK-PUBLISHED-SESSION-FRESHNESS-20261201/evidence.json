@@ -1,0 +1,250 @@
+{
+  "task_id": "TW-CHIP-READBACK-PUBLISHED-SESSION-FRESHNESS-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "review_status": "ready for renewed exact-head handoff to assigned reviewer Claude2; independent review pending",
+  "source_base": "380f04dd840a842af3564854180f937e02a57009",
+  "anchors": [
+    "11b1ec039",
+    "d888affa5",
+    "1bfe229d5",
+    "459a75444"
+  ],
+  "delivery_state": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "note": "Source submitted for review; no hosted writes, deployments, workflow dispatches or restarts authorized by this task."
+  },
+  "root_cause": {
+    "class": "RC2",
+    "owner": "market-data domain cb4f6795",
+    "register_row": "Taiwan refresh chip and TAIFEX readback judges freshness by a 48 h wall clock instead of the session the provider has published",
+    "registration_pr": 8142,
+    "registration_note": "Row was in open coordinator PR 8142 at implementation time. This change carries only that same incident row with task evidence/residual disposition; no other coordinator edits copied."
+  },
+  "reproduction": {
+    "monday_run": {
+      "id": 46328770464,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/46328770464",
+      "reported_in_task_brief": "2026-11-30 00:31Z refused Friday 11/27 source_timestamp 2026-11-27T16:30:00Z, older than 172800s. This is pre-fix incident context, not post-deploy proof."
+    },
+    "provider_delay_run": {
+      "id": 46537157360,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/46537157360",
+      "read_only_command": "gh run view 46537157360 --log",
+      "log_quotes": [
+        "Taiwan Market Daily Refresh\tExecute bounded TAIFEX contract refresh\t2026-11-30T23:39:06.5549758Z {\"error\":\"ControllerTickError: terminal source readback failed closed: tw-taifex-futures-options-chip:freshness_not_accepted\",\"stage\":\"actual_readback\",\"state_sequence_no\":112367,\"status\":\"failed\",\"tick\":1}",
+        "Taiwan Market Daily Refresh\tExecute bounded TAIFEX contract refresh\t2026-11-30T23:39:15.7531726Z {\"error\":\"ControllerTickError: terminal source readback failed closed: tw-taifex-futures-options-chip:freshness_not_accepted\",\"stage\":\"actual_readback\",\"state_sequence_no\":112367,\"status\":\"failed\",\"tick\":1}",
+        "Taiwan Market Daily Refresh\tExecute bounded Taiwan chip refresh\t2026-11-30T23:42:32.9121183Z {\"error\":\"ControllerTickError: terminal source readback failed closed: tw-taifex-institutional-positions:freshness_not_accepted\",\"stage\":\"actual_readback\",\"state_sequence_no\":112370,\"status\":\"failed\",\"tick\":1}",
+        "Taiwan Market Daily Refresh\tExecute bounded Taiwan chip refresh\t2026-11-30T23:44:00.1166361Z {\"error\":\"ControllerTickError: terminal source readback failed closed: tw-taifex-tx-daily:freshness_not_accepted\",\"stage\":\"actual_readback\",\"state_sequence_no\":112372,\"status\":\"failed\",\"tick\":1}"
+      ]
+    },
+    "clean_origin_dev": {
+      "method": "git archive origin/dev extracted to /tmp/chip-freshness-origin-20261201; copy only the initial 30-case new test file, run from the extracted tree. Git worktree registration was read-only, so archive extraction was used.",
+      "command": "/tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_readback_published_session_freshness.py -q --tb=short",
+      "result": "26 failed, 4 passed in 3.49s; exit 1",
+      "note": "The later three real-store read-path tests were added after this baseline replay."
+    }
+  },
+  "implementation": [
+    "Use evaluate_chip_record_session as date extraction plus the existing evaluate_chip_provider_session/latest_published_chip_session; governed_chip_session_day reads the existing TWSE governed calendar, including holiday/emergency-closure pins.",
+    "Runtime binds the selected SourceRecord to the latest completed receipt run before using metadata.date, normalized_row.date or trade_date. Single-connector, registry and controller snapshot paths all supply that record. Missing/malformed/unbound dates fail closed.",
+    "The previous trading session gets not_yet_published only through expected_published_at + max_publication_delay (inclusive); older sessions fail even during grace. The immediately prior session beyond grace yields provider_publication_late. Existing published_early/future_session rules remain.",
+    "Runtime reports the typed verdict in chip_publication and status not_yet_published/provider_publication_late. Terminal readback accepts the grace status only for CHIP_PUBLICATION_SCHEDULES and independently recomputes the stored-session verdict; failures carry source_data_stale[provider_publication_late] or [provider_session_mismatch] in ControllerTickError and its saved readback.",
+    "Readback capture age, refresh cadence, completed-run, provenance, source health, policy, deployment identity and DLQ/frontier guards stay in force. Official market, FinMind and other connector rules remain unchanged.",
+    "The deploy proof already used the shared schedule and existing outcome writer; a grace notice now reaches its log and tw_refresh_outcome_summary.py. Its nonzero exit on late/mismatched data remains. No new persistence.",
+    "One existing DLQ backlog fixture used a generic price row without any session. It now includes the chip session appropriate to that fixture receipt, preserving the original real-store backlog assertions."
+  ],
+  "coverage": {
+    "all_seven_profiles": "Monday 07:40 Taipei accepts Friday; two sessions behind always fails.",
+    "all_four_taifex_profiles": "Tuesday 07:40 Taipei with Friday is not_yet_published, expected Monday; Tuesday 09:30 is provider_publication_late.",
+    "calendar": "Lunar New Year closure (Feb23 morning still Feb11); Oct23 emergency closure and weekend (Oct26 morning still Oct22); Feb24 morning accepts Feb23.",
+    "read_paths": "Real runtime stores, receipt-bound selection despite a later unaccepted row: single connector freshness, registry entries and controller readback.",
+    "bounded_chain": "TAIFEX SSF: runtime freshness -> real terminal readback -> embedded deploy_nonprod_vm.sh proof -> real embedded outcome writer -> summary CLI. Monday success, Tuesday grace with notice; separate assertions show both scheduler and proof reject late data, and summary rejects a late verdict/failing step. In production the scheduler failure stops before proof; tests exercise that refusal independently."
+  },
+  "residual_findings": [
+    {
+      "id": "taifex-synthetic-source-timestamp",
+      "owner": "market-data domain cb4f6795",
+      "class": "RC2 market-data source timestamp semantics",
+      "finding": "The form {date}T16:30:00Z denotes 00:30 Asia/Taipei on the following calendar day. It is an adapter availability-time convention/fallback, not the date of that session in Taipei or a measured OpenAPI publication instant (scheduled around 06:50 the next day).",
+      "source_locations": [
+        "services/source_ingestion/connectors/taiwan_official.py:2814 (SSF fallback)",
+        "services/source_ingestion/connectors/taiwan_official.py:3067 (regular TX earliest availability)",
+        "services/source_ingestion/connectors/taiwan_official.py:3587 (institutional/options fallback)"
+      ],
+      "disposition": "Recorded here and in the owning RC2 register row for cb4f6795. No encoding or provider normalization change in this task. Chip freshness no longer uses its wall-clock age; source_timestamp and its status remain visible diagnostics and existing proof provenance requirements remain."
+    }
+  ],
+  "runtime_budget": {
+    "new_persistent_writer": false,
+    "recurring_cadence_change": false,
+    "readback": "At most seven existing chip profiles per snapshot; one <1 KiB verdict per profile, bounded 20-day calendar lookback; transient response objects cleaned by normal request GC. No new files/table/queue/cache or background thread.",
+    "notice_emission": "At most one proof notice and one summary notice per not_yet_published connector per existing bounded refresh. Existing cron in this source runs the seven official/TAIFEX profiles twice per weekday (07:00Z,08:00Z); <=28 added notice lines/weekday, <28 KiB/weekday at <1 KiB/line. Existing manual/externally scheduled refreshes use the same <=14 lines/run bound; no new timer. Notices use existing Actions log retention/cleanup, not a new local writer.",
+    "receipts_and_outcomes": "Counts, bytes, retention caps and cleanup of all existing source receipts/outcome files are unchanged; existing final outcome file is overwritten per connector/run. No storage-manifest writer registration required.",
+    "measured_verdict_bytes": "All seven profiles at 2026-11-30T23:40Z with 11/27 stored: JSON verdict sizes 649..724 bytes (sum 4769 bytes); transient only. ControllerState summarizes freshness to its existing bounded fields and does not persist the verdict map."
+  },
+  "validation": [
+    {
+      "command": "/tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_readback_published_session_freshness.py -q --tb=short",
+      "result": "33 passed in 3.36s",
+      "exit_status": 0
+    },
+    {
+      "command": "/tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_runtime_latest_source_record.py services/source_ingestion/tests/test_controller_readback.py services/source_ingestion/tests/test_source_registry_read_cost.py services/source_ingestion/tests/test_registry_receipt_summary.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py -q --tb=short",
+      "result": "50 passed in 14.83s",
+      "exit_status": 0
+    },
+    {
+      "command": "/tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py -q -k chip_session_scheduler_proof_and_run_summary --tb=short",
+      "result": "3 passed, 153 deselected in 8.01s",
+      "exit_status": 0
+    },
+    {
+      "command": "/tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_controller_worker_dlq_backlog.py -q --tb=short",
+      "result": "26 passed in 5.53s after repairing the missing-session fixture",
+      "exit_status": 0
+    },
+    {
+      "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 -m json.tool <task evidence.json>",
+      "result": "passed",
+      "exit_status": 0
+    },
+    {
+      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_publication_schedule.py services/source_ingestion/tests/test_controller_worker.py services/source_ingestion/tests/test_controller_worker_dlq_backlog.py services/source_ingestion/tests/test_finmind_broker_readback_provenance.py -q --tb=short",
+      "result": "321 passed in 46.01s",
+      "exit_status": 0
+    },
+    {
+      "command": "timeout 480 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q --tb=short",
+      "result": "206 passed in 385.95s",
+      "exit_status": 0
+    },
+    {
+      "command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_controller_worker_dlq_backlog.py scripts/test_dev_tw_market_refresh.py -q -k 'chip_readback_published_session_freshness or controller_worker_dlq_backlog or chip_session_scheduler_proof_and_run_summary' --tb=short",
+      "result": "62 passed, 153 deselected, 1 warning in 9.04s; bounded resumption batch collected to terminal exit 0; overlaps the prior 610 distinct cases",
+      "exit_status": 0
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending deployment and naturally scheduled runs",
+    "read_only_before_deploy": {
+      "command": "curl -fsS --max-time 20 https://api.dev.mvl-cap.tw/bff/version",
+      "source_commit_sha": "18ebbbf6d7689be8fb1c8c17ff9021ac8d11a1c5",
+      "image_digest": "unknown",
+      "claim": "Only an observed BFF response. No complete stack/manifest or deployed/accepted claim."
+    },
+    "required_proof": [
+      "After the release owner deploys a backend containing this fix, independently verify the hosted manifest and all expected steady services/version. Do not dispatch refresh/deploy or restart services for this task.",
+      "Read the first naturally scheduled weekday 23:30Z refresh logs/outcome artifacts; quote run ID, backend identity and all chip/TAIFEX readback lines. There must be no freshness_not_accepted for these profiles. Grace must be typed not_yet_published, step success and run summary notice; unrelated run failures stay failures.",
+      "Read the first naturally scheduled Monday-morning refresh after deployment; quote run ID and stored Friday-session acceptance for these profiles. Next possible Monday after this change is 2026-12-07 if deployed before then.",
+      "A read-only operator/coordinator records these facts in follow-up hosted evidence. Source review/merge never closes this pending acceptance."
+    ],
+    "read_only_commands": [
+      "gh run list --workflow dev-tw-market-refresh.yml --limit 20 --json databaseId,createdAt,headSha,status,conclusion",
+      "gh run view <first-weekday-2330Z-run-id> --log",
+      "gh run view <first-Monday-morning-run-id> --log",
+      "gh run download <run-id> --dir <local-evidence-dir> (only local artifact extraction)",
+      "python3 scripts/tw_refresh_outcome_summary.py --outcomes-dir <local-evidence-dir> --step taifex_refresh=<actual-step-outcome> --step chip_refresh=<actual-step-outcome> --step steady_check=<actual-step-outcome>"
+    ],
+    "no_post_deploy_run_ids": "Fix is not merged or deployed during owner implementation. Pre-fix run IDs above cannot satisfy post-deploy acceptance."
+  },
+  "validation_summary": "610 distinct test cases passed across focused source (33), publication/controller/provenance/DLQ (321), runtime/registry/FinMind compatibility (50) and complete refresh/workflow (206). Extra focused chain (3) and DLQ (26) reruns overlap those counts. All batches collected to terminal exit 0. Environment emits existing pytest-asyncio and httpx/Starlette deprecation warnings.",
+  "initial_validation_failure": "Initial neighbor batch: 320 passed, 1 failed because the DLQ fixture supplied a generic row without the newly required stored session. Fixture repaired; focused file 26 passed and full 321-case neighbor batch then passed. Not counted as a passed initial batch.",
+  "publication": {
+    "pr": 8145,
+    "url": "https://github.com/ajoe734/pantheon/pull/8145",
+    "auto_merge": false,
+    "merge_commit": null
+  },
+  "review_admission_hold": {
+    "command_actor": "Codex2",
+    "attempted_head": "5b49f792c4218a46218a018a4bc1a8a960bb7062",
+    "result": "exit 1, canonical task remained in_progress; no review approval or handoff binding created",
+    "error": "changed file 'services/source_ingestion/tests/test_controller_worker_dlq_backlog.py' is outside the task artifact contract for repository 'pantheon'",
+    "required_actor": "Human/Ops",
+    "required_correction": "Add services/source_ingestion/tests/test_controller_worker_dlq_backlog.py to this task artifacts using the existing governed artifact-contract command while the task is blocked, then resume the same task for exact-head handoff. It is the existing margin DLQ fixture that needed a stored chip session under the new validation; no new task or implementation is needed.",
+    "authority": "scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; active in_progress/review/review_approved rows cannot be revised. Worker does not impersonate Human/Ops, edit canonical JSON, remove the necessary fixture fix, or weaken the new record-session check.",
+    "disposition": "Historical rejection, resolved by Human/Ops artifact-contract add at 2026-12-01T01:01:44Z and reopen at 01:01:51Z. Governed show confirms the focused DLQ fixture is now declared; owner resumes the same PR without changing product scope."
+  },
+  "ci_red_resumption": {
+    "dispatch": "owned_in_progress_dispatch after auto-integrator source-owned ci-red return",
+    "failed_head": "610f7a4416780524e678ff25be95aea205353049",
+    "failed_check": "Service suites (postgres)",
+    "run_id": 46550455636,
+    "job_id": 142316284680,
+    "log_source": "gh api repos/ajoe734/pantheon/actions/jobs/142316284680/logs",
+    "log_quotes": [
+      "2026-12-01T01:21:56.4473874Z FAILED services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status - AssertionError: assert 'open' == 'satisfied'",
+      "2026-12-01T01:21:56.4474912Z 1 failed, 350 passed, 169 warnings in 178.24s (0:02:58)"
+    ],
+    "cause": "The meeting test supplied joined_at=2026-12-01T00:00:00Z, earlier than the demand created during this CI run. This is the already registered RC1 wall-clock fixture instance, repaired by CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201; no chip freshness assertion failed in this job.",
+    "upstream_repair": "PR #8140 merged at 2026-12-01T01:10:22Z as 126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b. Fetched current dev and merged it unchanged with composition anchor 1bfe229d5; no duplicate fix or artifact-contract expansion. Task PR diff against dev retains only the original ten declared artifacts.",
+    "local_environment_repair": "First meeting recheck exited 2 during collection because the source-only venv lacked flask. Installed the existing requirements.txt constraint flask>=3.0,<4.0 into that temporary venv; no repository dependency change. The subsequent bounded test batch passed.",
+    "validation": [
+      {
+        "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_controller_worker_dlq_backlog.py scripts/test_dev_tw_market_refresh.py -q -k 'chip_readback_published_session_freshness or controller_worker_dlq_backlog or chip_session_scheduler_proof_and_run_summary' --tb=short",
+        "result": "62 passed, 153 deselected, 1 warning in 8.08s",
+        "exit_status": 0
+      },
+      {
+        "command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest services/consultation/tests/test_meeting_outputs.py acceptance/test_paper_risk_journey_day.py -q --tb=short",
+        "result": "23 passed, 97 warnings in 7.48s; includes the exact previously failing meeting test and both upstream repaired fixture suites",
+        "exit_status": 0
+      },
+      {
+        "command": "git diff --check && bash -n scripts/deploy_nonprod_vm.sh && git merge-base --is-ancestor origin/dev HEAD",
+        "result": "passed; current dev 126a8a0d8 contained in owner head",
+        "exit_status": 0
+      }
+    ],
+    "review_disposition": "Prior approval does not carry forward. Push the new task head and renew exact-head handoff to Claude2 using this committed manifest; GitHub checks on the new head remain required before integration.",
+    "hosted_disposition": "Still pending deployment and natural weekday/Monday refreshes. No deployment, refresh workflow dispatch or hosted mutation performed."
+  },
+  "resumption": {
+    "dispatch": "owned_in_progress_dispatch",
+    "canonical_verification": "AI_NAME=Codex2 \"$PANTHEON_COMMAND_ROOT/scripts/ai-status.sh\" show TW-CHIP-READBACK-PUBLISHED-SESSION-FRESHNESS-20261201",
+    "verified_status": "in_progress, owner Codex2, reviewer Claude2, no declared dependencies; services/source_ingestion/tests/test_controller_worker_dlq_backlog.py included in artifacts",
+    "product_changes": "None in this resumption; preserve the existing source implementation and focused fixture repair.",
+    "base_check": "Current resumption: git fetch origin dev; origin/dev is 380f04dd840a842af3564854180f937e02a57009, containing merged #8140 and #8146, and is an ancestor of owner head after composition anchor 459a75444. No unmerged fix copied. Earlier resumption base observations are superseded by this check. If dev advances, refresh through the normal owner/reviewer lifecycle.",
+    "hosted_disposition": "Post-deploy weekday and Monday natural-run proof remains pending; no workflow dispatch, deployment or hosted mutation performed."
+  },
+  "ci_misc_red_resumption": {
+    "dispatch": "owned_in_progress_dispatch after auto-integrator source-owned ci-red return at 2026-12-01T02:41:04Z",
+    "failed_head": "482139d95d05f9d72c4fec3dc39466fbc73a016e",
+    "failed_check": "Service suites (misc), Run execution service tests",
+    "run_id": 46553816044,
+    "job_id": 142343546491,
+    "log_source": "gh api repos/ajoe734/pantheon/actions/jobs/142343546491/logs",
+    "log_quotes": [
+      "2026-12-01T02:33:41.4270946Z FAILED services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_restart_replay - KeyError: 'tj_02180a6f-b7aa-50a8-b243-8cefaa9a2d22'",
+      "2026-12-01T02:33:41.4273603Z FAILED services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_same_process_replay - KeyError: 'tj_02180a6f-b7aa-50a8-b243-8cefaa9a2d22'",
+      "2026-12-01T02:33:41.4275866Z FAILED services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_replay_after_many_batches_restart - StopIteration",
+      "2026-12-01T02:33:41.4278073Z FAILED services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_replay_after_many_batches_same_process - StopIteration",
+      "2026-12-01T02:33:41.4279612Z 4 failed, 1014 passed, 14 skipped, 103 warnings, 99 subtests passed in 68.33s (0:01:08)"
+    ],
+    "cause": "The class hard-coded replay created_at=2026-10-27T01:00:05Z. Against the real CI clock after 2026-12-01T01:00:05Z the production 35-day chain retention prunes that fixture. This is an existing RC1 retention-window fixture instance, owned by CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201, not chip session freshness.",
+    "upstream_repair": "PR #8146 merged at 2026-12-01T02:40:30Z as dev 380f04dd840a842af3564854180f937e02a57009. Fetched dev and merged it unchanged with anchor 459a75444c2873ce4c8359416b7451d4719b8552. The repaired fixture class derives all timestamps from one current clock. No duplicate execution-layer edit, retention change or scope expansion. PR diff against current dev still has only the ten declared task artifacts.",
+    "residual_disposition": "Outside-scope execution fixture failure is attached to its existing RC1 class/owner by merged #8146, whose register row and evidence remain unchanged. No new task needed. Existing market-data source_timestamp residual and pending hosted proof remain above.",
+    "validation": [
+      {
+        "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_controller_worker_dlq_backlog.py scripts/test_dev_tw_market_refresh.py -q -k 'chip_readback_published_session_freshness or controller_worker_dlq_backlog or chip_session_scheduler_proof_and_run_summary' --tb=short",
+        "result": "62 passed, 153 deselected, 1 warning in 11.41s",
+        "exit_status": 0
+      },
+      {
+        "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery -q --tb=short",
+        "result": "7 passed in 13.70s; includes all four previously failing replay cases",
+        "exit_status": 0
+      },
+      {
+        "command": "git diff --check && bash -n scripts/deploy_nonprod_vm.sh && git merge-base --is-ancestor origin/dev HEAD",
+        "result": "passed; current dev 380f04dd8 contained in owner head",
+        "exit_status": 0
+      }
+    ],
+    "review_disposition": "Previous approval is invalid for the changed head. Publish the new task head and renew exact-head handoff to Claude2 with this committed evidence manifest. Required checks must pass and the supervisor integrator must merge the reviewed head before owner finalization.",
+    "hosted_disposition": "Pending deployment and natural weekday/Monday refreshes; no deployment, refresh dispatch, restart or hosted mutation performed. Source resubmission is neither deployed nor accepted."
+  }
+}

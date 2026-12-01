@@ -91,6 +91,8 @@ class _AdapterModelDouble:
         self.custom_citations_by_persona: dict[str, list[str]] = {}
         self.custom_proposals: list[dict[str, Any]] | None = None
         self.custom_actions: list[dict[str, Any]] | None = None
+        self.custom_synthesis: dict[str, Any] | None = None
+        self.custom_public_summary: str | None = None
 
     def _gateway_call(self, method: str, **kwargs: Any) -> Any:
         if method == "config.get":
@@ -239,6 +241,8 @@ class _AdapterModelDouble:
                 event_content["synthesis"].update(
                     outcome="actions_adopted", actions=[
                         {**a, "source_refs": [first_case_id]} for a in self.custom_actions])
+            if self.custom_synthesis is not None:
+                event_content["synthesis"] = copy.deepcopy(self.custom_synthesis)
         else:
             is_panel_turn = isinstance((req.get("metadata") or {}).get("panel"), dict)
             prior = meeting.get("prior_round_positions") or []
@@ -289,6 +293,8 @@ class _AdapterModelDouble:
             ],
             "findings": [],
         }
+        if round_val == "synthesis" and self.custom_public_summary is not None:
+            body["summary"] = self.custom_public_summary
         return SimpleNamespace(
             status="completed",
             output={
@@ -1987,7 +1993,7 @@ def test_chair_synthesis_records_why_empty_or_unreadable_cause_on_meeting(
         assert m_http_missing_summary["synthesis"]["unreadable_reason"] == "model_output_missing"
         assert m_http_missing_summary["synthesis_unreadable_reason"] == "model_output_missing"
 
-        # 6. Synthesis event_content missing summary is also classified as model_output_missing
+        # 6. An envelope summary cannot repair malformed proposals.
         m_http_missing_synth_summary = _run_with_http_provider(
             3,
             lambda mid, cid: json.dumps(
@@ -2009,8 +2015,8 @@ def test_chair_synthesis_records_why_empty_or_unreadable_cause_on_meeting(
             mp,
         )
         assert m_http_missing_synth_summary["outcome"] == "REVIEW"
-        assert m_http_missing_synth_summary["synthesis"]["unreadable_reason"] == "model_output_missing"
-        assert m_http_missing_synth_summary["synthesis_unreadable_reason"] == "model_output_missing"
+        assert m_http_missing_synth_summary["synthesis"]["unreadable_reason"] == "parse_failure (raw_length=unknown)"
+        assert m_http_missing_synth_summary["synthesis_unreadable_reason"] == "parse_failure (raw_length=unknown)"
 
         # 7. Real HttpContributionProvider with wrapped URLError(TimeoutError) is classified as timeout
         m_http_timeout = _run_with_http_provider(
@@ -2021,6 +2027,48 @@ def test_chair_synthesis_records_why_empty_or_unreadable_cause_on_meeting(
         assert m_http_timeout["outcome"] == "REVIEW"
         assert m_http_timeout["synthesis"]["unreadable_reason"] == "timeout"
         assert m_http_timeout["synthesis_unreadable_reason"] == "timeout"
+
+        # Untrusted or explicitly failed envelopes never gain authority from a
+        # substantive public summary. Exercise the real HTTP provider contract.
+        cases = [
+            ({'event_content': {'synthesis': {}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': 'invalid'}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': {}, 'outcome': 'completed_no_proposal'}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'summary': 17}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'unreadable': True}}}, 'REVIEW'),
+            ({'event_content': {'unreadable': True, 'synthesis': {'proposals': []}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'failure_reason': 'model_output_missing'}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'error': 'failed'}}}, 'REVIEW'),
+            ({'event_content': {'outcome': 'REVIEW', 'synthesis': {'proposals': [],
+                 'outcome': 'completed_no_proposal', 'actions': [_adopted_action()]}}}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'outcome': 'REVIEW',
+                 'actions': [_adopted_action()]}}}, 'REVIEW'),
+            ({'participant_ref': 'persona-other'}, 'REVIEW'),
+            ({'participant_type': 'committee'}, 'REVIEW'),
+            ({'tenant_id': 'tenant-other'}, 'REVIEW'),
+            ({'request_id': 'meeting-other'}, 'REVIEW'),
+            ({'event_content': {'synthesis': {'proposals': [], 'outcome': 'completed_no_proposal',
+                 'action_reviews': 'malformed'}}}, 'completed_no_proposal'),
+        ]
+        for idx, (overrides, outcome) in enumerate(cases, 5):
+            def payload(mid, cid):
+                return json.dumps({
+                    'contribution_id': f'c-{mid}-synth', 'tenant_id': TENANT, 'request_id': mid,
+                    'participant_type': 'persona', 'participant_ref': 'persona-alpha',
+                    'summary': 'Qualified outer public summary', 'recommendation': 'request_more_research',
+                    'event_content': {'synthesis': {'proposals': [], 'outcome': 'completed_no_proposal'}},
+                    'evidence': [{'id': cid, 'evidence_type': 'meeting_evidence', 'link': f'artifact://{mid}/{cid}'}],
+                    **overrides,
+                }).encode()
+            closed = _run_with_http_provider(idx, payload, mp)
+            assert closed['synthesis']['outcome'] == outcome, overrides
+            assert not closed['synthesis']['proposals']
+            assert not closed['synthesis']['actions'] and not closed['synthesis']['action_reviews']
+            if outcome == 'completed_no_proposal':
+                assert {'reason': 'action_reviews_must_be_bounded_list'} in closed['synthesis']['rejected_actions']
+            nested = overrides.get('event_content', {}).get('synthesis')
+            if isinstance(nested, dict) and nested.get('outcome') == 'REVIEW':
+                assert closed['synthesis']['summary'] == 'Qualified outer public summary'
     finally:
         mp.undo()
 
@@ -3885,3 +3933,74 @@ def test_data_aware_dispatch_does_not_freeze_changed_or_missing_requirement(tmp_
     assert second['ticket_id'] == 'owner-issued-ticket-1' and second['dispatch_error'] is None
     dispatch_meeting_actions(meeting, transport=transport, store_path=ledger)
     assert requests[0] == requests[1] and len(requests) == 2 and len(owner.tickets) == 1
+
+
+@pytest.mark.parametrize('nested_summary', [None, '', '   ', 'Explicit nested chair conclusion'])
+@pytest.mark.parametrize('decision', ['accept', 'return'])
+def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
+        stack, tmp_path, monkeypatch, nested_summary, decision):
+    """W49 public envelope through real adapter, HTTP executor and saved detail."""
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    monkeypatch.setattr(meetings_mod, 'build_participant_pre_read', lambda **kwargs: [])
+    owner = _ActionResearchBoundary()
+    reason = ('The original diagnostic is open and unsubmitted. Keep work on that ticket; '
+              'pool health is unavailable and baseline is no_approve/backtest_run_missing.')
+    original = {
+        'ticket_id': 'rt-original', 'tenant_id': TENANT, 'action_state': 'open', 'revision': 0,
+        'evidence_refs': [], '_source': (TENANT, 'mtg-original', 'diagnostic'),
+        'meeting_action': {'meeting_id': 'mtg-original', 'meeting_type': 'MT-2',
+                           'subject_ref': 'pool:persona-alpha', 'source_action_id': 'diagnostic',
+                           'acceptance_criterion': 'Reproduce baseline and pool health inputs'},
+    }
+    owner.tickets['rt-original'] = copy.deepcopy(original)
+    synth = {'outcome': 'completed_no_proposal', 'proposals': [], 'actions': [],
+             'no_action_reason': reason, 'action_reviews': [{
+                 'action_id': 'rt-original', 'decision': decision, 'reason': 'Still unsubmitted',
+                 'acceptance_criterion': original['meeting_action']['acceptance_criterion'],
+                 'evidence_refs': []}]}
+    if nested_summary is not None:
+        synth['summary'] = nested_summary
+    stack['double'].custom_synthesis = synth
+    public_summary = ('Chair synthesis: hold parameters and request more research. '
+                      'Pool health is unavailable; original diagnostic remains unsubmitted. '
+                      'No proposal or new action is justified.')
+    stack['double'].custom_public_summary = public_summary
+    created = open_persona_meeting(
+        base_url=stack['api_url'], token=SERVICE_TOKEN, tenant_id=TENANT,
+        meeting_type='MT-2', topic='Review outstanding diagnostic',
+        convened_by={'kind': 'persona', 'id': 'persona-alpha'}, subject_ref='pool:persona-alpha',
+        participants=['persona-alpha', 'persona-risk-officer'],
+        idempotency_key='qualified-summary', iso_week='2026-W49')
+    with output_routing_context(transport=owner, store_path=tmp_path / 'chair-dispatch.json'):
+        tick = _tick(stack)
+        assert tick['completed'] == 1, tick
+        saved = consultation_main.store.get_meeting(created['meeting_id'])
+        detail = stack['client'].get_meeting(created['meeting_id'])
+        assert _tick(stack)['completed'] == 0
+    expected = nested_summary if nested_summary and nested_summary.strip() else public_summary
+    assert saved['status'] == 'closed'
+    assert saved['synthesis']['summary'] == expected
+    assert saved['synthesis']['outcome'] == 'completed_no_proposal'
+    assert saved['synthesis']['no_action_reason'] == reason
+    assert not saved.get('synthesis_unreadable_reason')
+    assert saved['synthesis']['proposals'] == saved['synthesis']['actions'] == saved['synthesis']['action_reviews'] == []
+    assert saved['synthesis']['rejected_actions'] == [
+        {'action_id': 'rt-original', 'reason': 'invalid_review_criterion_or_evidence'}]
+    assert len(saved['prior_actions']) == 1
+    assert saved['prior_actions'][0]['action_id'] == 'rt-original'
+    assert saved['prior_actions'][0]['state'] == 'open'
+    assert saved['prior_actions'][0]['revision'] == 0
+    assert saved['prior_actions'][0]['acceptance_criterion'] == original['meeting_action']['acceptance_criterion']
+    assert all(c['meeting']['prior_actions'][0]['action_id'] == 'rt-original'
+               for c in stack['double'].calls)
+    assert detail['synthesis'] == saved['synthesis']
+    reloaded = ConsultationStore(str(tmp_path / 'domain')).get_meeting(created['meeting_id'])
+    assert reloaded['synthesis'] == saved['synthesis']
+    assert len(stack['double'].calls) == saved['usage']['calls'] == 5
+    assert owner.tickets == {'rt-original': original}
+    assert not [r for r in owner.requests if r[0] != 'GET']
+    assert not stack['output_calls']
+    assert consultation_main.store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-2')['next_due_at']
+    assert ConsultationServiceClient(base_url=stack['api_url'], token=SERVICE_TOKEN,
+        tenant_id='tenant-other', service_actor=ACTOR).get_meeting(created['meeting_id']) is None

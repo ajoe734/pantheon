@@ -169,8 +169,10 @@ class SourceFetchPolicy:
                     pass
             if not available:
                 reasons.append(f"missing_credential:{credential}")
-        scheduled = env.get("COLLECTOR_SCHEDULED_SOURCE_IDS")
-        timer_enabled = None if scheduled is None else self.source_id in scheduled.split(",")
+        # Unset, blank or whitespace-only inventory is not authoritative: keep timer state unknown
+        # rather than reading it as an empty inventory that disables every source.
+        scheduled = {sid.strip() for sid in (env.get("COLLECTOR_SCHEDULED_SOURCE_IDS") or "").split(",")} - {""}
+        timer_enabled = (self.source_id in scheduled) if scheduled else None
         if timer_enabled is False:
             reasons.append("no_timer")
         return {"offered": not reasons, "offered_reason": "; ".join(reasons) or None,

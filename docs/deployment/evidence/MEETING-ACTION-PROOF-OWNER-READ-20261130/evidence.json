@@ -1,0 +1,154 @@
+{
+  "task_id": "MEETING-ACTION-PROOF-OWNER-READ-20261130",
+  "owner": "Codex",
+  "reviewer": "Codex2",
+  "review_state": "awaiting independent exact-head review",
+  "root_cause_class": "RC2 WP2.3 meeting-action execution, existing register incident / PR #8078",
+  "scope": "Repair GET-only owner reads and safe DTO joins; require a distinct subsequent Persona decision using the independently reviewed result, while preserving viewer denial, human handoff and strict whole-chain obligations.",
+  "artifacts": [
+    "acceptance/probes/meeting-action-followthrough",
+    "acceptance/meeting_action_followthrough.py",
+    "acceptance/test_meeting_action_followthrough.py",
+    "acceptance/README.md",
+    "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/README.md",
+    "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-shapes.redacted.json",
+    "docs/deployment/evidence/MEETING-ACTION-PROOF-OWNER-READ-20261130/hosted-observation.json",
+    "services/consultation/tests/test_persona_meeting_action_loop.py"
+  ],
+  "validation": {
+    "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py scripts/test_dev_acceptance_stage.py",
+    "result": "111 passed in 5.60s; exit 0 after task-scoped provisioning (current dev b6d1e1aa4 / PR #8079)",
+    "diff_check": "git diff --check: exit 0",
+    "hosted": "Normal executable rerun at 2026-11-30T05:36:43Z from source anchor 4c4e24064 with existing operator-A/viewer credentials and the unchanged runtime source hashes. All four final invocations exited 77/pending, no violations/unavailable reads, open revision-0 tickets, no later result use. Operator positives/viewer negatives and stable served FE/BFF pair verified; all four full sanitized report digests match the original observations. Final scopes come from actual authenticated Research origins, including MT-2 persona:<owner>. See hosted-observation.json post_ci_return_rerun. No deployment or whole-chain acceptance claimed."
+  },
+  "current_runtime": {
+    "bff": "7a71cef60ddde06310ca479e5b2e7843a23965fc",
+    "fe": "14c5441fe09d57f30cd089f7512811bb9b72f431",
+    "root": "46279698137",
+    "profile": "operator-live",
+    "old_executable_sha256": "ac537280bb1371a4ff3c96a54421212226dcb63c5f68e89295fa1cc2b58e3e97"
+  },
+  "pending_observation_owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 (existing RC2 WP2.3 chain; original MEETING-HOSTED-ACCEPTANCE-20261115 archive preserved)",
+  "pending_obligations": [
+    "Actual owner submission on the existing four open tickets",
+    "Independent acceptance, distinct from submission",
+    "Genuine submitted human assignment or request, input and resumed owner submission on the same ticket",
+    "Persona cycle submission receipt and resolved recorded citations",
+    "Natural distinct same-series M2 with frozen evidence inputs and recorded review/citations",
+    "Separate later eligible Persona decision using independently reviewed result: same tenant/original series, reviewed ticket revision and source evidence, decision-specific case-file ID/digest/result-item citation, distinct packet after review and M2 close"
+  ],
+  "runtime_budget": {
+    "cadence": "on-demand observation only; no new recurring work",
+    "max_actions": 24,
+    "max_explicit_packets": 12,
+    "max_requests_including_login": 96,
+    "max_response_bytes": 8388608,
+    "per_request_timeout_seconds": 15,
+    "total_request_admission_seconds": 240,
+    "maximum_with_inflight_seconds": 255,
+    "persistent_writers": 0,
+    "daily_growth_bytes": 0,
+    "cap_and_cleanup": "No stored product rows/files. Stdout only. Temporary hosted candidate directory was automatically removed. Finite static redacted fixtures and evidence are task artifacts. No storage-manifest registration needed."
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 WP2.3",
+      "owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 / existing persona-loop coordinator",
+      "finding": "Four existing work orders remain open revision 0; observed packet decisions are rejected. The separate PERSONA-MEETING-ACTION-CONSULTATION-READ-20261130 transport repair still needs deployment and a real eligible cycle submission; M2 and human work remain unobserved. Do not manufacture events or create a new release gate. A distinct later eligible Persona decision must actually cite the independently reviewed result; no such result observation or use was present in this bounded hosted observation."
+    },
+    {
+      "class": "RC1 / existing BFF availability ownership",
+      "owner": "RC1 coordinator",
+      "finding": "One contract-inspection operator dev-login returned HTTP 502; a later bounded inspection and all four normal final probe runs succeeded. Record this availability instance without treating a successful retry as its repair. No proxy/auth availability change is included."
+    },
+    {
+      "class": "RC2 WP2.3 safe evidence reads",
+      "owner": "Research evidence_notes / Persona case_file_view / Consultation prior_actions and action_read",
+      "finding": "Historical note bodies, withheld case citations or incomplete frozen owner scans can be unavailable through current safe UI paths. The checker names the owning field and remains nonzero; it does not expose private evidence or invent prior_action_evidence."
+    }
+  ],
+  "result_use_correction": {
+    "original_head": "3cf98a46cdce86567ecfb72dc2a6b13a82516346",
+    "counterexample": "A submission packet and independent M2 review alone incorrectly passed with zero presented or cited result items. Regression now requires pending.",
+    "qualifying_chain": "Two distinct recorded packets; reviewed verified_results row bound to M2 snapshot and Research review/submission revision/evidence, eligible series Persona, own decision case ID/digest and resolved facts:meeting_action_result:<ticket> citation, later packet start after review and M2 close.",
+    "safe_projection": "Use recorded Observe verified_results for source/review joins; public case_file_view omits raw subject_fields and evidence_refs. No route or visibility expansion.",
+    "states": [
+      "not_yet_observed",
+      "observed_unreviewed",
+      "observed_but_not_used",
+      "used"
+    ],
+    "regressions": "Original false-green chain; true qualifying chain; absent/unreviewed/unused results; wrong tenant/Persona/series/origin/revision/review/source digest; wrong/missing/other-decision case ID/digest/item; failed cycle; reused packet; event order.",
+    "reviewer_assignment": "Canonical recovery changed Claude2 to Codex2 at 2026-11-30T05:04:35Z; task-scoped same-family exception and capacity evidence recorded below."
+  },
+  "reviewer_recovery": {
+    "event_id": "supervisor-task-reassigned-28b1ea220f8fd4992bffe05abd6ced668d1dfc90fd71b2aba67b01d418956fc2",
+    "ts": "2026-11-30T05:04:35Z",
+    "old_reviewer": "Claude2",
+    "new_reviewer": "Codex2",
+    "generation": 4,
+    "review_independence_exception": {
+      "considered": [
+        {
+          "family": "antigravity",
+          "reason": "antigravity:terminal_quota:antigravity; antigravity2:terminal_quota:antigravity2"
+        },
+        {
+          "family": "claude",
+          "reason": "claude:terminal_quota:claude; claude2:terminal_quota:claude2"
+        },
+        {
+          "family": "copilot",
+          "reason": "copilot:configured_zero_capacity"
+        },
+        {
+          "family": "piastra",
+          "reason": "piastra:configured_zero_capacity"
+        }
+      ],
+      "owner_family": "codex",
+      "reviewer_family": "codex"
+    },
+    "reason": "durable terminal_quota:claude2; supervisor recovery, confirmed by governed show at this owner dispatch"
+  },
+  "evidence_reduction": {
+    "rejected_head": "bbb34573178f9387fe3a6a70b6623db36cab00e1",
+    "rejection": "868-line fixture exceeded required 400-added-line evidence cap; Service suites aggregate rejected legs skipped after that guard failure.",
+    "fixture": "337-line real-contract subset; same six source citations and relevant DTO nesting/values. Duplicate viewer minutes, unrelated ticket rows, source diagnostics and unused UI fields omitted.",
+    "hosted_summary": "180 lines; common verdict/actor fields factored out, all four actual ticket/cycle/result-use/viewer-denial observations retained.",
+    "provenance": "Both files reference original commit/path/raw-byte SHA256; summary also includes sorted-key compact JSON SHA256 of each original sanitized report.",
+    "verification": "Original source digests verified; retained operator/viewer DTO fields recursively compared to original subset; all four summary rows compared to original reports; both runtime source SHA256 unchanged.",
+    "diff_budget": "python3 scripts/git/diff_budget.py --base 7d99b7712f8502229c1f986d1c8631ca9fc928f0 --head HEAD: exit 0 after anchor 4b39c176c; rerun for final head.",
+    "hosted_observation_reused": "Existing 05:01Z runs remain valid for unchanged runtime source; all four exit 77/pending, never whole-chain acceptance."
+  },
+  "base_refresh": {
+    "base": "b6d1e1aa4613e03a8bd295f1cf2b4268b5525bfa",
+    "merge_commit": "3626a3fefab12ed4b108c1d169ac79562905d9af",
+    "reason": "First re-handoff rejected because dev advanced to the independently merged Consultation reader repair #8079; non-force merge refreshed the owner branch. No overlapping task files.",
+    "checks": "111 focused tests passed again; diff budget against refreshed base and git diff --check exit 0. Prior-head Runtime mirror guard and Commit trailers passed; all required checks must run for the new final head.",
+    "hosted": "Runtime probe/checker hashes remain identical to recorded 05:01Z observations; refreshed source is not deployed or whole-chain accepted."
+  },
+  "source_owned_ci_return": {
+    "pr": 8080,
+    "run": 46358784075,
+    "job": 141650042255,
+    "failure": "Existing real-owner Consultation integration caller used obsolete meeting_id=/series= keywords; TypeError with 326 other Consultation tests passing.",
+    "canonical_scope_authority": "2026-11-30T05:32:07Z canonical next explicitly includes this sole affected integration caller; no other active task owns it.",
+    "all_python_callers": "rg check_ticket found the shared definition, check_chain and this single existing integration caller.",
+    "change": "Use the real dispatch receipt and Research ticket, frozen M1 cited case item, explicit tenant/series, and normal Research GET reader with the shared validator. Keep submitted/submitter assertion and require zero unavailable fields.",
+    "preserved": "No keyword compatibility shim, removed test, weakened validator, altered product authorization or change to separate post-review result-use proof.",
+    "anchor": "4c4e24064c02c6c26e25a8f9ba85c3fc6bb4f68f",
+    "postgres_validation": {
+      "command": "RESEARCH_MEETING_TEST_DSN=<isolated-temporary-postgres-dsn> .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider -q --disable-warnings --tb=short services/consultation/tests/test_persona_meeting_action_loop.py services/research/tests/test_meeting_action_tickets.py services/persona/test_meeting_action_execution.py",
+      "setup": "Task-scoped provision_python_distribution.py; real postgres:16-alpine with tmpfs data, random loopback port and generated in-memory password. Container removed on exit. No hosted database or product writes.",
+      "source_anchor": "4c4e24064c02c6c26e25a8f9ba85c3fc6bb4f68f",
+      "started": "2026-11-30T05:36:48.082968+00:00",
+      "result": "98 passed, 457 warnings in 71.21s; exit 0; zero skips",
+      "sanitized_log_sha256": "903208150b204691abb2094f74405833920c0df1f9ba6c597115ebc430e7ea22",
+      "cleanup_exit_status": 0,
+      "earlier_batch": "98 passed, 457 warnings in 69.36s; exit 0; zero skips, cleanup exit 0 using existing coordinator interpreter.",
+      "initial_setup_failure": "Suggested coordinator helper failed git worktree add admission (exit 128) before database/test startup. Equivalent real temporary PostgreSQL batches ran in the existing clean task checkout; setup failure was not counted as a pass."
+    },
+    "hosted": "Four final normal invocations at 05:36:43Z exit 77, identical safe report digests and stable pair. One initial MT-2 invocation used an incorrectly inferred pool scope; the unchanged validator rejected it. Re-read actual Research origins and corrected the input, not the checker."
+  }
+}

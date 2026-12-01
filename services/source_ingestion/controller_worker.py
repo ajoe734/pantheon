@@ -29,6 +29,8 @@ from .controller_state import (
 )
 from .controller_auth import load_controller_token
 from .chip_publication_schedule import (
+    CHIP_PUBLICATION_SCHEDULES,
+    evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
 )
@@ -1258,10 +1260,25 @@ def _validate_terminal_readback(
                 and collector_close_cover is not None
                 and now_dt >= _collector_cover_session_close(collector_close_cover["trade_date"])
             )
-            if freshness.get("status") != "fresh" and not is_collector and not collector_cover_applies:
+            accepted_freshness = {"fresh", "not_yet_published"} if connector_id in CHIP_PUBLICATION_SCHEDULES else {"fresh"}
+            if freshness.get("status") not in accepted_freshness and not is_collector and not collector_cover_applies:
                 invalid.append(f"{connector_id}:freshness_not_accepted")
             staleness_seconds = freshness.get("staleness_seconds")
             interval_seconds = int(schedule_readback.get("interval_seconds") or 0)
+            if collector_cover_applies:
+                # TW-SAME-DAY-CLOSE-CADENCE: the official row for a collector-covered session
+                # publishes only next morning, so its own staleness is the prior session's age.
+                # Age the cover by the oldest verified per-venue completed receipt instead
+                # (every venue receipt must not be in the future).
+                # EACH venue receipt must be <= now: min() alone lets one past receipt mask a future one.
+                cover_ids = {entry["collector_source_id"] for entry in collector_close_cover["lineage"]}
+                venue_receipts = [
+                    parse_utc(str((actual_connectors[cid].get("latest_source_record_receipt") or {}).get("finished_at") or ""))
+                    for cid in cover_ids
+                    if cid in actual_connectors
+                ]
+                if len(venue_receipts) == len(cover_ids) and all(r is not None and r <= now_dt for r in venue_receipts):
+                    staleness_seconds = int((now_dt - collector_close_cover["receipt_at"]).total_seconds())
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
             if not isinstance(record, Mapping) or record.get("status") != "normalized":
@@ -1395,6 +1412,17 @@ def _validate_terminal_readback(
                             tag_entry = f"{connector_id}:source_data_stale{reason_tag}"
                             if tag_entry not in invalid:
                                 invalid.append(tag_entry)
+                elif connector_id in CHIP_PUBLICATION_SCHEDULES:
+                    # Recompute from the receipt-bound stored session; never trust
+                    # a caller-supplied fresh label or the provider timestamp's age.
+                    record_meta = record.get("metadata")
+                    record_meta = dict(record_meta) if isinstance(record_meta, Mapping) else {}
+                    record_meta.setdefault("trade_date", provenance.get("trade_date"))
+                    chip_verdict = evaluate_chip_record_session(
+                        connector_id, record_metadata=record_meta, now=now_dt,
+                    )
+                    if chip_verdict.is_failure:
+                        invalid.append(f"{connector_id}:source_data_stale[{chip_verdict.reason}]")
                 elif connector_id in FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS:
                     # Slow FinMind fundamentals: age is decided by the statutory publication
                     # schedule (same rule as runtime freshness), not the generic cadence limit.

@@ -992,6 +992,17 @@ class ExtractionLedger:
             )
             return int(cursor.lastrowid) if cursor.lastrowid is not None else None
 
+    def tag_model_answer_shape_retry(self, event_id: int, job_id: str) -> None:
+        """Label the existing paid outcome for read-only per-version acceptance.
+
+        No extra event: keep the normal outcome and usage, prefixing its bounded
+        detail with the retry class and immutable queue job id.
+        """
+        prefix = f"{MODEL_ANSWER_SHAPE_RETRY}:{job_id}: "
+        with self._conn() as c:
+            c.execute("UPDATE events SET detail = substr(? || detail, 1, 500) WHERE id = ?",
+                      (prefix, event_id))
+
     def events(self, source_id: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as c:
             rows = c.execute(
@@ -1100,7 +1111,7 @@ class FixedDefectOutcome:
     """A terminal extraction failure caused by our own defect that a deployed fix removed.
 
     Records whose newest outbox version was closed ``skipped`` with a matching
-    ``skip_reason`` are eligible for at most one re-attempt, ordered after fresh
+    ``skip_reason`` are eligible for at most one re-attempt per fix code, ordered after fresh
     relevant records and within the 400-call daily cap and the existing
     per-record attempt limits (3 a day, 6 in total).
     """
@@ -1167,7 +1178,54 @@ HOSTED_DEFECT_CLOSED_SOURCE_BACKLOG = 190
 HOSTED_DEFECT_REATTEMPT_EXPECTED_CALLS = 190
 HOSTED_DEFECT_REATTEMPT_EXPECTED_DAYS = 1
 
+# Historical machine reasons only, anchored before model-provided context.
+COMPILER_CONTRACT_DEFECT = "compiler_contract_shape"
+COMPILER_CONTRACT_SHAPE_PREFIXES = (
+    "hypothesis_not_expressible: invalid_factor_rule:expected strategy_logic.kind == 'factor_rule_v1', got None",
+    "hypothesis_not_expressible: invalid_pairing:mutation_controls_must_be_list",
+    "hypothesis_not_expressible: invalid_pairing:'inputs'",
+)
+
+
+COMPILER_NULL_EMPTY_MARKET_DEFECT = "l2_compiler_null_abstention_empty_nodes_market_20261201"
+COMPILER_FIXED_NUMBERS_DEFECT = "l2_compiler_fixed_numbers_as_point_range_controls_20261201"
+COMPILER_FIXED_NUMBERS_REASON = "must be a mutable control, not in immutable_parameters"
+COMPILER_ONLY_DEFECTS = frozenset({COMPILER_CONTRACT_DEFECT, COMPILER_NULL_EMPTY_MARKET_DEFECT,
+                                   COMPILER_FIXED_NUMBERS_DEFECT})
+COMPILER_EMPTY_MARKET_PREFIXES = (
+    "hypothesis_not_expressible: invalid_factor_rule:factor expression node must have keys",
+    "hypothesis_not_expressible: invalid_factor_rule:screen market must be TW",
+)
+
+
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
+    FixedDefectOutcome(
+        code=COMPILER_FIXED_NUMBERS_DEFECT,
+        fix="L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201",
+        description="Model-declared fixed numeric constants represented as one-point controls; reuse ledger card",
+        prefix="hypothesis_not_expressible: invalid_factor_rule:factor_rule_v1 numeric constant '",
+        required_substrings=(COMPILER_FIXED_NUMBERS_REASON,),
+    ),
+    FixedDefectOutcome(
+        code=COMPILER_NULL_EMPTY_MARKET_DEFECT,
+        fix="L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201",
+        description="Compiler empty expression siblings or missing screen market; reuse ledger card",
+        skip_reason_prefixes=COMPILER_EMPTY_MARKET_PREFIXES,
+    ),
+    FixedDefectOutcome(
+        code=COMPILER_NULL_EMPTY_MARKET_DEFECT,
+        fix="L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201",
+        description="Compiler adapter refused nullable abstention objects; reuse ledger card",
+        prefix="hypothesis_compiler_failed:",
+        required_substrings=("OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",),
+        any_substrings=("'parameters' expected type 'object'", "'mutation_surface' expected type 'object'"),
+    ),
+    FixedDefectOutcome(
+        code=COMPILER_CONTRACT_DEFECT,
+        fix="L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130",
+        description="Compile prompt did not state the validated proposal contract; reuse the existing card",
+        skip_reason_prefixes=COMPILER_CONTRACT_SHAPE_PREFIXES,
+    ),
     FixedDefectOutcome(
         code="citation_verbatim_offsets_untrusted",
         fix="L2-CITATION-OFFSETS-ANCHORED-BY-EXACT-QUOTE-20261129",
@@ -1186,12 +1244,7 @@ FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
             "OpenClaw adapter structured validator rejected hypothesis_card_model_schema() "
             "with OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH for unsupported keyword anyOf"
         ),
-        required_substrings=("anyOf",),
-        any_substrings=(
-            "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",
-            "unsupported schema keyword",
-            "invalid_schema",
-        ),
+        required_substrings=("unsupported schema keyword(s) ['anyOf']",),
     ),
     FixedDefectOutcome(
         code="prompt_unstated_abstention_max_length",
@@ -1249,8 +1302,21 @@ def fixed_defect_for_skip_reason(skip_reason: str | None) -> Optional[FixedDefec
     genuine model-abstained (``no_hypothesis`` without first-run ritual markers),
     untraced citation-rejected and unfixed schema/JSON failures never match.
     """
+    text = str(skip_reason or "").strip()
+    # Before this fix validate_proposal retained only 90 machine-reason chars.
+    # Accept only that exact historical truncation, anchored before model text.
+    # Reconstruct the known reason, never infer a match from narrative context.
+    prefix = "hypothesis_not_expressible: "
+    machine = text.removeprefix(prefix).split("; dataset=", 1)[0]
+    match = re.match(r"invalid_factor_rule:factor_rule_v1 numeric constant '([^']+)' ", machine)
+    if text.startswith(prefix) and match:
+        full = match[0] + COMPILER_FIXED_NUMBERS_REASON
+        if machine == full[:90]:
+            text = prefix + full
     for outcome in FIXED_DEFECT_REATTEMPT_OUTCOMES:
-        if outcome.matches(skip_reason):
+        # Machine reasons only; model-provided dataset/reason cannot select a fix.
+        candidate = text.split("; dataset=", 1)[0]
+        if outcome.matches(candidate if outcome.code == COMPILER_FIXED_NUMBERS_DEFECT else text):
             return outcome
     return None
 
@@ -1267,6 +1333,28 @@ def is_fixed_defect_input_answer(outcome: str | None, detail: str | None) -> boo
     text = str(detail or "").strip()
     skip_reason = f"{prefix}: {text}" if text else prefix
     return fixed_defect_for_skip_reason(skip_reason) is not None
+
+
+# Model-answer variability, deliberately separate from repaired software defects.
+MODEL_ANSWER_SHAPE_RETRY = "model_answer_shape_retry"
+MODEL_ANSWER_SHAPE_ERROR_CODES = frozenset({
+    "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH", "OPENCLAW_TOOL_ARGS_INVALID_JSON",
+})
+
+
+def is_model_answer_shape_failure(reason: str | None) -> bool:
+    prefix = "hypothesis_extraction_failed: invalid_schema: "
+    text = str(reason or "")
+    if not text.startswith(prefix) or fixed_defect_for_skip_reason(text) is not None:
+        return False
+    detail = text[len(prefix):].strip()
+    if detail.startswith("{"):
+        try:
+            return json.loads(detail).get("error_code") in MODEL_ANSWER_SHAPE_ERROR_CODES
+        except (ValueError, AttributeError, TypeError):
+            return False
+    # Direct provider errors carry CODE: message instead of the HTTP JSON body.
+    return detail.split(":", 1)[0] in MODEL_ANSWER_SHAPE_ERROR_CODES
 
 
 def call_usage(result: Any) -> Optional[dict[str, Optional[int]]]:
@@ -1350,7 +1438,7 @@ class HypothesisExtractor:
     def extract(self, source: Any, *, digest: str = "", reuse_answers: bool = True) -> ExtractionOutcome:
         """Extract (or replay the cached card for) one source version.
 
-        ``reuse_answers=False`` (a fixed-defect re-attempt) skips the reuse of an
+        ``reuse_answers=False`` (a fixed-defect or answer-shape retry) skips the reuse of an
         earlier answer for the same extraction input and always makes the call,
         within the per-source attempt limits and the daily cap.
         """
@@ -1542,8 +1630,8 @@ class HypothesisExtractor:
         self, sid: str, status: str, detail: str, extra: Optional[dict[str, Any]] = None,
         *, usage: Optional[Mapping[str, Any]] = None,
     ) -> ExtractionOutcome:
-        self._ledger.record(sid, status, detail, usage=usage)
-        return ExtractionOutcome(status, detail=detail, extra=extra or {})
+        event_id = self._ledger.record(sid, status, detail, usage=usage)
+        return ExtractionOutcome(status, detail=detail, extra={**(extra or {}), "event_id": event_id})
 
 
 def card_to_strategy_seed_metadata(card: Mapping[str, Any]) -> dict[str, Any]:

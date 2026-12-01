@@ -1357,7 +1357,7 @@ def test_lifecycle_proj_bff_postgres_page_query_is_scoped_and_bounded() -> None:
     assert [item.journey_id for item in result.items] == ["tj-1"]
     page_sql, page_params = queries[0]
     assert "tenant_id=%s AND environment=%s AND status=%s" in page_sql
-    assert "ORDER BY updated_at DESC, journey_id DESC LIMIT %s" in page_sql
+    assert "ORDER BY last_occurred_at DESC, journey_id DESC LIMIT %s" in page_sql
     assert page_params[-1] == 201
     assert page_params[:3] == ("tenant-a", "paper", "open")
     count_sql, count_params = queries[1]

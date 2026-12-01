@@ -28,6 +28,9 @@ class _RecordingRelationalStore:
         self.stage_events = {}
         self.mutations = []
 
+    def resolve_identities(self, keys):
+        return dict.fromkeys(keys)
+
     def get_controller_state(self, *_args):
         return self.controller
 

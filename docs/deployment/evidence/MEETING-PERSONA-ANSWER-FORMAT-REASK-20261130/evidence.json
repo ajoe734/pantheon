@@ -1,0 +1,120 @@
+{
+  "task_id": "MEETING-PERSONA-ANSWER-FORMAT-REASK-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause": {
+    "class": "RC2",
+    "work_package": "Meetings are convened and not held (persona-loop)",
+    "incident": "mtg-4aa14e1dff8715bf, 2026-11-30 round 2: r2, r2b and r2c each returned a complete contribution followed by one extra closing brace",
+    "source": "Supervisor-generated task brief, based on the persona-loop owner's hosted read of release 7a71cef60 (Root 46279698137); this worker did not independently retrieve the hosted gateway log",
+    "register_attachment": "Pending coordinator update: canonical progress and handoff attach this evidence to RC2 and ask the persona-loop coordinator to add the instance and residuals to docs/operations/problem-register.md without creating a duplicate symptom task"
+  },
+  "implementation": {
+    "boundary": "Persona meeting and panel contribution turns in consultation_provider.py; structured-extraction and meetings.py are unchanged",
+    "trigger": "Only ContributionProviderError directly caused by json.JSONDecodeError in the unchanged strict _persona_response parser",
+    "reask": "Exactly once, to the same consultation agent, session, operator and trace; repeats the original schema and advisory context, JSONDecodeError message, character position, and exactly-one-object instruction",
+    "validation": "Both answers use unchanged code-fence stripping, json.loads, QualifiedContribution and persona attribution checks; no prefix acceptance or character repair",
+    "deadline": "One monotonic deadline starting immediately before the first contribution invoke, using AssistantOpenClawProvider._timeout (the existing effective timeout). Re-ask gets only the remaining seconds. At most one second remaining means no re-ask and the existing parse error. The first invoke, provider defaults, executor attempt count, lease settings and lease-renewal loop are unchanged",
+    "provenance": "Successful re-ask adds event_content.answer_format_reask={count:1,message:<first JSONDecodeError.msg>,position:<first JSONDecodeError.pos>}; adapter-owned provenance is stripped from model-authored content before setting it, and absent on first-answer success. Existing durable adapter replay retains the corrected contribution",
+    "anchor_commit": "04091324bdafa0c781d44e04013f817c74fb016d"
+  },
+  "session_analysis": {
+    "conclusion": "Yes, r2/r2b/r2c use one session under the verified source derivation, assuming the task brief's same tenant, meeting and round identity. This is a source-derived conclusion, not a hosted session-dump observation",
+    "derivation": [
+      "meetings.py asks request_id=meeting_id and participant_scope=<persona_id>:round2, without the executor attempt number",
+      "HttpContributionProvider.obtain derives stable_key=consultation-provider:+sha256(tenant_id + NUL + request_id + NUL + participant_scope)",
+      "Adapter derives session_id=consult-+sha256(stable_key)[:32]+:+persona_id",
+      "AssistantOpenClawProvider derives the same OpenResponses user from the unchanged operator and session, used for warm multi-turn routing",
+      "Caught parse failure releases the replay claim but neither deletes nor resets the OpenClaw session"
+    ],
+    "earlier_malformed_answer_visibility": "A later executor attempt can see the malformed earlier answer if the gateway retains the warm session history. Actual transcript retention for r2/r2b/r2c was not independently inspected by this worker",
+    "session_derivation_changed": false
+  },
+  "validation": {
+    "read_only_probe": "Embedded probe_command executed on synthetic SQLite fixtures in a bounded 30-second foreground batch: successful completed-meeting/re-ask audit, database bytes unchanged, dead-letter rejection and missing-meeting rejection all passed (exit 0). This is probe validation, not hosted acceptance",
+    "focused": {
+      "command": "timeout 90 /tmp/meeting-adoption-venv/bin/python -m pytest services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py -q --tb=short",
+      "result": "53 passed, 1 existing Starlette/httpx deprecation warning, exit 0 (5.99 seconds)"
+    },
+    "related": {
+      "command": "timeout 150 /tmp/meeting-adoption-venv/bin/python -m pytest services/consultation/tests/test_panel_full_interpretations.py services/consultation/tests/test_panel_agent_provisioning.py services/consultation/tests/test_current_provider_handoff.py -q --tb=short",
+      "result": "23 passed, 1 existing Starlette/httpx deprecation warning, exit 0 (38.76 seconds)"
+    },
+    "coverage": [
+      "Round-2 MT-2 and panel: extra closing brace re-asks exactly once; plain and fenced corrections pass; corrected replay makes no model call",
+      "Two malformed answers fail after exactly two invokes, including two complete concatenated objects and an incomplete object",
+      "Valid first answer uses one call and has no re-ask metadata; model-authored provenance cannot spoof the adapter",
+      "Schema-invalid, non-object, attribution-mismatched, wrong-agent, tool-emitting, non-completed and non-object provider results keep existing errors, before and after a re-ask",
+      "Configured deadline is shared; only eight of twenty seconds remain in the budget test; insufficient or exhausted budget prevents the re-ask"
+    ]
+  },
+  "runtime_budget": {
+    "recurring_jobs": 0,
+    "emitters": 0,
+    "new_persistent_writers": 0,
+    "cadence": "On demand, inside an already existing contribution call; no new schedule",
+    "size_and_count_at_hosted_scale": "At most one additional model turn per malformed persona answer, none for a parseable answer. The same existing replay row is finalized; no additional replay row or file. A corrected response adds a small object containing count, the Python decoder message and integer position",
+    "growth_per_day": "Zero new records from this change. Existing OpenClaw session history can grow by at most one additional prompt/answer pair per malformed contribution; existing replay response bytes grow by the provenance object only for corrected contributions",
+    "cap": "One re-ask per contribution, bounded by the original provider deadline; existing executor attempt and meeting turn limits unchanged",
+    "cleanup": "No new store or cleanup path. Existing OpenClaw history and consultation replay retention remain owned by their existing writers"
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "reason": "Not deployed by this worker; natural W49 meetings are future events as of 2026-11-30. Local verification and source review do not establish deployed or accepted status",
+    "schedule": [
+      {"persona_id": "persona-ee7112a829d38b9135ac", "meeting_type": "MT-1", "date": "2026-12-01"},
+      {"persona_id": "persona-6507750312870d03a241", "meeting_type": "MT-1", "date": "2026-12-02"},
+      {"persona_id": "persona-2448c7053e33ea48da47", "meeting_type": "MT-1", "date": "2026-12-03"}
+    ],
+    "manual_replay": "Forbidden: leave mtg-4aa14e1dff8715bf untouched; no manual redrive was performed",
+    "procedure": [
+      "Verify the hosted manifest and every expected steady service at the deployed version through the existing deployment workflow",
+      "After the three scheduled natural meetings, identify their meeting ids through the consultation owner's read API and verify persona, type and scheduled date against schedule above",
+      "Run the embedded read-only probe against the existing executor workflow SQLite database and adapter replay SQLite database (mount both read-only into the verification environment). It requires exactly those three verified ids and refuses the old dead-letter id",
+      "Attach stdout and exit status; all three must have completed and none may have the JSON parse dead-letter error. Probe prints each corrected contribution with meeting id and persona id, or an empty list if none re-asked",
+      "Adapter replay is the available re-ask audit source; meeting transcript projection residual below must be dispositioned by the persona-loop coordinator"
+    ],
+    "workflow_sql": "SELECT tenant_id, request_id, status, attempt_count, last_error, created_at, updated_at FROM consultation_work_items WHERE request_id IN (?, ?, ?) ORDER BY request_id",
+    "probe_command": "python3 -c 'import json,sys; e=json.load(open(sys.argv.pop(1))); exec(chr(10).join(e[\"hosted_acceptance\"][\"probe_python\"]))' docs/deployment/evidence/MEETING-PERSONA-ANSWER-FORMAT-REASK-20261130/evidence.json WORKFLOW_DB ADAPTER_REPLAY_DB MEETING_ID_DEC01 MEETING_ID_DEC02 MEETING_ID_DEC03",
+    "probe_python": [
+      "import json, sqlite3, sys",
+      "from pathlib import Path",
+      "workflow_path, replay_path, *meeting_ids = sys.argv[1:]",
+      "assert len(meeting_ids) == 3 and len(set(meeting_ids)) == 3, 'three verified natural W49 meeting ids required'",
+      "assert 'mtg-4aa14e1dff8715bf' not in meeting_ids, 'old dead letter is excluded'",
+      "def read_only(path):",
+      "    db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)",
+      "    db.row_factory = sqlite3.Row",
+      "    db.execute('PRAGMA query_only=ON')",
+      "    return db",
+      "with read_only(workflow_path) as db:",
+      "    rows = [dict(r) for r in db.execute('SELECT tenant_id, request_id, status, attempt_count, last_error, created_at, updated_at FROM consultation_work_items WHERE request_id IN (?, ?, ?) ORDER BY request_id', meeting_ids)]",
+      "with read_only(replay_path) as db:",
+      "    responses = db.execute(\"SELECT response_json FROM consultation_provider_replays WHERE state = 'completed' AND json_extract(response_json, '$.contribution.request_id') IN (?, ?, ?)\", meeting_ids).fetchall()",
+      "reasks = []",
+      "for row in responses:",
+      "    contribution = json.loads(row['response_json'])['contribution']",
+      "    audit = contribution.get('event_content', {}).get('answer_format_reask')",
+      "    if audit:",
+      "        reasks.append({'meeting_id': contribution['request_id'], 'persona_id': contribution['participant_ref'], 'answer_format_reask': audit})",
+      "print(json.dumps({'work_items': rows, 'reasks': reasks}, sort_keys=True))",
+      "assert {r['request_id'] for r in rows} == set(meeting_ids), 'missing scheduled meeting work item'",
+      "assert all(r['status'] == 'completed' for r in rows), 'natural meeting has not completed'",
+      "assert not any(r['status'] == 'dead_letter' and 'persona agent answer is not valid JSON' in (r['last_error'] or '') for r in rows), 'JSON parse dead letter'"
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "shared-session-malformed-history",
+      "owner": "persona-loop coordinator / RC2",
+      "finding": "Executor retries for the same meeting/persona/round retain the same warm session, so malformed prior output may influence later attempts",
+      "disposition": "Session derivation changes are explicitly out of scope; record in the RC2 handoff, do not reset or change sessions here"
+    },
+    {
+      "id": "meeting-transcript-drops-reask-provenance",
+      "owner": "persona-loop coordinator / RC2; compose with MEETING-CHAIR-QUALIFIED-SUMMARY-20261130 owner",
+      "finding": "services/consultation/meetings.py::_extract_position_from_contribution reconstructs the position from selected fields and drops answer_format_reask. Adapter response and durable replay carry the required event_content metadata, but meeting round/transcript projections do not currently display it",
+      "disposition": "Explicit task boundary prohibits editing meetings.py here. Reported via canonical progress and review handoff; coordinator must attach to the owning class and arrange propagation before claiming meeting-record observability acceptance"
+    }
+  ]
+}

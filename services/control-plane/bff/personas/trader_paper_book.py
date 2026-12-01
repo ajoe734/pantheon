@@ -1045,6 +1045,7 @@ def _ensure_paper_book_risk_policy(
             requested_by=requested_by,
             requested_profile=requested_profile,
             require_approved_profile_mapping=True,
+            diagnose_capital_refusal=True,
         )
         owner_req = repair_result.get("owner_decision_request")
         after_res = repair_result.get("after_resolution")
@@ -1061,6 +1062,7 @@ def _ensure_paper_book_risk_policy(
                 requested_by=requested_by,
                 requested_profile=requested_profile,
                 require_approved_profile_mapping=True,
+                diagnose_capital_refusal=True,
             )
             after_res = repair_result.get("after_resolution")
     finally:

@@ -1,0 +1,253 @@
+{
+  "task_id": "CI-CONSULTATION-LEASE-RENEWAL-COUNT-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": [
+    "services/consultation/test_workflow_executor.py",
+    "docs/deployment/evidence/CI-CONSULTATION-LEASE-RENEWAL-COUNT-20261130/evidence.json"
+  ],
+  "delivery": {
+    "source_validation": "passed",
+    "independent_review": "pending",
+    "merge": "pending",
+    "hosted_acceptance": "deferred to operator acceptance task"
+  },
+  "incident": {
+    "source": "Supervisor task brief and canonical task acceptance; historical CI observation supplied by dispatch",
+    "pull_request": "https://github.com/ajoe734/pantheon/pull/8063",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46212759957",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/46212759957/job/141190677023",
+    "failure": "35-second obtain phase recorded 33 renewals against a fixed minimum of 34 after completion and no-rival-claim assertions had passed.",
+    "previous_ensure_bound": "at least 3 renewals in a 3.2-second call",
+    "unchanged_isolated_result_seconds_reported_by_dispatch": 39.56,
+    "root_cause_class": "Required check that fails under CI load",
+    "original_task": "MEETING-WORKFLOW-TIMEOUT-AND-MEMORY-20261122"
+  },
+  "assertion_changes": [
+    {
+      "before": "ensure renewals >= 3; obtain renewals >= 34",
+      "after": "at least one renewal observed in each of ensure and obtain",
+      "reason": "Renewal count measures scheduler throughput rather than whether the three-second lease remains continuously valid."
+    },
+    {
+      "before": "No direct check of the renewal timestamp against the prior persisted expiry",
+      "after": "Record time.time() immediately before each real state.renew call; start previous_expiry from the actual claim.lease_expires_at; require called_at < previous_expiry for every renewal, then carry forward the returned lease_expires_at.",
+      "reason": "The actual WorkflowStateStore writes REAL Unix epoch expiries and returns WorkflowClaim. The timestamp uses the same wall-clock domain; equality fails because the state store treats lease_expires_at <= now as expired. The initial and between-phase renewals are checked as well."
+    },
+    {
+      "before": "all epochs equal claim.lease_epoch, unpacking three fields",
+      "after": "Identical epoch predicate, unpacking the added fourth timestamp field",
+      "reason": "Only tuple shape changed; original fencing requirement is retained."
+    }
+  ],
+  "preserved": [
+    "Real WorkflowStateStore and WorkflowClaim row shapes, real claim_next and renew SQL; no synthetic or toy rows.",
+    "Rival claim_next assertion on every existing provider-loop iteration.",
+    "3.2-second ensure and 35.0-second obtain calls; existing durations[obtain] >= 35.0 assertion.",
+    "Original provider argument assertions, obtain result, lease epoch, completed outcome and row, memo identity, and single published sync.",
+    "All other tests and all product files including workflow_executor.py and workflow_state.py unchanged.",
+    "No tests deleted or skipped. No new elapsed-time upper or lower gate; the new time comparison checks the lease contract."
+  ],
+  "validation": {
+    "python_provision_command": "python3 scripts/dev/provision_python_distribution.py",
+    "test_file_sha256": "6c36558711d8bd2c5b3e43a821a1064ce8e30adf3b6e7f466fd165daa8e573ef",
+    "tested_anchor": "0f3845839bc90a4d72d87aa978371cda382af048",
+    "cpu_loaded_repetitions": {
+      "started_at": "2026-11-30T12:09:54.053430+00:00",
+      "shared_cpu_affinity": [
+        0,
+        1
+      ],
+      "runs": [
+        {
+          "iteration": 1,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 41.550756027922034,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 40.54s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 2,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 44.00120468600653,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 42.34s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 3,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 45.47788027592469,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 43.16s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 4,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 43.39077319903299,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 41.66s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 5,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 42.52695525391027,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 41.41s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 6,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 42.82710357790347,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 40.38s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 7,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 48.52591864194255,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 45.29s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 8,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 49.01907748694066,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 45.95s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 9,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 47.829738411004655,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 44.71s\n",
+          "stderr": ""
+        },
+        {
+          "iteration": 10,
+          "command": [
+            "/tmp/pantheon-worker-worktrees/pantheon/ci-consultation-lease-renewal-count-20261130/.venv-pantheon/bin/python3",
+            "-m",
+            "pytest",
+            "-q",
+            "services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 46.922063511097804,
+          "stdout": ".                                                                        [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 44.83s\n",
+          "stderr": ""
+        }
+      ],
+      "load_workers": [
+        {
+          "pid": 492,
+          "sha256_iterations": 5813000,
+          "cpu_seconds": 301.39489344599997
+        },
+        {
+          "pid": 491,
+          "sha256_iterations": 5796600,
+          "cpu_seconds": 300.068769492
+        }
+      ],
+      "ready_pids": [
+        491,
+        492
+      ],
+      "load_worker_exit_codes": [
+        0,
+        0
+      ],
+      "finished_at": "2026-11-30T12:17:26.381906+00:00",
+      "exit_code": 0
+    },
+    "load_harness_command": ".venv-pantheon/bin/python3 /tmp/ci-consultation-lease-load-20261130.py",
+    "load_harness_source": "import datetime\nimport hashlib\nimport json\nimport multiprocessing\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport time\n\n\ndef burn(stop, ready, results):\n    started = time.process_time()\n    count = 0\n    data = b'consultation-lease-cpu-load' * 4096\n    ready.put(os.getpid())\n    while not stop.is_set():\n        for _ in range(100):\n            data = hashlib.sha256(data * 2048).digest()\n        count += 100\n    results.put({'pid': os.getpid(), 'sha256_iterations': count,\n                 'cpu_seconds': time.process_time() - started})\n\n\nif __name__ == '__main__':\n    cpus = sorted(os.sched_getaffinity(0))[:2]\n    os.sched_setaffinity(0, cpus)\n    stop = multiprocessing.Event()\n    ready = multiprocessing.Queue()\n    results = multiprocessing.Queue()\n    workers = [multiprocessing.Process(target=burn, args=(stop, ready, results)) for _ in range(2)]\n    report = {'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),\n              'shared_cpu_affinity': cpus, 'runs': [], 'load_workers': []}\n    exit_code = 0\n    try:\n        for worker in workers:\n            worker.start()\n        report['ready_pids'] = [ready.get(timeout=10) for _ in workers]\n        for iteration in range(1, 11):\n            command = [sys.executable, '-m', 'pytest', '-q',\n                       'services/consultation/test_workflow_executor.py::test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease']\n            started = time.monotonic()\n            try:\n                result = subprocess.run(command, capture_output=True, text=True, timeout=90)\n                row = {'iteration': iteration, 'command': command, 'exit_code': result.returncode,\n                       'elapsed_seconds': time.monotonic() - started,\n                       'stdout': result.stdout, 'stderr': result.stderr}\n            except subprocess.TimeoutExpired as exc:\n                row = {'iteration': iteration, 'exit_code': 124,\n                       'elapsed_seconds': time.monotonic() - started, 'error': str(exc)}\n            report['runs'].append(row)\n            print(json.dumps(row), flush=True)\n            if row['exit_code'] != 0:\n                exit_code = row['exit_code']\n                break\n    finally:\n        stop.set()\n        for worker in workers:\n            worker.join(timeout=10)\n            if worker.is_alive():\n                worker.terminate()\n                worker.join(timeout=10)\n                exit_code = exit_code or 1\n            if worker.exitcode != 0:\n                exit_code = exit_code or 1\n        report['load_workers'] = [results.get(timeout=10) for _ in workers if _.exitcode == 0]\n        report['load_worker_exit_codes'] = [worker.exitcode for worker in workers]\n        report['finished_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()\n        report['exit_code'] = exit_code\n        Path('/tmp/ci-consultation-lease-load-results-20261130.json').write_text(json.dumps(report, indent=2) + '\\n')\n        print(json.dumps({'exit_code': exit_code, 'runs_collected': len(report['runs']),\n                          'load_workers': report['load_workers'],\n                          'load_worker_exit_codes': report['load_worker_exit_codes']}), flush=True)\n    sys.exit(exit_code)\n",
+    "hang_guards": "90-second subprocess timeout per repetition; each load process is stopped and joined in finally. Timing is reported as measurement only.",
+    "full_file": {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/consultation/test_workflow_executor.py",
+      "exit_code": 0,
+      "terminal_output": "..................................................                       [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n50 passed, 1 warning in 60.53s (0:01:00)\n"
+    },
+    "scope_check": "AST comparison against origin/dev confirmed that all code outside the named test is unchanged. Eight original assertions retained verbatim; the two renewal count bounds and epoch tuple unpacking are the only replaced assertions; one expiry-chain assertion added.",
+    "diff_check": "git diff --check passed"
+  },
+  "runtime_budget": {
+    "new_runtime_file_writer_job_or_workflow_input": false,
+    "hosted_cadence": "none; test-only repair",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "hosted_growth_bytes_per_day": 0,
+    "hosted_cap_bytes": 0,
+    "hosted_cleanup": "No new runtime storage to clean or register.",
+    "local_validation": "Two bounded CPU load processes and ten sequential tests. Existing pytest tmp_path SQLite fixtures are unchanged. Temporary local harness, result JSON and log are copied into this evidence and removed before handoff; no recurring process or persistent runtime writer added.",
+    "repository_evidence": "One static task-scoped evidence manifest required by the artifact contract; no runtime growth."
+  },
+  "hosted_verification": {
+    "performed": false,
+    "reason": "Task forbids VM/SSH and operator-key access; hosted verification belongs to later operator acceptance."
+  },
+  "residual_findings": []
+}

@@ -240,6 +240,9 @@ def main(argv: list[str] | None = None) -> int:
             fh.write(text)
     else:
         sys.stdout.write(text)
+    for row in rows:
+        if row["kind"] == "connector" and row["status"] == "not_yet_published":
+            print(f"::notice::Taiwan refresh {row['name']}: not_yet_published (within provider publication tolerance)")
     if failures:
         print("::error::Taiwan refresh failed: " + "; ".join(failures))
         return 1

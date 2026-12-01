@@ -38,6 +38,7 @@ from ..models import (
     ServantProfile,
 )
 from services.control_plane.bff.openclaw_ops_client import OpenClawOpsClient, OpenClawOpsClientError
+from services.control_plane.bff.persona_provisioning_coordinator import PaperBookCapitalStatusRefusal
 from services.control_plane.bff.personas.trader_paper_book import (
     PersonaProvisioningCoordinationError,
     ensure_trader_paper_book,
@@ -1449,21 +1450,27 @@ def create_servant_router(
                 persona_write_owner=write_owner,
             )
         except PersonaProvisioningCoordinationError as exc:
+            extra: Dict[str, Any] = {"error": str(exc)[:300]}
             owner_status = getattr(exc, "owner_status", None)
             owner_down = isinstance(owner_status, int) and owner_status >= 500
-            owner_extra: Dict[str, Any] = {"error": str(exc)[:300]}
             if getattr(exc, "reason_code", None):
-                owner_extra["reason_code"] = exc.reason_code
+                extra["reason_code"] = exc.reason_code
             if owner_status is not None:
-                owner_extra["owner_status"] = owner_status
-                owner_extra["owner_message"] = str(getattr(exc, "owner_message", "") or "")[:300]
+                extra.update(owner_status=owner_status, owner_message=str(exc.owner_message or "")[:300])
+            if isinstance(exc, PaperBookCapitalStatusRefusal):
+                owner_down = exc.owner_status >= 500
+                extra.update(
+                    reason_code=exc.reason_code, owner=exc.owner,
+                    owner_status=exc.owner_status, owner_rule=exc.owner_rule,
+                    owner_message=exc.owner_message,
+                )
             raise bff_error(
                 503 if owner_down else 409,
                 ErrorCode.UPSTREAM_ERROR if owner_down else ErrorCode.PRECONDITION_FAILED,
                 "Trader servant paper book provisioning failed",
                 str(exc)[:300],
                 precondition_failed="paper_book_provisioning",
-                details_extra=owner_extra,
+                details_extra=extra,
             ) from exc
 
         envelope = AgoraEnvelope(

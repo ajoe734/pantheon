@@ -14914,7 +14914,10 @@ class ReviewIndependenceExceptionEvidenceTests(unittest.TestCase):
     CONFIG = {"agents": {"claude": {}, "claude2": {}, "codex": {}, "antigravity": {}}}
 
     def test_family_map_matches_ai_status_and_covers_config_agents(self) -> None:
-        self.assertEqual(supervisor.AGENT_FAMILIES, ai_status.AGENT_FAMILIES)
+        self.assertIs(supervisor.AGENT_FAMILIES, ai_status.AGENT_FAMILIES)
+        self.assertIs(supervisor.agent_family, ai_status.agent_family)
+        self.assertIs(supervisor.build_review_independence_exception,
+                      ai_status.build_review_independence_exception)
         config = json.loads((Path(__file__).resolve().parent / "config.json").read_text())
         for name in config.get("agents", {}):
             self.assertIsNotNone(supervisor.agent_family(name), name)
@@ -22557,6 +22560,177 @@ class ShippedReviewerFallbackPolicyTests(unittest.TestCase):
                         f"lane {lane} may fall back to {name} on the same "
                         f"account {lane_account}",
                     )
+
+
+class ClaudeQuotaResetEnvelopeTests(unittest.TestCase):
+    """Sanitized replays of the two Claude endings from #8122; no provider contact."""
+
+    RESET = 1796061600  # 2026-11-30T18:00:00Z
+
+    def rejected_event(self, top="rejected"):
+        return json.dumps(
+            {
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": top,
+                    "rateLimitType": "five_hour",
+                    "resetsAt": self.RESET,
+                    "unifiedWindows": {
+                        "five_hour": {"status": "rejected"},
+                        "seven_day": {"status": "allowed"},
+                    },
+                    "overage": {"status": "rejected"},
+                },
+            }
+        )
+
+    GENERIC = json.dumps(
+        {"type": "result", "subtype": "success", "is_error": True, "stop_reason": "stop_sequence"}
+    )
+
+    def worker(self, tmpdir, lines):
+        log_path = Path(tmpdir) / "claude2.log"
+        log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return {
+            "log_path": str(log_path),
+            "command": ["claude", "--output-format", "stream-json"],
+            "provider": "claude2",
+            "agent_id": "claude2",
+            "runner_status": "completed",
+            "exit_code": 0,
+        }
+
+    def config(self):
+        return json.loads(Path(__file__).with_name("config.json").read_text())
+
+    def test_rejected_event_before_generic_result_keeps_reset_and_is_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = self.worker(tmpdir, [self.rejected_event(), self.GENERIC])
+            reason = supervisor.detect_worker_failure(worker)
+            self.assertEqual(reason, self.rejected_event())
+            failure = supervisor.classify_worker_failure(self.config(), worker, reason)
+            self.assertEqual(failure["kind"], "quota_terminal")
+            self.assertEqual(
+                supervisor.failure_reset_retry_at("quota_terminal", reason),
+                "2026-11-30T18:00:00Z",
+            )
+
+    def test_observed_result_shape_keeps_preceding_reset(self) -> None:
+        observed = json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": True,
+                "stop_reason": "stop_sequence",
+                "api_error": "usage_limit_reached",
+                "api_error_status": 429,
+                "api_error_type": "rate_limit_error",
+                "result": "You've hit your limit",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = self.worker(tmpdir, [self.rejected_event(), observed])
+            reason = supervisor.detect_worker_failure(worker)
+            self.assertEqual(reason, self.rejected_event())
+            self.assertEqual(
+                supervisor.classify_worker_failure(self.config(), worker, reason)["kind"],
+                "quota_terminal",
+            )
+            auth = json.dumps(
+                {"type": "result", "is_error": True, "api_error_status": 401, "result": "Invalid API key"}
+            )
+            self.assertEqual(
+                supervisor.detect_worker_failure(self.worker(tmpdir, [self.rejected_event(), auth])), auth
+            )
+
+    def test_explicit_result_detail_is_not_replaced_by_rejected_event(self) -> None:
+        auth = json.dumps({"type": "result", "is_error": True, "error": "authentication invalid api key"})
+        quota = json.dumps(
+            {"type": "result", "is_error": True, "error": "quota exceeded; reset 2026-11-30 20:00:00 UTC"}
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for result in (auth, quota):
+                worker = self.worker(tmpdir, [self.rejected_event(), result])
+                self.assertEqual(supervisor.detect_worker_failure(worker), result)
+
+    def test_timestamped_annotation_cannot_supply_reset_evidence(self) -> None:
+        annotated = json.loads(self.rejected_event())
+        annotated["ts"] = "2026-11-30T17:00:00Z"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = self.worker(tmpdir, [json.dumps(annotated), self.GENERIC])
+            self.assertEqual(supervisor.detect_worker_failure(worker), self.GENERIC)
+
+    def test_ordinary_and_reaped_endings_defer_account_until_reset(self) -> None:
+        config = self.config()
+        now = datetime(2026, 11, 30, 17, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.object(
+            supervisor.rewrite_provider_health, "_utc_now", return_value=now
+        ), mock.patch.object(supervisor, "write_failure_evidence", return_value=None):
+            worker = self.worker(tmpdir, [self.rejected_event(), self.GENERIC])
+            account = supervisor.agent_account_id(config, "claude2")
+
+            reaped_state: dict = {}
+            self.assertIsNotNone(
+                supervisor.record_delivery_health_for_reaped_worker(config, reaped_state, worker)
+            )
+            ordinary_state: dict = {}
+            reason = supervisor.detect_worker_failure(worker)
+            kind = supervisor.classify_worker_failure(config, worker, reason)["kind"]
+            summary = supervisor.summarize_failure_reason(reason, "claude2")["summary"]
+            supervisor.record_delivery_health_failure(
+                config,
+                ordinary_state,
+                agent_id="claude2",
+                failure_kind=kind,
+                detail=summary,
+                retry_at=supervisor.failure_reset_retry_at(kind, reason),
+            )
+            for state in (reaped_state, ordinary_state):
+                entry = supervisor.rewrite_provider_health.account_health_entry(
+                    state["delivery_health"], account, now=now
+                )
+                self.assertEqual(entry["quota_reset_at"], "2026-11-30T18:00:00Z")
+                self.assertNotEqual(entry["state"], "healthy")
+
+    def test_allowed_top_level_with_rejected_nested_status_stays_nonterminal(self) -> None:
+        for top in ("allowed", "allowed_warning"):
+            line = self.rejected_event(top)
+            payload = json.loads(line)
+            self.assertTrue(supervisor.is_allowed_rate_limit_event(payload))
+            self.assertTrue(supervisor.is_allowed_rate_limit_line(line))
+            failure = supervisor.classify_worker_failure(self.config(), {}, line)
+            self.assertEqual(failure["kind"], "transient")
+            with tempfile.TemporaryDirectory() as tmpdir:
+                self.assertIsNone(
+                    supervisor.detect_worker_failure(self.worker(tmpdir, [line]))
+                )
+
+    def test_generic_429_and_prior_success_keep_existing_meaning(self) -> None:
+        config = self.config()
+        self.assertEqual(
+            supervisor.classify_worker_failure(config, {}, "Error: status: 429")["kind"],
+            "capacity_retryable",
+        )
+        success = json.dumps({"type": "result", "subtype": "success", "is_error": False})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = self.worker(tmpdir, [self.rejected_event(), success, self.GENERIC])
+            self.assertEqual(supervisor.detect_worker_failure(worker), self.GENERIC)
+            self.assertIsNone(
+                supervisor.failure_reset_retry_at(
+                    "capacity_retryable", self.rejected_event()
+                )
+            )
+
+    def test_untrusted_user_annotation_is_not_a_rejected_event(self) -> None:
+        annotation = json.dumps(
+            {"type": "user", "message": {"role": "user", "content": self.rejected_event()}}
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = self.worker(tmpdir, [annotation, self.GENERIC])
+            self.assertEqual(supervisor.detect_worker_failure(worker), self.GENERIC)
+            unstructured = self.worker(tmpdir, [self.rejected_event(), self.GENERIC])
+            unstructured["command"] = ["codex", "exec"]
+            self.assertIsNone(supervisor.detect_worker_failure(unstructured))
 
 
 if __name__ == "__main__":

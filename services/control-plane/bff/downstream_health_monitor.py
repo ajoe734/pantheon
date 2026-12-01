@@ -455,6 +455,15 @@ def _probe_file_health(
                     "live_order_submission_enabled": False,
                 },
             )
+            # Docker validates completed-loop liveness above. BFF observes
+            # functionality immediately; the release probe owns its own grace.
+            # Older producer snapshots have no separate functional status.
+            if (rc == 0 and "functional_status" in payload
+                    and payload["functional_status"] != "ok"):
+                reasons = payload.get("functional_reasons")
+                reason = (json.dumps(reasons, sort_keys=True) if reasons
+                          else f"functional_status={payload['functional_status']}")
+                return False, 500, f"paper-signal-producer functional_degraded: {reason}"
         elif resolved_target in {"shadow-eval-scheduler", "policy-learning-shadow-eval-scheduler"}:
             interval = max(1, int(_env_float("SHADOW_EVAL_SCHEDULER_INTERVAL_SECONDS", 3600.0)))
             max_age = max(60.0, float(interval * 3))
@@ -2410,6 +2419,10 @@ class DownstreamHealthMonitor:
         self._store = _DurableHealthStore(configured_state_path)
 
         self._state: Dict[str, DownstreamProbeResult] = self._store.list_probes()
+        # One immutable configuration view per probe pass, propagated to its
+        # worker threads. Independent reads and later passes still resolve
+        # current configuration; no cross-tick cache or stale readiness.
+        self._probe_registry = contextvars.ContextVar("health_probe_registry", default=None)
         self._open_incident_ids: Dict[str, str] = {
             name: str(value["incident_id"])
             for name, value in self._store.list_incidents().items()
@@ -2544,6 +2557,9 @@ class DownstreamHealthMonitor:
         return targets
 
     def _resolve_target_registry(self) -> Dict[str, DownstreamTarget]:
+        current = self._probe_registry.get()
+        if current is not None:
+            return current
         targets: Dict[str, DownstreamTarget] = {}
         urls_seen: set[str] = set()
         for target in self._configured_target_json():
@@ -2784,6 +2800,13 @@ class DownstreamHealthMonitor:
 
     async def _probe_all(self) -> None:
         targets = self._resolve_target_registry()
+        token = self._probe_registry.set(targets)
+        try:
+            await self._probe_targets(targets)
+        finally:
+            self._probe_registry.reset(token)
+
+    async def _probe_targets(self, targets: Dict[str, DownstreamTarget]) -> None:
         if not targets:
             await asyncio.to_thread(self._deliver_due_sync)
             return
@@ -2906,7 +2929,13 @@ class DownstreamHealthMonitor:
                     else:
                         self._record_loop_12_truth_published()
                 else:
-                    task = loop.create_task(heartbeat_coro, name="bff-loop-12-controller-truth")
+                    # The writer uses the explicit state above. Do not let
+                    # a slow heartbeat retain the probe pass's registry.
+                    registry_token = self._probe_registry.set(None)
+                    try:
+                        task = loop.create_task(heartbeat_coro, name="bff-loop-12-controller-truth")
+                    finally:
+                        self._probe_registry.reset(registry_token)
                     task.add_done_callback(
                         lambda done: self._record_loop_12_truth_outcome(done, dsn)
                     )
@@ -3685,6 +3714,9 @@ class DownstreamHealthMonitor:
         ]
 
     async def flush_outcomes(self) -> List[Dict[str, Any]]:
+        with self._pending_lock:
+            if not self._pending_windows and not self._pending_probes:
+                return []
         crossed = await asyncio.to_thread(self.flush_outcomes_sync)
         for window in crossed:
             key = (str(window["target_name"]), str(window["window_started_at"]))

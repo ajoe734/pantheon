@@ -137,6 +137,40 @@ def test_projection_store_bootstrap_and_schema_idempotency(postgres_dsn: str) ->
         cur.execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
 
 
+def test_resolve_identities_scoped_chunked_lookup_matches_per_key(postgres_dsn):
+    import psycopg
+
+    schema = f"test_identity_batch_{uuid4().hex[:8]}"
+    store = ProjectionStore(postgres_dsn, schema=schema, bootstrap=True, reuse_connections=True)
+    now = datetime.now(timezone.utc)
+    found = {
+        ("tenant-a", "paper", "signal_id", "same-value"): "journey-a",
+        ("tenant-b", "paper", "signal_id", "same-value"): "journey-b",
+        ("tenant-a", "dev", "signal_id", "same-value"): "journey-dev",
+        ("tenant-a", "paper", "decision_id", "same-value"): "journey-decision",
+    }
+    try:
+        store.execute_batch_transaction("identity-test", "*", "*", BatchProjectionMutation(
+            receipts=[EventReceiptRow(
+                f"identity-event-{i}", i, f"identity-fingerprint-{i}", key[0], key[1],
+                journey, f"loop-{i}", "signal_generation", now, "applied", 0,
+            ) for i, (key, journey) in enumerate(found.items(), start=1)],
+            identity_links=[IdentityLinkRow(*key, journey, 1, 1, now, now)
+                            for key, journey in found.items()]
+        ))
+        missing = [("tenant-a", "paper", "signal_id", f"missing-{i}") for i in range(1001)]
+        keys = list(found) + missing
+        resolved = store.resolve_identities(keys + keys)
+        assert resolved == {**found, **dict.fromkeys(missing)}
+        for key in list(found) + missing[:1]:
+            assert resolved[key] == store.resolve_identity(*key)
+        assert store.resolve_identities(()) == {}
+    finally:
+        store.close()
+        with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
 def test_projection_store_atomic_batch_transaction(postgres_dsn: str) -> None:
     schema_name = f"test_proj_{uuid4().hex[:8]}"
     store = ProjectionStore(postgres_dsn, schema=schema_name, bootstrap=True)
@@ -2610,3 +2644,34 @@ def test_prune_non_lifecycle_receipts_enforces_statement_timeout(
         with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
             cur.execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
 
+
+
+def test_event_order_migration_installs_valid_indexes_idempotently(postgres_dsn: str) -> None:
+    """The real migrate path builds the additive indexes outside a transaction."""
+    import psycopg
+
+    schema = f"test_event_indexes_{uuid4().hex[:8]}"
+    store = ProjectionStore(postgres_dsn, schema=schema)
+    try:
+        store.bootstrap_schema()
+        store.bootstrap_schema()
+        with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT c.relname, i.indisvalid, pg_get_indexdef(i.indexrelid) "
+                "FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
+                "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=%s",
+                (schema,),
+            )
+            indexes = {name: (valid, definition) for name, valid, definition in cur.fetchall()}
+            for name, columns in (
+                ("idx_journeys_tenant_env_last_occurred_journey", "(tenant_id, environment, last_occurred_at DESC, journey_id DESC)"),
+                ("idx_journeys_tenant_env_status_last_occurred_journey", "(tenant_id, environment, status, last_occurred_at DESC, journey_id DESC)"),
+            ):
+                valid, definition = indexes[name]
+                assert valid
+                assert columns in definition
+            assert {"idx_journeys_tenant_env_updated_journey", "idx_journeys_tenant_env_status_updated_journey", "idx_journeys_tenant_env_created_journey"} <= indexes.keys()
+    finally:
+        store.close()
+        with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

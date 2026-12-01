@@ -249,6 +249,7 @@ def test_main_exit_code_follows_the_verdict_for_pending(monkeypatch, module, ver
         @classmethod
         def now(cls, tz=None):
             return at("2026-11-22T18:00:00")
-    monkeypatch.setattr(day, "datetime", Clock)
+    # Pin the clock on the module whose main() is exercised, at the fixture instant.
+    monkeypatch.setattr(target, "datetime", Clock)
     monkeypatch.setattr(target.binding, "main", fake_main)
     assert target.main() == verdict_code

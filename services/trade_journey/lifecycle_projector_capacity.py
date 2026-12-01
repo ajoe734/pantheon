@@ -1030,12 +1030,12 @@ def explain_bff_read_paths(dsn: str, schema: str) -> dict[str, dict[str, Any]]:
     import psycopg  # type: ignore[import]
 
     journey_id, _loop_run_id = _benchmark_ids(dsn, schema)
+    from services.control_plane.bff.trade_journey_projection_store import TradeJourneyProjectionStore
+
+    reader = TradeJourneyProjectionStore(dsn, schema=schema, token_secret="capacity-read-plan-secret")
+    clauses, params = reader._journey_where(tenant_id="tenant-capacity", environment="paper", filters={})
     queries = {
-        "list": (
-            f"SELECT journey_id FROM {schema}.journeys WHERE tenant_id=%s AND environment=%s "
-            "ORDER BY updated_at DESC, journey_id DESC LIMIT 201",
-            ("tenant-capacity", "paper"),
-        ),
+        "list": reader._journey_page_query(clauses, params, sort="updated_at_desc", page_size=200),
         "detail": (
             f"SELECT journey_id FROM {schema}.journeys "
             "WHERE tenant_id=%s AND environment=%s AND journey_id=%s",
@@ -1979,8 +1979,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(f"capacity schema already exists and is not fresh: {schema}")
 
     teardown = False
+    store = None
     try:
-        store = ProjectionStore(args.projection_dsn, schema=schema, bootstrap=True)
+        store = ProjectionStore(
+            args.projection_dsn, schema=schema, bootstrap=True, reuse_connections=True
+        )
         projector = RelationalLifecycleProjector(store, deployment_sha=identity["commit"])
         report = run_capacity_benchmark(
             projector,
@@ -2008,6 +2011,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         explain_plans = explain_bff_read_paths(args.projection_dsn, schema)
     finally:
+        if store is not None:
+            store.close()
         teardown = _teardown_capacity_schema(args.projection_dsn, schema)
 
     corpus_config = {

@@ -323,9 +323,8 @@ def build_dataset_resolver(env: Mapping[str, str],
     A whole-market card binding (HYPOTHESIS-CARD-GOVERNED-BINDING-20261125: a ``governed_reference`` to a pinned
     ``gmd-`` snapshot, which the distillation controller writes for every compiled card rule) also gets the
     screen's ``candidate_pool_market`` built from the same stored bars by the template search's own
-    ``market_from_dataset`` (no copy). It carries no survivorship attestation (``includes_delisted`` and
-    ``includes_suspended`` stay false), so the gate refuses a screened rule as ``survivorship_limited`` until
-    the source owner attests coverage: a correct refusal, never bypassed.
+    ``market_from_dataset`` (no copy), including the source owner's attestation
+    of precisely the screened sessions. Missing evidence still fails closed.
     """
     from services.research import governed_market_dataset as governed
 
@@ -345,7 +344,7 @@ def build_dataset_resolver(env: Mapping[str, str],
         if _whole_market_binding(binding):
             from services.research.template_demand_search import market_from_dataset
 
-            resolved["candidate_pool_market"] = market_from_dataset(resolved)
+            resolved["candidate_pool_market"] = market_from_dataset(resolved, root=governed.store_root(env))
         return resolved
 
     return resolve

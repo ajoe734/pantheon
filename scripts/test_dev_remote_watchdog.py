@@ -213,15 +213,18 @@ class TestDevRemoteWatchdog(unittest.TestCase):
     def test_runtime_pause_still_triggers_at_pause_after_launch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "child.pid"
-            script = f"echo $$ > {pid_file}\nsleep 0.45\n"
-            process = self._spawn(startup_timeout=1.5, pause=0.12, silence_kill=2.0, poll=0.01)
+            # Keep the child alive beyond pause, with 15 heartbeat intervals of
+            # scheduling margin once it resumes on a loaded CI runner.
+            script = f"echo $$ > {pid_file}\nsleep 0.9\n"
+            heartbeat_interval = 0.02
+            process = self._spawn(startup_timeout=1.5, pause=0.30, silence_kill=2.0, poll=0.01)
             assert process.stdin is not None
 
             process.stdin.write(_envelope_bytes(script, seconds=5) + sender._frame(NONCE, 1))
             process.stdin.flush()
             child_pid = _wait_for_pid(pid_file)
 
-            # Child must pause around pause (0.12s), well before startup_timeout (1.5s).
+            # Child must pause around pause (0.30s), well before startup_timeout (1.5s).
             started = time.monotonic()
             _wait_until(lambda: _process_state(child_pid) == "T", timeout=0.8)
             elapsed = time.monotonic() - started
@@ -230,15 +233,18 @@ class TestDevRemoteWatchdog(unittest.TestCase):
             process.stdin.write(sender._frame(NONCE, 2))
             process.stdin.flush()
             _wait_until(lambda: _process_state(child_pid) != "T", timeout=1.0)
-            for seq in range(3, 25):
-                if process.poll() is not None:
-                    break
-                time.sleep(0.04)
+            # A fixed frame budget can expire before the child does. Maintain
+            # the channel through watchdog exit; the deadline is only a hang guard.
+            deadline = time.monotonic() + 10.0
+            seq = 2
+            while process.poll() is None and time.monotonic() < deadline:
+                seq += 1
                 try:
                     process.stdin.write(sender._frame(NONCE, seq))
                     process.stdin.flush()
                 except BrokenPipeError:
                     break
+                time.sleep(heartbeat_interval)
             self.assertEqual(process.wait(timeout=4), 0)
 
 
