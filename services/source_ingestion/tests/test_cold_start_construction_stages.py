@@ -624,6 +624,19 @@ def test_aliased_tenant_dedupe_returns_the_replays_payload(pg_table, script):
     assert hits, replay
 
 
+# Review REJECT P2 at 571ee9bdd: the newest alias row of (tenant, id) was rejected by the replay (its key already
+# belonged to another id), so it never replaced the map's object; the dedupe hit returns the admitted payload.
+def test_alias_row_rejected_by_the_replay_does_not_replace_the_returned_payload(pg_table):
+    dsn, table = pg_table
+    literal = "{'a': 2, 'zz': 1}"
+    steps = [(1, literal, "key-a", 100), (2, literal, "key-b", 200), (1, {"zz": 1, "a": 2}, "key-b", 300),
+             _RESTART, (3, literal, "key-a", 400)]
+    replay = _run_script(dsn, f"{table}_replay", True, "source", steps)
+    lazy = _run_script(dsn, f"{table}_lazy", False, "source", steps)
+    assert replay[-2] == ("src-000001", literal, "key-a", 100), replay
+    assert lazy == replay
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Distillation queue: the constructing thread's SQLite work does not grow with the queue file.
 # ----------------------------------------------------------------------------------------------------------------

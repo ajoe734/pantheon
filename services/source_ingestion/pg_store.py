@@ -263,6 +263,9 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         # see as newest: non-round-trip writes (keyed by their in-process tenant) and writes whose physical row is older
         # than another row aliasing the same loaded-back pair.  Only those are held here (expected none).
         self._lazy_inprocess_latest: Dict[tuple[str, str, str], Any] = {}
+        # (record type, stored record_id) of round-trip rows this process wrote: its write dedupe admitted them, so
+        # the replay's map held them; older rows are admitted only if replay order would have (expected few).
+        self._lazy_written_rows: set[tuple[str, str]] = set()
         super().__init__()
         if bootstrap:
             self._bootstrap()
@@ -575,6 +578,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self._lazy_masked_rows.clear()
         self._lazy_inprocess_owner.clear()
         self._lazy_inprocess_latest.clear()
+        self._lazy_written_rows.clear()
         facts: Dict[str, Any] = {"mode": "replay" if self.startup_replay else "lazy"}
         facts.update(self._stored_size_facts())
         if not self.startup_replay:
@@ -667,12 +671,23 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
     def _lazy_owner(self, record_type: str, key: str, tenant: str) -> Any | None:
         """The record the replay's dedupe map named as owner of ``key`` for ``tenant`` (normalized, "" untenanted):
         this process's owner entries first (keyed as the replay keyed them), then the oldest indexed stored owner."""
-        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
         owner_id = self._lazy_inprocess_owner.get((record_type, tenant, key))
         if owner_id is not None:
             owner = self._lazy_returned(record_type, tenant, owner_id) or self._read_one(record_type, owner_id, tenant or None)
             if owner is not None:
                 return owner
+        owner = self._stored_owner(record_type, key, tenant)
+        if owner is None:
+            return None
+        # It answered with the object its map held for (tenant, owner id), which a later row aliasing that pair (a
+        # non-round-trip tenant loading back to this one) replaced.
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        return self._lazy_returned(record_type, tenant, getattr(owner, id_attr)) or owner
+
+    def _stored_owner(self, record_type: str, key: str, tenant: str, upto_append_id: int | None = None) -> Any | None:
+        """The oldest unmasked stored row whose loaded-back (tenant, key) is (``tenant``, ``key``), optionally only
+        among rows appended at or before ``upto_append_id``: the owner the replay's dedupe map named at that point."""
+        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
         # Stored rows this process wrote with a non-round-trip key/tenant are matched by their in-process form above,
         # not by their stored form (the replay never indexed their stored form in this process).
         # Masks name physical stored rows (the record_id column), never a loaded-back (tenant, id): a non-round-trip
@@ -687,41 +702,37 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             )
 
         unmasked = "AND NOT (record_id = ANY(%s)) " if masked else ""
+        bound = "AND append_id <= %s " if upto_append_id is not None else ""
+        extra: tuple[Any, ...] = (*((masked,) if masked else ()), *((upto_append_id,) if upto_append_id is not None else ()))
         scalar_sql = (
             f"SELECT append_id, payload FROM {self.table} "
             f"WHERE record_type = %s AND {_NORMALIZED_DEDUPE_KEY_EXPR} = %s AND {_NORMALIZED_TENANT_SCOPE_EXPR} = %s "
-            f"{unmasked}ORDER BY append_id ASC LIMIT 1"
+            f"{unmasked}{bound}ORDER BY append_id ASC LIMIT 1"
         )
-        params: tuple[Any, ...] = (record_type, key, tenant, *((masked,) if masked else ()))
+        params: tuple[Any, ...] = (record_type, key, tenant, *extra)
         if _may_be_nontext_str(key) or _may_be_nontext_str(tenant):
             # A stored float or object/array key or tenant may print as this key/tenant.  Merge both candidate sets
             # by append_id so the earliest eligible owner wins whichever set it came from (the two sets are
             # disjoint: a scalar match has a non-null normalized key and tenant, a non-text row lacks one).
             nontext_sql = (
                 f"SELECT append_id, payload FROM {self.table} "
-                f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE} {unmasked}"
+                f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE} {unmasked}{bound}"
             )
             sql = f"SELECT payload FROM (({scalar_sql}) UNION ALL ({nontext_sql})) AS owners ORDER BY append_id ASC"
-            params = (*params, record_type, *((masked,) if masked else ()))
+            params = (*params, record_type, *extra)
         else:
             sql = f"SELECT payload FROM ({scalar_sql}) AS owners ORDER BY append_id ASC"
         # Oldest owner first: the replay indexed stored rows in append order and a later row with the same key
         # deduped to the earlier one, so the earliest stored owner is the one the replay named.
-        owner = _first(self._fetch_records(sql, params, record_type, tenant_id=tenant or None))
-        if owner is None:
-            return None
-        # It answered with the object its map held for (tenant, owner id), which a later row aliasing that pair (a
-        # non-round-trip tenant loading back to this one) replaced.
-        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
-        return self._lazy_returned(record_type, tenant, getattr(owner, id_attr)) or owner
+        return _first(self._fetch_records(sql, params, record_type, tenant_id=tenant or None))
 
-    def _lazy_alias_rows(self, record_type: str, tenant: str, record_id: str) -> list[tuple[str, Any]]:
-        """(stored record_id, record) of the unmasked physical rows that load back to (``tenant``, ``record_id``),
+    def _lazy_alias_rows(self, record_type: str, tenant: str, record_id: str) -> list[tuple[str, int, Any]]:
+        """(stored record_id, append_id, record) of the unmasked physical rows that load back to (``tenant``, ``record_id``),
         newest append first.  Indexed by object id; one row per stored tenant spelling of this id."""
         masked = sorted(row_id for r_type, row_id in self._lazy_masked_rows if r_type == record_type)
         unmasked = "AND NOT (record_id = ANY(%s)) " if masked else ""
         sql = (
-            f"SELECT record_id, payload FROM {self.table} WHERE record_type = %s AND {_OBJECT_ID_EXPR} = %s "
+            f"SELECT record_id, payload, append_id FROM {self.table} WHERE record_type = %s AND {_OBJECT_ID_EXPR} = %s "
             f"{unmasked}ORDER BY append_id DESC"
         )
         params: tuple[Any, ...] = (record_type, record_id, *((masked,) if masked else ()))
@@ -732,27 +743,40 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
         loader = _EVIDENCE_LOADERS[record_type]
         id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
-        found: list[tuple[str, Any]] = []
+        found: list[tuple[str, int, Any]] = []
         for row in rows:
             stored_id = row[0] if isinstance(row, tuple) else row.get("record_id")
             payload = row[1] if isinstance(row, tuple) else row.get("payload")
+            append_id = row[2] if isinstance(row, tuple) else row.get("append_id")
             if isinstance(payload, str):
                 payload = json.loads(payload)
             if not isinstance(payload, dict):
                 continue
             record = loader(payload)
             if getattr(record, id_attr) == record_id and (record.tenant_id or "") == tenant:
-                found.append((str(stored_id), record))
+                found.append((str(stored_id), int(append_id), record))
         return found
 
     def _lazy_returned(self, record_type: str, tenant: str, owner_id: str) -> Any | None:
         """The object the replay's per-tenant map held for (``tenant``, ``owner_id``): this process's last write the
-        stored readback cannot show as newest, else the newest unmasked physical row loading back to that pair."""
+        stored readback cannot show as newest, else the newest unmasked physical row loading back to that pair that the
+        replay admitted.  The replay rejected (never added) a row whose key an earlier row of another id owned for this
+        tenant, so such an alias row never replaced the map's object."""
         held = self._lazy_inprocess_latest.get((record_type, tenant, owner_id))
         if held is not None:
             return held
-        rows = self._lazy_alias_rows(record_type, tenant, owner_id)
-        return rows[0][1] if rows else None
+        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        for stored_id, append_id, record in self._lazy_alias_rows(record_type, tenant, owner_id):
+            key = _metadata_dedupe_text(record.metadata, field)
+            if not key or (record_type, stored_id) in self._lazy_written_rows:
+                return record
+            # The first row with this (tenant, key) in append order is always admitted (nothing earlier owned it), so
+            # the owner at this row's position is the oldest such row at or before it.
+            owner = self._stored_owner(record_type, key, tenant, upto_append_id=append_id)
+            if owner is None or getattr(owner, id_attr) == owner_id:
+                return record
+        return None
 
     def _lazy_dedupe_hit(self, record_type: str, metadata: Any, tenant_id: str | None, own_id: str) -> Any | None:
         """The record that already owns this write's dedupe key for its tenant, unless that is this record."""
@@ -806,6 +830,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 rows = self._lazy_alias_rows(record_type, tenant, record_id)
                 if rows and rows[0][0] != _scoped_record_id(record.tenant_id, record_id):
                     self._lazy_inprocess_latest[latest_key] = record
+            self._lazy_written_rows.add((record_type, _scoped_record_id(record.tenant_id, record_id)))
             return
         self._lazy_inprocess_latest[latest_key] = record
         key = _metadata_dedupe_text(metadata, field)
