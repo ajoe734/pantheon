@@ -6,14 +6,17 @@ governed runtime promotion.
 
 ## 1. Independence exception record
 
-Family map (AGENTS.md "Review Independence"), code: `AGENT_FAMILIES` in `scripts/ai_status.py` and `.orchestrator/supervisor.py` (a test asserts the two are identical):
+Family map (AGENTS.md "Review Independence"), code: `AGENT_FAMILIES` in
+`.orchestrator/review_independence.py`, imported by both `scripts/ai_status.py`
+and `.orchestrator/supervisor.py` (tests assert shared object identity):
 Claude/Claude2 = claude, Codex/Codex2 (and `codexN_M` lanes) = codex,
 Antigravity/Antigravity2 = antigravity, plus copilot and piastra. A test fails if
 a configured or known agent has no family.
 
 When a reassignment (supervisor `Orchestrator` or Human/Ops `assign`) leaves the
 owner and reviewer in the same family, the audited `task_reassigned` event
-carries `review_independence_exception`:
+carries `review_independence_exception`. Coordinator first assignments also
+carry the record on their `assign` event, including `TASK_ASSIGN_CREATE_ONLY`:
 
 ```json
 {"owner_family":"claude","reviewer_family":"claude",
@@ -27,12 +30,41 @@ carries `review_independence_exception`:
   the task_state lock (taking runtime_admission there violates the lock order).
   If evidence cannot be computed each family records
   `evidence_unavailable:<ErrorClass>` and the supervisor log names the error.
-- Human/Ops: supply `TASK_REVIEW_EXCEPTION_EVIDENCE="codex=<ref>;antigravity=<ref>"`.
+- Coordinator `assign`: without `TASK_REVIEW_EXCEPTION_EVIDENCE`, the command
+  computes those same per-family diagnostics from one lock-free runtime snapshot,
+  using the supervisor's existing health and task eligibility policy. If another
+  family has an able agent, it refuses before task mutation or audit append,
+  names the available agent(s), and explains how to state an exception. This
+  applies to both first assignment and reassignment. A successful automatic
+  record has `source: runtime_snapshot`; a snapshot failure records
+  `evidence_unavailable:<ErrorClass>` for each other family.
+- To state a coordinator exception, supply
+  `TASK_REVIEW_EXCEPTION_EVIDENCE="codex=<reason or evidence ref>;antigravity=<reason or evidence ref>"`
+  on the governed `assign` command. The record has `source: caller` and preserves
+  the exact environment value as `stated_evidence`; provided family reasons
+  override the corresponding snapshot diagnostics. Other families retain the
+  computed reasons. Explicit evidence permits the assignment even if another
+  family is available. A nonempty value without any `family=reason` entry is
+  refused. This does not weaken the existing Human/Ops-only reassignment,
+  expected-owner/reviewer, recovery, or runtime admission checks.
+- Activation: coordinator behavior changes only after the immutable command
+  runtime containing this source is promoted. Source tests and a merge alone
+  do not prove activation or acceptance. Acceptance requires a real coordinator
+  same-family assignment on that promoted runtime that either records concrete
+  reasons or refuses with an available other-family agent named.
 - A cross-family pair records nothing. The record lives in the activity audit,
   so it stays readable after the task is archived. The event id digest does not
   cover the new field, so existing readers/validators are unaffected.
-- Budget: at most 4 families x 120-char reason, under 1 KiB, once per
-  reassignment; nothing recurring.
+- Budget: no recurring job or persistent writer is added. At hosted scale,
+  each same-family assignment makes at most one evidence snapshot read and
+  adds one record to the existing assignment audit event: at most 4 families x
+  120-character diagnostic excerpts (under 1 KiB for the normal ASCII reasons),
+  plus the JSON-encoded caller value when explicitly supplied. Cross-family
+  assignments read no evidence snapshot. Daily added bytes are that per-event
+  size times the number of successful same-family assignments; idle growth is
+  zero. There is no new retained file, queue, cache, or cleanup path: existing
+  canonical activity audit rotation/retention owns these events, and no new
+  storage cap or deletion policy is introduced.
 
 ## 2. Handoff admission
 
@@ -141,7 +173,10 @@ lost-lease recovery, owner and reviewer role) orders reviewer candidates as:
 
 1. every candidate of a **different model family** than the candidate owner
    (`AGENT_FAMILIES`), in the configured order, that can take the task;
-2. only when none of those can, a candidate of the owner's **own family**.
+2. a candidate of the owner's **own family** only when every other family is
+   terminally unavailable (quota/auth exhaustion, zero configured capacity, or
+   no configured delivery endpoint). A busy, retryable or unreadable lane waits
+   for a later cycle. Coordinator explicit exceptions follow the rule above.
 
 A same-family pick records `review_independence_exception` with one entry per
 other family and a concrete, capped reason (`<agent>:<terminal reason>`,
