@@ -229,14 +229,22 @@ def system(tmp_path, monkeypatch, memory_service):
                         reg["calls"].append({"tool": "persona_proposal_submit", "outcome": "recorded", "canonical_ids": []})
                         reg["proposals"].append(proposal)
                 # The text reply is deliberately not the proposal channel any more.
-                result = {"output": [{"content": [{"type": "output_text", "text": "Cycle done."}]}]}
+                result = {"id": f"gw-run-{state['turns']}", "status": "completed",
+                          "output": [{"content": [{"type": "output_text", "text": "Cycle done."}]}]}
             else:
                 raise AssertionError(self.path)
+            stalled = self.path == "/v1/responses" and bool(state.get("before_response"))
+            if stalled:
+                state["before_response"]()
             raw = json.dumps(result).encode()
             self.send_response(status)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except BrokenPipeError:
+                if not stalled:
+                    raise
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever)
@@ -300,6 +308,168 @@ def system(tmp_path, monkeypatch, memory_service):
 def run(number, status="ok"):
     return {"runId": f"run-{number}", "runAtMs": 1794477600000 + number * 86400000,
             "jobId": "job-1", "status": status}
+
+
+@pytest.fixture
+def meeting_turn_system(system, tmp_path, monkeypatch):
+    # Reuse the existing Research/CAS HTTP contract fixture; import after module
+    # loading because that fixture itself reuses this file's normal cron system.
+    from services.persona.test_meeting_action_execution import action_system
+    yield from action_system.__wrapped__(system, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("none", None),
+    ("deadline", "agent_turn_timeout"),
+    ("late_reply", "agent_turn_timeout"),
+    ("aborted", "agent_turn_timeout"),
+    ("cancelled", "turn_aborted"),
+    ("incomplete", "turn_incomplete"),
+    ("transport", "turn_transport_unavailable"),
+    ("run", "tool_record_unavailable:tool_record_ambiguous"),
+    ("persona", "tool_record_unavailable:tool_record_ambiguous"),
+    ("run_ref", "tool_record_unavailable:tool_record_ambiguous"),
+    ("citation", "case_file_citation_invalid"),
+])
+def test_normal_daily_multi_action_turn_completion_and_safe_failure(meeting_turn_system, monkeypatch, fault, reason):
+    from integrations.openclaw import persona_ooda_runtime as runtime
+    from services.persona.persona_cycle_controller import DAILY_CYCLE_TURN_SECONDS, cycle_health
+    from services.persona.test_meeting_action_execution import ticket, propose
+    controller, gateway, owner, cap, research = meeting_turn_system
+    persona = owner.list_json()[0]
+    second = ticket(2)
+    research["tickets"][second["ticket_id"]] = second
+    tids = list(research["tickets"])
+    proposals = []
+    for tid in tids:
+        propose(gateway, tid)
+        proposals.extend(copy.deepcopy(gateway["answer"]["proposals"]))
+    proposals.append(copy.deepcopy(OUTPUT["proposals"][0]))
+    if fault == "citation":
+        proposals[1]["case_file_item_ids"] = ["facts:foreign-ticket"]
+    gateway["answer"] = {"proposals": proposals}
+    clock = [0.0]
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    original = runtime._default_post
+    budgets = []
+
+    def post(url, body, headers, timeout):
+        budgets.append(timeout)
+        raw = original(url, body, headers, timeout)  # HTTP records all proposals before outcome
+        clock[0] += 165 if fault != "late_reply" else timeout + 1
+        if fault == "deadline":
+            raise TimeoutError("SECRET provider token")
+        if fault == "transport":
+            raise OSError("SECRET provider URL")
+        data = json.loads(raw)
+        if fault in {"aborted", "cancelled", "incomplete"}:
+            data["status"] = fault
+            data["error"] = None
+        if fault == "run":
+            data["id"] = "another-host-run"
+        return json.dumps(data).encode()
+
+    monkeypatch.setattr(runtime, "_whole_turn_post", post)
+    if fault in {"persona", "run_ref"}:
+        key = "persona_id" if fault == "persona" else "run_ref"
+        gateway["record_override"] = lambda rec: {**rec, key: "foreign"}
+    # Actual normal entry: registrar -> terminal cron -> consume -> turn -> broker -> owners -> packet.
+    controller.reconcile_once()
+    gateway["runs"]["job-1"] = [run(1)]
+    report = controller.reconcile_once()
+    packet, = read_packets(controller.path).values()
+    cycle = packet["persona_cycle"]
+    assert budgets == [DAILY_CYCLE_TURN_SECONDS] == [180.0]
+    record, = gateway["broker_runs"].values()
+    assert len(record["proposals"]) == 3  # authenticated proposals are not owner execution
+    assert cycle["failure_reason"] == reason
+    assert "SECRET" not in json.dumps(packet)
+    assert not packet["act"]["live_capital_side_effects"]
+    if reason is None:
+        assert packet["status"] == "closed" and cycle["turn"]["elapsed_ms"] == 165000
+        assert len(research["notes"]) == len(research["commands"]) == 2
+    else:
+        assert not research["notes"] and not research["commands"]
+        assert not cycle.get("meeting_action_attempts") and not cycle.get("decisions")
+        assert all(t["revision"] == 0 and t["action_state"] == "open" for t in research["tickets"].values())
+        assert cycle_health(packet)["failure_reason"] == reason
+        assert report["failures"][0]["reason"] == reason
+    controller.reconcile_once()  # ambiguous/failed run is terminal; no second paid turn
+    assert len(budgets) == 1
+    # Next ordinary day's run uses unchanged original tickets; no broker-log replay.
+    gateway["record_override"] = None
+    monkeypatch.setattr(runtime, "_whole_turn_post", original)
+    gateway["answer"] = {"proposals": proposals if reason else OUTPUT["proposals"]}
+    if fault == "citation":
+        proposals[1]["case_file_item_ids"] = [f"facts:meeting_action_ticket:{tids[1]}"]
+    later = controller.consume_run(persona, "job-1", run(2))
+    assert later["persona_cycle"]["failure_reason"] is None
+    assert len(research["notes"]) == len(research["commands"]) == 2
+    controller.consume_run(persona, "job-1", run(2))
+    assert gateway["turns"] == 2
+    assert len(research["notes"]) == len(research["commands"]) == 2
+
+
+@pytest.mark.parametrize("internal_type_error", [False, True])
+def test_injected_daily_runner_keeps_contract_and_is_never_retried(system, internal_type_error):
+    controller, gateway, owner, pool = system
+    original = controller.turn_runner
+    calls = []
+
+    def injected(pid, prompt, session_user=None):
+        calls.append((pid, session_user))
+        if internal_type_error:
+            raise TypeError("internal runner defect")
+        return original(pid, prompt, session_user=session_user)
+
+    controller.turn_runner = injected
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    assert len(calls) == 1 and calls[0][1].startswith("daily-cycle-")
+    reason = packet["persona_cycle"]["failure_reason"]
+    assert reason == ("agent_turn_or_schema_unavailable:TypeError" if internal_type_error else None)
+    assert gateway["turns"] == (0 if internal_type_error else 1)
+
+
+def test_actual_http_deadline_after_broker_proposals_never_writes_or_retries(meeting_turn_system, monkeypatch):
+    from services.persona import persona_cycle_controller as module
+    from services.persona.test_meeting_action_execution import ticket, propose
+    controller, gateway, owner, cap, research = meeting_turn_system
+    persona = owner.list_json()[0]
+    second = ticket(2)
+    research["tickets"][second["ticket_id"]] = second
+    proposals = []
+    for tid in research["tickets"]:
+        propose(gateway, tid)
+        proposals.extend(copy.deepcopy(gateway["answer"]["proposals"]))
+    gateway["answer"] = {"proposals": proposals + OUTPUT["proposals"]}
+    recorded, release = threading.Event(), threading.Event()
+
+    def stall():
+        recorded.set()  # all three tool proposals have been recorded before waiting for the final reply
+        assert release.wait(5)
+
+    gateway["before_response"] = stall
+    monkeypatch.setattr(module, "DAILY_CYCLE_TURN_SECONDS", 0.1)
+    try:
+        packet = controller.consume_run(persona, "job-1", run(1))
+        assert recorded.is_set()
+        assert len(next(iter(gateway["broker_runs"].values()))["proposals"]) == 3
+        assert packet["persona_cycle"]["failure_reason"] == "agent_turn_timeout"
+        assert not packet["persona_cycle"].get("meeting_action_attempts")
+        assert not research["notes"] and not research["commands"]
+        assert controller.consume_run(persona, "job-1", run(1)) == packet
+        assert gateway["turns"] == 1
+    finally:
+        release.set()
+        gateway["before_response"] = None
+    assert all(t["revision"] == 0 and t["action_state"] == "open" for t in research["tickets"].values())
+    monkeypatch.setattr(module, "DAILY_CYCLE_TURN_SECONDS", 180.0)
+    later = controller.consume_run(persona, "job-1", run(2))
+    assert later["persona_cycle"]["failure_reason"] is None
+    assert len(research["notes"]) == len(research["commands"]) == 2
+    controller.consume_run(persona, "job-1", run(2))
+    assert gateway["turns"] == 2
+    assert len(research["notes"]) == len(research["commands"]) == 2
 
 
 def _stateful(gateway, at, status="ok"):
@@ -1294,7 +1464,7 @@ def brokered(system, memory_service, monkeypatch, tmp_path):
     def agent_turn(user, script):
         """The gateway session for this OpenResponses `user`: the agent's tool calls go through the plugin."""
         session = f"agent:persona-cycle-test:openresponses-user:{user}"
-        steps = [{"agentId": "persona-cycle-test", "sessionKey": session, "runId": "gw-run-1", "tool": tool,
+        steps = [{"agentId": "persona-cycle-test", "sessionKey": session, "runId": f"gw-run-{state['turns'] + 1}", "tool": tool,
                   "params": params} for tool, params in script]
         payload = {"config": {"brokerUrl": f"http://127.0.0.1:{port}/internal/persona-tools/v1", "brokerToken": "it-broker-secret"},
                    "pluginPath": str(plugin_path), "steps": steps}
