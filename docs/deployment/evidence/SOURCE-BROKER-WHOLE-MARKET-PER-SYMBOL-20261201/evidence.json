@@ -1,0 +1,287 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task": "SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "WP3.1/WP3.3 tw_broker_top whole market (market-data owner cb4f6795)",
+  "delivery_state": "Unmerged source delivery for independent review; no hosted deployment or acceptance claimed.",
+  "operator_decision": "2026-12-01: use per-symbol collection on the current FinMind plan; no upgrade. Hosted workers are read-only and must not dispatch deployment/refresh workflows. Two-year bulk backfill stays disabled and out of scope.",
+  "acceptance": {
+    "1_current_plan_collection": {
+      "status": "source_verified",
+      "path": "run_whole_market_session -> fetch_broker_report(data_id,date) -> top_rows_from_payload -> compact_keyed_records -> existing keyed/tw_broker_top write_records",
+      "universe": "traded_share_symbols(T), active paper symbols first, <=3000 share codes; each share must have been attempted before the session can be complete; verified persisted two-sided keys meet >=98% coverage and MIN_STORED_SYMBOLS=1000. No branch detail or raw price-level rows stored.",
+      "bulk_opt_in": "FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=true only; default false; old bulk behavior remains tested explicitly."
+    },
+    "2_quota_resume": {
+      "status": "source_verified",
+      "account_cap": "Every hosted FinMindLiveFetcher uses market_data_store/progress/finmind_request_budget.json under the common SOURCE_INGEST_DATA_DIR (or explicit market-data root); flock serializes reservations across processes; durable rolling 6000 requests/hour total, with 2400/hour self-limit across all broker callers. No token identifiers or URLs are stored.",
+      "pacing": "Minimum 1.5 seconds AFTER each response; request plus timeout/write allowance must fit the 480-second slice. Retry-After (seconds or HTTP date), remaining=0, HTTP/application 402/429 tighten/stop the shared budget. With no documented reset format, zero remaining conservatively waits a full rolling hour.",
+      "resumption": "<=100-symbol batches commit through the keyed writer before an fsynced atomic cursor. On restart, verified persisted two-sided symbols are skipped even if the cursor commit was interrupted; empty/one-sided symbols rotate and retry next window. Oldest unfinished session drains before newer publication can hide an overdue day."
+    },
+    "3_schedule_publication_completion": {
+      "status": "source_and_local_simulation_verified_hosted_measurement_pending",
+      "where": "Dev Taiwan Market Daily Refresh, existing bounded source-ingest runtime only; steady controllers are stopped before any collector network call; existing steady restore runs on success/error/interruption. A completed read-only probe skips later recreation.",
+      "cadence_utc": "06:00 and 09:00 resume the previous published session; hourly 10:30 through 21:30 and 22:00 resume session T. Existing morning official/chip and afternoon fundamentals schedules/budgets remain.",
+      "bounds": "480s collector inside existing 900s broker profile; workflow broker step 15m / SSH deadline 840s; no extension of any existing bounded profile. Broker-only lease admission reserves 35m including restore, release and TTL; full afternoon/manual runs reserve their existing 150m job plus 5m TTL. Collection reserves 600s restoration before quiet/market boundaries.",
+      "quiet_slot": "No broker lease is acquired if its run budget crosses 23:25Z..00:55Z; weekday 00:55Z..05:30Z is also excluded. Delayed schedules refuse before acquiring the lease.",
+      "deadline": "09:45Z on the next governed TWSE trading session after T, before its 10:00Z persona cycle. Hosted actual publication/completion timing is unproven until deployment.",
+      "publication_measurement": "Each session cursor records first_observed_unix_by_symbol and last_empty_unix_by_symbol plus first_observed_at/last_empty_at. These measure first observation and last empty response, not an invented exact publisher timestamp.",
+      "estimated_completion": "With all 2600 symbols available at 10:30Z, assumed 250ms provider latency, real local keyed writes and synthetic pacing, 11 windows complete at T 20:33:06Z, before quiet and next-session deadline. A slower provider or missed wait=0 lease windows can exhaust the available windows; summary then fails at the deadline. This is a conditional local simulation, not hosted proof."
+    },
+    "4_truthful_provider_and_summary": {
+      "status": "source_verified",
+      "refusal": "HTTP-error JSON and application-error JSON msg preserved as provider_msg, <=300 characters after full-token and token_tail removal. Your level is ... becomes credential_or_plan_rejected (including HTTP 400). No retry of that refusal inside the window.",
+      "summary": "Shows symbols_done/symbols_total, rows, requests, bytes, coverage and completion_due_at. Per-symbol partial/provider refusal stays visible as collecting before the deadline; after it, the run fails. Failed writes/runtime/steady restoration remain failures. Legacy bulk partial/refusal behavior stays failing."
+    },
+    "5_runtime_budget": {
+      "status": "registered_and_source_verified",
+      "rows_bytes": "2000-2600 symbols x<=40 compact rows =80000-104000/day; existing hosted-shaped rows about 2.2-2.7 MB gzip/day, <=6 MB enforced per partition, no accumulated superseded generations. Synthetic local scale fixture compresses more (see measurement), so it is not used to shrink this budget.",
+      "requests": "Normal full session 2000-2600 per-symbol requests; retries target only missing/one-sided keys. At the 15 scheduled windows, <=300 requests/window gives <=4500/day. Explicit reruns still obey 2400/h broker and 6000/h total; no separate per-day quota is claimed.",
+      "retention": "Existing keyed retention_days=750 (~500 sessions <=3GB plus older pinned partitions). Existing sweeper dry-run/pin/delete-share safeguards may defer enforcement. Receipt <=16KiB, newest 750 (~12.3MB maximum). Cursor <=256KiB, newest 10 (2.5MiB plus one temp). Shared ledger <=6000 epoch/category pairs (<256KiB at hosted scale) plus one temp and fixed lock.",
+      "cleanup": "Partition generations unlinked after atomic manifest swaps; cursor and ledger atomically replace fixed paths; cursor prunes past 10; receipt prunes past 750; ledger drops >3600s events on writes. No new recurring cleanup job.",
+      "registration": "docs/operations/storage-manifest.json runtime_budgets: whole-market keyed/receipt writer updated, session cursor and shared request ledger added."
+    },
+    "6_regressions": {
+      "status": "verified",
+      "origin_dev_sha": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+      "origin_dev_result": "Copied new regression into an origin/dev archive of source_ingestion/external_egress with unchanged dependency packages. test_current_plan_never_calls_refused_storage_objects fails with provider_refused != complete (exit 1). Current branch passes the same case.",
+      "covered": [
+        "current plan never requests sponsorpro storage_objects",
+        "partial session/cursor-loss resume skips persisted symbols and prioritizes active paper",
+        "rolling self/account caps survive restart, concurrent callers share provider remaining",
+        "HTTP 400 and HTTP 200 application plan refusals preserve msg without token/token_tail",
+        "actual FinMindLiveFetcher instances share quota state and application quota stop",
+        "98% persisted coverage with >=1000 two-sided symbols after every traded share attempted",
+        "per-symbol publication observation survives retry",
+        "deadline summary, schedule isolation and pre-lease quiet guard",
+        "daily-verify performs no mutation, network or factory repair"
+      ]
+    },
+    "7_hosted_proof": {
+      "status": "pending_normal_deployment_and_scheduled_refresh",
+      "evidence": [],
+      "worker_authority": "Read-only after deploy. No refresh or deployment workflow was dispatched by this worker.",
+      "read_only_probe_command": "docker exec -e PYTHONDONTWRITEBYTECODE=1 -e PANTHEON_EXTERNAL_EGRESS=deny -e FINMIND_API_TOKEN= \"$SOURCE_INGEST_CONTAINER\" python3 -m services.source_ingestion.finmind_broker_backfill daily-verify --market-data-root \"$MARKET_DATA_STORAGE_ROOT\" --trade-date \"$TRADE_DATE\"",
+      "required_record": [
+        "hosted manifest exact source-ingest/deploy identity containing this change",
+        "first completed per_symbol receipt receipts/tw_broker_whole_market/date=T.json and matching workflow summary progress/count lines",
+        "daily-verify JSON pass with >=98% persisted coverage and >=1000 two-sided symbols",
+        "cursor per-symbol first-positive/last-empty observations and finished_at vs completion_due_at",
+        "bounded runtime steady restore/memory outcome from that refresh"
+      ],
+      "prior_incident_receipts": [
+        "market_data_store/receipts/tw_broker_whole_market/date=2026-11-27.json (provider_refused HTTP400, run 46375488714)",
+        "market_data_store/receipts/tw_broker_whole_market/date=2026-11-30.json (provider_refused HTTP400, run 46592224944)"
+      ],
+      "prior_receipt_provenance": "Incident facts supplied in the canonical task brief; they are not claimed as newly fetched hosted observations in this worker turn."
+    },
+    "8_register": {
+      "status": "updated",
+      "path": "docs/operations/problem-register.md WP3.1/WP3.3 tw_broker_top from 3 symbols to whole market row; cb4f6795 domain retained"
+    }
+  },
+  "validation": [
+    {
+      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
+      "result": "157 passed in 25.77s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 600 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker' --disable-warnings",
+      "result": "18 passed, 145 deselected in 17.15s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 600 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+      "result": "50 passed in 68.62s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'whole_market' --disable-warnings",
+      "result": "4 passed, 291 deselected",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "passed, failures=[]",
+      "exit_code": 0
+    },
+    {
+      "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check",
+      "result": "passed",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 300 env PYTHONPATH=<task-worktree> /tmp/source-survivorship-window-venv/bin/python /tmp/source-broker-scale.py",
+      "result": "2600/2600, 104000 rows, verified persisted partition, 11 synthetic windows; see local_scale_probe_python for executable source",
+      "exit_code": 0
+    },
+    {
+      "command": "daily-verify against synthetic 2600-symbol keyed partition with real daily_bars universe, egress deny and no token",
+      "result": "pass, all data-file sizes/mtime unchanged",
+      "exit_code": 0
+    },
+    {
+      "command": "Expanded combined source/refresh/workflow pytest batch, timeout 240",
+      "result": "timeout (exit124), NOT passed; replaced by focused complete batches above",
+      "exit_code": 124
+    },
+    {
+      "command": "Initial 25-symbol checkpoint scale experiment",
+      "result": "stopped for excessive partition rewrite cost (exit143), NOT passed; replaced by final <=100-symbol checkpoint measurement",
+      "exit_code": 143
+    }
+  ],
+  "local_scale_measurement": {
+    "kind": "local_simulation_not_hosted",
+    "assumed_network_seconds_per_request": 0.25,
+    "symbols": 2600,
+    "runs": [
+      {
+        "status": "partial",
+        "symbols_done": 255,
+        "symbols_total": 2600,
+        "requests_made": 255,
+        "elapsed_seconds": 446.316,
+        "finished_at": "2026-11-30T10:37:26.337205+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 509,
+        "symbols_total": 2600,
+        "requests_made": 254,
+        "elapsed_seconds": 446.398,
+        "finished_at": "2026-11-30T11:37:26.398326+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 763,
+        "symbols_total": 2600,
+        "requests_made": 254,
+        "elapsed_seconds": 448.69,
+        "finished_at": "2026-11-30T12:37:28.689519+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 1016,
+        "symbols_total": 2600,
+        "requests_made": 253,
+        "elapsed_seconds": 450.334,
+        "finished_at": "2026-11-30T13:37:30.334512+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 1268,
+        "symbols_total": 2600,
+        "requests_made": 252,
+        "elapsed_seconds": 452.555,
+        "finished_at": "2026-11-30T14:37:32.554864+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 1518,
+        "symbols_total": 2600,
+        "requests_made": 250,
+        "elapsed_seconds": 452.621,
+        "finished_at": "2026-11-30T15:37:32.620881+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 1767,
+        "symbols_total": 2600,
+        "requests_made": 249,
+        "elapsed_seconds": 454.83,
+        "finished_at": "2026-11-30T16:37:34.829636+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 2015,
+        "symbols_total": 2600,
+        "requests_made": 248,
+        "elapsed_seconds": 456.716,
+        "finished_at": "2026-11-30T17:37:36.715977+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 2262,
+        "symbols_total": 2600,
+        "requests_made": 247,
+        "elapsed_seconds": 458.409,
+        "finished_at": "2026-11-30T18:37:38.408734+00:00"
+      },
+      {
+        "status": "partial",
+        "symbols_done": 2507,
+        "symbols_total": 2600,
+        "requests_made": 245,
+        "elapsed_seconds": 459.093,
+        "finished_at": "2026-11-30T19:37:39.092722+00:00"
+      },
+      {
+        "status": "complete",
+        "symbols_done": 2600,
+        "symbols_total": 2600,
+        "requests_made": 93,
+        "elapsed_seconds": 186.018,
+        "finished_at": "2026-11-30T20:33:06.017885+00:00"
+      }
+    ],
+    "total_requests": 2600,
+    "wall_seconds": 206.001,
+    "max_rss_kib": 473740,
+    "bytes_compressed": 946962,
+    "rows": 104000,
+    "coverage": {
+      "max_missing_ratio": 0.02,
+      "min_stored_symbols": 1000,
+      "expected_basis": "daily_bars volume>0, 4-digit share codes",
+      "partition_verified": true,
+      "symbols_with_both_sides": 2600,
+      "single_sided_count": 0,
+      "single_sided_sample": [],
+      "expected_symbols": 2600,
+      "missing_count": 0,
+      "missing_ratio": 0.0,
+      "missing_sample": []
+    },
+    "cursor_bytes": 65292,
+    "receipt_bytes": 1503
+  },
+  "local_scale_probe_python": "import json, resource, tempfile, time\nfrom datetime import datetime, timedelta, timezone\nfrom pathlib import Path\nfrom services.source_ingestion import finmind_broker_backfill as fbb\nfrom services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher\n\nroot = Path(tempfile.mkdtemp(prefix='broker-per-symbol-scale-'))\nexpected = {str(1000+i) for i in range(2600)}\nclass Clock:\n    def __init__(self, start):\n        self.start, self.base, self.offset = start, time.monotonic(), 0\n    def elapsed(self):\n        return time.monotonic() - self.base + self.offset\n    def now(self):\n        return self.start + timedelta(seconds=self.elapsed())\n    def sleep(self, seconds):\n        self.offset += seconds\nclass Fetcher(FinMindLiveFetcher):\n    def resolve_token(self): return 'simulation-only'\n    def fetch_broker_report(self, symbol, date):\n        clock.offset += 0.25  # Explicit assumed network latency, not hosted measurement.\n        return {'data': [{'date': date, 'stock_id': symbol, 'securities_trader_id': str(9000+b),\n                         'securities_trader': f'券商{b}-分公司', 'buy': 1000+b if b<20 else 0,\n                         'sell': 0 if b<20 else 1000+b} for b in range(40)]}, {'http_status':200}\nstart=time.monotonic()\nruns=[]\nfor hour, minute in [(h,30) for h in range(10,22)] + [(22,0)]:\n    clock=Clock(datetime(2026,11,30,hour,minute,tzinfo=timezone.utc))\n    result=fbb.run_whole_market_session(market_data_root=root,trade_date='2026-11-30',fetcher=Fetcher(),\n        expected_symbols=expected,now=clock.now,monotonic=clock.elapsed,sleep=clock.sleep,run_id='scale-simulation')\n    runs.append({k: result[k] for k in ('status','symbols_done','symbols_total','requests_made','elapsed_seconds','finished_at')})\n    print(json.dumps(runs[-1]), flush=True)\n    if result['status']=='complete': break\nout={'kind':'local_simulation_not_hosted','assumed_network_seconds_per_request':0.25,'symbols':2600,\n     'runs':runs,'total_requests':sum(r['requests_made'] for r in runs),'wall_seconds':round(time.monotonic()-start,3),\n     'max_rss_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'bytes_compressed':result['bytes_compressed'],\n     'rows':result['rows'],'coverage':result['coverage'],'cursor_bytes':fbb._cursor_path(root,'2026-11-30').stat().st_size,\n     'receipt_bytes':fbb._receipt_path(root,'2026-11-30').stat().st_size,'temporary_data_root':str(root)}\nPath('/tmp/source-broker-scale-result.json').write_text(json.dumps(out,indent=2))\nprint(json.dumps(out),flush=True)\nassert result['status']=='complete',result\n",
+  "local_readonly_probe": {
+    "passed": true,
+    "read_only": true,
+    "requests_made": 0,
+    "coverage": {
+      "expected_basis": "daily_bars volume>0, 4-digit share codes",
+      "expected_symbols": 2600,
+      "max_missing_ratio": 0.02,
+      "min_stored_symbols": 1000,
+      "missing_count": 0,
+      "missing_ratio": 0.0,
+      "missing_sample": [],
+      "partition_verified": true,
+      "single_sided_count": 0,
+      "single_sided_sample": [],
+      "symbols_with_both_sides": 2600
+    },
+    "bytes_compressed": 946962,
+    "retention_days": 750
+  },
+  "residual_findings": [
+    {
+      "class": "WP3.1/WP3.3 tw_broker_top (same owning chain)",
+      "finding": "Hosted first full session, actual per-symbol publication timing, provider latency, total completion time and steady runtime memory remain unproven until this source is normally deployed and scheduled refreshes collect it. Local simulation cannot close hosted acceptance.",
+      "disposition": "Pending read-only acceptance under this task after deployment; do not mark accepted/done based on source tests."
+    },
+    {
+      "class": "WP3.3 / delivery shared dev lease",
+      "finding": "Existing wait=0 refresh lease can skip windows when a Root holds the environment (Root may wait up to3900s). Conditional completion estimates assume enough scheduled windows actually acquire the existing lease.",
+      "disposition": "Preserve existing lease ownership/dispatch policy; observe missed-window/deadline evidence under the same market-data register instance. No new lease dispatcher or wait gate added."
+    }
+  ],
+  "review": {
+    "status": "pending assigned Claude review of the exact PR head and this committed manifest"
+  }
+}

@@ -230,3 +230,30 @@ def test_cursor_pruning_and_old_session_not_hidden_by_new_publication(tmp_path, 
     assert len(list((tmp_path / "progress/tw_broker_whole_market").glob("*.json"))) == 2
     assert fbb.oldest_pending_broker_session(tmp_path, DAY) == "2026-11-27"
     assert fbb.broker_completion_due("2026-11-27").isoformat() == "2026-11-30T09:45:00+00:00"
+
+
+def test_daily_acceptance_probe_is_read_only_and_never_repairs_or_fetches(tmp_path, monkeypatch):
+    expected = {"1101", "2330"}
+    assert run(tmp_path, Fetcher(), expected)["status"] == "complete"
+    before = {p.relative_to(tmp_path): (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob('*') if p.is_file()}
+    def forbidden(*args, **kwargs):
+        raise AssertionError("read-only probe attempted mutation or egress")
+    monkeypatch.setattr(dbs, "keyed_dataset_store", forbidden)
+    monkeypatch.setattr(fm, "open_external_url", forbidden)
+    proof = fbb.verify_whole_market_session(tmp_path, DAY, expected_symbols=expected)
+    assert proof["passed"] and proof["read_only"] and proof["requests_made"] == 0
+    after = {p.relative_to(tmp_path): (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob('*') if p.is_file()}
+    assert after == before
+    missing = tmp_path / 'absent'
+    assert not fbb.verify_whole_market_session(missing, DAY, expected_symbols=expected)["passed"]
+    assert not missing.exists()
+
+
+def test_per_symbol_publication_observations_survive_retry(tmp_path):
+    run(tmp_path, Fetcher(empty={"1101"}), {"1101", "2330"})
+    clock = Clock()
+    clock.elapsed = 3600
+    run(tmp_path, Fetcher(), {"1101", "2330"}, clock)
+    cursor = json.loads(fbb._cursor_path(tmp_path, DAY).read_text())
+    assert cursor["first_observed_unix_by_symbol"] == {"2330": int(NOW.timestamp()) + 1, "1101": int(NOW.timestamp()) + 3600}
+    assert cursor["last_empty_unix_by_symbol"]["1101"] == int(NOW.timestamp())

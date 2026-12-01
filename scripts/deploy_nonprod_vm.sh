@@ -2721,7 +2721,7 @@ FINMIND_RECORDS_PY
 # this environment (docker exec -e NAME, never a value on a command line) and is never printed.
 # Sets BROKER_WHOLE_MARKET_JSON to the run receipt (counts, requests, bytes, coverage, status).
 run_finmind_broker_whole_market() {
-  local cid="" out="" rc=0
+  local cid="" out="" rc=0 check_only="${1:-false}"
   BROKER_WHOLE_MARKET_JSON=""
   cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
   if [[ -z "${cid}" ]]; then
@@ -2730,6 +2730,7 @@ run_finmind_broker_whole_market() {
   fi
   out="$(docker exec -i \
     -e FINMIND_API_TOKEN \
+    -e BROKER_WHOLE_MARKET_CHECK_ONLY="${check_only}" \
     -e PANTHEON_EXTERNAL_EGRESS=allowlist \
     -e PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=api.finmindtrade.com,storage.googleapis.com \
     -e SOURCE_INGEST_BOUNDED_TRADE_DATE="${SOURCE_INGEST_BOUNDED_TRADE_DATE:-}" \
@@ -2744,7 +2745,7 @@ from pathlib import Path
 
 from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
 from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-from services.source_ingestion.finmind_broker_backfill import run_whole_market_session, oldest_pending_broker_session
+from services.source_ingestion.finmind_broker_backfill import run_whole_market_session, oldest_pending_broker_session, verify_whole_market_session
 
 
 def session_day(day):
@@ -2770,6 +2771,11 @@ data_dir = Path(os.environ.get("SOURCE_INGEST_DATA_DIR") or "/data/source-ingest
 root = Path(os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT") or (data_dir / "market_data_store"))
 run_id = "broker-whole-market-" + (os.environ.get("PANTHEON_REFRESH_RUN_ID") or now.strftime("%Y%m%dT%H%M%SZ"))
 trade_date = oldest_pending_broker_session(root, trade_date) if not explicit else trade_date
+if os.environ.get("BROKER_WHOLE_MARKET_CHECK_ONLY") == "true":
+    proof = verify_whole_market_session(root, trade_date)
+    prior = proof.pop("receipt")
+    print(json.dumps({**prior, **proof, "status": "already_complete" if proof["passed"] else "partial"}, sort_keys=True))
+    raise SystemExit(0)
 print(json.dumps(run_whole_market_session(market_data_root=root, trade_date=trade_date, run_id=run_id,
                  active_symbols=os.environ.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "").split(","),
                  is_session_day=session_day),
@@ -5123,6 +5129,16 @@ OUTCOME_PY
   local broker_whole_market=false
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-broker-daily-report" && "${BROKER_WHOLE_MARKET_DISABLED:-false}" != "true" ]]; then
     broker_whole_market=true
+    # Read-only fast path: no provider call and no factory repair from the steady runtime.
+    # This keeps later resume windows from recreating the API after the session is complete.
+    run_finmind_broker_whole_market true || true
+    if [[ "${BROKER_WHOLE_MARKET_JSON}" == *'"status": "already_complete"'* ]]; then
+      export BROKER_WHOLE_MARKET_JSON
+      write_bounded_refresh_outcome "completed" "whole_market_already_complete" '{"path":"whole_market_per_symbol"}'
+      trap - EXIT INT TERM
+      rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
+      return 0
+    fi
     preflight_output='{"status":"proceed","reason":"whole_market_per_symbol_cursor"}'
   else
     preflight_output="$(check_taiwan_refresh_preflight "${force}")" || error "preflight execution failed: ${preflight_output}"

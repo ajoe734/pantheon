@@ -622,6 +622,7 @@ FINMIND_PLAN_HOURLY_CAP = 6000
 # of them is missing from the stored partition and at least MIN_STORED_SYMBOLS symbols are stored.
 COVERAGE_MAX_MISSING_RATIO = 0.02
 MIN_STORED_SYMBOLS = 1000
+RECEIPT_MAX_BYTES = 16384
 RECEIPT_RETENTION_SESSIONS = 750  # same as keyed tw_broker_top retention; older receipts are pruned
 _SHARE_CODE_RE = re.compile(r"^[0-9]{4}$")
 
@@ -650,7 +651,10 @@ def _write_receipt(root: Path, receipt: Mapping[str, Any]) -> Path:
     path = _receipt_path(root, str(receipt["trade_date"]))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(receipt, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    raw = json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    if len(raw) > RECEIPT_MAX_BYTES:
+        raise ValueError("broker receipt exceeds 16 KiB cap")
+    tmp.write_bytes(raw)
     tmp.replace(path)
     # Bounded: one receipt per session, pruned past the keyed retention.
     receipts = sorted(_receipt_dir(root).glob("date=*.json"))
@@ -910,9 +914,9 @@ def _run_whole_market_storage_objects(
 # profile: 480s of the existing 900s profile leaves 420s for recreation/readiness/cleanup.
 WHOLE_MARKET_MAX_WALL_SECONDS = 480.0
 WHOLE_MARKET_MAX_SYMBOLS = 3000
-WHOLE_MARKET_BATCH_SYMBOLS = 25
+WHOLE_MARKET_BATCH_SYMBOLS = 100
 CURSOR_RETENTION_SESSIONS = 10
-CURSOR_MAX_BYTES = 65536
+CURSOR_MAX_BYTES = 262144
 
 
 def broker_completion_due(trade_date: str, is_session_day: Any = None) -> datetime:
@@ -946,7 +950,7 @@ def _cursor_path(root: Path, trade_date: str) -> Path:
 def _save_cursor(path: Path, cursor: dict[str, Any]) -> None:
     raw = json.dumps(cursor, sort_keys=True, separators=(",", ":")).encode()
     if len(raw) > CURSOR_MAX_BYTES:
-        raise ValueError("broker session cursor exceeds 64 KiB cap")
+        raise ValueError("broker session cursor exceeds 256 KiB cap")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as handle:
@@ -979,7 +983,7 @@ def run_whole_market_session(
 ) -> dict[str, Any]:
     """Resume one session from verified keyed rows; the current plan NEVER calls storage_objects.
 
-    Each batch of <=25 symbols is committed through the existing keyed writer, then the cursor is
+    Each batch of <=100 symbols is committed through the existing keyed writer, then the cursor is
     fsynced. On restart, persisted two-sided symbols win over the cursor, including after a crash between
     partition and cursor commits. Empty/one-sided symbols rotate to the next window for publication retry.
     """
@@ -1027,6 +1031,7 @@ def run_whole_market_session(
                        symbols_done=len(expected) - int(cov.get("missing_count", len(expected))),
                        symbols_total=len(expected), first_observed_at=cursor.get("first_observed_at"),
                        last_empty_at=cursor.get("last_empty_at"))
+        receipt["elapsed_seconds"] = round(monotonic() - tick, 3)
         receipt["overdue"] = not receipt["fresh"] and now() >= due
         _write_receipt(root, receipt)
         return dict(receipt)
@@ -1105,8 +1110,10 @@ def run_whole_market_session(
             cursor["after_symbol"] = symbol
             if rows:
                 cursor["first_observed_at"] = cursor.get("first_observed_at") or stamp.isoformat()
+                cursor.setdefault("first_observed_unix_by_symbol", {}).setdefault(symbol, int(stamp.timestamp()))
             else:
                 cursor["last_empty_at"] = stamp.isoformat()
+                cursor.setdefault("last_empty_unix_by_symbol", {})[symbol] = int(stamp.timestamp())
             batch_symbols += 1
             if batch_symbols >= WHOLE_MARKET_BATCH_SYMBOLS:
                 checkpoint()
@@ -1135,6 +1142,33 @@ def run_whole_market_session(
     receipt["stopped_reason"] = stopped
     return finish("complete" if complete else provider_status or "partial",
                   None if complete else stopped)
+
+
+def verify_whole_market_session(root: str | Path, trade_date: str, *, expected_symbols: set[str] | None = None) -> dict[str, Any]:
+    """Executable hosted acceptance probe. No provider requests, factory repairs, directories or writes."""
+    from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+    root = Path(root)
+    store = KeyedDatasetStore(root, KEYED_DATASETS["tw_broker_top"])
+    expected = expected_symbols if expected_symbols is not None else traded_share_symbols(root, trade_date)
+    before = store.read_manifest(trade_date)
+    readback = _whole_market_readback(store, trade_date, expected)
+    receipt = read_whole_market_receipt(root, trade_date) or {}
+    try:
+        cursor = json.loads(_cursor_path(root, trade_date).read_text())
+    except (FileNotFoundError, ValueError):
+        cursor = {}
+    passed = bool(readback["status"] == "complete" and receipt.get("status") in {"complete", "already_complete"}
+                  and receipt.get("collection_mode") == "per_symbol" and cursor.get("complete")
+                  and expected and set(cursor.get("attempted_symbols", [])) >= expected
+                  and store.read_manifest(trade_date) == before)
+    return {**readback, "status": "pass" if passed else "fail", "passed": passed, "read_only": True,
+            "trade_date": trade_date, "requests_made": 0, "collection_mode": "per_symbol",
+            "symbols_done": len(expected or ()) - int(readback["coverage"].get("missing_count", len(expected or ()))),
+            "symbols_total": len(expected or ()), "receipt": receipt,
+            "first_observed_at": cursor.get("first_observed_at"),
+            "bytes_compressed": int((before or {}).get("bytes") or 0),
+            "retention_days": store.declaration.retention_days}
 
 
 def verify_two_year_backfill_coverage(
@@ -1337,6 +1371,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return daily_main(argv[1:])
     if argv and argv[0] == "verify":
         return verify_main(argv[1:])
+    if argv and argv[0] == "daily-verify":
+        parser = argparse.ArgumentParser(description="Read-only per-symbol whole-market acceptance")
+        parser.add_argument("--market-data-root", type=Path, required=True)
+        parser.add_argument("--trade-date", type=date.fromisoformat, required=True)
+        args = parser.parse_args(argv[1:])
+        result = verify_whole_market_session(args.market_data_root, args.trade_date.isoformat())
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 0 if result["passed"] else 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--market-data-root", type=Path, default=None)

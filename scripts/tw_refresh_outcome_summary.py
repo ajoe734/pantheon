@@ -238,11 +238,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--step", action="append", default=[], metavar="ID=OUTCOME")
     args = parser.parse_args(argv)
     if args.broker_lease_window is not None:
-        if args.broker_lease_window in BROKER_RESUME_SCHEDULES | AFTERNOON_SCHEDULES:
+        if args.broker_lease_window in BROKER_RESUME_SCHEDULES | AFTERNOON_SCHEDULES | {""}:
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
             # Includes profile, restore, SSH setup, heartbeat stop and release/TTL headroom.
-            if not broker_collection_window_open(datetime.now(timezone.utc), 2100):
+            budget = 2100 if args.broker_lease_window in BROKER_RESUME_SCHEDULES else 155 * 60
+            if not broker_collection_window_open(datetime.now(timezone.utc), budget):
                 print("Broker collection lease not acquired: quiet or market window")
                 return 75
         return 0
