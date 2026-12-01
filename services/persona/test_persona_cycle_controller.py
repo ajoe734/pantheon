@@ -410,6 +410,26 @@ def test_normal_daily_multi_action_turn_completion_and_safe_failure(meeting_turn
     assert len(research["notes"]) == len(research["commands"]) == 2
 
 
+@pytest.mark.parametrize("internal_type_error", [False, True])
+def test_injected_daily_runner_keeps_contract_and_is_never_retried(system, internal_type_error):
+    controller, gateway, owner, pool = system
+    original = controller.turn_runner
+    calls = []
+
+    def injected(pid, prompt, session_user=None):
+        calls.append((pid, session_user))
+        if internal_type_error:
+            raise TypeError("internal runner defect")
+        return original(pid, prompt, session_user=session_user)
+
+    controller.turn_runner = injected
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    assert len(calls) == 1 and calls[0][1].startswith("daily-cycle-")
+    reason = packet["persona_cycle"]["failure_reason"]
+    assert reason == ("agent_turn_or_schema_unavailable:TypeError" if internal_type_error else None)
+    assert gateway["turns"] == (0 if internal_type_error else 1)
+
+
 def test_actual_http_deadline_after_broker_proposals_never_writes_or_retries(meeting_turn_system, monkeypatch):
     from services.persona import persona_cycle_controller as module
     from services.persona.test_meeting_action_execution import ticket, propose

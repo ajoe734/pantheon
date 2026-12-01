@@ -156,7 +156,8 @@ def test_whole_turn_deadline_closes_actual_slow_drip_http(phase, secure, tmp_pat
         server_context.load_cert_chain(cert, key)
         server.socket = server_context.wrap_socket(server.socket, server_side=True)
         trusted = ssl.create_default_context(cafile=str(cert))
-        monkeypatch.setattr(rt.ssl, "create_default_context", lambda: trusted)
+        from integrations.openclaw import deadline_transport
+        monkeypatch.setattr(deadline_transport.ssl, "_create_default_https_context", lambda *args, **kwargs: trusted)
     worker = threading.Thread(target=server.serve_forever)
     worker.start()
     try:

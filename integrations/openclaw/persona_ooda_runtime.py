@@ -13,12 +13,9 @@ exercises the real gateway and asserts a non-empty, persona-grounded decision.
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 import os
 import re
-import socket
-import ssl
 import time
 import urllib.error
 import urllib.request
@@ -26,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+from integrations.openclaw.deadline_transport import _urlopen_with_deadline
 from typing import Literal
 
 DEFAULT_GATEWAY_HTTP_URL = "http://openclaw-gateway:18789"
@@ -304,73 +302,11 @@ def _default_post(url: str, body: bytes, headers: Dict[str, str], timeout: float
         return resp.read()
 
 
-class _DeadlineReads:
-    """Same recv deadline rule as the adapter transport, without importing its CLI provider."""
-
-    deadline: float
-
-    def _remaining(self):
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("turn_timeout")
-        self.settimeout(remaining)
-
-    def recv(self, *args, **kwargs):
-        self._remaining()
-        return super().recv(*args, **kwargs)
-
-    def recv_into(self, *args, **kwargs):
-        self._remaining()
-        return super().recv_into(*args, **kwargs)
-
-
-class _DeadlineSocket(_DeadlineReads, socket.socket):
-    pass
-
-
-class _DeadlineTLS(_DeadlineReads, ssl.SSLSocket):
-    pass
-
-
 def _whole_turn_post(url: str, body: bytes, headers: Dict[str, str], timeout: float) -> bytes:
-    # Request-scoped sockets: headers and success/error bodies share one
-    # deadline, even with slow drips. No detached thread or global patches.
-    deadline = time.monotonic() + timeout
-
-    def connection(host, **kwargs):
-        secure = "context" in kwargs
-        cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
-        conn = cls(host, **kwargs)
-
-        def connect():
-            raw = socket.create_connection((conn.host, conn.port),
-                                           max(0.001, deadline - time.monotonic()), conn.source_address)
-            bounded = _DeadlineSocket(raw.family, raw.type, raw.proto, fileno=raw.detach())
-            bounded.deadline = deadline
-            bounded._remaining()
-            conn.sock = bounded
-            if conn._tunnel_host:
-                conn._tunnel()
-            if secure:
-                # Private context per opener, retaining standard certificate/hostname verification.
-                conn._context.sslsocket_class = _DeadlineTLS
-                conn.sock = conn._context.wrap_socket(conn.sock, server_hostname=conn._tunnel_host or conn.host)
-                conn.sock.deadline = deadline
-
-        conn.connect = connect
-        return conn
-
-    class HTTP(urllib.request.HTTPHandler):
-        def http_open(self, req):
-            return self.do_open(connection, req)
-
-    class HTTPS(urllib.request.HTTPSHandler):
-        def https_open(self, req):
-            return self.do_open(connection, req, context=self._context)
-
+    # Preserve the Persona post injection seam; share the adapter's verified
+    # request-scoped HTTP/HTTPS transport, including bounded HTTPError reads.
     request = urllib.request.Request(url, data=body, method="POST", headers=headers)
-    opener = urllib.request.build_opener(HTTP(), HTTPS(context=ssl.create_default_context()))
-    with opener.open(request, timeout=timeout) as response:
+    with _urlopen_with_deadline(request, timeout=timeout, deadline=time.monotonic() + timeout) as response:
         return response.read()
 
 

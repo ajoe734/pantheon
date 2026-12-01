@@ -750,8 +750,12 @@ class PersonaCycleController:
         broker = self._broker()
         session_user = f"daily-cycle-{uuid.uuid4().hex}"
         run = broker.register_run(persona_id, "daily_cycle", session_user)
-        turn = self.turn_runner(persona_id, prompt, session_user=session_user,
-                                timeout_seconds=DAILY_CYCLE_TURN_SECONDS, whole_turn_timeout=True)
+        # Transport options belong to the production daily caller. Injected
+        # runners retain their established (persona, prompt, session_user) contract;
+        # lesson/draft callers continue to use the unmodified runner as well.
+        transport_options = ({"timeout_seconds": DAILY_CYCLE_TURN_SECONDS, "whole_turn_timeout": True}
+                             if self.turn_runner is run_persona_ooda_turn else {})
+        turn = self.turn_runner(persona_id, prompt, session_user=session_user, **transport_options)
         if turn.status != "completed" or turn.persona_id != persona_id:
             reason = getattr(turn, "failure_reason", "")
             if turn.persona_id != persona_id:

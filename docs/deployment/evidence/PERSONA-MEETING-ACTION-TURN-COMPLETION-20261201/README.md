@@ -54,8 +54,10 @@ run TTL, above the new turn budget.
 
 Daily HTTP/HTTPS uses request-local sockets with an absolute recv deadline
 through response headers, success/error body reads and final parsing checks.
-The rule follows the existing adapter deadline transport without importing
-its CLI provider or changing shared socket classes. No timer or detached
+The implementation is extracted from the established adapter deadline transport
+into `integrations/openclaw/deadline_transport.py`; both callers import it without
+importing the CLI provider or changing process-global socket classes. The adapter
+keeps its `_urlopen_with_deadline` seam and Persona keeps `_whole_turn_post`. No timer or detached
 thread is created. A late reply is discarded. Daily responses must explicitly
 report completed, without errors/incomplete details. A returned model identity
 must match the requested persona; the response id is checked against the
@@ -139,3 +141,22 @@ persisted fields; shorter fixed failures use the existing reason field.
    the existing adapter transport; socket/connect/read deadlines and rejection
    of late replies do not prove a hard OS DNS stall bound. Hosted internal
    gateway routing is the verified target; there is no detached DNS worker.
+
+
+## Reopened source composition (PR #8179)
+
+The production daily transport alone receives the 180-second and whole-turn
+options. Injected `(pid, prompt, session_user=None)` runners keep their existing
+contract. No TypeError fallback reruns a turn; the unchanged pool autonomy
+regression and an internal-TypeError case verify that distinction. Lesson and
+risk draft callers retain the same runner and invocation behavior.
+
+SOURCE_WRITER_ORDER_8179_8183: #8183 owns prompt projection, retained positions
+and risk arrays, byte limits, input/time reporting, and the existing public
+`agent_turn_timeout` normalization. #8179 owns the absolute daily transport,
+completion/identity/proposal validation and multiple proposal execution.
+At this intermediate anchor #8183 remains open. Its accepted source must land
+first; then #8179 must integrate it, reuse its timeout classifier and public
+reason, resolve both shared production files once, and rerun runtime/controller,
+existing adapter and full pool suites before a fresh exact-head review binding.
+This anchor is not ready for independent approval or integration.
