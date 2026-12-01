@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import functools
+import json
+from pathlib import Path
 import tempfile
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from services.control_plane.bff.agora.performance import service as agora_perf_service
@@ -1938,6 +1941,8 @@ def test_portfolio_holdings_carry_projected_mark_and_signed_market_value(monkeyp
     assert item["currency"] is None
     assert item["average_price"] is None
     assert item["unrealized_pnl"] is None
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] is None
 
 
 def test_portfolio_holdings_without_valuation_mark_stay_unavailable(monkeypatch) -> None:
@@ -1948,6 +1953,8 @@ def test_portfolio_holdings_without_valuation_mark_stay_unavailable(monkeypatch)
     assert item["market_value"] is None
     assert item["mark_status"] == "unavailable"
     assert item["last_mark_at"] is None
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] is None
 
 
 def test_portfolio_holdings_ignore_cross_symbol_mark(monkeypatch) -> None:
@@ -1995,10 +2002,280 @@ def test_portfolio_holdings_valid_mark_then_failed_valuation_is_unavailable(monk
     assert item["market_value"] is None
     assert item["notional"] is None
     assert item["mark_status"] == "unavailable"
-    assert item["telemetry_stale"] is True
+    assert item["telemetry_stale"] is False
+    assert item["mark_unavailable_reason"] == "stale_or_future_market_marks"
+    assert item["last_known_mark_price"] == 2405.0
     # The last known quote keeps its own as-of and provenance, never the heartbeat time.
     assert item["last_mark_at"] == as_of
     assert item["mark_source_ref"] == "source-ingest://snapshots/a"
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        ("marks_unavailable", "missing_market_marks"),
+        ("marks_unavailable", "invalid_market_mark"),
+        ("marks_unavailable", "stale_or_future_market_marks"),
+        ("invalid_ledger", "open_book_missing_fill_as_of"),
+        ("invalid_ledger", "invalid_cash_ledger"),
+        ("invalid_ledger", "futures_position_missing_entry_price"),
+        ("invalid_ledger", "flat_book_missing_fill_as_of"),
+        ("invalid_drawdown_series", None),
+    ],
+)
+def test_portfolio_holdings_preserve_producer_valuation_failure_reason(monkeypatch, status, code) -> None:
+    summary = _projected_paper_summary(
+        marks=[{
+            "symbol": "2330.TW", "price": 2405.0, "as_of": _recent_as_of(),
+            "source_ref": "source-ingest://snapshots/a",
+        }],
+        extra_events=[_failed_valuation_heartbeat(status=status, code=code)],
+    )
+    (position,) = summary["positions"]
+    assert position["mark_unavailable_reason"] == (code or status)
+    (item,) = _alpha_holdings(monkeypatch, summary)
+    assert item["mark_status"] == "unavailable"
+    assert item["mark_unavailable_reason"] == (code or status)
+    assert item["last_known_mark_price"] == 2405.0
+    assert item["last_mark_at"] == _recent_as_of()
+    assert item["telemetry_stale"] is False
+    assert item["mark_price"] is None
+    assert item["market_value"] is None
+    assert item["notional"] is None
+    assert item["unrealized_pnl"] is None
+
+
+@pytest.mark.parametrize("stale_summary", [False, True])
+def test_portfolio_holdings_recorded_20261201_rows_and_telemetry_only_filter(monkeypatch, stale_summary) -> None:
+    from services.control_plane.bff.pm12 import service as pm12_service
+
+    # Selected fields from the coordinator's 2026-12-01 hosted captures;
+    # full-file SHA-256 digests are in this task's evidence.json. Values below
+    # are unchanged. Only _marks_by_symbol and the position's historical
+    # calendar/lineage blobs are omitted: the failed-valuation branch never
+    # consults those fields. Other tests cover calendar/provenance admission.
+    # Keep the fixture local so CI does not need the evidence capture paths.
+    telemetry = {
+        "rt-3252fa75": {
+            "runtime_id": "rt-3252fa75",
+            "binding_id": "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
+            "state": "active",
+            "connectivity_status": "connected",
+            "last_event_at": "2026-12-01T05:30:19Z",
+            "last_heartbeat_at": "2026-12-01T05:30:19Z",
+            "_valuation_failure": {
+                "at": "2026-12-01T05:30:03Z",
+                "code": "missing_market_marks",
+                "status": "marks_unavailable",
+                "symbols": [
+                    "2317.TWSE"
+                ]
+            },
+            "_valuation_attempt_at": "2026-12-01T05:30:03Z",
+            "positions": [
+                {
+                    "average_price": 217.5,
+                    "broker_id": "shioaji_paper",
+                    "costs": 13.947188,
+                    "currency": "TWD",
+                    "decision_id": "dec-rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4-0279d62d7b1d7abc9ec9dc15",
+                    "gross_realized_pnl": 0.0,
+                    "instrument_id": "eq:2317",
+                    "kind": "cash_share",
+                    "last_known_mark_as_of": "2026-11-30T00:00:00Z",
+                    "last_known_mark_observed_at": "2026-11-30T12:27:44Z",
+                    "last_known_mark_price": 227.5,
+                    "last_known_mark_source_ref": "source-ingest://snapshots/mss-1c7a7e3c08623fbb5d43ff46",
+                    "mark_unavailable_reason": "missing_market_marks",
+                    "multiplier": 1.0,
+                    "quantity": 45.0,
+                    "realized_pnl": -13.947188,
+                    "reason_code": "long_cash",
+                    "symbol": "2317.TWSE"
+                }
+            ],
+            "position_count": 1
+        },
+        "rt-ad81501b": {
+            "runtime_id": "rt-ad81501b",
+            "binding_id": "rb-eb74118dd3ca4b169496b1c239087512",
+            "state": "active",
+            "connectivity_status": "connected",
+            "last_event_at": "2026-12-01T05:30:17Z",
+            "last_heartbeat_at": "2026-12-01T05:30:17Z",
+            "_valuation_failure": {
+                "at": "2026-12-01T05:30:01Z",
+                "code": "missing_market_marks",
+                "status": "marks_unavailable",
+                "symbols": [
+                    "2330.TWSE"
+                ]
+            },
+            "_valuation_attempt_at": "2026-12-01T05:30:01Z",
+            "positions": [
+                {
+                    "average_price": 2225.0,
+                    "broker_id": "shioaji_paper",
+                    "costs": 30.914625,
+                    "currency": "TWD",
+                    "decision_id": "dec-rb-eb74118dd3ca4b169496b1c239087512-81dde1272972327a5f9ad0ba",
+                    "gross_realized_pnl": -175.0,
+                    "instrument_id": "eq:2330",
+                    "kind": "cash_share",
+                    "last_known_mark_as_of": "2026-11-30T00:00:00Z",
+                    "last_known_mark_observed_at": "2026-11-30T23:37:54Z",
+                    "last_known_mark_price": 2280.0,
+                    "last_known_mark_source_ref": "source-ingest://snapshots/mss-8aed75bb71a6163272c773e5",
+                    "mark_unavailable_reason": "missing_market_marks",
+                    "multiplier": 1.0,
+                    "quantity": 6.0,
+                    "realized_pnl": -205.914625,
+                    "reason_code": "long_cash",
+                    "symbol": "2330.TWSE"
+                }
+            ],
+            "position_count": 1
+        },
+        "rt-3b65a843": {
+            "runtime_id": "rt-3b65a843",
+            "binding_id": "rb-2b0df30559154a93902c209b0318d95c",
+            "state": "active",
+            "connectivity_status": "connected",
+            "last_event_at": "2026-12-01T05:30:20Z",
+            "last_heartbeat_at": "2026-12-01T05:30:20Z",
+            "_valuation_failure": {
+                "at": "2026-12-01T05:30:03Z",
+                "code": "missing_market_marks",
+                "status": "marks_unavailable",
+                "symbols": [
+                    "0050.TWSE"
+                ]
+            },
+            "_valuation_attempt_at": "2026-12-01T05:30:03Z",
+            "positions": [
+                {
+                    "average_price": 92.8,
+                    "broker_id": "shioaji_paper",
+                    "costs": 28.770291,
+                    "currency": "TWD",
+                    "decision_id": "dec-rb-2b0df30559154a93902c209b0318d95c-9d17dba79fd300fa0a35ac89",
+                    "gross_realized_pnl": -9.65,
+                    "instrument_id": "eq:0050",
+                    "kind": "cash_share",
+                    "last_known_mark_as_of": "2026-11-30T00:00:00Z",
+                    "last_known_mark_observed_at": "2026-11-30T12:27:44Z",
+                    "last_known_mark_price": 96.9,
+                    "last_known_mark_source_ref": "source-ingest://snapshots/mss-6c4d752c0f64bbe4560bcae0",
+                    "mark_unavailable_reason": "missing_market_marks",
+                    "multiplier": 1.0,
+                    "quantity": 215.0,
+                    "realized_pnl": -38.420291,
+                    "reason_code": "long_cash",
+                    "symbol": "0050.TWSE"
+                }
+            ],
+            "position_count": 1
+        }
+    }
+    saved_rows = [
+        {
+            "holding_id": "rt-3252fa75:2317.TWSE",
+            "runtime_id": "rt-3252fa75",
+            "capital_pool_id": "pool-persona-paper-039ad01f8bcd2b4aa466",
+            "persona_id": "persona-6507750312870d03a241",
+            "symbol": "2317.TWSE",
+            "instrument_id": "eq:2317",
+            "quantity": 45.0,
+            "average_price": 217.5,
+            "realized_pnl": -13.947188,
+            "mark_source_ref": "source-ingest://snapshots/mss-1c7a7e3c08623fbb5d43ff46"
+        },
+        {
+            "holding_id": "rt-ad81501b:2330.TWSE",
+            "runtime_id": "rt-ad81501b",
+            "capital_pool_id": "pool-persona-paper-06d4775a9b6a8f63b311",
+            "persona_id": "persona-2448c7053e33ea48da47",
+            "symbol": "2330.TWSE",
+            "instrument_id": "eq:2330",
+            "quantity": 6.0,
+            "average_price": 2225.0,
+            "realized_pnl": -205.914625,
+            "mark_source_ref": "source-ingest://snapshots/mss-8aed75bb71a6163272c773e5"
+        },
+        {
+            "holding_id": "rt-3b65a843:0050.TWSE",
+            "runtime_id": "rt-3b65a843",
+            "capital_pool_id": "pool-persona-paper-a81b4fd15944698341aa",
+            "persona_id": "persona-ee7112a829d38b9135ac",
+            "symbol": "0050.TWSE",
+            "instrument_id": "eq:0050",
+            "quantity": 215.0,
+            "average_price": 92.8,
+            "realized_pnl": -38.420291,
+            "mark_source_ref": "source-ingest://snapshots/mss-6c4d752c0f64bbe4560bcae0"
+        }
+    ]
+    stale_runtime_id = "rt-3252fa75"
+    if stale_summary:
+        # Negative control: only the telemetry freshness flag is changed.
+        telemetry[stale_runtime_id]["stale"] = True
+    runtimes = []
+    for row in saved_rows:
+        summary = telemetry[row["runtime_id"]]
+        runtimes.append({
+            "id": summary["binding_id"],
+            "binding_id": summary["binding_id"],
+            "runtime_id": row["runtime_id"],
+            "capital_pool_id": row["capital_pool_id"],
+            "persona_id": row["persona_id"],
+            # Lookup metadata is absent from the saved responses, so provide a
+            # test-local reference; recorded fixture values stay unchanged.
+            "persona_capital_binding_id": f"binding-{row['runtime_id']}",
+            "status": "active",
+            "deployment_stage": "paper",
+        })
+    monkeypatch.setattr(pm12_service, "_default_utc_now", lambda: "2026-12-01T06:50:33Z")
+    client = _portfolio_store(monkeypatch, extra_runtime_bindings=runtimes, telemetry=telemetry)
+    params = {"runtime_id": ",".join(telemetry)}
+    response = client.get("/bff/management/portfolio-book/holdings", headers=HEADERS, params=params)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    items = {row["runtime_id"]: row for row in data["items"]}
+    assert len(items) == 3
+    expected_prices = {"rt-3252fa75": 227.5, "rt-ad81501b": 2280.0, "rt-3b65a843": 96.9}
+    for saved in saved_rows:
+        row = items[saved["runtime_id"]]
+        is_stale = stale_summary and row["runtime_id"] == stale_runtime_id
+        for field in ("holding_id", "symbol", "instrument_id", "quantity", "average_price", "realized_pnl"):
+            assert row[field] == saved[field]
+        assert row["telemetry_stale"] is is_stale
+        assert row["source_status"] == ("stale" if is_stale else "ok")
+        assert row["risk_state"] == ("stale_telemetry" if is_stale else "paper_exposure")
+        assert [issue["code"] for issue in row["source_issues"]] == (["STALE_TELEMETRY"] if is_stale else [])
+        assert row["mark_status"] == "unavailable"
+        assert row["mark_unavailable_reason"] == "missing_market_marks"
+        assert row["last_known_mark_price"] == expected_prices[row["runtime_id"]]
+        assert row["last_mark_at"] == "2026-11-30T00:00:00Z"
+        assert row["mark_source_ref"] == saved["mark_source_ref"]
+        for field in ("mark_price", "market_value", "notional", "unrealized_pnl"):
+            assert row[field] is None
+    assert data["summary"]["stale_row_count"] == int(stale_summary)
+    assert data["summary"]["source_coverage"]["stale_row_count"] == int(stale_summary)
+    for filter_value in (True, False):
+        filtered = client.get(
+            "/bff/management/portfolio-book/holdings", headers=HEADERS,
+            params={**params, "stale_telemetry": str(filter_value).lower()},
+        )
+        assert filtered.status_code == 200, filtered.text
+        filtered_data = filtered.json()["data"]
+        expected_ids = {stale_runtime_id} if stale_summary else set()
+        if not filter_value:
+            expected_ids = set(telemetry) - expected_ids
+        assert {row["runtime_id"] for row in filtered_data["items"]} == expected_ids
+        assert filtered_data["summary"]["holding_count"] == len(expected_ids)
+        expected_stale_count = int(stale_summary and filter_value)
+        assert filtered_data["summary"]["stale_row_count"] == expected_stale_count
+        assert filtered_data["summary"]["source_coverage"]["stale_row_count"] == expected_stale_count
 
 
 def test_portfolio_holdings_expired_mark_is_stale_not_available(monkeypatch) -> None:
@@ -2007,7 +2284,9 @@ def test_portfolio_holdings_expired_mark_is_stale_not_available(monkeypatch) -> 
     summary = _projected_paper_summary(marks=marks)
     (item,) = _alpha_holdings(monkeypatch, summary)
     assert item["mark_status"] == "stale"
-    assert item["telemetry_stale"] is True
+    assert item["telemetry_stale"] is False
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] == 2405.0
     assert item["mark_price"] is None
     assert item["market_value"] is None
     assert item["notional"] is None
@@ -2061,7 +2340,9 @@ def test_portfolio_holdings_producer_value_portfolio_expired_counterexample(monk
         telemetry=summary,
     )
     assert entry["mark_status"] == "unavailable"
-    assert entry["telemetry_stale"] is True
+    assert entry["telemetry_stale"] is False
+    assert entry["mark_unavailable_reason"] == "stale_or_future_market_marks"
+    assert entry["last_known_mark_price"] == 2405.0
     assert entry["mark_price"] is None
     assert entry["market_value"] is None
     assert entry["notional"] is None
@@ -2090,6 +2371,8 @@ def test_portfolio_holdings_later_valid_snapshot_recovers_after_failure(monkeypa
     (item,) = _alpha_holdings(monkeypatch, summary)
     assert item["mark_status"] == "available"
     assert item["mark_price"] == 2410.0
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] is None
 
 
 _CLOSING_FILL = {
@@ -2298,7 +2581,9 @@ def test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar
     assert pre_item["side"] == "short"
     assert pre_item["quantity"] == -2.0
     assert pre_item["mark_status"] == "stale"
-    assert pre_item["telemetry_stale"] is True
+    assert pre_item["telemetry_stale"] is False
+    assert pre_item["mark_unavailable_reason"] is None
+    assert pre_item["last_known_mark_price"] == 2385.0
     assert pre_item["mark_price"] is None
     assert pre_item["market_value"] is None
     assert pre_item["notional"] is None
@@ -2480,7 +2765,9 @@ def test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar
     missed_session_body = _holdings_for(monkeypatch, [h12_runtime], {h12_runtime_id: projected_76062})
     (missed_item,) = missed_session_body["data"]["items"]
     assert missed_item["mark_status"] == "stale"
-    assert missed_item["telemetry_stale"] is True
+    assert missed_item["telemetry_stale"] is False
+    assert missed_item["mark_unavailable_reason"] is None
+    assert missed_item["last_known_mark_price"] == 2385.0
     assert missed_item["mark_price"] is None
     assert missed_item["market_value"] is None
     assert missed_item["notional"] is None
@@ -2959,7 +3246,9 @@ def test_portfolio_holdings_stock_future_daily_settlement_mark_is_judged_by_futu
 def test_portfolio_holdings_stock_future_with_telemetry_mark_stale_stays_stale(monkeypatch) -> None:
     item = _ssf_holdings(monkeypatch, _ssf_hosted_summary(mark_stale=True))
     assert item["mark_status"] == "stale"
-    assert item["telemetry_stale"] is True
+    assert item["telemetry_stale"] is False
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] == 97.1
 
 
 def test_portfolio_holdings_net_realized_plus_unrealized_equals_ledger_net_pnl(monkeypatch) -> None:

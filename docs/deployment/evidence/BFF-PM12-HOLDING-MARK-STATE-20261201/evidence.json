@@ -1,0 +1,170 @@
+{
+  "task_id": "BFF-PM12-HOLDING-MARK-STATE-20261201",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC6 WP6.3",
+  "scope": "Holdings quote diagnostics and telemetry-only freshness; serving binding, cockpit, valuation producer and market admission unchanged.",
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter provisioned; imports verified from foreign cwd."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py",
+      "exit_code": 2,
+      "result": "Initial collection failed on misplaced new assertions; corrected before final verification."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py",
+      "exit_code": 1,
+      "result": "76 passed, 8 new failure-reason cases failed because the fixture had no prior quote. Existing regressions and exact recorded rows passed."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py -k 'preserve_producer_valuation_failure_reason or recorded_20261201'",
+      "exit_code": 1,
+      "result": "2 passed, 8 failed; new quote fixture missing required source_ref, so producer ignored it. Fixed fixture provenance; no product or existing test relaxed."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py -k 'preserve_producer_valuation_failure_reason or recorded_20261201'",
+      "exit_code": 0,
+      "result": "10 passed, 74 deselected in 6.81s."
+    },
+    {
+      "command": "git fetch --no-tags origin dev && git rebase origin/dev",
+      "exit_code": 0,
+      "result": "Rebased cleanly onto 74719df64; no serving-binding or cockpit changes in task diff."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py",
+      "exit_code": 0,
+      "result": "87 passed, 3 existing dependency deprecation warnings in 48.73s after current-dev rebase. Includes full 84-case portfolio suite and 3 bounded owner-read regressions."
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD; SHA-256 plus JSON equality of both embedded captures against original source files",
+      "exit_code": 0,
+      "result": "Previous-head whitespace check and full capture SHA-256/JSON comparison passed. Full payloads subsequently removed from manifest in reviewer rework; see fixture_provenance."
+    },
+    {
+      "command": "SHA-256 comparison of fixture_provenance.source_files plus field-by-field equality of extracted test fixtures against prior committed captures",
+      "exit_code": 0,
+      "result": "Both source file digests match; all retained telemetry/position and baseline expected fields equal their recorded values. Omitted input fields explicitly enumerated in fixture_provenance."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter and pytest verified from foreign cwd with no PYTHONPATH."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py",
+      "exit_code": 0,
+      "result": "Rework verification: 87 passed, 3 existing dependency deprecation warnings in 46.14s; terminal exit 0 collected."
+    },
+    {
+      "command": "AST comparison of assertions to fd59ec18 and embedded fixture literal values to original capture files; SHA-256 comparison of source_files",
+      "exit_code": 0,
+      "result": "All 794 assertions unchanged. Both capture digests match. Every retained fixture field equals its original recorded value; omitted fields are enumerated above."
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base 74719df64 --head ddf8a67a0; git diff --check",
+      "exit_code": 0,
+      "result": "Evidence cap passes after rework anchor: 145 evidence lines (cap 400). No whitespace errors. Final changes add only fixture formatting and this verification summary."
+    },
+    {
+      "command": "git fetch --no-tags origin dev; git merge --no-ff --no-commit origin/dev; compare scoped product/test blobs to 9e73ad97c",
+      "exit_code": 0,
+      "result": "Handoff admission observed dev advance to bc958f5c5 (three commits changing only docs/operations/problem-register.md). Merged current dev without conflict; product, contract and tests identical to the verified 9e73ad97c head. No repeated tests needed for doc-only base movement."
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "coordinator",
+    "requires": "Release containing this task and FE-PORTFOLIO-MARK-STATE-LABEL-20261201; read-only probe while a stale or unavailable quote exists. No hosted access by this worker."
+  },
+  "runtime_budget": {
+    "cadence": "Existing holdings reads only; no new route, job, writer or downstream call.",
+    "size": "Two nullable fields per holdings item, bounded by the existing position reason code and numeric quote.",
+    "count": "Existing holdings item count and pagination unchanged.",
+    "growth_per_day": 0,
+    "cap": "No new retained runtime state.",
+    "cleanup": "Response lifetime only; no storage registration required."
+  },
+  "changed_assertions": [
+    {
+      "test": "test_portfolio_holdings_valid_mark_then_failed_valuation_is_unavailable",
+      "assertion": "item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "unavailable; stale_or_future_market_marks; last known 2405.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_expired_mark_is_stale_not_available",
+      "assertion": "item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "stale; null failure reason; last known 2405.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_producer_value_portfolio_expired_counterexample",
+      "assertion": "entry[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "unavailable; stale_or_future_market_marks; last known 2405.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar_projection",
+      "assertion": "pre_item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "telemetry mark_stale; null failure reason; last known 2385.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar_projection",
+      "assertion": "missed_item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "BFF calendar rejection; null failure reason; last known 2385.0",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    },
+    {
+      "test": "test_portfolio_holdings_stock_future_with_telemetry_mark_stale_stays_stale",
+      "assertion": "item[telemetry_stale]: true -> false",
+      "reason": "BFF-PM12-HOLDING-MARK-STATE-20261201: quote-only failure/staleness is not STALE_TELEMETRY.",
+      "added_assertions": "stock future stale; null failure reason; last known 97.1",
+      "retained": "Existing mark status, amounts and provenance checks preserved."
+    }
+  ],
+  "residual_findings": [
+    {
+      "finding": "Telemetry runtime_summary emits mark_unavailable_reason on a failed valuation only inside the matching prior-mark branch. With no prior quote, _valuation_failure is stored but the position row omits its reason, so this BFF change returns null as contracted.",
+      "source": "services/telemetry/runtime_summary.py:_rebuild_positions (matching mark branch around line 645)",
+      "reproduction": "_projected_paper_summary(marks=None, extra_events=[_failed_valuation_heartbeat()]) has a position with no mark_unavailable_reason.",
+      "disposition": "Out of scoped BFF artifacts; coordinator must attach the missing producer reason case to its owning register class before closing the chain. No producer edit in this task."
+    }
+  ],
+  "fixture_provenance": {
+    "source_files": [
+      {
+        "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/portfolio-mark-label-20261201/hosted_telemetry_summaries_20261201T0535Z.json",
+        "sha256": "f7fb77264d71525e6ce9cbb613e02bce42ededc1fc2f4c4504486988345afb0c"
+      },
+      {
+        "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/portfolio-mark-label-20261201/hosted_bff_holdings_20261201T0650Z.json",
+        "sha256": "302741848f8a35d434bae21967999b3aaa8aebcd61754030a3f21e821f6e3cbc"
+      }
+    ],
+    "capture": "Coordinator read-only hosted captures; BFF 974ba2921; no worker hosted verification. Full payloads remain at source_files with SHA-256 digests above; no full payload is embedded in this manifest.",
+    "test_fixture": "Recorded input fields and baseline expected fields are embedded in test_portfolio_holdings_recorded_20261201_rows_and_telemetry_only_filter. Only _marks_by_symbol and last_known_mark_calendar_evidence/last_known_mark_lineage are omitted from telemetry; failed-valuation projection does not read them. All retained values equal the captures; lookup binding metadata alone is synthetic. All existing output/filter/coverage assertions retained."
+  },
+  "implementation": {
+    "telemetry_stale": "True iff source_issues contains STALE_TELEMETRY. Existing stale_telemetry filter and stale_row_count already consume this flag and now follow its corrected meaning without duplicate filter logic.",
+    "mark_unavailable_reason": "Copy nullable position failure code only in existing failed-valuation branch; other mark states return null.",
+    "last_known_mark_price": "For nonavailable marks preserve position last_known_mark_price, or the quote price before BFF clears a stale mark; available marks return null.",
+    "null_rules": "Existing mark_price, market_value, notional and unrealized_pnl rules remain unchanged."
+  },
+  "review": {
+    "status": "pending",
+    "reviewer": "Claude2",
+    "manifest": "This committed evidence.json is the handoff review manifest. No independent approval or hosted acceptance claimed.",
+    "rework": "Claude2 reopened fd59ec18 for evidence-file cap violation (3089 added lines vs 400). Reduced to summary plus full-file digests and extracted test fixture; no product change or output assertion removed."
+  }
+}
