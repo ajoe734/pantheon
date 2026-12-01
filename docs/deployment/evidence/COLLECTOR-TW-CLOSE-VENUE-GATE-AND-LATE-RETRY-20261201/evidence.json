@@ -18,7 +18,7 @@
   "implementation": [
     "One host-keyed flock/timestamp gate in PolicyEnforcedFetcher for TWSE/TPEx request hosts and export.arxiv.org; all runner units, listing and composite arXiv use state/request-gates. The separate arXiv lock implementation is removed. Hold single connection through response and reserve at least policy interval after completion, including exceptions.",
     "Dynamic survivorship factory is composed inside the runner gate-wiring wrapper; config.py is a necessary additional routing artifact so trading-suspension cannot bypass the gate.",
-    "Missing venues retry every 20 minutes after 17:00 through the final 23:00 minute; already-captured venue has no further requests. Existing 429 daily retry/authorization pause logic unchanged. Resets and parse failures stay retryable.",
+    "Missing venues retry once per Taipei calendar 20-minute slot after 17:00 through the final 23:00 slot, independent of uneven process start latency; that final slot admits starts before 23:05 and publishes captured or gave_up. Already-captured venues and duplicate slot calls make no request. Existing 429 daily retry/authorization pause logic unchanged. Resets and parse failures stay retryable.",
     "Existing collector-state.json stores two latest-date venue snapshots; existing status.json and bundles/status.json publish captured/retrying/gave_up (plus disabled), last_reason, attempt_count, first_failure_at and last_attempt_at. bundle.py is a necessary publication artifact; source status writes and route-error updates share the existing state lock.",
     "Each venue ledger atomically retains newest 400 dates on write using the existing JSON helper with temp cleanup; timer, service comment, CLI help, README and storage budgets updated."
   ],
@@ -63,6 +63,32 @@
       "command": "python3 -m compileall -q deploy/collector/collector_stack; git diff --check",
       "exit_status": 0,
       "result": "passed"
+    },
+    {
+      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python -m pytest -q deploy/collector/tests",
+      "exit_status": 0,
+      "result": "346 passed, 6 skipped in 49.67s after jitter/grace revision; all batches collected to terminal exit."
+    },
+    {
+      "command": "Copy revised test_close_capture_venue_gate.py into an isolated git archive a00aea5ede8f69c889af96ab9c43bbf943fa4954 deploy/collector; from archive cwd with PYTHONPATH=<archive>/deploy/collector, timeout 60 <task-venv>/bin/python -m pytest -q deploy/collector/tests/test_close_capture_venue_gate.py -k \"late_slots or delayed_final\"",
+      "exit_status": 1,
+      "expected_failure": true,
+      "result": "5 failed, 10 deselected in 0.85s: three jitter cases return late_cooldown; two delayed-final cases return outside_window. Running from archive cwd avoids repository pytest pythonpath overriding the baseline."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/collector-gate-storage-revision.json",
+      "exit_status": 0,
+      "result": "passed; zero failures after revision; storage budgets unchanged."
+    },
+    {
+      "command": "python3 -m compileall -q deploy/collector/collector_stack; git diff --check",
+      "exit_status": 0,
+      "result": "passed after jitter/grace revision."
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head 202a66f15",
+      "exit_status": 0,
+      "result": "production +173/-57 net +116; test +206/-38 net +168; docs/evidence +210/-18 net +192 before this evidence-only update."
     }
   ],
   "runtime_budget": {
@@ -94,5 +120,13 @@
       "owner": "77b586b6",
       "finding": "Late collector recovery does not itself replay the 10:00Z refused persona pool publications; persona-loop owner retains disposition recorded in register PR 8178."
     }
-  ]
+  ],
+  "review_revision": {
+    "reopened_head": "a00aea5ede8f69c889af96ab9c43bbf943fa4954",
+    "reviewer": "Claude",
+    "defect": "An elapsed-time 1200-second cooldown skipped scheduled ticks when process start latency decreased, including the final 23:00 attempt; starts after the final minute returned outside_window without publishing gave_up.",
+    "fix": "Compare last_attempt_at to the current Taipei HH:00/20/40 slot start. Keep one attempt per slot and allow the final tick before 23:05; final failures publish gave_up. No new schedule, writer or state field.",
+    "coverage": "All 19 slots from 17:00 to 23:00, alternating 6/4-second latency, final delays 4/65/299 seconds, duplicate slot suppression, final recovery and final failure at 23:01, no requests at 23:05 or 23:20. TPEx captures once and is skipped thereafter.",
+    "runtime_budget": "Unchanged: 18 extra scheduled attempts/venue/trading day, 36 aggregate; five-minute final grace adds no slot or scheduled tick."
+  }
 }
