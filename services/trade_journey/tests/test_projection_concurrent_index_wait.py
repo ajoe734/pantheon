@@ -303,6 +303,27 @@ def test_unexpected_invalid_index_fails_closed_without_changes(
     assert _schema_state(postgres_dsn, schema) == before  # nothing dropped or built
 
 
+def test_valid_ccnew_residue_fails_closed_unchanged(
+    postgres_dsn: str, prepared_schema: str
+) -> None:
+    import psycopg
+
+    schema = prepared_schema
+    stray = "idx_journeys_tenant_env_last_occurred_journey_ccnew"
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        conn.execute(
+            f"CREATE INDEX {stray} ON {schema}.journeys "
+            "(tenant_id, environment, last_occurred_at DESC, journey_id DESC)"
+        )
+    before = _schema_state(postgres_dsn, schema)
+
+    store = ProjectionStore(postgres_dsn, schema=schema, bootstrap=False)
+    with pytest.raises(ProjectionConcurrentIndexError) as raised:
+        store.bootstrap_schema()
+    assert raised.value.phase == "preflight" and raised.value.index == stray
+    assert _schema_state(postgres_dsn, schema) == before  # oid/definition/validity unchanged
+
+
 def _other_table_index(dsn: str, schema: str, *, valid: bool) -> int:
     """Create a same-named migration index on loop_runs; return its oid."""
     import psycopg

@@ -1056,6 +1056,17 @@ class ProjectionStore:
             _run(sql + " ORDER BY c.relname", params, deadline=deadline)
             return [row[0] for row in cur.fetchall()]
 
+        def _reindex_residue(*, deadline: float) -> list[str]:
+            # REINDEX CONCURRENTLY leftovers, valid or not, are never expected.
+            _run(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relkind IN ('i','I') "
+                "AND c.relname ~ '_cc(new|old)[0-9]*$' ORDER BY 1",
+                (schema,),
+                deadline=deadline,
+            )
+            return [row[0] for row in cur.fetchall()]
+
         def _drop(name: str, *, deadline: float) -> None:
             _run(f'DROP INDEX CONCURRENTLY IF EXISTS "{schema}"."{name}"', deadline=deadline)
 
@@ -1076,6 +1087,17 @@ class ProjectionStore:
                     f"(wrong table or definition): {', '.join(mismatched)}. Nothing was changed; "
                     "inspect and resolve them manually.",
                     index=mismatched[0], phase="preflight", cleanup="not_attempted",
+                )
+            try:
+                residue_idx = _reindex_residue(deadline=main_deadline)
+            except Exception as exc:  # noqa: BLE001
+                _fail("Could not read _ccnew/_ccold residue.", index=None, phase="preflight",
+                      cleanup="not_attempted", cause=exc)
+            if residue_idx:
+                _fail(
+                    "REINDEX _ccnew/_ccold index residue exists (valid or INVALID): "
+                    f"{', '.join(residue_idx)}. Nothing was changed; inspect and resolve it manually.",
+                    index=residue_idx[0], phase="preflight", cleanup="not_attempted",
                 )
             unexpected = [name for name in invalid if name not in known]
             if unexpected:
@@ -1138,6 +1160,7 @@ class ProjectionStore:
                 not_valid = [row[0] for row in cur.fetchall()]
                 not_valid += [n for n in _invalid_indexes(None, deadline=final_deadline) if n not in not_valid]
                 not_valid += [n for n in _mismatches(final_deadline) if n not in not_valid]
+                not_valid += [n for n in _reindex_residue(deadline=final_deadline) if n not in not_valid]
             except Exception as exc:  # noqa: BLE001
                 _fail("Could not verify index validity.", index=None, phase="verify",
                       cleanup="not_needed", cause=exc)
