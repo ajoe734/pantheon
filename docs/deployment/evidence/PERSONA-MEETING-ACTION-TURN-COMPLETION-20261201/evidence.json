@@ -137,7 +137,7 @@
     "acceptance/probes/meeting-action-followthrough",
     "docs/deployment/evidence/PERSONA-MEETING-ACTION-EXECUTION-20261123/probe.py"
   ],
-  "validated_base_sha": "75812f2d4e4e80c0d1b8279edddb62bf9e28e4cc",
+  "validated_base_sha": "88edc824d72ccf1c18e96b0204b7f34d90b7c2c4",
   "source_sha256": {
     "integrations/openclaw/deadline_transport.py": "76f42791b77532e5f3b3f150f8f70794bad9fb36f74c978a8edc55b4891c7856",
     "integrations/openclaw/persona_ooda_runtime.py": "7d949d1ee0f2420226bd847b968976b4b25ea110968aa03369b9e3e43b75ebf2",
@@ -168,5 +168,12 @@
     "composition-closure-harness.log": "d979a36b390f3098626e5e64a892c8a528c0f086653d941bc58acd34afad4f15",
     "composition-inventory.log": "585d962d0f58631d754f67901f2e14ae2a29fce24ee96c94dc8ab43cac5bcfb2",
     "composition-runtime.log": "a6d6093e5338e12ffb37994ec0f05339b3f6ac65344f5e783d0140e1676f3348"
+  },
+  "post_validation_base_refresh": {
+    "previous_base": "75812f2d4e4e80c0d1b8279edddb62bf9e28e4cc",
+    "current_base": "88edc824d72ccf1c18e96b0204b7f34d90b7c2c4",
+    "upstream_delta": "PR #8178 changes only docs/operations/problem-register.md; all six tested source/test SHA256 and final logs rechecked unchanged.",
+    "reason": "Handoff correctly rejected 9b482ca43 because dev advanced; merge current base before new exact-head admission.",
+    "verification": "Source/log hash checks, JSON, scoped diff, whitespace and diff-budget; no runtime change requiring a test repeat."
   }
 }

@@ -185,3 +185,8 @@ Accepted #8183 replay projects 226933 bytes/day (three packets) versus the
 original 370857 bytes/day. No new post-deploy sizing measurement is claimed;
 the same 30-day/1000-record cap and cleanup apply. All four residual findings
 above remain assigned to their existing coordinator domains.
+
+After final tests, dev advanced to `88edc824d72ccf1c18e96b0204b7f34d90b7c2c4`
+with PR #8178 (problem register only). This base is merged for fresh exact-head
+admission. Every tested source/test and final log hash remains unchanged;
+manifest, scoped diff and whitespace checks were repeated.
