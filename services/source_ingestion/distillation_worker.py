@@ -46,7 +46,6 @@ from services.source_ingestion.seed_materializer import (
 )
 from services.source_ingestion.hypothesis_card import (
     DAILY_CAP_REACHED,
-    COMPILER_CONTRACT_DEFECT,
     COMPILER_ONLY_DEFECTS,
     COMPILER_NULL_EMPTY_MARKET_DEFECT,
     ExtractionOutcome,

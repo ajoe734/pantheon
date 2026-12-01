@@ -258,10 +258,10 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
     outcome = proposal.get("outcome")
     reason = str(proposal.get("reason") or "")[:300]
     if outcome == NOT_EXPRESSIBLE:
-        return NOT_EXPRESSIBLE, reason or "model_declared_not_expressible", "", None
+        return NOT_EXPRESSIBLE, "model_declared_not_expressible", "", None
     if outcome == NEEDS_DATA:
         ds = str(proposal.get("dataset") or "")
-        if not _DATASET_RE.match(ds):
+        if ds and not _DATASET_RE.fullmatch(ds):
             return NOT_EXPRESSIBLE, "needs_data_invalid_dataset_name", "", None
         return NEEDS_DATA, reason, ds, None
     if outcome != "factor_rule":
@@ -376,11 +376,13 @@ def _canonical_expression_siblings(node: Any) -> Any:
         raise ValueError("ambiguous_expression_node")
     if len(active) == 1:
         keys = active[0]
-        valid = (isinstance(node.get("op"), str) and bool(node["op"])
-                 and isinstance(node.get("args"), list)) if "op" in keys else (
-                     isinstance(node.get(next(iter(keys))), str) and bool(node[next(iter(keys))])
-                     if "const" not in keys else isinstance(node.get("const"), (int, float))
-                     and not isinstance(node.get("const"), bool))
+        if "op" in keys:
+            valid = isinstance(node.get("op"), str) and bool(node["op"]) and isinstance(node.get("args"), list)
+        elif "const" in keys:
+            valid = isinstance(node.get("const"), (int, float)) and not isinstance(node.get("const"), bool)
+        else:
+            value = node.get(next(iter(keys)))
+            valid = isinstance(value, str) and bool(value)
         if valid:
             node = {k: v for k, v in node.items()
                     if k not in _EXPRESSION_KEYS or k in keys or not _empty_node_value(v)}
@@ -600,7 +602,8 @@ class HypothesisCompiler:
                 proposal = structured
         kind, reason, dataset, artifact = validate_proposal(proposal, card=card)
         if kind == NEEDS_DATA:
-            self._store.count_needs_data(dataset, key)
+            if dataset:
+                self._store.count_needs_data(dataset, key)
             self._store.record_outcome(key, NEEDS_DATA, reason, dataset)
             if self._ledger is not None:
                 self._ledger.record(sid, NEEDS_DATA, reason, usage=usage)
@@ -628,10 +631,10 @@ def _proposal_schema() -> dict:
     # Recursive AST legality is decided by parse_factor_expression. References
     # cannot be resolved by the adapter: keep nested args open objects and show
     # a generated, validator-checked recursive example alongside this schema.
-    expr = _object_schema({"ref": {"type": ["string", "null"]},
-                           "const_param": {"type": ["string", "null"]},
+    expr = _object_schema({"ref": {"type": ["string", "array", "null"]},
+                           "const_param": {"type": ["string", "array", "null"]},
                            "const": {"type": ["number", "string", "array", "null"]},
-                           "op": {"type": ["string", "null"]},
+                           "op": {"type": ["string", "array", "null"]},
                            "args": {"type": ["array", "null"], "items": {"type": "object"}}}, ())
     nullable_expr = {**expr, "type": ["object", "null"]}
     param = expr
