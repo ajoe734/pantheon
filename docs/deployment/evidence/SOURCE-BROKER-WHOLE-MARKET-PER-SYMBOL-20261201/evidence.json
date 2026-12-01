@@ -1,10 +1,10 @@
 {
   "schema_version": "task_evidence.v1",
   "task": "SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201",
-  "owner": "Codex",
+  "owner": "Antigravity",
   "reviewer": "Claude",
   "register_class": "WP3.1/WP3.3 tw_broker_top whole market (market-data owner cb4f6795)",
-  "delivery_state": "Unmerged PR #8175; current dev integrated and mechanical register conflict resolved; fresh exact-head Claude review and CI required. No deployment or hosted acceptance claimed.",
+  "delivery_state": "Unmerged PR #8175; Smoke acceptance test-only fixture isolation applied under audited artifact-contract addition and latest dev synced; fresh exact-head Claude review and CI required. No deployment or hosted acceptance claimed.",
   "operator_decision": "2026-12-01: use per-symbol collection on the current FinMind plan; no upgrade. Hosted workers are read-only and must not dispatch deployment/refresh workflows. Two-year bulk backfill stays disabled and out of scope.",
   "acceptance": {
     "1_current_plan_collection": {
@@ -205,81 +205,21 @@
   },
   "local_readonly_probe_preparation_python": "import json, os\nfrom pathlib import Path\nfrom services.source_ingestion.daily_bars_store import DailyBarsStore\nfrom services.source_ingestion.finmind_broker_backfill import verify_whole_market_session\nm=json.loads(Path('/tmp/source-broker-scale-result.json').read_text())\nroot=Path(m['temporary_data_root']); day='2026-11-30'\nrows=[{'market':'TWSE','symbol':str(1000+i)+'.TW','trade_date':day,'volume':1,\n       'open':1,'high':1,'low':1,'close':1,'source_id':f'scale:{i}',\n       'content_hash':f'fixture:{i}'} for i in range(2600)]\nDailyBarsStore(root).write_day(day, rows, ingest_run_id='local-scale-universe')\nbefore={str(p):(p.stat().st_size,p.stat().st_mtime_ns) for p in root.rglob('*') if p.is_file()}\nos.environ['PANTHEON_EXTERNAL_EGRESS']='deny';os.environ['FINMIND_API_TOKEN']=''\nproof=verify_whole_market_session(root,day)\nafter={str(p):(p.stat().st_size,p.stat().st_mtime_ns) for p in root.rglob('*') if p.is_file()}\nassert proof['passed'] and before==after, proof\nproof.pop('receipt')\nPath('/tmp/source-broker-scale-readonly-result.json').write_text(json.dumps(proof,indent=2))\nprint(json.dumps(proof))\n",
   "validation_revision_20261201_runtime_review": [
-    {
-      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py -q --disable-warnings",
-      "result": "23 passed in5.11s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
-      "result": "137 passed in24.46s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings",
-      "result": "21 passed, 145 deselected in 5.75s (final post-budget-adjustment run)",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-      "result": "50 passed in67.38s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings",
-      "result": "4 passed,291 deselected in2.78s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 300 env PYTHONPATH=<task-worktree> /tmp/source-survivorship-window-venv/bin/python /tmp/source-broker-scale-two-windows.py",
-      "result": "2600/2600;104000 rows;100% persisted coverage;2 windows;2600 requests;119.447s actual local wall time; assumptions/script/measurements recorded",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 60 env PYTHONPATH=<task-worktree> /tmp/source-survivorship-window-venv/bin/python /tmp/broker-scale-readonly.py",
-      "result": "pass; real daily_bars fixture;2600/2600 persisted readback;egress deny and no token;data files unchanged",
-      "exit_code": 0
-    },
-    {
-      "command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check",
-      "result": "pass;failures=[]",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 pytest source legacy suites + entire scripts/test_deploy_nonprod_vm.py -q -k 'not unrelated'",
-      "result": "timeout exit124 at66%; NOT passed. Replaced by complete focused source/whole_market batches above. No failing assertion reported before timeout.",
-      "exit_code": 124
-    },
-    {
-      "command": "First focused refresh test batch after schedule revision",
-      "result": "1 failed,20 passed: old test assumed only != schedule terms and10:30Z broker execution. Updated in declared artifact to check dedicated/manual execution and afternoon exclusion; final run passes.",
-      "exit_code": 1
-    },
-    {
-      "command": "python3 scripts/dev/provision_python_distribution.py; python3 scripts/dev/provision_python_distribution.py --check-only",
-      "result": "Task-scoped .venv-pantheon provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd imports verified without PYTHONPATH",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
-      "result": "160 passed in 32.75s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings",
-      "result": "21 passed, 145 deselected in 6.51s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings",
-      "result": "4 passed, 291 deselected in 2.77s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py scripts/test_deploy_nonprod_vm.py -q -k 'not unrelated' --disable-warnings",
-      "result": "timeout exit124; NOT passed. The earlier standalone 50-test workflow batch passed; provisioned-interpreter focused deploy batch passed separately. No assertion failure reported before timeout.",
-      "exit_code": 124
-    }
+    {"command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py -q --disable-warnings", "result": "23 passed in5.11s", "exit_code": 0},
+    {"command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings", "result": "137 passed in24.46s", "exit_code": 0},
+    {"command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings", "result": "21 passed, 145 deselected in 5.75s (final post-budget-adjustment run)", "exit_code": 0},
+    {"command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings", "result": "50 passed in67.38s", "exit_code": 0},
+    {"command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings", "result": "4 passed,291 deselected in2.78s", "exit_code": 0},
+    {"command": "timeout 300 env PYTHONPATH=<task-worktree> /tmp/source-survivorship-window-venv/bin/python /tmp/source-broker-scale-two-windows.py", "result": "2600/2600;104000 rows;100% persisted coverage;2 windows;2600 requests;119.447s actual local wall time; assumptions/script/measurements recorded", "exit_code": 0},
+    {"command": "timeout 60 env PYTHONPATH=<task-worktree> /tmp/source-survivorship-window-venv/bin/python /tmp/broker-scale-readonly.py", "result": "pass; real daily_bars fixture;2600/2600 persisted readback;egress deny and no token;data files unchanged", "exit_code": 0},
+    {"command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check", "result": "pass;failures=[]", "exit_code": 0},
+    {"command": "timeout 180 pytest source legacy suites + entire scripts/test_deploy_nonprod_vm.py -q -k 'not unrelated'", "result": "timeout exit124 at66%; NOT passed. Replaced by complete focused source/whole_market batches above. No failing assertion reported before timeout.", "exit_code": 124},
+    {"command": "First focused refresh test batch after schedule revision", "result": "1 failed,20 passed: old test assumed only != schedule terms and10:30Z broker execution. Updated in declared artifact to check dedicated/manual execution and afternoon exclusion; final run passes.", "exit_code": 1},
+    {"command": "python3 scripts/dev/provision_python_distribution.py; python3 scripts/dev/provision_python_distribution.py --check-only", "result": "Task-scoped .venv-pantheon provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd imports verified without PYTHONPATH", "exit_code": 0},
+    {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings", "result": "160 passed in 32.75s", "exit_code": 0},
+    {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings", "result": "21 passed, 145 deselected in 6.51s", "exit_code": 0},
+    {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings", "result": "4 passed, 291 deselected in 2.77s", "exit_code": 0},
+    {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py scripts/test_deploy_nonprod_vm.py -q -k 'not unrelated' --disable-warnings", "result": "timeout exit124; NOT passed. The earlier standalone 50-test workflow batch passed; provisioned-interpreter focused deploy batch passed separately. No assertion failure reported before timeout.", "exit_code": 124}
   ],
   "ci_red_repair_20261201": {
     "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46612413639/job/142540737809",
@@ -291,41 +231,13 @@
     "dev_base": "ef377fab861353f8579224511d88c4d1602462e9",
     "dev_integration_commit": "d7efbf5a0",
     "validation": [
-      {
-        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py::test_next_run_restores_the_bounded_runtime_a_dead_run_left_before_recording_its_own -q --disable-warnings",
-        "result": "Before repair: reproduced whole_market_run_no_receipt_rc_0; 1 failed in 3.19s",
-        "exit_code": 1
-      },
-      {
-        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
-        "result": "160 passed in 42.43s",
-        "exit_code": 0
-      },
-      {
-        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-        "result": "Timeout exit 124 with 120 progress dots and no assertion failure reported; NOT passed. Replaced by bounded focused refresh and standalone workflow batches.",
-        "exit_code": 124
-      },
-      {
-        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings",
-        "result": "21 passed, 145 deselected in 10.19s",
-        "exit_code": 0
-      },
-      {
-        "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q --disable-warnings",
-        "result": "293 passed, 2 skipped in 511.14s; entire file passed including all twelve CI-failing lifecycle/restoration scenarios and dedicated whole-market shell tests",
-        "exit_code": 0
-      },
-      {
-        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-        "result": "50 passed in 65.16s",
-        "exit_code": 0
-      },
-      {
-        "command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --task-id SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201",
-        "result": "Passed; storage manifest failures=[]; current dev merged; only scoped CI fixture and evidence changes in this repair",
-        "exit_code": 0
-      }
+      {"command": "timeout 90 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py::test_next_run_restores_the_bounded_runtime_a_dead_run_left_before_recording_its_own -q --disable-warnings", "result": "Before repair: reproduced whole_market_run_no_receipt_rc_0; 1 failed in 3.19s", "exit_code": 1},
+      {"command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings", "result": "160 passed in 42.43s", "exit_code": 0},
+      {"command": "timeout 300 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings", "result": "Timeout exit 124 with 120 progress dots and no assertion failure reported; NOT passed. Replaced by bounded focused refresh and standalone workflow batches.", "exit_code": 124},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings", "result": "21 passed, 145 deselected in 10.19s", "exit_code": 0},
+      {"command": "timeout 600 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q --disable-warnings", "result": "293 passed, 2 skipped in 511.14s; entire file passed including all twelve CI-failing lifecycle/restoration scenarios and dedicated whole-market shell tests", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings", "result": "50 passed in 65.16s", "exit_code": 0},
+      {"command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --task-id SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201", "result": "Passed; storage manifest failures=[]; current dev merged; only scoped CI fixture and evidence changes in this repair", "exit_code": 0}
     ],
     "hosted_proof": "Still pending normal deployment and scheduled collection; no deploy/refresh dispatch authorized or performed by this worker.",
     "review_status": "Ready for fresh exact-head Claude review; prior approval is not reused. CI checks on the pushed new head and canonical integrator merge remain pending."
@@ -336,28 +248,35 @@
     "merge_commit": "706bcade586ffe49f6123af8ddaa4481f9a929db",
     "resolution": "Only docs/operations/problem-register.md conflicted. Preserve latest dev provider-plan diagnosis and separate backfill decision; append the existing per-symbol task instance unchanged. A byte comparison against latest dev after removing that instance passes. All existing source/test/workflow/quota/storage-manifest artifacts are byte-identical to previous reviewed head.",
     "validation": [
-      {
-        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
-        "result": "160 passed in 38.09s",
-        "exit_code": 0
-      },
-      {
-        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings",
-        "result": "21 passed, 145 deselected in 11.82s",
-        "exit_code": 0
-      },
-      {
-        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings",
-        "result": "4 passed, 291 deselected in 4.42s",
-        "exit_code": 0
-      },
-      {
-        "command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --task-id SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201",
-        "result": "All checks passed; storage failures=[]; latest dev is an ancestor; reviewed implementation unchanged",
-        "exit_code": 0
-      }
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings", "result": "160 passed in 38.09s", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings", "result": "21 passed, 145 deselected in 11.82s", "exit_code": 0},
+      {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings", "result": "4 passed, 291 deselected in 4.42s", "exit_code": 0},
+      {"command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --task-id SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201", "result": "All checks passed; storage failures=[]; latest dev is an ancestor; reviewed implementation unchanged", "exit_code": 0}
     ],
     "residual_findings": "Existing hosted measurement and shared-lease residual findings remain open under the same owning chain; no new defect found during composition. Worker performed no deploy/refresh dispatch.",
     "review_status": "Fresh exact-head review required from Claude; previous head approval is not reused."
+  },
+  "ci_smoke_acceptance_repair_20261201": {
+    "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46643960566/job/142658406131",
+    "failed_head": "91db5441fcee772e8cebcd3646ad2ef3e506d18a",
+    "ci_result": "Smoke acceptance failed in Shard 3 (4 failed / 3500 ran in scripts/ci_source_ingestion_test_shards.py)",
+    "artifact_contract_amendment": "Human/Ops added services/source_ingestion/tests/test_finmind_taiwan_connectors.py via governed artifact-contract and reopened task for Antigravity.",
+    "root_cause": "Under shard-wide SOURCE_INGEST_DATA_DIR set per shard by scripts/ci_source_ingestion_test_shards.py, test_live_fetcher_raises_quota_error_on_http_402 recorded blocked_until=+3600s in <SOURCE_INGEST_DATA_DIR>/market_data_store/progress/finmind_request_budget.json, failing the 4 subsequent FinMindLiveFetcher tests in test_finmind_taiwan_connectors.py.",
+    "repair": "Strictly test-only per-test tmp_path isolation of SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT in test_finmind_taiwan_connectors.py::_allow_guarded_urls (also imported by test_finmind_broker_readback_provenance.py), test_finmind_broker_backfill.py::_outside_taiwan_market_hours, and test_finmind_broker_whole_market_per_symbol.py::small_market. Production _shared_finmind_budget() keeps the SOURCE_INGEST_DATA_DIR fallback unchanged with no pytest bypass; zero production diff vs approved head 91db5441f.",
+    "fixture_commit": "d8cb4dc08",
+    "dev_base": "d98db30acf8fd660749e24a27c52f12bca69f92b",
+    "dev_merge_commit": "727237903",
+    "validation": [
+      {"command": "SOURCE_INGEST_DATA_DIR=<tmp> .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_readback_provenance.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py", "result": "Before repair: reproduced exact 4 failures (4 failed, 53 passed in 7.14s) with blocked_until written to <SOURCE_INGEST_DATA_DIR>/market_data_store/progress/finmind_request_budget.json", "exit_code": 1},
+      {"command": "SOURCE_INGEST_DATA_DIR=<tmp> timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_readback_provenance.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py", "result": "After repair on merged head 727237903: 57 passed in 6.71s; shared_budget_written=NO", "exit_code": 0},
+      {"command": "SOURCE_INGEST_DATA_DIR=<tmp> timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_readback_provenance.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_broker_backfill.py services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py", "result": "After repair on merged head 727237903: 126 passed in 34.30s; shared_budget_written=NO", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings", "result": "160 passed in 42.51s (post-fix tree d2a163ab4)", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings", "result": "50 passed in 69.38s (post-fix tree d2a163ab4)", "exit_code": 0},
+      {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings; timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings", "result": "21 passed (5.98s) and 4 passed (2.67s) on merged head 727237903", "exit_code": 0},
+      {"command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --task-id SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "result": "All passed; storage manifest failures=[]; zero production diff vs 91db5441f; evidence line count within 400-line cap", "exit_code": 0},
+      {"command": "timeout 480 .venv-pantheon/bin/python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --python .venv-pantheon/bin/python3 -- --disable-warnings", "result": "Timed out at exit 124 (NOT counted as passed); shards reached 65-89% with 0 failures observed and shard-0/1/3 budget=NO; full 4-shard CI run will complete in Branch CI Gate on pushed head.", "exit_code": 124}
+    ],
+    "residual_findings": "Existing hosted measurement and shared-lease residual findings remain open under the same owning chain; no new defect found. Worker performed no deploy/refresh dispatch.",
+    "review_status": "Ready for fresh exact-head Claude review; prior approval is not reused."
   }
 }
