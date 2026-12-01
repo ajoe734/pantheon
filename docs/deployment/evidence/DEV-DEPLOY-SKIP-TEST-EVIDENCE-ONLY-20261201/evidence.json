@@ -1,11 +1,10 @@
 {
   "task_id": "DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201",
-  "status": "blocked",
+  "status": "inventory_complete_implementation_in_progress",
   "delivery_state": "unmerged",
   "inventory": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
-  "origin_dev_sha": "82426939a355e03bdd9babb41fb2f06290caf167",
-  "implementation": "No selector rule change: required service-class safety conflicts with six-file skip acceptance. Inventory only.",
-  "blocker": "Acceptance 2 requires each service-test class with any reader or parent walk to stay a build input. The controller runtime hashes both service test classes. Acceptance 5 nevertheless requires a six-file compare containing both classes to skip with count 6. The brief forbids working around an incorrect item; an operator clarification is required before implementing finer per-service exceptions or changing acceptance 5.",
+  "origin_dev_sha": "74719df6447ba6e379836ee811c2a47a78088df3",
+  "implementation": "Owner clarified file/package coverage; completed inventory first. No selector rule changed in this anchor; discovery helpers are prepared for the required guard.",
   "validation": [
     {
       "command": "timeout 120s python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
@@ -119,12 +118,13 @@
   "residual_findings": [
     {
       "finding": "Source controller runtime artifact digest includes service tests.",
-      "disposition": "In-scope blocker for WP1.4; no product identity-policy modification authorized. Pipeline coordinator must clarify class granularity or real-row expected result."
+      "disposition": "Retain services/source_ingestion/ as a build input under clarified WP1.4 scope; no digest or service change. Prior class-wide blocker resolved by owner clarification."
     },
     {
       "finding": "Controller config lists evidence root without a found consumer.",
-      "disposition": "Unverified reader lead only, not a declared active scan or a separately diagnosed defect."
+      "disposition": "Classified as unused configuration: source_dirs is stored but not consumed; inventory records exact lines and production distiller defaults."
     }
   ],
-  "next_action": "Operator/pipeline owner resolves acceptance 2 versus 5, then existing task resumes. Claude2 remains assigned reviewer. Do not mark done or fabricate hosted evidence."
+  "next_action": "Implement explicit retained-input list, candidate exclusions and guard; replay the real six-file compare then hand PR #8152 to Claude2.",
+  "prior_blocker": "Acceptance 2 requires each service-test class with any reader or parent walk to stay a build input. The controller runtime hashes both service test classes. Acceptance 5 nevertheless requires a six-file compare containing both classes to skip with count 6. The brief forbids working around an incorrect item; an operator clarification is required before implementing finer per-service exceptions or changing acceptance 5."
 }

@@ -1,5 +1,11 @@
 from copy import deepcopy
+import ast
+import fnmatch
+from hashlib import sha256
+import json
 from pathlib import Path
+import re
+import subprocess
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -511,6 +517,136 @@ def test_summary_reports_deployed_and_acceptance_separately():
 
 
 from scripts.auto_deploy_dev_pair import is_non_build_input, summary_lines
+
+
+# Inventory/guard discovery uses source only: never import a service or execute a walk.
+BUILD_INPUT_INVENTORY = (
+    "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/"
+    "build-input-inventory.json"
+)
+_WALK_METHODS = {"glob", "rglob", "walk", "iglob", "iterdir", "listdir", "scandir"}
+_CANDIDATE_REF = re.compile(
+    r"docs/deployment/evidence(?:/[^\s\"'`,;()\[\]]*)?"
+    r"|(?:services|acceptance)/[^\s\"'`,;()\[\]]*(?:/tests/[^\s\"'`,;()\[\]]*|/test_[^\s\"'`,;()\[\]]*|/conftest\.py)"
+    r"|(?:services|acceptance)\.[\w.]*\btest_[\w.]*"
+)
+
+
+def _candidate_class(path):
+    parts = Path(path).parts
+    if path.startswith("docs/deployment/evidence/"):
+        return "evidence"
+    if len(parts) == 2 and parts[0] == "acceptance" and parts[-1].startswith("test_") and path.endswith(".py"):
+        return "acceptance_pytest"
+    if parts and parts[0] == "services" and (
+        "tests" in parts[1:-1] or parts[-1] == "conftest.py"
+        or (parts[-1].startswith("test_") and path.endswith(".py"))
+    ):
+        return "service_test"
+    return None
+
+
+def _guard_source_paths(root):
+    # COPY . brings these sources into the image. Respect the repository's actual
+    # dockerignore; tests and the candidate evidence corpus are data being classified.
+    ignored = [s.strip().rstrip("/") for s in (root / ".dockerignore").read_text().splitlines()
+               if s.strip() and not s.startswith("#")]
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True,
+                             capture_output=True, text=True).stdout.split("\0")
+    for path in sorted(filter(None, tracked)):
+        parts = Path(path).parts
+        if any(fnmatch.fnmatchcase(path, pattern) or path.startswith(pattern + "/")
+               or ("/" not in pattern and any(fnmatch.fnmatchcase(p, pattern) for p in parts))
+               for pattern in ignored):
+            continue
+        if "tests" in parts or Path(path).name.startswith("test_") or Path(path).name == "conftest.py":
+            continue
+        if _candidate_class(path) or not (root / path).is_file():
+            continue
+        # Documentation JSON is a record, not executable code/configuration. Python
+        # and shell examples are still audited because COPY . includes them.
+        if parts[0] == "docs" and Path(path).suffix not in {".py", ".sh"}:
+            continue
+        if Path(path).suffix in {".py", ".sh", ".json", ".yaml", ".yml"} or "Dockerfile" in Path(path).name:
+            yield path
+
+
+def _reader_sites(path, source):
+    """Find imports, candidate path expressions and *all* directory enumeration sites.
+
+    Unknown sites fail the guard. Reviewed non-readers and walks over external data
+    carry a scope fingerprint: changing the function or module path bindings requires
+    re-auditing it, including when an unchanged glob now points at a different root.
+    """
+    if not path.endswith(".py"):
+        signature = sha256(source.encode()).hexdigest()
+        for line, text in enumerate(source.splitlines(), 1):
+            if text.lstrip().startswith("#"):
+                continue
+            if _CANDIDATE_REF.search(text) or re.search(r"\bfind\s+[^\n]*-(?:name|type)|\b(?:rglob|glob|walk|iterdir|listdir|scandir)\(", text):
+                yield {"file": path, "line": line, "kind": "configuration_or_shell",
+                       "expression": text.strip(), "scope_sha256": signature}
+        return
+    tree = ast.parse(source, filename=path)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    bindings = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign, ast.Import, ast.ImportFrom))]
+    binding_signature = "\n".join(ast.dump(n, include_attributes=False) for n in bindings)
+    signatures = {}
+
+    def site(node, kind, expression):
+        scope = node
+        while scope in parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = parents[scope]
+        if scope not in signatures:
+            signature = ast.dump(scope, include_attributes=False) + "\n" + binding_signature
+            signatures[scope] = sha256(signature.encode()).hexdigest()
+        return {"file": path, "line": node.lineno, "kind": kind,
+                "expression": expression, "scope_sha256": signatures[scope]}
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.Import):
+                modules = [n.name for n in node.names]
+            else:
+                package = Path(path).with_suffix("").parts[:-1]
+                prefix = ".".join(package[:len(package) - node.level + 1]) if node.level else ""
+                module = ".".join(filter(None, (prefix, node.module)))
+                modules = [module] + [module + "." + n.name for n in node.names]
+            for module in modules:
+                target = module.replace(".", "/") + ".py"
+                if _candidate_class(target):
+                    yield site(node, "import", target)
+        if isinstance(node, ast.Call):
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else (
+                node.func.id if isinstance(node.func, ast.Name) else "")
+            if name in _WALK_METHODS:
+                yield site(node, "walk", ast.unparse(node))
+        # Include joined paths (ROOT / 'docs' / 'deployment' / 'evidence'),
+        # adjacent literals and f-strings, as well as dynamic-import module strings.
+        if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+            if isinstance(parents.get(node), (ast.JoinedStr, ast.BinOp)):
+                continue
+            if isinstance(node, ast.Constant) and not isinstance(node.value, str):
+                continue
+            if isinstance(node, ast.Constant) and isinstance(parents.get(node), ast.Expr):
+                continue  # docstrings/comments do not read paths
+            expression = node.value if isinstance(node, ast.Constant) else ast.unparse(node)
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                expression = "/".join(n.value for n in _flatten_path(node)
+                                      if isinstance(n, ast.Constant) and isinstance(n.value, str))
+            for match in _CANDIDATE_REF.finditer(expression):
+                yield site(node, "path_reference", match.group(0).rstrip("/"))
+
+
+def _flatten_path(node):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _flatten_path(node.left) + _flatten_path(node.right)
+    return [node]
+
+
+def _repository_reader_sites(root):
+    return [site for path in _guard_source_paths(root)
+            for site in _reader_sites(path, (root / path).read_text())]
 
 
 @pytest.mark.parametrize("path", [
