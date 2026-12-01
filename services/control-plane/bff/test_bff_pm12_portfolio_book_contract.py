@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import functools
+import json
+from pathlib import Path
+
+import pytest
 import tempfile
 from typing import Any
 
@@ -1939,6 +1943,8 @@ def test_portfolio_holdings_carry_projected_mark_and_signed_market_value(monkeyp
     assert item["average_price"] is None
     assert item["unrealized_pnl"] is None
 
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] is None
 
 def test_portfolio_holdings_without_valuation_mark_stay_unavailable(monkeypatch) -> None:
     summary = _projected_paper_summary(marks=None)
@@ -1949,6 +1955,8 @@ def test_portfolio_holdings_without_valuation_mark_stay_unavailable(monkeypatch)
     assert item["mark_status"] == "unavailable"
     assert item["last_mark_at"] is None
 
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] is None
 
 def test_portfolio_holdings_ignore_cross_symbol_mark(monkeypatch) -> None:
     summary = _projected_paper_summary(
@@ -1995,7 +2003,9 @@ def test_portfolio_holdings_valid_mark_then_failed_valuation_is_unavailable(monk
     assert item["market_value"] is None
     assert item["notional"] is None
     assert item["mark_status"] == "unavailable"
-    assert item["telemetry_stale"] is True
+    assert item["telemetry_stale"] is False
+    assert item["mark_unavailable_reason"] == "stale_or_future_market_marks"
+    assert item["last_known_mark_price"] == 2405.0
     # The last known quote keeps its own as-of and provenance, never the heartbeat time.
     assert item["last_mark_at"] == as_of
     assert item["mark_source_ref"] == "source-ingest://snapshots/a"
@@ -2007,7 +2017,9 @@ def test_portfolio_holdings_expired_mark_is_stale_not_available(monkeypatch) -> 
     summary = _projected_paper_summary(marks=marks)
     (item,) = _alpha_holdings(monkeypatch, summary)
     assert item["mark_status"] == "stale"
-    assert item["telemetry_stale"] is True
+    assert item["telemetry_stale"] is False
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] == 2405.0
     assert item["mark_price"] is None
     assert item["market_value"] is None
     assert item["notional"] is None
@@ -2061,7 +2073,9 @@ def test_portfolio_holdings_producer_value_portfolio_expired_counterexample(monk
         telemetry=summary,
     )
     assert entry["mark_status"] == "unavailable"
-    assert entry["telemetry_stale"] is True
+    assert entry["telemetry_stale"] is False
+    assert entry["mark_unavailable_reason"] == "stale_or_future_market_marks"
+    assert entry["last_known_mark_price"] == 2405.0
     assert entry["mark_price"] is None
     assert entry["market_value"] is None
     assert entry["notional"] is None
@@ -2100,6 +2114,8 @@ _CLOSING_FILL = {
     "metadata": {"symbol": "2330.TW"},
 }
 
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] is None
 
 def _alpha_holdings_response(monkeypatch, summary):
     client = _portfolio_store(monkeypatch, telemetry={"runtime-alpha": summary})
@@ -2298,7 +2314,9 @@ def test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar
     assert pre_item["side"] == "short"
     assert pre_item["quantity"] == -2.0
     assert pre_item["mark_status"] == "stale"
-    assert pre_item["telemetry_stale"] is True
+    assert pre_item["telemetry_stale"] is False
+    assert pre_item["mark_unavailable_reason"] is None
+    assert pre_item["last_known_mark_price"] == 2385.0
     assert pre_item["mark_price"] is None
     assert pre_item["market_value"] is None
     assert pre_item["notional"] is None
@@ -2480,7 +2498,9 @@ def test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar
     missed_session_body = _holdings_for(monkeypatch, [h12_runtime], {h12_runtime_id: projected_76062})
     (missed_item,) = missed_session_body["data"]["items"]
     assert missed_item["mark_status"] == "stale"
-    assert missed_item["telemetry_stale"] is True
+    assert missed_item["telemetry_stale"] is False
+    assert missed_item["mark_unavailable_reason"] is None
+    assert missed_item["last_known_mark_price"] == 2385.0
     assert missed_item["mark_price"] is None
     assert missed_item["market_value"] is None
     assert missed_item["notional"] is None
@@ -2959,7 +2979,9 @@ def test_portfolio_holdings_stock_future_daily_settlement_mark_is_judged_by_futu
 def test_portfolio_holdings_stock_future_with_telemetry_mark_stale_stays_stale(monkeypatch) -> None:
     item = _ssf_holdings(monkeypatch, _ssf_hosted_summary(mark_stale=True))
     assert item["mark_status"] == "stale"
-    assert item["telemetry_stale"] is True
+    assert item["telemetry_stale"] is False
+    assert item["mark_unavailable_reason"] is None
+    assert item["last_known_mark_price"] == 97.1
 
 
 def test_portfolio_holdings_net_realized_plus_unrealized_equals_ledger_net_pnl(monkeypatch) -> None:

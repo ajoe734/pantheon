@@ -1207,10 +1207,12 @@ def _management_portfolio_holding_entry(
     # quote time and must not make a missing mark look fresh.
     position_mark_as_of = _management_dict_value(position, "mark_as_of")
     mark_status = "available" if mark_price is not None else "unavailable"
+    mark_unavailable_reason = None
     last_mark_at = ""
     if _management_dict_value(position, "mark_unavailable_reason"):
         # Failed valuation: the last known quote is provenance only.
         mark_status = "unavailable"
+        mark_unavailable_reason = _management_optional_text(position.get("mark_unavailable_reason"))
         last_mark_at = str(_management_dict_value(position, "last_known_mark_as_of") or "")
     elif position.get("mark_stale") is True:
         mark_status = "stale"
@@ -1307,7 +1309,14 @@ def _management_portfolio_holding_entry(
             )
             or ""
         )
+    last_known_mark_price = None
     if mark_status != "available":
+        last_known_mark_price = _management_as_float(
+            _management_first_non_empty(
+                _management_dict_value(position, "last_known_mark_price"),
+                mark_price if mark_status == "stale" else None,
+            )
+        )
         mark_price = None
         market_value = None
         # Unrealized PnL is mark minus cost; without a usable mark it is unknown.
@@ -1391,8 +1400,7 @@ def _management_portfolio_holding_entry(
         "source_row_count": position_source_count,
         "source_issues": source_issues,
         "telemetry_available": bool(telemetry_dict),
-        "telemetry_stale": mark_status != "available" and bool(last_mark_at)
-        or any(issue.get("code") == "STALE_TELEMETRY" for issue in source_issues),
+        "telemetry_stale": any(issue.get("code") == "STALE_TELEMETRY" for issue in source_issues),
         "risk_state": risk_state,
         "capital_scope": capital_scope,
         "last_mark_at": last_mark_at or None,
@@ -1400,6 +1408,8 @@ def _management_portfolio_holding_entry(
             position, "mark_source_ref", "last_known_mark_source_ref"
         ),
         "mark_status": mark_status,
+        "mark_unavailable_reason": mark_unavailable_reason,
+        "last_known_mark_price": last_known_mark_price,
         "reason_code": _management_optional_text(position.get("reason_code")),
         "decision_id": _management_optional_text(position.get("decision_id")),
         "links": links,
