@@ -7,13 +7,13 @@
   "delivery": {
     "repository": "ajoe734/pantheon",
     "branch": "task/SUP-REJECTION-NOTE-NEGATION-20261201",
-    "base_sha": "3fad3471b6e9ed9c5c30a7ab28175c4874a78cfb",
+    "base_sha": "74719df6447ba6e379836ee811c2a47a78088df3",
     "scope": "Development tooling shared audit predicate; source review pending. No runtime promotion or hosted acceptance performed."
   },
   "implementation": [
     "Keep REVOCATION_NOTE_MARKERS unchanged and interpret each occurrence only in _is_rejection_note, already used by load_approval_record for merge and integration_resume_error.",
-    "Ignore occurrences preceded by whole-word no/not/without/nothing in the same sentence/clause prefix; the internal not in do not merge is never in the prefix.",
-    "Punctuation . ! ? ; comma, newline and but/however/yet/and reset negation scope. Any separate non-negated occurrence still revokes.",
+    "Ignore a marker only when immediately preceded by whole-word no/not/without/nothing and optional source/review/code/further/any/marked modifiers separated by whitespace or slashes; the internal not in do not merge is never in the prefix.",
+    "Negation in unrelated prose cannot suppress an instruction even in the same clause. Every occurrence is checked independently, and any occurrence without tightly bound negation still revokes.",
     "Existing audit rows are interpreted on read. No new event type, waiver, audit rewrite, second marker list, or ai_status.py change.",
     "Typed reopen/assign and explicit instructions remain non-resumable; an environment blocker alone remains resumable."
   ],
@@ -91,23 +91,23 @@
   },
   "verification": [
     {
-      "command": "timeout 90s python3 -m unittest scripts.git.test_task_review_merge_gate -q",
+      "command": "python3 scripts/dev/provision_python_distribution.py",
       "exit_code": 0,
-      "result": "129 tests passed in 7.685s"
+      "result": "Checkout-scoped editable distribution provisioned and verified from foreign cwd without PYTHONPATH."
     },
     {
-      "command": "timeout 180s python3 -m unittest scripts.test_ai_status.ReviewApprovedWorkflowTests -q",
+      "command": "timeout 90s .venv-pantheon/bin/python3 -m unittest scripts.git.test_task_review_merge_gate -q",
       "exit_code": 0,
-      "result": "176 tests passed in 2.839s"
+      "result": "129 tests passed in 9.993s"
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m unittest scripts.test_ai_status.ReviewApprovedWorkflowTests -q",
+      "exit_code": 0,
+      "result": "176 tests passed in 3.598s"
     },
     {
       "command": "git diff --check",
       "exit_code": 0
-    },
-    {
-      "check": "Read-only Python comparison of origin/dev module and working-tree module against the identical nine-event fixture",
-      "exit_code": 0,
-      "result": "Baseline incorrectly non-resumable note revocation; fixed resumable blocker."
     }
   ],
   "test_integrity": {
@@ -128,8 +128,29 @@
   },
   "operator_acceptance_pending": [
     "Promote the command runtime through the existing governed process to a commit containing this fix and record that runtime commit.",
-    "Coordinator runs resume_integration for FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130; confirm review_approved, then owner finalizes and archives done.",
+    "AC6 needs coordinator disposition: the named target was already archived done at 2026-12-01T07:16:20Z through merged-review recovery, before this fix runtime promotion. Do not reopen terminal work or claim this historical recovery exercised the new predicate.",
     "This evidence records functional local proof only; it does not claim deployed or accepted delivery."
   ],
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "class": "RC4 WP4.3",
+      "finding": "AC6 names a resume/finalize exercise on a target that is already terminal. The source fix and local replay cannot establish post-promotion acceptance.",
+      "evidence": "AI_NAME=Codex \"$PANTHEON_COMMAND_ROOT/scripts/ai-status.sh\" show FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130 returned source=archive, terminal_outcome=completed, archived_at=2026-12-01T07:16:20Z; recovery PR #8151 merged as 74719df6447ba6e379836ee811c2a47a78088df3.",
+      "required_actor": "Coordinator",
+      "disposition": "Pending coordinator decision on a read-only runtime replay or other acceptance disposition after governed runtime promotion. This worker does not change the task acceptance contract or reopen archived work."
+    }
+  ],
+  "review_rework": {
+    "reopened_head": "074c943447411c42cfb15d3103c9bd2493578abd",
+    "reviewer": "Claude2",
+    "finding": "Clause-wide negation suppressed genuine instructions after unrelated negated prose.",
+    "regressions": [
+      "Hosted checks did not run so do not merge",
+      "Not ready: changes requested",
+      "Coverage is not sufficient so changes required",
+      "Cannot approve without tests so changes required"
+    ],
+    "fix": "Bind negation immediately to each marker through a small explicit modifier vocabulary. Keep the existing nothing marked changes-required assertion and all other assertions unchanged.",
+    "verification": "All four regressions now revoke merge authority and refuse command_resume_integration without state or audit mutation. Two additional same-clause/multiple-occurrence controls prevent an earlier negated marker hiding a later instruction."
+  }
 }

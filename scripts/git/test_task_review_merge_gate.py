@@ -490,6 +490,12 @@ class ApprovedPathTests(unittest.TestCase):
     def test_instruction_occurrences_cannot_be_hidden_by_other_negation(self) -> None:
         task = task_row(review_binding=approval_binding())
         for message in (
+            "Hosted checks did not run so do not merge",
+            "Not ready: changes requested",
+            "Coverage is not sufficient so changes required",
+            "Cannot approve without tests so changes required",
+            "No changes required so do not merge until hosted checks pass",
+            "No changes required changes requested on head abc1234",
             "Do not merge.",
             "DO NOT MERGE until the hosted probe passes",
             "do-not-merge: head drift on the PR",

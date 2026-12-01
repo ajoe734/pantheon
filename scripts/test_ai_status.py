@@ -11205,7 +11205,14 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
     def test_resume_integration_replays_pr_1144_negated_note_and_instruction(self) -> None:
         from scripts.git.test_task_review_merge_gate import research_refusals_events
 
-        for note in (None, "Changes required: tests miss the hosted shape"):
+        for note in (
+            None,
+            "Changes required: tests miss the hosted shape",
+            "Hosted checks did not run so do not merge",
+            "Not ready: changes requested",
+            "Coverage is not sufficient so changes required",
+            "Cannot approve without tests so changes required",
+        ):
             with self.subTest(note=note):
                 events = research_refusals_events(note)
                 binding = events[1]["review_binding"]
