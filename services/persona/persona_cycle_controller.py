@@ -764,9 +764,12 @@ class PersonaCycleController:
                 raise ToolRecordError(f"persona_tools_blocked:model_auth_failed:model={turn.model}")
             raise ValueError("agent_turn_unavailable")
         record = broker.run_record(run["run_ref"])
+        # The broker resolves this registered session to one host run; its
+        # public record omits session_user. Bind the successful HTTP response
+        # id to that host run as well as the unique registered run_ref below.
         if isinstance(record, Mapping) and (
-                record.get("session_user") != session_user
-                or (getattr(turn, "response_id", "") and record.get("run_id") != turn.response_id)):
+                getattr(turn, "response_id", "") and record.get("run_id")
+                and record.get("run_id") != turn.response_id):
             raise ToolRecordError("tool_record_ambiguous")
         if tool_use is not None and isinstance(record, Mapping):
             tool_use.update(run_ref=run["run_ref"], run_id=record.get("run_id"))

@@ -13,10 +13,12 @@ exercises the real gateway and asserts a non-empty, persona-grounded decision.
 from __future__ import annotations
 
 import hashlib
-import importlib
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -302,15 +304,73 @@ def _default_post(url: str, body: bytes, headers: Dict[str, str], timeout: float
         return resp.read()
 
 
+class _DeadlineReads:
+    """Same recv deadline rule as the adapter transport, without importing its CLI provider."""
+
+    deadline: float
+
+    def _remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("turn_timeout")
+        self.settimeout(remaining)
+
+    def recv(self, *args, **kwargs):
+        self._remaining()
+        return super().recv(*args, **kwargs)
+
+    def recv_into(self, *args, **kwargs):
+        self._remaining()
+        return super().recv_into(*args, **kwargs)
+
+
+class _DeadlineSocket(_DeadlineReads, socket.socket):
+    pass
+
+
+class _DeadlineTLS(_DeadlineReads, ssl.SSLSocket):
+    pass
+
+
 def _whole_turn_post(url: str, body: bytes, headers: Dict[str, str], timeout: float) -> bytes:
-    # Reuse the existing request-scoped transport: connect, response headers,
-    # success/error body reads all share one deadline, including slow drips.
-    # No process-global socket changes, timer, detached thread or second turn.
+    # Request-scoped sockets: headers and success/error bodies share one
+    # deadline, even with slow drips. No detached thread or global patches.
     deadline = time.monotonic() + timeout
-    transport = importlib.import_module("services.openclaw-gateway-adapter.assistant_openclaw_provider")
+
+    def connection(host, **kwargs):
+        secure = "context" in kwargs
+        cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+        conn = cls(host, **kwargs)
+
+        def connect():
+            raw = socket.create_connection((conn.host, conn.port),
+                                           max(0.001, deadline - time.monotonic()), conn.source_address)
+            bounded = _DeadlineSocket(raw.family, raw.type, raw.proto, fileno=raw.detach())
+            bounded.deadline = deadline
+            bounded._remaining()
+            conn.sock = bounded
+            if conn._tunnel_host:
+                conn._tunnel()
+            if secure:
+                # Private context per opener, retaining standard certificate/hostname verification.
+                conn._context.sslsocket_class = _DeadlineTLS
+                conn.sock = conn._context.wrap_socket(conn.sock, server_hostname=conn.host)
+                conn.sock.deadline = deadline
+
+        conn.connect = connect
+        return conn
+
+    class HTTP(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(connection, req)
+
+    class HTTPS(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(connection, req, context=self._context)
+
     request = urllib.request.Request(url, data=body, method="POST", headers=headers)
-    with transport._urlopen_with_deadline(
-            request, timeout=max(0.001, deadline - time.monotonic()), deadline=deadline) as response:
+    opener = urllib.request.build_opener(HTTP(), HTTPS(context=ssl.create_default_context()))
+    with opener.open(request, timeout=timeout) as response:
         return response.read()
 
 
@@ -372,11 +432,16 @@ def run_persona_ooda_turn(
             err_body = exc.read().decode("utf-8", errors="replace")[:4000]
         except Exception:  # noqa: BLE001
             err_body = ""
+        finally:
+            if whole_turn_timeout:
+                exc.close()
         err = ("model_auth_failed" if exc.code in (401, 403)
                else TURN_CONTEXT_OVERFLOW if detect_context_overflow(err_body)
                else "turn_timeout" if exc.code in (408, 504)
                else f"/v1/responses HTTP {exc.code}")
         if whole_turn_timeout:
+            if time.monotonic() - started >= timeout_seconds:
+                return failed("turn_timeout")
             return failed(err if err in {"model_auth_failed", TURN_CONTEXT_OVERFLOW, "turn_timeout"}
                           else "turn_failed")
         return PersonaOodaTurn(persona_id, "error", "", int((time.monotonic() - started) * 1000), model,
@@ -418,6 +483,8 @@ def run_persona_ooda_turn(
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error="empty decision text")
     used = data.get("model") if isinstance(data, dict) else None
     prov = data.get("provider") if isinstance(data, dict) else None
+    if whole_turn_timeout and time.monotonic() - started >= timeout_seconds:
+        return failed("turn_timeout")
     return PersonaOodaTurn(persona_id, "completed", text, elapsed, model,
                            response_id=data.get("id", "") if isinstance(data.get("id", ""), str) else "",
                            model_used=used if isinstance(used, str) else "",
