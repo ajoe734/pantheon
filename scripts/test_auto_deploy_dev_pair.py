@@ -686,11 +686,13 @@ def _reader_guard_errors(sites, inventory, candidates):
                for r in inventory["directory_walks_and_references"]}
     remaining = [s for s in sites if _reader_site_key(s) not in audited and not (
         s["file"] == "scripts/auto_deploy_dev_pair.py" and s["kind"] == "path_reference")]
+    errors = []
     # Only the exact previously reviewed set may bypass candidate coverage.
     # Never accept a changed set or treat its new members as reviewed non-readers.
     if _reader_audit_digest(remaining) == inventory.get("non_reader_audit"):
         audited.update((_reader_site_key(s), {"disposition": "audited_non_reader"}) for s in remaining)
-    errors = []
+    elif "non_reader_audit" in inventory:
+        errors.append("reviewed non-reader set changed; rerun and review the inventory audit")
     for site in sites:
         # The selector's path constants declare policy; they do not load evidence.
         # List/inventory equality is enforced separately, never exempt imports/walks.
@@ -785,6 +787,7 @@ def test_compact_non_reader_audit_rejects_new_removed_or_changed_sites():
     sites = list(_reader_sites("services/example/runtime.py", source))
     inventory = {"directory_walks_and_references": [], "non_reader_audit": _reader_audit_digest(sites)}
     assert not _reader_guard_errors(sites, inventory, [])
+    assert _reader_guard_errors([], inventory, [])
     assert _reader_audit_digest(sites) == _reader_audit_digest(list(reversed(sites)))
     changed = list(_reader_sites("services/example/runtime.py", source.replace("/data", "services")))
     assert _reader_guard_errors(changed, inventory, [])

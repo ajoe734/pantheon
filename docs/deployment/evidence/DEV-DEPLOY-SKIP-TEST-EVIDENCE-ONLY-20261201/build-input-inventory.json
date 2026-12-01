@@ -185,7 +185,7 @@
     {"class": "docs/deployment/evidence/**", "verdict": "Named runtime/configuration prefixes below retained. Other evidence has no runtime/Root reader. Provenance strings and offline/manual tooling are digest-bound non-readers; distillation config.source_dirs has no consumer."}
   ],
   "retained_prefix_readers": [
-    {"path": "services/source_ingestion/", "reader": "services/persona/ooda_cycle_runtime.py:119", "context": "release_image_runtime"},
+    {"path": "services/source_ingestion/", "reader": "services/source_ingestion/controller_worker.py:2124", "context": "release_image_runtime"},
     {"path": "services/governance/test_approval_authority.py", "reader": "services/registry/smoke_test.py:15", "context": "copied_release_smoke_utility"},
     {"path": "docs/deployment/evidence/ep5-broker-tw-002/", "reader": "services/control-plane/bff/main.py:2220", "context": "release_image_runtime_or_configuration"},
     {"path": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/", "reader": "services/control-plane/bff/personas/service.py:7690", "context": "release_image_runtime_or_configuration"},
@@ -205,6 +205,6 @@
     "original_inventory_bytes": 249989,
     "local_untracked_archive": "/tmp/dev-reader-inventory-full.json",
     "scanner_regeneration": "timeout 120s .venv-pantheon/bin/python3 -c 'import json; from pathlib import Path; from scripts.test_auto_deploy_dev_pair import _repository_reader_sites; print(json.dumps(_repository_reader_sites(Path.cwd()), indent=2))' > /tmp/dev-reader-sites.json",
-    "note": "Bulky raw hits are omitted from this summary. Search stdout hashes below bind the original bounded runs; regenerate with the exact commands at origin_dev_sha. Guard compares scope-bound keys, independently of raw output formatting and shifted line numbers."
+    "note": "Bulky raw hits are omitted from this summary. Search stdout hashes bind the original bounded runs. Re-run searches over the inventoried origin_dev_sha; run the added scanner from this task head. Line positions/policy-only constants may differ from original raw output. Guard compares scope-bound keys, independently of raw output formatting and shifted line numbers."
   }
 }

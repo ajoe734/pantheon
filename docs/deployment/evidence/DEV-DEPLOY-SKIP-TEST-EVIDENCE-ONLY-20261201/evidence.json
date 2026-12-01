@@ -4,7 +4,7 @@
   "delivery_state": "unmerged",
   "pull_request": "https://github.com/ajoe734/pantheon/pull/8152",
   "owner": "Codex",
-  "reviewer": "Claude2",
+  "reviewer": "Claude",
   "inventory": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
   "origin_dev_sha": "74719df6447ba6e379836ee811c2a47a78088df3",
   "inventory_anchor_commit": "bd4518b77",
@@ -46,6 +46,36 @@
       "command": "timeout 30s .venv-pantheon/bin/python3 /tmp/dev-skip-check-scope.py",
       "exit_status": 0,
       "result": "Exactly five declared artifacts changed. non_runtime_change_count, reconcile and summary_lines ASTs identical to origin/dev; no workflow, Dockerfile, dockerignore, compose, deploy shell or service source change."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
+      "exit_status": 0,
+      "result": "Reopen revision: 188 passed in 39.99s; terminal output collected. Adds compact-audit rejection for new, removed and changed sites, and import check despite matching audit. Existing 187 tests preserved."
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_status": 0,
+      "result": "Reopen anchor after current-dev merge passes evidence cap: inventory 210 added lines and manifest below 400. Final committed head will be checked again before handoff."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
+      "exit_status": 0,
+      "result": "Checkout-scoped interpreter verified from foreign working directory with no PYTHONPATH; pytest importable."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 /tmp/check-dev-skip-revision.py",
+      "exit_status": 0,
+      "result": "Exactly five declared task artifacts differ from current dev. non_runtime_change_count/reconcile/summary_lines AST unchanged; all 187 pre-reopen test functions unchanged; all 31 retained readers and 14 reader-prefix mappings present; git diff --check passed."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
+      "exit_status": 1,
+      "result": "Intermediate follow-up batch: 1 failed, 187 passed in 48.79s. New empty-audit deletion assertion was initially placed in the older fixture without a compact digest. Moved it into the new compact-audit test; all prior test functions restored byte-for-AST. This failed batch is not counted as passed."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
+      "exit_status": 0,
+      "result": "Final reopen revision: 188 passed in 38.63s. Includes complete deletion of compact audit set, all existing guard mutations, real six-file regression, retained readers and fail-open cases. Terminal output collected, no timeout/background work outstanding."
     }
   ],
   "functional_probe": {
@@ -118,8 +148,8 @@
   "guard": {
     "required_job": ".github/workflows/branch-ci.yml:572 already runs scripts/test_auto_deploy_dev_pair.py; no workflow change",
     "repository_test": "test_repository_readers_are_covered_by_build_input_inventory",
-    "coverage": "Fresh scan of copied non-test Python/shell/config; direct/relative/package imports, dynamic-import literal strings, direct/fragmented/joined path strings, filesystem walk methods and imported walk aliases. Every unknown/changed walk scope fails. Known source walks check every current candidate under their actual roots, including future scanner conftest/helpers. Audited text/config/offline exceptions are scope-fingerprinted, not general allowlists of files.",
-    "mutation_tests": "New imports, new evidence readers, Path and alias /-joins, joinpath, os.path.join, rglob(__file__.parent), imported walk aliases, changed walk roots, and new conftest below an existing scanner root must fail the guard.",
+    "coverage": "Fresh scan of copied non-test Python/shell/config; direct/relative/package imports, dynamic-import literal strings, direct/fragmented/joined path strings, filesystem walk methods and imported walk aliases. Every unknown/changed walk scope fails. Known source walks check every current candidate under their actual roots, including future scanner conftest/helpers. Audited text/config/offline exceptions are scope-fingerprinted, not general allowlists of files. Reviewed non-retained site keys are stored as an exact count/digest instead of raw hits; mismatch never grants reader authority.",
+    "mutation_tests": "New imports, new evidence readers, Path and alias /-joins, joinpath, os.path.join, rglob(__file__.parent), imported walk aliases, changed walk roots, and new conftest below an existing scanner root must fail the guard. Compact-audit set mutation and import-independent-of-digest checks added.",
     "conservative_behavior": "Changing a reviewed reader function or its module bindings can require an inventory refresh even when the new code still reads external data. The guard is static; arbitrary operator-supplied roots/dynamic code are outside the committed default configuration inventory."
   },
   "existing_tests_changed": [
@@ -172,9 +202,18 @@
       "disposition": "Inventory classifies unused configuration with exact lines and actual distiller defaults. No runtime-reader claim and no configuration repair; existing WP1.4 owner has the finding for future reader changes."
     },
     {
-      "finding": "Initial governed show attempts returned status_task_lock_busy (exit 75).",
-      "disposition": "Transient contention cleared; later governed show succeeded and confirmed Codex/in_progress with Claude2 reviewer. No lock/state/runtime modifications."
+      "finding": "Governed show initially returned status_recovery_pending (exit 2) and status_task_lock_busy (exit 75).",
+      "disposition": "Transient canonical coordination contention cleared; subsequent governed show and progress succeeded, confirming Codex/in_progress and Claude reviewer. No status root, locks or command runtime patched."
     }
   ],
-  "next_action": "Freeze the committed manifest and exact PR head in governed handoff to Claude2. Supervisor integration runner owns merge after independent review and required checks; owner finalizes only after merged approval. Hosted acceptance remains pending."
+  "next_action": "Re-handoff committed manifest and exact PR head to current reviewer Claude after diff budget and scope checks. Supervisor integrator owns merge after independent approval and required checks. Hosted acceptance remains pending; no done transition before approved merge.",
+  "review_base_sha": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+  "review_revision": {
+    "request": "Claude reopened PR #8152 at 706ffeeef because build-input-inventory.json added 5470 lines, over the 400-line evidence cap.",
+    "resolution": "Inventory is now a 210-line summary: per-class verdicts, all 31 actual retained-reader sites with source lines/context, 14 retained paths with one reader each, Dockerfile instruction locations, Root reader summary, exact rerunnable searches and raw-output SHA-256 references. No raw hit corpus is required at runtime or in CI.",
+    "guard_preservation": "The previous 303 non-retained site keys (file, kind, expression, scope_sha256) are bound by count and canonical sorted-key SHA-256. Fresh discovery must match the entire set; otherwise unknown sites fail. Retained reader roots/filters remain explicit and imports always check excluded targets. No previous assertion was changed in this revision.",
+    "anchor_commit": "aa5c8d304",
+    "raw_inventory_sha256": "7fb9ea17b5639dc5e92721de52191d2b1b48a8a85f48d7170dab14e14a25674e",
+    "source_changes": "No additional selector change; workflows, Dockerfiles, dockerignore, Compose and deploy shell remain unchanged. Only test guard storage, docs and evidence changed after reopen."
+  }
 }
