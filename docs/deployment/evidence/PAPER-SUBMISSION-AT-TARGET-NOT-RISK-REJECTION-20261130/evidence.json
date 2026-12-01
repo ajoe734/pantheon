@@ -1,0 +1,243 @@
+{
+  "task_id": "PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "evidence_kind": "local_synthetic_regression_not_hosted_acceptance",
+  "register_association": {
+    "file": "docs/operations/problem-register.md",
+    "work_package": "WP6.1/WP6.3 submission quantities and reasons",
+    "existing_class_task": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128",
+    "domain_owner": "persona-loop conversation 77b586b6",
+    "instance": "Same-direction buy at its target and above the single-name limit was incorrectly labelled a rejected order. This is an instance of the existing submission-reason class."
+  },
+  "implementation": {
+    "anchor_commit": "55b1f9150",
+    "behavior": "A buy with same-direction exposure at or above its positive target_notional binds to already_at_target even if another sizing cap is zero. Existing submission handling emits paper_order_simulated / no_trade_at_submission, releases its reservation and deduplicates retries without a broker order or order_rejection.",
+    "diagnostics": "metadata.no_trade_sizing_evidence preserves target_notional, existing_same_direction_exposure, existing_same_direction_weight and also_zero_caps. The list contains every zero risk/cash/margin unit cap, including ties that do not win the original reason ordering.",
+    "diagnostic_exposure_basis": "The existing submission-sizing same-direction notional at the submission price, including competing reservations. The current signal's reservation is excluded by the existing gate. Weight uses pre-order equity; no hypothetical order fees are deducted for this zero-order outcome.",
+    "unchanged": [
+      "Below-target buys whose remainder cannot buy one whole unit retain the old risk/cash priority.",
+      "Sells retain the old reason priority; reducing exits, reversals, unrelated safety gates and recheck opt-out are unchanged.",
+      "allow_pyramiding continues to use the existing target-notional sizing semantics; this change does not add pyramiding behavior.",
+      "The existing 320-byte compact submission_sizing_evidence schema and limit remain unchanged.",
+      "No historical rejection or stored decision is rewritten."
+    ]
+  },
+  "hosted_case_replay": {
+    "fixture": "Synthetic local capital-owner approval; not evidence of hosted policy approval or a replayed hosted write.",
+    "symbol": "2317.TW",
+    "side": "buy",
+    "existing_shares": 45,
+    "requested_shares": 45,
+    "submission_price": 225,
+    "equity_before": 100309.1246875,
+    "target_notional": 10000,
+    "max_single_name_weight": 0.1,
+    "outcome": "no_trade_at_submission",
+    "binding_limit": "already_at_target",
+    "existing_same_direction_exposure": 10125,
+    "existing_same_direction_weight": 0.100938,
+    "also_zero_caps": ["max_single_name_weight"],
+    "orders": 0,
+    "rejections": 0,
+    "reservation_cleanup": "Signal's own reservation released; retry emits only the existing duplicate_retry diagnostic, never a second order.",
+    "compact_sizing_bytes": 223,
+    "no_trade_diagnostic_bytes": 156
+  },
+  "acceptance_arithmetic_clarification": {
+    "brief_criterion": 4,
+    "at_217_5": "45 x 217.5 = 9787.5, leaving 212.5 to target 10000. floor(212.5 / 217.5) = 0, so the existing outcome at equity 100309.1246875 is already_at_target no-trade, not a positive resize. This result remains unchanged.",
+    "positive_resize_control": "At 217, 45 shares = 9765 and remaining target = 235. One share is permitted, fills, and holdings become 46; the existing tie priority names max_single_name_weight.",
+    "zero_risk_control": "At 225 with target 20000 and max_single_name_weight 0.1, and at 217.5 with target 10000 and max_single_name_weight 0.09, holdings remain below target and single_name_limit rejection is preserved."
+  },
+  "validation": [
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_daily_settlement_integration.py",
+      "exit_code": 0,
+      "result": "162 passed, 50 subtests passed, 45 existing deprecation warnings in 28.31s",
+      "coverage": [
+        "Exact 2317 target/price/holding case, reservation release and duplicate retry",
+        "All zero sizing caps: single name, sector, gross, net, leverage, fee-inclusive cash and futures margin",
+        "Buy/sell and allow_pyramiding false/true sizing matrix",
+        "Below-target no-trade, positive resize and risk-rejection controls",
+        "Next-session official-open settlement: 363 shares drift to 40474.5 against target 40000 and single-name limit 0.38, without a second fill or rejection",
+        "Existing reducing-exit, reversal, rejection, reservation and daily-settlement tests"
+      ]
+    },
+    {
+      "check": "Regression sensitivity against origin/dev d1a21275a",
+      "method": "In an isolated Python process, compile only the original _compute_submission_sizing_evidence method from git show via AST into the original module globals; substitute that method in memory, then run the two new end-to-end reached-target tests. Repository files remain unchanged.",
+      "exit_code": 1,
+      "result": "Both new regressions fail as expected; baseline logs single_name_limit rejection for both the 2317 case and the next-open integration case."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "ci_return_20261201": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8138",
+    "tested_head": "a318a500a63fb7e2e7e0fad4a8f79af1d4e7b142",
+    "compared_dev_base": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
+    "source_change_required": false,
+    "focused_validation": {
+      "command": "timeout 180s /tmp/meeting-adoption-venv/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_daily_settlement_integration.py",
+      "exit_code": 0,
+      "result": "162 passed, 50 subtests passed, 45 warnings in 25.91s"
+    },
+    "unrelated_failure_reproduction": {
+      "command": "timeout 120s /tmp/meeting-adoption-venv/bin/python3 -m pytest -q acceptance/test_paper_risk_journey_day.py services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status",
+      "exit_code": 1,
+      "result": "2 failed, 14 passed, 13 warnings in 5.00s; same two assertions as CI",
+      "unchanged_from_dev_check": "git diff --name-only HEAD origin/dev -- acceptance/probes/paper-risk-journey acceptance/test_paper_risk_journey_day.py services/consultation/tests/test_meeting_outputs.py services/research/research_demand.py returned no paths (exit 0)",
+      "baseline_evidence_owner": "CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201; its canonical brief records independent dev-base reproduction and clock-only controls",
+      "baseline_evidence_directory": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/pr-8137-8138-baseline.LWyRGJwS",
+      "local_environment_notes": "Earlier runs in rv-venv-claude2 and agvenv failed collection or the compose-wiring test because those environments lacked pydantic, fastapi, flask or yaml. Those runs are not counted as passed. The final commands above used the existing complete meeting-adoption-venv without changing its packages. An additional baseline worktree could not be created because the worker mount makes the common .git/worktrees directory read-only; no baseline execution is claimed from that attempt."
+    },
+    "failures": [
+      {
+        "check": "Service suites (postgres)",
+        "job_url": "https://github.com/ajoe734/pantheon/actions/runs/46541450004/job/142281647579",
+        "test": "services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status",
+        "assertion": "line 992: open != satisfied",
+        "cause": "The member fixture has fixed joined_at 2026-12-01T00:00:00Z, while the demand is created using the actual clock. ResearchDemandStore.reconcile correctly requires membership joined_at strictly later than demand created_at. The test therefore fails at and after the fixed instant.",
+        "owner_task": "CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201"
+      },
+      {
+        "check": "Test sweep (shard 8)",
+        "job_url": "https://github.com/ajoe734/pantheon/actions/runs/46541450004/job/142281647860",
+        "test": "acceptance/test_paper_risk_journey_day.py::test_main_exit_code_follows_the_verdict_for_pending[probe-77]",
+        "assertion": "line 254: 1 != 77",
+        "cause": "The test patches day.datetime only. The probe variant still reads the actual clock, so its dated policy approval expires and required_profile_mapping_unresolved changes pending to failed. The independent clock-only control returns pending/77 at the fixture instant and failed/1 at the current instant.",
+        "owner_task": "CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201"
+      }
+    ],
+    "disposition": "External base-CI hold. The existing RC1 required-check determinism task owns both failing test files (Claude, reviewer Codex2; canonically in_progress when inspected). Keep this task's artifact contract and product implementation unchanged. After that repair merges, refresh this task branch from dev, validate, publish and hand off a new exact head to Claude2; prior approval does not carry forward. No task dependency is declared by this task, so the hold must use external, not task_dependency. Hosted acceptance remains pending."
+  },
+  "base_refresh_20261201": {
+    "prior_head": "084ad30292f425dba89939675d8e7d7f32bbfa8a",
+    "dev_base": "126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b",
+    "dev_tree": "604e4238474293946036a32d0d4c33dc6a43bc77",
+    "base_repair_pr": "https://github.com/ajoe734/pantheon/pull/8140",
+    "base_ci": "https://github.com/ajoe734/pantheon/actions/runs/46545372806",
+    "refresh_commit": "2607e6a4497bf4ec1912d8dab1dce7b3509e4352",
+    "scope": "Merged the proven dev base without conflicts. Product code and tests are unchanged from the prior task head; this return adds diagnostic evidence only.",
+    "python_provision": "python3 scripts/dev/provision_python_distribution.py exited 0. Checkout-scoped .venv-pantheon inherits supervisor PANTHEON_DEPENDENCY_PYTHON; no shared packages changed.",
+    "original_base_hold_resolved": {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_risk_journey_day.py services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status",
+      "exit_code": 0,
+      "result": "16 passed, 13 warnings in 5.87s"
+    },
+    "real_clock_regression": {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_daily_settlement_integration.py",
+      "exit_code": 1,
+      "result": "4 failed, 158 passed, 45 warnings, 50 subtests passed in 21.06s. All new submission-sizing regressions and daily-settlement tests passed; full suite is not passed.",
+      "failures": [
+        "TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_restart_replay (KeyError)",
+        "TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_same_process_replay (KeyError)",
+        "TestCommittedCloseLifecycleRecovery::test_replay_after_many_batches_restart (StopIteration)",
+        "TestCommittedCloseLifecycleRecovery::test_replay_after_many_batches_same_process (StopIteration)"
+      ],
+      "isolated_reproduction": {
+        "command": "timeout 90s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py::TestCommittedCloseLifecycleRecovery::test_next_event_contiguous_after_restart_replay",
+        "exit_code": 1,
+        "result": "1 failed in 1.52s; same KeyError, independently of suite order"
+      }
+    },
+    "new_base_fixture_diagnosis": {
+      "class": "RC1 required-check determinism, existing wall-clock fixture class",
+      "class_owner": "CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201 (Claude/Codex2; merged as #8140 and archived). Coordinator must attach this new instance to that class and reconcile its owning work package before redispatch.",
+      "fixture": "The two recovery helpers emit follow-up events with created_at=2026-10-27T01:00:05Z. Once acknowledged, their chain checkpoints correctly expire under the existing 35-day idle retention at wall clock later than 2026-12-01T01:00:05Z. The following assertions incorrectly expect those expired chains to remain.",
+      "observation_time": "2026-12-01T01:16:45Z",
+      "unchanged_test_proof": "AST comparison of TestCommittedCloseLifecycleRecovery against git show 126a8a0d8:services/execution/lean_runtime/test_paper_runtime.py returned identical (exit 0).",
+      "baseline_method": "In an isolated process, import paper_runtime, then exec(compile(git show 126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b:services/execution/lean_runtime/paper_runtime.py, runtime.__file__, 'exec'), runtime.__dict__) before pytest.main selecting TestCommittedCloseLifecycleRecovery. This executes the exact dev runtime source without task submission changes. Repository files remain unchanged.",
+      "diagnostic_driver": "/tmp/paper-submission-baseline-clock-check.py (session-local diagnostic; method and frozen instant recorded here for reproduction)",
+      "baseline_real_clock": {
+        "command": "timeout 90s .venv-pantheon/bin/python3 /tmp/paper-submission-baseline-clock-check.py --baseline",
+        "exit_code": 1,
+        "result": "4 failed, 3 passed in 2.10s; same four failures and exceptions as task head"
+      },
+      "clock_control_method": "unittest.mock.patch.object(runtime, 'datetime', FixtureClock), where FixtureClock inherits datetime and now() returns 2026-11-30T00:00:00Z with requested timezone semantics. Only the runtime clock changes; tests, retention, sequences and assertions remain unchanged. This is diagnostic evidence, not a normal-clock pass or a proposed production clock override.",
+      "baseline_clock_control": {
+        "command": "timeout 90s .venv-pantheon/bin/python3 /tmp/paper-submission-baseline-clock-check.py --baseline --clock-control",
+        "exit_code": 0,
+        "result": "7 passed in 10.52s"
+      },
+      "task_head_clock_control": {
+        "command": "timeout 90s .venv-pantheon/bin/python3 /tmp/paper-submission-baseline-clock-check.py --clock-control",
+        "exit_code": 0,
+        "result": "7 passed in 10.42s; diagnostic only"
+      },
+      "disposition": "New external base-fixture hold; do not alter unrelated recovery tests or weaken production retention in this submission-reason task. Independent exact-head review, required CI, source merge and original hosted acceptance remain pending. Prior approval is invalidated by the refresh."
+    },
+    "diff_check": {"command": "git diff --check", "exit_code": 0}
+  },
+  "dependency_refresh_20261201": {
+    "prior_head": "94749d40271b215756f9c47b5997b73c8ba1c466",
+    "dev_base": "380f04dd840a842af3564854180f937e02a57009",
+    "dependency": "CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201",
+    "dependency_pr": "https://github.com/ajoe734/pantheon/pull/8146",
+    "dependency_head": "7946253c86541a42eca22a70ba1e90a0703dad89",
+    "refresh_commit": "a643aa66ad0d6ab4df96f1bca7691f30a1a98672",
+    "scope": "Merged the satisfied dependency from dev without conflicts. The recovery fixture clock repair comes exclusively from #8146. This resumption adds task validation evidence only; submission runtime code and task regression tests are unchanged from 94749d4027.",
+    "python_provision": "python3 scripts/dev/provision_python_distribution.py exited 0; checkout-scoped .venv-pantheon uses supervisor PANTHEON_DEPENDENCY_PYTHON without changing shared packages.",
+    "paper_suites": {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_daily_settlement_integration.py",
+      "exit_code": 0,
+      "result": "162 passed, 45 warnings, 50 subtests passed in 33.38s",
+      "clock": "Normal process wall clock. The recovered lifecycle class uses only the task-owned fixture clock merged from #8146; no diagnostic runtime substitution or process-wide clock injection was used."
+    },
+    "original_required_fixtures": {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_risk_journey_day.py services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status",
+      "exit_code": 0,
+      "result": "16 passed, 13 warnings in 6.63s"
+    },
+    "artifact_checks": [
+      {"command": "git diff --check", "exit_code": 0},
+      {"command": ".venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130/evidence.json > /dev/null", "exit_code": 0}
+    ],
+    "disposition": "Both historical fixture holds are resolved locally after their owning repairs merged. Prior failing CI and prior approvals belong to older heads and do not validate this refreshed delivery. Publish the updated #8138 head, obtain fresh required CI and independent Claude2 exact-head review through governed handoff. Hosted acceptance criterion 6 remains pending deployment and the first natural reached-target journey; no source check satisfies that criterion."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "event_count_change": "One existing no-trade event replaces one existing rejection event for the same signal; no added event per initial submission. The existing duplicate_retry event behavior is unchanged.",
+    "registered_writer": "Existing public.telemetry_events entry in docs/operations/storage-manifest.json; the lifecycle outbox and projections retain their existing paths and bounds.",
+    "cadence_and_hosted_count": "Existing signal submission cadence only. At three enrolled paper personas, approximately 3-15 decisions and 0-9 submission outcomes/day; only reached-target no-trades receive this diagnostic.",
+    "size": "Measured diagnostic 156 B for the incident fixture, plus 28 B JSON field overhead. Bounded fixed schema: four fields, three floats, and at most seven fixed cap names; diagnostic <=384 B (covered by sizing matrix), <=412 B including field overhead. Original compact sizing remains <=320 B.",
+    "growth_per_day": "0 additional rows/files/day. Approximately <=3708 B/day additional telemetry payload at nine affected outcomes/day; actual growth depends on natural signal count. No new recurring file or queue writer.",
+    "cap": "Fixed diagnostic fields and cap vocabulary, existing submission deduplication (2048 in-memory outcomes), existing lifecycle outbox MAX_CHAINS=64. No new retention policy or unbounded collection.",
+    "cleanup": "Existing telemetry retention: unreferenced non-permanent events older than 14 days are pruned by HeartbeatRetentionJob; canonical/reference exemptions remain unchanged. Existing outbox acknowledgement/cleanup is unchanged; signal reservations are released on the no-trade terminal path."
+  },
+  "hosted_acceptance": {
+    "status": "pending_deploy_and_natural_signal",
+    "deploy_run": null,
+    "journey_id": null,
+    "switch_timestamp": null,
+    "required_read_only_checks": [
+      "Verify the hosted manifest and every expected service version/health identify a release containing this PR; record its deploy run and switch timestamp.",
+      "Read paper runtime events since the switch for the three trading personas. Check every single_name_limit order_rejection against the signal target and same-direction exposure at its submission price. No rejection may have exposure at or above target; missing exposure evidence is unproven, not a pass.",
+      "Wait for the first natural same-direction buy at or above target. Record its journey id, raw paper_order_simulated/no_trade_at_submission event, already_at_target reason, no_trade_sizing_evidence, zero orders and absence of a paired rejection/fill. Confirm the same outcome in the trade journey read API.",
+      "Use existing bounded read-only paper-risk journey acceptance transport; no order injection, history repair or trading write is authorized by this task. An empty post-switch sample is pending, never accepted."
+    ]
+  },
+  "residual_findings": [
+    {
+      "finding": "PR #8138 is blocked by two existing date-dependent required-check fixtures outside the submission-sizing artifact contract; both assertions reproduce locally and their source files are identical to origin/dev 34a397c92.",
+      "disposition": "Resolved by #8140 at 126a8a0d8, now merged into this branch. Both original fixtures pass (16 tests, exit 0). Historical diagnostics retained in ci_return_20261201. A separate instance of the same RC1 fixture class was exposed after the recovery fixture's 35-day cutoff; see base_refresh_20261201."
+    },
+    {
+      "finding": "Four unchanged TestCommittedCloseLifecycleRecovery tests fail after 2026-12-01T01:00:05Z because their fixed 2026-10-27 follow-up events age past the existing 35-day chain retention. The exact dev runtime reproduces all four failures; a clock-only control passes all seven class tests.",
+      "disposition": "Resolved by the declared sibling dependency CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201 (#8146, 7946253c86541a42eca22a70ba1e90a0703dad89; dev merge 380f04dd840a842af3564854180f937e02a57009). Its test-only repair is now merged into this branch. The complete original Paper suites pass: 162 tests and 50 subtests, exit 0. Historical reproduction remains in base_refresh_20261201; fresh required CI and Claude2 exact-head review remain necessary."
+    },
+    {
+      "finding": "The original decision repeated BUY because book_before did not contain the earlier 11/26 fill.",
+      "disposition": "Outside submission-reason scope; already recorded by persona-loop owner 77b586b6 per the task brief. This patch does not repair the decision book or stored 11/30 rejection."
+    },
+    {
+      "finding": "Hosted deployment and the first natural reached-target journey have not been observed for this source change.",
+      "disposition": "Outstanding acceptance criterion 6 for the persona-loop/delivery chain; reviewer/source merge cannot satisfy it. Record deploy run and journey id before reporting accepted."
+    }
+  ]
+}

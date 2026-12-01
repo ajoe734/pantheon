@@ -1,0 +1,40 @@
+{
+  "task_id": "OPS-MERGED-REVIEW-RECOVERY-OFFICIAL-MARKET-FIRST-20261201",
+  "source_task_id": "TW-REFRESH-OFFICIAL-MARKET-FIRST-20261127",
+  "record": ".orchestrator/review-evidence/tw_refresh_official_market_first_merged_recovery_20261201.md",
+  "read_only_sources": [
+    {
+      "command": "gh pr view 7972 --json state,headRefOid,mergeCommit,mergedAt; gh api repos/ajoe734/pantheon/pulls/7972/reviews",
+      "output": "MERGED 2026-11-27T17:51:02Z, head a963511460dcb8e8854d30acba0770fcaed54b29, merge ebb7d2cece5425f22fcc1ab779b308774aafa8dd; review 6091147709 on commit a963511460dc submitted 2026-11-27T16:44:53Z, body 'Pantheon governed reviewer Antigravity approved ... at exact head a963511460dcb8e8854d30acba0770fcaed54b29' with bridge marker actor=Antigravity decision=approve"
+    },
+    {
+      "command": "git cat-file -p cb72ea29f26dceb8830492f1f0b10a0afc560fd4; git ls-remote origin 'refs/tags/pantheon-review/*'",
+      "output": "annotated tag pantheon-review/approve/a963511460dcb8e8854d30acba0770fcaed54b29 -> commit a963511460dc, payload actor Antigravity decision approve pr 7972 manifest blob a973d4ed1379b86ac4aec083eb5e9297e0c27fd9; no revoke tag for this head"
+    },
+    {
+      "command": "git show a963511460dcb8e8854d30acba0770fcaed54b29:docs/deployment/evidence/TW-REFRESH-OFFICIAL-MARKET-FIRST-20261127/evidence.json | git hash-object --stdin",
+      "output": "a973d4ed1379b86ac4aec083eb5e9297e0c27fd9"
+    },
+    {
+      "command": "git show -s --format='%H %P %cI' ebb7d2cece5425f22fcc1ab779b308774aafa8dd; git merge-base --is-ancestor <sha> origin/dev for merge and head",
+      "output": "parents 50a65493c596eb00567e5ae34e5fe804559e77ad a963511460dcb8e8854d30acba0770fcaed54b29, 2026-11-28T01:51:02+08:00; both ancestors of origin/dev; head trailers LLM-Agent: Codex, Reviewer: Antigravity"
+    },
+    {
+      "command": "python3 over ~/pantheon-ci-deploy/runtime/task-state/task-state-events-v2.jsonl status_activity_outbox events for the source id",
+      "output": "sequence 86184 2026-11-27T16:45:00Z review approval by Antigravity (github_review_id 6091147709, head a963511460dc, task_generation 3); sequence 86396 2026-11-27T17:53:18Z Codex source-merged milestone at ebb7d2cece; sequence 90757 2026-11-30T23:37:40Z task_reassigned human-ops-task-reassigned-ed4575e6f4f5112e31c8e074abb1d0d1eb8441eaa56207bb37555abcd8ea60da"
+    },
+    {
+      "command": "grep source id over coordination-root/ai-activity-log.jsonl, excluding permission_hook",
+      "output": "task_reassigned 23:37:40Z Human/Ops old_owner Codex new_owner Codex old_reviewer Antigravity new_reviewer Claude old_generation 3 generation 4 (Antigravity quota_terminal until 2026-12-03T07:01Z); completion_milestone hosted done 23:44:02Z (AC6, run 46537157360); note 23:49:27Z resume_integration refused: approval actor differs from current acceptance authority; no revocation event"
+    },
+    {
+      "command": "gh run view 46537157360 --json conclusion,headSha; gh api repos/ajoe734/pantheon/actions/jobs/142266052435",
+      "output": "Dev Taiwan Market Daily Refresh, workflow_dispatch on dev d1a21275ae3acb8ab38feac63a91d67623f09136, conclusion failure (step 17 summary); step 8 official market Execute started 23:30:35Z before step 9 TAIFEX 23:38:34Z; not re-run"
+    },
+    {
+      "command": "sha256sum ~/pantheon-acceptance-evidence/tw-official-first-http-46537157360.ob2gruwm/result.json",
+      "output": "58f73384dd2371dc16969a3a14739c3a4274a292952949536d943d01a216d15c (matches the milestone)"
+    }
+  ],
+  "scope": "record, problem-register line and this manifest only; no product code, no source task row, reconcile_merged_done not run"
+}
