@@ -4,7 +4,7 @@
   "owner": "Codex",
   "reviewer": "Claude",
   "register_class": "WP3.1/WP3.3 tw_broker_top whole market (market-data owner cb4f6795)",
-  "delivery_state": "Unmerged source delivery for independent review; no hosted deployment or acceptance claimed.",
+  "delivery_state": "Unmerged PR #8175 published; canonical handoff rejected pending Human/Ops artifact-contract repair. No independent approval, merge, deployment or hosted acceptance claimed.",
   "operator_decision": "2026-12-01: use per-symbol collection on the current FinMind plan; no upgrade. Hosted workers are read-only and must not dispatch deployment/refresh workflows. Two-year bulk backfill stays disabled and out of scope.",
   "acceptance": {
     "1_current_plan_collection": {
@@ -279,9 +279,23 @@
       "class": "WP3.3 / delivery shared dev lease",
       "finding": "Existing wait=0 refresh lease can skip windows when a Root holds the environment (Root may wait up to3900s). Conditional completion estimates assume enough scheduled windows actually acquire the existing lease.",
       "disposition": "Preserve existing lease ownership/dispatch policy; observe missed-window/deadline evidence under the same market-data register instance. No new lease dispatcher or wait gate added."
+    },
+    {
+      "class": "Development tooling task artifact admission",
+      "finding": "PR #8175 source is committed and published, but the original artifact contract omits three legacy tests that must be adjusted for default per-symbol behavior. Handoff returned exit1 before changing task state.",
+      "disposition": "Canonical blocker waiting_for Human/Ops to add the three exact paths through artifact-contract, then reopen; do not fabricate reviewer approval or alter the command runtime."
     }
   ],
   "review": {
-    "status": "pending assigned Claude review of the exact PR head and this committed manifest"
+    "status": "handoff_rejected_artifact_contract",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8175",
+    "required_actor": "Human/Ops",
+    "reason": "Canonical handoff rejects necessary legacy test updates outside the exact task artifact contract. Codex cannot revise contracts or approve its own delivery.",
+    "required_artifacts": [
+      "scripts/test_deploy_nonprod_vm.py",
+      "services/source_ingestion/tests/test_finmind_broker_backfill.py",
+      "services/source_ingestion/tests/test_finmind_broker_whole_market.py"
+    ],
+    "required_action": "Use governed artifact-contract add for each path while task is blocked, then reopen and have Codex hand off a current exact-head binding to assigned Claude. These changes are limited to the renamed runtime hook/credential assertion and explicit opt-in for retained legacy SponsorPro tests."
   }
 }
