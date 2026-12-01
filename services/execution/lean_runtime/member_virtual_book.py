@@ -453,18 +453,132 @@ def _default_trading_day(day):
     return is_trading_day(day)
 
 
+# Official open completion (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201).  The runtime records a mark
+# when it decides, from the collector same-day close; source ingest drops that bar's open (only an official
+# open counts), so the mark is recorded with ``open: null`` and the decision of the previous mark never fills.
+# Once the official daily bar of the mark's session is in the governed daily bars store, the null open is
+# completed -- once -- with that bar's official session open.  Only rows of the tw-official lineage are read;
+# a relay or collector open is never used.  Close, exposure, direction, source_ref and event_time are never
+# changed: the only row write is ``open: null -> official open``.  A recorded open that differs from the
+# official one is left as recorded and reported (``open_mismatch``); a session the store does not have yet
+# stays null and is retried on a later pass; a session with no official open (not traded / suspended) stays
+# ``no_open_price`` with its named reason.  The book-level ``official_open`` record names the source of every
+# completion and the reason of every session without an official open.
+OFFICIAL_OPEN_LINEAGE_PREFIX = "tw-official:"
+NO_OFFICIAL_OPEN = "no_official_open"
+_TAIPEI_OFFSET_HOURS = 8
+_OFFICIAL_OPEN_KEYS = ("completed", "no_official_open", "open_mismatch")
+
+
+def mark_session(event_time):
+    """Asia/Taipei session date (ISO) of a mark's event time."""
+    from datetime import timedelta, timezone
+    at = datetime.fromisoformat(str(event_time).replace("Z", "+00:00"))
+    if at.tzinfo is None:
+        raise ValueError("virtual book mark requires timezone")
+    return at.astimezone(timezone(timedelta(hours=_TAIPEI_OFFSET_HOURS))).date().isoformat()
+
+
+def governed_official_open_source(*, root=None, env=None):
+    """Official session opens from the governed daily bars store (``DailyBarsReader``, read only).
+
+    This is the store the member book admission fill already reads on hosted (MEMBER-BOOK-FILL-HOSTED-
+    READER-20261127).  ``source(symbol, sessions)`` returns ``{"latest_official_bar": <newest stored trade
+    date or None>, "sessions": {session: result}}`` where ``result`` is ``{"open": float, "source_ref":
+    "daily_bars:<date>:<source_id>"}`` or ``{"no_official_open": reason, "source_ref": ...}``.  A session that
+    is not stored yet, or that has only rows of another lineage, is left out (retried later).  One bounded
+    read per requested session; any store fault raises and the caller leaves the rows unchanged.
+    """
+    def source(symbol, sessions):
+        from services.research.governed_market_dataset import _reader, store_root
+
+        reader = _reader(Path(root) if root is not None else store_root(env))
+        try:
+            stored = set(reader.trade_dates())
+            out = {}
+            for day in sorted(set(sessions)):
+                if day not in stored:
+                    continue
+                rows = reader.read_range(
+                    symbol, day, day, any_form=True,
+                    columns=["symbol", "trade_date", "open", "source_id", "trading_status"])
+                official = [r for r in rows if str(r.get("trade_date"))[:10] == day
+                            and str(r.get("source_id") or "").startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)]
+                if not official:
+                    continue
+                row = official[0]
+                ref = f"daily_bars:{day}:{row['source_id']}"
+                if row.get("trading_status") == "not_traded":
+                    out[day] = {"no_official_open": "not_traded", "source_ref": ref}
+                elif usable_open(row.get("open")) is None:
+                    out[day] = {"no_official_open": "official_open_missing", "source_ref": ref}
+                else:
+                    out[day] = {"open": float(row["open"]), "source_ref": ref}
+            return {"latest_official_bar": max(stored) if stored else None, "sessions": out}
+        finally:
+            pool = getattr(reader, "_pool", None)
+            if pool is not None:
+                pool.shutdown(wait=False)
+
+    return source
+
+
+def _official_open_summary(books):
+    """Member-level view of the books' official open records (empty when none was ever completed)."""
+    completed, no_official, mismatch, latest = 0, [], [], []
+    for book in books:
+        record = book.get("official_open") or {}
+        completed += len(record.get("completed") or {})
+        no_official += [{"symbol": book["symbol"], "event_time": t, **v}
+                        for t, v in sorted((record.get("no_official_open") or {}).items())]
+        mismatch += [{"symbol": book["symbol"], "event_time": t, **v}
+                     for t, v in sorted((record.get("open_mismatch") or {}).items())]
+        latest.append(record.get("latest_official_bar"))
+    if not (completed or no_official or mismatch or any(latest)):
+        return {}
+    return {"official_open": {"completed": completed, "no_official_open": no_official,
+                              "latest_official_bar": min(latest) if all(latest) else None},
+            "open_mismatch": mismatch}
+
+
+def _official_ref(source_ref, session):
+    """True only for a governed daily bars row of ``session`` with tw-official lineage."""
+    parts = str(source_ref or "").split(":", 2)
+    return len(parts) == 3 and parts[0] == "daily_bars" and parts[1] == session \
+        and parts[2].startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)
+
+
+def _same_mark(prior, observation, book):
+    """A re-observation of a recorded bar is the same mark.  The one tolerated difference: the runtime
+    re-observes with the decision bar's null open after that open was completed from the official bar."""
+    if prior == observation:
+        return True
+    completed = (book.get("official_open") or {}).get("completed") or {}
+    if observation.get("open") is None and prior.get("open") is not None and prior["event_time"] in completed:
+        return {k: v for k, v in prior.items() if k != "open"} == \
+            {k: v for k, v in observation.items() if k != "open"}
+    return False
+
+
 class MemberVirtualBooks:
-    def __init__(self, path=None, *, legacy_paths=(), history_source=None, trading_day=None):
+    def __init__(self, path=None, *, legacy_paths=(), history_source=None, trading_day=None,
+                 official_open_source=None):
         """``legacy_paths``: earlier per-binding book files of this persona, read once to carry a member's
         recorded marks into this store.  ``history_source(member_id, member, symbol, sessions)`` returns
         ``{"source_ref", "rows": {session: {"exposure", "direction", "open", "close"}}, "gaps": {session:
-        reason}}`` for the admission fill (or raises with the reason); without one no session is filled."""
+        reason}}`` for the admission fill (or raises with the reason); without one no session is filled.
+        ``official_open_source(symbol, sessions)`` (see ``governed_official_open_source``) completes null
+        opens; without one no open is completed."""
         self.path = Path(path) if path else None
         self.legacy_paths = [Path(p) for p in legacy_paths]
         self.history_source = history_source
         self.trading_day = trading_day or _default_trading_day
+        self.official_open_source = official_open_source
         self._legacy_books = None
         self._fill_attempted = set()
+        # (symbol, event_time) of recorded (non-null) opens already compared with the official open in
+        # this process: each is read at most once per process, never once per pass.
+        self._open_checked = set()
         if self.path:
             sweep_stale_temp_siblings(self.path)
         self.books = {}
@@ -503,6 +617,7 @@ class MemberVirtualBooks:
             raise ValueError("virtual book annualisation requires daily bar cadence")
         candidate = copy.deepcopy(self.books)
         current_keys = set()
+        official_cache = {}
         for member_id, member in members.items():
             key = json.dumps([binding_id, envelope_checksum, member_id, symbol])
             if key not in candidate:
@@ -551,6 +666,9 @@ class MemberVirtualBooks:
                 # A book created (or carried) before its views carried the admission time records
                 # the first one exactly once; a recorded admitted_at is never rewritten.
                 book["admitted_at"] = member["joined_at"]
+            # Recorded null opens whose official bar has landed are completed before this mark is
+            # compared or appended (the decision of the previous mark then fills at that open).
+            self._complete_books([book], official_cache)
             view = member["view"]
             strength = 1.0 if view["strength"] is None else view["strength"]
             if not isinstance(strength, (int, float)) or not math.isfinite(strength) or not 0 <= strength <= 1:
@@ -565,12 +683,15 @@ class MemberVirtualBooks:
                 if at <= previous_at:
                     prior = next((row for row in rows if row["event_time"] == event_time), None)
                     if prior is not None:
-                        if prior != observation:
+                        if not _same_mark(prior, observation, book):
                             raise ValueError("conflicting virtual mark for the same bar")
                         continue
                     raise ValueError("out-of-order virtual mark")
             rows.append(observation)
             self._fill_admission(key, book, member_id, member, symbol)
+            # A mark observed after its official bar was stored (a late or replayed decision) is
+            # completed in the same pass; otherwise it is retried on a later one.
+            self._complete_books([book], official_cache)
         # This is a persona store: publication moves the current member/symbol book,
         # rather than retaining a second envelope-scoped copy in unfiltered reads.
         candidate = {key: book for key, book in candidate.items()
@@ -619,6 +740,114 @@ class MemberVirtualBooks:
         carried.pop("admission_fill", None)
         carried.update(observations=ordered, carried_from=sorted({name for name, _ in matches}))
         return carried
+
+    def complete_official_opens(self):
+        """One completion pass over every book of the store (see the module notes on official opens).
+
+        Runs under the store's file lock, re-reads the store, writes it atomically only when a row or the
+        book-level ``official_open`` record changed, and returns the number of completed rows.  Without an
+        ``official_open_source`` nothing is read or written."""
+        if self.official_open_source is None:
+            return 0
+        if self.path is None:
+            candidate = copy.deepcopy(self.books)
+            completed = self._complete_books(candidate.values(), {})
+            self.books = candidate
+            return completed
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with Path(str(self.path) + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if self.path.exists():
+                    self.books = MemberVirtualBooks(self.path).books
+                candidate = copy.deepcopy(self.books)
+                completed = self._complete_books(candidate.values(), {})
+                if candidate != self.books:
+                    atomic_write_text(self.path, json.dumps(
+                        {"schema_version": "member_virtual_books.v1", "books": candidate}, allow_nan=False))
+                    self.books = candidate
+                return completed
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _complete_books(self, books, cache):
+        """Complete null opens of ``books`` in place; ``cache`` holds one source result per symbol per pass.
+
+        Returns the number of rows whose open was completed.  A source fault leaves every row unchanged."""
+        if self.official_open_source is None:
+            return 0
+        completed = 0
+        for book in books:
+            symbol = book.get("symbol")
+            rows = book.get("observations") or []
+            record = book.get("official_open") or {}
+            settled = set(record.get("completed", {})) | set(record.get("open_mismatch", {})) \
+                | set(record.get("no_official_open", {}))
+            wanted = {}
+            for row in rows:
+                event_time = row["event_time"]
+                if event_time in settled:
+                    continue
+                if row.get("open") is None or (symbol, event_time) not in self._open_checked:
+                    wanted[mark_session(event_time)] = True
+            if not wanted:
+                continue
+            cached = cache.get(symbol)
+            missing = [day for day in wanted if cached is None or day not in cached["asked"]]
+            if missing:
+                try:
+                    result = self.official_open_source(symbol, sorted(missing))
+                except Exception as exc:  # noqa: BLE001 - an unreadable store leaves the rows as recorded
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "official open source unavailable for %s: %s", symbol, type(exc).__name__)
+                    continue
+                cached = cache.setdefault(symbol, {"asked": set(), "sessions": {}, "latest_official_bar": None})
+                cached["asked"].update(missing)
+                cached["sessions"].update((result or {}).get("sessions") or {})
+                cached["latest_official_bar"] = (result or {}).get("latest_official_bar") \
+                    or cached["latest_official_bar"]
+            completed += self._apply_official_opens(book, cached)
+        return completed
+
+    def _apply_official_opens(self, book, cached):
+        symbol, rows = book["symbol"], book["observations"]
+        record = copy.deepcopy(book.get("official_open") or {})
+        for name in _OFFICIAL_OPEN_KEYS:
+            record.setdefault(name, {})
+        completed = 0
+        for row in rows:
+            event_time = row["event_time"]
+            if event_time in record["completed"] or event_time in record["open_mismatch"] \
+                    or event_time in record["no_official_open"]:
+                continue
+            day = mark_session(event_time)
+            got = cached["sessions"].get(day)
+            if not isinstance(got, dict) or not _official_ref(got.get("source_ref"), day):
+                continue  # not stored yet, or not tw-official lineage: never used, retried on a later pass
+            official = usable_open(got.get("open"))
+            if row.get("open") is None:
+                if official is not None:
+                    row["open"] = official  # the only row write: null -> official open
+                    record["completed"][event_time] = got["source_ref"]
+                    completed += 1
+                elif got.get("no_official_open"):
+                    record["no_official_open"][event_time] = {"reason": str(got["no_official_open"]),
+                                                              "source_ref": got["source_ref"]}
+                continue
+            self._open_checked.add((symbol, event_time))
+            if official is not None and not math.isclose(row["open"], official, rel_tol=0.0, abs_tol=1e-9):
+                # A recorded open is never overwritten; the difference is reported with both values.
+                record["open_mismatch"][event_time] = {"recorded_open": row["open"], "official_open": official,
+                                                       "source_ref": got["source_ref"]}
+        latest = cached.get("latest_official_bar")
+        if latest and (record.get("latest_official_bar") or "") < latest:
+            record["latest_official_bar"] = latest
+        record = {k: v for k, v in record.items() if v}
+        if record != (book.get("official_open") or {}):
+            book["official_open"] = record
+        return completed
 
     def _fill_admission(self, key, book, member_id, member, symbol):
         """Complete the book from admission to its first live mark once (see the module notes above)."""
@@ -700,10 +929,14 @@ class MemberVirtualBooks:
             spans = [(previous["event_time"], row["event_time"]) for previous, row in zip(rows, rows[1:])]
             returns = dict(zip(spans, gross_series))
             net = dict(zip(spans, net_series))
+            no_official = (book.get("official_open") or {}).get("no_official_open") or {}
             book_fills = [{"symbol": book["symbol"], "decision_time": rows[f["decision_index"]]["event_time"],
                            "fill_time": rows[f["index"]]["event_time"], **{k: f[k] for k in (
                                "price", "filled", "reason", "decided_exposure", "exposure_after")}}
                           for f in fills]
+            for fill in book_fills:
+                if not fill["filled"] and fill["fill_time"] in no_official:
+                    fill["no_official_open_reason"] = no_official[fill["fill_time"]]["reason"]
             key = (book["binding_id"], book["envelope_checksum"], book["member_id"])
             groups.setdefault(key, []).append((book, returns, net, book_fills))
         result = []
@@ -724,7 +957,8 @@ class MemberVirtualBooks:
                             "as_of": subbook["observations"][-1]["event_time"]}
                            for subbook, series, _, _ in group]
             result.append({**{k: v for k, v in book.items()
-                              if k not in {"observations", "symbol", "underlying_count"}},
+                              if k not in {"observations", "symbol", "underlying_count", "official_open"}},
+                           **_official_open_summary(b for b, _, _, _ in group),
                            **virtual_book_metrics(returns), "underlyings": underlyings,
                            "since_inception": all(_since_inception(b) for b, _, _, _ in group),
                            "since_inception_reason": next((r for r in (_since_inception_reason(b)
