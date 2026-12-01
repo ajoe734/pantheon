@@ -1823,6 +1823,99 @@ def test_trade_journey_failure_causes_and_tenant_isolation_across_bff_routes():
     assert client.get("/bff/management/trade-journeys?tenant_id=tenant-other&environment=paper", headers=scoped_headers).status_code == 403
 
 
+def test_at_target_no_trade_outcome_exposes_sizing_reason_detail_end_to_end():
+    """Verify projected already_at_target no-trade sizing figures surface in BFF list, detail and timeline."""
+    from services.trade_journey.lifecycle_projector import RelationalLifecycleProjector
+    from services.trade_journey.test_lifecycle_projector import (
+        NOW,
+        _RecordingRelationalStore,
+        _at_target_no_trade_journey_rows,
+    )
+
+    jid = "tj_at_target_bff_001"
+    expected_detail = {
+        "target_notional": 40000.0,
+        "existing_same_direction_exposure": 40474.5,
+        "existing_same_direction_weight": 0.394224,
+        "also_zero_caps": ["max_single_name_weight"],
+        "requested_quantity": 356.0,
+    }
+    rows = _at_target_no_trade_journey_rows(
+        jid,
+        first_seq=1,
+        tenant_id="tenant-dev",
+        no_trade_sizing_evidence={
+            "target_notional": 40000.0,
+            "existing_same_direction_exposure": 40474.5,
+            "existing_same_direction_weight": 0.394224,
+            "also_zero_caps": ["max_single_name_weight"],
+        },
+        requested_quantity=356.0,
+    )
+    store = _RecordingRelationalStore()
+    projector = RelationalLifecycleProjector(store, clock=lambda: NOW)
+    result = projector.project_records(rows, mode="live", source_high_watermark=3)
+    assert result.accepted == 3
+    projected_events = [stage.contract_fields for stage in store.mutations[-1].stages]
+
+    client, _ = _direct_client(projected_events)
+    scoped_headers = {"Authorization": "Bearer op-dev:operator:tenant-dev"}
+
+    list_res = client.get(
+        "/bff/management/trade-journeys?tenant_id=tenant-dev&environment=paper",
+        headers=scoped_headers,
+    )
+    assert list_res.status_code == 200, list_res.text
+    [item] = list_res.json()["data"]["items"]
+    assert item["journey_id"] == jid
+    assert item["status"] == "no_order"
+    assert item["read_state"] == "formal"
+    assert item["outcome"] == {
+        "kind": "no_trade",
+        "reason_code": "already_at_target",
+        "reason_detail": expected_detail,
+    }
+
+    detail_res = client.get(
+        f"/bff/management/trade-journeys/{jid}?tenant_id=tenant-dev&environment=paper",
+        headers=scoped_headers,
+    )
+    assert detail_res.status_code == 200, detail_res.text
+    detail = detail_res.json()["data"]
+    assert detail["status"] == "no_order"
+    assert detail["read_state"] == "formal"
+    assert detail["outcome"] == {
+        "kind": "no_trade",
+        "reason_code": "already_at_target",
+        "reason_detail": expected_detail,
+    }
+
+    tl_res = client.get(
+        f"/bff/management/trade-journeys/{jid}/timeline?tenant_id=tenant-dev&environment=paper",
+        headers=scoped_headers,
+    )
+    assert tl_res.status_code == 200, tl_res.text
+    order_event = next(
+        ev for ev in tl_res.json()["data"]["items"] if ev["stage"] == "order_submission"
+    )
+    assert order_event["reason_code"] == "already_at_target"
+    assert order_event["reason_detail"] == expected_detail
+    assert (
+        client.get(
+            f"/bff/management/trade-journeys/{jid}?tenant_id=tenant-other&environment=paper",
+            headers={"Authorization": "Bearer op-other:operator:tenant-other"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            "/bff/management/trade-journeys?tenant_id=tenant-other&environment=paper",
+            headers=scoped_headers,
+        ).status_code
+        == 403
+    )
+
+
 
 
 
