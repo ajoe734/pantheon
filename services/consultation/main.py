@@ -51,6 +51,8 @@ from .models import (
 )
 from .meetings import (
     MeetingRefusedError,
+    ReviewRecoveryRefused,
+    apply_action_review_recovery,
     convene_persona_meeting,
     execute_persona_meeting,
     get_meeting_catalogue_view,
@@ -1829,6 +1831,18 @@ def sync_persona_meeting_from_executor(
             meeting_data["meeting_id"] = meeting_id
             meeting_data["tenant_id"] = identity.tenant_id
             store.put_meeting(meeting_data)
+        recovery = payload.get("action_review_recovery")
+        if recovery is not None:
+            # Narrow owner merge onto the authoritative stored record; never a
+            # whole-meeting write from a (lossy) detail projection.
+            try:
+                result = apply_action_review_recovery(
+                    store, tenant_id=identity.tenant_id, meeting_id=meeting_id,
+                    update=recovery if isinstance(recovery, dict) else {})
+            except ReviewRecoveryRefused as exc:
+                return JSONResponse(status_code=409, content={"detail": str(exc), "reason": str(exc),
+                                                              "meeting_id": meeting_id})
+            return {"status": "ok", "meeting_id": meeting_id, "action_review_recovery": result}
         for sched in payload.get("schedules") or []:
             if isinstance(sched, dict):
                 sched["tenant_id"] = identity.tenant_id
