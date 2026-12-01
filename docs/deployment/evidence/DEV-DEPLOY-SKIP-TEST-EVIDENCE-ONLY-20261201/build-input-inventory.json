@@ -169,7 +169,7 @@
   ],
   "non_reader_audit": {
     "count": 304,
-    "sha256": "9b1e6eb5fc652333b7193d07b7db8005cfe1d6c00b2e4d03ebea9ccadb0d64cf"
+    "sha256": "609a955c7bc00681961fcd2d69b7939edbef038adcd90b8219ac28721cd25c58"
   },
   "non_reader_audit_format": "SHA-256 of ASCII json.dumps(sorted((file, kind, expression, scope_sha256) for each remaining discovered site), separators=(comma, colon), ensure_ascii=True). Selector policy path constants excluded; all retained readers remain explicit above. _reader_audit_digest is executable specification. No newly discovered or changed site is trusted on mismatch.",
   "non_reader_summary": [
