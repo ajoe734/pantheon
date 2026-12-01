@@ -204,8 +204,52 @@ class QualifiedContribution:
         }
 
 
+def provider_idempotency_key(tenant_id: str, request_id: str, participant_scope: str = "") -> str:
+    return "consultation-provider:" + sha256(
+        f"{tenant_id}\0{request_id}\0{participant_scope}".encode("utf-8")
+        if participant_scope
+        else f"{tenant_id}\0{request_id}".encode("utf-8")
+    ).hexdigest()
+
+
 class HttpContributionProvider:
     """Fetch a qualified contribution from a configured provider boundary."""
+
+    def read_completed(self, *, tenant_id: str, request_id: str,
+                       participant_scope: str) -> tuple[QualifiedContribution, dict[str, Any]]:
+        """Read the provider's immutable completed turn; never starts a model turn.
+
+        Returns the verified contribution and its source receipt (replay key and
+        SHA-256 of the canonical stored response).
+        """
+        from urllib.parse import urlsplit, urlunsplit
+        if not self.endpoint or not self.bearer_token:
+            raise ContributionBlocked("provider URL/token is not configured", retryable=False)
+        parts = urlsplit(self.endpoint)
+        endpoint = urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/") + "/replay", "", ""))
+        request = urllib.request.Request(endpoint, method="POST",
+            data=json.dumps({"tenant_id": tenant_id, "request_id": request_id,
+                             "participant_scope": participant_scope}).encode(),
+            headers={"Authorization": f"Bearer {self.bearer_token}", "Content-Type": "application/json",
+                     "X-Pantheon-Service-Actor": self.service_actor, "X-Pantheon-Tenant-Id": tenant_id})
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:  # noqa: S310
+                parsed = json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise ContributionBlocked(f"provider replay read failed: HTTP {exc.code}", retryable=False) from exc
+        except (OSError, urllib.error.URLError, ValueError) as exc:
+            raise ContributionBlocked(f"provider replay read failed: {exc}", retryable=True) from exc
+        key = provider_idempotency_key(tenant_id, request_id, participant_scope)
+        stored = parsed.get("response") if isinstance(parsed, Mapping) else None
+        if (not isinstance(parsed, Mapping) or parsed.get("status") != "replayed"
+                or parsed.get("idempotency_key") != key or not isinstance(stored, Mapping)):
+            raise ContributionProviderError("provider replay receipt does not match the derived key")
+        payload = stored.get("contribution") if isinstance(stored.get("contribution"), Mapping) else stored
+        contribution = QualifiedContribution.from_payload(
+            payload, expected_tenant_id=tenant_id, expected_request_id=request_id)
+        digest = sha256(json.dumps(dict(stored), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return contribution, {"kind": "consultation_provider_replay", "idempotency_key": key,
+                              "participant_scope": participant_scope, "response_sha256": digest}
 
     def __init__(
         self,
@@ -281,11 +325,7 @@ class HttpContributionProvider:
                 retryable=False,
             )
         request_id = str(request.get("request_id") or "")
-        idempotency_key = "consultation-provider:" + sha256(
-            f"{tenant_id}\0{request_id}\0{participant_scope}".encode("utf-8")
-            if participant_scope
-            else f"{tenant_id}\0{request_id}".encode("utf-8")
-        ).hexdigest()
+        idempotency_key = provider_idempotency_key(tenant_id, request_id, participant_scope)
         payload = json.dumps(
             {
                 "tenant_id": tenant_id,

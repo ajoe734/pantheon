@@ -51,6 +51,7 @@ from services.consultation.provider import (
 CONSULTATION_CONTRIBUTION_PATH = (
     "/api/openclaw-adapter/consultation/contributions"
 )
+CONSULTATION_REPLAY_PATH = CONSULTATION_CONTRIBUTION_PATH + "/replay"
 REQUIRED_OUTPUT = "qualified_committee_or_redteam_contribution"
 DEFAULT_CALLER = "consultation-workflow-executor"
 
@@ -189,6 +190,23 @@ class ConsultationProviderReplayStore:
                 "provider returned but its durable replay claim could not be finalized"
             )
 
+    def read_completed(self, *, idempotency_key: str) -> dict[str, Any] | None:
+        """Read one immutable completed contribution without claiming or invoking."""
+
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT state, response_json
+                  FROM consultation_provider_replays
+                 WHERE idempotency_key = ?
+                """,
+                (idempotency_key,),
+            ).fetchone()
+        if row is None or row["state"] != "completed" or not row["response_json"]:
+            return None
+        response = json.loads(str(row["response_json"]))
+        return response if isinstance(response, dict) else None
+
     def release(
         self,
         *,
@@ -207,6 +225,13 @@ class ConsultationProviderReplayStore:
                 """,
                 (idempotency_key, request_fingerprint),
             )
+
+
+def replay_idempotency_key(tenant_id: str, request_id: str, participant_scope: str) -> str:
+    """The Consultation client's per-participant provider key (services/consultation/provider.py)."""
+    return "consultation-provider:" + hashlib.sha256(
+        f"{tenant_id}\0{request_id}\0{participant_scope}".encode("utf-8")
+    ).hexdigest()
 
 
 def _default_replay_path() -> Path:
@@ -863,8 +888,25 @@ MEETING_SYNTHESIS_EVENT_CONTENT_SCHEMA: dict[str, Any] = {
                             "decision": {"enum": ["accept", "return"]},
                             "reason": {"type": "string", "minLength": 1, "maxLength": 2000},
                             "acceptance_criterion": {"type": "string", "minLength": 1, "maxLength": 2000},
+                            "submitted_revision": {"type": "integer", "minimum": 0},
+                            # Cite each submitted artifact you read by its owner id (optionally
+                            # with the owner's exact kind/tenant_id/checksum). The case item
+                            # meeting_action:<action_id> may corroborate but is never evidence.
                             "evidence_refs": {"type": "array", "minItems": 1, "maxItems": 8,
-                                              "items": {"type": "object"}},
+                                              "items": {"anyOf": [
+                                                  {"type": "object", "required": ["artifact_id"],
+                                                   "properties": {
+                                                       "artifact_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                                                       "kind": {"enum": ["research_note", "research_artifact"]},
+                                                       "tenant_id": {"type": "string", "maxLength": 256},
+                                                       "checksum": {"type": "string", "maxLength": 128}},
+                                                   "additionalProperties": False},
+                                                  {"type": "object", "required": ["item_id"],
+                                                   "properties": {"item_id": {"type": "string",
+                                                                              "pattern": "^meeting_action:",
+                                                                              "maxLength": 300}},
+                                                   "additionalProperties": False},
+                                              ]}},
                         },
                         "additionalProperties": False,
                     },
@@ -955,8 +997,10 @@ def _meeting_persona_prompt(
             "where an authenticated operator can supply the material. Do not invent usernames or "
             "infer a human recipient from convened_by, role labels or the chair's identity. "
             "Review prior_actions first: compare submitted evidence contents to the exact acceptance_criterion; "
-            "emit action_reviews with the original action_id, accept/return, reason, exact criterion and "
-            "evidence_refs seen. Do not accept evidence that is unavailable, truncated or not read. "
+            "emit action_reviews with the original action_id, accept/return, reason, exact criterion, "
+            "its submitted revision and evidence_refs naming every submitted evidence artifact_id you read "
+            "(optionally adding meeting_action:<action_id> as context). "
+            "Do not accept evidence that is unavailable, truncated or not read. "
             "Outstanding, overdue or blocked work stays on its original ticket; do not create replacements. "
             "Continuation pages remain pending agenda, never imply completion. For justified no action, "
             "emit actions=[] with no_action_reason; REVIEW creates no work."
@@ -1376,6 +1420,39 @@ def create_app(
         except (OpenClawProviderError, OSError, ValueError, RuntimeError):
             # Do not echo upstream HTTP payloads, credentials or gateway config.
             return _blocked(503, "consultation agent ensure failed: persona owner or gateway unavailable/unsafe", retryable=True)
+
+    @application.post(CONSULTATION_REPLAY_PATH, response_model=None)
+    def read_replayed_contribution(
+        payload: dict[str, Any],
+        authorization: str | None = Header(default=None),
+        tenant_header: str | None = Header(default=None, alias="X-Pantheon-Tenant-Id"),
+        service_actor: str | None = Header(default=None, alias="X-Pantheon-Service-Actor"),
+    ):
+        """Return an already-completed contribution by its derived replay key.
+
+        Read-only recovery source: no claim, no release and no model turn. The
+        key is derived here from tenant/request/scope, so a caller cannot read
+        another tenant's stored turn by presenting an arbitrary key.
+        """
+        if not configured_token:
+            return _blocked(503, "consultation provider token is not configured", retryable=False)
+        scheme, sep, presented = str(authorization or "").partition(" ")
+        if sep != " " or scheme.lower() != "bearer" or not hmac.compare_digest(presented.strip(), configured_token):
+            return _blocked(403, "consultation provider authorization is invalid", retryable=False)
+        if service_actor != expected_actor:
+            return _blocked(403, "consultation provider service actor is not allowed", retryable=False)
+        tenant = payload.get("tenant_id") if isinstance(payload, Mapping) else None
+        request_id = payload.get("request_id") if isinstance(payload, Mapping) else None
+        scope = payload.get("participant_scope") if isinstance(payload, Mapping) else None
+        if not all(isinstance(v, str) and v.strip() and len(v) <= 256 for v in (tenant, request_id, scope)):
+            return _blocked(422, "tenant_id, request_id and participant_scope are required", retryable=False)
+        if tenant_header != tenant:
+            return _blocked(400, "consultation provider tenant header does not match payload", retryable=False)
+        key = replay_idempotency_key(tenant, request_id, scope)
+        stored = replay_store.read_completed(idempotency_key=key)
+        if stored is None:
+            return JSONResponse(status_code=404, content={"status": "not_found", "idempotency_key": key})
+        return {"status": "replayed", "idempotency_key": key, "response": stored}
 
     @application.post(CONSULTATION_CONTRIBUTION_PATH, response_model=None)
     def contribute(
