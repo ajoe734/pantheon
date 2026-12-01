@@ -80,7 +80,8 @@
     "recurring_cadence_change": false,
     "readback": "At most seven existing chip profiles per snapshot; one <1 KiB verdict per profile, bounded 20-day calendar lookback; transient response objects cleaned by normal request GC. No new files/table/queue/cache or background thread.",
     "notice_emission": "At most one proof notice and one summary notice per not_yet_published connector per existing bounded refresh. Existing cron in this source runs the seven official/TAIFEX profiles twice per weekday (07:00Z,08:00Z); <=28 added notice lines/weekday, <28 KiB/weekday at <1 KiB/line. Existing manual/externally scheduled refreshes use the same <=14 lines/run bound; no new timer. Notices use existing Actions log retention/cleanup, not a new local writer.",
-    "receipts_and_outcomes": "Counts, bytes, retention caps and cleanup of all existing source receipts/outcome files are unchanged; existing final outcome file is overwritten per connector/run. No storage-manifest writer registration required."
+    "receipts_and_outcomes": "Counts, bytes, retention caps and cleanup of all existing source receipts/outcome files are unchanged; existing final outcome file is overwritten per connector/run. No storage-manifest writer registration required.",
+    "measured_verdict_bytes": "All seven profiles at 2026-11-30T23:40Z with 11/27 stored: JSON verdict sizes 649..724 bytes (sum 4769 bytes); transient only. ControllerState summarizes freshness to its existing bounded fields and does not persist the verdict map."
   },
   "validation": [
     {
@@ -107,6 +108,16 @@
       "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check; python3 -m json.tool <task evidence.json>",
       "result": "passed",
       "exit_status": 0
+    },
+    {
+      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_chip_publication_schedule.py services/source_ingestion/tests/test_controller_worker.py services/source_ingestion/tests/test_controller_worker_dlq_backlog.py services/source_ingestion/tests/test_finmind_broker_readback_provenance.py -q --tb=short",
+      "result": "321 passed in 46.01s",
+      "exit_status": 0
+    },
+    {
+      "command": "timeout 480 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q --tb=short",
+      "result": "206 passed in 385.95s",
+      "exit_status": 0
     }
   ],
   "hosted_acceptance": {
@@ -132,8 +143,6 @@
     ],
     "no_post_deploy_run_ids": "Fix is not merged or deployed during owner implementation. Pre-fix run IDs above cannot satisfy post-deploy acceptance."
   },
-  "validation_in_progress": [
-    "Full refresh and workflow suites (480s cap)",
-    "Neighbor publication/controller/DLQ/FinMind provenance suite (180s cap); initial batch was 320 passed/1 failure in the generic DLQ fixture, which was repaired and its 26-test file passed"
-  ]
+  "validation_summary": "610 distinct test cases passed across focused source (33), publication/controller/provenance/DLQ (321), runtime/registry/FinMind compatibility (50) and complete refresh/workflow (206). Extra focused chain (3) and DLQ (26) reruns overlap those counts. All batches collected to terminal exit 0. Environment emits existing pytest-asyncio and httpx/Starlette deprecation warnings.",
+  "initial_validation_failure": "Initial neighbor batch: 320 passed, 1 failed because the DLQ fixture supplied a generic row without the newly required stored session. Fixture repaired; focused file 26 passed and full 321-case neighbor batch then passed. Not counted as a passed initial batch."
 }
