@@ -60,5 +60,12 @@
     "tests": "test_same_name_index_on_other_table_fails_closed_unchanged[invalid|valid] assert error, schema state unchanged and original loop_runs index oid preserved.",
     "verification": "PostgreSQL 16: concurrent_index_wait + journey_search_migration + no_index_churn => 22 passed; test_projection_store.py => 46 passed.",
     "hosted": "Acceptance 7 still pending after release; no hosted claim."
+  },
+  "definition_binding_fix_r3": {
+    "finding": "R2 identity binding compared only table/unique/method/partial/key count; a same-table btree(status x4) index replacing idx_journeys_tenant_env_last_occurred_journey passed as VALID or was dropped when INVALID.",
+    "change": "_ExpectedIndex now also binds ordered key columns/expressions (pg_get_indexdef per key, compared after cast/paren/space normalization), per-key DESC (indoption), non-default opclass (indclass vs opcdefault) and the partial predicate (pg_get_expr(indpred)). Mismatch fails closed in preflight before any DROP/CREATE; success verification reuses the same check, so a wrong definition is never reported deployed.",
+    "tests": "test_same_table_wrong_definition_fails_closed_unchanged[valid|invalid]: VALID same-table wrong definition and a real cancelled CIC under an older REPEATABLE READ snapshot both raise phase=preflight index=FIRST with schema state and oid unchanged.",
+    "verification": "PostgreSQL 16 (postgres:16-alpine): concurrent_index_wait + no_index_churn + journey_search_migration => 24 passed (64.59s); test_projection_store.py => 46 passed (10.66s). no_index_churn passing confirms normalization matches real catalog deparse of all seven migration indexes (incl. gin_trgm_ops, COALESCE expression GIN, partial WHERE status='open').",
+    "hosted": "AC7 hosted acceptance remains pending with deployment/coordinator; no hosted or merged claim."
   }
 }

@@ -314,3 +314,41 @@ def test_same_name_index_on_other_table_fails_closed_unchanged(
             (schema, FIRST),
         ).fetchone()
     assert row == (oid, "loop_runs")
+
+
+def _same_table_wrong_definition(dsn: str, schema: str) -> int:
+    """Replace FIRST with btree(status x4) on journeys (same table/shape/key count)."""
+    import psycopg
+
+    wrong = "status, status, status, status"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"DROP INDEX IF EXISTS {schema}.{FIRST}")
+        conn.execute(f"CREATE INDEX {FIRST} ON {schema}.journeys ({wrong})")
+        row = conn.execute(
+            "SELECT c.oid::int FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname=%s AND c.relname=%s",
+            (schema, FIRST),
+        ).fetchone()
+    return row[0]
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["valid", "invalid"])
+def test_same_table_wrong_definition_fails_closed_unchanged(
+    postgres_dsn: str, prepared_schema: str, valid: bool
+) -> None:
+    schema = prepared_schema
+    if valid:
+        oid = _same_table_wrong_definition(postgres_dsn, schema)
+    else:
+        # A real cancelled CIC under an older snapshot leaves an INVALID index.
+        _cancelled_create(postgres_dsn, schema, FIRST, "status, status, status, status")
+        oid = _schema_state(postgres_dsn, schema)[FIRST][1]
+        assert _schema_state(postgres_dsn, schema)[FIRST][0] is False
+    before = _schema_state(postgres_dsn, schema)
+
+    store = ProjectionStore(postgres_dsn, schema=schema, bootstrap=False)
+    with pytest.raises(ProjectionConcurrentIndexError) as raised:
+        store.bootstrap_schema()
+    assert raised.value.phase == "preflight" and raised.value.index == FIRST
+    after = _schema_state(postgres_dsn, schema)
+    assert after == before and after[FIRST][1] == oid

@@ -242,6 +242,29 @@ class _ExpectedIndex:
     method: str
     partial: bool
     key_columns: int
+    keys: tuple[tuple[str, bool, str | None], ...] = ()  # (normalized key, desc, opclass)
+    predicate: str = ""
+
+
+def _norm_sql(text: str) -> str:
+    """Compare-only normalization: drop casts, parens, quotes, whitespace, case."""
+    text = re.sub(r"::\s*[\w\s\[\]]+?(?=[\s,)=<>|\-]|$)", "", text)
+    return re.sub(r"[\s()\"]", "", text).lower()
+
+
+def _parse_key_item(item: str) -> tuple[str, bool, str | None]:
+    item = item.strip()
+    desc = False
+    m = re.search(r"\s+(ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$", item, re.IGNORECASE)
+    if m:
+        desc = m.group(1).upper() == "DESC"
+        item = item[:m.start()].strip()
+    opclass = None
+    m = re.search(r"\s+(\w+)\s*$", item)
+    if m and not item.endswith(")") and re.search(r"\s", item):
+        opclass = m.group(1).lower()
+        item = item[:m.start()].strip()
+    return _norm_sql(item), desc, opclass
 
 
 def _split_top_level(text: str) -> list[str]:
@@ -292,6 +315,9 @@ def _expected_concurrent_index(statement: str) -> _ExpectedIndex | None:
         method=(match.group("method") or "btree").lower(),
         partial=bool(re.search(r"\bWHERE\b", tail, re.IGNORECASE)),
         key_columns=len(_split_top_level(key_text)),
+        keys=tuple(_parse_key_item(k) for k in _split_top_level(key_text)),
+        predicate=_norm_sql(where.group(1)) if (where := re.search(
+            r"\bWHERE\b(.*)$", tail, re.IGNORECASE | re.DOTALL)) else "",
     )
 
 
@@ -880,7 +906,14 @@ class ProjectionStore:
             """Existing objects with a migration index name but another identity."""
             _run(
                 "SELECT c.relname, t.relname, i.indisunique, am.amname, "
-                "i.indpred IS NOT NULL, i.indnkeyatts "
+                "i.indpred IS NOT NULL, i.indnkeyatts, "
+                "(SELECT array_agg(pg_get_indexdef(i.indexrelid, k, true) ORDER BY k) "
+                " FROM generate_series(1, i.indnkeyatts) k), "
+                "i.indoption::int2[], "
+                "(SELECT array_agg(oc.opcname || ':' || oc.opcdefault::text ORDER BY o.ord) "
+                " FROM unnest(i.indclass::oid[]) WITH ORDINALITY o(oid, ord) "
+                " JOIN pg_opclass oc ON oc.oid = o.oid), "
+                "pg_get_expr(i.indpred, i.indrelid) "
                 "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "JOIN pg_class t ON t.oid = i.indrelid "
@@ -892,12 +925,23 @@ class ProjectionStore:
             )
             bad: list[str] = []
             seen: set[str] = set()
-            for relname, table, uniq, method, partial, nkeys in cur.fetchall():
+            for (relname, table, uniq, method, partial, nkeys,
+                 keydefs, indopt, opcs, pred) in cur.fetchall():
                 seen.add(relname)
                 exp = expected[relname]
                 if (table, bool(uniq), method, bool(partial), nkeys) != (
                     exp.table, exp.unique, exp.method, exp.partial, exp.key_columns,
                 ):
+                    bad.append(relname)
+                    continue
+                actual_keys = []
+                for kdef, opt, opc in zip(keydefs, indopt, opcs):
+                    opname, is_default = opc.rsplit(":", 1)
+                    actual_keys.append((
+                        _norm_sql(kdef), bool(opt & 1),
+                        None if is_default == "true" else opname.lower(),
+                    ))
+                if tuple(actual_keys) != exp.keys or _norm_sql(pred or "") != exp.predicate:
                     bad.append(relname)
             # An index of that name on a table in another schema cannot exist
             # (names are schema-scoped), but a non-index relation could.
