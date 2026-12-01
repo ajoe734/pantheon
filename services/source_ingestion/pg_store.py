@@ -682,25 +682,27 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 None,
             )
 
-        sql = (
-            f"SELECT payload FROM {self.table} "
+        scalar_sql = (
+            f"SELECT append_id, payload FROM {self.table} "
             f"WHERE record_type = %s AND {_NORMALIZED_DEDUPE_KEY_EXPR} = %s AND {_NORMALIZED_TENANT_SCOPE_EXPR} = %s "
             "ORDER BY append_id ASC LIMIT %s"
         )
+        params: tuple[Any, ...] = (record_type, key, tenant, 1 + len(masked))
+        if _may_be_nontext_str(key) or _may_be_nontext_str(tenant):
+            # A stored float or object/array key or tenant may print as this key/tenant.  Merge both candidate sets
+            # by append_id so the earliest eligible owner wins whichever set it came from (the two sets are
+            # disjoint: a scalar match has a non-null normalized key and tenant, a non-text row lacks one).
+            nontext_sql = (
+                f"SELECT append_id, payload FROM {self.table} "
+                f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE}"
+            )
+            sql = f"SELECT payload FROM (({scalar_sql}) UNION ALL ({nontext_sql})) AS owners ORDER BY append_id ASC"
+            params = (*params, record_type)
+        else:
+            sql = f"SELECT payload FROM ({scalar_sql}) AS owners ORDER BY append_id ASC"
         # Oldest owner first: the replay indexed stored rows in append order and a later row with the same key
         # deduped to the earlier one, so the earliest stored owner is the one the replay answered with.
-        records = self._fetch_records(
-            sql, (record_type, key, tenant, 1 + len(masked)), record_type, tenant_id=tenant or None
-        )
-        existing = _first(records)
-        if existing is None and (_may_be_nontext_str(key) or _may_be_nontext_str(tenant)):
-            # A stored float or object/array key or tenant may print as this key/tenant (oldest owner first).
-            nontext_sql = (
-                f"SELECT payload FROM {self.table} "
-                f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE} ORDER BY append_id ASC"
-            )
-            existing = _first(self._fetch_records(nontext_sql, (record_type,), record_type, tenant_id=tenant or None))
-        return existing
+        return _first(self._fetch_records(sql, params, record_type, tenant_id=tenant or None))
 
     def _lazy_dedupe_hit(self, record_type: str, metadata: Any, tenant_id: str | None, own_id: str) -> Any | None:
         """The record that already owns this write's dedupe key for its tenant, unless that is this record."""

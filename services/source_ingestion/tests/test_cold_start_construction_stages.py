@@ -544,6 +544,31 @@ def test_same_id_key_rewrites_dedupe_like_the_replay(pg_table, kind, key_type):
     assert replay[2][0] == ("src-000001" if kind == "source" else "ev-000001")
 
 
+# Review REJECT P2 at 005a775fa: an earlier non-text owner (an object key whose stored str() is its sorted form) wins
+# over a later scalar owner whose literal string equals that stored form -- the replay indexed both in append order.
+_MIXED_OWNER_SCRIPTS = {
+    "nontext_then_scalar": [(1, "tenant-a", {"zz": 1, "a": 2}), (2, "tenant-a", "{'a': 2, 'zz': 1}"), _RESTART,
+                            (3, "tenant-a", "{'a': 2, 'zz': 1}"), (4, "tenant-a", {"a": 2, "zz": 1})],
+    "scalar_then_nontext": [(1, "tenant-a", "{'a': 2, 'zz': 1}"), (2, "tenant-a", {"zz": 1, "a": 2}), _RESTART,
+                            (3, "tenant-a", "{'a': 2, 'zz': 1}"), (4, "tenant-a", {"a": 2, "zz": 1})],
+    "float_then_scalar": [(1, "tenant-a", 1e20), (2, "tenant-a", "100000000000000000000"), _RESTART,
+                          (3, "tenant-a", "100000000000000000000"), (4, "tenant-b", "100000000000000000000")],
+    "masked_nontext_then_scalar": [(1, "tenant-a", {"zz": 1, "a": 2}), (2, "tenant-a", "{'a': 2, 'zz': 1}"),
+                                   (3, "tenant-a", "{'a': 2, 'zz': 1}"), (4, "tenant-a", {"zz": 1, "a": 2}),
+                                   _RESTART, (5, "tenant-a", "{'a': 2, 'zz': 1}")],
+}
+
+
+@pytest.mark.parametrize("kind", ["source", "evidence"])
+@pytest.mark.parametrize("script", list(_MIXED_OWNER_SCRIPTS), ids=list(_MIXED_OWNER_SCRIPTS))
+def test_oldest_owner_across_scalar_and_nontext_rows_dedupes_like_the_replay(pg_table, kind, script):
+    dsn, table = pg_table
+    steps = _MIXED_OWNER_SCRIPTS[script]
+    replay = _run_script(dsn, f"{table}_replay", True, kind, steps)
+    lazy = _run_script(dsn, f"{table}_lazy", False, kind, steps)
+    assert lazy == replay
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Distillation queue: the constructing thread's SQLite work does not grow with the queue file.
 # ----------------------------------------------------------------------------------------------------------------
