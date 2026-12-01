@@ -719,6 +719,7 @@ def run_controller_tick(
     writer: Any,
     queue: DistillationJobQueue | None = None,
 ) -> dict[str, Any]:
+    tick_started = time.monotonic()
     state.record_tick_started()
     store.save(state)
     
@@ -1030,6 +1031,7 @@ def run_controller_tick(
         alive_status = controller_status
         return {
             "status": "success",
+            "tick_wall_seconds": time.monotonic() - tick_started,
             "controller_status": controller_status,
             "desired": desired_meta,
             "reconcile": reconcile_meta,

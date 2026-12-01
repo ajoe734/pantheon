@@ -1068,14 +1068,23 @@ def read_source_records_for_tenant(
             "NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, "
             "'\"\"'::jsonb, '[]'::jsonb, '{}'::jsonb))"
         )
+
     def read_rows(sql: str, values: tuple[Any, ...]) -> list[Any]:
         # execute() consumes the result before returning; autocommit releases
         # its snapshot immediately. No transaction spans Python processing,
         # receipt lookups, or a subsequent payload batch. No schema changes.
-        with psycopg.connect(dsn, autocommit=True) as conn:
-            conn.execute("SET default_transaction_read_only = on")
-            conn.execute("SET statement_timeout = '4500ms'")
-            return conn.execute(sql, values).fetchall()
+        started = time.monotonic()
+        try:
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute("SET default_transaction_read_only = on")
+                conn.execute("SET statement_timeout = '4500ms'")
+                return conn.execute(sql, values).fetchall()
+        finally:
+            if summary is not None:
+                summary["source_read_statements"] = summary.get("source_read_statements", 0) + 1
+                summary["source_longest_read_upper_seconds"] = max(
+                    summary.get("source_longest_read_upper_seconds", 0.0), time.monotonic() - started,
+                )
 
     def decode(row: Any) -> SourceRecord:
         payload = row[0] if isinstance(row, tuple) else row.get("payload")
@@ -1088,6 +1097,9 @@ def read_source_records_for_tenant(
             raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
         return source
 
+    read_started = time.monotonic()
+    if summary is not None:
+        summary.update(source_read_statements=0, source_longest_read_upper_seconds=0.0)
     try:
         if limit is None:
             rows = read_rows(f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params)
@@ -1099,23 +1111,33 @@ def read_source_records_for_tenant(
             cache.checked.clear()
             cache.scope = scope
         cache.pending.clear()
-        projection = read_rows(
-            f"SELECT append_id, md5(payload::text) AS payload_fingerprint FROM {table} "
-            f"WHERE {where} ORDER BY append_id ASC", params,
-        )
         live_ids = set()
         changed = []
-        for row in projection:
-            append_id, fingerprint = ((row[0], row[1]) if isinstance(row, tuple)
-                                      else (row["append_id"], row["payload_fingerprint"]))
-            live_ids.add(append_id)
-            if cache.checked.get(append_id) != fingerprint:
-                changed.append(append_id)
+        after = -1
+        projection_page_size = 10_000
+        while True:
+            # Materialize the bounded append-order page before hashing JSON.
+            # Every statement releases its snapshot, including at 10x history.
+            projection = read_rows(
+                f"WITH batch AS MATERIALIZED (SELECT append_id, payload FROM {table} "
+                f"WHERE {where} AND append_id > %s ORDER BY append_id ASC LIMIT %s) "
+                "SELECT append_id, md5(payload::text) AS payload_fingerprint FROM batch ORDER BY append_id ASC",
+                (*params, after, projection_page_size),
+            )
+            for row in projection:
+                append_id, fingerprint = ((row[0], row[1]) if isinstance(row, tuple)
+                                          else (row["append_id"], row["payload_fingerprint"]))
+                live_ids.add(append_id)
+                if cache.checked.get(append_id) != fingerprint:
+                    changed.append(append_id)
+                after = append_id
+            if len(projection) < projection_page_size:
+                break
         # Prune deleted/ineligible rows so the memo cannot retain old history.
         for append_id in cache.checked.keys() - live_ids:
             del cache.checked[append_id]
         if summary is not None:
-            summary.update(eligible_source_count=len(projection), source_read_limit=limit,
+            summary.update(eligible_source_count=len(live_ids), source_read_limit=limit,
                            source_summary_origin="source-ingest.postgres.eligible_fingerprints",
                            source_changed_count=len(changed), source_payloads_decoded=0,
                            source_cached_count=len(cache.checked))
@@ -1145,6 +1167,9 @@ def read_source_records_for_tenant(
         raise
     except Exception as exc:
         raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
+    finally:
+        if summary is not None:
+            summary["source_read_seconds"] = time.monotonic() - read_started
     return records
 
 

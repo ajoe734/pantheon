@@ -147,16 +147,16 @@ def test_read_source_records_for_tenant_uses_read_only_scoped_postgres_query(mon
                 return _FakeCursor([(source.to_dict(),)])
             return _FakeCursor([])
 
-    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda _dsn: Connection()))
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda _dsn, **kwargs: Connection()))
     monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "postgres")
     monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_DSN", "postgresql://readonly/test")
 
     records = read_source_records_for_tenant(jsonl_path=tmp_path / "absent.jsonl", tenant_id="tenant-a")
 
     assert [record.to_dict() for record in records] == [source.to_dict()]
-    assert statements[0][0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-    assert "payload->'metadata'->>'tenant_id' = %s" in statements[1][0]
-    assert "tenant-a" not in statements[1][0]
+    assert statements[0][0] == "SET default_transaction_read_only = on"
+    assert "payload->'metadata'->>'tenant_id' = %s" in statements[2][0]
+    assert "tenant-a" not in statements[2][0]
 
 
 def test_read_source_records_for_tenant_rejects_mis_scoped_owner_result(monkeypatch, tmp_path):
@@ -182,7 +182,7 @@ def test_read_source_records_for_tenant_rejects_mis_scoped_owner_result(monkeypa
         def execute(self, sql, _params=()):
             return _FakeCursor([(foreign_payload,)]) if sql.startswith("SELECT") else _FakeCursor([])
 
-    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda _dsn: Connection()))
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda _dsn, **kwargs: Connection()))
     monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "postgres")
     monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_DSN", "postgresql://readonly/test")
 
@@ -508,9 +508,10 @@ def test_bounded_distillation_real_pg_backlog_and_revisions(bounded_distillation
     """The incident's 27,803 rows must never become one Python payload list."""
     from services.source_ingestion.connectors.base import SourceRecord
     from services.source_ingestion.distillation_worker import DistillationJobQueue, source_version_digest
-    from services.source_ingestion.pg_store import read_source_records_for_tenant
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
 
     psycopg, dsn, table = bounded_distillation_pg
+    cache = SourceAdmissionCache()
     base = SourceRecord(source_id="eligible", connector_id="conn", source_type="paper",
                         title="Paper", content_ref="ref://paper", metadata={"tenant_id": "tenant-a"}).to_dict()
     with psycopg.connect(dsn) as conn:
@@ -534,7 +535,7 @@ def test_bounded_distillation_real_pg_backlog_and_revisions(bounded_distillation
         return read_source_records_for_tenant(
             jsonl_path=tmp_path / "unused.jsonl", tenant_id="tenant-a", limit=100,
             already_admitted=lambda source: queue.get(source.source_id, source_version_digest(source)) is not None,
-            summary=summary,
+            summary=summary, admission_cache=cache,
         )
 
     batches = []
@@ -542,12 +543,13 @@ def test_bounded_distillation_real_pg_backlog_and_revisions(bounded_distillation
         batch = read()
         assert len(batch) == expected_size
         assert summary["eligible_source_count"] == 205
-        assert summary["source_summary_origin"] == "source-ingest.postgres.tenant_eligible_count"
+        assert summary["source_summary_origin"] == "source-ingest.postgres.eligible_fingerprints"
         batches.extend(source.source_id for source in batch)
         for source in batch:
             job = queue.enqueue_source_record(source)
             if int(source.source_id.split("-")[1]) % 2:
                 queue.mark_skipped(job.job_id, reason="completed", processed_at=1)
+        cache.confirm_admitted()
         queue.prune(now=1000, terminal_retention_seconds=10)
     assert batches == [f"paper-{i}" for i in range(1, 206)]
     # A revision retains its old append_id, so an enduring high-water mark
@@ -593,103 +595,387 @@ def test_bounded_distillation_real_pg_eligibility_and_scope(bounded_distillation
     assert summary["eligible_source_count"] == 8
 
 
-@pytest.mark.parametrize("dict_rows", [False, True])
-def test_bounded_distillation_pg_limits_every_payload_query(monkeypatch, tmp_path, dict_rows):
+@pytest.fixture
+def admission_pg_fake(monkeypatch):
+    """Model rows and concurrent revisions; Python work must run disconnected."""
+    import hashlib
     from services.source_ingestion.connectors.base import SourceRecord
-    from services.source_ingestion.pg_store import read_source_records_for_tenant
 
-    statements = []
-    payload = SourceRecord(source_id="s", connector_id="conn", source_type="paper", title="Paper",
-                           content_ref="ref://paper", metadata={"tenant_id": "tenant-a"}).to_dict()
+    state = SimpleNamespace(rows={}, statements=[], connected=0, fail_payload=False,
+                            before_payload=None, dict_rows=False)
+    for i in range(1, 251):
+        state.rows[i] = SourceRecord(
+            source_id=f"s-{i}", connector_id="conn", source_type="paper", title="Paper",
+            content_ref="ref://paper", metadata={"tenant_id": "tenant-a"},
+        ).to_dict()
 
-    class Cursor(_FakeCursor):
-        def fetchone(self):
-            return {"count": 250} if dict_rows else (250,)
+    def fingerprint(payload):
+        return hashlib.md5(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     class Connection:
         def __enter__(self):
+            state.connected += 1
             return self
 
         def __exit__(self, *_):
-            return False
+            state.connected -= 1
 
         def execute(self, sql, params=()):
-            statements.append((sql, params))
-            if not sql.startswith("SELECT payload"):
-                return Cursor([])
-            assert "ORDER BY append_id ASC LIMIT %s" in sql
-            assert "collector_market_bundle" in sql and "'normalized'" in sql
+            state.statements.append((sql, params))
+            if sql.startswith("SET"):
+                return _FakeCursor([])
+            assert "COUNT(" not in sql
             assert params[:2] == ("source_record", "tenant-a")
-            after, take = params[-2:]
-            assert take == 100
-            rows = []
-            for i in range(max(1, after + 1), min(251, max(1, after + 1) + take)):
-                value = {**payload, "source_id": f"s-{i}"}
-                rows.append({"payload": value, "append_id": i} if dict_rows else (value, i))
-            return Cursor(rows)
+            assert "collector_market_bundle" in sql and "'normalized'" in sql
+            if sql.startswith("SELECT payload"):
+                assert "append_id = ANY(%s)" in sql
+                assert len(params[2]) <= 100
+                if state.fail_payload:
+                    raise RuntimeError("payload read failed")
+                if state.before_payload:
+                    callback, state.before_payload = state.before_payload, None
+                    callback()
+                rows = [(payload, i, fingerprint(payload)) for i in params[2]
+                        if (payload := state.rows.get(i)) is not None]
+                names = ("payload", "append_id", "payload_fingerprint")
+            else:
+                assert "md5(payload::text)" in sql
+                assert "WITH batch AS MATERIALIZED" in sql
+                after, page_size = params[-2:]
+                assert page_size == 10_000
+                rows = [(i, fingerprint(payload)) for i, payload in sorted(state.rows.items())
+                        if i > after][:page_size]
+                names = ("append_id", "payload_fingerprint")
+            return _FakeCursor([dict(zip(names, row)) for row in rows] if state.dict_rows else rows)
 
-    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda _: Connection()))
+    def connect(dsn, **kwargs):
+        assert kwargs == {"autocommit": True}
+        return Connection()
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=connect))
     monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "postgres")
     monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_DSN", "postgresql://unused/test")
-    summary = {}
-    records = read_source_records_for_tenant(
-        jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100, summary=summary,
-        already_admitted=lambda s: int(s.source_id.split("-")[1]) <= 150,
-    )
-    assert [s.source_id for s in records] == [f"s-{i}" for i in range(151, 251)]
+    original = SourceRecord.from_dict
+
+    def decode(payload):
+        assert state.connected == 0
+        return original(payload)
+
+    monkeypatch.setattr(SourceRecord, "from_dict", decode)
+    return state
+
+
+@pytest.mark.parametrize("dict_rows", [False, True])
+def test_admission_fingerprints_skip_history_and_detect_old_revisions(admission_pg_fake, tmp_path, dict_rows):
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+
+    pg = admission_pg_fake
+    pg.dict_rows = dict_rows
+    cache = SourceAdmissionCache()
+    receipts = {f"s-{i}" for i in range(1, 151)}
+    lookups = []
+
+    def admitted(source):
+        assert pg.connected == 0
+        lookups.append(source.source_id)
+        return source.source_id in receipts
+
+    def read():
+        summary = {}
+        batch = read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100, summary=summary,
+            already_admitted=admitted, admission_cache=cache,
+        )
+        return batch, summary
+
+    batch, summary = read()
+    assert [s.source_id for s in batch] == [f"s-{i}" for i in range(151, 251)]
+    assert len(lookups) == summary["source_payloads_decoded"] == 250
     assert summary["eligible_source_count"] == 250
-    assert len([sql for sql, _ in statements if sql.startswith("SELECT payload")]) == 3
-    assert statements[0][0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    receipts.update(s.source_id for s in batch)
+    cache.confirm_admitted()
+    pg.statements.clear()
+    lookups.clear()
+    assert read()[0] == []
+    assert lookups == []
+    assert len([sql for sql, _ in pg.statements if "md5(payload::text)" in sql]) == 1
+    assert not any(sql.startswith("SELECT payload") for sql, _ in pg.statements)
+
+    pg.rows[1]["title"] = "old append id revised"
+    receipts.remove("s-1")
+    batch, summary = read()
+    assert [s.source_id for s in batch] == ["s-1"]
+    assert batch[0].title == "old append id revised"
+    assert summary["source_payloads_decoded"] == 1
+    # No confirmation on failure: the next tick must offer the same revision.
+    assert [s.source_id for s in read()[0]] == ["s-1"]
+    cache.confirm_admitted()
+    assert read()[0] == []
+    del pg.rows[2]
+    read()
+    assert 2 not in cache.checked
 
 
-def test_bounded_distillation_pg_uses_one_server_cursor(monkeypatch, tmp_path):
+def test_admission_cache_retries_failure_and_handles_projection_race(admission_pg_fake, tmp_path):
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+
+    pg = admission_pg_fake
+    pg.rows = {1: pg.rows[1]}
+    cache = SourceAdmissionCache()
+
+    def read():
+        return read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100,
+            admission_cache=cache, already_admitted=lambda _: False,
+        )
+
+    pg.fail_payload = True
+    with pytest.raises(RuntimeError, match="PostgreSQL evidence query failed"):
+        read()
+    assert not cache.checked
+    pg.fail_payload = False
+    pg.before_payload = lambda: pg.rows[1].update(title="changed after projection")
+    assert read()[0].title == "changed after projection"
+    cache.confirm_admitted()
+    # The payload fetch's fingerprint, not the stale projection's, was saved.
+    assert read() == []
+    cache.scope = ("different database", "same-table", "tenant-a")
+    assert len(read()) == 1
+
+
+def test_admission_cache_cap_never_loses_rows(admission_pg_fake, tmp_path):
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+
+    cache = SourceAdmissionCache(max_entries=1)
+    summary = {}
+    for _ in range(2):
+        batch = read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100, summary=summary,
+            admission_cache=cache, already_admitted=lambda _: True,
+        )
+        assert batch == []
+        assert len(cache.checked) == 1
+    assert summary["source_payloads_decoded"] == 249
+
+
+def test_admission_hosted_shape_matches_legacy(bounded_distillation_pg, tmp_path, monkeypatch):
+    """Run with -s to retain local measurements; no wall-clock CI assertion."""
+    import time
     from services.source_ingestion.connectors.base import SourceRecord
-    from services.source_ingestion.pg_store import read_source_records_for_tenant
+    from services.source_ingestion.distillation_worker import DistillationJobQueue, source_version_digest
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
 
-    payload = SourceRecord(source_id="s", connector_id="conn", source_type="paper", title="Paper",
-                           content_ref="ref://paper", metadata={"tenant_id": "tenant-a"}).to_dict()
-    executed, fetch_sizes, names = [], [], []
+    psycopg, dsn, table = bounded_distillation_pg
+    size = 53597
+    base = SourceRecord(
+        source_id="paper", connector_id="papers", source_type="paper", title="Momentum research",
+        content_ref="https://example.test/research", metadata={"tenant_id": "tenant-a"},
+    ).to_dict()
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            f"INSERT INTO {table} (record_type, payload) SELECT 'source_record', %s::jsonb || "
+            "jsonb_build_object('source_id', 'paper-' || n, 'metadata', "
+            "jsonb_build_object('tenant_id', 'tenant-a', 'body', repeat(md5(n::text), 64))) "
+            "FROM generate_series(1, %s) n", (json.dumps(base), size),
+        )
+        for payload in [
+            {**base, "source_id": "rejected", "status": "rejected"},
+            {**base, "source_id": "market", "source_type": "market",
+             "metadata": {"tenant_id": "tenant-a", "collector_market_bundle": True}},
+            {**base, "source_id": "foreign", "metadata": {"tenant_id": "tenant-b"}},
+        ]:
+            conn.execute(f"INSERT INTO {table} (record_type, payload) VALUES ('source_record', %s::jsonb)",
+                         (json.dumps(payload),))
+        conn.execute(f"ANALYZE {table}")
+        initial = conn.execute(f"SELECT payload FROM {table} WHERE append_id <= %s ORDER BY append_id",
+                               (size - 205,)).fetchall()
+    queue = DistillationJobQueue(tmp_path / "capacity.sqlite3")
+    # Bulk-load the existing durable receipts, including pruned payloads, with
+    # the production schema/indexes. Actual queue.get is used by both readers.
+    receipts = [(s.source_id, source_version_digest(s))
+                for row in initial for s in [SourceRecord.from_dict(row[0])]]
+    del initial
+    with queue._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(
+            "INSERT INTO distillation_source_versions VALUES (?, ?, 'source_record.normalized.v1', '{}', 1)",
+            receipts,
+        )
+        conn.executemany(
+            "INSERT INTO distillation_outbox (job_id,event_id,source_id,source_digest,event_version,"
+            "idempotency_key,status,enqueued_at,processed_at,available_at,max_attempts,updated_at,pruned_at) "
+            "VALUES (?, ?, ?, ?, 'source_record.normalized.v1', ?, 'done', 1, 1, 1, 3, 1, 1)",
+            [(sid, sid, sid, digest, sid) for sid, digest in receipts],
+        )
+        conn.execute("COMMIT")
+    del receipts
+    cache = SourceAdmissionCache()
+    decoded = 0
+    lookups = 0
+    original = SourceRecord.from_dict
 
-    class Cursor:
-        def __init__(self):
-            self._rows = [(({**payload, "source_id": f"s-{i}"}), i) for i in range(1, 251)]
+    def decode(payload):
+        nonlocal decoded
+        decoded += 1
+        return original(payload)
+
+    monkeypatch.setattr(SourceRecord, "from_dict", decode)
+
+    def admitted(source):
+        nonlocal lookups
+        lookups += 1
+        return queue.get(source.source_id, source_version_digest(source)) is not None
+
+    where = ("record_type = 'source_record' AND payload->'metadata'->>'tenant_id' = 'tenant-a' "
+             "AND COALESCE(payload->>'status', 'normalized') = 'normalized' "
+             "AND NOT (payload->>'source_type' = 'market' AND "
+             "COALESCE(payload->'metadata'->'collector_market_bundle', 'null'::jsonb) "
+             "NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '\"\"'::jsonb, '[]'::jsonb, '{}'::jsonb))")
+    legacy_transaction_seconds = 0.0
+
+    def legacy_read():
+        # The previous count + REPEATABLE READ server-cursor path, including
+        # Python decoding/digesting/production queue lookups inside the txn.
+        nonlocal legacy_transaction_seconds
+        selected = []
+        started = time.perf_counter()
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}").fetchone()[0] >= size
+            with conn.cursor(name="legacy_distillation") as cur:
+                cur.execute(f"SELECT payload, append_id FROM {table} WHERE {where} ORDER BY append_id")
+                while rows := cur.fetchmany(100):
+                    for row in rows:
+                        source = SourceRecord.from_dict(row[0])
+                        if not admitted(source):
+                            selected.append(source)
+                            if len(selected) == 100:
+                                break
+                    if len(selected) == 100:
+                        break
+        legacy_transaction_seconds = time.perf_counter() - started
+        return selected
+
+    # Capture an upper bound on statement/transaction duration by timing each
+    # entire read-only connection (SETs, SELECT, transfer and disconnect).
+    real_connect = psycopg.connect
+    new_transactions = []
+
+    class TimedConnection:
+        def __init__(self, *args, **kwargs):
+            self.conn = real_connect(*args, **kwargs)
 
         def __enter__(self):
-            return self
+            self.started = time.perf_counter()
+            self.conn.__enter__()
+            return self.conn
 
-        def __exit__(self, *_):
-            return False
+        def __exit__(self, *args):
+            try:
+                return self.conn.__exit__(*args)
+            finally:
+                new_transactions.append(time.perf_counter() - self.started)
 
-        def execute(self, sql, params=()):
-            executed.append((sql, params))
+    measurements = []
+    for tick in range(6):
+        if tick == 1:
+            # A process restart in the middle of the initial backlog.
+            cache = SourceAdmissionCache()
+        if tick == 4:
+            # Old append-id revision, one new append, scope/status/market traps.
+            with real_connect(dsn) as conn:
+                conn.execute(f"UPDATE {table} SET payload = jsonb_set(payload, '{{title}}', '\"Revised old paper\"') "
+                             "WHERE append_id = 1")
+                conn.execute(f"INSERT INTO {table} (record_type, payload) VALUES ('source_record', %s::jsonb)",
+                             (json.dumps({**base, "source_id": "new-paper"}),))
+        results = []
+        for name, reader in [
+            ("legacy", legacy_read),
+            ("projection", lambda: read_source_records_for_tenant(
+                jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100,
+                already_admitted=admitted, admission_cache=cache,
+            )),
+        ]:
+            decoded = lookups = 0
+            new_transactions.clear()
+            wall, cpu = time.perf_counter(), time.process_time()
+            if name == "projection":
+                monkeypatch.setattr(psycopg, "connect", TimedConnection)
+            try:
+                batch = reader()
+            finally:
+                monkeypatch.setattr(psycopg, "connect", real_connect)
+            measurements.append(dict(
+                tick=tick, reader=name, rows=size, selected=len(batch), decoded=decoded, lookups=lookups,
+                wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu,
+                longest_transaction_upper_seconds=(max(new_transactions, default=0)
+                                                   if name == "projection" else legacy_transaction_seconds),
+            ))
+            results.append([s.to_dict() for s in batch])
+        assert results[0] == results[1]
+        assert len(batch) == [100, 100, 5, 0, 2, 0][tick]
+        if tick in (3, 5):
+            assert measurements[-1]["decoded"] == measurements[-1]["lookups"] == 0
+        for source in batch:
+            queue.enqueue_source_record(source)
+        cache.confirm_admitted()
+    wall, cpu = time.perf_counter(), time.process_time()
+    queue.metrics()
+    residual = {"read": "queue.metrics GROUP BY status over all outbox rows",
+                "rows": size + 2, "wall_seconds": time.perf_counter() - wall,
+                "cpu_seconds": time.process_time() - cpu}
+    print("ADMISSION_CAPACITY=" + json.dumps({"ticks": measurements, "residual": residual}, sort_keys=True))
 
-        def fetchmany(self, size):
-            fetch_sizes.append(size)
-            batch, self._rows = self._rows[:size], self._rows[size:]
-            return batch
 
-    class Connection:
-        def __enter__(self):
-            return self
+def test_admission_projection_scaling_budget(bounded_distillation_pg, tmp_path):
+    """Opt-in local 1x/2x/10x budget measurement, with no timing CI gate."""
+    import sys
+    import time
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
 
-        def __exit__(self, *_):
-            return False
-
-        def cursor(self, name=None):
-            names.append(name)
-            return Cursor()
-
-        def execute(self, sql, params=()):
-            return SimpleNamespace(fetchone=lambda: (250,))
-
-    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda _: Connection()))
-    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "postgres")
-    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_DSN", "postgresql://unused/test")
-    records = read_source_records_for_tenant(
-        jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100, summary={},
-        already_admitted=lambda s: int(s.source_id.split("-")[1]) <= 150,
-    )
-    assert [s.source_id for s in records] == [f"s-{i}" for i in range(151, 251)]
-    assert len(names) == 1 and len(executed) == 1
-    assert "ORDER BY append_id ASC" in executed[0][0] and "append_id >" not in executed[0][0]
-    assert set(fetch_sizes) == {100} and len(fetch_sizes) == 3
+    if os.getenv("SOURCE_INGEST_ADMISSION_SCALING_BENCHMARK") != "1":
+        pytest.skip("set SOURCE_INGEST_ADMISSION_SCALING_BENCHMARK=1 for scaling measurements")
+    psycopg, dsn, table = bounded_distillation_pg
+    measurements = []
+    base = SourceRecord(source_id="paper", connector_id="papers", source_type="paper", title="Paper",
+                        content_ref="ref://paper", metadata={"tenant_id": "tenant-a"}).to_dict()
+    for scale in (1, 2, 10):
+        size = 53597 * scale
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f"TRUNCATE {table} RESTART IDENTITY")
+            conn.execute(
+                f"INSERT INTO {table} (record_type, payload) SELECT 'source_record', %s::jsonb || "
+                "jsonb_build_object('source_id', 'paper-' || n, 'metadata', "
+                "jsonb_build_object('tenant_id', 'tenant-a', 'body', repeat(md5(n::text), 64))) "
+                "FROM generate_series(1, %s) n", (json.dumps(base), size),
+            )
+            conn.execute(f"ANALYZE {table}")
+            fingerprints = conn.execute(f"SELECT append_id, md5(payload::text) FROM {table}").fetchall()
+        # Warm memo emulates confirmed previous admissions, not a cold start.
+        cache = SourceAdmissionCache(checked=dict(fingerprints))
+        del fingerprints
+        # scope is normally established by the cold read; set it explicitly
+        # here because this benchmark isolates the unchanged-history path.
+        cache.scope = (dsn, table, "tenant-a")
+        memory = sys.getsizeof(cache.checked) + sum(sys.getsizeof(k) + sys.getsizeof(v)
+                                                  for k, v in cache.checked.items())
+        summary = {}
+        wall, cpu = time.perf_counter(), time.process_time()
+        failure = None
+        try:
+            batch = read_source_records_for_tenant(
+                jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100, summary=summary,
+                admission_cache=cache, already_admitted=lambda _: pytest.fail("warm history receipt lookup"),
+            )
+            assert batch == [] and summary["source_payloads_decoded"] == 0
+        except RuntimeError as exc:
+            # A statement timeout at future scale is a measured capacity limit,
+            # not a successful tick. Retain it in the output for review.
+            failure = str(exc)
+        measurements.append(dict(scale=scale, rows=size, cache_bytes=memory,
+                                 wall_seconds=time.perf_counter() - wall,
+                                 cpu_seconds=time.process_time() - cpu,
+                                 outcome="failed" if failure else "success", failure=failure,
+                                 summary=summary))
+    print("ADMISSION_SCALING=" + json.dumps(measurements, sort_keys=True))
