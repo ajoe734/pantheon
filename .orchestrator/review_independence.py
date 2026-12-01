@@ -146,4 +146,3 @@ def review_exception_capacity_evidence(
     for family in set(AGENT_FAMILIES.values()) - {owner_family}:
         evidence.setdefault(family, "no_agent_configured")
     return evidence
-
