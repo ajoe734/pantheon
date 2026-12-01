@@ -787,11 +787,44 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         owner = self._lazy_owner(record_type, key, _normalized_tenant(tenant_id) or "")
         return owner if owner is not None and getattr(owner, id_attr) != own_id else None
 
+    def _keep_loaded_alias_scope(self, record_type: str, record_id: str, record: Any) -> None:
+        """Before a stored write: when the physical row it upserts still holds its stored form (no write in this process
+        touched it) and that form loads back under another tenant than this write's in-process tenant, keep what the
+        replay's maps held for the loaded tenant.  The replay indexed the row under its loaded-back tenant at startup and
+        a write under a different tenant spelling never replaced that tenant's owner entry or returned object, while the
+        upsert overwrites (or masks) the only stored copy lazy lookups would find."""
+        scoped_id = _scoped_record_id(record.tenant_id, record_id)
+        if (record_type, scoped_id) in self._lazy_masked_rows or (record_type, scoped_id) in self._lazy_written_rows:
+            return
+        sql = f"SELECT payload FROM {self.table} WHERE record_type = %s AND record_id = %s"
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        stored = next(
+            (r for r in self._fetch_records(sql, (record_type, scoped_id), record_type)
+             if getattr(r, id_attr) == record_id),
+            None,
+        )
+        if stored is None:
+            return
+        loaded_tenant = stored.tenant_id or ""
+        if loaded_tenant == (record.tenant_id or ""):
+            return
+        key = _metadata_dedupe_text(stored.metadata, _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type])
+        if key and (record_type, loaded_tenant, key) not in self._lazy_inprocess_owner:
+            owner = self._lazy_owner(record_type, key, loaded_tenant)
+            if owner is not None and getattr(owner, id_attr) == record_id:
+                self._lazy_inprocess_owner[(record_type, loaded_tenant, key)] = record_id
+        latest_key = (record_type, loaded_tenant, record_id)
+        if latest_key not in self._lazy_inprocess_latest:
+            returned = self._lazy_returned(record_type, loaded_tenant, record_id)
+            if returned is not None:
+                self._lazy_inprocess_latest[latest_key] = returned
+
     def _note_lazy_rewrite(self, record_type: str, record_id: str, record: Any) -> None:
         """Before a stored write: when it moves this record off a key the record owns, keep that owner entry.  The
         replay's dedupe map kept it, so a later record with the old key still deduped to this one in this process."""
         field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
         tenant = record.tenant_id or ""
+        self._keep_loaded_alias_scope(record_type, record_id, record)
         scope = self._lazy_inprocess_scope.get((record_type, tenant, record_id))
         prior = scope[1] if scope is not None else self._read_one(record_type, record_id, tenant or None)
         if prior is None:

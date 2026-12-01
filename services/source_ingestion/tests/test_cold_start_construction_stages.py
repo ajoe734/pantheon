@@ -933,3 +933,19 @@ if __name__ == "__main__":
                  "bench-writer-open": bench_writer_open,
                  "bench-evidence-fill": bench_evidence_fill, "bench-evidence-open": bench_evidence_open}
     _commands[sys.argv[1]](sys.argv[2:])
+
+
+# Review REJECT P2 at 6d0b16d36: after a restart, a write under a non-round-trip tenant upserts the physical row the
+# replay loaded under its stored (reordered) tenant; that loaded tenant keeps its owner entry and returned object.
+@pytest.mark.parametrize("rewritten_key", ["key-a", "key-c"])
+def test_postrestart_nonroundtrip_tenant_write_keeps_loaded_tenant_owner(pg_table, rewritten_key):
+    dsn, table = pg_table
+    original_tenant = {"zz": 1, "a": 2}
+    loaded_tenant = "{'a': 2, 'zz': 1}"
+    steps = [(1, original_tenant, "key-a", 100), _RESTART,
+             (1, original_tenant, rewritten_key, 200),
+             (2, loaded_tenant, "key-a", 300)]
+    replay = _run_script(dsn, f"{table}_replay", True, "source", steps)
+    lazy = _run_script(dsn, f"{table}_lazy", False, "source", steps)
+    assert replay[-2] == ("src-000001", loaded_tenant, "key-a", 100)
+    assert lazy == replay
