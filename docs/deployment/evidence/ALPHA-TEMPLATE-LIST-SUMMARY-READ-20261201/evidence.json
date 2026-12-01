@@ -229,6 +229,11 @@
       "class": "RC2 / ALPHA-TEMPLATE-READ-FAST-20261126",
       "finding": "Existing evaluator.py also defines its internal list_alpha_template_views helper. Package read helper preserves exactly the same indexed type-filtered semantics without importing that numerical module.",
       "disposition": "No evaluator math/internal call sites changed; existing schedule/type-filtered tests cover composition. Future reader maintenance should keep both type-filtered."
+    },
+    {
+      "class": "WP1.4 / DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117",
+      "finding": "PR #8204 Smoke acceptance is blocked by inherited build-input reader inventory drift. Task-owned production sources have identical empty reader-site sets against dev; product tests pass. Both owning source tasks are archived done (inventory owner Codex; guard owner Claude2), so a coordinator must attach this residual to the existing WP1.4 chain.",
+      "disposition": "Canonical blocker to inventory owner Codex; pipeline coordinator f4c32790 owns routing. Do not regenerate an unreviewed global digest or weaken the guard in this product task."
     }
   ],
   "revision_validation": {
@@ -239,5 +244,44 @@
     "diff_budget_command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
     "diff_budget_result": "Passed after compaction: evidence file under 400 added lines; production +85/-23, tests +187/-0. Final-head command repeated before handoff.",
     "retained_evidence_integrity": "Deep equality against original manifest after removing only samples and added reference/validation keys; all acceptance/search/compatibility/measurement/hosted/residual content unchanged. Embedded probe, compatibility and benchmark scripts compile."
+  },
+  "ci_return_diagnosis": {
+    "dispatch": "owned_in_progress_dispatch; source-owned ci-red return of PR #8204",
+    "failed_head": "4b610c9629fe848737e4769f8b01ae1e6a9ede3b",
+    "failed_check": "Smoke acceptance / Build-input reader inventory guard",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46710287781/job/142903365453",
+    "ci_merge_base": "f4171d032a3b0e71ab471711f6cf8313e861798e",
+    "observed_failure": "2 failed, 1 passed in 23.47s. The inventory and replay tests report reviewed non-reader set changed and 287 diagnostics. The guard placement test passes. Product smoke was not reached.",
+    "local_guard_command": "timeout 90s .venv-pantheon/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request --tb=short",
+    "local_guard_result": "exit 1: 2 failed, 1 passed in 35.55s; same 287 diagnostics.",
+    "task_reader_comparison": {
+      "method": "Run guard _reader_sites and compare _reader_site_key sets on git show origin/dev:<path> and task worktree contents for every task-changed non-test Python file. Candidate evidence/test files are excluded by the guard source filter.",
+      "results": [
+        {
+          "path": "services/control-plane/bff/research/discovery_projection.py",
+          "base_sites": 0,
+          "task_sites": 0,
+          "same_keys": true
+        },
+        {
+          "path": "services/research/alpha_templates/__init__.py",
+          "base_sites": 0,
+          "task_sites": 0,
+          "same_keys": true
+        },
+        {
+          "path": "services/research/main.py",
+          "base_sites": 0,
+          "task_sites": 0,
+          "same_keys": true
+        }
+      ]
+    },
+    "inherited_scope_drift": "Comparing the last guard inventory refresh commit d2226694a with this task head shows scope fingerprint changes outside this task: deploy/collector/collector_stack/bundle.py, deploy/collector/collector_stack/pollers.py and services/control-plane/bff/personas/service.py. Task files add/remove no reader sites. This is an inherited inventory mismatch, not a reason to change the summary route or weaken the guard.",
+    "independent_base_replay": "Not claimed: git worktree add --detach /tmp/alpha-summary-reader-baseline-f4171d032 f4171d032 exited 128 because the shared common git worktree directory is read-only. Direct task-vs-base AST comparison above completed with exit 0.",
+    "focused_command": "timeout 360s env REGISTRY_STORE_BACKEND=memory .venv-pantheon/bin/python -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py --disable-warnings --maxfail=1",
+    "focused_result": "exit 0: 147 passed, 27 warnings in 56.83s.",
+    "required_resolution": "Pipeline coordinator f4c32790 / inventory owner Codex and guard owner Claude2 must reconcile the inherited reader inventory in its owning WP1.4 chain, preserving retained-reader coverage. Then refresh this branch from dev, rerun checks and hand off the new head to Claude2. No stale approval carries forward.",
+    "delivery": "PR remains open; this diagnostic evidence changes the source head and requires a new exact-head handoff after the blocker is resolved. No merged, deployed or accepted claim."
   }
 }
