@@ -61,7 +61,7 @@
     "result": "1 compiled (5 converted controls), 2 omitted required entry inputs, 1 explicitly conflicting control/immutable membership. No trading content fabricated; all four numeric-immutable failures removed."
   },
   "predeploy_readonly_measurement": {
-    "captured_at": "2026-12-01T07:15:27.091419+00:00",
+    "captured_at": "2026-12-01T07:22:16.441001+00:00",
     "read_only": true,
     "rows": [
       {
@@ -202,7 +202,7 @@
     "cap_cleanup": "Existing outbox terminal payload prune/history retention and existing draft/ledger lifecycle apply. No new storage owner. Pre-existing ledger events and draft/support rows have no retention; residual retained below."
   },
   "validation": {
-    "status": "passed; source rebasing before review",
+    "status": "passed on rebased dev base 74719df64; final full batch terminal exit 0",
     "commands": [
       {
         "command": "timeout 180 /tmp/l2-answer-shape-venv/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_hypothesis_extraction.py --disable-warnings --maxfail=1",
@@ -222,6 +222,20 @@
         "command": "timeout 90 /tmp/l2-answer-shape-venv/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py -k fixed_numeric --disable-warnings --maxfail=1",
         "exit_code": 0,
         "result": "5 passed, 46 deselected in 2.02s; probe reads leave database bytes unchanged, refuses missing seed/metric/no draft"
+      },
+      {
+        "command": "timeout 180 /tmp/l2-answer-shape-venv/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_semantic_extraction_admission.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "410 passed, 3 warnings in 89.18s; includes tested read-only hosted probe"
+      },
+      {
+        "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto",
+        "exit_code": 0,
+        "result": "both scoped commits product delivery trailers valid"
+      },
+      {
+        "command": "git diff --check origin/dev...HEAD",
+        "exit_code": 0
       }
     ]
   },
