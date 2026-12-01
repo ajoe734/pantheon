@@ -3057,10 +3057,12 @@ def test_capability_http_owner_result_is_safe_and_does_not_trust_role_or_inline_
 def test_action_review_cannot_accept_criterion_mismatch_or_unread_evidence():
     submitted = {'action_id': 'owner-id', 'state': 'submitted', 'revision': 2,
                  'acceptance_criterion': 'Compare drawdown', 'evidence_available': True,
-                 'evidence_refs': [{'kind': 'research_note', 'artifact_id': 'result', 'checksum': 'digest'}]}
+                 'evidence_refs': [{'kind': 'research_note', 'artifact_id': 'result', 'checksum': 'digest',
+                                    'tenant_id': TENANT}]}
     review = {'action_id': 'owner-id', 'decision': 'accept', 'reason': 'Measured result meets criterion',
               'acceptance_criterion': 'Compare drawdown', 'evidence_refs': submitted['evidence_refs']}
-    meeting = {'prior_actions': [submitted]}
+    meeting = {'tenant_id': TENANT, 'prior_actions': [submitted], 'prior_action_evidence': [
+        {'action_id': 'owner-id', 'artifact_id': 'result', 'status': 'ok', 'checksum': 'digest'}]}
     assert len(meetings_mod._validate_adopted_actions({'action_reviews': [review]}, meeting, set())[1]) == 1
     for change in ({'acceptance_criterion': 'Unrelated test'}, {'evidence_refs': []}, {'action_id': ['owner-id']}):
         _, reviews, rejected = meetings_mod._validate_adopted_actions({'action_reviews': [{**review, **change}]}, meeting, set())
@@ -3986,7 +3988,8 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
     assert not saved.get('synthesis_unreadable_reason')
     assert saved['synthesis']['proposals'] == saved['synthesis']['actions'] == saved['synthesis']['action_reviews'] == []
     assert saved['synthesis']['rejected_actions'] == [
-        {'action_id': 'rt-original', 'reason': 'invalid_review_criterion_or_evidence'}]
+        {'action_id': 'rt-original', 'reason': 'invalid_review_criterion_or_evidence',
+         'detail': 'not_the_submitted_revision'}]
     assert len(saved['prior_actions']) == 1
     assert saved['prior_actions'][0]['action_id'] == 'rt-original'
     assert saved['prior_actions'][0]['state'] == 'open'
