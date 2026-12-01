@@ -1,0 +1,79 @@
+{
+  "task_id": "PROJECTION-CONCURRENT-INDEX-WAIT-R2-20261201",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "recorded_at": "2026-12-01",
+  "outcome": "implemented_local_verified_hosted_acceptance_pending",
+  "predecessor": "PROJECTION-CONCURRENT-INDEX-WAIT-20261201, draft PR #8206 at 37dcac839 (PostgreSQL 16.15 probe: CREATE INDEX CONCURRENTLY leaves its INVALID entry and waits on virtualxid 'old snapshots'; DROP INDEX CONCURRENTLY waits on the same transaction).",
+  "acceptance_1_root_cause": {
+    "recorded_failure": "Root 39 run 46706110527, 2026-12-01T18:41:16Z, psycopg.errors.LockNotAvailable on CREATE INDEX CONCURRENTLY idx_journeys_tenant_env_last_occurred_journey; wait ran 18:40:46.7Z-18:41:16.686Z = the 30 s migration lock_timeout. The blocking transaction was not identified (log_lock_waits off).",
+    "waits_that_count_against_lock_timeout": [
+      "CREATE INDEX CONCURRENTLY: initial SHARE UPDATE EXCLUSIVE table lock",
+      "CREATE INDEX CONCURRENTLY: 'waiting for writers before build' (transactions holding conflicting table locks)",
+      "CREATE INDEX CONCURRENTLY: 'waiting for writers before validation'",
+      "CREATE INDEX CONCURRENTLY: 'waiting for old snapshots' (every transaction in the database with an older snapshot; pg_locks virtualxid)",
+      "REINDEX INDEX CONCURRENTLY: the same waits plus 'waiting for readers before marking dead' and 'waiting for readers before dropping'",
+      "DROP INDEX CONCURRENTLY: waits for transactions that can still use the table/index (virtualxid)"
+    ],
+    "note": "All are lock waits, so lock_timeout cancels them with SQLSTATE 55P03 even though the statement itself is healthy. REINDEX of an INVALID index additionally leaves _ccnew indexes when it fails."
+  },
+  "change": {
+    "files": [
+      "services/trade_journey/projection_store.py (bootstrap_schema concurrent step -> _apply_concurrent_statements; ProjectionConcurrentIndexError)",
+      "services/trade_journey/tests/test_projection_concurrent_index_wait.py (new)"
+    ],
+    "not_changed": "deploy_nonprod_vm.sh, deploy workflow, scripts/lifecycle_projector_migrate.py (the uncaught error already exits non-zero with the full message), migrations, problem register, transactional migration path and its lock_timeout.",
+    "behaviour": [
+      "The CONCURRENTLY step runs on the existing autocommit connection under one absolute monotonic deadline = migration statement timeout (default 300 s). Before every statement SET statement_timeout and lock_timeout to the time left; the connection-level options are unchanged, and RESET runs at the end.",
+      "No cleanup reserve is carved out of the SQL deadline: every statement, including CREATE INDEX CONCURRENTLY, may wait up to the full migration statement timeout (300 s by default), so a blocker ending anywhere inside the budget lets the build succeed (R2 review P1 fix). If the budget is spent no time remains for cleanup, and the only residue is the attempt's own named INVALID index, reported with cleanup=not_completed and repaired by the next bootstrap. Longest wait for the step: the migration statement timeout (300 s by default) plus the 10 s connect timeout and client scheduling; stated bound = migration_statement_timeout_seconds.",
+      "Preflight lists INVALID indexes in the schema. Any INVALID index not named by a CREATE INDEX CONCURRENTLY statement of the migration files (for example _ccnew/_ccold leftovers) fails closed as phase=preflight with nothing changed. This replaces the old REINDEX-every-invalid-index loop, which could multiply _ccnew indexes.",
+      "INVALID indexes named by the migration are dropped with DROP INDEX CONCURRENTLY IF EXISTS and then created by the migration statement itself (no REINDEX).",
+      "If a CREATE INDEX CONCURRENTLY statement fails, the runner drops that index if INVALID within the cleanup budget and raises ProjectionConcurrentIndexError (index, phase, cleanup=completed|not_needed|not_completed, residue). If the blocker outlives the whole bound the only residue is the named INVALID index; the next bootstrap drops and rebuilds it.",
+      "Final verification: every migration-named index is valid and ready and no INVALID index exists in the schema, otherwise phase=verify failure.",
+      "Non-index statements in concurrent files keep raising the raw database error (existing tests rely on DivisionByZero)."
+    ]
+  },
+  "verification": {
+    "environment": "Disposable postgres:16-alpine container (claude-projwait-pg, removed afterwards), Python 3.12, psycopg 3.3.9. Fixture: recorded schema from migrations 001-003, 158131 generated journeys rows (hosted count; synthetic values), both 004 indexes dropped to reproduce the pre-004 state.",
+    "commands": [
+      "pytest services/trade_journey/tests/test_projection_concurrent_index_wait.py -> 5 passed (40.75 s)",
+      "pytest services/trade_journey/tests/test_journey_search_migration.py services/trade_journey/tests/test_projection_bootstrap_no_index_churn.py -> 15 passed",
+      "pytest services/trade_journey/test_projection_store.py services/trade_journey/tests -> 64 passed, 2 failed; both failures are the receipt-prune tests: one needed jsonschema (installed, then passes), the other fails with ModuleNotFoundError: asyncpg in this worker environment, a dependency unrelated to this change and not installed here"
+    ],
+    "acceptance_2_4": "test_bootstrap_waits_out_transaction_longer_than_lock_timeout: another REPEATABLE READ session stays open 2.5 s against a 1 s migration lock_timeout while bootstrap builds both 004 indexes; the bootstrap waits (observed virtualxid wait), completes after release, all indexes valid, no _cc* index, existing index oids unchanged.",
+    "acceptance_3_4": "test_failed_concurrent_create_is_repaired_by_next_bootstrap: a real cancelled CREATE INDEX CONCURRENTLY (statement_timeout 1 s under an open snapshot) leaves the first 004 index INVALID with the status index absent (Root 39 state). The next bootstrap, itself held for 2.5 s past lock_timeout, drops and rebuilds only that index (new oid), builds the status index, leaves every other index identical, no _ccnew.",
+    "acceptance_5": "test_blocker_beyond_whole_bound_fails_closed_then_repairs: budget 5 s, lock_timeout 1 s, transaction held throughout. Bootstrap fails in 4-9 s with ProjectionConcurrentIndexError index=idx_journeys_tenant_env_last_occurred_journey phase=create cleanup=not_completed residue=(that index); the schema gained only that one INVALID index, no _ccnew, status index absent. After release a fresh default bootstrap makes both indexes valid with no _cc* index.",
+    "acceptance_3_fail_closed": "test_unexpected_invalid_index_fails_closed_without_changes: an INVALID index not named by a migration statement fails phase=preflight and the schema is byte-identical afterwards.",
+    "acceptance_6": "Transactional migration path untouched; test_projection_bootstrap_no_index_churn (oid + relfilenode identical across bootstraps, no-blocking-lock test) passes.",
+    "not_run_against_old_code": "The new tests import the new error class so they were not executed against the old runner; the old behaviour is the recorded Root 39 failure and the predecessor probe."
+  },
+  "acceptance_8_existing_tests": "No existing test was changed, weakened or deleted. test_bootstrap_schema_raises_timeout_only_for_migrations_mock still passes unchanged because the concurrent connection keeps its migration options and the per-statement budget is applied with SET. test_bootstrap_schema_detects_and_rebuilds_invalid_index still passes: the invalidated index is now dropped and recreated instead of REINDEXed.",
+  "behaviour_change_to_review": "Invalid indexes outside the migration-named set (including indexes created by 001) used to be REINDEXed and now fail closed with a message naming them. Intentional per the brief (target only migration-named indexes, fail clearly on unexpected state); Codex review should confirm.",
+  "hosted": {
+    "status": "not_run",
+    "reason": "VM/SSH and hosted database changes are out of scope. Acceptance 7 belongs to the deployment and hosted verification owners after a release containing this change: projection_bootstrap passes and both 004 indexes are valid with no _ccnew index in trade_journey_projection."
+  },
+  "runtime_budget": "No new job, emitter or global database limit. One bounded step on the existing bootstrap connection.",
+  "identity_binding_fix": {
+    "finding": "Migration index ownership/success was decided by relname alone; a same-named INVALID/VALID index on loop_runs was silently dropped or accepted.",
+    "change": "Each CONCURRENTLY statement is bound to its expected table, uniqueness, access method, partial-ness and key-column count (_expected_concurrent_index). Preflight fails closed (phase=preflight, nothing changed) on a mismatching existing object before any DROP/CREATE; final verify also requires the valid index on the expected table.",
+    "tests": "test_same_name_index_on_other_table_fails_closed_unchanged[invalid|valid] assert error, schema state unchanged and original loop_runs index oid preserved.",
+    "verification": "PostgreSQL 16: concurrent_index_wait + journey_search_migration + no_index_churn => 22 passed; test_projection_store.py => 46 passed.",
+    "hosted": "Acceptance 7 still pending after release; no hosted claim."
+  },
+  "definition_binding_fix_r3": {
+    "finding": "R2 identity binding compared only table/unique/method/partial/key count; a same-table btree(status x4) index replacing idx_journeys_tenant_env_last_occurred_journey passed as VALID or was dropped when INVALID.",
+    "change": "_ExpectedIndex now also binds ordered key columns/expressions (pg_get_indexdef per key, compared after cast/paren/space normalization), per-key DESC (indoption), non-default opclass (indclass vs opcdefault) and the partial predicate (pg_get_expr(indpred)). Mismatch fails closed in preflight before any DROP/CREATE; success verification reuses the same check, so a wrong definition is never reported deployed.",
+    "tests": "test_same_table_wrong_definition_fails_closed_unchanged[valid|invalid]: VALID same-table wrong definition and a real cancelled CIC under an older REPEATABLE READ snapshot both raise phase=preflight index=FIRST with schema state and oid unchanged.",
+    "verification": "PostgreSQL 16 (postgres:16-alpine): concurrent_index_wait + no_index_churn + journey_search_migration => 24 passed (64.59s); test_projection_store.py => 46 passed (10.66s). no_index_churn passing confirms normalization matches real catalog deparse of all seven migration indexes (incl. gin_trgm_ops, COALESCE expression GIN, partial WHERE status='open').",
+    "hosted": "AC7 hosted acceptance remains pending with deployment/coordinator; no hosted or merged claim."
+  },
+  "acceptance_3_literal_semantics": "_norm_sql preserves string-literal contents (case-sensitive) and non-trivial quoted identifiers; only casts, parens, whitespace, redundant quotes and case outside literals are normalized. test_literal_case_difference_fails_closed_unchanged (4 PG cases: valid/invalid x status='OPEN' predicate / 'IDENTIFIERS' gin key) requires phase=preflight and identical valid flag + oid afterwards. Focused run: concurrent_index_wait + no_index_churn 16 passed; test_projection_store + search_migration 51 passed 7 skipped.",
+  "identity_ordering_collation_include_fix_r4": {
+    "finding": "PR #8207 head ff139f5: three wrong VALID same-name indexes (NULLS LAST ordering, COLLATE \"C\" on tenant_id, INCLUDE (status)) were accepted unchanged.",
+    "fix": "Identity check now compares the indoption NULLS-FIRST bit (explicit or ASC/DESC default), actual key collation vs the column/type default (by catalog, no hardcoded OIDs), and indnatts == key columns + INCLUDE columns. Mismatch fails in phase preflight before any DDL for VALID and INVALID states.",
+    "tests": "test_ordering_collation_include_mismatch_fails_closed_unchanged: 3 cases x valid/invalid on PostgreSQL, asserts unchanged oid/validity/indexdef.",
+    "verification": "pytest of the four scoped files: 77 passed, 7 skipped, exit 0. No existing assertion weakened.",
+    "hosted": "AC7 hosted proof still pending; none claimed."
+  }
+}
