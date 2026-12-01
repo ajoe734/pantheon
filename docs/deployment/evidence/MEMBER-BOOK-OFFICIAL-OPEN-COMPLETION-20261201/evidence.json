@@ -137,5 +137,33 @@
     "p1_settlement_source": "The probe no longer reads the timeline DTO (which strips price/metadata). It reads the journey detail DTO and is tested through the real BFF list/detail routes on the recorded hosted journey; incomplete, truncated, non-formal or conflicting settlement reads fail as settlement_unverified.",
     "p1_coverage": "Every trading persona/member is accounted for: missing or unavailable books, unavailable surfaces and books without official_open fail by name; books behind the newest official bar are pending (exit 77). The reviewer's two-persona reproduction (one valid, one old null-open book without official_open) now fails with official_open_summary_missing.",
     "runtime_budget": "Measured bytes per completed session (104 B, first 175 B), stated the absence of a historical cap and cleanup, and registered the writer in docs/operations/storage-manifest.json runtime_budgets."
+  },
+  "review_response_2": {
+    "rejected_head": "6917d310a179555d22c04d328257e271363bd2a7",
+    "p1_ac8_stale_watermark": "The probe judges only books whose latest_official_bar equals the newest official bar across trading books; any book behind it (even after the build) is pending with latest_official_bar=<book>:newest=<newest> and never counts toward a pass. The reviewer's mixed-watermark reproduction (build 2026-11-26, A latest 2026-12-02, B latest 2026-11-30 with an unfilled null-open 2026-11-30 fill and no named reason) now reports passed=false, skipped=true (exit 77), pending B, books_checked=1 (test_official_open_probe_keeps_a_book_behind_the_newest_official_bar_pending_even_after_the_build; fails on the rejected head).",
+    "p2_ac2_per_book_comparison": "The process-level comparison state of recorded opens is keyed by the immutable book identity (binding_id, envelope_checksum, member_id, symbol) plus event_time instead of (symbol, event_time). Official source reads stay shared per pass via the per-symbol cache. The reviewer's two-member reproduction (m1/m2, 2330.TW 2026-11-30 recorded 100, official 105) now records open_mismatch on both books with one source read in the pass (test_two_members_with_the_same_symbol_and_session_are_each_compared_and_completed; fails on the rejected head).",
+    "validation": [
+      {
+        "cmd": "pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "result": "90 passed, 6 subtests passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "pytest -q services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "result": "272 passed, 2 skipped, 63 subtests passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py",
+        "result": "passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ],
+    "runtime_budget": "Unchanged: no new rows, files or source reads; the comparison set grows by at most one entry per recorded-open row per book per process (previously per symbol/session), bounded by the store's existing rows."
   }
 }

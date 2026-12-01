@@ -548,6 +548,11 @@ def _official_ref(source_ref, session):
         and parts[2].startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)
 
 
+def _book_identity(book):
+    """Immutable identity of one member book: the comparison state of recorded opens is keyed by it."""
+    return (book.get("binding_id"), book.get("envelope_checksum"), book.get("member_id"), book.get("symbol"))
+
+
 def _same_mark(prior, observation, book):
     """A re-observation of a recorded bar is the same mark.  The one tolerated difference: the runtime
     re-observes with the decision bar's null open after that open was completed from the official bar."""
@@ -576,8 +581,10 @@ class MemberVirtualBooks:
         self.official_open_source = official_open_source
         self._legacy_books = None
         self._fill_attempted = set()
-        # (symbol, event_time) of recorded (non-null) opens already compared with the official open in
-        # this process: each is read at most once per process, never once per pass.
+        # (book identity, event_time) of recorded (non-null) opens already compared with the official open
+        # in this process: each book's row is compared at most once per process, never once per pass.  The
+        # official source reads are shared per pass (``cache``); the comparison state is per book, so two
+        # members holding the same symbol and session are each compared and reported.
         self._open_checked = set()
         if self.path:
             sweep_stale_temp_siblings(self.path)
@@ -789,7 +796,7 @@ class MemberVirtualBooks:
                 event_time = row["event_time"]
                 if event_time in settled:
                     continue
-                if row.get("open") is None or (symbol, event_time) not in self._open_checked:
+                if row.get("open") is None or (_book_identity(book), event_time) not in self._open_checked:
                     wanted[mark_session(event_time)] = True
             if not wanted:
                 continue
@@ -812,7 +819,7 @@ class MemberVirtualBooks:
         return completed
 
     def _apply_official_opens(self, book, cached):
-        symbol, rows = book["symbol"], book["observations"]
+        rows = book["observations"]
         record = copy.deepcopy(book.get("official_open") or {})
         for name in _OFFICIAL_OPEN_KEYS:
             record.setdefault(name, {})
@@ -836,7 +843,7 @@ class MemberVirtualBooks:
                     record["no_official_open"][event_time] = {"reason": str(got["no_official_open"]),
                                                               "source_ref": got["source_ref"]}
                 continue
-            self._open_checked.add((symbol, event_time))
+            self._open_checked.add((_book_identity(book), event_time))
             if official is not None and not math.isclose(row["open"], official, rel_tol=0.0, abs_tol=1e-9):
                 # A recorded open is never overwritten; the difference is reported with both values.
                 record["open_mismatch"][event_time] = {"recorded_open": row["open"], "official_open": official,

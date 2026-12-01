@@ -297,9 +297,12 @@ def run(fetch) -> dict:
     if newest is not None and newest > build_day:
         for pid, books in trading.items():
             expected += len(books)
-            ready = [(ref, book) for ref, book in books if (_latest(book) or "") > build_day]
-            late = [f"{ref}:latest_official_bar={_latest(book)}" for ref, book in books
-                    if (_latest(book) or "") <= build_day]
+            # Only a book that has read the newest official bar is judged: a book whose watermark is older
+            # (even if after the build) could hide a null open older than the available bar, so it stays
+            # pending and never counts toward a pass.
+            ready = [(ref, book) for ref, book in books if _latest(book) == newest]
+            late = [f"{ref}:latest_official_bar={_latest(book)}:newest={newest}" for ref, book in books
+                    if _latest(book) != newest]
             if late:
                 pending[pid] = late
             failures = []

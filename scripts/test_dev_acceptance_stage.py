@@ -753,8 +753,23 @@ def test_official_open_probe_is_pending_while_a_book_has_not_read_the_latest_off
                _OO_OTHER: _oo_detail({"artifact-b": _oo_book("2026-11-26", [])})}
     report = probe_module.run(_oo_fetch(details, _oo_hosted_bff())[0])
     assert report["skipped"] is True and report["passed"] is False and report["reason"] == probe_module.PENDING
-    assert report["pending"] == {_OO_OTHER: ["artifact-b:latest_official_bar=2026-11-26"]}
+    assert report["pending"] == {_OO_OTHER: ["artifact-b:latest_official_bar=2026-11-26:newest=2026-11-30"]}
     assert report["results"][_OO_OTHER] == "pending"
+
+
+def test_official_open_probe_keeps_a_book_behind_the_newest_official_bar_pending_even_after_the_build():
+    """Review P1: a book whose watermark is after the build but older than the newest official bar must not
+    be judged against its own stale watermark (that hides a null open older than the available bar)."""
+    probe_module = _official_open_probe()
+    stale = _oo_book("2026-11-30", [_oo_fill("2026-11-30", None, False)])  # null open, no named reason
+    details = {_OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-02", [_oo_fill("2026-11-27", 217.5)])}),
+               _OO_OTHER: _oo_detail({"artifact-b": stale})}
+    report = probe_module.run(_oo_fetch(details, _oo_hosted_bff())[0])
+    assert report["passed"] is False
+    assert report["skipped"] is True and report["reason"] == probe_module.PENDING
+    assert report["latest_official_bar"] == "2026-12-02" and report["books_checked"] == 1
+    assert report["pending"] == {_OO_OTHER: ["artifact-b:latest_official_bar=2026-11-30:newest=2026-12-02"]}
+    assert report["results"] == {_OO_OTHER: "pending", _OO_PID: "ok"}
 
 
 def test_official_open_probe_never_proves_equality_from_an_incomplete_settlement_read():

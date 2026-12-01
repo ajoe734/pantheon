@@ -1076,3 +1076,31 @@ def test_governed_official_open_source_reads_only_tw_official_rows(monkeypatch):
     }
     # One read per stored session; a session not stored yet is not read; the reader pool is released.
     assert reads == [("2330.TW", "2026-11-27"), ("2330.TW", "2026-11-30"), ("2330.TW", "2026-12-01"), "shutdown"]
+
+
+def test_two_members_with_the_same_symbol_and_session_are_each_compared_and_completed(tmp_path):
+    """Source reads are shared per pass; the recorded-open comparison is per book (review P2)."""
+    source = _OfficialOpens()
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    member = {"artifact_id": "a", "version": "1.0.0", "checksum": "sha256:member", "virtual_only": True,
+              "view": {"direction": "LONG", "strength": 1}}
+    for day in ("2026-11-27", "2026-11-30"):
+        books.observe(binding_id="b", envelope_checksum="e", symbol="2330.TW", event_time=f"{day}T05:30:00Z",
+                      price=2230.0, open_price=100.0, source_ref="collector-close",
+                      members={"m1": member, "m2": member}, bar_frequency="1d")
+    source.official("2330.TW", "2026-11-27", 100.0)
+    source.official("2330.TW", "2026-11-30", 105.0)
+    source.calls.clear()
+    assert books.complete_official_opens() == 0
+    stored = _stored(path)["books"]
+    assert len(stored) == 2
+    for book in stored.values():
+        assert [r["open"] for r in book["observations"]] == [100.0, 100.0]
+        assert book["official_open"]["open_mismatch"] == {"2026-11-30T05:30:00Z": {
+            "recorded_open": 100.0, "official_open": 105.0, "source_ref": _official_ref("2026-11-30")}}
+    mismatches = [(m["event_time"], m["recorded_open"], m["official_open"])
+                  for summary in MemberVirtualBooks(path).snapshot() for m in summary["open_mismatch"]]
+    assert mismatches == [("2026-11-30T05:30:00Z", 100.0, 105.0)] * 2
+    # One shared source read in the pass for the symbol, not one per member.
+    assert [c[0] for c in source.calls] == ["2330.TW"]
