@@ -30,6 +30,7 @@
   "changed_files": [
     "services/consultation/meetings.py",
     "services/consultation/meeting_outputs.py",
+    "services/consultation/provider.py",
     "services/openclaw-gateway-adapter/consultation_provider.py",
     "scripts/recover_meeting_action_review.py",
     "services/consultation/tests/test_meeting_action_review_evidence_binding.py",
@@ -39,10 +40,14 @@
   ],
   "verification": [
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation services/openclaw-gateway-adapter/tests services/persona/test_meeting_action_execution.py scripts/test_ci_test_inventory.py -p no:cacheprovider",
-      "result": "860 passed, 6 skipped",
-      "exit": 0,
-      "tree": "final tree rebased on origin/dev 58a04817 (provider.py reverted; replay reader in scripts/)"
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -x services/consultation",
+      "result": "409 passed, 6 skipped",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/tests services/persona/test_meeting_action_execution.py scripts/test_ci_test_inventory.py",
+      "result": "454 passed",
+      "exit": 0
     }
   ],
   "hosted_repair": {
@@ -77,5 +82,14 @@
     "Worker host has no isolated Research Postgres DSN; the coordinator has independently verified the local cross-owner Research evidence, so this is no longer an open residual for the worker.",
     "Hosted recovery requires deployment of this change, then coordinator-run preview/apply/probe.",
     "A distinct later Persona decision citing the approved result is left to natural occurrence; probe keeps it pending."
-  ]
+  ],
+  "single_provider_client": {
+    "key_derivation": "services/consultation/provider.py::provider_idempotency_key (obtain, read_completed, adapter replay lookup)",
+    "replay_read": "HttpContributionProvider.read_completed",
+    "removed": [
+      "scripts ProviderReplayReader/provider_replay_key",
+      "adapter replay_idempotency_key"
+    ],
+    "legacy_keys": "scoped and unscoped key bytes pinned by test_provider_key_derivation_is_byte_for_byte_stable"
+  }
 }

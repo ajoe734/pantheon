@@ -868,7 +868,8 @@ def test_normal_chair_schema_preserves_bounded_deliverable_dataset_ids(tmp_path)
 # --- Read-only replay lookup used to recover a filtered chair review ---------------------------
 
 def _replay_app(tmp_path):
-    from consultation_provider import ConsultationProviderReplayStore, replay_idempotency_key
+    from consultation_provider import ConsultationProviderReplayStore
+    from services.consultation.provider import provider_idempotency_key
 
     class NoModel:
         def __getattr__(self, name):  # any model/gateway use would be a new turn
@@ -878,7 +879,7 @@ def _replay_app(tmp_path):
     app = create_app(provider=NoModel(), provider_token=TOKEN, expected_service_actor=ACTOR,
                      replay_path=path, committee_memory_fetcher=lambda *a: None)
     store = ConsultationProviderReplayStore(path)
-    key = replay_idempotency_key("tenant-dev", "mtg-10c3352ec89c3bfd", "persona-chair:synthesis")
+    key = provider_idempotency_key("tenant-dev", "mtg-10c3352ec89c3bfd", "persona-chair:synthesis")
     stored = {"contribution": {"tenant_id": "tenant-dev", "request_id": "mtg-10c3352ec89c3bfd",
                                "participant_type": "persona", "participant_ref": "persona-chair",
                                "author_type": "persona", "summary": "W49 review", "recommendation": "approve",
@@ -917,21 +918,29 @@ def test_replay_lookup_returns_only_the_completed_turn_for_the_derived_key(tmp_p
 
 
 def test_replay_lookup_does_not_expose_a_running_or_released_turn(tmp_path):
-    from consultation_provider import replay_idempotency_key
+    from services.consultation.provider import provider_idempotency_key
     app, store, _key, _ = _replay_app(tmp_path)
-    running = replay_idempotency_key("tenant-dev", "mtg-running", "persona-chair:synthesis")
+    running = provider_idempotency_key("tenant-dev", "mtg-running", "persona-chair:synthesis")
     assert store.claim(idempotency_key=running, request_fingerprint="fp") is None
     assert _replay_post(app, {"tenant_id": "tenant-dev", "request_id": "mtg-running",
                               "participant_scope": "persona-chair:synthesis"}).status_code == 404
 
 
-def test_recovery_reader_reads_and_verifies_the_replayed_contribution(tmp_path, monkeypatch):
+def test_provider_key_derivation_is_byte_for_byte_stable():
+    """Stored adapter rows are keyed by these exact bytes; scoped and legacy unscoped shapes both hold."""
+    from services.consultation.provider import provider_idempotency_key
+    assert provider_idempotency_key("tenant-dev", "mtg-10c3352ec89c3bfd", "persona-chair:synthesis") == (
+        "consultation-provider:5cd8b5be924e9df0169174952e467c26420093204f0ca513627dfe8fb652d76a")
+    assert provider_idempotency_key("tenant-dev", "req-1") == provider_idempotency_key("tenant-dev", "req-1", "") == (
+        "consultation-provider:c8cd0f8132d8cd7947981722f080caee6c773ed6f420648be9833685955df2d8")
+
+
+def test_normal_client_reads_and_verifies_the_replayed_contribution(tmp_path, monkeypatch):
     import io
     import urllib.error
     import urllib.parse
     import urllib.request
-    from consultation_provider import CONSULTATION_REPLAY_PATH, replay_idempotency_key
-    from scripts.recover_meeting_action_review import ProviderReplayReader, provider_replay_key
+    from consultation_provider import CONSULTATION_REPLAY_PATH
     from services.consultation.provider import ContributionBlocked, HttpContributionProvider
     app, _store, key, _stored = _replay_app(tmp_path)
     client = TestClient(app)
@@ -949,18 +958,16 @@ def test_recovery_reader_reads_and_verifies_the_replayed_contribution(tmp_path, 
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     endpoint = "http://adapter:8104" + CONSULTATION_CONTRIBUTION_PATH
-    # The reader derives exactly the key the normal Consultation client sends for the chair turn.
+    provider = HttpContributionProvider(endpoint=endpoint, bearer_token=TOKEN, service_actor=ACTOR, timeout_seconds=5)
+    # obtain() sends exactly the key the adapter derives for the stored chair turn.
     with pytest.raises(Exception):
-        HttpContributionProvider(endpoint=endpoint, bearer_token=TOKEN, service_actor=ACTOR, timeout_seconds=5).obtain(
-            tenant_id="tenant-dev", request={"request_id": "mtg-10c3352ec89c3bfd"},
-            participant_scope="persona-chair:synthesis")
-    assert seen.pop()[1] == key == provider_replay_key("tenant-dev", "mtg-10c3352ec89c3bfd", "persona-chair:synthesis")
-    assert replay_idempotency_key("a", "b", "c") == provider_replay_key("a", "b", "c")
-    reader = ProviderReplayReader(endpoint=endpoint, bearer_token=TOKEN, service_actor=ACTOR, timeout_seconds=5)
-    contribution, source = reader.read_completed(
+        provider.obtain(tenant_id="tenant-dev", request={"request_id": "mtg-10c3352ec89c3bfd"},
+                        participant_scope="persona-chair:synthesis")
+    assert seen.pop()[1] == key
+    contribution, source = provider.read_completed(
         tenant_id="tenant-dev", request_id="mtg-10c3352ec89c3bfd", participant_scope="persona-chair:synthesis")
     assert seen == [("http://adapter:8104" + CONSULTATION_REPLAY_PATH, None)]
     assert contribution.participant_ref == "persona-chair" and contribution.request_id == "mtg-10c3352ec89c3bfd"
     assert source["idempotency_key"] == key and len(source["response_sha256"]) == 64
     with pytest.raises(ContributionBlocked):
-        reader.read_completed(tenant_id="tenant-dev", request_id="mtg-missing", participant_scope="persona-chair:synthesis")
+        provider.read_completed(tenant_id="tenant-dev", request_id="mtg-missing", participant_scope="persona-chair:synthesis")

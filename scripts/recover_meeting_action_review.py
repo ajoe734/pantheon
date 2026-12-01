@@ -19,12 +19,8 @@ No model turn, no new meeting, no direct database/JSON edits.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
-import urllib.error
-import urllib.request
-from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -36,55 +32,12 @@ from services.consultation.meeting_outputs import read_action_status  # noqa: E4
 from services.consultation.provider import (  # noqa: E402
     ContributionBlocked,
     ContributionProviderError,
-    QualifiedContribution,
+    HttpContributionProvider,
 )
 from services.consultation.meetings import (  # noqa: E402
     ReviewRecoveryRefused,
     recover_filtered_chair_review,
 )
-
-
-def provider_replay_key(tenant_id: str, request_id: str, participant_scope: str) -> str:
-    """Same key ``HttpContributionProvider.obtain`` sends for a per-participant turn."""
-    return "consultation-provider:" + hashlib.sha256(
-        f"{tenant_id}\0{request_id}\0{participant_scope}".encode("utf-8")).hexdigest()
-
-
-class ProviderReplayReader:
-    """Read the provider's immutable completed turn; never starts a model turn."""
-
-    def __init__(self, *, endpoint: str, bearer_token: str, service_actor: str, timeout_seconds: float) -> None:
-        self.endpoint, self.bearer_token = endpoint.strip(), bearer_token.strip()
-        self.service_actor, self.timeout_seconds = service_actor.strip(), timeout_seconds
-
-    def read_completed(self, *, tenant_id: str, request_id: str, participant_scope: str):
-        if not self.endpoint or not self.bearer_token:
-            raise ContributionBlocked("provider URL/token is not configured", retryable=False)
-        parts = urlsplit(self.endpoint)
-        url = urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/") + "/replay", "", ""))
-        request = urllib.request.Request(url, method="POST",
-            data=json.dumps({"tenant_id": tenant_id, "request_id": request_id,
-                             "participant_scope": participant_scope}).encode(),
-            headers={"Authorization": f"Bearer {self.bearer_token}", "Content-Type": "application/json",
-                     "X-Pantheon-Service-Actor": self.service_actor, "X-Pantheon-Tenant-Id": tenant_id})
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:  # noqa: S310
-                parsed = json.load(response)
-        except urllib.error.HTTPError as exc:
-            raise ContributionBlocked(f"provider replay read failed: HTTP {exc.code}", retryable=False) from exc
-        except (OSError, ValueError) as exc:
-            raise ContributionBlocked(f"provider replay read failed: {exc}", retryable=True) from exc
-        key = provider_replay_key(tenant_id, request_id, participant_scope)
-        stored = parsed.get("response") if isinstance(parsed, dict) else None
-        if (not isinstance(parsed, dict) or parsed.get("status") != "replayed"
-                or parsed.get("idempotency_key") != key or not isinstance(stored, dict)):
-            raise ContributionProviderError("provider replay receipt does not match the derived key")
-        payload = stored["contribution"] if isinstance(stored.get("contribution"), dict) else stored
-        contribution = QualifiedContribution.from_payload(
-            payload, expected_tenant_id=tenant_id, expected_request_id=request_id)
-        digest = hashlib.sha256(json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        return contribution, {"kind": "consultation_provider_replay", "idempotency_key": key,
-                              "participant_scope": participant_scope, "response_sha256": digest}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -139,7 +92,7 @@ def run(argv: Sequence[str] | None = None, *, store: Any = None, provider: Any =
         if config.tenant_id != args.tenant:
             return 2, {"error": "executor_tenant_mismatch"}
         store = store or _HttpMeetingStoreProxy(config, args.meeting, f"trace-{args.meeting}")
-        provider = provider or ProviderReplayReader(
+        provider = provider or HttpContributionProvider(
             endpoint=config.provider_url, bearer_token=config.provider_token,
             service_actor=config.provider_service_actor, timeout_seconds=config.timeout_seconds)
     if args.mode == "probe":

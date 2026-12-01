@@ -45,6 +45,7 @@ from services.consultation.models import FindingSeverity, Recommendation
 from services.consultation.provider import (
     ContributionProviderError,
     QualifiedContribution,
+    provider_idempotency_key,
 )
 
 
@@ -225,13 +226,6 @@ class ConsultationProviderReplayStore:
                 """,
                 (idempotency_key, request_fingerprint),
             )
-
-
-def replay_idempotency_key(tenant_id: str, request_id: str, participant_scope: str) -> str:
-    """The Consultation client's per-participant provider key (services/consultation/provider.py)."""
-    return "consultation-provider:" + hashlib.sha256(
-        f"{tenant_id}\0{request_id}\0{participant_scope}".encode("utf-8")
-    ).hexdigest()
 
 
 def _default_replay_path() -> Path:
@@ -1448,7 +1442,7 @@ def create_app(
             return _blocked(422, "tenant_id, request_id and participant_scope are required", retryable=False)
         if tenant_header != tenant:
             return _blocked(400, "consultation provider tenant header does not match payload", retryable=False)
-        key = replay_idempotency_key(tenant, request_id, scope)
+        key = provider_idempotency_key(tenant, request_id, scope)
         stored = replay_store.read_completed(idempotency_key=key)
         if stored is None:
             return JSONResponse(status_code=404, content={"status": "not_found", "idempotency_key": key})
