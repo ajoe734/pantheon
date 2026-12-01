@@ -1116,18 +1116,18 @@ def test_sanitized_counterexample_unconfigured_owner_fails_closed_and_viewer_den
         assert err["code"] == "DEPENDENCY_UNAVAILABLE"
         assert err["precondition_failed"] == expected_precondition
 
-    # Unconfigured GET /bff/tools and GET /bff/skills report unavailable/missing and never return memory-only writes
+    # Code catalogs remain readable without a metadata owner; memory-only writes are excluded
     tools_list = unconfigured_client.get("/bff/tools", headers=OPERATOR_HEADERS)
     assert tools_list.status_code == 200
-    assert tools_list.json()["data"] == []
-    assert tools_list.json()["meta"]["surfaces"]["tool_list"]["status"] == "unavailable"
-    assert tools_list.json()["meta"]["surfaces"]["tool_list"]["source"] == "missing"
+    assert len(tools_list.json()["data"]) == 4
+    assert tools_list.json()["meta"]["surfaces"]["tool_list"]["status"] == "ok"
+    assert tools_list.json()["meta"]["surfaces"]["tool_list"]["source"] == "code_catalog"
 
     skills_list = unconfigured_client.get("/bff/skills", headers=OPERATOR_HEADERS)
     assert skills_list.status_code == 200
-    assert skills_list.json()["data"] == []
-    assert skills_list.json()["meta"]["surfaces"]["skill_list"]["status"] == "unavailable"
-    assert skills_list.json()["meta"]["surfaces"]["skill_list"]["source"] == "missing"
+    assert len(skills_list.json()["data"]) == 4
+    assert skills_list.json()["meta"]["surfaces"]["skill_list"]["status"] == "ok"
+    assert skills_list.json()["meta"]["surfaces"]["skill_list"]["source"] == "code_catalog"
 
     assert len(submissions) == 0
     assert unconfigured_service.tool_registry == {}

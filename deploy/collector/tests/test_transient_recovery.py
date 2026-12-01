@@ -116,39 +116,13 @@ def test_source_containers_do_not_lose_each_others_state(tmp_path):
                 worker.join(5)
 
 
-def _arxiv_worker(root, start, events):
-    class Transport:
-        def request(self, url, **kwargs):
-            events.put(("request", time.monotonic()))
-            multiprocessing.Event().wait(0.03)
-            return FetchResponse(url, url, 200, b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
+def test_arxiv_uses_shared_host_gate(tmp_path, monkeypatch):
     policy = load_collector_config(DEFAULT_POLICY_PATH, env={}).get_source("collector-paper-arxiv")
-    poller = ArxivPaperPoller(policy, transport=Transport(), request_lock_path=root / "arxiv-api.lock")
-    def spacing(seconds):
-        assert seconds == 3.0
-        events.put(("spacing", time.monotonic()))
-        multiprocessing.Event().wait(0.03)
-    poller.fetcher.sleep_fn = spacing
-    start.wait(5)
-    poller.collect()
-
-
-def test_paper_containers_serialize_arxiv_requests_and_spacing(tmp_path):
-    ctx = multiprocessing.get_context("fork")
-    start, events = ctx.Event(), ctx.Queue()
-    workers = [ctx.Process(target=_arxiv_worker, args=(tmp_path, start, events)) for _ in range(2)]
-    for worker in workers:
-        worker.start()
-    start.set()
-    try:
-        for worker in workers:
-            worker.join(10)
-            assert worker.exitcode == 0
-        trace = sorted((events.get(timeout=1) for _ in range(4)), key=lambda item: item[1])
-        assert [item[0] for item in trace] == ["request", "spacing", "request", "spacing"]
-        assert trace[2][1] - trace[1][1] >= 0.025
-    finally:
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(5)
+    transport = FixtureTransport()
+    transport.register("https://export.arxiv.org/", '<feed xmlns="http://www.w3.org/2005/Atom"/>')
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    for _ in range(2):
+        ArxivPaperPoller(policy, transport=transport, request_gate_dir=tmp_path).collect()
+    assert len(sleeps) == 1 and 2.9 < sleeps[0] <= 3.0
+    assert len(list(tmp_path.glob("*.gate"))) == 1

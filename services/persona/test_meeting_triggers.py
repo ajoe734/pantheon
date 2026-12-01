@@ -759,3 +759,249 @@ def test_mt3_and_mt6_carry_enrolled_trading_roster_with_panel_roles_within_budge
     trading = [p for p in r6 if p["role"] in {"chair", "trading_peer"}]
     assert len(trading) >= 2 and r6[0]["persona_id"] == "persona-a"
     assert {p["role"] for p in r6} >= {"risk_reviewer", "red_team"} and len(r6) <= 5
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# PERSONA-CYCLE-MEETING-OPEN-OUTCOME-UNKNOWN-20261201: the cycle's meeting write budget, readback by idempotency
+# key after a lost answer, and bounded refusal reasons. A local fake owner over real HTTP; timeouts are shortened
+# through the documented env overrides (old read budget 0.3 s, write budget 1.0 s).
+
+import json as _json
+import socket as _socket
+import threading as _threading
+import time as _time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class FakeOwner:
+    """POST /api/consult/meetings sleeps ``delay`` then (if ``commit``) holds the keyed meeting; GET lists them."""
+
+    def __init__(self, *, delay=0.0, commit=True, status=None, truncate=False):
+        self.delay, self.commit, self.status, self.truncate = delay, commit, status, truncate
+        self.meetings, self.posts, self.lists = {}, [], []
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, body):
+                raw = _json.dumps(body).encode()
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass  # the client already gave up
+
+            def do_POST(self):
+                body = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                tenant = self.headers.get("X-Pantheon-Tenant-Id")
+                key = self.headers.get("Idempotency-Key")
+                owner.posts.append((tenant, key, body))
+                if owner.status:
+                    return self._send(owner.status, {"detail": "Idempotency-Key was already used"})
+                mid = mt.owner_meeting_id(tenant, key)
+                if owner.commit and mid not in owner.meetings:
+                    owner.meetings[mid] = {"meeting_id": mid, "meeting_type": body["meeting_type"],
+                                           "status": "convened", "convened_by": body["convened_by"]}
+                _time.sleep(owner.delay)
+                if owner.truncate:  # 201 promising 1000 bytes, a partial JSON body, then the connection closes
+                    self.close_connection = True
+                    self.send_response(201)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.write(b'{"meeting_id": "mtg-')
+                    self.wfile.flush()
+                    return
+                self._send(201, owner.meetings.get(mid) or {"meeting_id": mid, "status": "convened"})
+
+            def do_GET(self):
+                owner.lists.append((self.headers.get("X-Pantheon-Tenant-Id"), self.path))
+                self._send(200, {"items": list(owner.meetings.values()), "next_cursor": None})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        _threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def owner_env(monkeypatch):
+    owners = []
+
+    def make(**kw):
+        owner = FakeOwner(**kw)
+        owners.append(owner)
+        monkeypatch.setenv("PANTHEON_CONSULTATION_API_URL", owner.url)
+        return owner
+
+    monkeypatch.setenv("PANTHEON_CONSULTATION_API_TIMEOUT_SECONDS", "0.3")  # the old (read) budget, shortened
+    monkeypatch.setenv(mt.MEETING_OPEN_WRITE_TIMEOUT_ENV, "1.0")           # the write budget, shortened
+    yield make
+    for owner in owners:
+        owner.close()
+
+
+def mt1_cycle(snapshots=None):
+    wd = evolution_weekday(PERSONA)
+    t = MeetingTriggers(opener=mt.default_opener(PERSONA), now=lambda: at_weekday(wd))
+    return run(t, observe={}, snapshots=snapshots)
+
+
+def mt1(record):
+    return [e for e in record["convened"] + record["refused"] if e.get("meeting_type") == "MT-1"]
+
+
+def test_write_timeout_is_a_named_constant_of_at_least_30_seconds_with_one_env_override(monkeypatch):
+    assert mt.MEETING_OPEN_WRITE_TIMEOUT_SECONDS >= 30
+    assert mt.meeting_open_timeout_seconds({}) == mt.MEETING_OPEN_WRITE_TIMEOUT_SECONDS
+    assert mt.meeting_open_timeout_seconds({mt.MEETING_OPEN_WRITE_TIMEOUT_ENV: "45"}) == 45.0
+    for bad in ("x", "0", "-1", "nan", "inf"):
+        assert mt.meeting_open_timeout_seconds({mt.MEETING_OPEN_WRITE_TIMEOUT_ENV: bad}) == 30.0
+    seen = {}
+    from services.consultation import client as cc
+
+    class Spy(cc.ConsultationServiceClient):
+        def __init__(self, **kw):
+            seen.update(kw)
+            super().__init__(**kw)
+
+        def open_persona_meeting(self, **kw):
+            seen["effective"] = self._timeout_seconds
+            return {"meeting_id": "m", "status": "convened"}
+
+    monkeypatch.setattr(cc, "ConsultationServiceClient", Spy)
+    monkeypatch.delenv(mt.MEETING_OPEN_WRITE_TIMEOUT_ENV, raising=False)
+    monkeypatch.setenv("PANTHEON_CONSULTATION_API_TIMEOUT_SECONDS", "10")
+    mt.default_opener(PERSONA)(meeting_type="MT-1", topic="t", convened_by={"kind": "persona", "id": "persona-b"})
+    assert seen["timeout_seconds"] == seen["effective"] == 30.0
+
+
+def test_owner_slower_than_old_budget_but_within_write_budget_is_convened(owner_env):
+    owner = owner_env(delay=0.6)
+    rec = mt1_cycle()
+    [entry] = mt1(rec)
+    assert entry in rec["convened"] and "outcome_recovered_by_readback" not in entry
+    assert entry["meeting_id"] == next(iter(owner.meetings)) and owner.lists == []
+
+
+def test_owner_past_write_budget_that_created_the_meeting_is_recovered_by_readback(owner_env):
+    owner = owner_env(delay=1.6)
+    start = _time.monotonic()
+    rec = mt1_cycle()
+    assert _time.monotonic() - start < 1.0 + 0.3 + 1.0  # one write budget plus one read
+    [entry] = mt1(rec)
+    [held] = owner.meetings
+    assert entry in rec["convened"]
+    assert entry["meeting_id"] == held == mt.owner_meeting_id("t1", entry["idempotency_key"])
+    assert entry["outcome_recovered_by_readback"] is True and entry["status"] == "convened"
+    assert entry["iso_week"] == rec["convened"][0]["iso_week"]
+    [(tenant, path)] = owner.lists  # exactly one readback, same tenant, type and persona, no status filter
+    assert tenant == "t1" and "type=MT-1" in path and "persona_id=persona-b" in path and "status=" not in path
+    assert not [r for r in rec["refused"] if r.get("meeting_type") == "MT-1"]
+
+
+def test_owner_past_write_budget_without_meeting_is_outcome_unknown_then_next_cycle_convenes_once(owner_env):
+    owner = owner_env(delay=1.6, commit=False)
+    first = mt1_cycle()
+    [refused] = mt1(first)
+    assert refused in first["refused"]
+    assert refused["reason"] == "owner_write_outcome_unknown" and refused["owner_error"] == "owner_write_timeout"
+    assert len(owner.lists) == 1
+    owner.delay, owner.commit = 0.0, True
+    snapshots = {"p1": {"tenant_id": "t1", "persona_ids": ["persona-b"], "persona_cycle": {"meetings": first}}}
+    second = mt1_cycle(snapshots)
+    [entry] = mt1(second)
+    assert entry in second["convened"] and entry["idempotency_key"] == refused["idempotency_key"]
+    third = mt1_cycle({**snapshots, "p2": {"tenant_id": "t1", "persona_ids": ["persona-b"],
+                                           "persona_cycle": {"meetings": second}}})
+    assert not mt1(third)  # already convened
+    assert len(owner.meetings) == 1 and [k for _, k, _ in owner.posts] == [refused["idempotency_key"]] * 2
+
+
+def test_truncated_response_body_after_send_is_recovered_by_one_readback(owner_env):
+    owner = owner_env(truncate=True)
+    rec = mt1_cycle()
+    [entry] = mt1(rec)
+    [held] = owner.meetings
+    assert entry in rec["convened"]
+    assert entry["meeting_id"] == held == mt.owner_meeting_id("t1", entry["idempotency_key"])
+    assert entry["status"] == "convened" and entry["iso_week"] and entry["outcome_recovered_by_readback"] is True
+    assert len(owner.lists) == 1 and len(owner.posts) == 1
+    assert not [r for r in rec["refused"] if r.get("meeting_type") == "MT-1"]
+
+
+def test_connection_refused_before_sending_is_owner_unreachable_without_readback(monkeypatch):
+    sock = _socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    monkeypatch.setenv("PANTHEON_CONSULTATION_API_URL", f"http://127.0.0.1:{port}")
+    calls = []
+    wd = evolution_weekday(PERSONA)
+    t = MeetingTriggers(opener=mt.default_opener(PERSONA), readback=lambda **kw: calls.append(kw),
+                        now=lambda: at_weekday(wd))
+    rec = run(t)
+    [refused] = mt1(rec)
+    assert refused["reason"] == "owner_unreachable" and calls == []
+
+
+def test_http_409_keeps_owner_http_409(owner_env):
+    owner_env(status=409)
+    [refused] = mt1(mt1_cycle())
+    assert refused["reason"] == "owner_http_409"
+
+
+def test_lost_connection_after_send_reads_back_and_reasons_are_never_bare():
+    import http.client
+    from services.consultation.client import ConsultationClientError
+
+    def lost(cause):
+        try:
+            try:
+                raise cause
+            except OSError as exc:
+                raise ConsultationClientError(f"consultation API unavailable: {exc}") from exc
+        except ConsultationClientError as wrapped:
+            return wrapped
+
+    assert mt._classify(lost(TimeoutError("timed out"))) == ("owner_write_timeout", True)
+    assert mt._classify(lost(http.client.RemoteDisconnected("closed"))) == ("owner_unreachable", True)
+    assert mt._classify(lost(ConnectionResetError())) == ("owner_unreachable", True)
+    assert mt._classify(http.client.IncompleteRead(b"{", 999)) == ("owner_unreachable", True)  # escapes unwrapped
+    import urllib.error
+    assert mt._classify(lost(urllib.error.URLError(ConnectionRefusedError()))) == ("owner_unreachable", False)
+    assert mt._reason(ConsultationClientError("consultation service URL is not configured")) == "owner_unconfigured"
+    assert mt._reason(ConsultationClientError("x", payload={"reason": "weekly_budget"})) == "weekly_budget"
+    for exc in (ConsultationClientError(""), ConsultationClientError("boom")):
+        assert mt._reason(exc) and mt._reason(exc) != "ConsultationClientError:"
+
+
+def test_readback_recovered_meeting_counts_in_budgets_and_unknown_does_not():
+    from services.consultation.client import ConsultationClientError
+
+    def timed_out(**kw):
+        try:
+            raise TimeoutError("timed out")
+        except TimeoutError as exc:
+            raise ConsultationClientError("consultation API unavailable: timed out") from exc
+
+    wd = evolution_weekday(PERSONA)
+    held = MeetingTriggers(opener=timed_out, readback=lambda **kw: {"meeting_id": "mtg-x", "status": "convened"},
+                           now=lambda: at_weekday(wd), config=MeetingTriggerConfig(max_meetings_per_day=1))
+    rec = run(held)
+    assert [e["meeting_id"] for e in rec["convened"]] == ["mtg-x"] and held._day_counts[at_weekday(wd).date().isoformat()] == 1
+    snapshots = {"p1": {"tenant_id": "t1", "persona_ids": ["persona-b"], "persona_cycle": {"meetings": rec}}}
+    assert MeetingTriggers()._opened_this_week(snapshots, PERSONA, rec["convened"][0]["iso_week"]) == 1
+    unknown = MeetingTriggers(opener=timed_out, readback=lambda **kw: None, now=lambda: at_weekday(wd))
+    rec2 = run(unknown)
+    assert rec2["convened"] == [] and unknown._day_counts == {}
+    assert {r["reason"] for r in rec2["refused"]} == {"owner_write_outcome_unknown"}
