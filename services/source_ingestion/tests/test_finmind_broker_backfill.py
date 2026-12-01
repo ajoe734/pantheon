@@ -17,8 +17,9 @@ from services.source_ingestion.finmind_broker_backfill import run_backfill, week
 
 
 @pytest.fixture(autouse=True)
-def _outside_taiwan_market_hours(monkeypatch) -> None:
+def _outside_taiwan_market_hours(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("PANTHEON_REFRESH_NOW", "2026-11-27T10:30:00Z")
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "_finmind_budget_root"))
 
 ROWS = [
     {"date": "2026-06-08", "stock_id": "2330", "securities_trader_id": "9200",
@@ -410,6 +411,7 @@ def test_backfill_stops_when_stated_cap_would_be_exceeded(tmp_path) -> None:
 
 
 def test_backfill_skips_session_already_completed_by_whole_market_daily(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("FINMIND_BROKER_STORAGE_OBJECTS_ENABLED", "true")
     monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1)
     # 2026-06-08 has both buy and sell sides for 2330; add a sell row for 2317 so both symbols are two-sided.
     two_sided_rows = ROWS + [
