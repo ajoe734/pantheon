@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timedelta, timezone
@@ -145,7 +144,7 @@ class CollectorRunner:
             auto_pause_threshold=config.auto_pause_consecutive_blocks,
         )
         self.bundle_writer = BundleWriter(
-            self.root_dir, collector_version=config.collector_version
+            self.root_dir, collector_version=config.collector_version, state_store=self.state_store
         )
         self.hasher = hasher
         self.transport = transport or LiveScraplingTransport()
@@ -239,6 +238,7 @@ class CollectorRunner:
         fetcher = PolicyEnforcedFetcher(
             self.listing_fetch_policy(), transport=self.transport,
             contact_user_agent=self.config.contact_user_agent, sleep_fn=sleep_fn,
+            request_gate_dir=self.state_store.state_file.parent / "request-gates",
         )
 
         def fetch_page(url: str) -> str:
@@ -270,6 +270,12 @@ class CollectorRunner:
         return {"ok": True, "path": sl.BUNDLE_STATE_PATH, "bytes": len(data)}
 
     def build_collector(self, policy: SourceFetchPolicy) -> Any:
+        collector = self._build_collector(policy)
+        for fetcher in _fetchers(collector):
+            fetcher.request_gate_dir = self.state_store.state_file.parent / "request-gates"
+        return collector
+
+    def _build_collector(self, policy: SourceFetchPolicy) -> Any:
         sid = policy.source_id
         ua = self.config.contact_user_agent
         if sid == "collector-tw-threads":
@@ -338,7 +344,6 @@ class CollectorRunner:
         if sid == "collector-paper-arxiv":
             return ArxivPaperPoller(
                 policy, transport=self.transport, contact_user_agent=ua,
-                request_lock_path=self.root_dir / "state" / "arxiv-api.lock",
             )
         if sid == "collector-paper-openalex":
             return OpenAlexPaperPoller(
@@ -374,7 +379,6 @@ class CollectorRunner:
                 config=self.config,
                 transport=self.transport,
                 contact_user_agent=ua,
-                request_lock_path=self.root_dir / "state" / "arxiv-api.lock",
             )
         raise CollectorConfigError(f"no spider or poller registered for source_id: {sid!r}")
 
@@ -542,12 +546,13 @@ class CollectorRunner:
                 items_path=written.items_path,
                 manifest=manifest_with_errors,
             )
-            for status_path in (self.root_dir / "status.json", self.bundle_writer.bundles_dir / "status.json"):
-                if status_path.is_file():
-                    status_payload = json.loads(status_path.read_text(encoding="utf-8"))
-                    if isinstance(status_payload.get("sources"), dict) and source_id in status_payload["sources"]:
-                        status_payload["sources"][source_id]["route_errors"] = dict(route_errors)
-                        _atomic_write_json(status_path, status_payload)
+            with self.state_store.transaction():
+                for status_path in (self.root_dir / "status.json", self.bundle_writer.bundles_dir / "status.json"):
+                    if status_path.is_file():
+                        status_payload = json.loads(status_path.read_text(encoding="utf-8"))
+                        if isinstance(status_payload.get("sources"), dict) and source_id in status_payload["sources"]:
+                            status_payload["sources"][source_id]["route_errors"] = dict(route_errors)
+                            _atomic_write_json(status_path, status_payload)
         if isinstance(collector, GdeltRawFeedPoller):
             collector.acknowledge_bundle()
         if isinstance(collector, TaifexVixSpider) and bundle_status == "complete":
@@ -627,13 +632,13 @@ class _CompositePaperCollector:
         config: CollectorConfig,
         transport: FetchTransport,
         contact_user_agent: str,
-        request_lock_path: Path | None = None,
+        request_gate_dir: Path | None = None,
     ) -> None:
         self.arxiv = ArxivPaperPoller(
             config.get_source("collector-paper-arxiv"),
             transport=transport,
             contact_user_agent=contact_user_agent,
-            request_lock_path=request_lock_path,
+            request_gate_dir=request_gate_dir,
         )
         self.openalex = OpenAlexPaperPoller(
             config.get_source("collector-paper-openalex"),
@@ -656,9 +661,9 @@ class _CompositePaperCollector:
 
 # --- Same-day close capture -------------------------------------------------------------------
 # The OpenAPI daily feed only publishes a day's rows the next morning, so a timer fires `capture-close`
-# every ten minutes from 14:40 to 17:00 Taipei. Each source is fetched at most once per trading day (a
-# ledger marks completed dates); a failed or not-yet-published attempt is retried by the next tick until
-# the window closes. One connection, one request per source, >= the policy ``min_interval_seconds``
+# every ten minutes from 14:40 to 17:00 Taipei, then every twenty through 23:00.
+# A ledger marks completed dates; missing venues retry until the window closes.
+# One connection, one request per source, >= the policy ``min_interval_seconds``
 # between the two sources.
 
 CLOSE_CAPTURE_SOURCES = (
@@ -667,7 +672,10 @@ CLOSE_CAPTURE_SOURCES = (
 )
 TAIPEI = timezone(timedelta(hours=8))
 WINDOW_START = dtime(14, 40)
-WINDOW_END = dtime(17, 0)
+WINDOW_END = dtime(23, 0)
+FINAL_TICK_GRACE_END = dtime(23, 5)
+LATE_RETRY_START = dtime(17, 0)
+CLOSE_LEDGER_LIMIT = 400
 
 
 @dataclass
@@ -712,11 +720,8 @@ def _load(path: Path) -> dict[str, Any]:
 def _mark(path: Path, trade_date: str, run_id: str) -> None:
     done = _load(path)
     done[trade_date] = {"run_id": run_id}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({"completed": done}, fh, indent=2, sort_keys=True)
-    os.replace(tmp, path)
+    done = {day: done[day] for day in sorted(done)[-CLOSE_LEDGER_LIMIT:]}
+    _atomic_write_json(path, {"completed": done})
 
 
 def capture_same_day_close(
@@ -729,19 +734,49 @@ def capture_same_day_close(
 ) -> CloseCaptureResult:
     local = now.astimezone(TAIPEI)
     trade_date = local.date().isoformat()
+    clock = dtime(local.hour, local.minute)
     if local.weekday() >= 5 or trade_date in set(holidays):
         return CloseCaptureResult(trade_date, "not_trading_day")
-    if not WINDOW_START <= local.time().replace(tzinfo=None) <= WINDOW_END:
+    if not WINDOW_START <= clock < FINAL_TICK_GRACE_END:
         return CloseCaptureResult(trade_date, "outside_window")
 
+    final_tick = clock >= WINDOW_END
     result = CloseCaptureResult(trade_date, "attempted")
     requested = False
     listing_exc_types = _listing_unavailable_types()
     for source_id in sources:
         ledger = _ledger_path(runner.root_dir, source_id)
+        previous = runner.state_store.close_capture_state(source_id, trade_date)
+
+        def publish(state: str, reason: str | None, *, attempted: bool = False) -> None:
+            snapshot = dict(previous)
+            snapshot.update(trade_date=trade_date, state=state, last_reason=reason)
+            snapshot.setdefault("attempt_count", 0)
+            snapshot.setdefault("first_failure_at", None)
+            if attempted:
+                snapshot["attempt_count"] += 1
+                snapshot["last_attempt_at"] = utc_iso(now)
+                if state != "captured" and not snapshot["first_failure_at"]:
+                    snapshot["first_failure_at"] = utc_iso(now)
+            runner.state_store.record_close_capture(source_id, snapshot)
+            # Reuse existing status publication, retaining ordinary source outcome fields.
+            runner.bundle_writer.publish_close_capture(now=utc_iso(now))
+
         if trade_date in _load(ledger):
             result.sources[source_id] = "already_captured"
+            publish("captured", None)
             continue
+        late = clock > LATE_RETRY_START
+        if late and previous.get("last_attempt_at"):
+            # Calendar slots survive systemd/startup jitter while duplicate
+            # invocations in the same slot still make no request.
+            slot_start = local.replace(minute=local.minute // 20 * 20, second=0, microsecond=0)
+            last_attempt = datetime.fromisoformat(previous["last_attempt_at"].replace("Z", "+00:00"))
+            if last_attempt >= slot_start:
+                result.sources[source_id] = "retry:late_cooldown"
+                if final_tick:
+                    publish("gave_up", previous.get("last_reason"))
+                continue
         run_id = f"close-{trade_date}-{local.strftime('%H%M')}"
         try:
             policy = runner.config.get_source(source_id)
@@ -756,6 +791,7 @@ def capture_same_day_close(
             )
         except SourceDisabledError:
             result.sources[source_id] = "disabled"
+            publish("disabled", "source_disabled")
             continue
         except (
             SourcePausedError,
@@ -765,11 +801,16 @@ def capture_same_day_close(
             *listing_exc_types,
         ) as exc:
             result.sources[source_id] = f"failed:{type(exc).__name__}"
+            publish("gave_up" if final_tick else "retrying",
+                    result.sources[source_id], attempted=True)
             continue
         if outcome.status == "complete":
             _mark(ledger, trade_date, run_id)
             result.sources[source_id] = "captured"
+            publish("captured", None, attempted=True)
         else:
-            # Page not published yet / fetch failed: the next timer tick retries until 17:00.
+            # Page not published yet / fetch failed: retry through the final 23:00 tick.
             result.sources[source_id] = f"retry:{outcome.bundle.manifest.get('reason') or outcome.status}"
+            publish("gave_up" if final_tick else "retrying",
+                    result.sources[source_id], attempted=True)
     return result

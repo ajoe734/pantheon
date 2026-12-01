@@ -147,15 +147,21 @@ def test_other_owner_http_errors_are_not_labelled_capital(
         return original_get(request_owner, path)
 
     monkeypatch.setattr(transport, "get", refuse)
-    # Preserve existing non-Capital behavior, whether the coordinator turns it
-    # into a failed precondition or the server sees the original exception.
+    # General owner typing now covers Registry too; it must not inherit the
+    # Capital-specific diagnostic identity.
     if owner == "registry":
-        with pytest.raises(urllib.error.HTTPError):
-            _post_ensure(owner_stack)
+        response = _post_ensure(owner_stack)
+        assert response.status_code == 409
+        details = response.json()["detail"]["error"]["details"]
+        assert details["reason_code"] == "paper_book_owner_refused"
+        assert details["owner_status"] == 403
+        assert details.get("owner") != "capital"
     else:
         response = _post_ensure(owner_stack)
-        assert response.status_code >= 400, response.text[:500]
-        assert "owner_status" not in response.text and '"owner":"capital"' not in response.text
+        assert response.status_code == 409, response.text[:500]
+        details = response.json()["detail"]["error"]["details"]
+        assert details["owner_status"] == 403
+        assert details["owner"] == "governance"
 
 
 def test_unrelated_status_patch_exception_is_not_a_refusal_or_success(

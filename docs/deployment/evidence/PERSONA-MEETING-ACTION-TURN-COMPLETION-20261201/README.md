@@ -151,20 +151,18 @@ contract. No TypeError fallback reruns a turn; the unchanged pool autonomy
 regression and an internal-TypeError case verify that distinction. Lesson and
 risk draft callers retain the same runner and invocation behavior.
 
-SOURCE_WRITER_ORDER_8179_8183: #8183 owns prompt projection, retained positions
-and risk arrays, byte limits, input/time reporting, and the existing public
-`agent_turn_timeout` normalization. #8179 owns the absolute daily transport,
-completion/identity/proposal validation and multiple proposal execution.
-At this intermediate anchor #8183 remains open. Its accepted source must land
-first; then #8179 must integrate it, reuse its timeout classifier and public
-reason, resolve both shared production files once, and rerun runtime/controller,
-existing adapter and full pool suites before a fresh exact-head review binding.
-This anchor is not ready for independent approval or integration.
+#8183 source is now independently approved at
+`12b41b1946797b88d1385bb62730f110eb3a1370`, merged into dev as
+`75812f2d4e4e80c0d1b8279edddb62bf9e28e4cc` (PR #8183), and its canonical
+functional milestone is done. This branch merges that accepted dev source.
+It retains byte-exact in-budget prompts, positions and risk arrays, the 65536-byte
+initial/revision ceiling and byte/time diagnostics. Both callers use #8183's
+single `is_turn_timeout` classifier and public `agent_turn_timeout`, including
+its gateway `aborted` classification; cancellation remains `turn_aborted`.
+The production daily caller alone selects the absolute transport. No failed
+or ambiguous turn is retried and proposals from it never authorize owner writes.
 
-Interim terminal results and exact source hashes are in
-`precomposition-validation.json`: full adapter suite 337 passed; full runtime,
-pool, lesson and draft suites 141 passed; restored runner seams 5 passed. The
-initial broad batch ended with 334 passed, 4 skipped and three TLS fixture
-failures; corrected TLS cases passed in the later full runtime suite. No
-failed or still-running batch is counted passed. These are pre-composition
-checks, not the required final combined-source validation.
+Initial combined-source focused checks: 46 passed (composition-focused.log).
+Full combined suites and PostgreSQL Consultation lifecycle verification remain
+pending at this anchor; it is not ready for independent approval. Earlier
+precomposition results remain historical and are not final combined validation.

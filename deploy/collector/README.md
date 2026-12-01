@@ -294,16 +294,64 @@ docker compose run --rm collector-worker ... backfill --source collector-tw-twse
 - `run --source ... --start-date/--end-date/--trading-days` passes the same dates to one ordinary run bundle.
 - Two years ≈ 487 requests per source ≈ 41 minutes; all three sources ≈ 123 minutes (run sequentially).
 
-## Same-day close capture (14:40-17:00 Taipei)
+## Same-day close capture (14:40-23:00 Taipei)
 
-OpenAPI publishes a day's rows only the next morning, so `pantheon-collector-close.timer` runs
-`capture-close` every 10 minutes Mon-Fri from 14:40 to 17:00 Asia/Taipei (first attempt after 14:40, last
-at 17:00). Each of the TWSE and TPEx price-history sources is requested once per trading day for *today's*
-date (one connection, >= 5 s between the two requests, same fetch policy); success is recorded in
-`/data/state/same-day-close/<source>.json` and later ticks skip it. A page that is not published yet or a
-failed fetch exits 2 (accepted by the unit) and is retried by the next tick. Outside the window, on weekends
-and on known holidays the command does nothing. Bundles are named `close-<date>-<HHMM>`.
-The existing 6-hourly `pantheon-collector@<source>.timer` keeps running unchanged.
+OpenAPI publishes a day's rows only the next morning. `pantheon-collector-close.timer` runs
+`capture-close` every 10 minutes Mon-Fri from 14:40 through 17:00 Asia/Taipei, then every
+20 minutes from 17:20 through the final 23:00 tick. Weekends and known holidays are skipped.
+TWSE and TPEx are independent: each missing venue requests today's date once per tick;
+`/data/state/same-day-close/<source>.json` records success and all later ticks skip that venue.
+A normal day still makes one request per venue. A refusal or unpublished page exits 2
+(accepted by the unit). Late retries admit at most one attempt per Taipei calendar slot
+(`HH:00`, `HH:20`, `HH:40`), so uneven systemd/startup delays do not skip the next tick.
+The final 23:00 slot accepts starts before 23:05 to tolerate timer/startup delays and
+publishes `gave_up` if still missing; duplicate calls in that slot make no request.
+23:05 onwards is outside the window. This grace adds no scheduled ticks or attempts.
+Bundles remain `close-<date>-<HHMM>`.
+The existing six-hourly source timers are unchanged. HTTP 429 still observes its rolling
+24-hour cooldown; connection reset/disconnect/parse errors do not become 429 pauses.
+
+All collector requests to configured TWSE/TPEx hosts, including listing and suspension
+units, share the policy fetcher's `/data/state/request-gates/<sha256(lowercase-host)>.gate`.
+Standalone and composite arXiv use that same mechanism for `export.arxiv.org`. A flock
+covers the request and a fixed-size record reserves the cooldown for the next container:
+exchange website requests wait at least 5 seconds after the previous request completes,
+arXiv waits 3 seconds; OpenAPI keeps its own host's policy interval (1 second).
+Other hosts retain their existing per-fetcher policy spacing. Request journal lines are
+emitted after admission and include `gate_host` and `interval` for read-only installation proof.
+The old `state/arxiv-api.lock` is unused; it may be removed only while collectors are stopped.
+Never unlink an active `.gate` inode, since different containers must flock the same file.
+
+Existing `collector-state.json`, `status.json` and `bundles/status.json` carry a `close_capture`
+map keyed by source id. Each venue retains only its latest evaluated trading date, with
+`trade_date`, `state` (`captured`, `retrying`, `gave_up`, or `disabled`), `last_reason`,
+`attempt_count`, `last_attempt_at` and `first_failure_at`. Attempts count admitted capture
+runs including policy/availability failures; cooldown skips and already-captured skips do not
+increment. Capturing later preserves the first failure time. Ordinary source publications
+preserve this view; the shared existing collector-state lock serializes status publication.
+No extra status file or history writer is introduced.
+
+Runtime budget: at most 18 extra late attempts per venue per trading day (36 total),
+33 total close ticks instead of 15. A continuously missing venue creates at most 18 extra
+empty partial bundles/day; offline fixture measurement is 753 B/TWSE and 787 B/TPEx per
+empty run (13,554 / 14,166 B extra/day, excluding the existing shared index). These are
+measurements, not byte caps. A successful capture adds no further requests that day.
+Existing daily 90-day bundle pruning bounds the close lane to at most 2,970 runs/venue
+(1,620 extra) before pruning; the existing shared index/aggregate byte cap remains an RC3
+residual. Gates are one 50-byte file per configured gated host (five hosts, <=250 B total),
+rewritten in place, zero net growth/day; locks are never rotated during operation.
+Each of the two ledgers adds one entry per captured trading day (67 B measured with the close run-id shape), keeps the
+newest 400 dates on write (26,824 B/venue at the measured shape), and atomically replaces the file, removing
+temporary files on failure. Snapshot state is two current venue entries (about 1 KB/copy),
+replaced on ticks with zero history growth/day. See `docs/operations/storage-manifest.json`.
+
+Read-only acceptance after release-owner installation: on the first trading day, quote
+`journalctl -u 'pantheon-collector@*' -u pantheon-collector-close.service` request lines
+showing same-host admissions at least the policy interval apart during the six-hourly
+burst, the close tick results and per-venue status readback. Check both ledgers remain
+<=400 dates and gate sizes remain 50 B. On the next natural miss, quote the late capture
+request/time and its status; otherwise record that this conditional observation is pending.
+Installation and hosted probes belong to release owner `4d1476a3` with operator consent.
 
 ### Hosted intake continuation and offered sources
 
@@ -742,9 +790,8 @@ and three-second spacing; provider terms checked on 2026-11-28:
 
 State adds one nullable timestamp per configured source (27 on this host, under
 2 KB per file) in the existing state/status files; these overwrite in place with
-zero net history growth/day. Two empty lock files (`state/collector-state.lock`,
-`state/arxiv-api.lock`) remain constant at zero data bytes and need no periodic
-cleanup. Block history is capped at two reasons. No availability history writer
+zero net history growth/day. The existing `state/collector-state.lock` remains empty. arXiv now uses the
+50-byte host gate described above, replacing the former empty `state/arxiv-api.lock`. Block history is capped at two reasons. No availability history writer
 is added. Existing bundles retain the daily 90-day pruner: at scheduled scale
 GDELT is at most 2,160 retained runs, each paper source at most 360. The last hosted
 complete examples measured 11,390 bytes/GDELT run, 47,765/arXiv, 213,628/OpenAlex,

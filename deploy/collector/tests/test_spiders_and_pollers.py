@@ -407,11 +407,11 @@ def _runner(tmp_path, hasher, transport) -> _CollectorRunner_cc:
                            hasher=hasher, transport=transport, warrants_mode="off")
 
 
-def test_no_request_before_1440_or_after_1700_or_on_non_trading_days(tmp_path, test_hasher) -> None:
+def test_no_request_before_1440_or_after_2300_or_on_non_trading_days(tmp_path, test_hasher) -> None:
     transport, calls = _transport({"twse": True, "tpex": True})
     runner = _runner(tmp_path, test_hasher, transport)
     assert capture_same_day_close(runner, now=_taipei("14:39"), sleep_fn=lambda s: None).state == "outside_window"
-    assert capture_same_day_close(runner, now=_taipei("17:01"), sleep_fn=lambda s: None).state == "outside_window"
+    assert capture_same_day_close(runner, now=_taipei("23:20"), sleep_fn=lambda s: None).state == "outside_window"
     assert capture_same_day_close(runner, now=_taipei("15:00", "2026-11-14"), sleep_fn=lambda s: None).state == "not_trading_day"
     assert calls == []
 
@@ -447,7 +447,7 @@ def test_unpublished_page_is_retried_until_published(tmp_path, test_hasher) -> N
 
 def test_timer_covers_window_in_taipei_time() -> None:
     timer = (SYSTEMD / "pantheon-collector-close.timer").read_text(encoding="utf-8")
-    assert "Asia/Taipei" in timer and "14:40" in timer and "17:00:00" in timer and "Mon..Fri" in timer
+    assert "Asia/Taipei" in timer and "14:40" in timer and "17..22:00/20:00" in timer and "23:00:00" in timer and "Mon..Fri" in timer
     service = (SYSTEMD / "pantheon-collector-close.service").read_text(encoding="utf-8")
     assert "capture-close" in service and "SuccessExitStatus=2" in service
 

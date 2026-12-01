@@ -1520,7 +1520,8 @@ def review_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path | 
                                     {"patch": patch}, transport=transport, key=key)
             ticket = _ticket_receipt(reply, tenant, ticket_id=tid)
             decision = ticket.get("review_decision") or {}
-            if decision.get("review_source") != mid or decision.get("decision") != review["decision"]:
+            if (decision.get("review_source") != mid or decision.get("decision") != review["decision"]
+                    or ("submission_revision" in decision and decision["submission_revision"] != snapshot["revision"])):
                 raise MeetingOutputRoutingError("research_owner_missing_review_receipt", status_code=502)
             receipt = {**review, "status": "recorded", "owner_receipt": action_snapshot(ticket)}
             ledger.put(key, {"request": patch, "receipt": receipt})

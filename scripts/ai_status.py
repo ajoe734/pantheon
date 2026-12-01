@@ -66,6 +66,12 @@ ORCHESTRATOR_DIR = ROOT / ".orchestrator"
 if str(ORCHESTRATOR_DIR) not in sys.path:
     sys.path.insert(0, str(ORCHESTRATOR_DIR))
 
+from review_independence import (
+    AGENT_FAMILIES,
+    agent_family,
+    attach_review_independence_exception,
+    build_review_independence_exception,
+)
 from dispatch_policy import (
     ALLOWLISTED_EXECUTION_RESOURCES,
     normalize_execution_resources,
@@ -4846,6 +4852,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
         if target_repo:
             task["target_repo"] = str(target_repo).strip()
         task.update(metadata)
+        review_exception = _coordinator_review_independence_exception(owner, reviewer, task)
         state["tasks"].append(task)
     else:
         if bridge is not None:
@@ -4919,6 +4926,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
                 f"Task {task_id} assignment transition rejected: {exc}"
             ) from exc
         validate_reassignment_runtime_admission(task_id)
+        review_exception = _coordinator_review_independence_exception(owner, reviewer, task)
         old_generation = task_assignment_generation(task)
         task["owner"] = assignment.new_owner
         task["reviewer"] = assignment.new_reviewer
@@ -4955,9 +4963,6 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             old_generation=old_generation,
             new_generation=task["generation"],
         )
-        attach_review_independence_exception(
-            event, _review_exception_capacity_evidence()
-        )
         event["reason"] = assignment_reason
     else:
         # A first-ever assignment (no prior owner/reviewer to reassign from) is
@@ -4970,6 +4975,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
         event["new_owner"] = owner
         event["old_reviewer"] = ""
         event["new_reviewer"] = reviewer
+    if review_exception is not None:
+        event["review_independence_exception"] = review_exception
     event.update(local_human_ops_audit_fields())
     append_log(event)
 
@@ -6592,93 +6599,55 @@ def _verified_reassignment_chain(
     }
 
 
-# Model families per AGENTS.md "Review Independence". Reviewer must be of a
-# different family than the owner whenever another family has capacity.
-AGENT_FAMILIES: dict[str, str] = {
-    "claude": "claude",
-    "claude2": "claude",
-    "codex": "codex",
-    "codex2": "codex",
-    "antigravity": "antigravity",
-    "antigravity2": "antigravity",
-    "copilot": "copilot",
-    "piastra": "piastra",
-}
-_REVIEW_EXCEPTION_REASON_LIMIT = 120
-
-
-def agent_family(name: object) -> str | None:
-    """Return the model family of an agent name, or None when it has none."""
-
-    key = str(name or "").strip().casefold()
-    if key in AGENT_FAMILIES:
-        return AGENT_FAMILIES[key]
-    # codex1_1 / codex2_3 style lane aliases belong to the codex family.
-    if key.startswith("codex"):
-        return "codex"
-    return None
-
-
-def build_review_independence_exception(
-    *,
-    owner: object,
-    reviewer: object,
-    capacity_evidence: Mapping[str, Any] | None = None,
-) -> dict[str, object] | None:
-    """Record why a same-family reviewer was used, or None when independent.
-
-    Bounded: at most one entry per other family (four), each reason capped, so
-    the record adds well under 1 KiB to one activity event per reassignment.
-    """
-
+def _coordinator_review_independence_exception(
+    owner: str, reviewer: str, task: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Use supervisor diagnostics without taking runtime_admission under task_state."""
     owner_family = agent_family(owner)
-    reviewer_family = agent_family(reviewer)
-    if owner_family is None or reviewer_family is None:
+    if owner_family is None or owner_family != agent_family(reviewer):
         return None
-    if owner_family != reviewer_family:
-        return None
-    evidence = {
-        str(key).strip().casefold(): str(value or "").strip()
-        for key, value in (capacity_evidence or {}).items()
-    }
-    considered = []
-    for family in sorted(set(AGENT_FAMILIES.values()) - {owner_family}):
-        reason = evidence.get(family) or "no capacity evidence supplied"
-        considered.append(
-            {"family": family, "reason": reason[:_REVIEW_EXCEPTION_REASON_LIMIT]}
-        )
-    return {
-        "owner_family": owner_family,
-        "reviewer_family": reviewer_family,
-        "considered": considered,
-    }
-
-
-def attach_review_independence_exception(
-    event: dict[str, Any],
-    capacity_evidence: Mapping[str, object] | None = None,
-) -> dict[str, Any]:
-    """Add the exception record to a canonical reassignment event, if due."""
-
-    exception = build_review_independence_exception(
-        owner=event.get("new_owner"),
-        reviewer=event.get("new_reviewer"),
-        capacity_evidence=capacity_evidence,
-    )
-    if exception is not None:
-        event["review_independence_exception"] = exception
-    return event
-
-
-def _review_exception_capacity_evidence() -> dict[str, str]:
-    """Parse TASK_REVIEW_EXCEPTION_EVIDENCE ("family=reason;family=reason")."""
-
-    evidence: dict[str, str] = {}
-    for part in os.environ.get("TASK_REVIEW_EXCEPTION_EVIDENCE", "").split(";"):
+    raw = os.environ.get("TASK_REVIEW_EXCEPTION_EVIDENCE", "")
+    stated: dict[str, str] = {}
+    for part in raw.split(";"):
         family, sep, reason = part.partition("=")
         if sep and family.strip() and reason.strip():
-            evidence[family.strip().casefold()] = reason.strip()
-    return evidence
+            stated[family.strip().casefold()] = reason.strip()
+    if raw.strip() and not stated:
+        raise SystemExit(
+            "TASK_REVIEW_EXCEPTION_EVIDENCE must use family=reason;family=reason"
+        )
+    try:
+        # Lazy policy backend: retain exactly the supervisor's health/eligibility
+        # rules. Its evidence wrapper delegates to review_independence and reads
+        # the atomic snapshot once, never the runtime admission lock.
+        import supervisor
+
+        evidence = supervisor._review_exception_capacity_evidence(
+            load_config(), owner, reviewer, task
+        )
+    except Exception as exc:  # noqa: BLE001 - retain an auditable read failure
+        evidence = {
+            family: f"evidence_unavailable:{type(exc).__name__}"
+            for family in set(AGENT_FAMILIES.values()) - {owner_family}
+        }
+    available = [reason.removeprefix("available:") for reason in evidence.values()
+                 if reason.startswith("available:")]
+    if available and not stated:
+        raise SystemExit(
+            f"Cannot assign task {task['id']}: same-family review has available "
+            f"other-family agent(s): {', '.join(sorted(available))}. "
+            "Choose a cross-family reviewer or state the exception with "
+            'TASK_REVIEW_EXCEPTION_EVIDENCE="family=reason;family=reason".'
+        )
+    exception = build_review_independence_exception(
+        owner=owner, reviewer=reviewer, capacity_evidence={**evidence, **stated}
+    )
+    exception["source"] = "caller" if stated else "runtime_snapshot"
+    if stated:
+        # Preserve the supplied evidence verbatim, including reasons longer than
+        # the bounded per-family diagnostic excerpts.
+        exception["stated_evidence"] = raw
+    return exception
 
 
 def _verified_reviewer_reassignment(
