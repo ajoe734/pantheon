@@ -208,6 +208,7 @@ def build_ooda_prompt(persona: Mapping[str, Any], context_bundle: Mapping[str, A
 PACKET_LIST_BOUND = 64
 VALUED_POINTS_KEPT = 5
 DAILY_SERIES_KEPT = 1
+DAILY_SERIES_KEYS = frozenset({"pool_risk_snapshots", "pool_observations", "instrument_counterfactuals"})
 TURN_INPUT_BYTES_BUDGET = 65536
 TURN_INPUT_BUDGET_EXCEEDED = "turn_input_budget_exceeded"
 AGENT_TURN_TIMEOUT = "agent_turn_timeout"
@@ -252,7 +253,7 @@ def _reference(value: Any, source_ref: Optional[str]) -> Dict[str, Any]:
 
 
 def _bound_value(value: Any, source_ref: Optional[str], *, runtime: bool = False,
-                 parent_key: str = "") -> Any:
+                 runtime_summary: bool = False, parent_key: str = "") -> Any:
     if isinstance(value, dict):
         runtime_id = value.get("runtime_id")
         ref = f"telemetry://runtime-summaries/{runtime_id}" if isinstance(runtime_id, str) and runtime_id else source_ref
@@ -263,26 +264,34 @@ def _bound_value(value: Any, source_ref: Optional[str], *, runtime: bool = False
             if runtime and (key in {"lineage", "mark_refs"} or key.endswith("_lineage")
                             or (parent_key == "last_lifecycle_identity" and key == "metadata")):
                 out[key] = _reference(item, ref)
-            elif isinstance(item, list) and (key in ALWAYS_ELIDED_KEYS
-                                            or (not runtime and len(item) > PACKET_LIST_BOUND)):
+            elif isinstance(item, list) and key in ALWAYS_ELIDED_KEYS:
                 out[f"{key}_elided"] = _bound_value(_elided(item, ref), ref, runtime=runtime,
                                                      parent_key=f"{key}_elided")
-            elif (runtime and isinstance(item, list) and len(item) > DAILY_SERIES_KEPT
-                  and not (parent_key == "quarter_equity_observations_elided" and key == "last_valued")):
+            elif (runtime_summary and key != "positions" and isinstance(item, list)
+                  and len(item) > DAILY_SERIES_KEPT
+                  and (key in DAILY_SERIES_KEYS or all(
+                      isinstance(row, Mapping) and isinstance(row.get("as_of"), str) and row["as_of"]
+                      for row in item))):
+                # Only a runtime summary's top-level daily series gets a tail cut.
+                # Positions and arrays inside retained rows remain decision facts.
                 summary = {"elided": True, "length": len(item), "sha256": _digest(item), "source_ref": ref}
                 stamps = [r["as_of"] for r in item if isinstance(r, Mapping) and r.get("as_of") is not None]
                 if stamps:
                     summary.update(first_as_of=stamps[0], last_as_of=stamps[-1])
                 out[f"{key}_elided"] = summary
                 out[key] = _bound_value(item[-DAILY_SERIES_KEPT:], ref, runtime=True, parent_key=key)
+            elif isinstance(item, list) and len(item) > PACKET_LIST_BOUND:
+                out[f"{key}_elided"] = _bound_value(_elided(item, ref), ref, runtime=runtime,
+                                                     parent_key=f"{key}_elided")
             else:
-                out[key] = _bound_value(item, ref, runtime=runtime or key == "telemetry", parent_key=key)
+                out[key] = _bound_value(item, ref, runtime=runtime or key == "telemetry",
+                                        runtime_summary=not runtime and key == "telemetry", parent_key=key)
         return out
     if isinstance(value, list):
         return [
-            _bound_value({"items": item}, source_ref, runtime=True) if runtime and isinstance(item, list)
-            else _elided(item, source_ref) if isinstance(item, list) and len(item) > PACKET_LIST_BOUND
-            else _bound_value(item, source_ref, runtime=runtime, parent_key=parent_key)
+            _elided(item, source_ref) if isinstance(item, list) and len(item) > PACKET_LIST_BOUND
+            else _bound_value(item, source_ref, runtime=runtime,
+                              runtime_summary=runtime_summary, parent_key=parent_key)
             for item in value
         ]
     return value

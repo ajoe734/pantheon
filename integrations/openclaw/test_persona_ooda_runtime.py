@@ -194,14 +194,16 @@ def _daily_runtime(days):
     for i in range(days):
         stamp = (date(2026, 1, 1) + timedelta(days=i)).isoformat() + "T10:00:00Z"
         rows.append({"as_of": stamp, "equity": 1_000_000, "drawdown": -0.01,
-                     "limits": {"gross": 2, "net": 1}, "breaches": [],
+                     "limits": {"gross": 2, "net": 1, "breaches": ["gross", "net"]},
+                     "breaches": ["gross", "net"],
                      "evidence": "r" * 1710})
     assert 1800 < len(json.dumps(rows[0])) < 2000
     return {"runtime_id": "runtime-hosted-shape", "_marks_by_symbol": {"2330": "i" * 10212},
-            "positions": [{"instrument_id": "2330.TW", "quantity": 100, "average_price": 900,
+            "positions": [{"instrument_id": instrument, "quantity": 100, "average_price": 900,
                            "last_known_mark_price": 920, "last_known_mark_as_of": "2026-12-01T07:00:00Z",
                            "realized_pnl": 100, "unrealized_pnl": 2000,
-                           "last_known_mark_lineage": {"source_ref": "marks://2330/2026-12-01", "data": "m" * 8578}}],
+                           "last_known_mark_lineage": {"source_ref": f"marks://{instrument}/2026-12-01", "data": "m" * 8578}}
+                          for instrument in ("2330.TW", "2317.TW", "2454.TW")],
             "last_lifecycle_identity": {"event_id": "e", "metadata": {"data": "x" * 8428}},
             "pool_risk_snapshots": rows,
             "pool_observations": [{"as_of": r["as_of"], "equity": r["equity"]} for r in rows],
@@ -216,11 +218,14 @@ def test_ninety_day_prompt_plateaus_and_retains_decision_values():
     projected = rt.bound_observe({"telemetry": [runtime]})
     summary = projected["telemetry"][0]
     assert not any(k.startswith("_") for k in summary)
-    position = summary["positions"][0]
-    assert {k: v for k, v in position.items() if k != "last_known_mark_lineage"} == {
-        k: v for k, v in runtime["positions"][0].items() if k != "last_known_mark_lineage"}
-    assert position["last_known_mark_lineage"] == {
-        "source_ref": "marks://2330/2026-12-01", "sha256": rt._digest(runtime["positions"][0]["last_known_mark_lineage"])}
+    assert len(summary["positions"]) == len(runtime["positions"]) == 3
+    assert "positions_elided" not in summary
+    for position, original_position in zip(summary["positions"], runtime["positions"]):
+        assert {k: v for k, v in position.items() if k != "last_known_mark_lineage"} == {
+            k: v for k, v in original_position.items() if k != "last_known_mark_lineage"}
+        assert position["last_known_mark_lineage"] == {
+            "source_ref": original_position["last_known_mark_lineage"]["source_ref"],
+            "sha256": rt._digest(original_position["last_known_mark_lineage"])}
     assert summary["pool_risk_snapshots"][-1] == runtime["pool_risk_snapshots"][-1]
     for key in ("pool_risk_snapshots", "pool_observations", "instrument_counterfactuals", "future_daily_series"):
         assert len(summary[key]) == rt.DAILY_SERIES_KEPT <= 5
@@ -237,6 +242,31 @@ def test_ninety_day_prompt_plateaus_and_retains_decision_values():
     assert max(sizes) < rt.TURN_INPUT_BYTES_BUDGET == 65536
     # Counts gain at most one digit; no daily payload accumulates after the kept window.
     assert max(sizes) - min(sizes) <= 4
+
+
+def test_daily_tail_cut_is_only_for_top_level_series_and_never_positions():
+    runtime = _daily_runtime(10)
+    # Even dated positions are current holdings, not daily history.
+    for position in runtime["positions"]:
+        position["as_of"] = "2026-12-01T10:00:00Z"
+    dated_rows = [{"as_of": f"2026-11-{day:02d}", "value": day} for day in (1, 2, 3)]
+    runtime["pool_risk_snapshots"][-1]["evidence_rows"] = dated_rows
+    runtime["limits"] = {"breaches": ["gross", "net"], "observations": dated_rows}
+    runtime["labels"] = ["first", "second", "third"]
+    runtime["large_list"] = list(range(rt.PACKET_LIST_BOUND + 1))
+    runtime["limits"]["large_list"] = runtime["large_list"]
+    summary = rt.bound_observe({"telemetry": [runtime]})["telemetry"][0]
+    assert [p["instrument_id"] for p in summary["positions"]] == ["2330.TW", "2317.TW", "2454.TW"]
+    assert all(p["as_of"] == "2026-12-01T10:00:00Z" for p in summary["positions"])
+    assert "positions_elided" not in summary
+    assert summary["pool_risk_snapshots"][-1] == runtime["pool_risk_snapshots"][-1]
+    assert summary["limits"]["breaches"] == ["gross", "net"]
+    assert summary["limits"]["observations"] == dated_rows
+    assert summary["labels"] == runtime["labels"]
+    for container in (summary, summary["limits"]):
+        assert "large_list" not in container
+        assert container["large_list_elided"]["length"] == rt.PACKET_LIST_BOUND + 1
+    assert rt.bound_observe({"telemetry": [summary]})["telemetry"][0] == summary
 
 
 def test_december_first_hosted_shape_projects_below_twenty_thousand_bytes():
