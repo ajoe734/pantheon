@@ -8,6 +8,7 @@
   "scope": [
     "scripts/ai_status.py",
     "scripts/test_ai_status.py",
+    "scripts/test_status_command_runtime_pin.py",
     ".orchestrator/supervisor.py",
     ".orchestrator/test_supervisor.py",
     ".orchestrator/review_independence.py",
@@ -17,6 +18,18 @@
   "delivery": {
     "state": "pending independent review; not merged, deployed or accepted",
     "runtime_promoted": false
+  },
+  "ci_repair": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8157",
+    "failed_head": "953b282fb810f67459682c20cac08e4d04932a1b",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46591194132/job/142455506156",
+    "diagnosis": "The tooling smoke unittest batch ran 1188 tests and failed 12 assertions/subtests because the isolated runtime fixture omitted the newly imported review_independence module. Status commands failed at import before reaching runtime identity and lease assertions.",
+    "change": "Add .orchestrator/review_independence.py to StatusCommandRuntimePinTests._copy_full_status_tooling. Keep every runtime pin, lease, concurrency and no-write assertion unchanged; no live runtime promotion.",
+    "fixture_anchor": "a5bffc2f2",
+    "integration_base": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+    "base_refresh": "Merged current origin/dev, preserving the published task head and allowing a normal non-force push. Prior approval does not apply to the new head.",
+    "failed_job_local_log": "/tmp/sup-8157-smoke-failed.log",
+    "failed_job_log_sha256": "65ae075a0aeb0a458fe2e90fcb944c006362eea900b691ede7a7041ad8f593bf"
   },
   "implementation": {
     "single_definition": "review_independence.py owns AGENT_FAMILIES, family mapping, exception record and per-family evidence computation. Supervisor retains a thin callback wrapper; coordinator lazily uses that same wrapper and existing supervisor health/task eligibility policy.",
@@ -33,6 +46,27 @@
     "result": "Refused with available codex/antigravity and evidence instructions; canonical task object and audit remain unchanged."
   },
   "verification": [
+    {
+      "name": "CI repair full tooling smoke unittest batch",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m unittest test_pi_worker test_adapter_delivery_policy test_supervisor test_runtime_state test_approval_queue rewrite.test_task_contract test_supervisor_recovery_process_e2e test_supervisor_watchdog scripts.test_ai_status scripts.test_status_command_runtime_pin scripts.test_check_config_drift scripts.test_component_boundary",
+      "interpreter": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3",
+      "exit_code": 0,
+      "tests_passed": 1188,
+      "duration_seconds": 130.614,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-8157-tooling-smoke-dependency-python.log",
+      "log_sha256": "03f33a895fe2982b3a17c172ea8e0e4e481bc6cc05a7202796df0416f2a5d58e"
+    },
+    {
+      "name": "CI repair runtime-pin regressions",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout 90 python3 -m unittest scripts.test_status_command_runtime_pin -v",
+      "exit_code": 0,
+      "tests_passed": 9,
+      "duration_seconds": 7.982,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-8157-runtime-pin-fixed.log",
+      "log_sha256": "6f2130d1146db224da232d821c878801d2ca44fc33db3ad713007144a290bf04"
+    },
     {
       "name": "coordinator regressions",
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout 90 python3 -m unittest discover -s scripts -p test_ai_status.py -k CoordinatorReviewExceptionTests -v",
@@ -75,6 +109,12 @@
     }
   ],
   "verification_iterations": [
+    {
+      "result": "CI repair full tooling unittest batch under /usr/bin/python3 ran 1189 tests in 172.878 seconds and exited 1: the only error was importing test_check_config_drift because system Python lacks pytest. No runtime-pin assertion failed. This run is not counted as passed; rerun uses the supervisor-provided PANTHEON_DEPENDENCY_PYTHON, where pytest 9.2.0 is installed.",
+      "exit_code": 1,
+      "local_log": "/tmp/sup-8157-tooling-smoke.log",
+      "log_sha256": "8264ec512839ab6d14e6f7657c9c3bbbecf745ead3cb5a69bac8722b8a519a19"
+    },
     {
       "result": "Initial new-test run failed because the fixture runtime parent directory was missing; fixture now creates it. Final focused 11/11 passed."
     },
