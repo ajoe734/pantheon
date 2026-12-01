@@ -1116,21 +1116,26 @@ def read_source_records_for_tenant(
         after = -1
         projection_page_size = 10_000
         while True:
-            # Materialize the bounded append-order page before hashing JSON.
-            # Every statement releases its snapshot, including at 10x history.
+            # Page physical append ids before filtering eligibility. Putting
+            # JSON predicates in WHERE makes Postgres underestimate the page
+            # and repeatedly sort/scan history. Here the primary key supplies
+            # the page; only compact ids/fingerprints are materialized, and
+            # noneligible rows advance the cursor without hashing their JSON.
             projection = read_rows(
-                f"WITH batch AS MATERIALIZED (SELECT append_id, payload FROM {table} "
-                f"WHERE {where} AND append_id > %s ORDER BY append_id ASC LIMIT %s) "
-                "SELECT append_id, md5(payload::text) AS payload_fingerprint FROM batch ORDER BY append_id ASC",
+                f"WITH batch AS MATERIALIZED (SELECT append_id, CASE WHEN {where} "
+                f"THEN md5(payload::text) END AS payload_fingerprint FROM {table} "
+                "WHERE append_id > %s ORDER BY append_id ASC LIMIT %s) "
+                "SELECT append_id, payload_fingerprint FROM batch ORDER BY append_id ASC",
                 (*params, after, projection_page_size),
             )
             for row in projection:
                 append_id, fingerprint = ((row[0], row[1]) if isinstance(row, tuple)
                                           else (row["append_id"], row["payload_fingerprint"]))
-                live_ids.add(append_id)
-                if cache.checked.get(append_id) != fingerprint:
-                    changed.append(append_id)
                 after = append_id
+                if fingerprint is not None:
+                    live_ids.add(append_id)
+                    if cache.checked.get(append_id) != fingerprint:
+                        changed.append(append_id)
             if len(projection) < projection_page_size:
                 break
         # Prune deleted/ineligible rows so the memo cannot retain old history.

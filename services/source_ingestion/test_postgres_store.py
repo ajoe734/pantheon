@@ -643,8 +643,9 @@ def admission_pg_fake(monkeypatch):
                 assert "WITH batch AS MATERIALIZED" in sql
                 after, page_size = params[-2:]
                 assert page_size == 10_000
-                rows = [(i, fingerprint(payload)) for i, payload in sorted(state.rows.items())
-                        if i > after][:page_size]
+                assert "WHERE append_id > %s ORDER BY append_id ASC LIMIT %s" in sql
+                rows = [(i, None if payload.get("status") == "rejected" else fingerprint(payload))
+                        for i, payload in sorted(state.rows.items()) if i > after][:page_size]
                 names = ("append_id", "payload_fingerprint")
             return _FakeCursor([dict(zip(names, row)) for row in rows] if state.dict_rows else rows)
 
@@ -911,6 +912,7 @@ def test_admission_hosted_shape_matches_legacy(bounded_distillation_pg, tmp_path
                 longest_transaction_upper_seconds=(max(new_transactions, default=0)
                                                    if name == "projection" else legacy_transaction_seconds),
             ))
+            print("ADMISSION_TICK=" + json.dumps(measurements[-1], sort_keys=True), flush=True)
             results.append([s.to_dict() for s in batch])
         assert results[0] == results[1]
         assert len(batch) == [100, 100, 5, 0, 2, 0][tick]
@@ -979,3 +981,21 @@ def test_admission_projection_scaling_budget(bounded_distillation_pg, tmp_path):
                                  outcome="failed" if failure else "success", failure=failure,
                                  summary=summary))
     print("ADMISSION_SCALING=" + json.dumps(measurements, sort_keys=True))
+
+
+def test_admission_projection_advances_past_ineligible_page(admission_pg_fake, tmp_path):
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+
+    pg = admission_pg_fake
+    payload = pg.rows[1]
+    pg.rows = {i: {**payload, "status": "rejected"} for i in range(1, 10001)}
+    pg.rows[10001] = {**payload, "source_id": "after-ineligible-page"}
+    summary = {}
+    cache = SourceAdmissionCache()
+    batch = read_source_records_for_tenant(
+        jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100, summary=summary,
+        admission_cache=cache, already_admitted=lambda _: False,
+    )
+    assert [s.source_id for s in batch] == ["after-ineligible-page"]
+    assert summary["eligible_source_count"] == summary["source_payloads_decoded"] == 1
+    assert list(cache.pending) == [10001]
