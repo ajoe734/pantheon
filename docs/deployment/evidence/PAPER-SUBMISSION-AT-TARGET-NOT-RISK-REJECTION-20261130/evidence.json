@@ -172,6 +172,32 @@
     },
     "diff_check": {"command": "git diff --check", "exit_code": 0}
   },
+  "dependency_refresh_20261201": {
+    "prior_head": "94749d40271b215756f9c47b5997b73c8ba1c466",
+    "dev_base": "380f04dd840a842af3564854180f937e02a57009",
+    "dependency": "CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201",
+    "dependency_pr": "https://github.com/ajoe734/pantheon/pull/8146",
+    "dependency_head": "7946253c86541a42eca22a70ba1e90a0703dad89",
+    "refresh_commit": "a643aa66ad0d6ab4df96f1bca7691f30a1a98672",
+    "scope": "Merged the satisfied dependency from dev without conflicts. The recovery fixture clock repair comes exclusively from #8146. This resumption adds task validation evidence only; submission runtime code and task regression tests are unchanged from 94749d4027.",
+    "python_provision": "python3 scripts/dev/provision_python_distribution.py exited 0; checkout-scoped .venv-pantheon uses supervisor PANTHEON_DEPENDENCY_PYTHON without changing shared packages.",
+    "paper_suites": {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_daily_settlement_integration.py",
+      "exit_code": 0,
+      "result": "162 passed, 45 warnings, 50 subtests passed in 33.38s",
+      "clock": "Normal process wall clock. The recovered lifecycle class uses only the task-owned fixture clock merged from #8146; no diagnostic runtime substitution or process-wide clock injection was used."
+    },
+    "original_required_fixtures": {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q acceptance/test_paper_risk_journey_day.py services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status",
+      "exit_code": 0,
+      "result": "16 passed, 13 warnings in 6.63s"
+    },
+    "artifact_checks": [
+      {"command": "git diff --check", "exit_code": 0},
+      {"command": ".venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/PAPER-SUBMISSION-AT-TARGET-NOT-RISK-REJECTION-20261130/evidence.json > /dev/null", "exit_code": 0}
+    ],
+    "disposition": "Both historical fixture holds are resolved locally after their owning repairs merged. Prior failing CI and prior approvals belong to older heads and do not validate this refreshed delivery. Publish the updated #8138 head, obtain fresh required CI and independent Claude2 exact-head review through governed handoff. Hosted acceptance criterion 6 remains pending deployment and the first natural reached-target journey; no source check satisfies that criterion."
+  },
   "runtime_budget": {
     "new_recurring_jobs": 0,
     "new_emitters": 0,
@@ -203,7 +229,7 @@
     },
     {
       "finding": "Four unchanged TestCommittedCloseLifecycleRecovery tests fail after 2026-12-01T01:00:05Z because their fixed 2026-10-27 follow-up events age past the existing 35-day chain retention. The exact dev runtime reproduces all four failures; a clock-only control passes all seven class tests.",
-      "disposition": "External base-fixture hold attached by this handoff to the existing RC1 wall-clock fixture class / CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201 owner Claude, reviewer Codex2. The coordinator must reconcile that archived class task's surviving obligation; no one-off symptom fix or production retention change is made here. Exact-head Claude2 review and required CI resume after the class repair lands."
+      "disposition": "Resolved by the declared sibling dependency CI-PAPER-RUNTIME-LIFECYCLE-FIXTURE-CLOCK-20261201 (#8146, 7946253c86541a42eca22a70ba1e90a0703dad89; dev merge 380f04dd840a842af3564854180f937e02a57009). Its test-only repair is now merged into this branch. The complete original Paper suites pass: 162 tests and 50 subtests, exit 0. Historical reproduction remains in base_refresh_20261201; fresh required CI and Claude2 exact-head review remain necessary."
     },
     {
       "finding": "The original decision repeated BUY because book_before did not contain the earlier 11/26 fill.",
