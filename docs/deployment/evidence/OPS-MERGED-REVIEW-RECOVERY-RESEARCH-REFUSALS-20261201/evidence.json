@@ -1,0 +1,36 @@
+{
+  "task_id": "OPS-MERGED-REVIEW-RECOVERY-RESEARCH-REFUSALS-20261201",
+  "source_task_id": "FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130",
+  "record": ".orchestrator/review-evidence/fe_research_reason_search_refusals_merged_recovery_20261201.md",
+  "read_only_sources": [
+    {
+      "command": "gh pr view 1144 -R ajoe734/execute-plans --json state,headRefOid,mergeCommit,mergedAt; gh api repos/ajoe734/execute-plans/pulls/1144/reviews",
+      "output": "MERGED 2026-11-30T15:55:15Z, head dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3, merge dc895af410b1012ab25be65adae9e52cab547fa3; single review 6114943422 on commit dcc5539e54c7 submitted 2026-11-30T15:23:40Z, bridge marker actor=Claude2 decision=approve"
+    },
+    {
+      "command": "gh api repos/ajoe734/execute-plans/git/tags/15aaa219562525df0c763a90892195d5ea39ed0d; gh api repos/ajoe734/execute-plans/git/matching-refs/tags/pantheon-review",
+      "output": "annotated tag pantheon-review/approve/dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3 -> commit dcc5539e54c7, tagger Pantheon Review Bridge 2026-11-30T15:23:43Z, payload actor Claude2 decision approve pr 1144; ref live; no revoke tag for this head"
+    },
+    {
+      "command": "gh api 'repos/ajoe734/execute-plans/contents/docs/deployment/evidence/FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130/evidence.json?ref=dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3' | base64 -d | git hash-object --stdin",
+      "output": "78b2030c4b887e7dba2843d898c5e459a9f3697d"
+    },
+    {
+      "command": "gh api repos/ajoe734/execute-plans/commits/dc895af410b1012ab25be65adae9e52cab547fa3; gh api repos/ajoe734/execute-plans/compare/<sha>...dev for merge and head; head commit message",
+      "output": "parents 36e13adc2e7454017b07eb9b856c9a62d7d3a86e dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3, 2026-11-30T15:55:15Z; both ancestors of dev 84ab1549435b (behind_by 0); head trailers LLM-Agent: Codex, Reviewer: Claude2"
+    },
+    {
+      "command": "python3 -I scan of ~/pantheon-ci-deploy/runtime/task-state/task-state-events-v2.jsonl activity events for the source id",
+      "output": "89889 15:10:26Z assign Codex/Claude2; 89946 15:23:47Z review_approved Claude2 (github_review_id 6114943422, head dcc5539e54c7); 89990 note; 90029 hosted external_wait; 90045 15:57:02Z functional done (merge dc895af41); 90047 15:57:42Z Codex blocker (hosted gate, 'No source/review changes required'); 90153 16:43:23Z Human/Ops note eb509e00 quoting that blocker; 91224 2026-12-01T05:02:55Z hosted done f762bdf0; 91251 recovery assignment note. No later assign, no reopen, no reviewer rejection"
+    },
+    {
+      "command": "python3 load_approval_record('FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130', status_root=coordination-root) from command runtime 0dd79e6417e9 scripts/git/task_review_merge_gate.py",
+      "output": "reviewer Claude2, approved_at 2026-11-30T15:23:47Z, pr 1144, head dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3, binding_error '', scan_error '', revoked_by Human/Ops, revoked_at 2026-11-30T16:43:23Z, revocation_type note:do_not_merge, non_resumable_revocation true (marker 'changes required' in REVOCATION_NOTE_MARKERS)"
+    },
+    {
+      "command": "gh run view 46559577049 -R ajoe734/pantheon; gh api repos/ajoe734/execute-plans/compare/dc895af410b1...84ab1549435b",
+      "output": "Dev release d1a21275ae3a + 84ab1549435b, workflow_dispatch, conclusion success 2026-12-01T05:02:17Z; 84ab15494 is 21 ahead 0 behind the merge; report sha256 318c680426ad058eab3ec8a7689c6a76f9d1187222e9663beb9b6494016d45e6 as recorded in event f762bdf0 (held by the coordinator, not re-run)"
+    }
+  ],
+  "scope": "record, problem-register RC4 WP4.3 row and this manifest only; no product code, no source task row, no new approval or proof tag, reconcile_merged_done not run"
+}

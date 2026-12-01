@@ -3154,5 +3154,1880 @@
         }
       }
     ]
+  },
+  "post_8106_provenance": {
+    "source_file": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/l2-compile-residuals-20261201/compile_answers.jsonl",
+    "sha256": "d58d388e8d9e68cf878a7d18c80f7ff0a4e19281eb7075e50543d676abdf9180",
+    "capture": "2026-12-01 gateway answers correlated to ledger events within 2 seconds; ledger cards read-only at 2026-12-01T05:18:10.111599+00:00"
+  },
+  "post_8106_answers": [
+    {
+      "gateway_log_ts": "2026-12-01T03:58:31.735+00:00",
+      "sid": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+      "model": "anthropic/claude-opus-4-8",
+      "model_basis": "gateway model-fetch provider=anthropic model=claude-opus-4-8 preceding answer",
+      "ledger_event_ts": "2026-12-01T03:58:31.889261+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:factor expression node must have keys {'op', 'args'}, {'ref'}, or {'co; dataset=tw_margin_transactions; reason=",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": null,
+        "dataset": "tw_margin_transactions",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "margin_balance",
+              "dataset": "tw_margin_transactions",
+              "field": "margin_balance",
+              "availability_lag_days": 1
+            },
+            {
+              "name": "margin_change",
+              "dataset": "tw_margin_transactions",
+              "field": "margin_change",
+              "availability_lag_days": 1
+            },
+            {
+              "name": "close",
+              "dataset": "tw_price_daily",
+              "field": "close",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "op": "mul",
+            "args": [
+              {
+                "const_param": "neg_one"
+              },
+              {
+                "op": "pct_change",
+                "args": [
+                  {
+                    "ref": "close"
+                  },
+                  {
+                    "const_param": "drawdown_window"
+                  }
+                ]
+              }
+            ]
+          },
+          "entry": {
+            "long_when": {
+              "op": "gt",
+              "args": [
+                {
+                  "ref": "signal"
+                },
+                {
+                  "const_param": "entry_threshold"
+                }
+              ],
+              "ref": "",
+              "const_param": ""
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold_bars",
+              "ref": "",
+              "op": "",
+              "args": []
+            },
+            "flat_when": null
+          },
+          "strength": {
+            "op": "clip01",
+            "args": [
+              {
+                "ref": "signal"
+              }
+            ]
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "margin_balance"
+                    },
+                    {
+                      "const_param": "min_margin_balance"
+                    }
+                  ]
+                },
+                "refresh": "daily"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "ref": "margin_balance"
+                },
+                "refresh": "daily",
+                "side": "top",
+                "count": {
+                  "const_param": "top_margin_count"
+                }
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "const_param": "neg_one"
+                    },
+                    {
+                      "op": "pct_change",
+                      "args": [
+                        {
+                          "ref": "close"
+                        },
+                        {
+                          "const_param": "drawdown_window"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                "refresh": "daily",
+                "side": "top",
+                "count": {
+                  "const_param": "final_count"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "neg_one": -1,
+          "drawdown_window": 5,
+          "entry_threshold": 0.1,
+          "hold_bars": 10,
+          "min_size": 5,
+          "min_history_bars": 60,
+          "liquidity_window": 20,
+          "min_median_traded_value": 10000000,
+          "min_margin_balance": 0,
+          "top_margin_count": 50,
+          "final_count": 20
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "drawdown_window",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 3,
+                "max": 10
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "entry_threshold",
+              "value_type": "number",
+              "current_value": 0.1,
+              "allowed_range": {
+                "min": 0.05,
+                "max": 0.25
+              },
+              "step": 0.01
+            },
+            {
+              "parameter_key": "hold_bars",
+              "value_type": "integer",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 1,
+                "max": 10
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_size",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 1,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_history_bars",
+              "value_type": "integer",
+              "current_value": 60,
+              "allowed_range": {
+                "min": 20,
+                "max": 120
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "liquidity_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 10,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_median_traded_value",
+              "value_type": "number",
+              "current_value": 10000000,
+              "allowed_range": {
+                "min": 1000000,
+                "max": 100000000
+              },
+              "step": 1000000
+            },
+            {
+              "parameter_key": "min_margin_balance",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 100000000
+              },
+              "step": 1000000
+            },
+            {
+              "parameter_key": "top_margin_count",
+              "value_type": "integer",
+              "current_value": 50,
+              "allowed_range": {
+                "min": 20,
+                "max": 200
+              },
+              "step": 10
+            },
+            {
+              "parameter_key": "final_count",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 50
+              },
+              "step": 5
+            }
+          ],
+          "immutable_parameters": [
+            "neg_one"
+          ]
+        }
+      }
+    },
+    {
+      "gateway_log_ts": "2026-12-01T03:59:24.843+00:00",
+      "sid": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+      "model": "anthropic/claude-opus-4-8",
+      "model_basis": "gateway model-fetch provider=anthropic model=claude-opus-4-8 preceding answer",
+      "ledger_event_ts": "2026-12-01T03:59:24.919549+00:00",
+      "baseline_status": "proposer_failed",
+      "baseline_reason": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'parameters' expected type 'object'\"}",
+      "proposal": {
+        "outcome": "not_expressible",
+        "reason": "The card has no entry_idea and no screen_idea; only a narrative rule_sketch tied to specific named event dates (Dec 1/Dec 3 congressional hearings) and an untradeable qualitative basket of 'Taiwan AI supply-chain names'. The catalogue provides no event-calendar/hearing-date input and no field identifying AI supply-chain membership, so the triggering mechanism cannot be encoded as a factor_rule_v1 signal/entry/exit over the available datasets, fields, and operators. No concrete, parameterizable factor logic can be compiled from the available idea slots without inventing the missing entry/screen ideas.",
+        "dataset": null,
+        "strategy_logic": null,
+        "parameters": null,
+        "mutation_surface": null
+      }
+    },
+    {
+      "gateway_log_ts": "2026-12-01T04:10:34.537+00:00",
+      "sid": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+      "model": "anthropic/claude-opus-4-8",
+      "model_basis": "gateway model-fetch provider=anthropic model=claude-opus-4-8 preceding answer",
+      "ledger_event_ts": "2026-12-01T04:10:34.673017+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:factor expression node must have keys {'op', 'args'}, {'ref'}, or {'co; dataset=tw_price_daily; reason=Entry idea: go long at the Taiwan session open after a night-session futures surge following an AI/SOX catalyst, conditioned on cleaner positioning (lower margin balance). Signal proxied by prior-day index change_points; screen selects a semiconductor-heavy universe via industry grouping and ranks b",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Entry idea: go long at the Taiwan session open after a night-session futures surge following an AI/SOX catalyst, conditioned on cleaner positioning (lower margin balance). Signal proxied by prior-day index change_points; screen selects a semiconductor-heavy universe via industry grouping and ranks by recent price strength. All numeric constants declared as const_param.",
+        "dataset": "tw_price_daily",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "index_change_points",
+              "dataset": "tw_index_daily",
+              "field": "change_points",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "stock_open",
+              "dataset": "tw_price_daily",
+              "field": "open",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "stock_close",
+              "dataset": "tw_price_daily",
+              "field": "close",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "margin_balance",
+              "dataset": "tw_margin_transactions",
+              "field": "margin_balance",
+              "availability_lag_days": 1
+            },
+            {
+              "name": "industry_code",
+              "dataset": "tw_industry_classification",
+              "field": "industry_code",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "op": "lag",
+            "args": [
+              {
+                "ref": "index_change_points"
+              },
+              {
+                "const_param": "signal_lag"
+              }
+            ]
+          },
+          "entry": {
+            "long_when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "signal"
+                    },
+                    {
+                      "const_param": "index_up_threshold"
+                    }
+                  ],
+                  "ref": ""
+                },
+                {
+                  "op": "lt",
+                  "args": [
+                    {
+                      "op": "pct_change",
+                      "args": [
+                        {
+                          "ref": "margin_balance"
+                        },
+                        {
+                          "const_param": "margin_lookback"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "margin_decline_threshold"
+                    }
+                  ]
+                }
+              ]
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold_bars"
+            },
+            "flat_when": null
+          },
+          "strength": {
+            "op": "clip01",
+            "args": [
+              {
+                "op": "abs",
+                "args": [
+                  {
+                    "ref": "signal"
+                  }
+                ]
+              }
+            ]
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "rank",
+                "expression": {
+                  "op": "ts_mean",
+                  "args": [
+                    {
+                      "op": "pct_change",
+                      "args": [
+                        {
+                          "ref": "stock_close"
+                        },
+                        {
+                          "const_param": "momentum_lag"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "momentum_window"
+                    }
+                  ]
+                },
+                "refresh": "daily",
+                "side": "top",
+                "count": {
+                  "const_param": "top_count"
+                },
+                "group_by": {
+                  "industry_input": "industry_code"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "signal_lag": 1,
+          "index_up_threshold": 0,
+          "margin_lookback": 20,
+          "margin_decline_threshold": 0,
+          "hold_bars": 1,
+          "min_size": 5,
+          "min_history_bars": 60,
+          "liquidity_window": 20,
+          "min_median_traded_value": 10000000,
+          "momentum_lag": 1,
+          "momentum_window": 5,
+          "top_count": 10
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "signal_lag",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 5
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "index_up_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 3000
+              },
+              "step": 100
+            },
+            {
+              "parameter_key": "margin_lookback",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "margin_decline_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": -0.3,
+                "max": 0
+              },
+              "step": 0.01
+            },
+            {
+              "parameter_key": "hold_bars",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 5
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "momentum_lag",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 10
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "momentum_window",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 2,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "top_count",
+              "value_type": "integer",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 3,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_size",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 5,
+                "max": 5
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_history_bars",
+              "value_type": "integer",
+              "current_value": 60,
+              "allowed_range": {
+                "min": 60,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "liquidity_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 20,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_median_traded_value",
+              "value_type": "number",
+              "current_value": 10000000,
+              "allowed_range": {
+                "min": 10000000,
+                "max": 10000000
+              },
+              "step": 1
+            }
+          ],
+          "immutable_parameters": [
+            "min_size",
+            "min_history_bars",
+            "liquidity_window",
+            "min_median_traded_value"
+          ]
+        }
+      }
+    },
+    {
+      "gateway_log_ts": "2026-12-01T04:35:06.939+00:00",
+      "sid": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+      "model": "anthropic/claude-opus-4-8",
+      "model_basis": "gateway model-fetch provider=anthropic model=claude-opus-4-8 preceding answer",
+      "ledger_event_ts": "2026-12-01T04:35:07.357041+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:screen market must be TW; dataset=tw_price_daily; reason=Compiled entry_idea into signal/entry/exit/strength using short-term PE-ratio compression and price momentum; screen_idea into an industry-grouped liquidity screen. The event-date timing (Dec 1/Dec 3) and 'AI supply chain / Nvidia ecosystem' concept are not expressible as catalogue inputs, so they a",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Compiled entry_idea into signal/entry/exit/strength using short-term PE-ratio compression and price momentum; screen_idea into an industry-grouped liquidity screen. The event-date timing (Dec 1/Dec 3) and 'AI supply chain / Nvidia ecosystem' concept are not expressible as catalogue inputs, so they are approximated by available price, volume, valuation and industry fields.",
+        "dataset": "tw_price_daily",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "close",
+              "dataset": "tw_price_daily",
+              "field": "close",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "volume",
+              "dataset": "tw_price_daily",
+              "field": "volume",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "pe_ratio",
+              "dataset": "tw_valuation_bwibbu",
+              "field": "pe_ratio",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "industry_code",
+              "dataset": "tw_industry_classification",
+              "field": "industry_code",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "args": [
+              {
+                "ref": "pe_ratio"
+              },
+              {
+                "const_param": "pe_lookback"
+              }
+            ],
+            "op": "ts_zscore"
+          },
+          "entry": {
+            "long_when": null,
+            "short_when": {
+              "args": [
+                {
+                  "ref": "signal"
+                },
+                {
+                  "const_param": "entry_threshold"
+                }
+              ],
+              "op": "gt"
+            }
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "max_hold"
+            },
+            "flat_when": null
+          },
+          "strength": {
+            "args": [
+              {
+                "args": [
+                  {
+                    "ref": "signal"
+                  }
+                ],
+                "op": "abs"
+              }
+            ],
+            "op": "clip01"
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "rank",
+                "expression": {
+                  "args": [
+                    {
+                      "ref": "volume"
+                    },
+                    {
+                      "const_param": "liquidity_rank_window"
+                    }
+                  ],
+                  "op": "ts_mean"
+                },
+                "refresh": "daily",
+                "side": "top",
+                "count": {
+                  "const_param": "universe_count"
+                },
+                "group_by": {
+                  "industry_input": "industry_code"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "pe_lookback": 60,
+          "entry_threshold": 0,
+          "max_hold": 5,
+          "min_size": 10,
+          "min_history_bars": 60,
+          "liquidity_window": 20,
+          "min_median_traded_value": 10000000,
+          "liquidity_rank_window": 20,
+          "universe_count": 30
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "pe_lookback",
+              "value_type": "integer",
+              "current_value": 60,
+              "allowed_range": {
+                "min": 20,
+                "max": 120
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "entry_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": -1,
+                "max": 2
+              },
+              "step": 0.1
+            },
+            {
+              "parameter_key": "max_hold",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 1,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "universe_count",
+              "value_type": "integer",
+              "current_value": 30,
+              "allowed_range": {
+                "min": 10,
+                "max": 100
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "liquidity_rank_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 60
+              },
+              "step": 5
+            }
+          ],
+          "immutable_parameters": [
+            "min_size",
+            "min_history_bars",
+            "liquidity_window",
+            "min_median_traded_value"
+          ]
+        }
+      }
+    },
+    {
+      "gateway_log_ts": "2026-12-01T04:40:57.653+00:00",
+      "sid": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+      "model": "anthropic/claude-opus-4-8",
+      "model_basis": "gateway model-fetch provider=anthropic model=claude-opus-4-8 preceding answer",
+      "ledger_event_ts": "2026-12-01T04:40:57.775720+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:screen market must be TW; dataset=tw_price_daily; reason=Screen filters by deepest 3-month cumulative decline within an industry group and ranks the most-declined; entry buys on a rebound reclaiming the 20-day MA with rising volume. Catalyst of US-tech rebound is not in catalogue and is omitted.",
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Screen filters by deepest 3-month cumulative decline within an industry group and ranks the most-declined; entry buys on a rebound reclaiming the 20-day MA with rising volume. Catalyst of US-tech rebound is not in catalogue and is omitted.",
+        "dataset": "tw_price_daily",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "px_close",
+              "dataset": "tw_price_daily",
+              "field": "close",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "stock_volume",
+              "dataset": "STOCK_DAY_ALL",
+              "field": "volume",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "industry",
+              "dataset": "tw_industry_classification",
+              "field": "industry_code",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "op": "and",
+            "args": [
+              {
+                "op": "gt",
+                "args": [
+                  {
+                    "ref": "px_close"
+                  },
+                  {
+                    "op": "ts_mean",
+                    "args": [
+                      {
+                        "ref": "px_close"
+                      },
+                      {
+                        "const_param": "ma_window"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "gt",
+                "args": [
+                  {
+                    "ref": "stock_volume"
+                  },
+                  {
+                    "op": "ts_mean",
+                    "args": [
+                      {
+                        "ref": "stock_volume"
+                      },
+                      {
+                        "const_param": "vol_window"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "entry": {
+            "long_when": {
+              "op": "gt",
+              "args": [
+                {
+                  "ref": "signal"
+                },
+                {
+                  "const_param": "entry_threshold"
+                }
+              ]
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold_bars"
+            },
+            "flat_when": {
+              "op": "lt",
+              "args": [
+                {
+                  "ref": "px_close"
+                },
+                {
+                  "op": "ts_mean",
+                  "args": [
+                    {
+                      "ref": "px_close"
+                    },
+                    {
+                      "const_param": "ma_window"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "strength": {
+            "op": "clip01",
+            "args": [
+              {
+                "op": "abs",
+                "args": [
+                  {
+                    "op": "pct_change",
+                    "args": [
+                      {
+                        "ref": "px_close"
+                      },
+                      {
+                        "const_param": "lookback_bars"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "lt",
+                  "args": [
+                    {
+                      "op": "pct_change",
+                      "args": [
+                        {
+                          "ref": "px_close"
+                        },
+                        {
+                          "const_param": "lookback_bars"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "decline_threshold"
+                    }
+                  ]
+                },
+                "refresh": "monthly",
+                "group_by": {
+                  "industry_input": "industry"
+                }
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "op": "pct_change",
+                  "args": [
+                    {
+                      "ref": "px_close"
+                    },
+                    {
+                      "const_param": "lookback_bars"
+                    }
+                  ]
+                },
+                "refresh": "monthly",
+                "side": "bottom",
+                "count": {
+                  "const_param": "rank_count"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "ma_window": 20,
+          "vol_window": 20,
+          "entry_threshold": 0,
+          "hold_bars": 20,
+          "lookback_bars": 60,
+          "decline_threshold": -0.2,
+          "rank_count": 5,
+          "min_size": 3,
+          "min_history_bars": 120,
+          "liquidity_window": 20,
+          "min_median_traded_value": 10000000
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "ma_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 10,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "vol_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "hold_bars",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "lookback_bars",
+              "value_type": "integer",
+              "current_value": 60,
+              "allowed_range": {
+                "min": 40,
+                "max": 90
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "decline_threshold",
+              "value_type": "number",
+              "current_value": -0.2,
+              "allowed_range": {
+                "min": -0.4,
+                "max": -0.1
+              },
+              "step": 0.01
+            },
+            {
+              "parameter_key": "rank_count",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 1,
+                "max": 10
+              },
+              "step": 1
+            }
+          ],
+          "immutable_parameters": [
+            "entry_threshold",
+            "min_size",
+            "min_history_bars",
+            "liquidity_window",
+            "min_median_traded_value"
+          ]
+        }
+      }
+    },
+    {
+      "gateway_log_ts": "2026-12-01T04:50:45.799+00:00",
+      "sid": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+      "model": "anthropic/claude-opus-4-8",
+      "model_basis": "gateway model-fetch provider=anthropic model=claude-opus-4-8 preceding answer",
+      "ledger_event_ts": "2026-12-01T04:50:45.878902+00:00",
+      "baseline_status": "proposer_failed",
+      "baseline_reason": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'parameters' expected type 'object'\"}",
+      "proposal": {
+        "outcome": "not_expressible",
+        "reason": "The card's thesis is a discretionary, event-driven bet tied to specific calendar dates (Jensen Huang's Dec 1/Dec 3 congressional hearings) and an exogenous political catalyst that cannot be encoded as a factor rule. The card provides no entry_idea and no screen_idea, and its rule_sketch only says to 'monitor' prices, valuations, and flows for 'event-driven volatility and downside pressure' without specifying any computable signal, threshold, entry/exit condition, or ranking logic. The catalogue has no dataset for hearing dates, export-compliance news, or data-center permit events, and no way to identify 'AI supply-chain' membership. There is no deterministic, data-expressible rule here to compile.",
+        "dataset": null,
+        "strategy_logic": null,
+        "parameters": null,
+        "mutation_surface": null
+      }
+    },
+    {
+      "gateway_log_ts": "2026-12-01T04:56:10.298+00:00",
+      "sid": "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a",
+      "model": "anthropic/claude-opus-4-8",
+      "model_basis": "gateway model-fetch provider=anthropic model=claude-opus-4-8 preceding answer",
+      "ledger_event_ts": "2026-12-01T04:56:10.420247+00:00",
+      "baseline_status": "proposer_failed",
+      "baseline_reason": "invalid_schema: {\"status\":\"provider_error\",\"error_code\":\"OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH\",\"message\":\"tool call argument 'parameters' expected type 'object'\"}",
+      "proposal": {
+        "outcome": "not_expressible",
+        "reason": "The card is an index-level (大盤) view on TAIEX anchored to a fixed 35,442-point support level, long only when the index holds above that line with a KD-oversold rebound and short on an effective break below. The factor_rule_v1 contract compiles per-candidate cross-sectional screen and signal logic; it has no construct for a single absolute price anchor like 35,442 / 40,180 points, no KD/stochastic or moving-average death-cross primitives in the operator catalogue (only ts_* and arithmetic ops), and screen_idea plus entry_idea are both null so there is nothing to compile into ordered filter/rank steps or a cross-sectional signal. The claim operates on the whole index rather than on screened securities, which the candidate_screen.v1 / signal model cannot represent.",
+        "dataset": null,
+        "strategy_logic": null,
+        "parameters": null,
+        "mutation_surface": null
+      }
+    }
+  ],
+  "post_8106_cards": {
+    "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b": [
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+        "digest": "sha256:5af8a7fc6cfd1bdde7fb997bfdf2e632c19ec5662cd9a8246a7f689686bb2db2",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 3364,
+              "exact_text": "宣布24日起，信用交易擔保維持率最低標準由130%調降至120%，希望藉此維護市場交易秩序與投資人信心。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+              "start": 3312
+            },
+            {
+              "end": 3311,
+              "exact_text": "減輕投資人短期籌措補繳資金壓力，證交所已召集證券商研商並取得共識",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+              "start": 3279
+            }
+          ],
+          "claim": "Lowering the margin maintenance ratio floor from 130% to 120% relieves forced-liquidation pressure, supporting a short-term rebound in heavily margin-financed Taiwan stocks after a sharp sell-off.",
+          "conditions": [
+            "Follows record single-week decline of 7641.83 points (17.5%)",
+            "Maintenance ratio floor cut from 130% to 120% effective 24th"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 3344,
+                "exact_text": "宣布24日起，信用交易擔保維持率最低標準由130%調降至120%",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+                "start": 3312
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_margin_transactions",
+                "field": "margin_change"
+              }
+            ],
+            "statement": "Buy on the 24th when the lowered 120% maintenance ratio takes effect, before forced top-up deadlines would otherwise trigger liquidation."
+          },
+          "horizon": "1-10 trading days",
+          "mechanism": "After the market's largest-ever weekly point drop, the exchange cut the minimum credit-transaction collateral maintenance ratio from 130% to 120% effective the 24th to reduce investors' short-term margin top-up pressure, which eases forced selling and stabilizes trading order and confidence.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 3311,
+                  "exact_text": "減輕投資人短期籌措補繳資金壓力，證交所已召集證券商研商並取得共識",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+                  "start": 3279
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_margin_transactions",
+                "field": "margin_change"
+              },
+              "statement": "Around the effective date of the maintenance ratio cut, margin balances should decline less sharply (forced selling eased) than during the prior crash days.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 5
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 3364,
+                  "exact_text": "宣布24日起，信用交易擔保維持率最低標準由130%調降至120%，希望藉此維護市場交易秩序與投資人信心。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+                  "start": 3312
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Stocks with the highest margin balances should outperform low-margin stocks in the days after the cut as liquidation pressure is relieved most for them.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 3256,
+                  "exact_text": "台股上週重跌7641.83點或17.5%，創史上最大單週跌點。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+                  "start": 3225
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "change_percent"
+              },
+              "statement": "The relief rally following the cut should be stronger given it comes immediately after the record weekly drawdown rather than in a calm regime.",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 5
+              }
+            }
+          ],
+          "rule_sketch": "After a large weekly drawdown, go long names with high margin balance relative to float as the maintenance-ratio floor is cut, expecting reduced forced liquidation and a rebound.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 3364,
+                "exact_text": "宣布24日起，信用交易擔保維持率最低標準由130%調降至120%，希望藉此維護市場交易秩序與投資人信心。",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+                "start": 3312
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_margin_transactions",
+                "field": "margin_balance"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Select margin-eligible stocks with the highest margin balance that fell most during the record weekly drop, as these face the greatest forced-liquidation relief from the maintenance ratio cut."
+          },
+          "signal_inputs": [
+            "tw_margin_transactions.margin_balance",
+            "tw_margin_transactions.margin_change",
+            "tw_price_daily.close",
+            "tw_market_margin_balances.margin_balance"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan margin-eligible listed stocks"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9912100:aa43b2850754": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+        "digest": "sha256:c91661293c8164e96d1641d5d94f308514c7335ef7e2ab27217ffe7512f32bdc",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 2957,
+              "exact_text": "本週緊盯輝達（NVIDIA）執行長<a href=\"https://udn.com/search/tagging/2/%E9%BB%83%E4%BB%81%E5%8B%B3\" rel=\"黃仁勳\" data-rel=\"/2/145721\" class=\"tag\"><strong>黃仁勳</strong></a>將面對國會質詢，結果將牽動台灣AI供應鏈後市。",
+              "source_record_id": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+              "start": 2779
+            }
+          ],
+          "claim": "Taiwan AI supply-chain stocks will see short-term valuation pressure and volatility driven by NVIDIA CEO Jensen Huang's December congressional hearings on chip export compliance and data center permit restrictions.",
+          "conditions": [
+            "Jensen Huang congressional hearings occur as scheduled Dec 1 and Dec 3",
+            "Hearings address chip export compliance and data center permit restrictions"
+          ],
+          "direction": "short",
+          "horizon": "short-term (days)",
+          "mechanism": "Jensen Huang's closed-door House questioning (Dec 1) and open Senate hearing (Dec 3) address chip export compliance and Southeast Asia data center permit limits, which could pressure near-term valuations of Taiwan AI supply-chain names and affect actual shipments.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 5701,
+                  "exact_text": "都可能牽動台灣AI供應鏈族群，包括短線評價承壓，且要觀察是否會牽動實際出貨。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+                  "start": 5663
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "high"
+              },
+              "statement": "Around the Dec 1 and Dec 3 hearing dates, Taiwan AI supply-chain stock prices will experience elevated volatility (larger daily high-low range) relative to the preceding period.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 3
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5701,
+                  "exact_text": "都可能牽動台灣AI供應鏈族群，包括短線評價承壓，且要觀察是否會牽動實際出貨。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9912100:aa43b2850754",
+                  "start": 5663
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_valuation_bwibbu",
+                "field": "pe_ratio"
+              },
+              "statement": "Following the hearings, valuation multiples (PE ratio) of Taiwan AI supply-chain stocks will decline, reflecting the stated near-term valuation pressure.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 2
+              }
+            }
+          ],
+          "rule_sketch": "Around Dec 1 and Dec 3 hearing dates, monitor Taiwan AI supply-chain stock prices, valuation multiples, and institutional flows for event-driven volatility and downside pressure.",
+          "signal_inputs": [
+            "tw_price_daily.close",
+            "tw_community_attention.attention_zscore",
+            "tw_valuation_bwibbu.pe_ratio",
+            "tw_institutional_flows.foreign_net_shares"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan AI supply chain stocks"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c": [
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+        "digest": "sha256:1b19adf03d5f5423d7ee459fbbcb15699539f3678c6b06713bda304bc36e1878",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 1207,
+              "exact_text": "台指期夜盤大漲3170點，漲幅8.65%，台股今天可望展開報復性反彈。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+              "start": 1172
+            },
+            {
+              "end": 1509,
+              "exact_text": "黃仁勳自11月12日辭去輝達執行長等職務以來，台股累計下挫逾6200點，隨著黃仁勳恢復輝達執行長職務，市場氣氛好轉，台股今天可望強勢彈升。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+              "start": 1440
+            }
+          ],
+          "claim": "The reinstatement of Jensen Huang as NVIDIA CEO reverses the ~6200-point Taiwan equity decline that followed his Nov 12 resignation, driving a sharp relief rally in Taiwan stocks led by semiconductors.",
+          "conditions": [
+            "Night-session futures gapped up 3170 points (8.65%)",
+            "Philadelphia Semiconductor Index rose 14.03%",
+            "Prior resignation drove >6200 point decline since Nov 12",
+            "Margin balance fell nearly NT$100bn (>18%), cleaner chips",
+            "Limited investor capital may cap rebound strength"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 1207,
+                "exact_text": "台指期夜盤大漲3170點，漲幅8.65%，台股今天可望展開報復性反彈。",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+                "start": 1172
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_index_daily",
+                "field": "change_points"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "open"
+              }
+            ],
+            "statement": "Buy at the open of the Taiwan session following the night-session futures surge and NVIDIA/SOX rally, anticipating a revenge rebound."
+          },
+          "horizon": "1 trading day",
+          "mechanism": "Huang's return restored market confidence in NVIDIA's AI leadership, sparking a 14.03% surge in the Philadelphia Semiconductor Index and a 14.08% jump in TSMC ADR; this overnight sentiment improvement propagates to Taiwan's semiconductor-heavy index as the prior resignation-driven selloff (down >6200 points) reverses, with cleaner positioning after margin balances fell nearly NT$100bn (>18%).",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 1207,
+                  "exact_text": "台指期夜盤大漲3170點，漲幅8.65%，台股今天可望展開報復性反彈。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+                  "start": 1172
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "change_percent"
+              },
+              "statement": "The Taiwan index rises sharply on the session following the overnight futures surge, reversing the prior resignation-driven decline.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1422,
+                  "exact_text": "台積電美國存託憑證（ADR）大漲14.08%。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+                  "start": 1399
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Semiconductor leaders like TSMC rise more than the broad market on the rebound session, mirroring the SOX/TSMC ADR surge.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1594,
+                  "exact_text": "市場籌碼乾淨許多，融資餘額減少近新台幣1000億元，減幅逾18%；不過，投資人同時受到傷害，資金有限，可能影響後續反彈力道。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+                  "start": 1532
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_margin_transactions",
+                "field": "margin_balance"
+              },
+              "statement": "The magnitude of the Taiwan rebound is dampened by reduced margin balances and limited investor capital after the >18% deleveraging.",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 5
+              }
+            }
+          ],
+          "rule_sketch": "When a major AI sentiment catalyst reverses a prior sharp index decline, go long semiconductor-heavy Taiwan index/leaders on the next session; condition on reduced margin balance (cleaner positioning) but limited by constrained investor capital.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 1422,
+                "exact_text": "台積電美國存託憑證（ADR）大漲14.08%。",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+                "start": 1399
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_industry_classification",
+                "field": "industry_code"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Select Taiwan semiconductor leaders (e.g., TSMC) and the broad Taiwan index as the universe most sensitive to NVIDIA/Philadelphia Semiconductor Index moves."
+          },
+          "signal_inputs": [
+            "tw_index_daily.change_points",
+            "tw_margin_transactions.margin_balance",
+            "tw_price_daily.close"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan equities, semiconductor leaders (e.g., TSMC) and broad index"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00": [
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+        "digest": "sha256:a3cc07e6a088c6e7f66af9a9782b8371b4feefa9b3e7ca84f622ae595e6159ad",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 1142,
+              "exact_text": "本週緊盯輝達（NVIDIA）執行長黃仁勳將面對國會質詢，結果將牽動台灣AI供應鏈後市。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+              "start": 1099
+            },
+            {
+              "end": 1720,
+              "exact_text": "本週重頭戲包括12月1日黃仁勳在眾議院接受閉門質詢，3日黃仁勳赴參議院公開聽證，包括晶片出口合規、東南亞資料中心許可限制等議題，都可能牽動台灣AI供應鏈族群，包括短線評價承壓，且要觀察是否會牽動實際出貨。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+              "start": 1618
+            }
+          ],
+          "claim": "Nvidia CEO Jensen Huang's congressional testimony on chip export compliance and Southeast Asia data center permit limits will move Taiwan AI supply chain stocks, pressuring short-term valuations and potentially affecting actual shipments.",
+          "conditions": [
+            "Huang's House closed-door questioning occurs Dec 1",
+            "Huang's Senate public hearing occurs Dec 3",
+            "Issues include chip export compliance and Southeast Asia data center permit limits"
+          ],
+          "direction": "unspecified",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 1720,
+                "exact_text": "本週重頭戲包括12月1日黃仁勳在眾議院接受閉門質詢，3日黃仁勳赴參議院公開聽證，包括晶片出口合規、東南亞資料中心許可限制等議題，都可能牽動台灣AI供應鏈族群，包括短線評價承壓，且要觀察是否會牽動實際出貨。",
+                "source_record_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+                "start": 1618
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              {
+                "dataset": "tw_valuation_bwibbu",
+                "field": "pe_ratio"
+              }
+            ],
+            "statement": "Enter around the testimony event dates (Dec 1 House questioning and Dec 3 Senate hearing), anticipating short-term valuation pressure on the AI supply chain group."
+          },
+          "horizon": "days",
+          "mechanism": "Huang faces a closed-door House questioning on Dec 1 and a public Senate hearing on Dec 3 covering chip export compliance and Southeast Asia data center permit restrictions. These topics directly affect Taiwan's AI supply chain group, creating near-term valuation pressure and uncertainty over whether actual shipments will be affected.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 1720,
+                  "exact_text": "本週重頭戲包括12月1日黃仁勳在眾議院接受閉門質詢，3日黃仁勳赴參議院公開聽證，包括晶片出口合規、東南亞資料中心許可限制等議題，都可能牽動台灣AI供應鏈族群，包括短線評價承壓，且要觀察是否會牽動實際出貨。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+                  "start": 1618
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Around the Dec 1-3 testimony dates, Taiwan AI supply chain stocks experience elevated short-term volatility.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 1720,
+                  "exact_text": "本週重頭戲包括12月1日黃仁勳在眾議院接受閉門質詢，3日黃仁勳赴參議院公開聽證，包括晶片出口合規、東南亞資料中心許可限制等議題，都可能牽動台灣AI供應鏈族群，包括短線評價承壓，且要觀察是否會牽動實際出貨。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+                  "start": 1618
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_valuation_bwibbu",
+                "field": "pe_ratio"
+              },
+              "statement": "Short-term valuation multiples of the AI supply chain group compress around the testimony event dates due to compliance uncertainty.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 1
+              }
+            }
+          ],
+          "rule_sketch": "Around the testimony event dates, Taiwan AI supply chain names experience elevated volatility; valuation multiples compress short-term pending clarity on export compliance and shipment impact.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 1720,
+                "exact_text": "本週重頭戲包括12月1日黃仁勳在眾議院接受閉門質詢，3日黃仁勳赴參議院公開聽證，包括晶片出口合規、東南亞資料中心許可限制等議題，都可能牽動台灣AI供應鏈族群，包括短線評價承壓，且要觀察是否會牽動實際出貨。",
+                "source_record_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+                "start": 1618
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_industry_classification",
+                "field": "industry_code"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "volume"
+              }
+            ],
+            "statement": "Select Taiwan AI supply chain stocks, i.e. semiconductor and AI-related names tied to Nvidia's ecosystem such as TSMC."
+          },
+          "signal_inputs": [
+            "tw_price_daily.close",
+            "tw_price_daily.volume",
+            "tw_valuation_bwibbu.pe_ratio",
+            "tw_monthly_revenue.yoy"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan AI supply chain stocks (e.g. TSMC and related semiconductor/AI names)"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+        "digest": "sha256:1a17bafc8ff2eb2bc6bf9caa058352626ce6a7b5386d443e6ece0a78caddde5a",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 3169,
+              "exact_text": "原因在於記憶體族群此前已經歷連續數月修正，南亞科、華邦電、旺宏、群聯等6檔個股更是月線連3黑，11月跌幅普遍超過2成，華邦電跌幅更達30.7%。12月首個交易日便出現強勁反攻，部分指標股重新收復月線",
+              "source_record_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+              "start": 3070
+            },
+            {
+              "end": 5759,
+              "exact_text": "記憶體族群此前經歷一波明顯修正，如今指標股率先強攻，顯示資金開始回頭關注先前跌幅較深的個股",
+              "source_record_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+              "start": 5714
+            }
+          ],
+          "claim": "Deeply-sold-off Taiwan memory stocks (DRAM names) that fell ~20-30% over three consecutive down months tend to lead a sharp rebound and reclaim their monthly moving average when US tech stocks bounce and bargain-hunting capital returns.",
+          "conditions": [
+            "US tech stocks rebound providing a positive market catalyst",
+            "Stocks had three consecutive negative monthly closes with ~20-30% drops",
+            "Follow-through requires sustained volume and holding above the monthly moving average"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 5797,
+                "exact_text": "記憶體族群此前經歷一波明顯修正，如今指標股率先強攻，顯示資金開始回頭關注先前跌幅較深的個股。不過，單日強彈仍須觀察後續成交量、股價能否延續強勢，以及月線支撐能否站穩。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+                "start": 5714
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              {
+                "dataset": "STOCK_DAY_ALL",
+                "field": "volume"
+              }
+            ],
+            "statement": "Buy on a strong rebound day when US tech stocks are rallying and the beaten-down memory stock reclaims its monthly (20-day) moving average, confirming the move with rising trading volume."
+          },
+          "horizon": "days to weeks",
+          "mechanism": "After several months of correction, the most oversold memory names attract bottom-fishing buying; a positive catalyst (US tech rebound) triggers a mean-reversion snap-back, with the deepest decliners showing the largest rebound as capital rotates back into previously beaten-down stocks.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 5759,
+                  "exact_text": "記憶體族群此前經歷一波明顯修正，如今指標股率先強攻，顯示資金開始回頭關注先前跌幅較深的個股",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+                  "start": 5714
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Within the memory group, the stocks with the deepest prior three-month decline will show the largest one-day rebound on the catalyst day, giving a negative relationship between prior return and rebound size.",
+              "test_kind": "dose_response",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 63
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5797,
+                  "exact_text": "不過，單日強彈仍須觀察後續成交量、股價能否延續強勢，以及月線支撐能否站穩。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+                  "start": 5760
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "STOCK_DAY_ALL",
+                "field": "volume"
+              },
+              "statement": "On the rebound day, memory stocks will exhibit elevated trading volume relative to their recent average, reflecting returning bargain-hunting capital.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 5
+              }
+            }
+          ],
+          "rule_sketch": "Within memory/DRAM names, rank by prior 3-month cumulative return; long the most negative (deepest decline), conditional on a broad tech-market up day; monitor follow-through volume and reclaim of the 20-day moving average.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 3142,
+                "exact_text": "原因在於記憶體族群此前已經歷連續數月修正，南亞科、華邦電、旺宏、群聯等6檔個股更是月線連3黑，11月跌幅普遍超過2成，華邦電跌幅更達30.7%。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+                "start": 3070
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              {
+                "dataset": "tw_industry_classification",
+                "field": "industry_code"
+              }
+            ],
+            "statement": "Filter Taiwan memory/DRAM stocks (南亞科 2408, 華邦電 2344, 旺宏 2337, 群聯 8299, 宜鼎 5289, 晶豪科 3006, 力積電 6770), then rank them by the magnitude of their prior three-month cumulative decline, prioritizing those with three consecutive negative monthly closes and ~20-30% total drops."
+          },
+          "signal_inputs": [
+            "tw_price_daily.close",
+            "STOCK_DAY_ALL.volume",
+            "tw_industry_classification.industry_code"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan memory/DRAM stocks (e.g. 2408, 2344, 2337, 8299, 5289, 3006, 6770)"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a",
+        "digest": "sha256:04c32701719bbce9b4609acf3c96b0eae9314c9c0f8dba5ceb51c0a7562047be",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 701,
+              "exact_text": "目前力守「<a href=\"https://udn.com/search/tagging/2/%E5%9C%8B%E5%AE%B6%E9%9A%8A\" rel=\"國家隊\" data-rel=\"/2/219449\" class=\"tag\"><strong>國家隊</strong></a>防線」支撐",
+              "source_record_id": "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a",
+              "start": 553
+            }
+          ],
+          "claim": "台股在35,442點「國家隊防線」構成關鍵技術支撐；守穩可醞釀短線反彈形成W底，有效跌破則破壞中多格局並引發季線與半年線死亡交叉，走勢轉弱。",
+          "conditions": [
+            "以35,442點為關鍵支撐，收盤有效站穩視為支撐成立",
+            "有效跌破35,442點視為支撐失效、中多格局破壞",
+            "需有效突破40,180點才確認反彈力道"
+          ],
+          "direction": "long",
+          "horizon": "短線至中期（數日至數週）",
+          "mechanism": "國安基金與四大基金等政策資金在35,442點提供買盤支撐，形成第二隻腳。守住此關卡可透過時間換空間消化賣壓並反彈；若政策買盤無法守穩而跌破，支撐失效將觸發技術面惡化（均線死亡交叉）與進一步賣壓。",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 866,
+                  "exact_text": "後續能否逐步形成W底，關鍵在於「國家隊防線」35,442點能否守穩。</p>",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a",
+                  "start": 828
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              },
+              "statement": "當大盤指數接近或觸及35,442點支撐區時，隨後數日指數出現反彈（收盤回升），反映政策買盤承接。",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 3231,
+                  "exact_text": "目前<a href=\"https://udn.com/search/tagging/2/%E5%9C%8B%E5%AE%89%E5%9F%BA%E9%87%91\" rel=\"國安基金\" data-rel=\"/2/104029\" class=\"tag\"><strong>國安基金</strong></a>、四大基金等政策資金能否力守該關卡",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a",
+                  "start": 3063
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_institutional_flows",
+                "field": "foreign_net_shares"
+              },
+              "statement": "在接近35,442點支撐的時段，外資機構淨買超（政策資金承接）相對於非支撐時段應更偏正向。",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 3294,
+                  "exact_text": "短期若再度跌破35,442點，不僅代表中多格局遭到破壞，季線與半年線也可能進一步出現死亡交叉",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9902673:9a9e5c67469a",
+                  "start": 3248
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              },
+              "statement": "若大盤有效跌破35,442點，後續數日指數進一步走弱（收盤續跌），反映支撐失效與賣壓擴大。",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 1
+              }
+            }
+          ],
+          "rule_sketch": "監控大盤指數相對35,442點支撐位；守穩且日KD自超賣區回升時偏多，有效跌破35,442點則轉空並預期均線死亡交叉。",
+          "signal_inputs": [
+            "tw_index_daily.close",
+            "tw_index_daily.low",
+            "tw_institutional_flows.foreign_net_shares"
+          ],
+          "testability": "testable",
+          "universe": "台股加權指數"
+        }
+      }
+    ]
   }
 }
