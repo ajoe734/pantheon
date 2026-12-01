@@ -5,12 +5,24 @@
   "owner": "Codex2",
   "reviewer": "Claude2",
   "delivery": {
-    "source": "prepared_for_independent_exact_head_review",
+    "source": "blocked_pending_governed_inventory_scope_extension",
     "deployed": false,
     "accepted": false,
     "note": "This is local source evidence. No hosted release or 24h acceptance is claimed."
   },
   "root_cause": "RC2 discovery runtime-budget instance; finishes merged bounded evidence and exact outbox lookup work. No problem-register edit.",
+  "artifact_contract_revision_request": {
+    "schema_version": "artifact_contract_revision_request.v1",
+    "required_actor": "Human/Ops; command_artifact_contract permits only Human/Ops and only todo/blocked tasks. Owner remains Codex2; reviewer Claude2.",
+    "requested_artifact_addition": "pantheon:docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "reason": "Existing unchanged reader guard rejects the source scope fingerprint. Add the exact existing shared inventory path through native artifact-contract add after parking; preserve shared-file writer order. No guard, selector, runtime identity, production behavior or acceptance change requested.",
+    "audit_identity": {"source_head": "da4830ae47ee975fb1dc116a9288418da1a371df", "dev": "e5cdd342124bcc2928c28eba8b0b8d94007c5204", "pr": 8208, "github_run": 46729230668, "github_run_observed": "queued; no terminal CI pass claimed"},
+    "own_key_replacement": {"file": "services/source_ingestion/distillation_controller.py", "kind": "path_reference", "expression": "docs/deployment/evidence", "old_line": 179, "new_line": 183, "old_scope_sha256": "280b2ce7fedb62064718b75fe9a1a2b16b6e35a11e22edcbdcd1142b663824b9", "new_scope_sha256": "c407434668aef3428e8a4c8662f3be47d6cf3ae2427d0f33eb5dec731a4172af"},
+    "disposition": "Keep audited unused_configuration non-reader: source_dirs is only populated and stored, never consumed by this controller. The added SourceAdmissionCache import changes the scanner's module-binding fingerprint even though this path and its enclosing config loader behavior are unchanged. No retained_reader row is removed or reclassified.",
+    "audit_receipt": {"dev_recorded_and_rescanned_count": 304, "dev_recorded_and_rescanned_sha256": "9b1e6eb5fc652333b7193d07b7db8005cfe1d6c00b2e4d03ebea9ccadb0d64cf", "dev_guard_errors": [], "dev_plus_own_source_count": 304, "dev_plus_own_source_sha256": "3583ad7213bbce7d8fbb19f9f7414f93b7113dc276d7d9ab532f3e50eb77edc2", "method": "Existing _repository_reader_sites/_reader_sites/_reader_audit_digest, source only. Replace changed files with origin/dev versions including dev-only ci_docs_only_change.py, then substitute only the two owned production files. No inventory write. Proposed digest is pinned to this dev, not permission to replace later writers' audits."},
+    "validation": "Bounded focused pytest via /tmp/distill-resume-venv/bin/python: 71 passed, 7 skipped, 2 warnings in 24.33s, exit 0 (no DSN, two opt-in benchmarks, no pyarrow). The exact three existing reader guard tests: 2 failed, 1 passed in 35.97s, exit 1. Audit wrapper retained that failure exit. Initial missing .venv attempts exited 127, not passed. Corrected dev digest matches recorded inventory; no new database or hosted claim.",
+    "resume": "After governed artifact-contract add and reopen, refresh current dev, re-audit only changed scope against the latest shared inventory, run the unchanged three guard commands, commit/push the audited tip and obtain a fresh exact-head Claude2 review through the existing PR. Keep the 24h hosted track pending. Existing residual_findings remain assigned to the RC2 discovery coordinator."
+  },
   "design": {
     "projection": "Every tick traverses physical append ids in 10,000-row read-only autocommit pages. CASE retains the existing tenant/status/collector eligibility predicate and hashes only eligible JSONB payloads. Only append_id and md5(payload::text), including null for ineligible rows, cross the client boundary.",
     "planner_reason": "Filtering JSON eligibility before LIMIT underestimated cardinality and repeatedly sorted/spilled history. The physical append-id page instead uses the existing primary key. Materialized rows contain only ids/fingerprints, not full payloads.",
