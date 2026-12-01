@@ -1278,3 +1278,77 @@ def test_private_servant_chair_is_not_named_for_unrelated_viewer(meetings_stack,
     assert response.status_code == 200, response.text
     assert "PRIVATE_" not in response.text
     assert "chair_persona_display_name" not in response.json()["items"][0]
+
+
+@pytest.mark.parametrize('path', ['/bff/management/meetings', '/bff/meetings'])
+@pytest.mark.parametrize('placement', ['original', 'synthesis', 'null_fallback'])
+@pytest.mark.parametrize('role', ['operator', 'viewer'])
+def test_normal_detail_structured_review_and_actor_qualified_references(meetings_stack, path, placement, role):
+    from services.control_plane.bff.meetings.test_client_execution_state import anonymous_reference_meeting
+
+    client, calls, state = meetings_stack
+    raw = anonymous_reference_meeting()
+    action = raw['synthesis']['actions'][0]
+    raw['prior_actions'] = [copy.deepcopy(action)]
+    if placement == 'original':
+        raw['actions'] = [copy.deepcopy(action)]
+        raw['synthesis'].pop('actions')
+    elif placement == 'null_fallback':
+        raw['actions'] = None
+    original = copy.deepcopy(raw)
+    state['details'][raw['meeting_id']] = raw
+    response = client.get(f"{path}/{raw['meeting_id']}", headers=make_headers('reader', roles=[role]))
+    assert response.status_code == 200, response.text
+    for row in (response.json(), response.json()['data']):
+        # Public roster and actual capability limits do not reveal the anonymous discussion mapping.
+        assert [{k: p[k] for k in ('persona_id', 'role', 'style')} for p in row['participants']] == raw['participants']
+        assert row['participant_capabilities'][0]['can_receive_persona_action'] is True
+        assert row['participant_capabilities'][1]['can_receive_persona_action'] is False
+        assert row['participant_capabilities'][1]['restrictions'] == ['advisory_only']
+        for key in ('actions', 'prior_actions'):
+            shaped = row[key][0]
+            assert shaped['ticket_id'] == shaped['action_id'] == 'rt-action-synthetic'
+            assert shaped['state'] == 'open' and shaped['revision'] == 0
+            assert shaped['acceptance_criterion'] == action['acceptance_criterion']
+            assert shaped['live_owner_status']['ticket']['downstream'] == action['live_owner_status']['ticket']['downstream']
+            assert 'foreign' not in json.dumps(shaped) and 'private' not in json.dumps(shaped)
+            if role == 'operator':
+                assert shaped['next_review'] == action['next_review']
+                assert shaped['source_refs'] == action['source_refs']
+                assert shaped['live_owner_status']['ticket'] == action['live_owner_status']['ticket']
+            else:
+                assert shaped['next_review'] == 'Next MT-1 pool evolution review for #?.'
+                assert shaped['live_owner_status']['ticket']['next_review'] == shaped['next_review']
+                assert shaped['source_refs'] == ['artifact-paper-synthetic', 'pool:persona-unrelated:v3',
+                                                 'pool:persona-synthetic-chair-extended:v2']
+                assert shaped['evidence_refs'] == [
+                    action['evidence_refs'][0],
+                    {'id': 'evidence-safe-2', 'technical_details': {'summary': 'Checked by #?', 'digest': 'digest-synthetic'}},
+                ]
+                assert row['rounds'][0]['positions'][0]['label'] == 'A'
+                assert 'persona_id' not in row['rounds'][0]['positions'][0]
+                assert row['label_reveal'] is None
+        if 'actions' in row['synthesis']:
+            assert row['synthesis']['actions'] == row['actions']
+    assert raw == original
+    assert all(call[0] == 'GET' for call in calls)
+
+
+def test_human_owned_action_references_keep_the_ordinary_contract(meetings_stack):
+    from services.control_plane.bff.meetings.test_client_execution_state import anonymous_reference_meeting
+
+    client, _, state = meetings_stack
+    raw = anonymous_reference_meeting()
+    action = raw['synthesis']['actions'][0]
+    action.update(assignee='human-synthetic', assignee_kind='human', next_review='After human-synthetic supplies data')
+    action['source_refs'] = ['human:human-synthetic', 'pool:persona-synthetic-chair:v7']
+    action['live_owner_status']['ticket'].update(assignee='human-synthetic', assignee_kind='human',
+        required_actor='human-synthetic', next_review=action['next_review'])
+    state['details'][raw['meeting_id']] = raw
+    response = client.get(f"/bff/management/meetings/{raw['meeting_id']}", headers=make_headers('reader', roles=['viewer']))
+    assert response.status_code == 200
+    shaped = response.json()['actions'][0]
+    assert shaped['assignee'] == action['assignee']
+    assert shaped['source_refs'] == action['source_refs']
+    assert shaped['next_review'] == action['next_review']
+    assert shaped['live_owner_status']['ticket'] == action['live_owner_status']['ticket']

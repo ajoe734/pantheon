@@ -1,0 +1,18 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_ test_anonymous_reference_projection_handles_nested_snapshot_without_root_actor _
+services/control-plane/bff/meetings/test_client_execution_state.py:135: in test_anonymous_reference_projection_handles_nested_snapshot_without_root_actor
+    assert shaped['next_review'] == 'Next MT-1 pool evolution review for #?.'
+E   AssertionError: assert 'Next MT-1 po...thetic-chair.' == 'Next MT-1 po...eview for #?.'
+E     
+E     - Next MT-1 pool evolution review for #?.
+E     + Next MT-1 pool evolution review for persona-synthetic-chair.
+=============================== warnings summary ===============================
+../../../bff-meeting-action-venv/lib/python3.12/site-packages/_pytest/config/__init__.py:1507
+  /tmp/bff-meeting-action-venv/lib/python3.12/site-packages/_pytest/config/__init__.py:1507: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; anyio
+    self._mark_plugins_for_rewrite(hook, disable_autoload)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED services/control-plane/bff/meetings/test_client_execution_state.py::test_anonymous_reference_projection_handles_nested_snapshot_without_root_actor
+1 failed, 5 deselected, 1 warning in 1.85s

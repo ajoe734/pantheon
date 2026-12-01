@@ -1,6 +1,7 @@
 from copy import deepcopy
 import ast
 import fnmatch
+from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import yaml
 
 from scripts.auto_deploy_dev_pair import (
     BACKEND,
@@ -669,6 +671,17 @@ def _repository_reader_sites(root):
             for site in _reader_sites(path, (root / path).read_text())]
 
 
+@lru_cache(maxsize=1)
+def _live_repository_reader_sites():
+    # One scan (~40 s) per pytest process, shared by the guard and its replay.
+    return tuple(_repository_reader_sites(Path(__file__).resolve().parents[1]))
+
+
+def _inventory_candidates(root):
+    return [p for p in subprocess.run(["git", "ls-files"], cwd=root, check=True,
+            capture_output=True, text=True).stdout.splitlines() if _candidate_class(p)]
+
+
 def _reader_site_key(site):
     return tuple(site[k] for k in ("file", "kind", "expression", "scope_sha256"))
 
@@ -737,10 +750,182 @@ def test_repository_readers_are_covered_by_build_input_inventory():
     root = Path(__file__).resolve().parents[1]
     inventory = json.loads((root / BUILD_INPUT_INVENTORY).read_text())
     assert list(RETAINED_BUILD_INPUTS) == inventory["retained_build_inputs"]
-    candidates = [p for p in subprocess.run(["git", "ls-files"], cwd=root, check=True,
-                  capture_output=True, text=True).stdout.splitlines() if _candidate_class(p)]
-    errors = _reader_guard_errors(_repository_reader_sites(root), inventory, candidates)
+    candidates = _inventory_candidates(root)
+    errors = _reader_guard_errors(list(_live_repository_reader_sites()), inventory, candidates)
     assert not errors, "Update reader inventory and explicit retained inputs:\n" + "\n".join(errors)
+
+
+# CI-READER-GUARD-ON-SCANNED-CHANGES-20261201: the guard scans every non-test source
+# file, so its trigger must not be narrower than its input.
+BRANCH_CI = ".github/workflows/branch-ci.yml"
+READER_GUARD_NODE = (
+    "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory"
+)
+READER_GUARD_CONTINUE_ON_ERROR = "${{ github.event_name == 'push' }}"
+_SKIP_SIGNALS = ("steps.boundary", "delivery_touched", "product_touched", "tooling_only",
+                 "development_tooling_touched", "component_boundary", "git diff", "exit 0",
+                 "docs_only", "--name-only")
+
+
+def _load_branch_ci():
+    return yaml.safe_load((Path(__file__).resolve().parents[1] / BRANCH_CI).read_text())
+
+
+def _runs_reader_guard(step):
+    run = step.get("run") or ""
+    return run.count(READER_GUARD_NODE) > run.count("--deselect " + READER_GUARD_NODE)
+
+
+def _reader_guard_placement_errors(workflow):
+    """Errors unless the guard runs, blocking, in a required job on every pull request to dev."""
+    errors = []
+    triggers = workflow.get("on", workflow.get(True)) or {}
+    pull_request = triggers.get("pull_request") if isinstance(triggers, dict) else None
+    if not isinstance(pull_request, dict) or "dev" not in (pull_request.get("branches") or []):
+        errors.append("workflow does not run on pull requests to dev")
+    elif set(pull_request) - {"branches"}:
+        errors.append(f"pull_request trigger is narrowed by {sorted(set(pull_request) - {'branches'})}")
+    jobs = workflow.get("jobs") or {}
+    placed = [(job_id, step) for job_id, job in jobs.items()
+              for step in job.get("steps") or [] if _runs_reader_guard(step)]
+    if len(placed) != 1:
+        return errors + [f"reader guard must run in exactly one step, found {len(placed)}"]
+    job_id, step = placed[0]
+    job = jobs[job_id]
+    if job.get("name") != "Smoke acceptance":
+        errors.append(f"reader guard moved to job {job_id!r}, not the required Smoke acceptance job")
+    if "if" in step:
+        errors.append(f"reader guard step has a condition: {step['if']}")
+    # Blocking on pull requests, never failing a push: the dev pair selector reads the run
+    # conclusion of dev push Branch CI runs (auto_deploy_dev_pair.ci_passed/_green).
+    if step.get("continue-on-error") != READER_GUARD_CONTINUE_ON_ERROR:
+        errors.append(f"reader guard must be blocking on pull requests and non-failing on push: "
+                      f"continue-on-error={step.get('continue-on-error')!r}")
+    text = json.dumps({"run": step.get("run"), "env": step.get("env"), "with": step.get("with")})
+    errors += [f"reader guard step reads {signal!r}" for signal in _SKIP_SIGNALS if signal in text]
+    pending, seen = [job_id], set()
+    while pending:  # the job and every job it needs must start on every pull request
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        needed = jobs.get(current) or {}
+        if "if" in needed:
+            errors.append(f"job {current!r} running the reader guard has a condition: {needed['if']}")
+        if "strategy" in needed and current == job_id:
+            errors.append(f"job {current!r} running the reader guard is a matrix")
+        requires = needed.get("needs") or []
+        pending += [requires] if isinstance(requires, str) else list(requires)
+    return errors
+
+
+def test_reader_guard_runs_unconditionally_on_every_pull_request():
+    workflow = _load_branch_ci()
+    assert _reader_guard_placement_errors(workflow) == []
+    step = next(s for s in workflow["jobs"]["smoke"]["steps"] if _runs_reader_guard(s))
+    for node in ("test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+                 "test_reader_guard_runs_unconditionally_on_every_pull_request"):
+        assert f"scripts/test_auto_deploy_dev_pair.py::{node}" in step["run"]
+    # The rest of the delivery diagnostics step keeps its condition and file list.
+    delivery = next(s for s in workflow["jobs"]["smoke"]["steps"]
+                    if s.get("name") == "Run delivery diagnostics and exit-status regressions")
+    assert delivery["if"] == "steps.boundary.outputs.delivery_touched == 'true'"
+    assert "scripts/test_auto_deploy_dev_pair.py \\" in delivery["run"]
+
+
+def _move_guard_to_misc(w):
+    smoke = w["jobs"]["smoke"]["steps"]
+    step = next(s for s in smoke if _runs_reader_guard(s))
+    smoke.remove(step)
+    w["jobs"]["service-suites-misc"]["steps"].append(step)
+
+
+def _guard(w):
+    return next(s for s in w["jobs"]["smoke"]["steps"] if _runs_reader_guard(s))
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda w: _guard(w).update({"if": "steps.boundary.outputs.delivery_touched == 'true'"}),
+    lambda w: _guard(w).update({"if": "steps.boundary.outputs.product_touched == 'true'"}),
+    lambda w: _guard(w).update({"if": "github.event_name == 'push'"}),
+    lambda w: _guard(w).update({"if": "${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}"}),
+    lambda w: _guard(w).update({"continue-on-error": True}),
+    lambda w: _guard(w).pop("continue-on-error"),
+    lambda w: _guard(w).update({"continue-on-error": "${{ github.event_name == 'pull_request' }}"}),
+    lambda w: _guard(w).update({"run": "if [[ \"${{ steps.boundary.outputs.delivery_touched }}\" != true ]]; then exit 0; fi\n"
+                                       + _guard(w)["run"]}),
+    lambda w: _guard(w).update({"run": "git diff --name-only origin/dev | grep -q '^services/' || exit 0\n"
+                                       + _guard(w)["run"]}),
+    lambda w: w["jobs"]["smoke"].update({"if": "needs.docs-only.outputs.docs_only != 'true'"}),
+    lambda w: w["jobs"]["trailers"].update({"if": "github.event_name == 'push'"}),
+    lambda w: w.get("on", w.get(True))["pull_request"].update({"paths": ["services/**"]}),
+    lambda w: w.get("on", w.get(True))["pull_request"].update({"paths-ignore": ["docs/**"]}),
+    lambda w: w.get("on", w.get(True))["pull_request"].update({"branches": ["master"]}),
+    _move_guard_to_misc,
+    lambda w: w["jobs"]["smoke"]["steps"].remove(_guard(w)),
+], ids=["delivery_touched", "product_touched", "event_condition", "docs_only_step",
+        "never_blocks", "blocks_dev_push", "blocks_only_on_push", "shell_boundary_skip", "shell_path_skip", "docs_only_job", "needed_job_condition",
+        "pr_paths", "pr_paths_ignore", "pr_not_dev", "moved_to_other_job", "removed"])
+def test_reader_guard_placement_check_rejects_narrowed_trigger(mutate):
+    workflow = _load_branch_ci()
+    mutate(workflow)
+    assert _reader_guard_placement_errors(workflow)
+
+
+def _scope_edit(source, line):
+    """Insert a no-op assignment into the innermost function enclosing line, or the module."""
+    tree = ast.parse(source)
+    scopes = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and node.lineno <= line <= node.end_lineno]
+    lines = source.splitlines(keepends=True)
+    if not scopes:
+        return source + "\n_CI_READER_GUARD_REPLAY = None\n"
+    first = max(scopes, key=lambda node: node.lineno).body[0]
+    lines.insert(first.lineno - 1, " " * first.col_offset + "_ci_reader_guard_replay = None\n")
+    return "".join(lines)
+
+
+def test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201():
+    """Replay of 2026-12-01 (#8157/#8158/#8161): enclosing-scope edits outside every delivery
+    path changed audited scope_sha256 values; the guard only ran on delivery diffs."""
+    from scripts.component_boundary import classify_paths, load_manifest
+
+    root = Path(__file__).resolve().parents[1]
+    inventory = json.loads((root / BUILD_INPUT_INVENTORY).read_text())
+    candidates = _inventory_candidates(root)
+    live = list(_live_repository_reader_sites())
+    capacity = "services/trade_journey/lifecycle_projector_capacity.py"
+    managed_runs = "docs/deployment/evidence/lifecycle-projector/LIFECYCLE-PROJ-CAPACITY-001/managed-runs"
+    status = "scripts/ai_status.py"
+    # The real audited rows: a retained_reader row and an ai_status.py site in non_reader_audit.
+    retained = [r for r in inventory["directory_walks_and_references"]
+                if r["file"] == capacity and r["expression"] == managed_runs]
+    assert [(r["kind"], r["disposition"]) for r in retained] == [("path_reference", "retained_reader")]
+    reader = next(s for s in live if _reader_site_key(s) == _reader_site_key(retained[0]))
+    audited = {_reader_site_key(r) for r in inventory["directory_walks_and_references"]}
+    walk = next(s for s in live if s["file"] == status and s["kind"] == "walk"
+                and s["expression"] == "os.walk(directory)")
+    assert _reader_site_key(walk) not in audited  # covered only by the compact non_reader_audit
+
+    # Selection: the diff touches no delivery path, and the guard step has no condition.
+    classification = classify_paths(load_manifest(), [capacity, status])
+    assert classification["delivery_touched"] is False
+    assert _reader_guard_placement_errors(_load_branch_ci()) == []
+
+    def replay(*edits):
+        sites = list(live)
+        for site in edits:
+            edited = _scope_edit((root / site["file"]).read_text(), site["line"])
+            sites = [s for s in sites if s["file"] != site["file"]] + list(_reader_sites(site["file"], edited))
+        return _reader_guard_errors(sites, inventory, candidates)
+
+    assert replay() == []
+    capacity_errors = replay(reader)
+    assert f"unaudited reader or changed reader scope: {capacity}:{retained[0]['line']}: {managed_runs}" in capacity_errors
+    assert replay(walk)[0] == "reviewed non-reader set changed; rerun and review the inventory audit"
+    both = replay(reader, walk)
+    assert "reviewed non-reader set changed; rerun and review the inventory audit" in both
+    assert any(e.startswith(f"unaudited reader or changed reader scope: {capacity}:") for e in both)
 
 
 @pytest.mark.parametrize("source", [
