@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-REJECTION-NOTE-NEGATION-20261201",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC4 WP4.3",
+  "delivery": {
+    "repository": "ajoe734/pantheon",
+    "branch": "task/SUP-REJECTION-NOTE-NEGATION-20261201",
+    "base_sha": "3fad3471b6e9ed9c5c30a7ab28175c4874a78cfb",
+    "scope": "Development tooling shared audit predicate; source review pending. No runtime promotion or hosted acceptance performed."
+  },
+  "implementation": [
+    "Keep REVOCATION_NOTE_MARKERS unchanged and interpret each occurrence only in _is_rejection_note, already used by load_approval_record for merge and integration_resume_error.",
+    "Ignore occurrences preceded by whole-word no/not/without/nothing in the same sentence/clause prefix; the internal not in do not merge is never in the prefix.",
+    "Punctuation . ! ? ; comma, newline and but/however/yet/and reset negation scope. Any separate non-negated occurrence still revokes.",
+    "Existing audit rows are interpreted on read. No new event type, waiver, audit rewrite, second marker list, or ai_status.py change.",
+    "Typed reopen/assign and explicit instructions remain non-resumable; an environment blocker alone remains resumable."
+  ],
+  "instance_replay": {
+    "task_id": "FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130",
+    "repository": "ajoe734/execute-plans",
+    "pr": 1144,
+    "approved_head": "dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3",
+    "merge_commit": "dc895af410b1012ab25be65adae9e52cab547fa3",
+    "source": "Read-only projection of nine canonical audit events from coordination-root/archive/logs, accessed locally; no VM, SSH or operator key access.",
+    "archive_segments": [
+      "ai-activity-log.jsonl-c99f69ba3f1aafc5d917e6ed9fedaa2dce6aece7471541be65f1ea3dc312d1b7.gz",
+      "ai-activity-log.jsonl-f0640dfa6f7e7826d236fb51fda47510076b2193e57b11479fcfef83a7688834.gz",
+      "ai-activity-log.jsonl-7fa685ff7b1caf795b93e1015d86fd6802e5be72a3048b9af7216a12b0a7a42a.gz",
+      "ai-activity-log.jsonl-7e2ab856ae060e0b09879253286fb20ba230e938d942dedf264fad55176b6e09.gz"
+    ],
+    "fixture": "scripts/git/test_task_review_merge_gate.py::research_refusals_events",
+    "projection": "Preserve timestamps, actors, messages, exact review binding, event ids, operator mode and milestone tracks/statuses; omit worker transport/lease fields.",
+    "projected_events_sha256": "2bc753258f1bcd910da9652ad8698833a63fb554b28e1338526d3f2817aa4249",
+    "event_sequence": [
+      {
+        "ts": "2026-11-30T15:19:36Z",
+        "type": "handoff",
+        "event_id": "ai-status-event-c76bbdce461b6373112dc7087ecb4f4d0b072ec4924b794550bb8ae82bbfc5b5"
+      },
+      {
+        "ts": "2026-11-30T15:23:47Z",
+        "type": "review_approved",
+        "event_id": "ai-status-event-ac4179f67b0a7ac3bfde013e2da0ac82cf55538d9e1ae486cc838ac7be6a76eb"
+      },
+      {
+        "ts": "2026-11-30T15:39:16Z",
+        "type": "note",
+        "event_id": "ai-status-event-58f586b46efbc5f61f7d8dd17d793f8a714485479d5775b79861c151a5395b58"
+      },
+      {
+        "ts": "2026-11-30T15:54:59Z",
+        "type": "completion_milestone",
+        "event_id": "ai-status-event-12904c6fcbca00ccf47ed454a242a536ed7d61d9d74d71071d76ad4a54e57924"
+      },
+      {
+        "ts": "2026-11-30T15:57:02Z",
+        "type": "completion_milestone",
+        "event_id": "ai-status-event-76ae726e4ad9ac7668e48f9f95e99c9f5724906c517c4e8e0be13537b55bbeb6"
+      },
+      {
+        "ts": "2026-11-30T15:57:42Z",
+        "type": "blocker",
+        "event_id": "ai-status-event-c0b5cbaf0454c5f217d7cc354a74b169d59fa9eddb0b2f35e6b431f744f0bac9"
+      },
+      {
+        "ts": "2026-11-30T16:43:23Z",
+        "type": "note",
+        "event_id": "ai-status-event-eb509e000be4c7c48c16e5b6caa1d1d023e0d557787448fe7247a8bc80e7fd49"
+      },
+      {
+        "ts": "2026-12-01T05:02:55Z",
+        "type": "completion_milestone",
+        "event_id": "ai-status-event-f762bdf0603f3e741e1f3d8cb291e971358b567619fbec2d38af473ee0962f0d"
+      }
+    ],
+    "baseline": {
+      "source_commit": "3fad3471b6e9ed9c5c30a7ab28175c4874a78cfb",
+      "revocation_type": "note:do_not_merge",
+      "non_resumable_revocation": true,
+      "resume_error": "approval was revoked by a non-resumable decision"
+    },
+    "fixed": {
+      "revocation_type": "blocker",
+      "non_resumable_revocation": false,
+      "resume_error": "",
+      "result": "Real history passes audit recovery; local command_resume_integration restores review_approved and resolves the blocker without changing frozen bindings or historical audit bytes. Merge remains blocked until the authorized integration_resumed event clears the blocker."
+    },
+    "instruction_control": "Replace only the 2026-11-30T16:43:23Z note: bare markers and explicit instructions remain non-resumable for merge and resume; command refusal leaves local state and audit unchanged."
+  },
+  "verification": [
+    {
+      "command": "timeout 90s python3 -m unittest scripts.git.test_task_review_merge_gate -q",
+      "exit_code": 0,
+      "result": "129 tests passed in 7.685s"
+    },
+    {
+      "command": "timeout 180s python3 -m unittest scripts.test_ai_status.ReviewApprovedWorkflowTests -q",
+      "exit_code": 0,
+      "result": "176 tests passed in 2.839s"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "check": "Read-only Python comparison of origin/dev module and working-tree module against the identical nine-event fixture",
+      "exit_code": 0,
+      "result": "Baseline incorrectly non-resumable note revocation; fixed resumable blocker."
+    }
+  ],
+  "test_integrity": {
+    "existing_tests_weakened_or_deleted": false,
+    "changed_existing_assertions": [],
+    "fixture_clock_correction": "First new real-history gate test ran with the existing July NOW and failed on future approval. Added an optional now argument to the test helper; only the new November-history cases supply December 1. All existing tests retain the original July clock and assertions."
+  },
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_runtime_writers": 0,
+    "new_runtime_files": 0,
+    "cadence": "Existing audit reads only; no recurring job added.",
+    "hosted_size_and_count": "No additional retained runtime bytes or objects.",
+    "growth_per_day_bytes": 0,
+    "cap": "Existing activity retention unchanged.",
+    "cleanup": "Existing activity retention unchanged; no new runtime resource to clean."
+  },
+  "operator_acceptance_pending": [
+    "Promote the command runtime through the existing governed process to a commit containing this fix and record that runtime commit.",
+    "Coordinator runs resume_integration for FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130; confirm review_approved, then owner finalizes and archives done.",
+    "This evidence records functional local proof only; it does not claim deployed or accepted delivery."
+  ],
+  "residual_findings": []
+}

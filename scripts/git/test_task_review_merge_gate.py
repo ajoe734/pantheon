@@ -106,6 +106,182 @@ def operator_acceptance_event(**overrides: Any) -> dict[str, Any]:
     return event
 
 
+def research_refusals_events(note: str | None = None) -> list[dict[str, Any]]:
+    """Project the nine real #1144 audit events named in this task's brief.
+
+    Extracted read-only from coordination-root/archive/logs on 2026-12-01.
+    Messages, timestamps, actors and exact review identity are unchanged;
+    worker transport/lease fields are omitted. An override replaces only the
+    16:43Z note to prove the same history with an actual review instruction.
+    """
+    events = [{'ts': '2026-11-30T15:19:36Z',
+      'agent': 'Codex',
+      'type': 'handoff',
+      'task_id': 'FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+      'message': 'Handoff to Claude2: PR #1144 head dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3 ready for '
+                 'exact-head review: all nine hosted run shapes and four consumers covered in both '
+                 'locales; 86 tests, typecheck, focused eslint and live-config build passed. '
+                 'Functional evidence committed; hosted acceptance reserved for coordinator after '
+                 'release. No new requests/jobs/writers; auto-merge off.',
+      'event_id': 'ai-status-event-c76bbdce461b6373112dc7087ecb4f4d0b072ec4924b794550bb8ae82bbfc5b5'},
+     {'ts': '2026-11-30T15:23:47Z',
+      'agent': 'Claude2',
+      'type': 'review_approved',
+      'task_id': 'FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+      'message': 'Independent review of PR #1144 head dcc5539: three refusal tokens added to '
+                 'KNOWN_REASON_TOKENS with zh-TW/en-US sentences only under research.demand.reasons; '
+                 "parsing reads header before first ';' (also in Alpha Factory reason selection); "
+                 'survivorship names only false coverage flags, no raw code; over_limit shows '
+                 'symbols/days/cap, over_memory no byte counts; completed zero-try memory/limit cards '
+                 'show muted stop sentence, attempted cards none. Reran 6 focused suites 86/86 pass, '
+                 'typecheck pass. diff_budget: production +39/-5 net +34, test +189/-0 net +189, '
+                 'docs/evidence +104 net +104, exit 0. No test deletions; no new request/job/writer; '
+                 "auto-merge off. Nit: completed-stop regex requires a ':' detail after the token "
+                 '(hosted shapes always carry it). Hosted acceptance reserved for coordinator.',
+      'review_binding': {'base': 'dev',
+                         'head_branch': 'task/FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+                         'head_sha': 'dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3',
+                         'pr': 1144},
+      'event_id': 'ai-status-event-ac4179f67b0a7ac3bfde013e2da0ac82cf55538d9e1ae486cc838ac7be6a76eb'},
+     {'ts': '2026-11-30T15:39:16Z',
+      'agent': 'Human/Ops',
+      'type': 'note',
+      'task_id': 'FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+      'message': '2026-11-30 Human/Ops tooling residual on reviewed FE PR #1144 exact head '
+                 'dcc5539e54c7. The existing #7478 problem-register case recurred in execute-plans. '
+                 'Workflow_dispatch runs 46449815551, 46450110534 and 46451064059 were cancelled as '
+                 'the integrator re-dispatched the same verified proof on its next cycles. Run '
+                 '46452022971 ultimately published the SUCCESS context at 15:35:34Z and the two '
+                 'Component merge gates are progressing. The frontend workflow '
+                 '.github/workflows/pantheon-canonical-review-gate.yml is missing run-name. Its '
+                 'generic display title prevents existing outstanding_gate_dispatch_wait from '
+                 'recognizing a queued exact-head run. Read-only reproduction found no matching run '
+                 'for the real pending title. The exact-head run title made the installed predicate '
+                 'return the existing pending run and excluded an unrelated head. Attach the incident '
+                 'to AUTO-INTEGRATOR-GATE-REDISPATCH-LIVELOCK-20261117 (#7478). The workflow metadata '
+                 'correction belongs to that tooling class. Evidence '
+                 '/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/fe-review-gate-redispatch-1144.c65vsilo/evidence.json '
+                 'SHA256 7b794b62b00f75b0f5fe2e5cb4de0cfa12882e820f7984758ea1eb853b12195c.\n'
+                 '\n'
+                 'Previous exact-head product review:\n'
+                 'Independent review of PR #1144 head dcc5539: three refusal tokens added to '
+                 'KNOWN_REASON_TOKENS with zh-TW/en-US sentences only under research.demand.reasons; '
+                 "parsing reads header before first ';' (also in Alpha Factory reason selection); "
+                 'survivorship names only false coverage flags, no raw code; over_limit shows '
+                 'symbols/days/cap, over_memory no byte counts; completed zero-try memory/limit cards '
+                 'show muted stop sentence, attempted cards none. Reran 6 focused suites 86/86 pass, '
+                 'typecheck pass. diff_budget: production +39/-5 net +34, test +189/-0 net +189, '
+                 'docs/evidence +104 net +104, exit 0. No test deletions; no new request/job/writer; '
+                 "auto-merge off. Nit: completed-stop regex requires a ':' detail after the token "
+                 '(hosted shapes always carry it). Hosted acceptance reserved for coordinator.',
+      'operator_mode': 'local_human_ops',
+      'event_id': 'ai-status-event-58f586b46efbc5f61f7d8dd17d793f8a714485479d5775b79861c151a5395b58'},
+     {'ts': '2026-11-30T15:54:59Z',
+      'agent': 'Human/Ops',
+      'type': 'completion_milestone',
+      'task_id': 'FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+      'track': 'hosted',
+      'status': 'external_wait',
+      'message': 'Original hosted acceptance is pending the first exact hosted FE/BFF release '
+                 'containing execute-plans PR #1144. For /management/experiments/rtask-20261125-014 '
+                 'run the existing read-only readability-only acceptance. Require zero failed run '
+                 'cards without a reason and no enum_code finding for template_search_unavailable, '
+                 'survivorship_unattested, includes_delisted, includes_suspended, '
+                 'market_evaluation_over_memory, or market_evaluation_over_limit. This track records '
+                 'the existing acceptance clause; reviewed source and normal integration stay with the '
+                 'existing owner/reviewer.',
+      'operator_mode': 'local_human_ops',
+      'event_id': 'ai-status-event-12904c6fcbca00ccf47ed454a242a536ed7d61d9d74d71071d76ad4a54e57924'},
+     {'ts': '2026-11-30T15:57:02Z',
+      'agent': 'Human/Ops',
+      'type': 'completion_milestone',
+      'task_id': 'FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+      'track': 'functional',
+      'status': 'done',
+      'message': 'Canonical integrator merged independently approved head '
+                 'dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3 in execute-plans dev as merge '
+                 'dc895af410b1012ab25be65adae9e52cab547fa3 at 2026-11-30 15:55:15Z. GitHub shows all '
+                 'four required contexts green, both exact-head Branch CI executions succeeded, and '
+                 'the official canonical review context is SUCCESS. The served FE release is still the '
+                 'earlier revision. Retain the original read-only readability proof after the first '
+                 'exact release containing this merge.',
+      'operator_mode': 'local_human_ops',
+      'event_id': 'ai-status-event-76ae726e4ad9ac7668e48f9f95e99c9f5724906c517c4e8e0be13537b55bbeb6'},
+     {'ts': '2026-11-30T15:57:42Z',
+      'agent': 'Codex',
+      'type': 'blocker',
+      'task_id': 'FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+      'message': 'Blocked on Human/Ops: Owner finalize gate rejected done: declared hosted completion '
+                 'must be done with evidence. PR #1144 approved head '
+                 'dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3 is merged into dev as '
+                 'dc895af410b1012ab25be65adae9e52cab547fa3; exact approval, frozen manifest, merged '
+                 'ancestry and clean worktree verified, no tests rerun. deployment.json still reports '
+                 'prior FE 36e13adc2e7454017b07eb9b856c9a62d7d3a86e. Coordinator must obtain the exact '
+                 'hosted FE/BFF release containing #1144, run existing read-only readability-only '
+                 'acceptance for /management/experiments/rtask-20261125-014, attach evidence of zero '
+                 'failed run cards without reason and absence of the six declared enum_code tokens, '
+                 'and complete the canonical hosted track before owner done can succeed. No '
+                 'source/review changes required.',
+      'event_id': 'ai-status-event-c0b5cbaf0454c5f217d7cc354a74b169d59fa9eddb0b2f35e6b431f744f0bac9'},
+     {'ts': '2026-11-30T16:43:23Z',
+      'agent': 'Human/Ops',
+      'type': 'note',
+      'task_id': 'FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+      'message': 'FE_EXACT_WORKFLOW_RUN_NAME_RC1_7478. Existing RC1 integration case '
+                 'AUTO-INTEGRATOR-GATE-REDISPATCH-LIVELOCK-20261117 / PR #7478. Frontend PR #1144 '
+                 'experienced three verifier workflow cancellations after retry. The workflow still '
+                 'uses a generic display title for exact-head dispatch. Exact pending run replay with '
+                 'the existing integrator finds the run when the title includes the SHA and ignores a '
+                 'different SHA. Original read-only evidence '
+                 '/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/fe-review-gate-redispatch-1144.c65vsilo/evidence.json '
+                 'SHA256 7b794b62b00f75b0f5fe2e5cb4de0cfa12882e820f7984758ea1eb853b12195c. Official '
+                 'successful verifier '
+                 'https://github.com/ajoe734/execute-plans/actions/runs/46452022971. The existing '
+                 'frontend-owner and development-tooling scopes were checked for active work on this '
+                 'workflow. | Existing product closeout: Owner finalize gate rejected done: declared '
+                 'hosted completion must be done with evidence. PR #1144 approved head '
+                 'dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3 is merged into dev as '
+                 'dc895af410b1012ab25be65adae9e52cab547fa3; exact approval, frozen manifest, merged '
+                 'ancestry and clean worktree verified, no tests rerun. deployment.json still reports '
+                 'prior FE 36e13adc2e7454017b07eb9b856c9a62d7d3a86e. Coordinator must obtain the exact '
+                 'hosted FE/BFF release containing #1144, run existing read-only readability-only '
+                 'acceptance for /management/experiments/rtask-20261125-014, attach evidence of zero '
+                 'failed run cards without reason and absence of the six declared enum_code tokens, '
+                 'and complete the canonical hosted track before owner done can succeed. No '
+                 'source/review changes required.',
+      'operator_mode': 'local_human_ops',
+      'event_id': 'ai-status-event-eb509e000be4c7c48c16e5b6caa1d1d023e0d557787448fe7247a8bc80e7fd49'},
+     {'ts': '2026-12-01T05:02:55Z',
+      'agent': 'Human/Ops',
+      'type': 'completion_milestone',
+      'task_id': 'FE-RESEARCH-REASON-SEARCH-REFUSALS-20261130',
+      'track': 'hosted',
+      'status': 'done',
+      'message': 'Hosted acceptance passed 2026-12-01 04:4xZ (coordinator 46610abf, read-only). Root '
+                 '35 run 46559577049 (backend d1a21275a, frontend 84ab15494, completed success 05:02Z; '
+                 'FE link 20261201T043510Z-84ab1549435b stayed after the verdict) serves execute-plans '
+                 'merge dc895af410b1012ab25be65adae9e52cab547fa3 of approved head '
+                 'dcc5539e54c7c241b5c4b768f05ac5e1bc391ce3 (84ab15494 is 21 commits ahead and 0 '
+                 'behind). Command: node scripts/accept-management-hosted-production.mjs '
+                 '--readability-only true --routes /management/experiments/rtask-20261125-014 with a '
+                 '30-minute dev-login viewer token as BFF_AUTH_TOKEN and PANTHEON_TENANT_ID '
+                 'tenant-dev. Report: 0 failed research runs without a reason; enum_code 0 pages 0 '
+                 'occurrences (12 occurrences before on FE 36e13adc2 with template_search_unavailable '
+                 'survivorship_unattested includes_delisted includes_suspended); none of the six '
+                 'declared codes present. DOM read of the same page: 9 cards; the 3 survivorship '
+                 'refusals (rrun-20261129-038 rrun-20261129-040 rrun-20261130-042) read the plain '
+                 'survivorship sentence with no raw code; completed zero-try rrun-20261128-034 shows '
+                 'the memory stop sentence and rrun-20261129-036 shows 60 symbols 485 days over the '
+                 '5200 symbol-day cap; other cards unchanged. Report sha256 '
+                 '318c680426ad058eab3ec8a7689c6a76f9d1187222e9663beb9b6494016d45e6 kept by the '
+                 'coordinator.',
+      'operator_mode': 'local_human_ops',
+      'event_id': 'ai-status-event-f762bdf0603f3e741e1f3d8cb291e971358b567619fbec2d38af473ee0962f0d'}]
+    if note is not None:
+        events[-2]["message"] = note
+    return events
+
+
 def exact_head_rest_merge(head: str = "b" * 40) -> list[str]:
     return [
         "gh",
@@ -185,13 +361,14 @@ def decide(
     events: Sequence[Mapping[str, Any]] | None = None,
     pr: Mapping[str, Any] | None = None,
     task_id: str = "ABC-001",
+    now: datetime = NOW,
 ) -> gate.GateDecision:
     return gate.gate_for_task(
         task_id,
         pr if pr is not None else open_pr(),
         state={"tasks": list(tasks if tasks is not None else [task_row()])},
         events=list(events if events is not None else [approval_event()]),
-        now=NOW,
+        now=now,
     )
 
 
@@ -235,6 +412,58 @@ class PolicyResolutionTests(unittest.TestCase):
 
 
 class ApprovedPathTests(unittest.TestCase):
+    def test_pr_1144_history_preserves_approval_and_recovers_only_the_blocker(self) -> None:
+        events = research_refusals_events()
+        original = json.dumps(events, sort_keys=True)
+        task_id = events[0]["task_id"]
+        binding = events[1]["review_binding"]
+        task = task_row(id=task_id, reviewer="Claude2", review_binding=binding)
+        now = datetime(2026, 12, 1, 5, 4, tzinfo=timezone.utc)
+        pr = open_pr(number=1144, headRefName=binding["head_branch"],
+                     headRefOid=binding["head_sha"], commits=[{
+                         "oid": binding["head_sha"], "committedDate": "2026-11-30T15:18:00Z",
+                     }])
+        # The diagnostic note before the environment blocker leaves merge open.
+        record = gate.load_approval_record(task_id, events=events[:5])
+        self.assertFalse(record.revoked)
+        self.assertTrue(decide(tasks=[task], events=events[:5], pr=pr, task_id=task_id, now=now).allow_merge)
+        # The full real history still requires the existing blocker recovery.
+        record = gate.load_approval_record(task_id, events=events)
+        self.assertTrue(record.revoked)
+        self.assertEqual(record.revocation_type, "blocker")
+        self.assertFalse(record.non_resumable_revocation)
+        self.assertEqual(gate.integration_resume_error(task, record), "")
+        self.assertFalse(decide(tasks=[task], events=events, pr=pr, task_id=task_id, now=now).allow_merge)
+        resumed = events + [integration_resume_event(
+            task_id=task_id, ts="2026-12-01T05:03:00Z")]
+        self.assertFalse(gate.load_approval_record(task_id, events=resumed).revoked)
+        self.assertTrue(decide(tasks=[task], events=resumed, pr=pr, task_id=task_id, now=now).allow_merge)
+        self.assertEqual(json.dumps(events, sort_keys=True), original)
+
+    def test_pr_1144_history_with_an_instruction_stays_non_resumable(self) -> None:
+        for message in (
+            *gate.REVOCATION_NOTE_MARKERS,
+            "DO NOT MERGE until the hosted probe passes",
+            "do-not-merge: head drift on the PR",
+            "Changes required: tests miss the hosted shape",
+            "changes requested on head abc1234",
+        ):
+            with self.subTest(message=message):
+                events = research_refusals_events(message)
+                task_id = events[0]["task_id"]
+                binding = events[1]["review_binding"]
+                task = task_row(id=task_id, reviewer="Claude2", review_binding=binding)
+                record = gate.load_approval_record(task_id, events=events)
+                self.assertEqual(record.revocation_type, "note:do_not_merge")
+                self.assertTrue(record.non_resumable_revocation)
+                self.assertIn("non-resumable", gate.integration_resume_error(task, record))
+                pr = open_pr(number=1144, headRefName=binding["head_branch"],
+                             headRefOid=binding["head_sha"])
+                decision = decide(tasks=[task], events=events, pr=pr, task_id=task_id,
+                                  now=datetime(2026, 12, 1, 5, 4, tzinfo=timezone.utc))
+                self.assertFalse(decision.allow_merge)
+                self.assertEqual(decision.reason, "approval_revoked")
+
     def test_negated_notes_preserve_merge_and_resume_approval(self) -> None:
         task = task_row(review_binding=approval_binding())
         for message in (
