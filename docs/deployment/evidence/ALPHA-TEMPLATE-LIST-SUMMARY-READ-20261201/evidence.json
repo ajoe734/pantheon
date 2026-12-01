@@ -233,6 +233,11 @@
   ],
   "revision_validation": {
     "scope": "Reviewer-requested evidence compaction only; production and test code unchanged. Current dev merged before renewed review.",
-    "raw_sample_integrity": "Both versions: n, median, nearest-rank p95 and maximum recomputed from all raw samples and exactly match retained summaries. Original 864-line evidence remains retrievable at the immutable commit and SHA-256 above."
+    "raw_sample_integrity": "Both versions: n, median, nearest-rank p95 and maximum recomputed from all raw samples and exactly match retained summaries. Original 864-line evidence remains retrievable at the immutable commit and SHA-256 above.",
+    "focused_command": "timeout 360s env REGISTRY_STORE_BACKEND=memory .venv-pantheon/bin/python -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py --disable-warnings --maxfail=1",
+    "focused_result": "147 passed, 27 warnings in 55.69s; exit 0 (checkout-scoped provisioned Python; after merging dev f4171d032).",
+    "diff_budget_command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+    "diff_budget_result": "Passed after compaction: evidence file under 400 added lines; production +85/-23, tests +187/-0. Final-head command repeated before handoff.",
+    "retained_evidence_integrity": "Deep equality against original manifest after removing only samples and added reference/validation keys; all acceptance/search/compatibility/measurement/hosted/residual content unchanged. Embedded probe, compatibility and benchmark scripts compile."
   }
 }
