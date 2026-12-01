@@ -294,6 +294,31 @@
       "command": "First focused refresh test batch after schedule revision",
       "result": "1 failed,20 passed: old test assumed only != schedule terms and10:30Z broker execution. Updated in declared artifact to check dedicated/manual execution and afternoon exclusion; final run passes.",
       "exit_code": 1
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py; python3 scripts/dev/provision_python_distribution.py --check-only",
+      "result": "Task-scoped .venv-pantheon provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd imports verified without PYTHONPATH",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
+      "result": "160 passed in 32.75s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings",
+      "result": "21 passed, 145 deselected in 6.51s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k whole_market --disable-warnings",
+      "result": "4 passed, 291 deselected in 2.77s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py scripts/test_deploy_nonprod_vm.py -q -k 'not unrelated' --disable-warnings",
+      "result": "timeout exit124; NOT passed. The earlier standalone 50-test workflow batch passed; provisioned-interpreter focused deploy batch passed separately. No assertion failure reported before timeout.",
+      "exit_code": 124
     }
   ]
 }
