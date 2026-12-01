@@ -282,7 +282,7 @@ class IngestDistillationJobQueue(DistillationJobQueue):
 
     Open cost does not grow with the queue file: ``PRAGMA quick_check`` reads every page (about 532 MB on hosted
     on 2026-11-30), so the open reads only the header and the schema (an unreadable or non-SQLite file still fails
-    construction) and the whole-file check runs on one daemon thread afterwards.  A failed background check is
+    construction) and the whole-file check runs on one daemon thread that the runtime starts after its warm-up.  A failed background check is
     logged and fences the queue: every later connection raises the same ``offline recovery required`` error, so
     admission reports ``admission_failed`` and controller catch-up remains the recovery path.
     """
@@ -298,12 +298,8 @@ class IngestDistillationJobQueue(DistillationJobQueue):
         self.integrity_error: str | None = None
         self.integrity_check_s: float | None = None
         self._integrity_thread: threading.Thread | None = None
+        self._integrity_start_lock = threading.Lock()
         super().__init__(*args, **kwargs)
-        if self.open_check == "deferred":
-            self._integrity_thread = threading.Thread(
-                target=self._background_integrity_check, name="distillation-queue-quick-check", daemon=True,
-            )
-            self._integrity_thread.start()
 
     def _open_integrity_check(self, connection: Any) -> None:
         if self.open_check == "full":
@@ -329,7 +325,21 @@ class IngestDistillationJobQueue(DistillationJobQueue):
         _log_queue_integrity({"state": self.integrity_state, "elapsed_s": self.integrity_check_s,
                               "error": self.integrity_error, "path": str(self.path)})
 
+    def start_integrity_check(self) -> None:
+        """Start the whole-file check on one daemon thread (once).  The runtime calls this after its warm-up so the
+        page reads (minutes on a cold page cache: 111 s for 578 MB on the bench VM) never compete with start-up."""
+        import threading
+
+        with self._integrity_start_lock:
+            if self.open_check != "deferred" or self._integrity_thread is not None:
+                return
+            self._integrity_thread = threading.Thread(
+                target=self._background_integrity_check, name="distillation-queue-quick-check", daemon=True,
+            )
+            self._integrity_thread.start()
+
     def wait_integrity_check(self, timeout: float | None = None) -> str:
+        self.start_integrity_check()
         thread = self._integrity_thread
         if thread is not None:
             thread.join(timeout)

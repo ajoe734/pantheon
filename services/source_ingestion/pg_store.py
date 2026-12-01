@@ -450,7 +450,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         try:
             with self._get_connection() as conn:
                 row = conn.execute(
-                    "SELECT GREATEST(c.reltuples, 0)::bigint, pg_total_relation_size(c.oid) "
+                    "SELECT GREATEST(c.reltuples, 0)::bigint, pg_table_size(c.oid) "
                     "FROM pg_class c WHERE c.oid = %s::regclass",
                     (self.table,),
                 ).fetchall()
@@ -460,7 +460,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         if not isinstance(row, (tuple, list, dict)) or len(row) < 2:
             return {}
         values = list(row.values()) if isinstance(row, dict) else list(row)
-        return {"stored_rows_estimate": int(values[0] or 0), "table_bytes": int(values[1] or 0)}
+        try:
+            return {"stored_rows_estimate": int(values[0] or 0), "table_bytes": int(values[1] or 0)}
+        except (TypeError, ValueError):
+            return {}
 
     def reload(self) -> None:
         self.clear()
@@ -478,10 +481,9 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 )
                 rows = cursor.fetchall()
             facts["rows_read"] = len(rows)
-            facts["bytes_read"] = sum(
-                len(p) if isinstance(p, (str, bytes)) else 0
-                for p in ((r[1] if isinstance(r, tuple) else r.get("payload")) for r in rows)
-            )
+            # The SELECT reads every row of the table (heap and TOAST); jsonb arrives parsed, so the table size is the
+            # byte count that was read.
+            facts["bytes_read"] = facts.get("table_bytes", 0)
             records_by_type: Dict[str, list[Any]] = {
                 record_type: [] for record_type in _EVIDENCE_REPLAY_ORDER
             }

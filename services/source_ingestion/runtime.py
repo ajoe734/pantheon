@@ -1082,6 +1082,10 @@ class SourceIngestionRuntime:
         self.controller_readback_warm_error: str | None = None
         with startup.stage("warm_controller_readback"):
             self._warm_controller_readback(clock=startup)
+        # The whole-file queue check reads every page; it starts only now so it never competes with the warm-up.
+        start_queue_check = getattr(self.distillation_job_queue, "start_integrity_check", None)
+        if start_queue_check is not None:
+            start_queue_check()
         startup.total("runtime")
 
     def import_configured_connectors_if_changed(self, *, force: bool = False) -> Any | None:

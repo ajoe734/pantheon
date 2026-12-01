@@ -1,0 +1,493 @@
+"""Construction stages that still grew with stored data after #8123 stay bounded (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201).
+
+Root 35 (backend d1a21275a): ``evidence_repository`` 50.2 s with RSS 290 MB -> 3297 MB (the Postgres owner table
+replayed into process memory) and ``listing_storage_writer_distillation_queue`` 38.4 s (``PRAGMA quick_check``
+reads every page of the 532 MB distillation queue at open).  Counters only, no wall-clock bound:
+
+* the evidence repository holds and fetches nothing at construction, at N and at 2N stored rows; writes still
+  dedupe against the stored rows and every read answers as before;
+* the ingest queue's constructing thread does the same SQLite work for a queue file twice the size; the whole-file
+  check still runs (after construction) and a failure is logged and fences the queue;
+* the combined stage is one stage line each, and readiness rises only after the warm-up.
+
+The real-PostgreSQL tests need ``SOURCE_INGEST_TEST_POSTGRES_DSN`` (or ``TEST_DATABASE_URL``) and are skipped
+without one; the rest run everywhere.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import threading
+import uuid
+from pathlib import Path
+from unittest import mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services.source_ingestion import pipeline
+from services.source_ingestion import runtime as rt
+from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
+from services.source_ingestion.pipeline import IngestDistillationJobQueue
+
+# ----------------------------------------------------------------------------------------------------------------
+# Evidence repository: construction does not read or hold the stored rows.
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _source_payload(i: int, *, tenant: str = "pantheon-dev", dedupe: str | None = None) -> dict:
+    return {"source_id": f"src-{i:06d}", "connector_id": f"collector-c{i % 7}", "source_type": "market",
+            "title": f"t{i}", "content_ref": f"collector://x/{i}", "status": "normalized",
+            "metadata": {"tenant_id": tenant, "source_dedupe_key": dedupe or f"dk-{i}",
+                         "normalized_row": {"close": 100, "symbol": f"{1000 + i}.TW"}},
+            "created_at": "2026-11-27T08:00:00Z"}
+
+
+def _item_payload(i: int, *, tenant: str = "pantheon-dev") -> dict:
+    return {"evidence_item_id": f"ev-{i:06d}", "source_id": f"src-{i:06d}", "item_type": "market_observation",
+            "content_ref": f"collector://x/{i}", "citation_label": f"c{i}", "body": "x" * 64,
+            "metadata": {"tenant_id": tenant, "evidence_dedupe_key": f"ek-{i}"}}
+
+
+class _CountingFakePg:
+    """A psycopg stand-in that serves ``rows`` stored rows and counts every row a statement returns."""
+
+    def __init__(self, stored: int) -> None:
+        self.rows = []
+        for i in range(stored):
+            self.rows.append(("source_record", _source_payload(i)))
+            self.rows.append(("evidence_item", _item_payload(i)))
+        self.rows_returned = 0
+
+    def module(self):
+        fake = self
+
+        class Cursor:
+            def __init__(self, rows):
+                self._rows = rows
+                fake.rows_returned += len(rows)
+
+            def fetchall(self):
+                return self._rows
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+        class Conn:
+            closed = False
+            autocommit = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def close(self):
+                self.closed = True
+
+            def execute(self, sql, params=()):
+                text = " ".join(sql.split())
+                if "FROM pg_class" in text:
+                    return Cursor([(len(fake.rows), 1000 * len(fake.rows))])
+                if text.startswith("SELECT record_type, payload FROM") and "ORDER BY append_id ASC" in text:
+                    return Cursor([(t, json.dumps(p)) for t, p in fake.rows])
+                return Cursor([])
+
+        return mock.MagicMock(connect=lambda dsn, **kw: Conn())
+
+
+def _construct_on_fake(monkeypatch, stored: int) -> tuple[PostgresSourceEvidenceRepository, _CountingFakePg]:
+    monkeypatch.delenv("SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY", raising=False)
+    fake = _CountingFakePg(stored)
+    monkeypatch.setitem(sys.modules, "psycopg", fake.module())
+    repo = PostgresSourceEvidenceRepository(dsn="postgresql://fake@example/db", bootstrap=False)
+    return repo, fake
+
+
+def _held(repo) -> int:
+    return sum(len(getattr(repo, name)) for name in ("_source_records", "_evidence_items", "_bundles",
+                                                      "_knowledge_objects", "_source_dedupe_index",
+                                                      "_evidence_dedupe_index"))
+
+
+def test_doubling_stored_evidence_rows_does_not_double_construction_reads_or_held_rows(monkeypatch):
+    small, fake_small = _construct_on_fake(monkeypatch, 200)
+    large, fake_large = _construct_on_fake(monkeypatch, 400)
+    # Before the repair construction fetched and held every stored row (400 and 800 here).
+    assert fake_small.rows_returned == fake_large.rows_returned <= 1
+    assert _held(small) == _held(large) == 0
+    facts = large.startup_facts
+    assert facts["mode"] == "lazy" and facts["rows_read"] == 0 and facts["bytes_read"] == 0
+    assert facts["stored_rows_estimate"] == 800
+
+
+def test_operator_replay_fallback_reads_everything_and_says_so(monkeypatch):
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY", "1")
+    fake = _CountingFakePg(50)
+    monkeypatch.setitem(sys.modules, "psycopg", fake.module())
+    repo = PostgresSourceEvidenceRepository(dsn="postgresql://fake@example/db", bootstrap=False)
+    assert repo.startup_facts["mode"] == "replay"
+    assert repo.startup_facts["rows_read"] == 100 and repo.startup_facts["bytes_read"] > 0
+    assert len(repo._source_records) == 50 and len(repo._evidence_items) == 50
+
+
+def _pg_dsn() -> str | None:
+    return os.getenv("SOURCE_INGEST_TEST_POSTGRES_DSN") or os.getenv("TEST_DATABASE_URL")
+
+
+@pytest.fixture
+def pg_table():
+    dsn = _pg_dsn()
+    if not dsn:
+        pytest.skip("SOURCE_INGEST_TEST_POSTGRES_DSN not set")
+    psycopg = pytest.importorskip("psycopg")
+    schema = f"sicons_{uuid.uuid4().hex[:10]}"
+    try:
+        yield dsn, f"{schema}.source_evidence"
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def _answers(repo, tenant: str) -> dict:
+    return {
+        "sources": sorted(s.source_id for s in repo.list_source_records(tenant_id=tenant)),
+        "items": sorted(i.evidence_item_id for i in repo.list_evidence_items(tenant_id=tenant)),
+        "by_dedupe": repo.get_source_record_by_dedupe_key("dk-shared", tenant_id=tenant).source_id,
+        "item": repo.get_evidence_item("ev-000001", tenant_id=tenant).source_id,
+        "summary": repo.summarize_evidence_items(tenant_id=tenant)["total"],
+        "page": [s.source_id for s in repo.list_source_records_page(tenant, connector_id="collector-c1", limit=5)[0]],
+    }
+
+
+def test_restarted_lazy_repository_dedupes_and_reads_like_the_replay(pg_table):
+    from services.knowledge.evidence.models import EvidenceItem, EvidenceValidationError
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    dsn, table = pg_table
+    first = PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=False)
+    tenant = "pantheon-dev"
+    first.add_source_record(SourceRecord.from_dict(_source_payload(1, dedupe="dk-shared")))
+    first.add_evidence_item(EvidenceItem.from_dict(_item_payload(1)))
+    for i in range(2, 6):
+        first.add_source_record(SourceRecord.from_dict(_source_payload(i)))
+
+    lazy = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=False)
+    replay = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=True)
+    assert lazy.startup_facts["rows_read"] == 0 and replay.startup_facts["rows_read"] == 6
+    assert _answers(lazy, tenant) == _answers(replay, tenant)
+
+    # A new source id carrying a stored dedupe key resolves to the stored record (no second row), as the replay did.
+    duplicate = SourceRecord.from_dict(_source_payload(99, dedupe="dk-shared"))
+    assert lazy.add_source_record(duplicate).source_id == "src-000001"
+    assert replay.add_source_record(duplicate).source_id == "src-000001"
+    dup_item = EvidenceItem.from_dict({**_item_payload(1), "evidence_item_id": "ev-other"})
+    assert lazy.add_evidence_item(dup_item).evidence_item_id == "ev-000001"
+    with pytest.raises(EvidenceValidationError, match="unknown source_id"):
+        lazy.add_evidence_item(EvidenceItem.from_dict({**_item_payload(7), "source_id": "src-missing"}))
+    assert _answers(lazy, tenant) == _answers(
+        PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=True), tenant
+    )
+    # Only the source-record map the runtime's latest-record readback keeps; no item, bundle or dedupe index.
+    assert _held(lazy) == len(lazy._source_records)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Distillation queue: the constructing thread's SQLite work does not grow with the queue file.
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _fill_queue(path: Path, rows: int) -> None:
+    IngestDistillationJobQueue(path).wait_integrity_check(30) if hasattr(
+        IngestDistillationJobQueue, "wait_integrity_check") else IngestDistillationJobQueue(path)
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            "INSERT INTO distillation_source_versions (source_id, source_digest, event_version, payload_json,"
+            " committed_at) VALUES (?, ?, 'v1', ?, 0)",
+            ((f"s{i}", f"d{i}", "p" * 2000) for i in range(rows)),
+        )
+
+
+def _construct_counting_ops(monkeypatch, path: Path) -> tuple[IngestDistillationJobQueue, int]:
+    """Construct the queue and count SQLite VM steps on connections opened by the constructing thread."""
+    original = sqlite3.connect
+    owner = threading.get_ident()
+    ops = [0]
+
+    def connect(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        if threading.get_ident() == owner:
+            def tick():
+                ops[0] += 1
+                return 0
+            conn.set_progress_handler(tick, 100)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    try:
+        queue = IngestDistillationJobQueue(path)
+    finally:
+        monkeypatch.setattr(sqlite3, "connect", original)
+    return queue, ops[0]
+
+
+def test_doubling_the_queue_file_does_not_double_open_work(tmp_path, monkeypatch):
+    monkeypatch.delenv("SOURCE_INGEST_DISTILLATION_QUEUE_OPEN_CHECK", raising=False)
+    small, large = tmp_path / "small.sqlite3", tmp_path / "large.sqlite3"
+    _fill_queue(small, 1500)
+    _fill_queue(large, 3000)
+    assert large.stat().st_size > 1.8 * small.stat().st_size
+    q_small, ops_small = _construct_counting_ops(monkeypatch, small)
+    q_large, ops_large = _construct_counting_ops(monkeypatch, large)
+    # Before the repair the open ran PRAGMA quick_check over every page: about twice the steps for twice the file.
+    assert ops_large <= ops_small * 1.2 + 5, (ops_small, ops_large)
+    # The whole-file check still runs, after construction and only when started.
+    assert q_small._integrity_thread is None and q_small.integrity_state == "pending"
+    assert q_small.wait_integrity_check(30) == "ok" and q_large.wait_integrity_check(30) == "ok"
+
+
+def test_failed_background_check_is_logged_and_fences_the_queue(tmp_path, monkeypatch, capsys):
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    monkeypatch.delenv("SOURCE_INGEST_DISTILLATION_QUEUE_OPEN_CHECK", raising=False)
+    original = sqlite3.connect
+
+    class Corrupt(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "PRAGMA quick_check":
+                return super().execute("SELECT 'invalid page number 7'")
+            return super().execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: original(*a, **k, factory=Corrupt))
+    queue = IngestDistillationJobQueue(tmp_path / "queue.sqlite3")  # before the repair: raised here
+    assert queue.wait_integrity_check(30) == "failed"
+    assert "offline recovery required" in queue.integrity_error
+    with pytest.raises(sqlite3.DatabaseError, match="offline recovery required"):
+        queue.count()
+    record = SourceRecord.from_dict(_source_payload(1))
+    admissions = pipeline.admit_normalized_records_to_distillation(queue, [record])
+    assert admissions[record.source_id]["status"] == "admission_failed"
+    lines = [json.loads(x) for x in capsys.readouterr().err.splitlines() if x.startswith("{")]
+    logged = [e for e in lines if e.get("event") == "source_ingest_distillation_queue_integrity"]
+    assert logged and logged[-1]["state"] == "failed" and "offline recovery required" in logged[-1]["error"]
+
+
+def test_unreadable_queue_file_still_fails_construction(tmp_path):
+    path = tmp_path / "queue.sqlite3"
+    path.write_bytes(b"not a sqlite database at all" * 200)
+    with pytest.raises(sqlite3.DatabaseError):
+        IngestDistillationJobQueue(path)
+
+
+def test_full_open_check_fallback_runs_quick_check_before_return(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_INGEST_DISTILLATION_QUEUE_OPEN_CHECK", "full")
+    path = tmp_path / "queue.sqlite3"
+    _fill_queue(path, 10)
+    queue, _ = _construct_counting_ops(monkeypatch, path)
+    assert queue.open_check == "full" and queue.integrity_state == "ok" and queue._integrity_thread is None
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Runtime: one stage line each, RSS before and after, readiness only after the warm-up.
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def test_split_stage_lines_and_readiness_after_warm_up(tmp_path, monkeypatch, capsys):
+    data = tmp_path / "data"
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(data))
+    monkeypatch.delenv("SOURCE_INGEST_INSTRUMENT_AUTHORITY_SUMMARY_PATH", raising=False)
+    seen: dict = {}
+
+    class Watching(rt.SourceIngestionRuntime):
+        def _dlq_readback_summary(self):
+            seen["ready_during"] = self.controller_readback_ready
+            return super()._dlq_readback_summary()
+
+    capsys.readouterr()
+    runtime = Watching(data_dir=data)
+    try:
+        assert seen == {"ready_during": False} and runtime.controller_readback_ready is True
+        lines = [json.loads(x) for x in capsys.readouterr().err.splitlines() if x.startswith("{")]
+        stages = {e["stage"]: e for e in lines if e.get("event") == "source_ingest_startup_stage"}
+        assert "listing_storage_writer_distillation_queue" not in stages
+        for name in ("hosted_listing", "market_data_storage_writer", "distillation_job_queue", "evidence_repository"):
+            assert "rss_before_mb" in stages[name] and "rss_mb" in stages[name]
+        order = [e["stage"] for e in lines if e.get("event") == "source_ingest_startup_stage"]
+        assert order.index("hosted_listing") < order.index("market_data_storage_writer") < order.index(
+            "distillation_job_queue") < order.index("warm_controller_readback")
+        assert stages["distillation_job_queue"]["open_check"] == "deferred"
+        # The whole-file check starts after the warm-up and finishes on its own thread.
+        assert runtime.distillation_job_queue._integrity_thread is not None
+        assert runtime.distillation_job_queue.wait_integrity_check(30) == "ok"
+        from services.source_ingestion.main import create_app  # module import builds the default runtime
+
+        assert TestClient(create_app(runtime)).get("/livez").status_code == 200
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Manual measurements (not tests; pytest collects only test_* functions).  Numbers are in the evidence file.
+# Run each mode in its own process so peak RSS is that mode's alone.
+#
+#   python -m services.source_ingestion.tests.test_cold_start_construction_stages bench-queue-fill PATH MB
+#     Writes a distillation queue SQLite file of about MB megabytes (hosted on 2026-11-30: 532 MB).
+#   python -m services.source_ingestion.tests.test_cold_start_construction_stages bench-queue-open PATH full|deferred [cold]
+#     "cold" evicts the file from the page cache first (posix_fadvise DONTNEED); default reads it into cache first.
+#     Times IngestDistillationJobQueue construction (and, for deferred, the background whole-file check).
+#   python -m services.source_ingestion.tests.test_cold_start_construction_stages bench-evidence-fill DSN SCHEMA SCALE
+#     Fills SCHEMA.source_evidence in a throwaway PostgreSQL (never the hosted one) with the 2026-11-30 hosted row
+#     count times SCALE in the hosted type mix (test_cold_start_stage_bounds._bench_evidence_fill).
+#   python -m services.source_ingestion.tests.test_cold_start_construction_stages bench-evidence-open DSN SCHEMA replay|lazy|sync
+#     Times PostgresSourceEvidenceRepository construction; "sync" also times the source-record load the
+#     runtime's warm_latest_record stage makes from a lazy repository (SourceIngestionRuntime._sync_and_list_source_records).
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _peak_rss_mb() -> float:
+    import resource
+
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+
+
+def bench_queue_fill(argv: list[str]) -> dict:
+    path, mb = Path(argv[0]), float(argv[1])
+    queue = IngestDistillationJobQueue(path, open_check="full")
+    del queue
+    payload = json.dumps({"metadata": {"tenant_id": "pantheon-dev", "normalized_row": {"x": "y" * 3000}},
+                          "source_type": "market"})
+    i = 0
+    with sqlite3.connect(path) as conn:
+        while path.stat().st_size < mb * 1024 * 1024:
+            conn.executemany(
+                "INSERT INTO distillation_source_versions (source_id, source_digest, event_version, payload_json,"
+                " committed_at) VALUES (?, ?, 'v1', ?, 0)",
+                ((f"s{i + k}", f"d{i + k}", payload) for k in range(5000)),
+            )
+            conn.commit()
+            i += 5000
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    out = {"path": str(path), "bytes": path.stat().st_size, "rows": i}
+    print(json.dumps(out))
+    return out
+
+
+def bench_queue_open(argv: list[str]) -> dict:
+    import time
+
+    path, mode = Path(argv[0]), argv[1]
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            fd = os.open(f"{path}{suffix}", os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            if len(argv) > 2 and argv[2] == "cold":  # evict the file's pages: a start after the cache was reclaimed
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            else:  # warm: measure SQLite work, not the first disk read
+                while os.read(fd, 1 << 22):
+                    pass
+        finally:
+            os.close(fd)
+    rss0 = _peak_rss_mb()
+    t0 = time.perf_counter()
+    queue = IngestDistillationJobQueue(path, open_check=mode)
+    out = {"mode": mode, "bytes": path.stat().st_size, "construct_s": round(time.perf_counter() - t0, 3),
+           "peak_rss_before_mb": rss0, "peak_rss_after_construct_mb": _peak_rss_mb()}
+    if mode == "deferred":
+        out["background_state"] = queue.wait_integrity_check(600)
+        out["background_check_s"] = queue.integrity_check_s
+        out["peak_rss_after_background_mb"] = _peak_rss_mb()
+    print(json.dumps(out))
+    return out
+
+
+def bench_evidence_fill(argv: list[str]) -> dict:
+    import psycopg
+
+    from services.source_ingestion.tests.test_cold_start_stage_bounds import _bench_evidence_fill
+
+    dsn, schema, scale = argv[0], argv[1], float(argv[2])
+    table = f"{schema}.source_evidence"
+    PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=False)  # bootstrap the empty table
+    counts = _bench_evidence_fill(dsn, table, scale)
+    with psycopg.connect(dsn) as conn:
+        size = conn.execute("SELECT pg_total_relation_size(%s::regclass)", (table,)).fetchone()[0]
+    out = {"scale": scale, "rows": sum(counts.values()), "rows_by_type": counts, "table_bytes": size}
+    print(json.dumps(out))
+    return out
+
+
+def bench_evidence_open(argv: list[str]) -> dict:
+    import time
+
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    dsn, schema, mode = argv[0], argv[1], argv[2]
+    table = f"{schema}.source_evidence"
+    rss0 = _peak_rss_mb()
+    t0 = time.perf_counter()
+    repo = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=(mode == "replay"))
+    out = {"mode": mode, "construct_s": round(time.perf_counter() - t0, 3), "peak_rss_before_mb": rss0,
+           "peak_rss_after_construct_mb": _peak_rss_mb(), "startup_facts": repo.startup_facts}
+    if mode == "sync":
+        t1 = time.perf_counter()
+        with repo._get_connection() as conn:
+            rows = conn.execute(
+                f"SELECT append_id, payload FROM {table} WHERE record_type = %s ORDER BY append_id ASC",
+                ("source_record",),
+            ).fetchall()
+        for row in rows:
+            rec = SourceRecord.from_dict(row[1] if isinstance(row[1], dict) else json.loads(row[1]))
+            repo._source_records[rec.source_id] = rec
+        out.update({"source_record_load_s": round(time.perf_counter() - t1, 3), "source_records": len(rows),
+                    "peak_rss_after_source_records_mb": _peak_rss_mb()})
+    print(json.dumps(out, default=str))
+    return out
+
+
+def bench_writer_open(argv: list[str]) -> dict:
+    """Times MarketDataStorageWriter construction over WORKDIR with PARTITIONS keyed tw_broker_top partitions
+    (hosted retention: about 500 sessions of 2.15 to 2.62 MB gzip; every partition holds both sides)."""
+    import gzip
+    import time
+
+    from services.source_ingestion.daily_bars_store import KEYED_DATASETS, keyed_dataset_dir
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    work, partitions = Path(argv[0]), int(argv[1])
+    root = work / "market_data_store"
+    (root / "normalized" / "tw_broker_top").mkdir(parents=True, exist_ok=True)
+    base = keyed_dataset_dir(root, "tw_broker_top")
+    (base / "_manifest").mkdir(parents=True, exist_ok=True)
+    key_fields = list(KEYED_DATASETS["tw_broker_top"].key_fields)
+    size = 0
+    for d in range(partitions):
+        day = f"d{d:05d}"
+        rel = f"date={day}/part-0.jsonl.gz"
+        (base / f"date={day}").mkdir(parents=True, exist_ok=True)
+        with gzip.open(base / rel, "wt", encoding="utf-8") as handle:
+            for sym in range(2000):
+                for side in ("buy", "sell"):
+                    for rank in range(1, 21):
+                        handle.write(json.dumps({"symbol": f"{1000 + sym}", "side": side, "rank": rank,
+                                                 "trade_date": day, "broker_id": f"b{rank}",
+                                                 "volume": 1234 + rank}) + "\n")
+        size += (base / rel).stat().st_size
+        (base / "_manifest" / f"date={day}.json").write_text(
+            json.dumps({"key_fields": key_fields, "files": [{"path": rel}]}))
+    t0 = time.perf_counter()
+    MarketDataStorageWriter(root)
+    out = {"partitions": partitions, "partition_bytes": size, "construct_s": round(time.perf_counter() - t0, 3)}
+    print(json.dumps(out))
+    return out
+
+
+if __name__ == "__main__":
+    _commands = {"bench-queue-fill": bench_queue_fill, "bench-queue-open": bench_queue_open,
+                 "bench-writer-open": bench_writer_open,
+                 "bench-evidence-fill": bench_evidence_fill, "bench-evidence-open": bench_evidence_open}
+    _commands[sys.argv[1]](sys.argv[2:])

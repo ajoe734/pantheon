@@ -1,0 +1,88 @@
+{
+  "task_id": "SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "domain_owner": "cb4f6795",
+  "base": "origin/dev 52a428612 (branch task/SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201)",
+  "hosted_behavior_claimed": false,
+  "hosted_proof_pending": "acceptance 6: the next Root after deploy; quote its Started-to-Healthy seconds, every source_ingest_startup_stage line and the source_ingest_startup_total line, and warm_instrument_authority from a start that is not the first after a deploy (Root 36 46580225350 is the first candidate). No hosted service was restarted or recreated and no worker has hosted access.",
+  "baseline_root_35": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46559577049",
+    "backend": "d1a21275a (#8123 and #8114)",
+    "started_to_healthy_s": 133,
+    "stages_s": {"module_import": 2.3, "schedule_store": 16.5, "connector_stores": 1.0, "evidence_repository": 50.2, "dlq_spill_load": 0.9, "latest_market_snapshot_store": 0.8, "warm_snapshot_lookup": 0.005, "listing_storage_writer_distillation_queue": 38.4, "import_configured_connectors": 1.9, "warm_instrument_authority": 13.6, "warm_controller_readback": 14.0},
+    "evidence_repository_facts": "PostgresSourceEvidenceRepository, 60415 evidence items, 52802 source records, RSS 290 MB -> 3297 MB",
+    "app_ready_s": 126.4,
+    "process_age_s": 130.3,
+    "rss_mb": 3481
+  },
+  "acceptance_1_stage_split": {
+    "before": "one source_ingest_startup_stage line named listing_storage_writer_distillation_queue (38.4 s)",
+    "after": "three lines: hosted_listing (bytes of the listing state file), market_data_storage_writer, distillation_job_queue (bytes, wal_bytes, open_check); every stage line now also carries rss_before_mb next to rss_mb",
+    "evidence_repository_line_after": "backend, mode (lazy|replay), rows_read, bytes_read, source_records and evidence_items held in memory, stored_rows_estimate and table_bytes (catalogue reads), rss_before_mb, rss_mb"
+  },
+  "acceptance_2_what_grows": {
+    "method": "python -m services.source_ingestion.tests.test_cold_start_construction_stages bench-* (module comment lists every command); throwaway postgres:16-alpine on tmpfs, loopback only, never the hosted database; one process per measurement so peak RSS is that measurement's alone; the evidence mix is the 2026-11-25 hosted type mix at the 2026-11-30 row count (158,971); local rows carry about half the bytes of hosted rows (hosted 569 MB vs 262 MB local at the same row count), so hosted time and RSS are larger than the local numbers below",
+    "hosted_listing": {"grows_with_stored_data": false, "why": "constructor stores paths and flags; the dated state file is read on first use through a stat-keyed cache; measured 0.000 s"},
+    "market_data_storage_writer": {
+      "grows_with_stored_data": "slightly: DailyBarsStore.__init__ runs keyed_broker_top_needs_repair, one manifest read plus the first lines of one gzip file per keyed tw_broker_top partition",
+      "local": {"50_partitions": "0.020 s", "100_partitions": "0.065 s"},
+      "estimate_at_hosted_retention": "about 0.7 ms per partition x about 500 partitions = about 0.35 s",
+      "decision": "left as is; below any budget that matters"
+    },
+    "distillation_job_queue": {
+      "grows_with_stored_data": "yes, linearly with the SQLite file: PRAGMA quick_check at open reads every page",
+      "local_bench_file": "synthetic outbox-free queue (distillation_source_versions rows of about 4 KB), 578,396,160 bytes (hosted 532 MB on 2026-11-30) and 1,136,332,800 bytes (twice that)",
+      "before_warm_page_cache": {"578 MB": "0.474 s", "1136 MB": "0.878 s"},
+      "before_cold_page_cache_posix_fadvise_DONTNEED": {"578 MB": "111.347 s", "1136 MB": "199.840 s"},
+      "after": {"construct_578MB_warm": "0.003 s", "construct_1136MB_warm": "0.003 s", "construct_578MB_cold": "0.010 s", "background_check_578MB_cold": "111.06 s on its own thread, started after the warm-up", "peak_rss_mb_after_construct": "72.5 to 72.9 (before 72.3 to 72.5)"},
+      "reading": "hosted measured 38.4 s for the three stages together; the 38 s is page reads, which depend on how much of the queue file the host page cache still holds (0.5 s hot, 111 s fully cold for 578 MB on the bench VM). The repaired open does not read the file at all."
+    },
+    "evidence_repository": {
+      "grows_with_stored_data": "yes, linearly: SELECT of every row ORDER BY append_id, fetchall, deserialize, replay into six in-memory dicts",
+      "before": {"158,968 rows / 261.6 MB table": {"construct_s": 10.673, "peak_rss_mb": 1040.2, "rss_growth_mb": 967.9}, "317,940 rows / 522.4 MB table": {"construct_s": 22.457, "peak_rss_mb": 2001.1, "rss_growth_mb": 1929.0}},
+      "after": {"158,968 rows": {"construct_s": 0.116, "peak_rss_mb": 86.5, "rss_growth_mb": 14.0, "rows_read": 0, "bytes_read": 0}, "317,940 rows": {"construct_s": 0.117, "peak_rss_mb": 86.6, "rss_growth_mb": 14.2, "rows_read": 0, "bytes_read": 0}},
+      "reading": "doubling the stored rows doubled the replay (10.7 -> 22.5 s, +0.97 -> +1.93 GB) and leaves the lazy construction unchanged (0.116 -> 0.117 s, +14 MB): the remaining 0.12 s is the bootstrap DDL checks and two catalogue reads"
+    }
+  },
+  "acceptance_3_repair": {
+    "evidence_repository": "PostgresSourceEvidenceRepository no longer replays at construction (mode lazy by default). Every read already queried PostgreSQL; the replay only fed the inherited in-memory dedupe and existence checks on writes. Writes now dedupe against the indexed owner rows: add_source_record and add_evidence_item look the dedupe key up through the existing _read_by_dedupe (source_evidence_dedupe_lookup_idx), add_evidence_item and add_bundle and add_knowledge_object check references through the existing indexed get_* reads, and nothing but source records is retained (source records are mirrored into the map the runtime's latest-record readback keeps, because an upsert keeps its append_id and the readback's append_id cursor would otherwise miss an in-place update). SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY=1 restores the full replay (operator fallback, startup_replay=True).",
+    "distillation_job_queue": "IngestDistillationJobQueue opens with PRAGMA schema_version and a read of sqlite_master (an unreadable or non-SQLite file still fails construction) and runs the base class's PRAGMA quick_check on one daemon thread that the runtime starts after its warm-up so the page reads never compete with start-up. A failed check logs a source_ingest_distillation_queue_integrity line and fences the queue: every later connection raises the same 'offline recovery required' DatabaseError, admission reports admission_failed and controller catch-up stays the recovery path. SOURCE_INGEST_DISTILLATION_QUEUE_OPEN_CHECK=full restores the blocking check. The base DistillationJobQueue used by the controller and the distillation worker is unchanged.",
+    "behaviour_change_to_review": "a corrupt queue file whose header and schema read fine no longer stops the source-ingest process at start; it is found by the background check, logged, and fenced. Readiness does not wait for the whole-file check.",
+    "unchanged": "dedupe answers, readbacks and /readyz answers; the warm-up still finishes before /readyz turns 200 (test_split_stage_lines_and_readiness_after_warm_up and the existing test_warm_up_raises_readiness_only_after_it_completes_and_logs_each_stage); schedule_store (16.5 s, 183 MB) stays with the WP3.1 retention row and is not touched"
+  },
+  "acceptance_4_target_and_floor": {
+    "estimate_for_hosted_not_a_hosted_claim": "Root 35 app_ready 126.4 s minus evidence_repository 50.2 s minus the combined stage 38.4 s plus the source-record load that warm_latest_record now makes (about 2 to 4 s, below) gives about 40 s on the first start after a deploy; a later start also reads the authority summary (warm_instrument_authority 13.6 s on the first start of Root 35 only) so it is lower. The hosted lines decide; the target is container start to app_ready at most 90 s.",
+    "measured_floor_that_remains_and_grows": {
+      "stage": "warm_latest_record (_sync_and_list_source_records): the controller readback ranks every stored source record per connector, so the first call loads all source records into memory (one SELECT of record_type=source_record)",
+      "local_bench": {"44,235 source records": {"load_s": 1.681, "rss_growth_mb": 219.0}, "88,471 source records": {"load_s": 4.02, "rss_growth_mb": 428.0}},
+      "before": "this load happened inside the 50.2 s replay (replay also loaded evidence items, bundles and knowledge objects, about 72 percent of the rows)",
+      "growth_per_day": "source records are about 28 percent of the roughly 6,000 rows a day (2026-11-25 to 2026-11-30), about 1,700 a day: about +0.07 s and +8 MB of startup RSS a day locally, twice that with hosted-size payloads (about +0.13 s and +16 MB a day)",
+      "why_not_bounded_here": "the per-connector ranking key depends on the latest completed run per connector, the active symbol set and collector session dates, so a persisted per-connector winner cannot be reused across starts without a new projection and its ranking tests; that is a separate task. No persisted projection was added in this task, so nothing is registered in storage-manifest.json (acceptance 4 and the projection part of acceptance 5 do not apply)."
+    },
+    "rss_growth_bound": "after the repair startup RSS grows only with source records (about 5 KB each locally), no longer with evidence items, bundles and knowledge objects"
+  },
+  "acceptance_5_tests": {
+    "file": "services/source_ingestion/tests/test_cold_start_construction_stages.py (8 tests)",
+    "fail_on_origin_dev": "7 of 8 fail on origin/dev code (git archive of origin/dev services/ plus this file); test_unreadable_queue_file_still_fails_construction passes on both by design. Failure reasons: construction fetched 400 then 800 rows for 200 then 400 stored pairs (doubled); the queue's constructing thread ran 217 then 420 SQLite steps for a queue file twice the size (doubled); a failed quick_check raised from the constructor; the stage line names, rss_before_mb, startup_facts and wait_integrity_check did not exist",
+    "pass_after": "8 of 8 with SOURCE_INGEST_TEST_POSTGRES_DSN set (the real-PostgreSQL restart/dedupe test is skipped without it)",
+    "projection_fallback": "no persisted projection exists in this repair; the operator fallbacks SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY=1 and SOURCE_INGEST_DISTILLATION_QUEUE_OPEN_CHECK=full are tested (test_operator_replay_fallback_reads_everything_and_says_so, test_full_open_check_fallback_runs_quick_check_before_return)",
+    "existing_tests_adjusted": "test_postgres_evidence_repository_reload_preserves_reference_validation and test_mock_unit_reload_uses_constant_connection assert the replay itself and now construct with startup_replay=True",
+    "regression_batches_passed": [
+      "services/source_ingestion/test_service.py, test_pg_store.py, test_postgres_store.py, tests/test_pg_connection_reuse.py, tests/test_cold_start_construction_stages.py, tests/test_cold_start_stage_bounds.py, tests/test_source_evidence_lookup_plans.py: 109 passed",
+      "tests/test_distillation_queue_lifetime.py: passed (the base queue still runs quick_check before any schema write)"
+    ]
+  },
+  "acceptance_7_register": "docs/operations/problem-register.md: instance appended to the source-ingest cold start class row",
+  "files": [
+    "services/source_ingestion/pg_store.py",
+    "services/source_ingestion/pipeline.py",
+    "services/source_ingestion/distillation_worker.py",
+    "services/source_ingestion/runtime.py",
+    "services/source_ingestion/test_postgres_store.py",
+    "services/source_ingestion/tests/test_pg_connection_reuse.py",
+    "services/source_ingestion/tests/test_cold_start_construction_stages.py",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201/evidence.json"
+  ]
+}
