@@ -196,6 +196,34 @@
   "review_revision": {
     "request": "Claude2 reopen at 9f0cdd551: evidence exceeds 400 added lines; README omits recorded event-order fixture",
     "change": "replace bulky EXPLAIN output with digest and immutable git reference; preserve all per-query verdicts/timings, pass counts, index budget, assertion rationale and residuals; README names both fixture dates",
-    "runtime_change": "none in this revision"
+    "runtime_change": "none in this revision",
+    "validation": [
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python -m pytest -q acceptance/test_trade_journey_readable_probe.py",
+        "exit_code": 0,
+        "passed": 12,
+        "duration_seconds": 0.44
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "passed": true,
+        "failures": []
+      },
+      {
+        "check": "Re-extract raw plans from source_git_commit/source_path; canonicalize as documented; verify SHA-256/bytes and local artifact; compare all original evidence fields except raw plans",
+        "exit_code": 0,
+        "result": "all original summaries, measurements, validation, budgets, assertion rationale and residuals unchanged"
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base b30b77c57 --head HEAD",
+        "exit_code": 0,
+        "result": "evidence below 400 added lines; same check with --base origin/dev passed"
+      },
+      {
+        "command": "git diff --check origin/dev...HEAD",
+        "exit_code": 0
+      }
+    ]
   }
 }
