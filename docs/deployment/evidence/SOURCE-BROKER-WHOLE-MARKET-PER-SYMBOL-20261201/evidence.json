@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Claude",
   "register_class": "WP3.1/WP3.3 tw_broker_top whole market (market-data owner cb4f6795)",
-  "delivery_state": "Unmerged PR #8175; latest dev synced and scoped build-input-inventory.json audit refreshed under governed exact-file artifact-contract addition; fresh exact-head Claude review and CI required. No deployment or hosted acceptance claimed.",
+  "delivery_state": "Unmerged PR #8175; synced onto origin/dev e5cdd3421 (PR #8197) and reconciled scoped build-input-inventory.json +2 runtime-walk delta (304 -> 306, sha256 03414868...); fresh exact-head Claude review and CI required. No deployment or hosted acceptance claimed.",
   "operator_decision": "2026-12-01: use per-symbol collection on the current FinMind plan; no upgrade. Hosted workers are read-only and must not dispatch deployment/refresh workflows. Two-year bulk backfill stays disabled and out of scope.",
   "acceptance": {
     "1_current_plan_collection": {
@@ -305,6 +305,24 @@
       {"command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev..HEAD", "result": "Passed; storage manifest failures=[]; zero production diff vs d7bb98c74", "exit_code": 0}
     ],
     "residual_findings": "Pre-existing origin/dev build-input-inventory drift between PR #8199 head 9858bf0bf and origin/dev f4171d032 (PR #8169 service.py retained_reader scope + PR #8184 collector non-reader scopes) was audited and reconciled in build-input-inventory.json (related to WP1.4 / DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 / CI-READER-GUARD-ON-SCANNED-CHANGES-20261201). Existing hosted measurement and shared-lease residual findings remain open under WP3.1/WP3.3; worker performed no deploy/refresh dispatch.",
+    "review_status": "Superseded by dev_8197_rebase_20261201 after PR #8197 merged onto origin/dev e5cdd3421."
+  },
+  "dev_8197_rebase_20261201": {
+    "previous_approved_head": "7018d5b659044c9336d7bdc0409d9709f2795043",
+    "integrated_dev": "e5cdd342124bcc2928c28eba8b0b8d94007c5204",
+    "dev_merge_commit": "e5edd7b57dd06fa2cf82694f36d6e16795cfca5b",
+    "conflict_resolution": "Merged origin/dev e5cdd3421 (PR #8197, 352 audited reader sites, 0 guard violations). Only build-input-inventory.json conflicted (1 hunk); docs/operations/problem-register.md merged cleanly. Preserved #8197 tooling and current inventory classifications (including retained_reader service.py lines 7721/15026 and scripts/ci_docs_only_change.py:44 non-reader site); reconciled only this branch's existing +2 outside_candidates delta in finmind_broker_backfill.py (354 live sites total; non_reader_audit 304/9b1e6eb5fc652333b7193d07b7db8005cfe1d6c00b2e4d03ebea9ccadb0d64cf -> 306/034148681c3472f558cfea44bcecc90d0a91c5b73292c25eba3a6877f41c251d; outside_candidates 121 -> 123). Zero diff on all reviewed production, test, storage-manifest, and workflow files vs 7018d5b65.",
+    "validation": [
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request", "result": "3 passed in 38.79s (exact Branch CI unconditional reader guard)", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_auto_deploy_dev_pair.py", "result": "206 passed in 46.96s", "exit_code": 0},
+      {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_ci_docs_only_change.py scripts/test_branch_ci_gate_selection.py", "result": "55 passed, 3 subtests passed in 4.23s (#8197 tooling preserved)", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py", "result": "160 passed in 35.80s (23 per-symbol standalone also 23 passed in 4.55s)", "exit_code": 0},
+      {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_tw_market_refresh.py -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker'; -k 'summary or broker'; scripts/test_deploy_nonprod_vm.py -k 'broker or whole_market'", "result": "21 passed (10.12s), 22 passed (13.28s), and 11 passed (14.22s)", "exit_code": 0},
+      {"command": "SOURCE_INGEST_DATA_DIR=<tmp> timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_readback_provenance.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py", "result": "57 passed in 8.05s; shared_budget_written=NO", "exit_code": 0},
+      {"command": "python3 scripts/check_storage_manifest.py; bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev; git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --task-id SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201", "result": "All passed; storage manifest failures=[]; zero production diff vs 7018d5b65", "exit_code": 0},
+      {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_tw_market_refresh.py", "result": "Timed out at exit 124 after 98 progress dots (0 failures observed; NOT counted as passed); focused 21-test broker and 22-test summary/broker batches above passed", "exit_code": 124}
+    ],
+    "residual_findings": "Existing hosted measurement (AC7) and shared-lease residual findings remain open under WP3.1/WP3.3; no new defect introduced. Worker performed no deploy/refresh dispatch.",
     "review_status": "Ready for fresh exact-head Claude review; prior approval is not reused."
   }
 }
