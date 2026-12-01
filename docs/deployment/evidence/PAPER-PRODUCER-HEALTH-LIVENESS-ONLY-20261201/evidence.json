@@ -1,0 +1,178 @@
+{
+  "task_id": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "recorded_at": "2026-12-01T03:48:08.188646+00:00",
+  "delivery_state": "unmerged; BFF functional-reader repair locally validated for fresh independent Claude review on original PR #8147; hosted AC7 pending",
+  "register_class": "RC1 / WP1.3 paper-signal-producer health row; precedent CONSULTATION-HEALTHCHECK-DEAD-LETTER-NOT-LIVENESS-20261118 (#7582)",
+  "base_commit": "974ba2921ae1b8c8d31388fd7a7fdd74c26a23d4",
+  "scope": [
+    "Container status ok after each completed iteration, including caught binding/dependency failures; startup_gap remains degraded and shared worker_health still enforces first tick, mtime TTL and paper-only markers.",
+    "functional_status, functional_reasons keyed by active binding id plus one tick/startup key, functional_degraded_since for continuous failure (unchanged across reason changes, cleared on recovery).",
+    "Existing degraded_bindings, retired_binding_issues, settlement_waits, last_failure_reason/at retained; tick exceptions discard previous/partial binding diagnostic snapshots. A deadline reports unfinished active ids with the current timeout reason.",
+    "Originating failure paths use transition-only binding warnings; successful ticks log recovery once. Per-tick observed reasons prevent repeated alternating lifecycle/journey failures from flooding logs. Main-loop tick failures/recovery log once on change.",
+    "Overall Linux main-thread SIGALRM deadline spans discovery, production, external reads/writes and Agora consumer. BaseException subclass bypasses broad dependency Exception catches; no thread or child work continues after the deadline. Completion heartbeat is stamped after unwind.",
+    "Executable read-only acceptance/probes/paper-producer-functional is automatically discovered by the existing post-switch stage. Local health-file read or existing pinned dev SSH + docker exec reads only the running producer health file. No change to workflow, pre-switch gates or rollback.",
+    "Probe exits 77 before the first completed tick (or missing transport), passes ok or continuous degradation <600 s, fails >=600 s with reasons; fails malformed state, stale heartbeat or unsafe marker.",
+    "Existing BFF paper-signal-producer file reader checks functional_status after successful liveness validation, reports functional_degraded with the binding/tick reasons immediately, and keeps legacy snapshots without functional_status compatible. Existing diagnostic route receives failure or healthy control; no release grace added to BFF."
+  ],
+  "verification": [
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/test_bff_downstream_health_monitor.py",
+      "exit_code": 0,
+      "result": "97 passed, 1 warning in 21.30s",
+      "output_sha256": "e87d556769addc2512329fe31e40980cf7414ca4602ea325655623d9daaa20cc"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "result": "244 passed, 3 warnings, 15 subtests passed in 25.86s",
+      "output_sha256": "351fb3a202eee81ae55d4db452dce902f6be8a9a71326ad4764460d0a4b5d00f"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py -k paper_signal_producer",
+      "exit_code": 0,
+      "result": "3 passed, 292 deselected in 7.57s",
+      "output_sha256": "15d9c946043cc8b1314f00e852b859ff8da81e45173c254de3b17f32220985da"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "clean"
+    },
+    {
+      "command": "python3 -m json.tool docs/operations/storage-manifest.json",
+      "exit_code": 0,
+      "result": "valid JSON"
+    },
+    {
+      "command": "git diff <task-base> -- services/worker_health.py services/execution/lean_runtime/intraday_settlement.py",
+      "exit_code": 0,
+      "result": "no changes"
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev",
+      "exit_code": 0,
+      "result": "production +265/-72 net193; tests +379/-26 net353; final docs/evidence <=200 lines, below400-line cap"
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
+      "exit_code": 0,
+      "result": "required owner/task/reviewer trailers valid"
+    }
+  ],
+  "test_environment": {
+    "provision": "python3 scripts/dev/provision_python_distribution.py --quiet",
+    "dependency_python": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3",
+    "note": "Current resumed worktree provisioned with python3 scripts/dev/provision_python_distribution.py --quiet; all three final bounded foreground batches exited 0 and their terminal output was collected."
+  },
+  "coverage": [
+    "Four active market_input_unavailable bindings remain container healthy, reasons visible, unchanged faults log once per binding, changed reasons log once, recoveries log INFO.",
+    "Real recorded pending-decision fixtures reproduce telemetry refusal, journey write failure and settlement reader failure with passing liveness and unchanged functional reason.",
+    "Repeated actual runtime-manager connection failures log once and keep fresh health. Desired/detail/malformed inventory failures clear prior diagnostic snapshots; authoritative empty inventory recovers.",
+    "Real SIGALRM interrupts a blocking dependency call twice, escapes its Exception handler, names unfinished bindings, writes fresh health and cancels its timer; repeated timeout logs once.",
+    "Healthcheck fails when an unfinished producer tick sees the unchanged health file at age 181 s (clock advanced in test); live capital/order/execution markers and startup_gap still fail.",
+    "Functional probe age boundary 0/599/600/601 seconds, first-tick 77, recovered ok, actual read-only file execution and stage discovery covered.",
+    "Producer payload builder -> BFF file reader -> GET /bff/v5/downstream-health: artifact_unavailable, market_input_unavailable and runtime-manager tick failure immediately report functional failure while shared Docker validator passes. Healthy control passes both; all three paper safety markers, 181-second heartbeat and legacy payload compatibility covered."
+  ],
+  "changed_existing_assertions": [
+    "test_root33_retired_refused_lifecycle_is_diagnostic_and_logs_only_changes: same retired issue remains diagnostic; active issue now asserts status ok plus functional degraded/same reason; log assertions target originating binding warnings.",
+    "test_shared_settlement_exception_is_still_failure_and_startup_gap_degrades: active settlement fault becomes functional degraded; startup_gap still makes status degraded.",
+    "Runner health/startup/inventory tests: active/tick faults now pass healthcheck with functional degraded; tick failures clear the three diagnostic collections; startup_gap still fails.",
+    "scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle: preserve artifact_unavailable reason while asserting passing container health; empty discovery clears functional reasons. Discovery test doubles accept the new optional snapshot parameter.",
+    "scripts/test_dev_acceptance_stage.py: new executable probe listed with existing paper probes and configuration-missing exit 77 checked.",
+    "services/execution/lean_runtime/test_current_artifact_signal.py: missing approved artifact still produces zero queued/enqueued signals; producer healthcheck passes, functional_status is degraded and functional_reasons maps the actual binding to its unchanged artifact_unavailable detail.",
+    "BFF paper-signal-producer safety test now covers capital, order and execution-mode markers with functional_status=ok; previously legacy-only case remains covered separately."
+  ],
+  "runtime_budget": {
+    "new_job_emitter_or_persistent_writer": false,
+    "registration": "docs/operations/storage-manifest.json adds the changed existing health-file/logger registration; no new path/key family.",
+    "cadence": "Unchanged 60 s sleep after iteration: <=1440 ticks/writes per day; slow ticks reduce cadence. One current JSON and one transient atomic temp.",
+    "hosted_scale": "Observed 4 active plus up to 110 recently retired bindings. Added functional map <=4 binding reasons +1 tick/startup reason. Existing retired/wait collections unchanged.",
+    "unbounded_before": "Desired-state GET 10 s + 114 serial detail GETs x10 s =1150 s before production; Redis 45-day index scans and decision-count-dependent reads/writes, source-ingest 5 s calls, telemetry, capital/ledger 10 s calls and artifact object-store reads add more. This already exceeds the existing 180 s TTL; there was no finite whole-tick bound.",
+    "bound_now": "At hosted interval 60 s, whole tick alarm is 60 s. Sleep + bounded tick <=120 s plus local heartbeat fsync/scheduler overhead, leaving about60 s before existing TTL180 s. No unconditional background heartbeat masks a truly hung process; uninterruptible native/kernel stalls and health-file write stalls still fail the unchanged TTL.",
+    "growth_and_cap": "Health history 0 B/day (atomic replacement). New functional fields typically about0.5-1 KiB at four bindings, count cap active+1; reason strings have no byte truncation. Existing logs only append on reason changes/recovery: steady fault 0 further lines; a typical 114-binding onset/recovery <=228 lines, more distinct reasons/flaps add transitions. Existing log byte/retention cap is not changed.",
+    "cleanup": "write_health atomically replaces previous health and finally removes temp. Functional recovery removes reasons/age; completed ticks replace in-memory log dedup state. Acceptance reads once, <=1 MiB, <=20 s, no writes except its existing stage stdout/verdict."
+  },
+  "hosted_acceptance": {
+    "status": "pending; not deployed or accepted",
+    "required_ordering": "Fulfilled: canonical predecessor Human/Ops readback recorded Root #35 run 46559577049 job 142343297343 success on BFF d1a21275ae3acb8ab38feac63a91d67623f09136, descendant of #8131 merge 78fcd4b38; at 03:19:30Z all 57 expected steady services verified including producer. Restart artifact 15448677871: producer image sha256:bdbe43d544639628a2abb7d7821c6014d135edbe1825d61f1de364d3f11795f6 running in samples 94s apart, zero restarts/OOM false; result SHA256 95034a724fb2ccce5d7545af8ba3764001607eb5bd2b200b94a9a0e76aa072d7. This is ordering readback of #8131, not acceptance of #8147 or an overall Root success claim.",
+    "required_after_merge": "A later ordinary Root must serve this change; record Root/run and exact producer image revision/health plus probe verdict from its post-switch acceptance stage. Observe next nightly source-ingest refresh restart without initiating writes/replay: container stays healthy, functional_status degraded with market_input_unavailable, then returns ok; record timestamps and change/recovery log lines.",
+    "deployment_request": "None; retain existing scheduled release authority and quiet windows.",
+    "probe_transport_evidence": "Pending a later Root serving this PR: quote the native verdict-artifact detail for probe:paper-producer-functional and establish DEV_DEPLOY_SSH_HOST / DEV_DEPLOY_SSH_KEY_FILE route executed (not a silent exit77 skip). Root35 predates this source and cannot satisfy AC7.",
+    "probe_timeout_budget": "Remote timeout10s docker exec runs inside subprocess timeout20s covering SSH plus remote read; the existing stage DEFAULT_TIMEOUT=300s at scripts/dev_acceptance_stage.py feature-probe execution contains that20s bound. A full10s read leaves under10s for successful SSH setup; SSH default ConnectTimeout12s/ConnectionAttempts3 is not an additive allowance and slow connection/read fails at the outer20s bound. No unbounded wait is granted and timeout is not a pass. Later hosted verdict must demonstrate successful transport within this budget."
+  },
+  "review": {
+    "status": "pending independent Claude review",
+    "manifest": "docs/deployment/evidence/PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201/evidence.json"
+  },
+  "contract_additions_required": [],
+  "residual_findings": [
+    {
+      "finding": "General telemetry E-4 timestamp comparison still lexical; #8131 superseded-park normalization is deliberately unchanged.",
+      "disposition": "Existing telemetry admission class and later producer repair step; coordinator77b586b6/f4c32790 owns routing. No telemetry change here."
+    },
+    {
+      "finding": "Serial retired hydration/index scans can exhaust the deadline before current production, repeatedly exposing functional tick_deadline_exceeded. This change bounds liveness latency, not scan fairness.",
+      "disposition": "Inventory F4 later retired-binding scan bound; persona-loop owner77b586b6 must retain the obligation. Functional probe fails after continuous10 minutes."
+    },
+    {
+      "finding": "Signal-store durability, unchanged-bar re-evaluation and file splitting remain inventory F5/F6/F7/F8.",
+      "disposition": "Later operator-sequenced steps under persona-loop owner77b586b6; no new task or broad refactor in this slice."
+    },
+    {
+      "finding": "No producer operational-log byte/retention cap is declared in the repository compose configuration; transition logging reduces stable-outage growth but does not cap flapping.",
+      "disposition": "Coordinator must attach to RC3 storage/log retention class; not claimed fixed by this source change."
+    },
+    {
+      "finding": "Two necessary files were missing from the dispatch artifact contract.",
+      "disposition": "Resolved by Human/Ops artifact-contract additions and resume on 2026-12-01; no remaining contract hold."
+    }
+  ],
+  "tested_base_commit": "380f04dd840a842af3564854180f937e02a57009",
+  "rebase_validation": "Published history preserved with normal dev merge. Base 380f04dd8 contains merged #8146 fixture clock. Focused producer/current-artifact/settlement/stage and deployment health suites rerun on composed tree.",
+  "contract_resolution": "Human/Ops added the earlier deploy/storage/current-artifact paths and on 2026-12-01 the existing BFF reader and its test; governed canonical task readback confirms all ten scoped artifacts. RC1 / WP1.3; no declared task dependencies.",
+  "bff_reader_repair": {
+    "rejected_head": "90748f967757fb3dcc70b54fcc03240038912603",
+    "original_reproducer": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/paper-producer-bff-health-proof-8147.UCQREL/result.json",
+    "original_reproducer_sha256": "ed343a0dd00329484646d52c026f2a35ec1ff2228804f3854e9c4e07aabc34c9",
+    "source_only": true,
+    "verification": "Original candidate_degraded.json and candidate_healthy.json copied byte-for-byte into fresh temporary health files for current Docker/BFF validators; only the probe check snapshot degradation timestamp was varied for grace boundaries. Original evidence unchanged; original SHA256 verified before reproduction.",
+    "degraded": {
+      "docker_health_exit": 0,
+      "bff_file_probe": [
+        false,
+        500,
+        "paper-signal-producer functional_degraded: {\"scope-test-binding\": \"artifact_unavailable\"}"
+      ],
+      "post_switch_probe_age_exit": {
+        "0": 0,
+        "599": 0,
+        "600": 1,
+        "601": 1
+      }
+    },
+    "healthy": {
+      "docker_health_exit": 0,
+      "bff_file_probe": [
+        true,
+        200,
+        ""
+      ],
+      "post_switch_probe_exit": 0
+    },
+    "proof_file": "/tmp/paper-bff-repair-proof.json",
+    "proof_sha256": "9d2fe46c558bcae0a25ebc501c51dbefd5928480abc217b505ccbe387f2e68c2",
+    "durable_regression": "services/control-plane/bff/test_bff_downstream_health_monitor.py::TestFileWorkerHealthProbes::test_paper_producer_functional_payload_reaches_diagnostics",
+    "runtime_budget_delta": "Reader only at existing BFF cadence; no job/emitter/writer added. Existing bounded monitor ledger/outbox/retention unchanged; health-file/logger manifest budget unchanged, reader registered.",
+    "hosted_status": "AC7 pending; no merge, deployment or acceptance claimed.",
+    "verification_command": ".venv-pantheon/bin/python /tmp/paper_bff_reproducer.py (exit 0; original snapshots and SHA256 preserved; durable equivalent in named BFF regression)",
+    "pre_refresh_validated_head": "debdd2cf89140b91bd3b507d02a15f92102b61f5"
+  },
+  "review_base_refresh": {
+    "base": "974ba2921ae1b8c8d31388fd7a7fdd74c26a23d4",
+    "reason": "First handoff rejected because dev advanced by #8141; normal non-force dev merge preserves published task history.",
+    "validation": "git diff 380f04dd8..974ba2921 --stat: only docs/operations/problem-register.md (+1/-1). git diff debdd2cf8 HEAD -- services scripts acceptance docs/operations/storage-manifest.json docs/deployment/evidence/PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201/evidence.json: empty immediately after merge. Tested source/test/probe bytes unchanged; prior complete bounded batch results retained.",
+    "hosted_status": "AC7 remains pending."
+  }
+}
