@@ -1,0 +1,96 @@
+{
+  "task_id": "CONSULT-WEEKLY-BUDGET-EXCLUDES-NEVER-HELD-MEETINGS-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "root_cause": {
+    "work_package": "Meetings are convened and not held (persona-loop)",
+    "register": "docs/operations/problem-register.md, Meetings are convened and not held row",
+    "incident": "W49: mtg-4aa14e1dff8715bf never held but consumed consultation weekly attendance alongside mtg-b6daec0bc86b1651 and mtg-894de5599dc492ca",
+    "provenance": "Supervisor task brief and canonical task row; worker has not independently read hosted state",
+    "register_attachment": "Persona-loop coordinator to attach this task/incident to the existing meeting class; no duplicate symptom task"
+  },
+  "implementation": {
+    "anchor_commit": "b44332fe7",
+    "behavior": "Weekly per-persona attendance excludes refused meetings and owner work items satisfying the existing workflow_state.recovery_exhausted rule. Every other meeting still counts.",
+    "read_boundary": "One tenant-scoped workflow_state.list_items read per new validated-roster open, matched by meeting_id/request_id in memory. Idempotent existing-meeting returns make no additional read. Missing/unreadable state and malformed recovery counters conservatively consume budget.",
+    "unchanged": "No service calls, status rewrites, recovery changes, or changes to participant, round, call, ISO-week, tenant, risk or red-team budget rules"
+  },
+  "validation": {
+    "status": "passed",
+    "focused": {
+      "command": "timeout 120s /tmp/consult-weekly-budget-venv/bin/python -m pytest services/consultation/tests/test_persona_meeting_routes.py -q",
+      "result": "Final tree: 29 passed, 1 deprecation warning, exit 0 (6.41s)"
+    },
+    "setup": "System python had no pytest. Created isolated /tmp/consult-weekly-budget-venv with uv; installed consultation requirements, pytest, httpx and Flask. Initial broader collection failed for missing Flask; no tests from that batch claimed passed.",
+    "related": {
+      "command": "timeout 180s /tmp/consult-weekly-budget-venv/bin/python -m pytest -q services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_meeting_outputs.py services/consultation/test_workflow_executor.py services/persona/test_meeting_triggers.py",
+      "result": "249 passed, 6 skipped, 97 deprecation warnings, exit 0 (159.16s). Collected before the final unavailable-state parameter was added; final route rerun above covers it. Six skips are existing optional PostgreSQL integration tests."
+    },
+    "coverage": [
+      "A fourth meeting opens when one of three weekly records is nonrecoverable dead letter or has exhausted all three automatic redrives",
+      "Recoverable dead letter, completed, pending/in-progress, leased/in-round, blocked, missing, unavailable, unreadable and malformed recovery state consume budget",
+      "Refused meetings stay excluded; repeated risk and red-team participation never consumes their weekly budget",
+      "Other tenants and ISO weeks stay excluded; exactly one tenant workflow read; existing meeting records, work items and supplied recovery rows are unchanged",
+      "Existing participant, round, call and weekly budget assertions remain intact"
+    ]
+  },
+  "runtime_budget": {
+    "recurring_jobs": 0,
+    "emitters": 0,
+    "new_persistent_writers": 0,
+    "cadence": "One additional read on a new meeting open after roster validation; none on an existing idempotent return",
+    "size_and_count_at_hosted_scale": "One SELECT of existing tenant consultation work items (W rows) and one transient request-id map, plus the existing meeting scan (M rows); O(W+M) request memory/time, no N+1 reads and no cross-service calls",
+    "growth_per_day": "Zero new stored bytes or records from budget accounting",
+    "cap": "Read bounded by the existing tenant work-item store; request memory is released after open. No new cache or retention cap",
+    "cleanup": "No new hosted cleanup or storage-manifest writer registration; existing domain/workflow retention is unchanged"
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "reason": "Requires a Root serving this head and the natural 2026-12-03 10:00Z MT-1; source validation is not deployed or accepted evidence",
+    "persona_id": "persona-2448c7053e33ea48da47",
+    "procedure": [
+      "Deployment owner verifies the exact hosted manifest and every expected steady service at that release",
+      "After the 2026-12-03 10:00Z firing, obtain the raw persona-1 OODA packet and matching GET /api/consult/meetings/{meeting_id} owner response through existing read-only access. Use the existing workflow SQLite database mounted read-only",
+      "Run probe_command with those files and expected UTC firing date. Preserve stdout, exit status and Root/release identity as hosted evidence",
+      "If MT-1 does not fire for another reason, record that reason and use the next genuine firing date; no synthetic convene, replay or status mutation"
+    ],
+    "probe_command": "python3 -c 'import json,sys; e=json.load(open(sys.argv.pop(1))); exec(chr(10).join(e[\"hosted_acceptance\"][\"probe_python\"]))' docs/deployment/evidence/CONSULT-WEEKLY-BUDGET-EXCLUDES-NEVER-HELD-MEETINGS-20261201/evidence.json CYCLE_PACKET_JSON OWNER_MEETING_JSON WORKFLOW_DB EXPECTED_UTC_DATE",
+    "probe_python": [
+      "import json, sqlite3, sys",
+      "from datetime import date, datetime, timezone",
+      "from pathlib import Path",
+      "from services.consultation.workflow_state import recovery_exhausted",
+      "packet_path, meeting_path, workflow_path, expected_date = sys.argv[1:]",
+      "assert date.fromisoformat(expected_date) >= date(2026, 12, 3), 'scheduled or next natural firing required'",
+      "packet = json.loads(Path(packet_path).read_text())",
+      "meeting = json.loads(Path(meeting_path).read_text())",
+      "persona = 'persona-2448c7053e33ea48da47'",
+      "assert persona in packet['persona_ids'], 'wrong persona packet'",
+      "producer = packet['producer']",
+      "assert producer['channel'] == 'openclaw_cron_dispatch' and producer['fabricated'] is False, 'natural cron packet required'",
+      "firing = datetime.fromtimestamp(producer['cron_run_at_ms'] / 1000, timezone.utc)",
+      "assert firing.date().isoformat() == expected_date and (firing.hour, firing.minute) == (10, 0), 'wrong daily cycle firing'",
+      "record = packet['persona_cycle']['meetings']",
+      "assert not any(r.get('meeting_type') == 'MT-1' and r.get('reason') == 'weekly_persona_budget_exceeded' for r in record.get('refused', [])), 'owner weekly refusal'",
+      "entries = [r for r in record['convened'] if r['meeting_type'] == 'MT-1' and r['meeting_id'] == meeting['meeting_id']]",
+      "assert len(entries) == 1 and entries[0]['trigger'] == 'weekly_evolution_day', 'natural MT-1 not convened'",
+      "assert entries[0]['iso_week'] == meeting['iso_week'], 'owner/cycle week mismatch'",
+      "assert meeting['tenant_id'] == packet['tenant_id'] and meeting['meeting_type'] == 'MT-1', 'owner identity mismatch'",
+      "assert meeting['convened_by'] == {'kind': 'persona', 'id': persona}, 'wrong convener'",
+      "assert meeting['status'] != 'refused' and meeting.get('refusal_reason') != 'weekly_persona_budget_exceeded', 'owner refused meeting'",
+      "db = sqlite3.connect(Path(workflow_path).resolve().as_uri() + '?mode=ro', uri=True)",
+      "db.row_factory = sqlite3.Row",
+      "db.execute('PRAGMA query_only=ON')",
+      "try:",
+      "    old = db.execute('SELECT * FROM consultation_work_items WHERE tenant_id = ? AND request_id = ?', (packet['tenant_id'], 'mtg-4aa14e1dff8715bf')).fetchone()",
+      "    assert old is not None and recovery_exhausted(dict(old)), 'original exhausted work item missing or changed'",
+      "    current = db.execute('SELECT status FROM consultation_work_items WHERE tenant_id = ? AND request_id = ?', (packet['tenant_id'], meeting['meeting_id'])).fetchone()",
+      "    assert current is not None, 'new owner work item missing'",
+      "finally:",
+      "    db.close()",
+      "print(json.dumps({'packet_id': packet['packet_id'], 'meeting_id': meeting['meeting_id'], 'date': expected_date, 'owner_status': meeting['status'], 'weekly_budget_refused': False}, sort_keys=True))"
+    ],
+    "probe_validation": "timeout 30s /tmp/consult-weekly-budget-venv/bin/python /tmp/verify-consult-weekly-probe.py: exit 0. Synthetic natural MT-1 accepted; refused owner and absent MT-1 rejected. Packet, owner JSON and SQLite SHA-256 hashes unchanged by every probe invocation. This validates the embedded probe only, not hosted acceptance."
+  },
+  "residual_findings": []
+}
