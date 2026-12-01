@@ -257,13 +257,13 @@ def test_lazy_write_dedupe_reads_the_normalized_key_index(pg_table):
     PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=False)
     sql = (
         f"SELECT payload FROM {table} WHERE record_type = %s AND {pg_store._NORMALIZED_DEDUPE_KEY_EXPR} = %s "
-        f"AND {pg_store._NORMALIZED_TENANT_SCOPE_EXPR} = %s ORDER BY append_id DESC LIMIT 1"
+        f"AND {pg_store._NORMALIZED_TENANT_SCOPE_EXPR} = %s ORDER BY append_id ASC LIMIT %s"
     )
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute("SET enable_seqscan = off")
-        plan = json.dumps(conn.execute(f"EXPLAIN (FORMAT JSON) {sql}", ("source_record", "shared", "pantheon-dev")).fetchone()[0])
+        plan = json.dumps(conn.execute(f"EXPLAIN (FORMAT JSON) {sql}", ("source_record", "shared", "pantheon-dev", 1)).fetchone()[0])
     assert "source_evidence_dedupe_pystr_tenant_lookup_idx" in plan
-    nontext_sql = f"SELECT payload FROM {table} WHERE record_type = %s AND {pg_store._NONTEXT_DEDUPE_PREDICATE} ORDER BY append_id DESC"
+    nontext_sql = f"SELECT payload FROM {table} WHERE record_type = %s AND {pg_store._NONTEXT_DEDUPE_PREDICATE} ORDER BY append_id ASC"
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute("SET enable_seqscan = off")
         plan = json.dumps(conn.execute(f"EXPLAIN (FORMAT JSON) {nontext_sql}", ("source_record",)).fetchone()[0])
@@ -352,6 +352,49 @@ def test_distinct_str_forms_keep_distinct_owners_like_the_replay(pg_table, field
         next_id += 2
         assert _write_pair(repo, field, first, second, first_id=first_id, second_id=second_id) == _winner(field, second_id), (
             first, second)
+
+
+# Values whose ``str()`` changes through ``json.dumps(sort_keys=True)`` and jsonb: object keys reorder, ``1e+20``
+# loads back as the integer 100000000000000000000.  (value as written, value as stored and loaded back)
+_ROUND_TRIP_LOSSY = [({"zz": 1, "a": 2}, {"a": 2, "zz": 1}), (1e20, 100000000000000000000)]
+
+
+@pytest.mark.parametrize("startup_replay", [True, False], ids=["replay", "lazy"])
+@pytest.mark.parametrize("field", _SCALAR_FIELDS)
+@pytest.mark.parametrize("written,stored", _ROUND_TRIP_LOSSY, ids=["dict_order", "float_exp"])
+def test_round_trip_lossy_values_dedupe_like_the_replay(pg_table, field, startup_replay, written, stored):
+    """Review REJECT P2 at 2aaf9aa65: lazy dedupe compared the in-process key with its lossy stored form.
+
+    The replay keyed this process's writes by ``str()`` of the value as written and stored rows by ``str()`` of the
+    value as loaded back.  Same process: equal metadata dedupes, the stored form is a distinct owner.  After a
+    restart: the stored form dedupes to the oldest stored owner, the written form is distinct.
+    """
+    dsn, table = pg_table
+    repo = PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=startup_replay)
+    assert _write_pair(repo, field, written, written, first_id=1, second_id=2) == _winner(field, 1)
+    # The written form still owns its key on a third write; the stored form is a different str, its own owner.
+    assert _write_pair(repo, field, None, written, second_id=3) == _winner(field, 1)
+    assert _write_pair(repo, field, None, stored, second_id=4) == _winner(field, 4)
+    assert _write_pair(repo, field, None, stored, second_id=5) == _winner(field, 4)
+
+    restarted = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=startup_replay)
+    # Rows 1 and 4 now both print as the stored form; the replay indexed in append order, so row 1 owns it.
+    assert _write_pair(restarted, field, None, stored, second_id=6) == _winner(field, 1)
+    assert _write_pair(restarted, field, None, written, second_id=7) == _winner(field, 7)
+    assert _write_pair(restarted, field, None, written, second_id=8) == _winner(field, 7)
+
+    # Every restart: the written form never matches a stored row (all print as the stored form), so it is new again.
+    again = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=startup_replay)
+    assert _write_pair(again, field, None, written, second_id=9) == _winner(field, 9)
+    assert _write_pair(again, field, None, stored, second_id=10) == _winner(field, 1)
+
+    psycopg = pytest.importorskip("psycopg")
+    record_type, id_key = (("evidence_item", "evidence_item_id") if field == "evidence_dedupe_key"
+                           else ("source_record", "source_id"))
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        ids = sorted(r[0] for r in conn.execute(
+            f"SELECT payload->>'{id_key}' FROM {table} WHERE record_type = %s", (record_type,)).fetchall())
+    assert ids == [_winner(field, i) for i in (1, 4, 7, 9)]
 
 
 @pytest.mark.parametrize("startup_replay", [True, False])
