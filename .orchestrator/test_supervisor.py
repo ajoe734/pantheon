@@ -14914,7 +14914,10 @@ class ReviewIndependenceExceptionEvidenceTests(unittest.TestCase):
     CONFIG = {"agents": {"claude": {}, "claude2": {}, "codex": {}, "antigravity": {}}}
 
     def test_family_map_matches_ai_status_and_covers_config_agents(self) -> None:
-        self.assertEqual(supervisor.AGENT_FAMILIES, ai_status.AGENT_FAMILIES)
+        self.assertIs(supervisor.AGENT_FAMILIES, ai_status.AGENT_FAMILIES)
+        self.assertIs(supervisor.agent_family, ai_status.agent_family)
+        self.assertIs(supervisor.build_review_independence_exception,
+                      ai_status.build_review_independence_exception)
         config = json.loads((Path(__file__).resolve().parent / "config.json").read_text())
         for name in config.get("agents", {}):
             self.assertIsNotNone(supervisor.agent_family(name), name)

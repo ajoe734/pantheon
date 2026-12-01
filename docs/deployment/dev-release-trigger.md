@@ -61,15 +61,67 @@ returns `report_only_no_deploy` and dispatches nothing. The rule is
 - Markdown files in the repository root, and `*.md` under `docs/operations/` and `docs/reviews/`;
 - the three closeout report paths already skipped before.
 
-`docs/` as a whole is **not** skipped: services read `docs/contracts`,
-`docs/deployment/loop-catalog.registry.json`, `docs/deployment/evidence/**`,
-`docs/04` and `docs/research/notes`, and every Dockerfile copies the repository root.
+DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 extends the rule after a
+[reader inventory](evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json):
+service `test_*.py`, service `conftest.py`, files under service `tests/` directories,
+direct `acceptance/test_*.py` files, and deployment evidence files are skipped unless
+an actual reader covers them. Coverage is per file or package subtree. Source Ingest's
+runtime identity digest still reads its tests; Registry's smoke utility imports a
+Governance test; the OODA seed validator opens a Source Ingest test. Those remain inputs.
+
+`RETAINED_BUILD_INPUTS` is the single explicit list in the selector. A trailing slash
+means a prefix; other entries are exact files. The current list is:
+
+- `services/source_ingestion/`
+- `services/governance/test_approval_authority.py`
+- Under `docs/deployment/evidence/`, the prefixes:
+  - `ep5-broker-tw-002/`
+  - `RANKING-PNL-NORMALISATION-20261112/`
+  - `lifecycle-projector/LIFECYCLE-PROJ-CAPACITY-001/managed-runs/`
+  - `ep5-human-gate-input/`
+  - `execution-sandbox-canary-activation-ready/`
+  - `PAPER-DRAWDOWN-CURRENT0040-CONFIG-20261021/`
+  - `H12-DRAWDOWN-POLICY-CONFIG-20261025/`
+  - `H12-4923-DRAWDOWN-POLICY-CONFIG-20261101/`
+  - `PAPER-PERSONA-BASELINES-20261105/`
+  - `PAPER-DRAWDOWN-REBASELINE-INSTRUMENT-CLASS-20261107/`
+  - `PAPER-SUCCESSOR-BASELINES-20261108/`
+  - `mgmt-ops-003-gap/gap-002/`
+
+All other files in those candidate classes are skipped. Runtime modules such as
+`acceptance/persona_day.py`, `acceptance/probes/**`, and
+`services/runtime-manager/smoke_test.py` remain build inputs. `docs/` as a whole
+remains an input: services read contracts, the loop catalog, research notes and more.
+The inventory distinguishes files opened/imported from paths merely reported as text
+(for example, the imitation test named by the research disclosure report). It also
+records retained directory walks, the two changed test packages in the December 1
+incident, Dockerfile instruction locations and Root readers. Raw search output is
+referenced by SHA-256 with exact commands to regenerate it; the committed summary
+keeps every retained reader and one reader location for each retained prefix.
+
+`test_repository_readers_are_covered_by_build_input_inventory` in
+[`scripts/test_auto_deploy_dev_pair.py`](../../scripts/test_auto_deploy_dev_pair.py)
+scans copied non-test code and configuration. New imports, candidate path references,
+or directory walks, changed audited reader scopes, and a covered candidate absent
+from the explicit list fail the existing required test job. When adding a reader,
+update its inventory and retained coverage together. Reviewed non-reader sites use
+a count and SHA-256 of their sorted file/kind/expression/scope keys. Any addition,
+removal or changed scope invalidates that audit; imports still check excluded
+targets independently. This adds no deploy gate or step.
+
 Fail open: a truncated or diverged comparison, 300 or more files, any other path, or a
 rename that crosses the boundary dispatches the release as before. The served commit is
 the comparison base, so the next release that changes a build input carries the skipped
 commits. Skipped commits stay merged on dev; they never become deployed by themselves.
 The publish cut summary prints the skip with the changed file count and the served commit.
 Evidence: `docs/deployment/evidence/DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117/evidence.json`.
+The six-file `d1a21275a...974ba2921` regression now skips with count 6: neither changed
+service test is inside the runtime-read Source Ingest package. Local replay is source
+evidence. Hosted acceptance requires a later reconciler summary showing
+`report_only_no_deploy` for an eligible served-to-candidate pair and no Root dispatch;
+until that evidence exists, a merged selector change is reported as **merged**.
+Selection cadence and the one compare call per candidate are unchanged; there is no
+new runtime writer, recurring job, or storage growth.
 
 ## Quiet windows: no dispatch during trading or the persona daily cycle
 

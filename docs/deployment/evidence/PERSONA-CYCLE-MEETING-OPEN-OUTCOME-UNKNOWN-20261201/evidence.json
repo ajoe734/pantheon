@@ -1,0 +1,48 @@
+{
+  "task_id": "PERSONA-CYCLE-MEETING-OPEN-OUTCOME-UNKNOWN-20261201",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "source_status": "ready_for_independent_review",
+  "hosted_status": "pending_deployment_and_acceptance",
+  "problem_class": {
+    "register": "docs/operations/problem-register.md",
+    "domain": "persona-loop / meetings",
+    "instance": "Daily-cycle MT-1 recorded as refused (empty ConsultationClientError reason) although the owner held and ran the meeting",
+    "incident": "2026-12-01 衡岳 W49 MT-1 key fcda82f3f30944171a1f5939e68ccce190e5603b: packet 10:07:43Z refused; owner held mtg-10c3352ec89c3bfd, closed 10:15:35Z.",
+    "sibling": "MEETING-OWNER-WRITE-TIMEOUT-OUTCOME-UNKNOWN-20261130 (BFF path, not widened)"
+  },
+  "implementation": {
+    "file": "services/persona/meeting_triggers.py",
+    "write_timeout": {
+      "constant": "MEETING_OPEN_WRITE_TIMEOUT_SECONDS = 30.0",
+      "override": "PANTHEON_PERSONA_MEETING_OPEN_TIMEOUT_SECONDS (finite positive seconds, else the default)",
+      "scope": "default_opener passes timeout_seconds to ConsultationServiceClient; owner reads (dead-letter reader, readback) keep the client default; services/consultation/client.py unchanged"
+    },
+    "readback": "After a sent open lost its answer (read timeout, connection reset/closed after sending, or a truncated response body such as http.client.IncompleteRead, which the client lets escape unwrapped; the root exception is classified as well as its causes) the cycle makes one list_meetings call (tenant, type, persona_id, limit 500, no status filter so failed meetings are included) and matches the owner-derived meeting id mtg-sha256(tenant\\0key)[:16] (or an idempotency_key field when the owner ever lists it). Match: meetings.convened entry with meeting_id, status, iso_week and outcome_recovered_by_readback true. No match or unreadable: meetings.refused reason owner_write_outcome_unknown plus owner_error (the bounded classification). The refused key is unchanged, so the next cycle reuses it and the owner's idempotency returns the original meeting.",
+    "reasons": "owner payload reason; owner_http_<status>; owner_write_timeout; owner_unreachable (connect/send failure, refused, DNS, or connection lost); owner_invalid_response; owner_unconfigured; owner_error. No body or URL; never a bare 'ConsultationClientError:'.",
+    "budgets": "A recovered meeting enters record.convened and _day_counts exactly like a normal one, so weekly, cycle and daily counts include it; a refused owner_write_outcome_unknown does not.",
+    "note": "The owner's list items do not carry idempotency_key; matching uses the deterministic meeting id the owner derives from tenant and key (services/consultation/meetings.py), so no per-meeting detail reads are needed."
+  },
+  "runtime_budget": {
+    "new_recurring_job": false,
+    "new_emitter_or_persistent_writer": false,
+    "extra_owner_reads": "At most one list_meetings call per timed-out or connection-lost meeting open; none otherwise",
+    "worst_case_wait": "At most the write timeout (30 s) per meeting attempt plus one default-timeout read after a lost answer; max_meetings_per_cycle 3"
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_triggers.py",
+      "result": "44 passed",
+      "covers": "slower-than-old-budget convened; past write timeout with meeting recovered by readback; past write timeout without meeting refused owner_write_outcome_unknown then next cycle convenes once with the same key; connection refused owner_unreachable without readback; HTTP 409 owner_http_409; lost-connection classification; budget counting; truncated 201 body after send recovered by one readback"
+    }
+  ],
+  "hosted_acceptance_pending": "After a Root serves this change, the next weekday cycle convening MT-1/MT-2 for a trading persona must show the OODA packet meetings.convened meeting_id equal to the owner's meeting for that key and no refused entry with an empty ConsultationClientError reason (read-only: persona-1 /data/bff/ooda_packets.json and the consultation owner).",
+  "review_fixes": [
+    {
+      "finding": "Codex review of e8b409d62: a 201 with a truncated body (IncompleteRead) escaped unwrapped and _classify skipped the root exception, so a held meeting was refused 'IncompleteRead:' with no readback",
+      "fix": "_classify walks the root exception and its causes; IncompleteRead (http.client.HTTPException) classifies owner_unreachable with outcome unknown and triggers exactly one readback",
+      "regression": "test_truncated_response_body_after_send_is_recovered_by_one_readback (real local HTTP owner: 201, Content-Length 1000, partial JSON, close) plus an unwrapped IncompleteRead classification assertion; both fail without the fix"
+    }
+  ],
+  "residual_risk": "default_readback reads one owner list page (limit 500, owner sorts created_at ascending); a new meeting after 500 same-persona/type rows would fall outside the page and be recorded owner_write_outcome_unknown (next cycle's same key still converges via owner idempotency). Attach to the persona-loop meetings register class."
+}
