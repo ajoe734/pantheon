@@ -235,6 +235,55 @@ class PolicyResolutionTests(unittest.TestCase):
 
 
 class ApprovedPathTests(unittest.TestCase):
+    def test_negated_notes_preserve_merge_and_resume_approval(self) -> None:
+        task = task_row(review_binding=approval_binding())
+        for message in (
+            "No source/review changes required.",
+            "No changes required.",
+            "no code changes required for this head",
+            "No further changes requested.",
+            "Review finished without changes required.",
+            "There are not any changes requested.",
+            "There is nothing marked changes-required.",
+            "No do-not-merge instruction remains.",
+        ):
+            with self.subTest(message=message):
+                events = [approval_event(), {
+                    "type": "note", "task_id": "ABC-001", "agent": "Human/Ops",
+                    "ts": "2026-07-26T13:00:00Z", "message": message,
+                }]
+                record = gate.load_approval_record("ABC-001", events=events)
+                self.assertFalse(record.revoked)
+                self.assertFalse(record.non_resumable_revocation)
+                self.assertEqual(gate.integration_resume_error(task, record), "")
+                self.assertTrue(decide(events=events).allow_merge)
+
+    def test_instruction_occurrences_cannot_be_hidden_by_other_negation(self) -> None:
+        task = task_row(review_binding=approval_binding())
+        for message in (
+            "Do not merge.",
+            "DO NOT MERGE until the hosted probe passes",
+            "do-not-merge: head drift on the PR",
+            "Changes required: tests miss the hosted shape",
+            "changes requested on head abc1234",
+            "No source/review changes required. DO NOT MERGE until the probe passes",
+            "No changes required; changes requested on head abc1234",
+            "No changes required, but do not merge",
+            "No changes required and do not merge",
+            "No changes required\nchanges required: tests miss the hosted shape",
+            "Changes required: no hosted test exists",
+            "Do not merge; no changes required.",
+        ):
+            with self.subTest(message=message):
+                events = [approval_event(), {
+                    "type": "note", "task_id": "ABC-001", "agent": "Human/Ops",
+                    "ts": "2026-07-26T13:00:00Z", "message": message,
+                }]
+                record = gate.load_approval_record("ABC-001", events=events)
+                self.assertTrue(record.non_resumable_revocation)
+                self.assertTrue(gate.integration_resume_error(task, record))
+                self.assertFalse(decide(events=events).allow_merge)
+
     def test_diagnostic_rejection_words_are_not_review_decisions(self) -> None:
         for message in (
             "Owner done rejected by canonical commit metadata gate",
