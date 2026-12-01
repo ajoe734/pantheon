@@ -216,7 +216,9 @@ class TradeJourneyProjectionStore:
         return rows[0] if rows else None
 
     def _cursor_scope(self, *, tenant_id: str, environment: str, sort: str, filters: Mapping[str, Any], kind: str) -> dict[str, Any]:
-        return {"v": 1, "kind": kind, "tenant_id": tenant_id, "environment": environment, "sort": sort, "filters": _canonical(filters)}
+        # Journey cursor positions changed from write time to event time.
+        # Reject pre-change positions rather than silently skipping/repeating rows.
+        return {"v": 2 if kind == "journeys" else 1, "kind": kind, "tenant_id": tenant_id, "environment": environment, "sort": sort, "filters": _canonical(filters)}
 
     def _decision_fields_sql(self) -> str:
         return (

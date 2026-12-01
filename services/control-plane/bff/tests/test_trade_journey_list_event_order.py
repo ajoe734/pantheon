@@ -86,6 +86,11 @@ def test_date_filters_use_event_instant(recorded_reader, filters):
 def test_cursor_still_rejects_other_sort_filter_or_scope(recorded_reader):
     page = recorded_reader.page_journeys(**SCOPE, page_size=3)
     assert page.next_page_token
+    old_payload = recorded_reader.tokens.decode(page.next_page_token, expected={})
+    old_payload["v"] = 1
+    old_payload["after"][0] = ROWS[0]["updated_at"]
+    with pytest.raises(InvalidPageToken):
+        recorded_reader.page_journeys(**SCOPE, page_token=recorded_reader.tokens.encode(old_payload))
     for change in ({"sort": "created_at_desc"}, {"sort": "updated_at_asc"}, {"filters": {"status": "expired"}}, {"filters": {"date_to": "2026-12-01T00:00:00Z"}}, {"tenant_id": "other"}, {"environment": "live"}):
         with pytest.raises(InvalidPageToken):
             recorded_reader.page_journeys(**{**SCOPE, **change}, page_token=page.next_page_token)
