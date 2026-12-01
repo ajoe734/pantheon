@@ -1,0 +1,62 @@
+{
+  "task_id": "BFF-MEETING-ACTION-ANONYMOUS-REFERENCES-20261201",
+  "owner": "Codex",
+  "assigned_independent_reviewer": "Claude2",
+  "review_status": "pending independent review",
+  "hosted_status": "pending paired-dev deployment and read-only acceptance",
+  "base_commit": "48e374547ffe7bbb77b4fcfeb8360894afd0b279",
+  "owned_layer": "existing BFF anonymous discussion/action visibility and citation projection",
+  "composition": "owner display #8110 and existing execute-plans normalizer/card; no FE source changes",
+  "validation": [
+    {
+      "command": "/tmp/bff-meeting-action-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_management_display_names.py",
+      "exit_code": 0,
+      "result": "60 passed",
+      "evidence": "tests.log"
+    },
+    {
+      "command": "node docs/deployment/evidence/BFF-MEETING-ACTION-ANONYMOUS-REFERENCES-20261201/read-ui.mjs /tmp/pantheon-worker-worktrees/execute-plans/fe-persona-detail-actions-trim-20261201 /tmp/bff-meeting-action-venv/bin/python",
+      "exit_code": 0,
+      "result": "4 role/language normalizer and card reads; technical values opened; safe evidence and ticket links retained; 0 browser errors; 0 product requests",
+      "evidence": "ui-read.json"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "kind": "negative baseline verification",
+      "baseline": "origin/dev at base_commit",
+      "method": "load base client module into the test process; run new nested-snapshot regression",
+      "test_exit_code": 1,
+      "expected_failure": true,
+      "result": "original next_review retained protected persona ID",
+      "evidence": "baseline-regression.log"
+    }
+  ],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "extra_network_calls": 0,
+    "new_bytes_per_day": 0,
+    "cadence": "projection per existing read; no new schedule",
+    "size_count_cap_cleanup": "no new runtime objects; not applicable"
+  },
+  "residual_findings": [
+    {
+      "owner": "RC6 WP6.2 coordinator",
+      "finding": "Hosted acceptance pending merge and governed paired release; reuse original W48 browser observation and field audit per README."
+    },
+    {
+      "owner": "RC6 WP6.2 coordinator",
+      "finding": "Previous viewer browser run failed at action anonymity before ticket navigation. Verify unchanged ticket-detail visibility on candidate hosted pair."
+    },
+    {
+      "owner": "existing Dec1 lessons/reason task owners",
+      "finding": "Original ticket open/submission state and Dec1 lessons/reason acceptance are independent; projection tests do not establish loop completion."
+    }
+  ],
+  "acceptance_instructions": "README.md",
+  "executable_local_consumer_check": "read-ui.mjs",
+  "original_hosted_observation": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/w48-browser-20261201T112632Z.json"
+}

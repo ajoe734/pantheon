@@ -163,9 +163,9 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Tuple[TestClient, Dict[str, int]
         "build_persona_runtime_profile",
         lambda persona, **kw: _hit("runtime_profile", SimpleNamespace(to_dict=lambda: {"persona_id": persona["persona_id"]})),
     )
-    monkeypatch.setattr(detail_routes, "_merged_skill_records", lambda: [])
-    monkeypatch.setattr(detail_routes, "_merged_tool_records", lambda: [])
     service = SimpleNamespace(
+        capability_skill_catalog=lambda: [],
+        capability_tool_catalog=lambda **kw: [],
         get_route_policy_for_persona=lambda pid: _hit("route_policy", {"personaId": pid, "rules": []}),
         get_persona_consult_policy=lambda pid: {},
         get_persona=lambda pid: copy.deepcopy(records.get(pid)),

@@ -3751,3 +3751,597 @@ def test_recorded_park_expire_postgres_bff_roundtrip(relational_postgres_dsn):
     finally:
         with psycopg.connect(relational_postgres_dsn) as conn, conn.cursor() as cur:
             cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def _at_target_no_trade_journey_rows(
+    journey_id: str = "tj-at-target-001",
+    *,
+    first_seq: int = 1,
+    tenant_id: str = "tenant-dev",
+    reason_code: str = "already_at_target",
+    broker_submission_status: str = "no_trade_at_submission",
+    no_trade_sizing_evidence: object = None,
+    include_sizing_evidence: bool = True,
+    requested_quantity: object = 45.0,
+    order_status: str | None = None,
+    top_level_broker_status: bool = False,
+    extra_metadata: dict | None = None,
+) -> list[dict]:
+    """Build a 3-event journey matching the paper_runtime.py lines 4098-4160 contract."""
+    rows = _retry_rows(lifecycle_rows(), journey_id, first_seq=first_seq, count=3)
+    run_id = f"run-{journey_id}"
+    signal_id = f"sig-{journey_id}"
+    decision_id = f"dec-{journey_id}"
+    for row in rows:
+        payload = row["payload"]
+        payload["tenant_id"] = tenant_id
+        payload["correlation_envelope"]["tenant_id"] = tenant_id
+        payload["run_id"] = run_id
+        payload["signal_id"] = signal_id
+        payload["symbol"] = "2317.TW"
+        payload["side"] = "buy"
+        meta = payload["metadata"]
+        for key in ("client_order_id", "order_id", "reconciliation_id"):
+            meta.pop(key, None)
+        meta.update(
+            tenant_id=tenant_id,
+            run_id=run_id,
+            signal_id=signal_id,
+            decision_id=decision_id,
+            symbol="2317.TW",
+            side="buy",
+        )
+    order_row = rows[2]
+    order_row["event_type"] = "paper_order_simulated"
+    order_payload = order_row["payload"]
+    order_payload["event_type"] = "paper_order_simulated"
+    order_payload["quantity"] = 0.0
+    order_payload["submitted_to_broker"] = False
+    if top_level_broker_status:
+        order_payload["broker_submission_status"] = broker_submission_status
+    order_payload["metrics"] = {
+        "action": "BUY",
+        "fill_quantity": 0.0,
+        "noop_count": 1,
+        "requested_quantity": requested_quantity,
+        "submitted_to_broker": False,
+    }
+    order_meta = order_payload["metadata"]
+    order_meta.update(
+        no_trade_at_submission=True,
+        broker_submission_status=broker_submission_status,
+        submitted_to_broker=False,
+        reason=reason_code,
+        reason_code=reason_code,
+        binding_limit=reason_code,
+        requested_quantity=requested_quantity,
+        permitted_units=0,
+    )
+    if order_status is not None:
+        order_meta["order_status"] = order_status
+    if include_sizing_evidence:
+        order_meta["no_trade_sizing_evidence"] = (
+            {
+                "target_notional": 10000.0,
+                "existing_same_direction_exposure": 10125.0,
+                "existing_same_direction_weight": 0.100938,
+                "also_zero_caps": ["max_single_name_weight"],
+            }
+            if no_trade_sizing_evidence is None
+            else no_trade_sizing_evidence
+        )
+    if extra_metadata:
+        order_meta.update(extra_metadata)
+    return rows
+
+
+def test_at_target_no_trade_projects_bounded_reason_detail_and_validation_rules() -> None:
+    # 1. Exact runtime contract (no order_status in metadata) writes the 5 keys
+    for idx, (order_status, top_level_status) in enumerate(
+        [(None, False), ("not_submitted", False), (None, True)], start=1
+    ):
+        store = _RecordingRelationalStore()
+        projector = RelationalLifecycleProjector(store, clock=lambda: NOW)
+        rows = _at_target_no_trade_journey_rows(
+            f"tj-at-target-exact-{idx}",
+            first_seq=idx * 10,
+            order_status=order_status,
+            top_level_broker_status=top_level_status,
+            no_trade_sizing_evidence={
+                "target_notional": 40000.0,
+                "existing_same_direction_exposure": 40474.5,
+                "existing_same_direction_weight": 0.394224,
+                "also_zero_caps": ["max_single_name_weight", "gross_limit"],
+                "extra_unallowed_key": "must_not_be_copied",
+                "capital": 102668.7,
+            },
+            requested_quantity=356.0,
+            extra_metadata={"reason_detail": {"stray_key": "must_not_leak"}},
+        )
+        res = projector.project_records(rows, mode="live", source_high_watermark=idx * 10 + 2)
+        assert res.accepted == 3
+        mutation = store.mutations[-1]
+        journey = mutation.journeys[0]
+        assert journey.status == "no_order"
+        assert journey.is_terminal is True
+        assert journey.stage_coverage["risk_evaluation"]["status"] == "skipped"
+        assert journey.stage_coverage["order_submission"]["status"] == "skipped"
+        sub = next(s.contract_fields for s in mutation.stages if s.stage_name == "order_submission")
+        assert sub["reason_code"] == "already_at_target"
+        assert sub["decision_status"] == "no_order"
+        assert sub["order_status"] == "not_submitted"
+        assert sub["risk_status"] == "skipped"
+        assert sub["submitted_to_broker"] is False
+        assert sub["quantity"] == 0.0
+        assert sub["reason_detail"] == {
+            "target_notional": 40000.0,
+            "existing_same_direction_exposure": 40474.5,
+            "existing_same_direction_weight": 0.394224,
+            "also_zero_caps": ["max_single_name_weight", "gross_limit"],
+            "requested_quantity": 356.0,
+        }
+        assert len(json.dumps(sub["reason_detail"], sort_keys=True).encode("utf-8")) <= 512
+
+    # 2. Nullable target_notional and non-finite / non-numeric values are left out
+    store = _RecordingRelationalStore()
+    projector = RelationalLifecycleProjector(store, clock=lambda: NOW)
+    rows = _at_target_no_trade_journey_rows(
+        "tj-at-target-nonfinite",
+        first_seq=40,
+        no_trade_sizing_evidence={
+            "target_notional": None,
+            "existing_same_direction_exposure": float("nan"),
+            "existing_same_direction_weight": float("inf"),
+            "also_zero_caps": [],
+        },
+        requested_quantity=True,
+    )
+    projector.project_records(rows, mode="live", source_high_watermark=42)
+    sub = next(
+        s.contract_fields
+        for s in store.mutations[-1].stages
+        if s.stage_name == "order_submission"
+    )
+    assert sub["reason_detail"] == {"also_zero_caps": []}
+
+    store2 = _RecordingRelationalStore()
+    projector2 = RelationalLifecycleProjector(store2, clock=lambda: NOW)
+    rows2 = _at_target_no_trade_journey_rows(
+        "tj-at-target-all-invalid",
+        first_seq=50,
+        no_trade_sizing_evidence={
+            "target_notional": float("-inf"),
+            "existing_same_direction_exposure": 10**400,
+            "existing_same_direction_weight": "0.5",
+            "also_zero_caps": "not-a-list",
+        },
+        requested_quantity=float("nan"),
+        extra_metadata={"reason_detail": {"stray": "dropped"}},
+    )
+    projector2.project_records(rows2, mode="live", source_high_watermark=52)
+    sub2 = next(
+        s.contract_fields
+        for s in store2.mutations[-1].stages
+        if s.stage_name == "order_submission"
+    )
+    assert "reason_detail" not in sub2
+
+    # 3. also_zero_caps capped at 8 strings of <= 64 chars and total payload <= 512 bytes
+    store3 = _RecordingRelationalStore()
+    projector3 = RelationalLifecycleProjector(store3, clock=lambda: NOW)
+    rows3 = _at_target_no_trade_journey_rows(
+        "tj-at-target-cap-count",
+        first_seq=60,
+        no_trade_sizing_evidence={
+            "target_notional": 10000.0,
+            "existing_same_direction_exposure": 10050.0,
+            "existing_same_direction_weight": 0.1,
+            "also_zero_caps": [
+                "",
+                "   ",
+                123,
+                None,
+                *[f"cap_{i}" for i in range(12)],
+            ],
+        },
+        requested_quantity=10.0,
+    )
+    projector3.project_records(rows3, mode="live", source_high_watermark=62)
+    sub3 = next(
+        s.contract_fields
+        for s in store3.mutations[-1].stages
+        if s.stage_name == "order_submission"
+    )
+    assert sub3["reason_detail"]["also_zero_caps"] == [f"cap_{i}" for i in range(8)]
+    assert len(json.dumps(sub3["reason_detail"], sort_keys=True).encode("utf-8")) <= 512
+
+    store4 = _RecordingRelationalStore()
+    projector4 = RelationalLifecycleProjector(store4, clock=lambda: NOW)
+    long_caps = [f"cap{i}_" + ("x" * 90) for i in range(10)]
+    rows4 = _at_target_no_trade_journey_rows(
+        "tj-at-target-512b-cap",
+        first_seq=70,
+        no_trade_sizing_evidence={
+            "target_notional": 10000.0,
+            "existing_same_direction_exposure": 10125.0,
+            "existing_same_direction_weight": 0.100938,
+            "also_zero_caps": long_caps,
+        },
+        requested_quantity=45.0,
+    )
+    projector4.project_records(rows4, mode="live", source_high_watermark=72)
+    sub4 = next(
+        s.contract_fields
+        for s in store4.mutations[-1].stages
+        if s.stage_name == "order_submission"
+    )
+    detail4 = sub4["reason_detail"]
+    assert detail4["target_notional"] == 10000.0
+    assert detail4["existing_same_direction_exposure"] == 10125.0
+    assert detail4["existing_same_direction_weight"] == 0.100938
+    assert detail4["requested_quantity"] == 45.0
+    assert 1 <= len(detail4["also_zero_caps"]) <= 8
+    assert all(len(item) <= 64 for item in detail4["also_zero_caps"])
+    assert len(json.dumps(detail4, sort_keys=True).encode("utf-8")) <= 512
+    assert len(json.dumps(detail4, sort_keys=True, separators=(",", ":")).encode("utf-8")) <= 512
+
+    # 4. Event without no_trade_sizing_evidence projects without reason_detail
+    store5 = _RecordingRelationalStore()
+    projector5 = RelationalLifecycleProjector(store5, clock=lambda: NOW)
+    rows5 = _at_target_no_trade_journey_rows(
+        "tj-at-target-no-evidence",
+        first_seq=80,
+        include_sizing_evidence=False,
+        order_status="not_submitted",
+        requested_quantity=45.0,
+    )
+    projector5.project_records(rows5, mode="live", source_high_watermark=82)
+    sub5 = next(
+        s.contract_fields
+        for s in store5.mutations[-1].stages
+        if s.stage_name == "order_submission"
+    )
+    assert sub5["reason_code"] == "already_at_target"
+    assert "reason_detail" not in sub5
+
+    # 5. Contradictory fill/broker evidence blocks at-target no-trade classification
+    for idx, patch in enumerate(
+        [
+            {"submitted_to_broker": True},
+            {"metrics": {"fill_quantity": 5.0, "submitted_to_broker": False}},
+            {"metadata": {"broker_order_id": "bo-real"}},
+        ],
+        start=1,
+    ):
+        c_store = _RecordingRelationalStore()
+        c_projector = RelationalLifecycleProjector(c_store, clock=lambda: NOW)
+        c_rows = _at_target_no_trade_journey_rows(
+            f"tj-at-target-contra-{idx}",
+            first_seq=90 + idx * 10,
+        )
+        if "metadata" in patch:
+            c_rows[2]["payload"]["metadata"].update(patch["metadata"])
+        elif "metrics" in patch:
+            c_rows[2]["payload"]["metrics"].update(patch["metrics"])
+        else:
+            c_rows[2]["payload"].update(patch)
+        c_projector.project_records(c_rows, mode="live", source_high_watermark=92 + idx * 10)
+        c_sub = next(
+            s.contract_fields
+            for s in c_store.mutations[-1].stages
+            if s.stage_name == "order_submission"
+        )
+        assert "reason_detail" not in c_sub
+        assert c_store.mutations[-1].journeys[0].status != "no_order"
+
+
+def test_other_no_trade_rejected_filled_and_reconciliation_project_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC3: compare journeys, stages and BFF outcomes before and after the change."""
+    from services.control_plane.bff import trade_journeys as tj
+
+    scenarios: list[tuple[str, list[dict]]] = []
+    seq = 1
+    # 1. Other explicit no-trade reasons (with order_status=not_submitted,
+    #    and also without order_status for submission reasons)
+    for reason in (
+        "position_already_closed",
+        "target_notional",
+        "existing_holdings_target_notional",
+        "no_order",
+        "hold",
+    ):
+        scenarios.append(
+            (
+                f"no_trade_explicit_{reason}",
+                _at_target_no_trade_journey_rows(
+                    f"tj-nt-{reason}",
+                    first_seq=seq,
+                    reason_code=reason,
+                    order_status="not_submitted",
+                    include_sizing_evidence=True,
+                ),
+            )
+        )
+        seq += 10
+        scenarios.append(
+            (
+                f"no_trade_raw_{reason}",
+                _at_target_no_trade_journey_rows(
+                    f"tj-nt-raw-{reason}",
+                    first_seq=seq,
+                    reason_code=reason,
+                    order_status=None,
+                    include_sizing_evidence=False,
+                ),
+            )
+        )
+        seq += 10
+
+    # 2. already_at_target without no_trade_sizing_evidence
+    scenarios.append(
+        (
+            "already_at_target_without_evidence",
+            _at_target_no_trade_journey_rows(
+                "tj-at-target-no-ev",
+                first_seq=seq,
+                reason_code="already_at_target",
+                order_status="not_submitted",
+                include_sizing_evidence=False,
+            ),
+        )
+    )
+    seq += 10
+
+    # 3. Rejected path (insufficient_cash)
+    rej_rows = _retry_rows(lifecycle_rows(), "tj-rej-cash", first_seq=seq, count=3)
+    for r in rej_rows:
+        for k in ("client_order_id", "order_id", "reconciliation_id"):
+            r["payload"]["metadata"].pop(k, None)
+    rej_rows[2]["event_type"] = rej_rows[2]["payload"]["event_type"] = "order_rejection"
+    rej_rows[2]["payload"]["metadata"].update(
+        reject_reason="insufficient_cash",
+        required=100034.3461,
+        available=100000.0,
+        limit=100000.0,
+        requested_quantity=452.0,
+        submitted_to_broker=False,
+        risk_status="rejected",
+        risk_gate_evaluated=True,
+    )
+    rej_rows[2]["payload"]["metrics"] = {"fill_quantity": 0.0, "submitted_to_broker": False}
+    scenarios.append(("rejected_cash", rej_rows))
+    seq += 10
+
+    # 4. Filled + completed reconciliation path
+    filled_rows = _retry_rows(lifecycle_rows(), "tj-filled-complete", first_seq=seq, count=8)
+    scenarios.append(("filled_reconciled", filled_rows))
+    seq += 20
+
+    # 5. Reconciliation failed path
+    recon_rows = _retry_rows(lifecycle_rows(), "tj-recon-failed", first_seq=seq, count=8)
+    recon_rows[7]["event_type"] = recon_rows[7]["payload"]["event_type"] = "reconciliation_failed"
+    recon_rows[7]["payload"]["reason_code"] = "cash_variance"
+    recon_rows[7]["payload"]["reason_detail"] = [
+        {
+            "check": "cash_change",
+            "status": "failed",
+            "expected": 217.5,
+            "actual": 172.5,
+            "difference": -45.0,
+        }
+    ]
+    scenarios.append(("reconciliation_failed", recon_rows))
+
+    def _project_all(disable_new_path: bool) -> dict[str, dict]:
+        with monkeypatch.context() as mp:
+            if disable_new_path:
+                mp.setattr(
+                    lifecycle_projector_module,
+                    "_is_at_target_no_trade_with_sizing_evidence",
+                    lambda *_a, **_kw: False,
+                )
+            captured: dict[str, dict] = {}
+            for name, template_rows in scenarios:
+                rows = json.loads(json.dumps(template_rows))
+                store = _RecordingRelationalStore()
+                projector = RelationalLifecycleProjector(store, clock=lambda: NOW)
+                projector.project_records(
+                    rows,
+                    mode="live",
+                    source_high_watermark=rows[-1]["ingested_seq"],
+                )
+                mutation = store.mutations[-1]
+                j = mutation.journeys[0]
+                stage_dicts = [
+                    {
+                        "stage_name": s.stage_name,
+                        "stage_status": s.stage_status,
+                        "contract_fields": s.contract_fields,
+                    }
+                    for s in mutation.stages
+                ]
+                mat = JourneyMaterializer()
+                mat.rebuild([s.contract_fields for s in mutation.stages])
+                proj = mat.get(j.journey_id, tenant_id=j.tenant_id, environment=j.environment)
+                assert proj is not None
+                outcome = tj._outcome(proj.snapshot, proj.timeline)
+                captured[name] = {
+                    "journey_status": j.status,
+                    "is_terminal": j.is_terminal,
+                    "stage_coverage": j.stage_coverage,
+                    "stages": stage_dicts,
+                    "outcome": outcome,
+                }
+            return captured
+
+    before = _project_all(disable_new_path=True)
+    after = _project_all(disable_new_path=False)
+    assert after == before
+    assert after["no_trade_explicit_position_already_closed"]["outcome"] == {
+        "kind": "no_trade",
+        "reason_code": "position_already_closed",
+        "reason_detail": None,
+    }
+    assert after["no_trade_explicit_hold"]["outcome"] == {
+        "kind": "no_trade",
+        "reason_code": "hold",
+        "reason_detail": None,
+    }
+    assert after["already_at_target_without_evidence"]["outcome"] == {
+        "kind": "no_trade",
+        "reason_code": "already_at_target",
+        "reason_detail": None,
+    }
+    assert after["rejected_cash"]["outcome"]["kind"] == "rejected"
+    assert after["filled_reconciled"]["outcome"]["kind"] == "normal"
+    assert after["reconciliation_failed"]["outcome"]["kind"] == "variance"
+
+
+def test_at_target_no_trade_postgres_bff_roundtrip_and_idempotent_replay(
+    relational_postgres_dsn: str,
+) -> None:
+    """AC4 & AC5: PostgreSQL projection + BFF read API roundtrip and replay idempotency."""
+    import psycopg
+    from services.control_plane.bff.tests.test_trade_journey_readable import (
+        HEADERS,
+        LIST,
+        client,
+    )
+    from services.control_plane.bff.trade_journey_projection_store import (
+        TradeJourneyProjectionStore,
+    )
+
+    schema = "test_at_target_nt_" + uuid.uuid4().hex[:8]
+    store = ProjectionStore(relational_postgres_dsn, schema=schema, bootstrap=True)
+    jid = "tj-at-target-pg-001"
+    legacy_jid = "tj-at-target-legacy-001"
+    expected_detail = {
+        "target_notional": 10000.0,
+        "existing_same_direction_exposure": 10125.0,
+        "existing_same_direction_weight": 0.100938,
+        "also_zero_caps": ["max_single_name_weight"],
+        "requested_quantity": 45.0,
+    }
+    try:
+        projector = RelationalLifecycleProjector(
+            store, deployment_sha="at-target-test", clock=lambda: NOW
+        )
+        reader = TradeJourneyProjectionStore(
+            relational_postgres_dsn, schema=schema, token_secret="s" * 32
+        )
+        api = client(reader)
+
+        rows = _at_target_no_trade_journey_rows(
+            jid,
+            first_seq=1,
+            tenant_id="tenant-dev",
+            no_trade_sizing_evidence={
+                "target_notional": 10000.0,
+                "existing_same_direction_exposure": 10125.0,
+                "existing_same_direction_weight": 0.100938,
+                "also_zero_caps": ["max_single_name_weight"],
+            },
+            requested_quantity=45.0,
+        )
+        first = projector.project_records(rows, mode="live", source_high_watermark=3)
+        assert first.accepted == 3
+        assert first.quarantined == 0
+
+        query = "?tenant_id=tenant-dev&environment=paper"
+        list_resp = api.get(LIST, headers=HEADERS)
+        assert list_resp.status_code == 200, list_resp.text
+        [list_item] = list_resp.json()["data"]["items"]
+        assert list_item["journey_id"] == jid
+        assert list_item["status"] == "no_order"
+        assert list_item["read_state"] == "formal"
+        assert list_item["outcome"] == {
+            "kind": "no_trade",
+            "reason_code": "already_at_target",
+            "reason_detail": expected_detail,
+        }
+
+        detail_resp = api.get(f"/bff/management/trade-journeys/{jid}{query}", headers=HEADERS)
+        assert detail_resp.status_code == 200, detail_resp.text
+        detail = detail_resp.json()["data"]
+        assert detail["status"] == "no_order"
+        assert detail["read_state"] == "formal"
+        assert detail["stages"]["risk_evaluation"]["status"] == "skipped"
+        assert detail["stages"]["order_submission"]["status"] == "skipped"
+        assert detail["outcome"] == {
+            "kind": "no_trade",
+            "reason_code": "already_at_target",
+            "reason_detail": expected_detail,
+        }
+
+        timeline_resp = api.get(
+            f"/bff/management/trade-journeys/{jid}/timeline{query}", headers=HEADERS
+        )
+        assert timeline_resp.status_code == 200, timeline_resp.text
+        order_ev = next(
+            ev
+            for ev in timeline_resp.json()["data"]["items"]
+            if ev["stage"] == "order_submission"
+        )
+        assert order_ev["reason_code"] == "already_at_target"
+        assert order_ev["reason_detail"] == expected_detail
+        assert len(json.dumps(order_ev["reason_detail"], sort_keys=True).encode("utf-8")) <= 512
+
+        # Duplicate receipt in live mode and replay in a restarted projector
+        dup = projector.project_records(rows[2:3], mode="live", source_high_watermark=3)
+        assert dup.accepted == 0
+        assert dup.duplicates == 1
+
+        restarted = RelationalLifecycleProjector(
+            store, deployment_sha="at-target-test", clock=lambda: NOW
+        )
+        replayed = restarted.project_records(rows, mode="replay", source_high_watermark=3)
+        assert replayed.accepted == 0
+        assert replayed.duplicates == 3
+
+        with psycopg.connect(relational_postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT contract_fields -> 'reason_detail'
+                FROM {schema}.journey_stages
+                WHERE tenant_id=%s AND environment=%s AND journey_id=%s
+                  AND stage_name='order_submission'
+                """,
+                ("tenant-dev", "paper", jid),
+            )
+            stage_rows = cur.fetchall()
+        assert len(stage_rows) == 1
+        assert stage_rows[0][0] == expected_detail
+
+        # Existing pre-change already_at_target stage row (without reason_detail) is not rewritten
+        legacy_rows = _at_target_no_trade_journey_rows(
+            legacy_jid,
+            first_seq=4,
+            tenant_id="tenant-dev",
+            order_status="not_submitted",
+            include_sizing_evidence=False,
+        )
+        legacy_res = restarted.project_records(legacy_rows, mode="live", source_high_watermark=6)
+        assert legacy_res.accepted == 3
+        # Re-delivering the exact legacy event leaves the existing row untouched (no reason_detail)
+        legacy_replay = restarted.project_records(
+            legacy_rows[2:3], mode="replay", source_high_watermark=6
+        )
+        assert legacy_replay.accepted == 0
+        assert legacy_replay.duplicates == 1
+        with psycopg.connect(relational_postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT contract_fields ? 'reason_detail', contract_fields ->> 'reason_code'
+                FROM {schema}.journey_stages
+                WHERE tenant_id=%s AND environment=%s AND journey_id=%s
+                  AND stage_name='order_submission'
+                """,
+                ("tenant-dev", "paper", legacy_jid),
+            )
+            legacy_stage_rows = cur.fetchall()
+        assert legacy_stage_rows == [(False, "already_at_target")]
+    finally:
+        with psycopg.connect(relational_postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

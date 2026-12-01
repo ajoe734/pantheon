@@ -84,7 +84,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cc_p = sub.add_parser(
         "capture-close",
-        help="Capture today's TWSE+TPEx all-stock close (14:40-17:00 Taipei window; timer retries)",
+        help="Capture today's TWSE+TPEx all-stock close (14:40-23:00 Taipei window; timer retries)",
     )
     cc_p.add_argument(
         "--now",

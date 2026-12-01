@@ -9,7 +9,7 @@ import hashlib
 import inspect
 import json
 import uuid
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional
 
 from fastapi import APIRouter, Body, Header, Query, Request
 
@@ -23,6 +23,8 @@ except (ImportError, ValueError):
 
 from .service import RuntimeRouterService
 from ..core.owner_reads import request_read_scope
+from ..personas.fleet_classification import classify_runtime_list_scope
+from ..tools_integrations.capability_catalog import persona_directory
 
 
 def _accepts_idempotency_key(owner_call: Optional[Callable[..., Any]]) -> bool:
@@ -1106,9 +1108,12 @@ def create_runtime_router(
         return {"data": data, "meta": meta}
 
     @router.get("/bff/runtimes")
+    @request_read_scope()
     def bff_list_runtimes(
         status: Optional[str] = None,
         deployment_stage: Optional[str] = None,
+        list_scope: Literal["current", "test", "retired", "all"] = "all",
+        view: Optional[Literal["summary"]] = None,
         page_token: Optional[str] = None,
         page_size: int = Query(default=20, ge=1, le=200),
         authorization: Optional[str] = Header(default=None),
@@ -1119,6 +1124,16 @@ def create_runtime_router(
 
         snapshot_at = utc_now()
         bindings = read_store.list_runtime_bindings()
+        personas, directory_ok = persona_directory(read_store)
+        personas_by_id = {str(p.get("persona_id") or p.get("id") or ""): p for p in personas}
+        bindings = [
+            dict(b, list_scope=classify_runtime_list_scope(
+                b, persona_directory_ok=directory_ok, personas_by_id=personas_by_id,
+            ))
+            for b in bindings
+        ]
+        if list_scope != "all":
+            bindings = [b for b in bindings if b["list_scope"] == list_scope]
         if status:
             requested_statuses = {v.strip().lower() for v in status.split(",") if v.strip()}
             bindings = [b for b in bindings if str(b.get("status") or "").lower() in requested_statuses]
@@ -1138,6 +1153,20 @@ def create_runtime_router(
             bindings, next_page_token = _page_slice(bindings, page_token, page_size)
             _names = current_resolver(read_store)
             bindings = [_names.annotate(dict(b)) for b in bindings]
+            if view == "summary":
+                summary = []
+                for binding in bindings:
+                    row = dict(binding)
+                    metadata = row.pop("metadata", None)
+                    admission = metadata.get("session_admission") if isinstance(metadata, dict) else None
+                    admission = admission if isinstance(admission, dict) and str(row.get("status") or "").lower() == "paused" else {}
+                    row.update(
+                        pause_reason_code=admission.get("reason_code"),
+                        paused_at=admission.get("observed_at"),
+                        market_input_as_of=admission.get("source_event_time"),
+                    )
+                    summary.append(row)
+                bindings = summary
 
         meta = _snapshot_meta(snapshot_at)
         meta["total"] = 0 if surface.get("status") == "unavailable" else total

@@ -403,12 +403,12 @@ def test_memory_only_tool_and_skill_registries_are_not_served_as_catalog_truth()
 
     tools_resp = client.get("/bff/tools", headers=HEADERS)
     assert tools_resp.status_code == 200
-    assert [t["tool_id"] for t in tools_resp.json()["data"]] == ["tool-cp-qlib"]
+    assert {t["tool_id"] for t in tools_resp.json()["data"]} == {"tool-cp-qlib", "read", "persona_memory_recall", "persona_mental_model_read", "persona_proposal_submit"}
     assert client.get("/bff/tools/tool-memory-ghost", headers=HEADERS).status_code == 404
 
     skills_resp = client.get("/bff/skills", headers=HEADERS)
     assert skills_resp.status_code == 200
-    assert {s["skill_id"] for s in skills_resp.json()["data"]} == set(_SKILLS_FIXTURE.keys())
+    assert {s["skill_id"] for s in skills_resp.json()["data"]} == set(_SKILLS_FIXTURE.keys()) | {"trading_room_workspace", "expert_consult", "result_synthesis", "strategy_completeness"}
     assert client.get("/bff/skills/skill-memory-ghost", headers=HEADERS).status_code == 404
 
 
@@ -421,7 +421,7 @@ def test_domain_workflow_catalog_port_and_openclaw_adapter_owner_boundary() -> N
     for op in ("create_tool", "update_tool", "create_skill", "update_skill"):
         assert openclaw_client.supports_catalog_metadata_mutation(op) is False
 
-    # 1. Unconfigured DomainWorkflowCatalogPort reports missing/unavailable and rejects writes with 503/403
+    # 1. Code catalogs are readable without an owner; writes still reject with 503/403
     unconfigured_port = DomainWorkflowCatalogPort()
     unconfigured_service = IntegrationsService(
         read_store=unconfigured_port,
@@ -444,14 +444,14 @@ def test_domain_workflow_catalog_port_and_openclaw_adapter_owner_boundary() -> N
     client_missing = TestClient(app_missing)
 
     tools_missing = client_missing.get("/bff/tools", headers=HEADERS).json()
-    assert tools_missing["data"] == []
-    assert tools_missing["meta"]["surfaces"]["tool_list"]["status"] == "unavailable"
-    assert tools_missing["meta"]["surfaces"]["tool_list"]["source"] == "missing"
+    assert len(tools_missing["data"]) == 4
+    assert tools_missing["meta"]["surfaces"]["tool_list"]["status"] == "ok"
+    assert tools_missing["meta"]["surfaces"]["tool_list"]["source"] == "code_catalog"
 
     skills_missing = client_missing.get("/bff/skills", headers=HEADERS).json()
-    assert skills_missing["data"] == []
-    assert skills_missing["meta"]["surfaces"]["skill_list"]["status"] == "unavailable"
-    assert skills_missing["meta"]["surfaces"]["skill_list"]["source"] == "missing"
+    assert len(skills_missing["data"]) == 4
+    assert skills_missing["meta"]["surfaces"]["skill_list"]["status"] == "ok"
+    assert skills_missing["meta"]["surfaces"]["skill_list"]["source"] == "code_catalog"
 
     viewer_headers = {"Authorization": "Bearer consol-viewer:viewer", "Idempotency-Key": "k-viewer-1"}
     assert client_missing.post("/bff/tools", json={"name": "t1"}, headers=viewer_headers).status_code == 403
@@ -466,7 +466,7 @@ def test_domain_workflow_catalog_port_and_openclaw_adapter_owner_boundary() -> N
         headers={**HEADERS, "Idempotency-Key": "k-op-2"},
     ).status_code == 503
 
-    # 2. Configured empty DomainWorkflowCatalogPort reports ok/in_memory (actual empty vs unavailable)
+    # 2. An empty owner still serves the same code catalog
     empty_port = DomainWorkflowCatalogPort(datasets={"tools": {}, "skills": {}})
     empty_service = IntegrationsService(
         read_store=empty_port,
@@ -489,14 +489,14 @@ def test_domain_workflow_catalog_port_and_openclaw_adapter_owner_boundary() -> N
     client_empty = TestClient(app_empty)
 
     tools_empty = client_empty.get("/bff/tools", headers=HEADERS).json()
-    assert tools_empty["data"] == []
+    assert len(tools_empty["data"]) == 4
     assert tools_empty["meta"]["surfaces"]["tool_list"]["status"] == "ok"
-    assert tools_empty["meta"]["surfaces"]["tool_list"]["source"] == "in_memory"
+    assert tools_empty["meta"]["surfaces"]["tool_list"]["source"] == "code_catalog"
 
     skills_empty = client_empty.get("/bff/skills", headers=HEADERS).json()
-    assert skills_empty["data"] == []
+    assert len(skills_empty["data"]) == 4
     assert skills_empty["meta"]["surfaces"]["skill_list"]["status"] == "ok"
-    assert skills_empty["meta"]["surfaces"]["skill_list"]["source"] == "in_memory"
+    assert skills_empty["meta"]["surfaces"]["skill_list"]["source"] == "code_catalog"
 
     # 3. Canonical allowed_tenants second-tenant reaches unconfigured owner 503 instead of false 403,
     #    while allowed-only claim with foreign X-Tenant-Id is rejected with 403 FORBIDDEN.
