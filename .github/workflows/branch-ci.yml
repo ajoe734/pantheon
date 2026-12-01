@@ -500,15 +500,19 @@ jobs:
         if: steps.boundary.outputs.development_tooling_touched == 'true'
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/tooling-smoke-logs" "$RUNNER_TEMP/tooling-smoke-tmp/unittest" "$RUNNER_TEMP/tooling-smoke-tmp/pytest"
-          TMPDIR="$RUNNER_TEMP/tooling-smoke-tmp/unittest" PYTHONPATH=.orchestrator python3 -m unittest \
+          # Keep fixture TMPDIR inside the bwrap-writable /tmp boundary rather than
+          # $RUNNER_TEMP (/home/runner/work/_temp is read-only inside worker sandboxes).
+          tooling_tmp="$(mktemp -d /tmp/pantheon-tooling-smoke.XXXXXX)"
+          trap 'rm -rf "$tooling_tmp"' EXIT
+          mkdir -p "$RUNNER_TEMP/tooling-smoke-logs" "$tooling_tmp/unittest" "$tooling_tmp/pytest"
+          TMPDIR="$tooling_tmp/unittest" PYTHONPATH=.orchestrator python3 -m unittest \
             test_pi_worker test_adapter_delivery_policy \
             test_supervisor test_runtime_state test_approval_queue \
             rewrite.test_task_contract \
             test_supervisor_recovery_process_e2e test_supervisor_watchdog \
             scripts.test_ai_status scripts.test_status_command_runtime_pin \
             scripts.test_check_config_drift scripts.test_component_boundary >"$RUNNER_TEMP/tooling-smoke-logs/unittest.log" 2>&1 & p_ut=$!
-          TMPDIR="$RUNNER_TEMP/tooling-smoke-tmp/pytest" PYTHONPATH=.orchestrator python3 -m pytest -q -p no:cacheprovider \
+          TMPDIR="$tooling_tmp/pytest" PYTHONPATH=.orchestrator python3 -m pytest -q -p no:cacheprovider \
             .orchestrator/development_bridge/tests/test_dev_bridge_inbox_cli.py \
             .orchestrator/development_bridge/tests/test_dev_bridge_reliability.py \
             .orchestrator/test_worker_runner_heartbeat.py \

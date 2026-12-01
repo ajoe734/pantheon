@@ -509,6 +509,20 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
             if "services/deployment" in line or "services/governance" in line:
                 self.assertNotIn("& ", line, f"deployment/governance share gov_approval_test: {line}")
 
+    def test_tooling_smoke_gate_keeps_tmpdir_inside_bwrap_writable_boundary(self) -> None:
+        smoke_steps = self.branch_ci["jobs"]["smoke"]["steps"]
+        tooling_step = next(s for s in smoke_steps if s.get("name") == "Run tooling smoke gate")
+        run_script = tooling_step["run"]
+        # Regression guard for CI_RUNNER_LOAD_SMOKE_EROFS_8198: bwrap worker sandboxes mount
+        # "/" read-only and expose /tmp and /var/tmp as writable. Pointing TMPDIR at
+        # $RUNNER_TEMP (/home/runner/work/_temp) makes sandboxed fake workers fail with EROFS.
+        self.assertNotIn('TMPDIR="$RUNNER_TEMP', run_script)
+        self.assertIn('mktemp -d /tmp/pantheon-tooling-smoke.XXXXXX', run_script)
+        self.assertIn('TMPDIR="$tooling_tmp/unittest"', run_script)
+        self.assertIn('TMPDIR="$tooling_tmp/pytest"', run_script)
+        self.assertIn("::group::tooling-smoke/unittest", run_script)
+        self.assertIn("::group::tooling-smoke/pytest", run_script)
+
 
 class CiTestInventoryBatchingParityTests(unittest.TestCase):
     """Prove ci_test_inventory batching keeps selection, failure/timeout, and isolation parity."""

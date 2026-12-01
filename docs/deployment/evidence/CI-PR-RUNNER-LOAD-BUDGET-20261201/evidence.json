@@ -12,11 +12,11 @@
     "branch_ci_yml": [
       "Restricted non-required jobs packaging (Python packaging provision) and research-suite (Research suite) with if: github.event_name != 'pull_request' || github.base_ref != 'dev' so both skip dev PRs while still running unconditionally on every dev push (cancel-in-progress: false), master PRs, hotfix/publish/master pushes, and workflow_dispatch.",
       "Consolidated test-sweep from 12 shards (--jobs 3, 1 pytest process per file) to 2 shards (--of 2 --jobs 4 --batch-size 10 --timeout 300) running the exact same subtraction-selected test files.",
-      "Parallelized independent service-directory pytest processes with per-suite isolated TMPDIR, data-dir env vars, and dedicated Postgres databases across service-suites-{postgres,heavy,runtime,misc} and smoke standalone service suites / tooling smoke gate with unchanged check names and test selection. Specifically fixed the PR #8198 CI-red collision in service-suites-heavy where services/incidents and services/postmortems shared default /tmp/pantheon/incidents/incidents.json by running incidents -> postmortems -> promotion sequentially in slot 3 and isolating INCIDENTS_DATA_DIR/POSTMORTEMS_DATA_DIR per suite (and likewise isolating persona vs evolution data dirs in service-suites-misc and dedicated DBs in service-suites-postgres).",
+      "Parallelized independent service-directory pytest processes with per-suite isolated TMPDIR, data-dir env vars, and dedicated Postgres databases across service-suites-{postgres,heavy,runtime,misc} and smoke standalone service suites / tooling smoke gate with unchanged check names and test selection. Specifically fixed the PR #8198 CI-red collision in service-suites-heavy where services/incidents and services/postmortems shared default /tmp/pantheon/incidents/incidents.json by running incidents -> postmortems -> promotion sequentially in slot 3 and isolating INCIDENTS_DATA_DIR/POSTMORTEMS_DATA_DIR per suite (and likewise isolating persona vs evolution data dirs in service-suites-misc and dedicated DBs in service-suites-postgres). Also fixed CI_RUNNER_LOAD_SMOKE_EROFS_8198 in Run tooling smoke gate (run 46693667205 / job 142844434009) by moving the parallel unittest and pytest fixture TMPDIRs from $RUNNER_TEMP (/home/runner/work/_temp, read-only inside bwrap worker sandboxes) into mktemp -d /tmp/pantheon-tooling-smoke.XXXXXX with EXIT cleanup while keeping grouped logs under $RUNNER_TEMP/tooling-smoke-logs.",
       "Unchanged: required dev checks (Commit trailers, Runtime mirror guard, Smoke acceptance, Service suites), dev push trigger, concurrency cancel policy, nonprod-deploy.yml, nightly-publish-cut.yml, all deploy scripts, and GitHub-hosted ubuntu-24.04 runners."
     ],
     "ci_test_inventory_py": "Added deterministic same-directory batching (plan_batches, run_batch, --batch-size default 10), explicit solo isolation for 6 stateful/timing-sensitive BFF files (ISOLATED_STATE_FILES, including test_cockpit_idle_and_routes_cpu.py identified from hosted shard 0 run 46662610013) and 13 slow files (HEAVY_SOLO_FILES), junitxml per-file accounting, and automatic per-file run_one fallback on any batch failure, collection error, or timeout.",
-    "guard_tests_and_docs": "Added AC5 workflow-trigger, batching-parity, and shared-store/DB isolation guard tests in scripts/test_ci_stage0.py and scripts/test_branch_ci_gate_selection.py; documented PR vs dev-push vs nightly triggers and guard pointers in docs/conventions/GIT_WORKFLOW.md § 7.3 and § 8."
+    "guard_tests_and_docs": "Added AC5 workflow-trigger, batching-parity, shared-store/DB isolation, and tooling-smoke bwrap TMPDIR boundary guard tests in scripts/test_ci_stage0.py and scripts/test_branch_ci_gate_selection.py; documented PR vs dev-push vs nightly triggers and guard pointers in docs/conventions/GIT_WORKFLOW.md § 7.3 and § 8; refreshed docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json for origin/dev f4171d032 + scripts/ci_test_inventory.py non-reader sites so Build-input reader inventory guard (PR #8199) passes on every PR."
   },
   "ac2_pr_runner_minute_budget": {
     "baseline_window_utc": "2026-11-24T12:00:00Z..2026-12-01T12:00:00Z",
@@ -95,7 +95,17 @@
         "test_sweep_min": {"before_12_shards": 33.15, "after_shard0": 14.28, "after_shard1": 7.08, "after_total": 21.36, "shard0_fallbacks": 1, "shard1_fallbacks": 0, "conclusion": "success"}
       },
       "local_repair_verification": {
-        "heavy_isolated_slot_run": "incidents 137 passed (36.8s), postmortems 67 passed (15.3s), promotion 9 passed (1.8s), control_plane 36 passed (22.1s)"
+        "heavy_isolated_slot_run": "incidents 137 passed (36.8s), postmortems 67 passed (15.3s), promotion 9 passed (1.8s), control_plane 36 passed (22.1s)",
+        "smoke_erofs_8198_repair": {
+          "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46693667205/job/142844434009",
+          "root_cause": "Run tooling smoke gate set TMPDIR=$RUNNER_TEMP/tooling-smoke-tmp/{unittest,pytest} (/home/runner/work/_temp), which is read-only inside bwrap worker sandboxes (bind_worker_sandbox mounts / read-only and /tmp,/var/tmp writable), causing RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart fake_worker to fail with Errno 30 writing fake_worker_evidence.json.",
+          "fix": "Allocate per-suite temp dirs under mktemp -d /tmp/pantheon-tooling-smoke.XXXXXX with EXIT trap cleanup while keeping parallel unittest/pytest suites and ::group::tooling-smoke/{unittest,pytest} logs under $RUNNER_TEMP/tooling-smoke-logs.",
+          "local_verification": {
+            "real_worker_unittest": "RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart passed with real /usr/bin/bwrap under TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/unittest (1 test in 5.42s, OK)",
+            "worker_heartbeat_pytest": ".orchestrator/test_worker_runner_heartbeat.py passed under TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/pytest (85 passed, 3 subtests passed in 66.78s)",
+            "build_input_reader_guard_refresh": "Refreshed docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json in place for origin/dev f4171d032 (2 service.py retained_reader scope hashes + 3 collector bundle.py/pollers.py walk hashes) and scripts/ci_test_inventory.py (5 walk hashes + 14 non-reader ISOLATED_STATE_FILES/HEAVY_SOLO_FILES path_reference entries; non_reader_audit count 303 -> 317, sha256 92a87658e2a60fbac8c1099ae5e3b9becf359f65903fea16d25f739320bd9bf0)."
+          }
+        }
       }
     },
     "service_suites_misc_parallel_local_check": {
@@ -126,7 +136,10 @@
       ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_stage0 scripts.test_ci_worker_sandbox_provision",
       ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py scripts/test_dev_green_commit_deploy_trigger.py",
       ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
-      ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py run-shard --shard 0 --of 12 --jobs 4 --batch-size 10 --timeout 300"
+      ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py run-shard --shard 0 --of 12 --jobs 4 --batch-size 10 --timeout 300",
+      "TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/unittest PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m unittest -v test_supervisor.RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart",
+      "TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/pytest PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider .orchestrator/test_worker_runner_heartbeat.py",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request"
     ]
   },
   "hosted_acceptance_ac8": {
