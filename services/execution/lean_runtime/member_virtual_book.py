@@ -584,7 +584,10 @@ class MemberVirtualBooks:
         # (book identity, event_time) of recorded (non-null) opens already compared with the official open
         # in this process: each book's row is compared at most once per process, never once per pass.  The
         # official source reads are shared per pass (``cache``); the comparison state is per book, so two
-        # members holding the same symbol and session are each compared and reported.
+        # members holding the same symbol and session are each compared and reported.  A pass collects
+        # its comparisons in a pending set that joins this one only after the pass's candidate was
+        # validated and persisted: a rejected observation or failed write leaves the rows to be compared
+        # (and any mismatch reported) again.
         self._open_checked = set()
         if self.path:
             sweep_stale_temp_siblings(self.path)
@@ -625,6 +628,7 @@ class MemberVirtualBooks:
         candidate = copy.deepcopy(self.books)
         current_keys = set()
         official_cache = {}
+        open_checked = set()
         for member_id, member in members.items():
             key = json.dumps([binding_id, envelope_checksum, member_id, symbol])
             if key not in candidate:
@@ -675,7 +679,7 @@ class MemberVirtualBooks:
                 book["admitted_at"] = member["joined_at"]
             # Recorded null opens whose official bar has landed are completed before this mark is
             # compared or appended (the decision of the previous mark then fills at that open).
-            self._complete_books([book], official_cache)
+            self._complete_books([book], official_cache, open_checked)
             view = member["view"]
             strength = 1.0 if view["strength"] is None else view["strength"]
             if not isinstance(strength, (int, float)) or not math.isfinite(strength) or not 0 <= strength <= 1:
@@ -698,7 +702,7 @@ class MemberVirtualBooks:
             self._fill_admission(key, book, member_id, member, symbol)
             # A mark observed after its official bar was stored (a late or replayed decision) is
             # completed in the same pass; otherwise it is retried on a later one.
-            self._complete_books([book], official_cache)
+            self._complete_books([book], official_cache, open_checked)
         # This is a persona store: publication moves the current member/symbol book,
         # rather than retaining a second envelope-scoped copy in unfiltered reads.
         candidate = {key: book for key, book in candidate.items()
@@ -708,6 +712,7 @@ class MemberVirtualBooks:
             atomic_write_text(self.path, json.dumps(
                 {"schema_version": "member_virtual_books.v1", "books": candidate}, allow_nan=False))
         self.books = candidate
+        self._open_checked |= open_checked
         return self.snapshot(binding_id=binding_id, envelope_checksum=envelope_checksum)
 
     def _carry_legacy(self, member_id, member, symbol):
@@ -758,8 +763,10 @@ class MemberVirtualBooks:
             return 0
         if self.path is None:
             candidate = copy.deepcopy(self.books)
-            completed = self._complete_books(candidate.values(), {})
+            open_checked = set()
+            completed = self._complete_books(candidate.values(), {}, open_checked)
             self.books = candidate
+            self._open_checked |= open_checked
             return completed
         import fcntl
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -769,19 +776,22 @@ class MemberVirtualBooks:
                 if self.path.exists():
                     self.books = MemberVirtualBooks(self.path).books
                 candidate = copy.deepcopy(self.books)
-                completed = self._complete_books(candidate.values(), {})
+                open_checked = set()
+                completed = self._complete_books(candidate.values(), {}, open_checked)
                 if candidate != self.books:
                     atomic_write_text(self.path, json.dumps(
                         {"schema_version": "member_virtual_books.v1", "books": candidate}, allow_nan=False))
                     self.books = candidate
+                self._open_checked |= open_checked
                 return completed
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def _complete_books(self, books, cache):
+    def _complete_books(self, books, cache, open_checked):
         """Complete null opens of ``books`` in place; ``cache`` holds one source result per symbol per pass.
 
-        Returns the number of rows whose open was completed.  A source fault leaves every row unchanged."""
+        Recorded opens compared in this pass are added to ``open_checked``; the caller joins them to
+        ``self._open_checked`` only once the pass's candidate is persisted.  Returns the number of rows whose open was completed.  A source fault leaves every row unchanged."""
         if self.official_open_source is None:
             return 0
         completed = 0
@@ -796,7 +806,8 @@ class MemberVirtualBooks:
                 event_time = row["event_time"]
                 if event_time in settled:
                     continue
-                if row.get("open") is None or (_book_identity(book), event_time) not in self._open_checked:
+                compared = (_book_identity(book), event_time)
+                if row.get("open") is None or (compared not in self._open_checked and compared not in open_checked):
                     wanted[mark_session(event_time)] = True
             if not wanted:
                 continue
@@ -815,10 +826,10 @@ class MemberVirtualBooks:
                 cached["sessions"].update((result or {}).get("sessions") or {})
                 cached["latest_official_bar"] = (result or {}).get("latest_official_bar") \
                     or cached["latest_official_bar"]
-            completed += self._apply_official_opens(book, cached)
+            completed += self._apply_official_opens(book, cached, open_checked)
         return completed
 
-    def _apply_official_opens(self, book, cached):
+    def _apply_official_opens(self, book, cached, open_checked):
         rows = book["observations"]
         record = copy.deepcopy(book.get("official_open") or {})
         for name in _OFFICIAL_OPEN_KEYS:
@@ -843,7 +854,7 @@ class MemberVirtualBooks:
                     record["no_official_open"][event_time] = {"reason": str(got["no_official_open"]),
                                                               "source_ref": got["source_ref"]}
                 continue
-            self._open_checked.add((_book_identity(book), event_time))
+            open_checked.add((_book_identity(book), event_time))
             if official is not None and not math.isclose(row["open"], official, rel_tol=0.0, abs_tol=1e-9):
                 # A recorded open is never overwritten; the difference is reported with both values.
                 record["open_mismatch"][event_time] = {"recorded_open": row["open"], "official_open": official,

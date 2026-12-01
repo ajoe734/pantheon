@@ -929,6 +929,41 @@ def test_differing_recorded_open_is_reported_and_never_overwritten(tmp_path):
     assert len(source.calls) == calls and path.read_bytes() == data
 
 
+def test_open_mismatch_is_still_reported_after_a_rejected_observation_or_failed_write(tmp_path, monkeypatch):
+    """The comparison cache joins only with a persisted pass: a rejected mark or failed write never hides it."""
+    import services.execution.lean_runtime.member_virtual_book as mvb
+
+    expected = [{"symbol": "2330.TW", "event_time": "2026-11-30T05:30:00Z", "recorded_open": 2220.0,
+                 "official_open": 2225.0, "source_ref": _official_ref("2026-11-30")}]
+    source = _OfficialOpens()
+    path = tmp_path / "p.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0, open_price=2220.0)
+    source.official("2330.TW", "2026-11-30", 2225.0)
+    with _pytest.raises(ValueError, match="conflicting"):
+        _mark(books, "2330.TW", "2026-11-30", 2231.0, open_price=2220.0)
+    assert "official_open" not in next(iter(_stored(path)["books"].values()))
+    assert books.complete_official_opens() == 0  # same instance retries the comparison
+    assert MemberVirtualBooks(path).snapshot()[0]["open_mismatch"] == expected
+
+    source = _OfficialOpens()
+    path = tmp_path / "q.json"
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _mark(books, "2330.TW", "2026-11-30", 2230.0, open_price=2220.0)
+    source.official("2330.TW", "2026-11-30", 2225.0)
+
+    def failing_write(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mvb, "atomic_write_text", failing_write)
+        with _pytest.raises(OSError):
+            books.complete_official_opens()
+    assert "official_open" not in next(iter(_stored(path)["books"].values()))
+    books.complete_official_opens()
+    assert MemberVirtualBooks(path).snapshot()[0]["open_mismatch"] == expected
+
+
 def test_close_or_exposure_difference_still_raises_conflicting_virtual_mark(tmp_path):
     source = _OfficialOpens()
     books = MemberVirtualBooks(tmp_path / "p.json", official_open_source=source)
