@@ -825,8 +825,11 @@ def pause_runtime(binding_id):
     """
     body = request.get_json() or {}
     pause_action = body.get("pause_action", "pause")
-    duration = body.get("duration_seconds", body.get("duration", 3600))
+    duration = body.get("duration_seconds", body.get("duration"))
     reason = body.get("reason", "")
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    expires_at = _add_seconds(now, duration) if pause_action == "pause" and duration is not None else None
+    pause_policy = ("until_resume" if duration is None else "duration_recorded") if pause_action == "pause" else None
 
     client = _get_runtime_manager_client()
 
@@ -860,7 +863,8 @@ def pause_runtime(binding_id):
                     "status_before": status_before,
                     "status_after": status_after,
                     "pause_action": pause_action,
-                    "pause_expires_at": _add_seconds(now, duration) if pause_action == "pause" else None,
+                    "pause_expires_at": expires_at,
+                    "pause_policy": pause_policy,
                     "duration_seconds": duration,
                     "reason": reason,
                     "audit_id": audit_id,
@@ -906,7 +910,15 @@ def pause_runtime(binding_id):
         status_before = binding.get("status", "unknown")
 
         if pause_action == "pause":
-            operator_pause = {"session_admission": {"reason_code": "operator_requested_pause"}}
+            operator_pause = {"session_admission": {
+                "reason_code": "operator_requested_pause",
+                "reason": reason,
+                "paused_at": now,
+                "paused_by": request._auth_context.actor_id,
+                "pause_expires_at": expires_at,
+                "duration_seconds": duration,
+                "pause_policy": pause_policy,
+            }}
             # Transition: active -> pending_pause -> paused
             if status_before in ("active",):
                 client.transition(binding_id, "pending_pause", metadata_patch=operator_pause)
@@ -920,7 +932,17 @@ def pause_runtime(binding_id):
         else:
             # Resume: paused -> active
             if status_before == "paused":
-                client.transition(binding_id, "active")
+                admission = (binding.get("metadata") or {}).get("session_admission") or {}
+                if str(admission.get("reason_code") or "").startswith("market_input_"):
+                    return jsonify({"error": {
+                        "code": "MARKET_ADMISSION_PAUSE",
+                        "message": "Market admission must clear its own pause before operator resume",
+                    }}), 409
+                client.transition(binding_id, "active", metadata_patch={"session_admission": {
+                    "reason_code": None, "reason": None, "paused_at": None, "paused_by": None,
+                    "pause_expires_at": None, "duration_seconds": None, "pause_policy": None,
+                    "resumed_at": now, "resumed_by": request._auth_context.actor_id,
+                }})
                 status_after = "active"
             elif status_before == "active":
                 status_after = "active"  # idempotent
@@ -940,7 +962,8 @@ def pause_runtime(binding_id):
                 "status_before": status_before,
                 "status_after": status_after,
                 "pause_action": pause_action,
-                "pause_expires_at": _add_seconds(now, duration) if pause_action == "pause" else None,
+                "pause_expires_at": expires_at,
+                "pause_policy": pause_policy,
                 "duration_seconds": duration,
                 "reason": reason,
                 "audit_id": audit_id,
@@ -968,6 +991,8 @@ def pause_runtime(binding_id):
                 "pause_action": pause_action,
                 "status_before": status_before,
                 "status_after": status_after,
+                "pause_expires_at": expires_at,
+                "pause_policy": pause_policy,
                 "duration_seconds": duration,
                 "reason": reason,
             }),

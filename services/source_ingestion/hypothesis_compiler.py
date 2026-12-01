@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -74,6 +75,9 @@ def build_compile_prompt(card: Mapping[str, Any], catalogue: Mapping[str, Any]) 
             "strategy_logic, parameters, mutation_surface}. Use ONLY the datasets, fields and operators",
             "in the catalogue; every numeric constant is {const_param: key} declared in parameters and",
             "mutation_surface.controls. No code. Use needs_data with the dataset name when the data is missing.",
+            "Every numeric const_param must have a control with allowed_range and positive step;",
+            "immutable_parameters is only for non-numeric parameters. A number intended to stay fixed",
+            "is a control with allowed_range.min == allowed_range.max == current_value (step=1).",
             "Compile screen_idea into strategy_logic.screen (candidate_screen.v1 ordered filter/rank steps)",
             "and entry_idea into signal/entry/exit/strength separately. Preserve each idea's dataset/field inputs.",
             "screen has version, min_size, eligibility {min_history_bars, liquidity_window,",
@@ -244,7 +248,9 @@ def validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) -
         model_reason = "".join(c if c.isprintable() else " " for c in str(proposal.get("reason") or ""))[:300]
         # Both existing stores cap details at 500 characters. Keep all context
         # within that cap, including a bounded machine validation reason.
-        reason = f"{reason[:90]}; dataset={model_dataset}; reason={model_reason}"
+        machine = reason[:200]
+        context = f"; dataset={model_dataset}; reason="
+        reason = machine + context + model_reason[:500 - len(machine) - len(context)]
     return kind, reason, dataset, artifact
 
 
@@ -309,6 +315,10 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
     if error is not None:
         path = ".".join(map(str, error.absolute_path)) or "proposal"
         return NOT_EXPRESSIBLE, f"invalid_proposal_shape:{path}:{error.validator}", "", None
+    try:
+        fixed_control_count = _canonical_fixed_numeric_controls(proposal)
+    except ValueError as exc:
+        return NOT_EXPRESSIBLE, str(exc), "", None
     logic, params, surface = (proposal[k] for k in
                               ("strategy_logic", "parameters", "mutation_surface"))
     # Governed catalogue only: an unknown dataset/field is never accepted.
@@ -347,10 +357,54 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
         "parameters": dict(params),
         "mutation_surface": dict(surface),
         "default_pairing": defaults,
+        "converted_one_point_controls": fixed_control_count,
         "screen_fingerprint": _section_fingerprint(normalized, "screen"),
         "entry_fingerprint": _section_fingerprint(normalized, "entry"),
     }
     return COMPILED, "", "", artifact
+
+
+def _canonical_fixed_numeric_controls(proposal: dict[str, Any]) -> int:
+    """Represent declared fixed numeric references without inventing a range.
+
+    Called on the schema-checked private copy. Step 1 is positive and always
+    aligned: (current_value - min) / step is zero even for fractional values.
+    Unreferenced or non-numeric immutable parameters remain untouched.
+    """
+    surface, params = proposal["mutation_surface"], proposal["parameters"]
+    controls = surface["controls"]
+    immutable = surface.get("immutable_parameters", [])
+    keys = {c["parameter_key"] for c in controls}
+    overlap = keys.intersection(immutable)
+    if overlap:
+        raise ValueError(f"conflicting_control_and_immutable:{sorted(overlap)}")
+
+    def refs(node: Any) -> set[str]:
+        if isinstance(node, list):
+            return set().union(*(refs(v) for v in node))
+        if isinstance(node, dict):
+            found = {node["const_param"]} if isinstance(node.get("const_param"), str) else set()
+            return found.union(*(refs(v) for v in node.values()))
+        return set()
+
+    converted = set()
+    for key in sorted(refs(proposal["strategy_logic"]).intersection(immutable)):
+        value = params.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        integral = value == int(value)
+        if integral:
+            value = params[key] = int(value)
+        controls.append({"parameter_key": key,
+                         "value_type": "integer" if integral else "number",
+                         "current_value": value, "allowed_range": {"min": value, "max": value},
+                         "step": 1})
+        converted.add(key)
+    if converted:
+        surface["immutable_parameters"] = [k for k in immutable if k not in converted]
+    return len(converted)
 
 
 _EXPRESSION_KEYS = frozenset({"op", "args", "ref", "const_param", "const"})
