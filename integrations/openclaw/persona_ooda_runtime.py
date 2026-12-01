@@ -461,7 +461,9 @@ def run_persona_ooda_turn(
             return failed("turn_response_invalid")
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=f"bad json: {exc}")
     if is_turn_timeout(data):
-        return failed(AGENT_TURN_TIMEOUT)
+        if whole_turn_timeout:
+            return failed(AGENT_TURN_TIMEOUT)
+        return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=AGENT_TURN_TIMEOUT)
     if whole_turn_timeout:
         if not isinstance(data, dict):
             return failed("turn_response_invalid")
@@ -476,7 +478,9 @@ def run_persona_ooda_turn(
             return failed("turn_identity_mismatch")
     text = _extract_text(data)
     if is_turn_timeout(text):
-        return failed(AGENT_TURN_TIMEOUT)
+        if whole_turn_timeout:
+            return failed(AGENT_TURN_TIMEOUT)
+        return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=AGENT_TURN_TIMEOUT)
     if not text:
         if whole_turn_timeout:
             return failed("turn_empty_reply")

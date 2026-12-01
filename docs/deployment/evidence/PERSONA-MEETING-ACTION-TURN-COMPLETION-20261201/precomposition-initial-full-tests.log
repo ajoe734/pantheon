@@ -17,7 +17,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a83380>
         import ssl
         import subprocess
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    
+
         disconnected = threading.Event()
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -38,7 +38,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a83380>
                             break
                 except OSError:
                     disconnected.set()
-    
+
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         if secure:
             cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
@@ -59,9 +59,9 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a83380>
                                            gateway_url=f"{'https' if secure else 'http'}://127.0.0.1:{server.server_port}")
 >           assert turn.status == "error" and turn.failure_reason == "turn_timeout"
 E           AssertionError: assert ('error' == 'error'
-E             
+E
 E               error and 'turn_transport_unavailable' == 'turn_timeout'
-E             
+E
 E             - turn_timeout
 E             + turn_transport_unavailable)
 
@@ -79,7 +79,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a83650>
         import ssl
         import subprocess
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    
+
         disconnected = threading.Event()
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -100,7 +100,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a83650>
                             break
                 except OSError:
                     disconnected.set()
-    
+
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         if secure:
             cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
@@ -121,9 +121,9 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a83650>
                                            gateway_url=f"{'https' if secure else 'http'}://127.0.0.1:{server.server_port}")
 >           assert turn.status == "error" and turn.failure_reason == "turn_timeout"
 E           AssertionError: assert ('error' == 'error'
-E             
+E
 E               error and 'turn_transport_unavailable' == 'turn_timeout'
-E             
+E
 E             - turn_timeout
 E             + turn_transport_unavailable)
 
@@ -141,7 +141,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a81190>
         import ssl
         import subprocess
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    
+
         disconnected = threading.Event()
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -162,7 +162,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a81190>
                             break
                 except OSError:
                     disconnected.set()
-    
+
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         if secure:
             cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
@@ -183,9 +183,9 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a81190>
                                            gateway_url=f"{'https' if secure else 'http'}://127.0.0.1:{server.server_port}")
 >           assert turn.status == "error" and turn.failure_reason == "turn_timeout"
 E           AssertionError: assert ('error' == 'error'
-E             
+E
 E               error and 'turn_transport_unavailable' == 'turn_timeout'
-E             
+E
 E             - turn_timeout
 E             + turn_transport_unavailable)
 
@@ -198,76 +198,76 @@ integrations/openclaw/test_persona_ooda_runtime.py:166: AssertionError
 services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
 services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
 services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
-  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:478: DeprecationWarning: 
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:478: DeprecationWarning:
           on_event is deprecated, use lifespan event handlers instead.
-  
+
           Read more about it in the
           [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
-          
+
     @app.on_event("startup")
 
 services/persona/test_pool_autonomy_cycle.py: 18 warnings
-  /tmp/claude2-review-venv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+  /tmp/claude2-review-venv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning:
           on_event is deprecated, use lifespan event handlers instead.
-  
+
           Read more about it in the
           [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
-          
+
     return self.router.on_event(event_type)  # ty: ignore[deprecated]
 
 services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
 services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
 services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
-  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:484: DeprecationWarning: 
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:484: DeprecationWarning:
           on_event is deprecated, use lifespan event handlers instead.
-  
+
           Read more about it in the
           [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
-          
+
     @app.on_event("shutdown")
 
 services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
 services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
 services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
-  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:563: DeprecationWarning: 
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:563: DeprecationWarning:
           on_event is deprecated, use lifespan event handlers instead.
-  
+
           Read more about it in the
           [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
-          
+
     @app.on_event("startup")
 
 services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
 services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
 services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
-  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3620: DeprecationWarning: 
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3620: DeprecationWarning:
           on_event is deprecated, use lifespan event handlers instead.
-  
+
           Read more about it in the
           [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
-          
+
     @app.on_event("startup")
 
 services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
 services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
 services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
-  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3638: DeprecationWarning: 
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3638: DeprecationWarning:
           on_event is deprecated, use lifespan event handlers instead.
-  
+
           Read more about it in the
           [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
-          
+
     @app.on_event("startup")
 
 services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
 services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
 services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
-  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3658: DeprecationWarning: 
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3658: DeprecationWarning:
           on_event is deprecated, use lifespan event handlers instead.
-  
+
           Read more about it in the
           [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
-          
+
     @app.on_event("startup")
 
 services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply

@@ -230,4 +230,3 @@ def _urlopen_with_deadline(req: "urllib.request.Request", *, timeout: float, dea
         _DeadlineBoundedHTTPSHandler(deadline),
     )
     return opener.open(req, timeout=timeout)
-
