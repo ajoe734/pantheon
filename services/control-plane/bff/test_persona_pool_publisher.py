@@ -22,6 +22,84 @@ class _NoCoordinator:
         raise AssertionError("owner chain must not run")
 
 
+def test_daily_joined_at_republish_confirms_real_operator_paused_replacement(world, monkeypatch, tmp_path):
+    import copy
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    from services.runtime_manager import RuntimeBinding, RuntimeManagerService
+    from services.control_plane.bff.tests.test_persona_pool_publish_route import H, PERSONA, TENANT, _client
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, PoolAutonomyCycle
+
+    # Seed the actual persisted bootstrap shape; all replacements below run
+    # through RuntimeManagerService and its atomic store cutover, not the fake.
+    runtime = RuntimeManagerService(store_path=tmp_path / "runtime-bindings.json")
+    bootstrap = copy.deepcopy(next(iter(world.runtime.bindings.values())))
+    bootstrap["effective_at"] = "2026-12-01T06:30:00Z"
+    runtime.store.create(RuntimeBinding.from_dict(bootstrap))
+    path = Path(__file__).resolve().parents[2] / "runtime-manager/runtime_manager_client.py"
+    spec = importlib.util.spec_from_file_location("pool_pause_runtime_client", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    owner = module.RuntimeManagerClient(allow_local=True)
+    owner._local_service = runtime
+    world.transport.runtime = owner
+    world.coordinator.runtime_binding_reader = lambda plan, pool: owner.list_by_pool(pool)
+    world.append([world.member("artifact-a", 1.0)], 0)
+    world.publisher.publish(tenant_id=TENANT, persona_id=PERSONA, requested_by="cycle")
+    first = next(b for b in runtime.list_all() if b.status == "active")
+    admission = {"reason_code": "operator_requested_pause", "paused_by": "pantheon-dev-operator-a",
+                 "paused_at": "2026-12-01T06:31:00Z", "pause_policy": "until_resume", "pause_expires_at": None}
+    runtime.transition(first.binding_id, "pending_pause", metadata_patch={"session_admission": admission})
+    runtime.transition(first.binding_id, "paused")
+    # Legacy published pins lack joined_at, triggering the real daily-cycle
+    # append-and-republish branch rather than a synthetic pool reweight.
+    key = world.publisher._key(TENANT, PERSONA)
+    before = world.publisher.records.get(key)
+    legacy = copy.deepcopy(before)
+    legacy["published"]["1"]["members"][0].pop("joined_at")
+    assert world.publisher.records.compare_and_set(key, before, legacy)[0]
+    client = _client(world, monkeypatch, tmp_path)
+
+    def transport(method, service, path, tenant, body=None):
+        if service == "evolution":
+            assert method == "GET"
+            return []
+        response = client.request(method, path, json=body, headers=H)
+        if response.status_code != 200:
+            print("Daily-cycle owner refusal:", response.text)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    ports = HttpPoolCyclePorts(transport, pool_store=world.pool,
+                              consultation_factory=lambda *a: pytest.fail("no membership consultation"))
+    cycle = PoolAutonomyCycle(ports)
+    persona = {"persona_id": PERSONA, "tenant_id": TENANT}
+    dispatched = cycle._publish(persona, "daily-joined-at-republish")
+    assert dispatched["status"] == "unconfirmed", repr(dispatched)
+    assert dispatched["republished_version"] == 2
+    confirmed = cycle._publish(persona, "daily-confirm")
+    assert confirmed["status"] == "unchanged", confirmed
+    assert cycle._publish(persona, "daily-settled")["status"] == "unchanged"
+    history = world.publisher.history(TENANT, PERSONA)
+    assert history["published"]["2"]["status"] == "published"
+    assert history["current_envelope"]["pool_version"] == 2
+    assert history["published"]["2"]["members"][0]["joined_at"]
+    child = next(b for b in runtime.list_all() if not b.is_terminal())
+    assert child.status == "paused" and child.runtime_id == first.runtime_id
+    assert child.metadata["session_admission"] == admission
+    assert runtime.get(first.binding_id).status == "retired"
+    ids = SimpleNamespace(capital_pool_id=child.capital_pool_id,
+                          persona_capital_binding_id=child.persona_capital_binding_id)
+    assert world.publisher._previous_still_live(ids, history["published"]["2"],
+               {"artifact_id": child.artifact_id, "version": child.artifact_version})
+    runtime.transition(child.binding_id, "paused", metadata_patch={
+        "session_admission": {"reason_code": "market_input_stale"}})
+    assert not world.publisher._previous_still_live(ids, history["published"]["2"],
+               {"artifact_id": child.artifact_id, "version": child.artifact_version})
+    assert not world.publisher._binding_moved(ids, history["published"]["2"])
+
+
 def _dispatched_world(world):
     from services.control_plane.bff.tests.test_persona_pool_publish_route import PERSONA, TENANT
     world.append([world.member("artifact-a", 1.0)], 0)
