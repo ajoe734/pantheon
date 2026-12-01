@@ -949,3 +949,18 @@ def test_postrestart_nonroundtrip_tenant_write_keeps_loaded_tenant_owner(pg_tabl
     lazy = _run_script(dsn, f"{table}_lazy", False, "source", steps)
     assert replay[-2] == ("src-000001", loaded_tenant, "key-a", 100)
     assert lazy == replay
+
+
+# Review REJECT P2 at 65fb5bb10: the replay rejected an alias row whose key another id owned at startup; a later
+# rewrite of that owner's key must not make the rejected alias look admitted (startup forms decide admission).
+# Source records only: object tenants cannot parent evidence items in either mode (see the cross-tenant skip).
+def test_rejected_alias_stays_rejected_after_its_key_owner_rewrites(pg_table):
+    dsn, table = pg_table
+    tenant = "{'a': 2, 'zz': 1}"
+    steps = [(1, tenant, "key-a", 100), (2, tenant, "key-b", 200),
+             (1, {"zz": 1, "a": 2}, "key-b", 300), _RESTART,
+             (2, tenant, "key-c", 400), (3, tenant, "key-a", 500)]
+    replay = _run_script(dsn, f"{table}_replay", True, "source", steps)
+    lazy = _run_script(dsn, f"{table}_lazy", False, "source", steps)
+    assert replay[-2] == ("src-000001", tenant, "key-a", 100)
+    assert lazy == replay, (lazy, replay)

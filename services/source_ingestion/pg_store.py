@@ -266,6 +266,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         # (record type, stored record_id) of round-trip rows this process wrote: its write dedupe admitted them, so
         # the replay's map held them; older rows are admitted only if replay order would have (expected few).
         self._lazy_written_rows: set[tuple[str, str]] = set()
+        # (record type, stored record_id) -> (append_id, record) of the stored form a physical row held before this
+        # process first overwrote it (None: the row did not exist).  The replay decided admission of startup rows from
+        # those forms, so historical owner lookups read them instead of the rewritten payload (one per written row).
+        self._lazy_startup_rows: Dict[tuple[str, str], tuple[int, Any] | None] = {}
         super().__init__()
         if bootstrap:
             self._bootstrap()
@@ -579,6 +583,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self._lazy_inprocess_owner.clear()
         self._lazy_inprocess_latest.clear()
         self._lazy_written_rows.clear()
+        self._lazy_startup_rows.clear()
         facts: Dict[str, Any] = {"mode": "replay" if self.startup_replay else "lazy"}
         facts.update(self._stored_size_facts())
         if not self.startup_replay:
@@ -694,12 +699,17 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         # tenant can load back printing like another tenant, and that alias must not hide the other tenant's row.
         masked = sorted(row_id for r_type, row_id in self._lazy_masked_rows if r_type == record_type)
 
+        def _matches(r: Any) -> bool:
+            return _metadata_dedupe_text(r.metadata, field) == key and (r.tenant_id or "") == tenant
+
         def _first(records: list[Any]) -> Any | None:
-            return next(
-                (r for r in records
-                 if _metadata_dedupe_text(r.metadata, field) == key and (r.tenant_id or "") == tenant),
-                None,
-            )
+            return next((r for r in records if _matches(r)), None)
+
+        if upto_append_id is not None:
+            # Historical lookup (the owner the replay's map named at a startup row's position): rows this process
+            # rewrote or masked are judged by their startup form, never by the payload a later write left in SQL.
+            touched = {row_id for r_type, row_id in self._lazy_startup_rows if r_type == record_type}
+            masked = sorted(set(masked) | touched)
 
         unmasked = "AND NOT (record_id = ANY(%s)) " if masked else ""
         bound = "AND append_id <= %s " if upto_append_id is not None else ""
@@ -724,7 +734,33 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             sql = f"SELECT payload FROM ({scalar_sql}) AS owners ORDER BY append_id ASC"
         # Oldest owner first: the replay indexed stored rows in append order and a later row with the same key
         # deduped to the earlier one, so the earliest stored owner is the one the replay named.
-        return _first(self._fetch_records(sql, params, record_type, tenant_id=tenant or None))
+        if upto_append_id is None:
+            return _first(self._fetch_records(sql, params, record_type, tenant_id=tenant or None))
+        sql = sql.replace("SELECT payload FROM (", "SELECT append_id, payload FROM (", 1)
+        candidates: list[tuple[int, Any]] = [
+            (append_id, startup)
+            for (r_type, _row_id), snap in self._lazy_startup_rows.items()
+            if r_type == record_type and snap is not None
+            for append_id, startup in (snap,)
+            if append_id <= upto_append_id and _matches(startup)
+        ]
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
+        loader = _EVIDENCE_LOADERS[record_type]
+        for row in rows:
+            append_id = row[0] if isinstance(row, tuple) else row.get("append_id")
+            payload = row[1] if isinstance(row, tuple) else row.get("payload")
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if isinstance(payload, dict):
+                record = loader(payload)
+                if _matches(record):
+                    candidates.append((int(append_id), record))
+                    break
+        return min(candidates, key=lambda c: c[0])[1] if candidates else None
 
     def _lazy_alias_rows(self, record_type: str, tenant: str, record_id: str) -> list[tuple[str, int, Any]]:
         """(stored record_id, append_id, record) of the unmasked physical rows that load back to (``tenant``, ``record_id``),
@@ -819,11 +855,35 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             if returned is not None:
                 self._lazy_inprocess_latest[latest_key] = returned
 
+    def _snapshot_startup_row(self, record_type: str, record_id: str, record: Any) -> None:
+        """Before a stored write: keep the stored form of the physical row it upserts if this process has not touched
+        that row yet (that form is the one the replay loaded at startup)."""
+        scoped_id = _scoped_record_id(record.tenant_id, record_id)
+        row_key = (record_type, scoped_id)
+        if row_key in self._lazy_startup_rows:
+            return
+        sql = f"SELECT append_id, payload FROM {self.table} WHERE record_type = %s AND record_id = %s"
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(sql, (record_type, scoped_id)).fetchall()
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
+        snapshot: tuple[int, Any] | None = None
+        for row in rows:
+            append_id = row[0] if isinstance(row, tuple) else row.get("append_id")
+            payload = row[1] if isinstance(row, tuple) else row.get("payload")
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if isinstance(payload, dict):
+                snapshot = (int(append_id), _EVIDENCE_LOADERS[record_type](payload))
+        self._lazy_startup_rows[row_key] = snapshot
+
     def _note_lazy_rewrite(self, record_type: str, record_id: str, record: Any) -> None:
         """Before a stored write: when it moves this record off a key the record owns, keep that owner entry.  The
         replay's dedupe map kept it, so a later record with the old key still deduped to this one in this process."""
         field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
         tenant = record.tenant_id or ""
+        self._snapshot_startup_row(record_type, record_id, record)
         self._keep_loaded_alias_scope(record_type, record_id, record)
         scope = self._lazy_inprocess_scope.get((record_type, tenant, record_id))
         prior = scope[1] if scope is not None else self._read_one(record_type, record_id, tenant or None)
