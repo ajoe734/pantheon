@@ -623,10 +623,25 @@ def validate_operator_acceptance_event(
 
 
 def _is_rejection_note(message: Any) -> bool:
-    """True when a `note` event carries an explicit do-not-merge instruction."""
+    """True for an instruction, excluding locally negated marker occurrences.
+
+    Inspect the prefix of each occurrence, never the marker itself: the `not`
+    in `do not merge` is part of the instruction. Negation must immediately
+    precede the marker, with only the listed modifiers between them. Earlier
+    negation of unrelated prose cannot hide an instruction in the same clause.
+    This interpretation happens on read, including for existing audit rows.
+    """
 
     text = str(message or "").lower()
-    return any(marker in text for marker in REVOCATION_NOTE_MARKERS)
+    for marker in REVOCATION_NOTE_MARKERS:
+        for match in re.finditer(re.escape(marker), text):
+            if not re.search(
+                r"\b(?:no|not|without|nothing)\s+"
+                r"(?:(?:source|review|code|further|any|marked)[\s/]+)*$",
+                text[:match.start()],
+            ):
+                return True
+    return False
 
 
 # Clock-step slack when reading only the activity since a PR head's commit.

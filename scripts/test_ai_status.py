@@ -11202,6 +11202,60 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         self.assertEqual(self.state, before)
         append.assert_not_called()
 
+    def test_resume_integration_replays_pr_1144_negated_note_and_instruction(self) -> None:
+        from scripts.git.test_task_review_merge_gate import research_refusals_events
+
+        for note in (
+            None,
+            "Changes required: tests miss the hosted shape",
+            "Hosted checks did not run so do not merge",
+            "Not ready: changes requested",
+            "Coverage is not sufficient so changes required",
+            "Cannot approve without tests so changes required",
+        ):
+            with self.subTest(note=note):
+                events = research_refusals_events(note)
+                binding = events[1]["review_binding"]
+                task_id = events[0]["task_id"]
+                task = self.state["tasks"][0]
+                task.update(id=task_id, reviewer="Claude2", status="blocked", waiting_for="Human/Ops")
+                self._set_pr_delivery_binding(pr=1144, head_sha=binding["head_sha"])
+                task[ai_status.APPROVAL_BINDING_KEY] = deepcopy(binding)
+                task[ai_status.GITHUB_REVIEW_BRIDGE_KEY] = {
+                    **binding, "decision": "approve", "mode": "pull_request_review",
+                    "github_review_id": 6114943422,
+                    "review_proof_ref": f"refs/tags/pantheon-review/approve/{binding['head_sha']}",
+                }
+                task["completion_tracks"] = {"hosted": {
+                    "status": "done", "evidence": ["https://github.com/ajoe734/pantheon/actions/runs/46559577049"],
+                }}
+                self.state["handoffs"] = []
+                self.state["blockers"] = [{
+                    "task_id": task_id, "owner": "Codex", "waiting_for": "Human/Ops",
+                    "message": events[5]["message"], "status": "open", "created_at": events[5]["ts"],
+                }]
+                audit_bytes = "".join(json.dumps(e) + "\n" for e in events)
+                ai_status.LOG_FILE.write_text(audit_bytes, encoding="utf-8")
+                before = deepcopy(self.state)
+                with (mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                      mock.patch.object(ai_status, "append_log") as append):
+                    if note is None:
+                        ai_status.command_resume_integration(self.state, [task_id, "Hosted proof recorded"])
+                        self.assertEqual(task["status"], "review_approved")
+                        self.assertNotIn("waiting_for", task)
+                        self.assertEqual(task[ai_status.APPROVAL_BINDING_KEY], binding)
+                        self.assertEqual(task[ai_status.DELIVERY_BINDING_KEY],
+                                         before["tasks"][0][ai_status.DELIVERY_BINDING_KEY])
+                        self.assertEqual(self.state["blockers"][0]["status"], "resolved")
+                        append.assert_called_once()
+                        self.assertEqual(append.call_args.args[0]["type"], "integration_resumed")
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "non-resumable"):
+                            ai_status.command_resume_integration(self.state, [task_id, "Hosted proof recorded"])
+                        self.assertEqual(self.state, before)
+                        append.assert_not_called()
+                self.assertEqual(ai_status.LOG_FILE.read_text(encoding="utf-8"), audit_bytes)
+
     def test_resume_integration_rejects_missing_exact_approval_without_mutation(self) -> None:
         task = self.state["tasks"][0]
         task["status"] = "blocked"
