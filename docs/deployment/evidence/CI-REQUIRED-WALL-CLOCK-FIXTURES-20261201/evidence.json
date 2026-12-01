@@ -1,0 +1,61 @@
+{
+  "task_id": "CI-REQUIRED-WALL-CLOCK-FIXTURES-20261201",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "base": "origin/dev 34a397c92dba06c3c7ec0a64e9e8d0640c594621",
+  "problem_register": "docs/operations/problem-register.md RC1 'Same class, wall-clock fixtures on the required path' row (existing required-check determinism class, same class as #8125)",
+  "original_owner_tasks": [
+    "PAPER-RISK-JOURNEY-DAILY-RUNS-20261125",
+    "MEETING-OUTPUT-ROUTING-20261115"
+  ],
+  "reported_by_prs": [
+    8137,
+    8138
+  ],
+  "ci_failures": {
+    "paper_shard_8": "https://github.com/ajoe734/pantheon/actions/runs/46540626385/job/142279349374",
+    "consultation_postgres": "https://github.com/ajoe734/pantheon/actions/runs/46540626385/job/142279349236",
+    "cross_pr_run": "https://github.com/ajoe734/pantheon/actions/runs/46541450004"
+  },
+  "root_cause": {
+    "acceptance/test_paper_risk_journey_day.py::test_main_exit_code_follows_the_verdict_for_pending[probe-77]": "the fixed clock was monkeypatched only onto the day module; the probe module's main() read datetime.now() from its own module, so at wall clock 2026-12-01 its fixture evidence was stale (fixture-persona:required_profile_mapping_unresolved added) and the verdict was failed/exit 1 instead of pending/exit 77",
+    "services/consultation/tests/test_meeting_outputs.py::test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_live_status": "member joined_at was hard-coded 2026-12-01T00:00:00Z; ResearchDemandStore.reconcile requires joined_at strictly later than the demand's created_at (real clock), so from 2026-12-01T00:00:00Z the demand stayed open instead of satisfied"
+  },
+  "pre_edit_reproduction": {
+    "native": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/pr-8137-8138-baseline.LWyRGJwS/{dev-base-pytest.txt,probe-clock-only.json,meeting-clock-only.json}",
+    "this_worker": "dev base 34a397c92 exported with git archive; both named tests FAILED at faked wall clock 2026-12-01T12:00:00Z (see clock_matrix BASE rows)"
+  },
+  "fix": {
+    "acceptance/test_paper_risk_journey_day.py": "monkeypatch the Clock (fixed at existing fixture instant 2026-11-22T18:00:00Z) onto the module whose main() is exercised (target), instead of always onto day; exit 77 and the day=0 assertion unchanged",
+    "services/consultation/tests/test_meeting_outputs.py": "read the research demand by its downstream_id and set joined_at = demand.created_at + 1 s; downstream status assertions unchanged"
+  },
+  "not_changed": [
+    "production probe/day verdict and auth logic",
+    "ResearchDemandStore ordering rule (strictly later)",
+    "source, runtime, workflow, gate, deploy"
+  ],
+  "verification": {
+    "interpreter": "Python 3.12 venv with pytest/flask/fastapi; wall clock faked per run with time-machine 3.6.0 via a session pytest plugin (tooling outside the repo, not committed)",
+    "focused_suites_real_clock": {
+      "acceptance/test_paper_risk_journey_day.py": "15 passed",
+      "services/consultation/tests/test_meeting_outputs.py": "8 passed"
+    },
+    "clock_matrix": [
+      "FIXED 2026-11-20T12:00:00Z | paper: 15 passed in 0.57s | meeting: 8 passed, 97 warnings in 7.57s",
+      "FIXED 2026-11-30T23:59:00Z | paper: 15 passed in 0.55s | meeting: 8 passed, 97 warnings in 7.46s",
+      "FIXED 2026-12-01T00:00:00Z | paper: 15 passed in 0.58s | meeting: 8 passed, 97 warnings in 7.76s",
+      "FIXED 2026-12-01T12:00:00Z | paper: 15 passed in 0.56s | meeting: 8 passed, 97 warnings in 7.64s",
+      "FIXED 2027-06-15T00:00:00Z | paper: 15 passed in 0.55s | meeting: 8 passed, 97 warnings in 7.58s",
+      "FIXED 2030-01-01T00:00:00Z | paper: 15 passed in 0.57s | meeting: 8 passed, 97 warnings in 7.55s",
+      "BASE 2026-11-20T12:00:00Z | paper: 1 failed, 14 passed in 0.55s | meeting: 8 passed, 97 warnings in 7.26s",
+      "BASE 2026-11-30T23:59:00Z | paper: 15 passed in 0.55s | meeting: 8 passed, 97 warnings in 7.31s",
+      "BASE 2026-12-01T00:00:00Z | paper: 1 failed, 14 passed in 0.59s | meeting: 1 failed, 7 passed, 97 warnings in 7.40s",
+      "BASE 2026-12-01T12:00:00Z | paper: 1 failed, 14 passed in 0.58s | meeting: 1 failed, 7 passed, 97 warnings in 7.29s",
+      "BASE 2027-06-15T00:00:00Z | paper: 1 failed, 14 passed in 0.54s | meeting: 1 failed, 7 passed, 97 warnings in 7.28s",
+      "BASE 2030-01-01T00:00:00Z | paper: 1 failed, 14 passed in 0.58s | meeting: 1 failed, 7 passed, 97 warnings in 7.42s"
+    ],
+    "conclusion": "fixed tree passes at every faked date 2026-11-20 .. 2030-01-01 including 2026-12-01T00:00Z and later; dev base fails at and after 2026-12-01 (paper test also fails before the fixture window at 2026-11-20)"
+  },
+  "hosted_behavior_claimed": false,
+  "no_service_restart_deploy_or_recurring_writer": true
+}
