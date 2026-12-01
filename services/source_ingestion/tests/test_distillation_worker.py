@@ -9,6 +9,7 @@ Covers the three acceptance criteria from LOOP-AUTO-KNOW-001:
 from __future__ import annotations
 
 import json
+import dataclasses
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -2059,6 +2060,8 @@ def test_compile_shape_reattempt_migrates_index_selects_once_and_excludes_conten
     with queue._connect() as c:
         index = c.execute("SELECT sql FROM sqlite_master WHERE name='distillation_outbox_defect_reattempt_idx'").fetchone()[0]
         assert "hypothesis_not_expressible:%" in index
+        assert "defect_reattempted" not in index
+    assert "citation_verbatim_offsets_untrusted" in queue.get(jobs[0].source_id).defect_reattempts
     reopened = queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, limit=2, now=200)
     assert set(reopened) <= {j.job_id for j in jobs} and len(reopened) == 2
     remaining = queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200)
@@ -2066,12 +2069,12 @@ def test_compile_shape_reattempt_migrates_index_selects_once_and_excludes_conten
     for job in jobs:
         row = queue.get(job.source_id)
         assert row.defect_reattempted
-        assert row.priority_reason == f"fixed_defect_reattempt:{COMPILER_CONTRACT_DEFECT}:ctl"
+        assert next(reversed(row.defect_reattempts)) == COMPILER_CONTRACT_DEFECT
         assert fixed_defect_for_skip_reason(COMPILER_CONTRACT_SHAPE_PREFIXES[0]).fix == (
             "L2-COMPILER-PROPOSAL-CONTRACT-STATED-20261130")
     for job in jobs:
         queue.reset_to_pending(job.source_id)
-        assert queue.get(job.source_id).priority_reason == f"fixed_defect_reattempt:{COMPILER_CONTRACT_DEFECT}:ctl"
+        assert COMPILER_CONTRACT_DEFECT in queue.get(job.source_id).defect_reattempts
     # Even replaying the old terminal reason after a crash cannot select this
     # fix twice. Retain the per-fix marker when manual reset/claim scoring run.
     with sqlite3.connect(queue.path) as c:
@@ -2144,6 +2147,239 @@ def test_compile_shape_reuses_ledger_card_retires_cache_and_makes_one_compile_ca
     assert ledger.get_card(job.source_id, job.source_digest) == card
     assert store.get_outcome(card_key(card))["status"] == (NOT_EXPRESSIBLE if refuse else "compiled")
     assert worker.run_pending().processed == 0 and len(calls) == 1
-    assert queue.get(job.source_id).priority_reason.startswith("fixed_defect_reattempt:compiler_contract_shape:")
+    assert next(reversed(queue.get(job.source_id).defect_reattempts)) == "compiler_contract_shape"
     if not refuse:
         assert "rule_fingerprint" in json.dumps(seeds.list_all()[0].to_dict())
+
+
+HISTORICAL_ANYOF_REASON = (
+    "hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH: "
+    "unsupported schema keyword(s) ['anyOf']"
+)
+LIVE_ANYOF_REASON = (
+    "hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH: "
+    "tool call argument 'hypothesis_card' matches none of the 2 declared anyOf branches"
+)
+CITATION_DEFECT_REASON = (
+    "hypothesis_rejected: citation_unverifiable: quote is not an exact substring of the stored text; "
+    "normalized_match=true; exact_text=historical excerpt"
+)
+
+
+def test_anyof_fixed_defect_matches_only_historical_adapter_refusal():
+    from services.source_ingestion.hypothesis_card import fixed_defect_for_skip_reason
+
+    assert fixed_defect_for_skip_reason(HISTORICAL_ANYOF_REASON).code == "adapter_anyof_schema_mismatch"
+    assert fixed_defect_for_skip_reason(LIVE_ANYOF_REASON) is None
+
+
+@pytest.mark.parametrize("dead_letter", [False, True])
+def test_each_fix_can_reopen_once_across_priority_writes_and_restart(tmp_path, dead_letter):
+    from services.source_ingestion.hypothesis_card import ExtractionLedger
+    from services.source_ingestion.distillation_worker import DEFERRAL_BUDGET_EXHAUSTED
+
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    ledger = ExtractionLedger(tmp_path / "ledger.sqlite", daily_cap=400)
+    job = queue.enqueue_source_record(_normalized_source("two-fixes"), enqueued_at=100)
+
+    def close(reason):
+        if dead_letter:
+            with sqlite3.connect(queue.path) as c:
+                exists = c.execute("SELECT 1 FROM distillation_dead_letters WHERE job_id=?", (job.job_id,)).fetchone()
+                if exists:
+                    c.execute("UPDATE distillation_outbox SET status='dead_letter',last_error=? WHERE job_id=?", (reason, job.job_id))
+                    c.execute("UPDATE distillation_dead_letters SET reason=?,resolved_at=NULL WHERE job_id=?", (reason, job.job_id))
+            if not exists:
+                _force_dead_letter(queue, queue.get(job.source_id), reason=reason)
+        else:
+            with sqlite3.connect(queue.path) as c:
+                c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                          (reason, job.job_id))
+
+    def reopen(now):
+        kwargs = dict(requested_by="ctl", ledger=ledger, now=now)
+        if dead_letter:
+            return queue.redrive_extraction_unavailable_dead_letters(**kwargs)["redriven"]
+        return queue.reattempt_fixed_defect_records(**kwargs)
+
+    for i, reason in enumerate((HISTORICAL_ANYOF_REASON, CITATION_DEFECT_REASON)):
+        close(reason)
+        assert reopen(200 + i) == [job.job_id]
+        claimed = queue.claim_due(worker_id="w", lease_seconds=30, now=200 + i)[0]
+        queue.defer_budget(claimed, now=200 + i, reason=DEFERRAL_BUDGET_EXHAUSTED)
+        queue.reset_to_pending(job.source_id)
+        queue = DistillationJobQueue(queue.path)
+        close(reason)
+        assert reopen(250 + i) == []
+    saved = queue.get(job.source_id)
+    assert saved.defect_reattempts == {"adapter_anyof_schema_mismatch": 200, "citation_verbatim_offsets_untrusted": 201}
+    assert DistillationJob.from_dict(saved.to_dict()).defect_reattempts == saved.defect_reattempts
+    # Old reasons and the live schema violation cannot spend another retry.
+    for reason in (HISTORICAL_ANYOF_REASON, LIVE_ANYOF_REASON):
+        close(reason)
+        assert reopen(300) == []
+
+
+@pytest.mark.parametrize("dead_letter", [False, True])
+def test_legacy_29_citation_rows_with_demand_priority_reopen_once(tmp_path, dead_letter):
+    from services.source_ingestion.hypothesis_card import ExtractionLedger
+
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    ledger = ExtractionLedger(tmp_path / "ledger.sqlite")
+    jobs = [queue.enqueue_source_record(_normalized_source(f"legacy-{i}"), enqueued_at=100+i) for i in range(29)]
+    for job in jobs:
+        if dead_letter:
+            _force_dead_letter(queue, job, reason=CITATION_DEFECT_REASON)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("""UPDATE distillation_outbox SET status=?,skip_reason=?,defect_reattempted=1,
+                     priority_reason='research_demand:rd-live'""",
+                  ("dead_letter" if dead_letter else "skipped", CITATION_DEFECT_REASON))
+    kwargs = dict(requested_by="ctl", ledger=ledger, now=200, limit=100)
+    if dead_letter:
+        reopen = lambda: queue.redrive_extraction_unavailable_dead_letters(**kwargs)["redriven"]
+    else:
+        reopen = lambda: queue.reattempt_fixed_defect_records(**kwargs)
+    assert set(reopen()) == {j.job_id for j in jobs}
+    for job in jobs:
+        assert queue.get(job.source_id).defect_reattempts == {"citation_verbatim_offsets_untrusted": 200}
+        if dead_letter:
+            with sqlite3.connect(queue.path) as c:
+                c.execute("UPDATE distillation_outbox SET status='dead_letter' WHERE job_id=?", (job.job_id,))
+                c.execute("UPDATE distillation_dead_letters SET resolved_at=NULL WHERE job_id=?", (job.job_id,))
+    if not dead_letter:
+        with sqlite3.connect(queue.path) as c:
+            c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=?", (CITATION_DEFECT_REASON,))
+    assert reopen() == []
+
+
+@pytest.mark.parametrize("dead_letter", [False, True])
+def test_legacy_anyof_live_answer_is_never_reopened(tmp_path, dead_letter):
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    job = queue.enqueue_source_record(_normalized_source("live-schema"), enqueued_at=100)
+    if dead_letter:
+        _force_dead_letter(queue, job, reason=LIVE_ANYOF_REASON)
+    else:
+        with sqlite3.connect(queue.path) as c:
+            c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                      (LIVE_ANYOF_REASON, job.job_id))
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", now=200) == []
+    assert queue.redrive_extraction_unavailable_dead_letters(requested_by="ctl", now=200)["redriven"] == []
+    assert queue.get(job.source_id).defect_reattempts == {}
+
+
+@pytest.mark.parametrize("dead_letter", [False, True])
+def test_per_fix_reopening_keeps_daily_total_and_global_caps(tmp_path, monkeypatch, dead_letter):
+    from services.source_ingestion import hypothesis_card as hc
+
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "ledger.sqlite", daily_cap=400)
+    jobs = [queue.enqueue_source_record(_normalized_source(sid), enqueued_at=100+i)
+            for i, sid in enumerate(("daily", "total", "eligible"))]
+    for job in jobs:
+        if dead_letter:
+            _force_dead_letter(queue, job, reason=CITATION_DEFECT_REASON)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status=?,skip_reason=?,defect_reattempted=1",
+                  ("dead_letter" if dead_letter else "skipped", CITATION_DEFECT_REASON))
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-29")
+    for _ in range(3):
+        assert ledger.reserve_attempt("total") == hc.RESERVED
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-30")
+    for _ in range(3):
+        assert ledger.reserve_attempt("daily") == hc.RESERVED
+        assert ledger.reserve_attempt("total") == hc.RESERVED
+    for i in range(393):
+        assert ledger.reserve_attempt(f"other-{i}") == hc.RESERVED
+    kwargs = dict(requested_by="ctl", ledger=ledger, now=200)
+    reopen = (lambda: queue.redrive_extraction_unavailable_dead_letters(**kwargs)["redriven"]) if dead_letter else (
+        lambda: queue.reattempt_fixed_defect_records(**kwargs))
+    assert reopen() == [jobs[2].job_id]
+    assert queue.get("daily").defect_reattempts == queue.get("total").defect_reattempts == {}
+    assert ledger.reserve_attempt("last") == hc.RESERVED
+    assert reopen() == []
+
+
+def test_answer_shape_history_preserves_later_fix_and_version_scope(tmp_path):
+    from services.source_ingestion.hypothesis_card import MODEL_ANSWER_SHAPE_RETRY, ExtractionLedger
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    src = _normalized_source("shape-fix")
+    job = queue.enqueue_source_record(src, enqueued_at=100)
+    def close(reason):
+        with sqlite3.connect(queue.path) as c:
+            c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                      (reason, job.job_id))
+    close(LIVE_ANYOF_REASON)
+    assert queue.reattempt_model_answer_shape_records(requested_by="ctl", ledger=ledger, now=200) == [job.job_id]
+    claimed = queue.claim_due(worker_id="w", lease_seconds=30, now=200)[0]
+    queue.defer_budget(claimed, now=200, reason="budget_exhausted")
+    queue.reset_to_pending(job.source_id)
+    queue = DistillationJobQueue(queue.path)
+    close(CITATION_DEFECT_REASON)
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=201) == [job.job_id]
+    assert queue.get(src.source_id).defect_reattempts == {
+        MODEL_ANSWER_SHAPE_RETRY: 200, "citation_verbatim_offsets_untrusted": 201}
+    close(LIVE_ANYOF_REASON)
+    assert queue.reattempt_model_answer_shape_records(requested_by="ctl", ledger=ledger, now=202) == []
+    # A newer source version has its own one-retry allowance; the old row stays closed.
+    newer = queue.enqueue_source_record(dataclasses.replace(src, title="new version"), enqueued_at=300)
+    assert newer.job_id != job.job_id
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                  (LIVE_ANYOF_REASON, newer.job_id))
+    assert queue.reattempt_model_answer_shape_records(requested_by="ctl", ledger=ledger, now=301) == [newer.job_id]
+
+
+@pytest.mark.parametrize("reason", [
+    "hypothesis_extraction_failed: refusal: OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",
+    "hypothesis_extraction_failed: budget_breach: OPENCLAW_TOOL_ARGS_INVALID_JSON",
+    "l2_admission_denied: OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",
+    "no_hypothesis: OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",
+    "hypothesis_extraction_failed: invalid_schema: SOME_OTHER_CODE: OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",
+    HISTORICAL_ANYOF_REASON,
+    "hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH_EXTRA",
+])
+def test_answer_shape_never_retries_other_outcomes(tmp_path, reason):
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    job = queue.enqueue_source_record(_normalized_source("not-shape"), enqueued_at=100)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=?", (reason,))
+    assert queue.reattempt_model_answer_shape_records(requested_by="ctl", now=200) == []
+    assert queue.get(job.source_id).defect_reattempts == {}
+
+
+def test_answer_shape_keeps_daily_total_global_caps_and_latest_unpruned_scope(tmp_path, monkeypatch):
+    from services.source_ingestion import hypothesis_card as hc
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "l.sqlite", daily_cap=400)
+    jobs = {sid: queue.enqueue_source_record(_normalized_source(sid), enqueued_at=100+i)
+            for i, sid in enumerate(("daily", "total", "eligible", "old", "pruned"))}
+    queue.enqueue_source_record(dataclasses.replace(_normalized_source("old"), title="newer"), enqueued_at=150)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE enqueued_at < 150", (LIVE_ANYOF_REASON,))
+        c.execute("UPDATE distillation_outbox SET pruned_at=101 WHERE source_id='pruned'")
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-29")
+    for _ in range(3):
+        assert ledger.reserve_attempt("total") == hc.RESERVED
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-30")
+    for _ in range(3):
+        assert ledger.reserve_attempt("daily") == hc.RESERVED
+        assert ledger.reserve_attempt("total") == hc.RESERVED
+    for i in range(393):
+        assert ledger.reserve_attempt(f"other-{i}") == hc.RESERVED
+    assert queue.reattempt_model_answer_shape_records(requested_by="ctl", ledger=ledger, now=200) == [jobs["eligible"].job_id]
+    for sid in ("daily", "total", "old", "pruned"):
+        assert queue.get(sid, jobs[sid].source_digest).defect_reattempts == {}
+    assert ledger.reserve_attempt("last") == hc.RESERVED
+    assert queue.reattempt_model_answer_shape_records(requested_by="ctl", ledger=ledger, now=201) == []
+
+
+def test_answer_shape_matches_json_error_code_and_fresh_claim_priority(tmp_path):
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    retry = queue.enqueue_source_record(_normalized_source("shape"), enqueued_at=100)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=?", (
+            'hypothesis_extraction_failed: invalid_schema: {"status":"error", "error_code":"OPENCLAW_TOOL_ARGS_INVALID_JSON", "message":"arbitrary"}',))
+    assert queue.reattempt_model_answer_shape_records(requested_by="ctl", now=200) == [retry.job_id]
+    fresh = queue.enqueue_source_record(_normalized_source("fresh-shape"), enqueued_at=201)
+    assert [j.job_id for j in queue.claim_due(worker_id="w", now=202, limit=2)] == [fresh.job_id, retry.job_id]

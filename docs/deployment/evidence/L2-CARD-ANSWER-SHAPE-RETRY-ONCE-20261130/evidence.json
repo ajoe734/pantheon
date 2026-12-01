@@ -1,0 +1,264 @@
+{
+  "task_id": "L2-CARD-ANSWER-SHAPE-RETRY-ONCE-20261130",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "source_status": "ready_for_independent_review",
+  "delivery_status": "unmerged; not deployed or accepted",
+  "scope": {
+    "retry_class": "model_answer_shape_retry",
+    "error_codes": [
+      "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",
+      "OPENCLAW_TOOL_ARGS_INVALID_JSON"
+    ],
+    "history": "Existing #8121 priority_reason per-code history; scheduling flag reused, separate run counter. BEGIN IMMEDIATE selection; same prompt/schema, reuse_answers=False. Historical adapter anyOf refusal remains a fixed defect, not this class.",
+    "limits": "After fresh work and existing fixed-defect retries; daily 400 shared paid calls; existing 3/day and 6/total limits per source summed across versions; one answer-shape selection per source version. Reservation rechecks limits atomically.",
+    "outcome_audit": "Prefix existing paid-outcome event detail with model_answer_shape_retry:<job_id>: ; outcome, usage and 500-character detail cap preserved. No extra event/table."
+  },
+  "validation": {
+    "fixture_dependency_refresh_20261201": {
+      "base": "380f04dd840a842af3564854180f937e02a57009",
+      "tested_head": "151a4384baa2c21be4cb95124814ed9e2efad3b5",
+      "refresh": "Merged current origin/dev without conflicts, preserving published history and normal non-force publication. Includes completed Paper fixture dependency #8146. Requires fresh Claude2 review of the published head including this manifest.",
+      "provision": "timeout 90s python3 scripts/dev/provision_python_distribution.py; exit 0; checkout-scoped interpreter verified from foreign cwd without PYTHONPATH.",
+      "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_semantic_extraction.py",
+      "exit_code": 0,
+      "passed": 410,
+      "seconds": 119.27,
+      "log_sha256": "8c0ae1ef21f573586eb17a2ec293b8e6c9706bf824d63867fd2f393eca6c10ee",
+      "register_awk_output": "144 7\n333 6\n334 6\n812 6",
+      "register_discovery_row": "375 5",
+      "register_disposition": "Four pre-existing non-five-field rows remain unchanged relative to the refreshed base; only task-owned discovery residual clause differs.",
+      "whitespace": "git diff --check origin/dev...HEAD and git diff --check: exit 0",
+      "ci_plan": "One normal PR synchronization run at the newly published exact head. Preserve the 500 ms market snapshot threshold and every required check. Prior failed results remain failures; if the budget fails again, hand the new run to its existing owner without repeated reruns. Terminal CI results belong in the governed handoff against the frozen head.",
+      "hosted": "No deployment or hosted acceptance claimed. First-24h proof and separate post-#8121 backlog readback remain pending."
+    },
+    "focused": "15 passed (answer_shape or http_validation); includes event annotation assertions",
+    "full_command": "timeout 300s /tmp/l2-answer-shape-venv/bin/python -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py",
+    "earlier_runs": [
+      "60s full-suite batch timed out (exit 124), not passed.",
+      "Next full batch: 366 passed, 1 skipped, 1 failure: controller fixture expected live schema row to remain closed. Updated to assert one named retry and done; final rerun passed."
+    ],
+    "register_awk_command": "awk -F '|' '/^\\|/ && NF != 5 {print NR, NF}' docs/operations/problem-register.md",
+    "register_awk_output": "144 7\n332 6\n333 6\n811 6",
+    "register_disposition": "Exactly the requested residual clause replaced; discovery row NF=5. Four pre-existing rows have NF !=5, identical on origin/dev 126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b and this head. Row numbers shifted after upstream register maintenance; no unrelated register edits.",
+    "full_result": {
+      "exit_code": 0,
+      "passed": 369,
+      "skipped": 1,
+      "seconds": 99.14,
+      "log_sha256": "c52a23206bcde9d34773cc432bfa541620875eb6838ec78e8613d973bc8d375b"
+    },
+    "semantic_client_regression": {
+      "command": "timeout 60s /tmp/l2-answer-shape-venv/bin/python -m pytest -q services/source_ingestion/tests/test_semantic_extraction.py",
+      "exit_code": 0,
+      "passed": 40,
+      "seconds": 4.54
+    },
+    "rebase": "git fetch --no-tags origin dev; git rebase origin/dev: up to date on d1a21275ae3acb8ab38feac63a91d67623f09136",
+    "whitespace": "git diff --check: exit 0",
+    "register_discovery_row": "374 5",
+    "refresh_20261201": {
+      "base": "126a8a0d8d899ee63d628bd9a46c4ec26fec4c0b",
+      "tested_head": "fc0931356e6a23233a4377bffbcd42c359958aae",
+      "refresh": "Merged origin/dev without conflicts. Existing branch is published, so preserved its history and normal non-force publication. Fresh exact-head review required; no previous approval reused.",
+      "resolved_base_ci": {
+        "pr": 8140,
+        "required_checks": "All five passed; Branch CI Gate run 46545372806 and canonical review gate run 46546020259."
+      },
+      "provision": "python3 scripts/dev/provision_python_distribution.py; exit 0; checkout-scoped .venv-pantheon resolves source imports to this task worktree from foreign cwd without PYTHONPATH.",
+      "regressions": [
+        {
+          "command": "timeout 240s /tmp/l2-answer-shape-venv/bin/python -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_semantic_extraction.py",
+          "exit_code": 0,
+          "passed": 409,
+          "skipped": 1,
+          "seconds": 106.39,
+          "log_sha256": "90b35a5a05393972bec0c0a4ad241901024896d60028f9af346c4d8f77e9473b"
+        },
+        {
+          "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_semantic_extraction.py",
+          "exit_code": 0,
+          "passed": 410,
+          "skipped": 0,
+          "seconds": 107.03,
+          "log_sha256": "fbec3e5b81197fa1a14a2a8fb68e7eec8a388ac5215727f0f5b6bbe7fa20b3b0"
+        }
+      ],
+      "whitespace": "git diff --check origin/dev...HEAD and git diff --check: exit 0",
+      "hosted": "No hosted change or new hosted acceptance claim. Existing baseline and all first-24h / post-#8121 readbacks remain pending."
+    }
+  },
+  "hosted_baseline": {
+    "captured_at": "2026-11-30T23:46:55.509348+00:00",
+    "latest_unpruned_shape_closed": 38,
+    "never_retried_legacy_flag_zero": 21,
+    "legacy_flag_one": 17,
+    "by_reason": {
+      "OPENCLAW_TOOL_ARGS_INVALID_JSON": 18,
+      "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH": 20
+    },
+    "by_day": {
+      "2026-11-26": 2,
+      "2026-11-28": 15,
+      "2026-11-29": 16,
+      "2026-11-30": 5
+    },
+    "record_attempts_schema": [
+      [
+        0,
+        "source_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "digest",
+        "TEXT",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "total",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "day",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "day_n",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "last_reason",
+        "TEXT",
+        1,
+        "''",
+        0
+      ]
+    ],
+    "release_switch": [
+      {
+        "singleton": 1,
+        "deployment_sha": "18ebbbf6d7689be8fb1c8c17ff9021ac8d11a1c5",
+        "switched_at": "2026-11-30T19:48:28Z"
+      }
+    ],
+    "backend_sha": "18ebbbf6d7689be8fb1c8c17ff9021ac8d11a1c5",
+    "read_method": "SSH to current dev identity, docker exec python; SQLite file: URI mode=ro plus PRAGMA query_only=ON; no model calls or data writes.",
+    "at_daily_cap": {
+      "day": "2026-11-30",
+      "used": 400,
+      "cap": 400,
+      "immediately_budget_eligible": 0
+    },
+    "historical_legacy_flag_note": "21 latest unpruned rows have defect_reattempted=0 (never selected by the old fixed-defect mechanism); 17 have legacy flag=1 with priority markers overwritten, so historical code attribution is unknown.",
+    "rows_left_unretried_by_8121": {
+      "count": null,
+      "status": "not_measurable_before_8121_is_served",
+      "reason": "#8121 merged at 2026-11-30T19:05:31Z, merge d2eb251b649c5579c213505bac068d6965ef7cd2 is not an ancestor of hosted backend. Do not attribute pre-deploy rows to #8121."
+    },
+    "source_document_comparison": {
+      "historical_retry_attempts": 18,
+      "historical_cards": 7,
+      "opus_ab_cards": 5,
+      "opus_ab_sources": 30,
+      "opus_ab_schema_failures": 2,
+      "measured_20261130_failures": 16,
+      "measured_20261130_schema_mismatch": 15,
+      "measured_20261130_invalid_json": 1,
+      "measured_20261130_failure_events_with_usage": 0
+    },
+    "record_budget_status": {
+      "record_limits_allow": 36,
+      "total_exhausted": 2
+    }
+  },
+  "token_usage": {
+    "client_change": "HTTP 422 top-level usage, when present, is carried through SemanticExtractionClientError into failed result and existing failed event. Direct typed client errors can also carry usage. No estimate is invented.",
+    "adapter_error_shape": {
+      "status": "provider_error",
+      "error_code": "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH or OPENCLAW_TOOL_ARGS_INVALID_JSON",
+      "message": "<validation error text>"
+    },
+    "adapter_source": "services/openclaw-gateway-adapter/assistant_openclaw_provider.py OpenClawProviderError.to_payload(); main.py structured route returns that payload with error status.",
+    "residual": "Current adapter error response has no usage field; all 16 measured 11/30 failures lack token usage. Adapter changes are explicitly outside this task."
+  },
+  "runtime_budget": {
+    "cadence": "Existing distillation controller tick only (60 seconds); no new job, file, table, queue or cadence.",
+    "expected_extra_calls_per_day": 16,
+    "share_of_daily_cap": 0.04,
+    "hard_shared_daily_cap": 400,
+    "history_bytes": {
+      "new_carrier_logical_utf8_bytes": 103,
+      "additional_key_when_carrier_exists_bytes": 45,
+      "timestamp_example": 1796082415.123456,
+      "note": "Measured using existing _record_fix serializer; timestamp text length affects bytes; SQLite pages/WAL overhead excluded."
+    },
+    "growth_per_day": "At 16 new retries/day: at most about 1648 logical history bytes/day (103/row); worst shared-cap bound about 41200 bytes/day. Each retry adds one existing bounded-detail outcome event, not an extra audit event; detail prefix does not increase the 500-character field cap.",
+    "cleanup": "History remains in the existing compact outbox idempotency row indefinitely, one key/row for this class. Existing payload retention is 7 days and inbox rows are removed with payload pruning; existing record_attempts retention is 30 days. Existing paid outcome events have no retention/total count cap.",
+    "storage_manifest": "Existing writers are registered in docs/operations/storage-manifest.json (source_ingestion distillation queue and l2_extraction_ledger.sqlite); no new writer. Unbounded compact-row/event retention remains with existing RC3 WP3.1/WP3.3 owners.",
+    "per_source_limits": {
+      "per_day": 3,
+      "total": 6
+    },
+    "retry_selections_per_source_version": 1
+  },
+  "hosted_acceptance": {
+    "status": "pending_source_review_merge_deploy_and_first_24h",
+    "accepted": false,
+    "read_only_python": "\"\"\"Read-only first-24h acceptance probe; run on the hosted distillation worker.\"\"\"\nimport argparse, collections, datetime, json, sqlite3, sys\np = argparse.ArgumentParser()\np.add_argument('--queue', default='/data/source-ingest/distill_job_queue.jsonl')\np.add_argument('--ledger', default='/data/source-ingest/l2_extraction_ledger.sqlite')\np.add_argument('--start', required=True, help='Actual switch timestamp, ISO 8601 UTC')\np.add_argument('--expected-sha', required=True, help='Backend SHA proven to contain this task')\na = p.parse_args()\nstart = datetime.datetime.fromisoformat(a.start.replace('Z', '+00:00'))\nif start.utcoffset() != datetime.timedelta(0):\n    p.error('--start must be UTC')\nend = start + datetime.timedelta(days=1)\nnow = datetime.datetime.now(datetime.timezone.utc)\nmarker = 'model_answer_shape_retry:'\ndef connect(path):\n    c = sqlite3.connect('file:' + path + '?mode=ro', uri=True)\n    c.row_factory = sqlite3.Row\n    c.execute('PRAGMA query_only=ON')\n    return c\nq, l = connect(a.queue), connect(a.ledger)\nrelease_row = q.execute('SELECT * FROM release_switch WHERE singleton=1').fetchone()\nrelease = dict(release_row) if release_row else {}\n# Compare parsed timestamps, rather than lexicographically mixing Z and +00:00.\nevents = [dict(r) for r in l.execute('SELECT * FROM events WHERE ts >= ? AND ts < ?',\n          (start.date().isoformat(), (end.date()+datetime.timedelta(days=1)).isoformat()))\n          if start <= datetime.datetime.fromisoformat(r['ts'].replace('Z','+00:00')) < end]\npaid_outcomes = {'card','no_hypothesis','rejected','failed','unavailable'}\ntagged = [e for e in events if e['detail'].startswith(marker) and e['outcome'] in paid_outcomes]\nby_job = collections.Counter(e['detail'][len(marker):].split(':',1)[0] for e in tagged)\noutcomes = collections.Counter()\nfor e in tagged:\n    label = e['outcome']\n    if label == 'card':\n        label += ':' + e['detail'].split(': ',1)[1].split(';',1)[0]\n    elif label == 'failed':\n        label = 'failed_again'\n    outcomes[label] += 1\nfailures = collections.Counter()\nfor e in events:\n    if e['outcome'] == 'failed':\n        for code in ('OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH','OPENCLAW_TOOL_ARGS_INVALID_JSON'):\n            if code in e['detail']:\n                failures[code] += 1\nselected = []\ndef unique_keys(pairs):\n    result = {}\n    for key, value in pairs:\n        if key in result:\n            raise ValueError('Duplicate history code: ' + key)\n        result[key] = value\n    return result\nfor r in q.execute(\"SELECT job_id,status,priority_reason FROM distillation_outbox WHERE priority_reason LIKE 'fixed_defect_reattempt_history:%model_answer_shape_retry%'\"):\n    h = json.loads(r['priority_reason'].split(':',1)[1], object_pairs_hook=unique_keys)['fixes']\n    if 'model_answer_shape_retry' in h and start.timestamp() <= h['model_answer_shape_retry'] < end.timestamp():\n        selected.append(dict(r))\nduplicates = {job:n for job,n in by_job.items() if n>1}\nmissing_outcome = [r['job_id'] for r in selected if r['job_id'] not in by_job]\nresult = {'window_start':start.isoformat(),'window_end':end.isoformat(),'observed_at':now.isoformat(),\n          'release':release,'answer_shape_failures':dict(failures),'retries_made':len(tagged),\n          'retry_outcomes':dict(outcomes),'rows_retried_twice':duplicates,\n          'selected_without_paid_outcome':missing_outcome,'extra_calls_share_of_400_cap':len(tagged)/400,\n          'calls_by_utc_day':[dict(r) for r in l.execute('SELECT * FROM calls WHERE day >= ? AND day <= ?',\n              (start.date().isoformat(),end.date().isoformat()))],\n          'note':'Missing tagged outcomes (including a crash before event annotation) are unproven, never counted as a pass.'}\nresult['accepted'] = (release.get('deployment_sha')==a.expected_sha and now>=end and start<=now\n                      and bool(tagged) and len(tagged)<=400 and not duplicates and not missing_outcome\n                      and all(r['n']<=400 for r in result['calls_by_utc_day']))\nprint(json.dumps(result,sort_keys=True))\nsys.exit(0 if result['accepted'] else 1)\n",
+    "run": "Extract hosted_acceptance.read_only_python from this committed JSON into a local temporary script, then pipe it over SSH to docker exec -i pantheon-strategy-distillation-worker-1 python - --start <actual-switch-UTC> --expected-sha <served-backend-sha-containing-this-task>. Uses current dev identity from vm-dev-staging-prod-management-plan.md section 3.1.",
+    "required_readback": [
+      "Exact served backend containing task and #8121, release switch timestamp",
+      "First-24h failure counts by adapter code",
+      "Retry counts and card outcomes by testability, no_hypothesis, rejected, failed_again",
+      "Zero duplicate paid retry events per immutable job id; missing outcomes fail closed",
+      "Extra paid calls as share of 400-cap; calls remain <=400/day",
+      "Repeat pre-deploy backlog query after #8121 is served to measure its unretried rows separately"
+    ],
+    "limitations": "Probe exits nonzero until a full 24h window has elapsed and at least one retry has a paid outcome. A crash between existing event recording and tagging leaves missing evidence, never a fabricated pass."
+  },
+  "residual_findings": [
+    {
+      "class": "Required check that fails under CI load",
+      "owner": "market-data coordinator cb4f6795",
+      "finding": "PR #8137 head 5e9df6c51de5110981313954157a2da1448a7f66 failed Smoke acceptance: snapshot writer max 734 ms exceeds the unchanged 500 ms threshold. Cause remains unresolved; local passing measurements and passing identical checks on other heads do not erase the failure. Budget implementation/tests/design limits are outside this task scope and unchanged. Keep the existing coordination finding open after this branch refresh.",
+      "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46552679849/job/142329032395",
+      "unchanged_budget_script_blob": "af0ceaba23304dd3da4dcba83d6ab514ba848e86",
+      "unchanged_budget_test_blob": "2efaaf9473fddab2e0dd40aa6233e3a5e213de0d"
+    },
+    {
+      "class": "discovery/source_ingestion",
+      "finding": "Adapter omits validation-failure token usage; exact shape above. Do not change adapter in this task."
+    },
+    {
+      "class": "RC3 WP3.1/WP3.3",
+      "finding": "Existing outcome events and compact idempotency rows have no total retention bound; per-row history and daily growth bounded above. No new writer."
+    },
+    {
+      "class": "remediation register maintenance",
+      "finding": "Four existing Markdown rows have awk NF !=5 (144/332/333/811 after refresh); identical on current base. Coordinator must disposition; task only replaces one residual clause (discovery row 374, NF=5)."
+    },
+    {
+      "class": "discovery hosted acceptance",
+      "finding": "#8121 not served at baseline, so its unretried count is unknown, not zero. First-24h proof and post-#8121 backlog readback pending deployment."
+    }
+  ]
+}

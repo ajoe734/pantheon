@@ -389,6 +389,32 @@ def latest_published_chip_session(
     raise ValueError(f"no published chip session found for {resolved_id} within lookback window")
 
 
+def governed_chip_session_day(day: date) -> bool:
+    """Use the same governed Taiwan closures as bounded-refresh preflight/proof."""
+    from .connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
+    return day.weekday() < 5 and not (evidence and day.isoformat() in (evidence.get("holidays") or {}))
+
+
+def evaluate_chip_record_session(
+    connector_id: str, *, record_metadata: Mapping[str, Any], now: datetime,
+) -> ChipPublicationVerdict:
+    """Judge the stored record's session, never infer it from a receipt/source timestamp.
+
+    The caller binds the record to the latest successful receipt. Missing or invalid
+    session dates fail closed through the existing provider-session verdict.
+    """
+    row = record_metadata.get("normalized_row")
+    row = row if isinstance(row, Mapping) else {}
+    return evaluate_chip_provider_session(
+        connector_id,
+        provider_session=record_metadata.get("date") or row.get("date") or record_metadata.get("trade_date"),
+        now=now,
+        is_session_day=governed_chip_session_day,
+    )
+
+
 def evaluate_chip_provider_session(
     connector_id: str,
     *,
@@ -406,7 +432,7 @@ def evaluate_chip_provider_session(
         ``is_failure=True``.
       - If ``provider_session`` is a trading session day not after the latest closed Taipei date:
         returns ``status="published_early"``, ``reason="published_early"``, ``is_failure=False``.
-    - When ``provider_session < expected_session`` (provider still serving a prior session after
+    - When ``provider_session`` is the immediately preceding trading session (provider still serving it after
       ``expected_session``'s scheduled publication time):
       - If ``now <= expected_published_at + schedule.max_publication_delay``: returns
         ``status="not_yet_published"``, ``reason="not_yet_published"``, ``is_failure=False``.
@@ -460,7 +486,11 @@ def evaluate_chip_provider_session(
             ),
         )
 
-    if parsed_provider is not None and parsed_provider < expected_session:
+    if (
+        parsed_provider is not None
+        and parsed_provider < expected_session
+        and parsed_provider == previous_chip_session(expected_session, is_session_day=is_session_day)
+    ):
         if delay_seconds <= max_delay_seconds:
             return ChipPublicationVerdict(
                 connector_id=connector_id,

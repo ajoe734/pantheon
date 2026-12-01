@@ -1,0 +1,380 @@
+{
+  "task_id": "DISTILLATION-REATTEMPT-ONCE-PER-FIX-20261130",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "root_cause_class": "Same class (\"a fix does not reach work it already failed\") / DISTILLATION-FIXED-CAUSE-REATTEMPT-20261126",
+  "source_delivery_status": "prepared for independent exact-head review; not merged, deployed or accepted",
+  "implementation": [
+    "One shared eligibility rule: a matching fixed-defect code absent from that row's durable history. No compiler-only eligibility exemption remains.",
+    "priority_reason is the sole durable carrier: fixed_defect_reattempt_history:{\"fixes\":{code:selection_epoch,...},\"priority\":current_demand_reason}. Claim ranking, manual reset and both defer paths retain every code. New fixes append; repeated codes are rejected. No additive column, table, job or file.",
+    "Existing fixed_defect_reattempt:<code>:<actor> markers are recognized for every code, with unknown selection time 0. Legacy boolean-only rows with demand text have no recorded code and may try each matching fix once.",
+    "Last selected fix survives priority changes and tied timestamps via JSON key order. A compiler-only active fix reuses the exact source/digest card; no card model call. Other fixes retain existing extraction behavior.",
+    "Fresh records precede all fixed-defect reattempts. The 400/day deployment cap and 3/day, 6/total per-source limits remain enforced by the existing ledger. Each fix can be selected at most once per row even after those ledger histories expire; no loop.",
+    "The partial index is dropped and rebuilt if it still gates on defect_reattempted, and every old reason-prefix migration check is retained. Historical anyOf matcher now requires the exact adapter refusal text; live model-output branch mismatch matches no fix."
+  ],
+  "predeploy_readonly_measurement": {
+    "observed_at": "2026-11-30T15:21:48.984498+00:00",
+    "transport": "Pinned known_hosts SSH to current configured DEV_DEPLOY_SSH_HOST 35.194.154.62; sudo docker exec -i pantheon-strategy-distillation-worker-1 python3 -; terminal exit 0. SQLite mode=ro, query_only, 30s progress deadline, bounded results; no constructors/model calls/writes.",
+    "hosted_backend_commit": "b2e3772eeddd9fb7a7c074d0bc1b8209ead8980b",
+    "frontend_commit": "36e13adc2e7454017b07eb9b856c9a62d7d3a86e",
+    "hosted_identity_evidence": "GET https://app.dev.mvl-cap.tw/deployment.json at observation; backend b2e3772ee, frontend 36e13adc2e74, deploymentState accepted. Identity labels the baseline only; it does not prove this repair is served.",
+    "outbox_rows": 82229,
+    "citation_rows_matching_exact_historical_fix": 29,
+    "citation_rows": {
+      "count": 29,
+      "json_path": "predeploy_readonly_measurement.citation_rows",
+      "canonical_json_sha256": "c4cd3237a1c1ce3072e9af85f91f7d89cfcbec1439abf46dd1af43fcf8b36cde"
+    },
+    "citation_flag_1": 29,
+    "citation_priority_reasons": {
+      "demand_reader_not_configured": 25,
+      "open_demand": 4
+    },
+    "citation_rows_at_total_limit_6": 1,
+    "citation_rows_at_daily_limit_3": 0,
+    "citation_rows_with_attempt_capacity": 28,
+    "daily_calls": [
+      {
+        "day": "2026-11-28",
+        "n": 400,
+        "timeouts": 32,
+        "billing": 0,
+        "unavailable": 162,
+        "cap": 400,
+        "sources": 207,
+        "unsent": 0,
+        "compile_calls": 0
+      },
+      {
+        "day": "2026-11-29",
+        "n": 400,
+        "timeouts": 0,
+        "billing": 0,
+        "unavailable": 0,
+        "cap": 400,
+        "sources": 383,
+        "unsent": 2,
+        "compile_calls": 3
+      },
+      {
+        "day": "2026-11-30",
+        "n": 400,
+        "timeouts": 0,
+        "billing": 0,
+        "unavailable": 3,
+        "cap": 400,
+        "sources": 309,
+        "unsent": 0,
+        "compile_calls": 80
+      }
+    ],
+    "rows_reopened_by_this_worker": 0,
+    "paid_calls_by_this_worker": 0,
+    "live_anyof_since_20261128": {
+      "events": 28,
+      "sources": 26,
+      "confirmed_retry_sequences": 18,
+      "outcomes": {
+        "no_hypothesis": 4,
+        "rejected": 5,
+        "failed": 2,
+        "card": 7
+      },
+      "rows": [
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611120340-aspx:c09415e126b3",
+          "queue_job_id": "distill-3a892df8d7b3960a03dbc5eb",
+          "failure_event_id": 6944,
+          "retry_event_id": 7316,
+          "outcome": "no_hypothesis"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+          "queue_job_id": "distill-f94dfc905485f3ade86838fe",
+          "failure_event_id": 6988,
+          "retry_event_id": 7317,
+          "outcome": "rejected"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611170196-aspx:2aeb19f44253",
+          "queue_job_id": "distill-e99c1b7e73e8666456715af4",
+          "failure_event_id": 7070,
+          "retry_event_id": 7318,
+          "outcome": "no_hypothesis"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611180035-aspx:5fc922bfb19c",
+          "queue_job_id": "distill-1b53912db0f36f1db2a25f7e",
+          "failure_event_id": 7834,
+          "retry_event_id": 8664,
+          "outcome": "no_hypothesis"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611190182-aspx:a12f61940664",
+          "queue_job_id": "distill-22265598e50b3c0555501584",
+          "failure_event_id": 8076,
+          "retry_event_id": 8665,
+          "outcome": "failed"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611190334-aspx:aa13af382a3f",
+          "queue_job_id": "distill-8b6082950e2df25623d1decf",
+          "failure_event_id": 8315,
+          "retry_event_id": 8669,
+          "outcome": "card"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611200217-aspx:6781638e12a2",
+          "queue_job_id": "distill-0b33c154284cc9cf08fd117b",
+          "failure_event_id": 8364,
+          "retry_event_id": 8673,
+          "outcome": "card"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611200290-aspx:c3466481f4c3",
+          "queue_job_id": "distill-0ac5f2be2f8ee2d3a646fcfe",
+          "failure_event_id": 8517,
+          "retry_event_id": 8671,
+          "outcome": "card"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-cna-202611300011-aspx:3fc05ef700a7",
+          "queue_job_id": "distill-39796fc66bc2459639807e76",
+          "failure_event_id": 8615,
+          "retry_event_id": 8677,
+          "outcome": "card"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+          "queue_job_id": "distill-7dce72141b9192876267a534",
+          "failure_event_id": 7099,
+          "retry_event_id": 7319,
+          "outcome": "rejected"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9906113:646513d6ec88",
+          "queue_job_id": "distill-4c0b3a37699d0ae23cd2da0d",
+          "failure_event_id": 6916,
+          "retry_event_id": 7315,
+          "outcome": "failed"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9908665:7c0e11f2b457",
+          "queue_job_id": "distill-9f401e6666f23c51169891de",
+          "failure_event_id": 7106,
+          "retry_event_id": 7322,
+          "outcome": "rejected"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9908666:9d43846c4cd6",
+          "queue_job_id": "distill-90ed760e47996884cec0b726",
+          "failure_event_id": 7105,
+          "retry_event_id": 7321,
+          "outcome": "rejected"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9908685:d4f2ad14fac0",
+          "queue_job_id": "distill-5d83406386980fb3879aad6e",
+          "failure_event_id": 7102,
+          "retry_event_id": 7320,
+          "outcome": "no_hypothesis"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9910000:3dd02e78bd9a",
+          "queue_job_id": "distill-3c1b5d73cf2e7e399a4312e6",
+          "failure_event_id": 8144,
+          "retry_event_id": 8666,
+          "outcome": "card"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9910150:2e3efcfe62f9",
+          "queue_job_id": "distill-035046f293525fa41a4ffaca",
+          "failure_event_id": 8576,
+          "retry_event_id": 8675,
+          "outcome": "card"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9910334:c1c5388d9dd6",
+          "queue_job_id": "distill-a103b1e64eeeb2a3944ae672",
+          "failure_event_id": 8648,
+          "retry_event_id": 8679,
+          "outcome": "rejected"
+        },
+        {
+          "source_id": "collector:collector-news-rss:news-udn-9910652:19f939784580",
+          "queue_job_id": "distill-b10aeae20a0b7da6eada0497",
+          "failure_event_id": 8698,
+          "retry_event_id": 8706,
+          "outcome": "card"
+        }
+      ],
+      "other_sources": {
+        "count": 8,
+        "json_path": "predeploy_readonly_measurement.live_anyof_since_20261128.other_sources",
+        "canonical_json_sha256": "5be7d0abbee5d06b4909be9fba697bb9e1d2530c14158e34eb772b6619aa5b97"
+      },
+      "attribution": "Reconstructed from a live error followed by a later extraction result on a source with one defect-reattempted queue row. Old code matches the live error; no durable original fix label survives demand writes. The 18 sequences are evidence-based inference, not fabricated historic labels. Seven other sources were retried from historical adapter refusals and their retry itself produced the only live error; one source has no retry flag.",
+      "sources_with_existing_defect_reattempt_flag": 25,
+      "live_error_sources_without_any_retry_flag": 1,
+      "already_historical_refusal_retries_that_produced_live_error": 7,
+      "raw_rows": {
+        "count": 18,
+        "json_path": "predeploy_readonly_measurement.live_anyof_since_20261128.rows",
+        "canonical_json_sha256": "bd8d9a3afa18c688b4b71b8f12cdd5894b8297d0778b436188afaa4a9e9f44b9"
+      }
+    }
+  },
+  "runtime_budget": {
+    "new_job_file_column_or_cadence": false,
+    "cadence": "Existing controller cadence and 1-at-a-time phase-2 recovery only; no new recurring work.",
+    "hosted_scale_rows": 82229,
+    "carrier_bytes_empty_history": 0,
+    "carrier_bound_current_7_fixes_bytes": 466,
+    "growth_per_day": "Only first selection of a previously unrecorded fix adds its code+epoch (about 45-70 bytes) to that existing row. Priority refresh replaces the priority member, never appends. For these 29 sources at most 29 new citation entries once; exact hosted post-switch bytes pending.",
+    "cap": "One key per current fix code per row (7 codes), about 500 bytes for all seven with current demand labels; no repeated-key growth. No new fix entries in this task.",
+    "cleanup": "Same lifetime as existing priority_reason on outbox tombstones. Existing prune deletes terminal payloads/inbox after 7 days but retains the outbox row and its idempotency/fix history; it does not delete metadata. No false claim that prune removes rows. Existing tombstone-retention issue stays with RC3 owner.",
+    "expected_extra_calls": "At most 29 citation card calls plus their compile calls once within 400/day, on top of about 49 compiler-shape recompiles from #8106. Snapshot has one source already at total limit 6, so at most 28 citation card calls are presently reservable; daily budget currently 400/400.",
+    "measured_extra_calls_predeploy": 0,
+    "measured_extra_calls_postdeploy": null
+  },
+  "local_validation": {
+    "focused_carrier_and_controller": "19 passed, 146 deselected in 20.19s; terminal exit 0",
+    "read_only_probe": "2 passed, 50 deselected in 4.06s; terminal exit 0; exact embedded executable tested against real SQLite stores, rejection of duplicate keys, quota counting and file-hash preservation",
+    "storage_manifest": "python3 scripts/check_storage_manifest.py: passed=true, entries=382, failures=[]; terminal exit 0",
+    "register_awk": {
+      "command": "awk -F'|' '/^\\|/ { rows++; if (NF != 5) { print NR \": fields=\" NF; bad++ } } END { print \"table_rows=\" rows \", invalid_rows=\" (bad+0) \", expected_awk_fields=5\"; exit (bad>0) }' docs/operations/problem-register.md",
+      "current_and_base_output": "111: fields=7\n293: fields=6\n294: fields=6\n731: fields=6\ntable_rows=317, invalid_rows=4, expected_awk_fields=5",
+      "exit_status": 1,
+      "target_row": "target_line=253, fields=5; exit 0",
+      "disposition": "All four malformed rows predate this task and match origin/dev. Only the assigned class row was edited; its five fields are preserved. Residual recorded for register owner."
+    },
+    "final_regression": {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_demand_priority.py -q --tb=short",
+      "result": "413 passed, 15 warnings in 148.22s (0:02:28)",
+      "terminal_exit_status": 0,
+      "warnings": "Existing jsonschema.RefResolver, httpx/Starlette and FastAPI on_event deprecations."
+    },
+    "diff_check": "passed",
+    "review_revision": {
+      "scope": "Evidence-size correction requested by Claude2; no source or test changes in this revision.",
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py -q --tb=short",
+      "result": "167 passed, 2 existing jsonschema.RefResolver deprecation warnings in 66.82s; terminal exit 0",
+      "integrity": "PASS: archived file SHA-256, Git blob and all 3 collection digests; 18 retry outcomes match totals; hosted executable probe unchanged.",
+      "register_awk": "Target line 253 has 5 fields, exit 0; entire register has same 4 pre-existing malformed rows (111,293,294,731), exit 1; residual unchanged.",
+      "diff_budget": "Evidence below 400 added lines; verify final committed head with python3 scripts/git/diff_budget.py --base origin/dev --head HEAD.",
+      "diff_check": "git diff --check: terminal exit 0"
+    }
+  },
+  "hosted_acceptance": {
+    "status": "pending deployment and first <=24h observation",
+    "observed_numbers": null,
+    "execution": "In deployed worker image set QUEUE_DB=/data/source-ingest/distill_job_queue.jsonl, L2_LEDGER=/data/source-ingest/l2_extraction_ledger.sqlite, SWITCH_AT and END_AT (aware timestamps, >0 and <=24h apart). Execute read_only_python from this evidence with exec; stdout is the report. Retain exact hosted manifest and release acceptance alongside output. Do not trigger calls/retries.",
+    "read_only_python": "BASELINE_CITATION_JOBS = globals().get(\"BASELINE_CITATION_JOBS\", ['distill-758e1cffe38d6bb0058d6971', 'distill-cf22aea4e4e69deb24918968', 'distill-2e14553e655b889e242a934f', 'distill-35634b2098a4527188264a6b', 'distill-7b03f96af67d8116cdf6cffb', 'distill-f3a5c39b2844cb8bd5752443', 'distill-330d945ca68cc4e77e5d8989', 'distill-d62e8fa645e81107df87e29f', 'distill-897c140a651c145586b23fbd', 'distill-060ff213165a03d94aad733e', 'distill-84c7162b2113db93728ac135', 'distill-bcc674e596061baf6a6493ce', 'distill-b50d0002121a7d57e5167a15', 'distill-8a96f3f069b9391e444163d3', 'distill-3918df15432ad503ee7058f4', 'distill-d6069c9dfb3b4bebbf69f2cb', 'distill-668e80714713ad6100d48d6a', 'distill-693dd44997077e91f64a9cff', 'distill-0502c960e8f2bda73654d481', 'distill-64d2374c0fc4a33f9d110e90', 'distill-75c9294aed38ed2b22bb432c', 'distill-e0de4e832f12f78b205057c0', 'distill-c90e418d984e85d80884d610', 'distill-4f408296bdea01ecc1fd4053', 'distill-d35682499471be2205fb88c3', 'distill-f94dfc905485f3ade86838fe', 'distill-7dce72141b9192876267a534', 'distill-90ed760e47996884cec0b726', 'distill-9f401e6666f23c51169891de'])\n\"\"\"Read-only first-24h observation. No constructors, model calls or writes.\"\"\"\nimport collections, datetime, json, os, sqlite3, time\nfrom pathlib import Path\nfrom services.source_ingestion.distillation_worker import _fix_history, _FIX_HISTORY_PREFIX\n\nstart, end = [datetime.datetime.fromisoformat(os.environ[k].replace('Z', '+00:00')) for k in ('SWITCH_AT', 'END_AT')]\nassert start.tzinfo and end.tzinfo and 0 < (end-start).total_seconds() <= 86400\nwindow = (start.timestamp(), end.timestamp())\ndeadline = time.monotonic() + 30\nconnections = []\ndef ro(key):\n    c = sqlite3.connect(Path(os.environ[key]).resolve().as_uri() + '?mode=ro', uri=True)\n    c.row_factory = sqlite3.Row\n    c.execute('PRAGMA query_only=ON')\n    c.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)\n    c.execute('BEGIN')\n    connections.append(c)\n    return c\n\ndef bounded(cursor, cap=5000):\n    rows = cursor.fetchmany(cap+1)\n    assert len(rows) <= cap, 'read bound exceeded; no partial proof'\n    return [dict(r) for r in rows]\n\ndef unique_object(pairs):\n    result = {}\n    for key, value in pairs:\n        assert key not in result, 'duplicate fix/history key; proof refused'\n        result[key] = value\n    return result\n\ntry:\n    q, ledger = ro('QUEUE_DB'), ro('L2_LEDGER')\n    # BASELINE_CITATION_JOBS is fixed to the pre-switch 29-row snapshot in the\n    # task evidence. A fixture may override it before executing this script.\n    baseline = BASELINE_CITATION_JOBS\n    marked = bounded(q.execute(\"SELECT job_id,source_id,source_digest,status,skip_reason,priority_reason FROM distillation_outbox WHERE priority_reason LIKE 'fixed_defect_reattempt_history:%'\"))\n    selected, by_fix = [], collections.Counter()\n    live_as_anyof, missing_prior = [], []\n    extraction_kinds = {'card','no_hypothesis','rejected','failed','unavailable'}\n    compile_kinds = {'compiled','support_added','not_expressible','needs_data','proposer_failed'}\n    for row in marked:\n        json.loads(row['priority_reason'][len(_FIX_HISTORY_PREFIX):], object_pairs_hook=unique_object)\n        history = _fix_history(row['priority_reason'])\n        stamps = sorted(history.values())\n        for code, at in history.items():\n            if not window[0] <= at < window[1]:\n                continue\n            by_fix[code] += 1\n            next_at = min((t for t in stamps if t > at), default=window[1])\n            events = bounded(ledger.execute(\"SELECT id,ts,outcome,detail FROM events WHERE source_id=? AND julianday(ts)>=julianday(?,'unixepoch') AND julianday(ts)<julianday(?,'unixepoch') ORDER BY id\", (row['source_id'],at,min(next_at,window[1]))), 200)\n            result = next((e for e in events if e['outcome'] in extraction_kinds), None)\n            compiles = [e for e in events if e['outcome'] in compile_kinds]\n            item = {k:row[k] for k in ('job_id','source_id','status','skip_reason')}\n            item.update(fix_code=code, selected_at=at, extraction_result=result, compile_results=compiles)\n            if code == 'adapter_anyof_schema_mismatch':\n                prior = ledger.execute(\"SELECT detail FROM events WHERE source_id=? AND outcome='failed' AND julianday(ts)<julianday(?,'unixepoch') ORDER BY id DESC LIMIT 1\", (row['source_id'],at)).fetchone()\n                if prior is None:\n                    missing_prior.append(row['job_id'])\n                elif 'matches none of the 2 declared anyOf branches' in prior[0]:\n                    live_as_anyof.append(row['job_id'])\n            selected.append(item)\n    citation_code = 'citation_verbatim_offsets_untrusted'\n    citation = [r for r in selected if r['fix_code'] == citation_code]\n    baseline_status, blocked = [], collections.Counter()\n    for job_id in baseline:\n        row = q.execute('SELECT source_id,status,priority_reason,skip_reason,pruned_at FROM distillation_outbox WHERE job_id=?',(job_id,)).fetchone()\n        assert row is not None, 'baseline row missing'\n        limits = dict(ledger.execute(\"SELECT COALESCE(SUM(total),0) AS total,COALESCE(SUM(CASE WHEN day=? THEN day_n ELSE 0 END),0) AS today FROM record_attempts WHERE source_id=?\", (end.date().isoformat(),row['source_id'])).fetchone())\n        tried = citation_code in _fix_history(row['priority_reason'])\n        refusal = None\n        if not tried:\n            refusal = 'record_total_limit_6' if limits['total'] >= 6 else ('record_daily_limit_3' if limits['today'] >= 3 else 'not_selected_yet')\n            blocked[refusal] += 1\n        baseline_status.append(dict(job_id=job_id,source_id=row['source_id'],status=row['status'],citation_fix_recorded=tried,limits_at_observation=limits,not_reopened_reason=refusal,pruned_at=row['pruned_at']))\n    cards, rejected, outcomes = collections.Counter(), collections.Counter(), collections.Counter()\n    for item in citation:\n        event = item['extraction_result']\n        outcomes[event['outcome'] if event else 'awaiting_result'] += 1\n        if event and event['outcome'] == 'card':\n            cards[event['detail'].split(';',1)[0]] += 1\n        if event and event['outcome'] == 'rejected':\n            reason = next((x for x in ('absent','normalized_only','too_short') if 'citation_reason='+x+';' in event['detail']), 'untraced_or_other')\n            rejected[reason] += 1\n    days = bounded(ledger.execute('SELECT day,n,cap,compile_calls FROM calls WHERE day>=? AND day<=? ORDER BY day',(start.date().isoformat(),end.date().isoformat())), 2)\n    assert days and all(r['cap'] == 400 and r['n'] <= r['cap'] for r in days), 'missing or exceeded 400/day cap accounting'\n    print(json.dumps(dict(window=[start.isoformat(),end.isoformat()],rows_reopened_per_fix=dict(by_fix),rows=selected,\n        baseline_citation_rows=baseline_status,baseline_not_reopened_by_limit=dict(blocked),per_record_limits={'daily':3,'total':6},\n        citation_outcomes=dict(outcomes),citation_cards_by_testability=dict(cards),citation_rejections_by_reason=dict(rejected),\n        duplicate_fix_keys=0,live_schema_mismatches_reopened_as_adapter_anyof=live_as_anyof,anyof_prior_failure_unverifiable=missing_prior,\n        completed_extraction_results=sum(r['extraction_result'] is not None for r in selected),completed_compile_results=sum(len(r['compile_results']) for r in selected),daily_calls=days,\n        source_invariants_passed=not live_as_anyof and not missing_prior,\n        interpretation='Retained per-fix stamps prove selection, not a paid call. Results are source-scoped first outcomes after selection; further fixes split the event window. Missing results remain pending. No #8062 or discovery-stage pass is asserted.'),ensure_ascii=False,indent=2))\nfinally:\n    for c in connections:\n        c.close()\n",
+    "limits": "30s database progress deadline; at most 5000 marked rows, 200 events per selection; every DB mode=ro/query_only; failures/truncation reject proof.",
+    "proof_limits": "Unique durable history keys plus regression tests establish one-selection enforcement; a snapshot cannot recover an overwritten timestamp from arbitrary future broken code. Source-event attribution has no digest in legacy ledger events. Missing outcomes and unverifiable anyOf prior failures remain explicit. This task asserts no #8062 or discovery-stage acceptance."
+  },
+  "residual_findings": [
+    {
+      "owner": "RC2 discovery class coordinator 2dc972b7",
+      "finding": "One of the 29 citation sources already has 6 total calls (news-cna-202611250274-aspx:bb683a5750b5). This repair does not refund attempts; 28 are currently reservable subject to daily budget. Class owner must retain this refusal in hosted acceptance."
+    },
+    {
+      "owner": "RC2 discovery class coordinator 2dc972b7",
+      "finding": "18 inferred live-schema retry sequences since 11/28 yielded 7 cards, 4 no_hypothesis, 5 rejections, 2 further failures. Intentional Opus schema-mismatch retries remain an open operator/class-owner decision; none added here."
+    },
+    {
+      "owner": "RC3 source-ingestion storage class",
+      "finding": "Existing outbox prune retains tombstones indefinitely. Per-fix history shares existing priority_reason lifetime with a finite code-key bound; no row-deletion policy is introduced or falsely claimed."
+    },
+    {
+      "owner": "RC2 discovery class coordinator 2dc972b7 / release owner",
+      "finding": "First <=24h hosted per-fix selection/outcome proof remains pending after source review/merge and exact hosted switch. #8062 reattempt line and discovery stage remain unaccepted."
+    },
+    {
+      "owner": "Problem-register documentation owner / RC2 coordinator 2dc972b7",
+      "finding": "Whole-register awk finds pre-existing malformed rows at lines 111 (7 fields), 293, 294 and 731 (6 fields each); origin/dev has the exact same four. Task-scoped class row line 253 has five fields and is the only row edited, as instructed. Global format check remains failed until owning lanes repair their rows."
+    },
+    {
+      "owner": "RC2 discovery coordinator 2dc972b7 / #8062 and #8106 acceptance owners",
+      "finding": "Historical evidence scripts selecting priority_reason LIKE fixed_defect_reattempt:<single-code>:% do not parse the new multi-fix carrier. Use this task's committed read-only first-24h probe for per-fix selection counts, including citation and compiler codes; historical evidence manifests remain unchanged."
+    },
+    {
+      "owner": "Development-tooling worker temporary-directory lifecycle owner",
+      "finding": "During this dispatch the inherited pytest-1 basetemp disappeared mid-run, yielding 166 fixture errors and one failure (exit 1). Cause of removal not established. Separate worker-only run passes 115; full regression repeated with a distinct explicit basetemp. Controller-only 30s diagnostic timed out (exit 124) and is not counted as passing. No tooling change or duplicate fix task opened here."
+    }
+  ],
+  "base_refresh": {
+    "base": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "command": "git fetch origin dev; git rebase origin/dev; git merge --no-commit --no-ff -s ours 299724ddfc46a66e01c3b3db417f60c280a49238",
+    "result": "Rebased task patches on current dev including Collector fixture repair #8125. Skipped duplicate pre-rebase patch ancestors. Retained previously published PR head as merge parent for normal non-force publication; restored historical ci_return_triage evidence. No collector source or tests changed by this task."
+  },
+  "raw_measurement_reference": {
+    "commit": "ba5cf38c3bf30e5742dda523bde4761c48f138de",
+    "path": "docs/deployment/evidence/DISTILLATION-REATTEMPT-ONCE-PER-FIX-20261130/evidence.json",
+    "git_blob": "b6aabf7339ab1cf95e71375fcf295349d5edbc8b",
+    "file_sha256": "36ec8a7d524f30a49e03f168646085071227ddd0551dd8a8f56407ec89f056dd",
+    "read_command": "git show ba5cf38c3bf30e5742dda523bde4761c48f138de:docs/deployment/evidence/DISTILLATION-REATTEMPT-ONCE-PER-FIX-20261130/evidence.json",
+    "digest_encoding": "UTF-8 JSON, ensure_ascii=False, sort_keys=True, separators=(comma,colon); no trailing newline",
+    "purpose": "Previously published immutable evidence holds full citation rows and raw event details. This manifest keeps counts, every retry outcome, and the unchanged executable hosted probe."
+  },
+  "ci_return_triage": {
+    "observed_at": "2026-11-30T16:35:00Z",
+    "returned_pr": 8121,
+    "returned_head": "0d1717b31dc71b97953a7e2691013bcf5ca2419c",
+    "failed_check": "Test sweep (shard 9)",
+    "job_url": "https://github.com/ajoe734/pantheon/actions/runs/46453220921/job/141989760310",
+    "ci_result": "deploy/collector/tests/test_spiders_and_pollers.py: 1 failed, 85 passed in 3.59s; shard 9: 70 files passed, 1 failed; terminal exit 1",
+    "failed_node": "deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent",
+    "root_cause": "Fixed November 2026 fixture uses the real runner clock. At 2026-11-30T16:00:00Z Taipei enters December; TaifexVixSpider.collect correctly records daily:202611 as a completed historical month on the first run. The second run returns zero items, contradicting the test's fixed current-month expectation of one. No distillation source/test change causes this failure.",
+    "local_real_clock_command": "timeout 60 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent -q --tb=short",
+    "local_real_clock_result": "1 failed in 0.46s; terminal exit 1; identical empty second-run item set",
+    "base_reproduction": {
+      "base": "ee2459581502353545047f6cac8d00e68ea073ea",
+      "method": "git archive origin/dev deploy/collector into TemporaryDirectory; execute the same pytest node against the extracted test with the provisioned Python, cwd=scratch and timeout=30. Scratch tree automatically removed after terminal output collection.",
+      "result": "1 failed in 0.38s; pytest and enclosing batch terminal exit 1; identical assertion",
+      "identical_base_and_task_blobs": {
+        "deploy/collector/collector_stack/spiders.py": "1d1b0c598c9681d127d4ef61b8ec022605cbb83e",
+        "deploy/collector/collector_stack/runner.py": "b7583325801d30697a621a03cd2ba0e8cc2bfd48",
+        "deploy/collector/tests/test_spiders_and_pollers.py": "18a960611ce3364783d833c923a2ea33d1c2574b"
+      }
+    },
+    "clock_boundary_reproduction": {
+      "method": "Separate bounded pytest subprocesses; unittest.mock.patch only collector_stack.runner.utc_iso(None) to the stated timestamp; preserve original utc_iso(value) for explicit values. No repository test, runtime clock or source modified.",
+      "2026-11-30T15:59:59Z": "1 passed in 0.33s; terminal exit 0",
+      "2026-11-30T16:00:00Z": "1 failed in 0.37s; terminal exit 1",
+      "enclosing_batch": "Both expected exit statuses asserted; terminal exit 0"
+    },
+    "source_regression": {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_demand_priority.py -q --tb=short",
+      "result": "413 passed, 15 existing deprecation warnings in 108.12s; terminal exit 0",
+      "register_awk": "table_rows=317, invalid_rows=4, expected_awk_fields=5; terminal exit 1. Same four pre-existing malformed rows (111,293,294,731); only assigned class row 253 edited, five fields preserved.",
+      "json_and_diff_check": "python3 -m json.tool evidence.json and git diff --check: terminal exit 0"
+    },
+    "latest_base_refresh": "Rebased on dev ee2459581502353545047f6cac8d00e68ea073ea; retained the previously published task head as a merge parent for normal non-force publication. No collector source or tests changed.",
+    "disposition": "External source-class hold, not a distillation regression or a tooling repair. Existing RC1 required-check timing class / market-data coordinator cb4f6795 owns the dated-fixture instance; original VIX task REGIME-DATA-COLLECTOR-TAIWAN-VIX-20261114 is done (owner Claude2, reviewer Claude). No collector files changed in this task and no duplicate task opened. Required CI, fresh independent exact-head review and merge remain pending."
+  },
+  "ci_fixture_recovery": {
+    "collector_repair_pr": 8125,
+    "collector_repair_merge": "9a6ad75a501e461fa244a91214dddc2b982bb805",
+    "collector_validation": {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_spiders_and_pollers.py -q --tb=short",
+      "result": "86 passed in 5.21s",
+      "terminal_exit_status": 0
+    },
+    "source_validation": {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_demand_priority.py --basetemp=/tmp/distillation-reattempt-validation-20261130-1747 -q --tb=short",
+      "result": "413 passed, 15 existing deprecation warnings in 132.20s (0:02:12)",
+      "terminal_exit_status": 0
+    },
+    "required_ci": "pending new published head; historical failure above retained for audit",
+    "hosted_acceptance": "Unchanged: exact dev switch and read-only first <=24h per-fix/outcome proof still required; no source merge/deployment/acceptance claim.",
+    "initial_validation_anomaly": {
+      "full_regression": "1 failed, 246 passed, 166 errors in 150.43s; terminal exit 1. Pytest basetemp vanished while running, causing FileNotFoundError in fixture creation. This run is not counted as passing.",
+      "controller_diagnostic": "timeout 30 controller-only diagnostic: terminal exit 124; not passed.",
+      "worker_diagnostic": "worker-only fail-fast: 115 passed, 2 warnings in 33.34s; terminal exit 0.",
+      "resolution": "Repeat full original suite with a distinct explicit --basetemp outside the disappearing inherited pytest parent; no product or test code change."
+    },
+    "evidence_integrity": "PASS: archived file SHA-256 and Git blob, all three collection digests, executable hosted probe byte-identical to published prior head; exit 0.",
+    "register_awk": "Target line 253 fields=5, exit 0. Whole file: table_rows=317, invalid_rows=4, expected_awk_fields=5; exit 1. Current dev has identical malformed rows at 111,293,294,731; residual unchanged."
+  }
+}

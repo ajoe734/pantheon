@@ -461,12 +461,39 @@ def grade(
 BarReader = Callable[[str, str, str], Sequence[Any]]
 
 
+def supersede_pending_decision(
+    store: Any, decision_id: str, *, binding_id: str, retired_at: str,
+    replacement_binding_id: str | None = None,
+) -> Mapping[str, Any] | None:
+    """Close a retired binding's pending decision without a price, queue or grade.
+
+    Retirement is the terminal event time, even when discovered later. Existing
+    settlements always win, including a fill recorded before the cutover.
+    """
+    existing = store.get_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX)
+    if existing is not None:
+        return existing
+    pending = store.get_decision_record(decision_id + PENDING_RECORD_SUFFIX)
+    if not isinstance(pending, Mapping):
+        return None
+    parse_ts(retired_at, field="retired_at")
+    return store.put_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX, {
+        **pending, "status": STATUS_EXPIRED, "fill": None,
+        "reason": "superseded_by_publication", "expired_at": retired_at,
+        "retired_at": retired_at, "retired_binding_id": binding_id,
+        "replacement_binding_id": replacement_binding_id,
+        "target_day": pending["plan"]["target_day"],
+        "target_open_before_retirement": parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(retired_at),
+    })
+
+
 def advance_decision(
     store: Any,
     decision_id: str,
     bar_reader: BarReader,
     *,
     now: Any,
+    settlement_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Move one decision through steps 5 and 6 using immutable first-write records.
 
@@ -484,7 +511,8 @@ def advance_decision(
         outcome = settle(pending, bars, now=now)
         if outcome["status"] == STATUS_PENDING:
             return outcome
-        settled = store.put_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX, outcome)
+        settled = store.put_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX,
+                                            {**outcome, **dict(settlement_context or {})})
     if settled["status"] != STATUS_SETTLED:
         return dict(settled)
     if plan["bar_frequency"] == DAILY_FREQUENCY:
@@ -503,6 +531,7 @@ __all__ = [
     "ExecutionPlan",
     "IntradayWindowError",
     "advance_decision",
+    "supersede_pending_decision",
     "index_slot_id",
     "PENDING_DISCOVERY_DAYS",
     "bars_per_session",

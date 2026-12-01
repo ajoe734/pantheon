@@ -1438,7 +1438,7 @@ verify_exact_component_deployment paper-signal-producer || printf 'rollback\\n' 
 def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DEV-READINESS-RECOVERY-20261002 recovery regression: prove degraded caching and supported binding recovery procedures."""
+    """Active failures degrade health; empty discovery and replacement recover without restart."""
     import json
     from typing import Any
     from services.execution.lean_runtime.paper_signal_producer import (
@@ -1494,20 +1494,23 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
 
     stale_binding = BindingRef(binding_id="rb-stale-001", strategy_id="strat-001")
 
-    # 1. Drive production loop with stale binding on tick 1, followed by empty bindings (retired in DB) on tick 2.
-    #    Proves metadata schema failure causes degraded status, and retiring bindings alone leaves degraded state
-    #    cached in the running process (skipping producer.tick per line 1123).
+    # 1. Observe an active binding failure, then its removal from discovery.
+    #    Empty discovery must clear stale failures in the same running process.
     health_file_degraded = tmp_path / "paper-producer-degraded-health.json"
     monkeypatch.setenv("PAPER_PRODUCER_HEALTH_FILE", str(health_file_degraded))
     monkeypatch.setenv("PAPER_PRODUCER_MAX_TICKS", "2")
 
     phase1_calls = 0
+    active_failure_snapshots: list[tuple[dict[str, Any], int]] = []
 
-    def mock_fetch_phase1(url: str, token: str | None = None, *, raise_on_error: bool = False):
+    def mock_fetch_phase1(url: str, token: str | None = None, *, raise_on_error: bool = False, discovery_snapshot=None):
         nonlocal phase1_calls
         phase1_calls += 1
         if phase1_calls == 1:
             return [stale_binding]
+        active_failure_snapshots.append((
+            json.loads(health_file_degraded.read_text(encoding="utf-8")), healthcheck()
+        ))
         return []
 
     monkeypatch.setattr(
@@ -1517,11 +1520,28 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
 
     exit_code_degraded = main()
     assert exit_code_degraded == 0
+    assert len(active_failure_snapshots) == 1
+    active_failure, active_healthcheck = active_failure_snapshots[0]
+    assert active_failure["status"] == "ok"
+    assert active_failure["functional_status"] == "degraded"
+    assert active_failure["functional_reasons"]["rb-stale-001"].startswith("artifact_unavailable:")
+    assert active_failure["ticks"] == 1
+    assert active_failure["active_binding_count"] == 1
+    assert active_failure["degraded_binding_count"] == 1
+    assert active_failure["degraded_bindings"]["rb-stale-001"].startswith("artifact_unavailable:")
+    assert active_healthcheck == 0
     payload_degraded = json.loads(health_file_degraded.read_text(encoding="utf-8"))
-    assert payload_degraded["status"] == "degraded"
+    assert payload_degraded["status"] == "ok"
+    assert payload_degraded["functional_status"] == "ok"
+    assert payload_degraded["functional_reasons"] == {}
     assert payload_degraded["ticks"] == 2
-    assert "rb-stale-001" in payload_degraded["degraded_bindings"]
-    assert healthcheck() == 1
+    assert payload_degraded["active_binding_count"] == 0
+    assert payload_degraded["degraded_binding_count"] == 0
+    assert payload_degraded["degraded_bindings"] == {}
+    assert payload_degraded["retired_binding_issues"] == {}
+    assert payload_degraded["settlement_waits"] == []
+    assert payload_degraded["last_failure_reason"] is None
+    assert healthcheck() == 0
 
     # 2. Supported Recovery Procedure A: Fresh container restart with 0 active bindings.
     #    Exercises production startup health transition: writes starting, tick 1 with 0 bindings,
@@ -1531,7 +1551,7 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     monkeypatch.setenv("PAPER_PRODUCER_MAX_TICKS", "1")
     monkeypatch.setattr(
         "services.execution.lean_runtime.paper_signal_producer.fetch_eligible_paper_bindings",
-        lambda url, token=None, *, raise_on_error=False: [],
+        lambda url, token=None, *, raise_on_error=False, discovery_snapshot=None: [],
     )
 
     exit_code_restarted = main()
@@ -1546,8 +1566,8 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
 
     # 3. Supported Recovery Procedure B: Replacement with valid active binding.
     #    Drives bounded production loop where tick 1 degrades stale binding, then tick 2 receives
-    #    valid active binding. Producer purges stale degraded bindings from memory on tick (lines 876-884),
-    #    transitions status=ok via production write_health, and healthcheck passes without restart.
+    #    valid active binding. Producer purges stale degraded bindings from memory on tick,
+    #    restores functional_status=ok via write_health, with liveness passing throughout.
     health_file_valid = tmp_path / "paper-producer-valid-health.json"
     monkeypatch.setenv("PAPER_PRODUCER_HEALTH_FILE", str(health_file_valid))
     monkeypatch.setenv("PAPER_PRODUCER_MAX_TICKS", "2")
@@ -1555,7 +1575,7 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     valid_binding = BindingRef(binding_id="rb-valid-002", strategy_id="strat-002")
     phase3_calls = 0
 
-    def mock_fetch_phase3(url: str, token: str | None = None, *, raise_on_error: bool = False):
+    def mock_fetch_phase3(url: str, token: str | None = None, *, raise_on_error: bool = False, discovery_snapshot=None):
         nonlocal phase3_calls
         phase3_calls += 1
         if phase3_calls == 1:
@@ -4241,6 +4261,8 @@ with log.open("a", encoding="utf-8") as fh:
 if n <= {fail_attempts}:
     sys.exit(56)
 print('{{"status": "ok", "live": true, "dependencies": {{}}}}')
+if "-w" in sys.argv:
+    print("200")
 """,
         encoding="utf-8",
     )
@@ -7314,7 +7336,7 @@ def test_bounded_ready_verdict_accepts_only_a_stale_controller_heartbeat() -> No
         assert _bounded_verdict(body)[0] == 1, body
 
 
-def _run_bounded_wait(tmp_path: Path, answers: list[tuple[int, str]]) -> tuple[subprocess.CompletedProcess[str], int, int]:
+def _run_bounded_wait(tmp_path: Path, answers: list[tuple[int, str]], *, http_code: int = 503, curl_rc: int = 0) -> tuple[subprocess.CompletedProcess[str], int, int]:
     """answers: (from_second, body); an empty body is a refused or reset connection."""
     clock = tmp_path / "clock"
     clock.write_text("0")
@@ -7338,13 +7360,97 @@ now=int(sys.argv[1]); body=""
 for start, text in json.load(open(sys.argv[2])):
     if now >= start: body = text
 if not body: sys.exit(56)
-print(body)' "$now" "{table}"
+print(body)' "$now" "{table}" || return $?
+  printf '\\n{http_code}'
+  return {curl_rc}
 }}
 wait_for_bounded_source_ingest_readiness
 """
     )
     proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
     return proc, int(clock.read_text()), len(calls.read_text().splitlines()) if calls.exists() else 0
+
+
+@pytest.mark.parametrize("http_code,curl_rc", [(502, 0), (401, 0), (302, 0), (503, 18), (200, 18)])
+def test_bounded_wait_rejects_wrong_http_status_and_incomplete_transfer(tmp_path: Path, http_code: int, curl_rc: int) -> None:
+    stale = json.dumps(_readyz_payload(status="degraded", controller_stale=True, reason="controller_stale"))
+    proc, clock, _ = _run_bounded_wait(tmp_path, [(0, stale)], http_code=http_code, curl_rc=curl_rc)
+    assert proc.returncode == 75, proc.stderr
+    assert clock == 600
+
+
+def test_bounded_wait_rejects_ok_body_on_503(tmp_path: Path) -> None:
+    proc, _, _ = _run_bounded_wait(tmp_path, [(0, json.dumps(_readyz_payload()))])
+    assert proc.returncode == 75, proc.stderr
+
+
+@pytest.mark.parametrize("body", ["not json", '{"status":"ok","live":false}', json.dumps(_readyz_payload(status="degraded", controller_stale=True, reason="controller_stale"))])
+def test_bounded_wait_rejects_invalid_or_unready_200_body(tmp_path: Path, body: str) -> None:
+    proc, _, _ = _run_bounded_wait(tmp_path, [(0, body)], http_code=200)
+    assert proc.returncode == 75, proc.stderr
+
+
+def test_bounded_wait_accepts_complete_healthy_200(tmp_path: Path) -> None:
+    proc, _, _ = _run_bounded_wait(tmp_path, [(0, json.dumps(_readyz_payload()))], http_code=200)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("extra", [{"warm_error": "OSError: failed"}, {"reason": "controller_readback_warming"}, {"status": "error"}, {"status": "unavailable"}])
+def test_bounded_verdict_rejects_stale_with_another_freshness_failure(extra: dict) -> None:
+    payload = _readyz_payload(status="degraded", controller_stale=True, reason="controller_stale")
+    payload["dependencies"]["source_freshness"].update(extra)
+    assert _bounded_verdict(json.dumps(payload))[0] == 1
+
+
+@pytest.mark.parametrize("value", [False, None, []])
+def test_bounded_verdict_rejects_malformed_other_dependency(value: object) -> None:
+    payload = _readyz_payload(status="degraded", controller_stale=True, reason="controller_stale")
+    payload["dependencies"]["snapshot_lookup"] = value
+    assert _bounded_verdict(json.dumps(payload))[0] == 1
+
+
+def test_readyz_timeout_summary_never_echoes_free_text_or_environment() -> None:
+    secret = "synthetic-private-value"
+    payload = _readyz_payload(status="degraded", controller_readback_ready=False, reason="controller_readback_warming",
+                             warm_error=f"OSError: token={secret}\\nFORGED LOG")
+    payload["dependencies"][secret] = {"status": "error", "reason": secret}
+    payload["status"] = secret
+    payload["live"] = secret
+    payload["dependencies"]["snapshot_lookup"] = {"status": "degraded", "warm": secret}
+    script = _prune_shell_function("source_ingest_readyz_failure_summary") + "\nsource_ingest_readyz_failure_summary\n"
+    proc = subprocess.run(["bash", "-c", script], input=json.dumps(payload), capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0
+    assert secret not in proc.stdout and "FORGED" not in proc.stdout
+    assert "warm_error_type=OSError" in proc.stdout
+    assert "reason=controller_readback_warming" in proc.stdout
+    assert len(proc.stdout.splitlines()) == 1
+
+
+def test_restore_timeout_posture_recheck_shares_120_seconds_between_services(tmp_path: Path) -> None:
+    clock = tmp_path / "clock"
+    clock.write_text("0")
+    script = _prune_shell_function("steady_posture_problem") + f"""
+info() {{ :; }}
+source_ingest_restore_clock() {{ cat "{clock}"; }}
+sleep() {{ echo $(( $(cat "{clock}") + $1 )) > "{clock}"; }}
+steady_check_health_bound_seconds() {{ echo 130; }}
+verify_source_ingest_container_counts() {{ return 0; }}
+docker() {{
+  case "$*" in
+    *"ps --status running -q "*) echo "${{*: -1}}" ;;
+    *State.Health*source-ingest-scheduler) echo starting ;;
+    *State.Health*source-ingest) if (( $(cat "{clock}") < 105 )); then echo starting; else echo healthy; fi ;;
+  esac
+}}
+waited_cids=" "
+STEADY_CHECK_HEALTH_BUDGET_SECONDS=120 steady_posture_problem
+[[ "$reason" == source-ingest-scheduler_starting ]]
+"""
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+    assert int(clock.read_text()) <= 120
+    restore = _prune_shell_function("bounded_runtime_restore_from_state")
+    assert "STEADY_CHECK_HEALTH_BUDGET_SECONDS=120 steady_posture_problem" in restore
 
 
 def test_bounded_wait_survives_the_280s_cold_start_of_run_46323645365(tmp_path: Path) -> None:

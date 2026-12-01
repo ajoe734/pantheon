@@ -1,0 +1,345 @@
+{
+  "changed_existing_assertions": [
+    {
+      "change": "Replace old earlier_target_settlement_pending degraded assertion with empty degraded set and one explicit settlement_waits entry; require wait to clear after expiry. All other existing assertions and all intraday settlement tests remain unchanged.",
+      "test": "test_r2_missing_open_waits_without_overtaking_then_expires_or_uses_timely_official_row"
+    },
+    {
+      "change": "Replace the stale degraded cache expectation after empty discovery with ok/empty diagnostics and a passing healthcheck. Capture tick 1 before discovery returns empty and explicitly retain active artifact failure, degraded status/count and failing healthcheck assertions; restart and replacement controls remain.",
+      "test": "scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle"
+    }
+  ],
+  "ci_repair": {
+    "cause": "The deployment recovery regression encoded the former skip-tick-on-empty behavior and expected an undiscovered binding failure to remain cached. The reviewed task intentionally ticks empty discovery to clear stale diagnostics.",
+    "environment": "Checkout-scoped .venv-pantheon provisioned through scripts/dev/provision_python_distribution.py using supervisor PANTHEON_DEPENDENCY_PYTHON; foreign-cwd import checks passed.",
+    "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46505281268/job/142154404038",
+    "final_verification": [
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+        "exit_code": 0,
+        "output_sha256": "3afcde0fc6267dff8af33cd3b14ae6450fb0cf2cf0d2810c0250ceffa0dd35e3",
+        "result": "176 passed, 3 warnings, 15 subtests passed in 17.55s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py -k paper_signal_producer",
+        "exit_code": 0,
+        "output_sha256": "243ca1c29e1ccfd8f621c8ebfe678f783381cc7a25d012c953a428fd4d888058",
+        "result": "3 passed, 292 deselected in 7.76s"
+      }
+    ],
+    "handoff_admission": "Handoff at 6ab1ba79b rejected scripts/test_deploy_nonprod_vm.py outside the declared artifact contract. scripts/ai_status.py command_artifact_contract permits only Human/Ops in todo/blocked; contract revision and reopen required before a new exact-head handoff.",
+    "inventory_shape_regression": "Two-tick runner with real discovery: active artifact failure first; then valid empty, missing/null/object bindings, non-object payload, desired-state I/O failure or active-detail I/O failure. Only valid empty recovers; malformed and failed reads preserve degraded diagnostics and skip the producer tick. Focused runner controls passed; final producer/settlement and producer deployment-health suites passed.",
+    "reproduction": "Focused original deployment recovery test: 1 failed at the old status=degraded assertion (actual ok), exit 1, 2.69s.",
+    "scope": "Existing producer deployment regression, desired-state inventory shape admission and runner regressions, plus task evidence. Deployment workflow, healthcheck implementation and paper-only controls unchanged.",
+    "source_binding": "Follow-up canonical review instruction requires distinguishing authoritative empty discovery from malformed/failed inventory. Missing/non-array bindings now raises through the existing tick-failure path; explicit bindings=[] still recovers. Runtime budget unchanged.",
+    "verification": [
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+        "exit_code": 0,
+        "output_sha256": "b6c122430a874f03f2a1d056323e859dc3cca120ad8932a4c3933338863b0d48",
+        "result": "175 passed, 3 warnings, 15 subtests passed in 17.73s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py -k paper_signal_producer",
+        "exit_code": 0,
+        "output_sha256": "128ec0afa2ad1b22d2a1ac4aff7483175c52455f9d816a98941960bfcd7628d5",
+        "result": "3 passed, 292 deselected in 7.62s"
+      },
+      {
+        "command": "timeout 480 .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+        "exit_code": 124,
+        "output_sha256": "bbd42011222aa439a4447d58cf200a544db26d25ce5545dce4d6aa96f9cf5533",
+        "result": "Timed out without a final pytest result; not passed. Split focused batches above completed; complete deployment suite remains for CI."
+      }
+    ]
+  },
+  "delivery_state": "ready_for_review",
+  "hosted_acceptance": {
+    "read_only_steps": [
+      "Verify next Root manifest includes this PR merge and paper-signal-producer stack health at exact version.",
+      "Read /data/health/paper-signal-producer-health.json: status ok; retired_binding_issues and settlement_waits present (possibly empty if issues have cleared).",
+      "Read runtime-manager discovery to confirm the three trading-persona bindings retired on 2026-12-01 are returned within the 45-day horizon.",
+      "Read the four pending sent markers and canonical telemetry events to confirm repair accepted without touching settlement bytes."
+    ],
+    "requires": "Next Root carrying this change, followed by read-only worker health and December 1 retired-binding discovery evidence.",
+    "status": "pending"
+  },
+  "implementation": [
+    "Partition binding failures by current discovered binding status. Only non-retired failures and startup_gap degrade a successful tick; tick exceptions remain degraded. Recently retired issues remain visible separately.",
+    "Reset settlement_waits each tick; record the blocked earlier decision with binding_id, decision_id, target_open and reason; continue to hold later releases. Settlement exceptions remain failure reasons.",
+    "Compare each diagnostic collection with the previous successful health snapshot: WARNING for changed degraded/retired sets, INFO for changed waits, including recovery; remove duplicate per-tick binding warnings.",
+    "For an unsent park with an existing superseded_by_publication settlement, correct created_at only if its string sorts after retired_at but its parsed instant is before or equal and its UTC representation passes that upper bound. Preserve all other fields, IDs, the frozen park payload, immutable settlement, existing expiry marker, and normal sent-marker deduplication. No new lifecycle event is invented."
+  ],
+  "incident_source": {
+    "backend": "9a6ad75a5",
+    "full_payload_git_file_sha256": "1faba8d904455f6d6f79e4d80f50860df895f5f21cc17ba4eaecb4d236b74215",
+    "full_payload_git_reference": "6363adea915c3e2bede08a1efd7310ec379190ec:docs/deployment/evidence/PAPER-PRODUCER-HEALTH-RETIRED-AND-WAITING-NOT-DEGRADED-20261130/evidence.json",
+    "path": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/paper-producer-root33-unhealthy-20261130/superseded_by_root33.json",
+    "payload_digest_encoding": "UTF-8 json.dumps(park_event, sort_keys=True, separators=(comma, colon))",
+    "root_run": "46486694825",
+    "sha256": "fc7836a5081733d465ed2aa18548069ce8e06208a449fab941b7aaea2b184d97"
+  },
+  "owner": "Codex2",
+  "recorded_root33_cases": [
+    {
+      "binding_id": "rb-2b5fa2fcf86547c78bbac51a06e77394",
+      "decision_id": "dec-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
+      "markers": {
+        "expired_no_price": "{\"event_id\": \"e12588bf-c44b-56c2-af8e-6b49997c5c80\"}",
+        "pending_settlement": null
+      },
+      "park_event_projection": {
+        "artifact_id": "artifact-persona-paper-715f5875971f2e342d8f",
+        "artifact_version": "1.0.0",
+        "binding_id": "rb-2b5fa2fcf86547c78bbac51a06e77394",
+        "capital_pool_id": "pool-persona-paper-715f5875971f2e342d8f",
+        "created_at": "2026-11-16T15:05:57+08:00",
+        "decision_id": "dec-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
+        "deployment_stage": "paper",
+        "event_id": "b0da5481-1830-5467-bd29-2e98adc264c1",
+        "event_type": "trade_decision",
+        "execution_mode": "paper",
+        "metrics": {
+          "action": "trade_decision_recorded"
+        },
+        "persona_capital_binding_id": "pcb-persona-paper-715f5875971f2e342d8f",
+        "plan_id": "plan-persona-paper-715f5875971f2e342d8f",
+        "runtime_id": "rt-645ea5f9",
+        "target": {
+          "artifact_type": "execution_bundle",
+          "artifact_version": "1.0.0",
+          "promotion_state": "paper",
+          "registry_id": "artifact-persona-paper-715f5875971f2e342d8f",
+          "strategy_id": "strategy-persona-715f5875971f2e342d8f"
+        }
+      },
+      "park_event_sha256": "47c93a8badd82e5a7c52ead25bc415789b69595e1a53e692b5eda3f03033d994",
+      "settlement": {
+        "binding_id": "rb-2b5fa2fcf86547c78bbac51a06e77394",
+        "decision_id": "dec-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
+        "expired_at": "2026-11-16T07:14:58Z",
+        "reason": "superseded_by_publication",
+        "retired_at": "2026-11-16T07:14:58Z",
+        "status": "expired_no_price"
+      }
+    },
+    {
+      "binding_id": "rb-7f3c1be55a224fdaa36bbdd7a7532b4b",
+      "decision_id": "dec-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
+      "markers": {
+        "expired_no_price": "{\"event_id\": \"fe31aa66-df04-5692-91ab-23cd0e9d1480\"}",
+        "pending_settlement": null
+      },
+      "park_event_projection": {
+        "artifact_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+        "artifact_version": "1.0.0",
+        "binding_id": "rb-7f3c1be55a224fdaa36bbdd7a7532b4b",
+        "capital_pool_id": "pool-persona-paper-039ad01f8bcd2b4aa466",
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
+        "deployment_stage": "paper",
+        "event_id": "676cbb8a-e32e-5879-aa30-c70eca48c6b3",
+        "event_type": "trade_decision",
+        "execution_mode": "paper",
+        "metrics": {
+          "action": "trade_decision_recorded"
+        },
+        "persona_capital_binding_id": "pcb-persona-paper-039ad01f8bcd2b4aa466",
+        "plan_id": "plan-persona-paper-039ad01f8bcd2b4aa466",
+        "runtime_id": "rt-3252fa75",
+        "target": {
+          "artifact_type": "execution_bundle",
+          "artifact_version": "1.0.0",
+          "promotion_state": "paper",
+          "registry_id": "artifact-persona-paper-039ad01f8bcd2b4aa466",
+          "strategy_id": "strategy-persona-039ad01f8bcd2b4aa466"
+        }
+      },
+      "park_event_sha256": "53c270c09fc0abb31929ecbd176cf3e3f316c23116437fe171427c2de161d3c7",
+      "settlement": {
+        "binding_id": "rb-7f3c1be55a224fdaa36bbdd7a7532b4b",
+        "decision_id": "dec-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
+        "expired_at": "2026-11-18T06:59:58Z",
+        "reason": "superseded_by_publication",
+        "retired_at": "2026-11-18T06:59:58Z",
+        "status": "expired_no_price"
+      }
+    },
+    {
+      "binding_id": "rb-3823397e125e4579ba5f4174067087ed",
+      "decision_id": "dec-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
+      "markers": {
+        "expired_no_price": "{\"event_id\": \"6e8c2529-2c4f-5d83-aa00-9e04d9071d8a\"}",
+        "pending_settlement": null
+      },
+      "park_event_projection": {
+        "artifact_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
+        "artifact_version": "1.0.0",
+        "binding_id": "rb-3823397e125e4579ba5f4174067087ed",
+        "capital_pool_id": "pool-persona-paper-06d4775a9b6a8f63b311",
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
+        "deployment_stage": "paper",
+        "event_id": "7eb76ecf-91c1-5671-8e82-3527493b24c5",
+        "event_type": "trade_decision",
+        "execution_mode": "paper",
+        "metrics": {
+          "action": "trade_decision_recorded"
+        },
+        "persona_capital_binding_id": "pcb-persona-paper-06d4775a9b6a8f63b311",
+        "plan_id": "plan-persona-paper-06d4775a9b6a8f63b311",
+        "runtime_id": "rt-ad81501b",
+        "target": {
+          "artifact_type": "execution_bundle",
+          "artifact_version": "1.0.0",
+          "promotion_state": "paper",
+          "registry_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
+          "strategy_id": "strategy-persona-06d4775a9b6a8f63b311"
+        }
+      },
+      "park_event_sha256": "825738e9c7500672e9915ce65d11baf526e5e6b97b61f05819c581c3d5a540ca",
+      "settlement": {
+        "binding_id": "rb-3823397e125e4579ba5f4174067087ed",
+        "decision_id": "dec-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
+        "expired_at": "2026-11-18T07:00:00Z",
+        "reason": "superseded_by_publication",
+        "retired_at": "2026-11-18T07:00:00Z",
+        "status": "expired_no_price"
+      }
+    },
+    {
+      "binding_id": "rb-3516fc86e6f84649a499fc89f3c562b3",
+      "decision_id": "dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
+      "markers": {
+        "expired_no_price": "{\"event_id\": \"047250a6-1349-5730-a5f3-54b33d8c5197\"}",
+        "pending_settlement": null
+      },
+      "park_event_projection": {
+        "artifact_id": "artifact-persona-paper-a81b4fd15944698341aa",
+        "artifact_version": "1.0.0",
+        "binding_id": "rb-3516fc86e6f84649a499fc89f3c562b3",
+        "capital_pool_id": "pool-persona-paper-a81b4fd15944698341aa",
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
+        "deployment_stage": "paper",
+        "event_id": "413ea485-6432-5599-869b-ecfe0205ae7b",
+        "event_type": "trade_decision",
+        "execution_mode": "paper",
+        "metrics": {
+          "action": "trade_decision_recorded"
+        },
+        "persona_capital_binding_id": "pcb-persona-paper-a81b4fd15944698341aa",
+        "plan_id": "plan-persona-paper-a81b4fd15944698341aa",
+        "runtime_id": "rt-3b65a843",
+        "target": {
+          "artifact_type": "execution_bundle",
+          "artifact_version": "1.0.0",
+          "promotion_state": "paper",
+          "registry_id": "artifact-persona-paper-a81b4fd15944698341aa",
+          "strategy_id": "strategy-persona-a81b4fd15944698341aa"
+        }
+      },
+      "park_event_sha256": "7570322258d8676c80808a48f820bfeb191bde2ed6a31c590372b2637f2d831c",
+      "settlement": {
+        "binding_id": "rb-3516fc86e6f84649a499fc89f3c562b3",
+        "decision_id": "dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
+        "expired_at": "2026-11-18T07:00:02Z",
+        "reason": "superseded_by_publication",
+        "retired_at": "2026-11-18T07:00:02Z",
+        "status": "expired_no_price"
+      }
+    }
+  ],
+  "residual_findings": [
+    {
+      "disposition": "Coordinator should attach to the telemetry admission owning class; telemetry source is outside this task scope.",
+      "finding": "The general telemetry E-4 timestamp comparator remains lexical; this producer repair only handles the provably refused superseded park case. Other timezone-bearing callers could hit the same class."
+    },
+    {
+      "disposition": "Known persona-loop residual (77b586b6), preserved intentionally; no settlement rewritten, no replay or order fabricated.",
+      "finding": "The four Root 33 superseded settlement records remain terminal and #8124 cannot settle/release them."
+    },
+    {
+      "disposition": "Coordinator should reconcile its live register with this task/PR; do not broaden this worker commit to register-owned files.",
+      "finding": "The worktree problem-register WP1.3 producer row still says no task yet; task-scoped dispatch explicitly assigns this incident to that row and PR #8130."
+    },
+    {
+      "disposition": "Non-blocking per Claude; unchanged in this evidence-size revision. Coordinator should attach diagnostic snapshot freshness to the persona-loop owning class.",
+      "finding": "Reviewer nit: a tick exception preserves the prior successful degraded_bindings, retired_binding_issues and settlement_waits snapshot while marking status degraded with the current exception."
+    }
+  ],
+  "review_revision": {
+    "change": "Replace full telemetry payload dumps with schema-required captured-field projections and immutable Git/source digest references; adapt only the newly added Root 33 regression to read those projections. Production code unchanged.",
+    "empty_binding_tick": "Intentional: tick([]) prunes stale binding failures and resets settlement_waits on empty discovery; no groups or produce calls run and the result is empty.",
+    "request": "Claude reopened PR #8131 at 6363adea9 because evidence.json added 584 lines above the 400-line limit.",
+    "verification": "Focused suites: 175 passed, 15 subtests, exit 0; 4/4 captured projections, full-payload digests and unchanged settlements verified against the original Git evidence; git diff --check passed. Run scripts/git/diff_budget.py against the committed head before handoff."
+  },
+  "reviewer": "Claude",
+  "root_cause": {
+    "health": "Runner treated all binding-scoped diagnostics, including retired lifecycle failures and shared-runtime settlement waits, as container failures.",
+    "refused_pending": "services/telemetry/ingest_svc.py TelemetryIngestService._validate_evidence_contract E-4 compares created_at and retired_at as strings. All four recorded +08:00 created_at values sort after the UTC retired_at although the parsed instant precedes retirement. Expiry was emitted at the UTC retired_at and passed. No NaN, event-ID conflict or tick exception is needed to reproduce the rejection.",
+    "timestamp_cases": [
+      {
+        "created_at": "2026-11-16T15:05:57+08:00",
+        "decision_id": "dec-rb-2b5fa2fcf86547c78bbac51a06e77394-5a1e04fac2729fd14a98d98e",
+        "retired_at": "2026-11-16T07:14:58Z"
+      },
+      {
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-7f3c1be55a224fdaa36bbdd7a7532b4b-6998b27f5f33cd9ae3830213",
+        "retired_at": "2026-11-18T06:59:58Z"
+      },
+      {
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-3823397e125e4579ba5f4174067087ed-c85ecce00ed5c74ed911a9aa",
+        "retired_at": "2026-11-18T07:00:00Z"
+      },
+      {
+        "created_at": "2026-11-18T07:47:14+08:00",
+        "decision_id": "dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2",
+        "retired_at": "2026-11-18T07:00:02Z"
+      }
+    ]
+  },
+  "runtime_budget": {
+    "cadence": "Existing 60-second producer tick: 1,440 health replacements/day. Existing Redis marker and telemetry writers only.",
+    "cleanup": "Health fields replaced each successful tick; expired/undiscovered bindings pruned; waits reset each tick. Existing Redis put_decision_record SET NX/30-day TTL remains; no TTL refresh. Telemetry uses its existing retention; no new files, table, queue or cache.",
+    "growth_per_day": "0 net health-file history growth/day; current snapshot changes with discovered fleet. Repair of the four incident parks adds at most four existing sent markers (<100 B each) and four genuine pre-existing park events (~3.9 KB each), once; after successful markers, retries do not emit or write again.",
+    "hosted_scale": "114 discovered bindings during Root 33. Retired diagnostics <= one entry per discovered retired paper binding whose retirement is within PENDING_DISCOVERY_DAYS=45. Waits <= one blocked decision per shared successor queue (therefore <= waiting decisions and <= discovered bindings).",
+    "logging": "New diagnostic lines only when each collection changes, maximum three lines per tick (4,320/day if all three change on every tick); unchanged ticks add zero diagnostic lines. Existing discovery/startup logging is unchanged.",
+    "new_jobs_or_persistent_writers": 0,
+    "projected_size_at_hosted_scale": {
+      "method": "Conservative independent 114-entry snapshots using 35-character binding IDs, 64-character decision IDs, and the actual refused-park reason. Actual cardinality is lower: four incident retired issues and at most one wait per shared successor queue. Failure reason strings inherit existing exception sizes, so this is a projection, not a fixed byte cap.",
+      "retired_diagnostics_114_bytes": 13480,
+      "waiting_diagnostics_114_bytes": 26128
+    },
+    "size_and_cap": "Single health snapshot, O(discovered bindings + blocked shared queues), replacing the existing file rather than appending. No accumulated health history. New diagnostic records contain only IDs, target_open and reason. No independent fixed byte or fleet-size cap is introduced; existing fleet cardinality bounds apply.",
+    "storage_manifest": "Already registered in docs/operations/storage-manifest.json: /data/health/paper-signal-producer-health.json and TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127 lifecycle marker/event writers. No writer/key type or retention added."
+  },
+  "task_id": "PAPER-PRODUCER-HEALTH-RETIRED-AND-WAITING-NOT-DEGRADED-20261130",
+  "verification": {
+    "environment": "System python3 lacks pytest (exit 1); use supervisor-provided PANTHEON_DEPENDENCY_PYTHON.",
+    "final_suite": {
+      "command": "timeout 240 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+      "exit_code": 0,
+      "output_sha256": "3afcde0fc6267dff8af33cd3b14ae6450fb0cf2cf0d2810c0250ceffa0dd35e3",
+      "result": "176 passed, 3 warnings, 15 subtests passed in 17.55s",
+      "warnings": "Existing Starlette/httpx and jsonschema.RefResolver deprecation warnings."
+    },
+    "first_suite": {
+      "command": "timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py",
+      "exit_code": 0,
+      "result": "174 passed, 3 warnings, 15 subtests passed in 28.53s"
+    },
+    "focused_regressions": [
+      "test_root33_retired_refused_lifecycle_is_diagnostic_and_logs_only_changes",
+      "test_shared_runtime_wait_health_and_info_log_clear_after_settlement",
+      "test_shared_settlement_exception_is_still_failure_and_startup_gap_degrades",
+      "test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_utc_instant",
+      "test_runner_healthcheck_preserves_tick_startup_and_active_failure_gates"
+    ],
+    "recorded_payload_proof": "Each case retains the captured schema-required identity, timestamp, target and metrics fields plus decision_id as park_event_projection. The regression uses that projection with the real JSON schema and _validate_evidence_contract, matching binding identities and recorded retirement, and a reconstructed pre-decision effective_at. Full original payloads remain recoverable from incident_source.full_payload_git_reference with file and per-event SHA-256 digests; no hosted POST performed.",
+    "status": "passed",
+    "unchanged_worker_health": true
+  }
+}

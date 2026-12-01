@@ -1,0 +1,61 @@
+{
+  "task_id": "SUP-CLAUDE-QUOTA-RESET-ENVELOPE-20261130",
+  "domain": "Development tooling",
+  "problem_register_class": "RC4 WP4.3 fleet eligibility and recovery",
+  "prior_quota_policy_prs": [
+    5943,
+    5950
+  ],
+  "replay_evidence_sha256": "0d5fe44508bcee52918bdbc2a79c659215907bf34390c2e63f5f36aea002ed8e",
+  "fixture": {
+    "events": [
+      {
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+          "status": "rejected",
+          "rateLimitType": "five_hour",
+          "resetsAt": 1796061600,
+          "unifiedWindows": {
+            "five_hour": {
+              "status": "rejected"
+            },
+            "seven_day": {
+              "status": "allowed"
+            }
+          }
+        }
+      },
+      {
+        "type": "result",
+        "subtype": "success",
+        "is_error": true,
+        "stop_reason": "stop_sequence"
+      }
+    ],
+    "expected_reset_utc": "2026-11-30T18:00:00Z"
+  },
+  "before": {
+    "selected_reason": "generic result (no reset)",
+    "standalone_rejected_classification": "allowed rate-limit notice (transient)"
+  },
+  "after": {
+    "selected_reason": "preceding rejected rate_limit_event",
+    "classification": "quota_terminal",
+    "account_quota_reset_at": "2026-11-30T18:00:00Z",
+    "paths": [
+      "ordinary exit",
+      "reaped worker"
+    ]
+  },
+  "runtime_budget": {
+    "scheduled_jobs": 0,
+    "persistent_writers": 0,
+    "runtime_output_files": 0
+  },
+  "tests": ".orchestrator/test_supervisor.py::ClaudeQuotaResetEnvelopeTests",
+  "delivery_state": "merged only after PR; runtime acceptance requires a later naturally observed quota event",
+  "review_repairs": {
+    "R1": "generic result requires no error/errors/result/message/detail text; explicit auth or quota result keeps its own reset",
+    "R2": "backward scan skips timestamped annotation records like detect_worker_failure"
+  }
+}

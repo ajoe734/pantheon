@@ -408,7 +408,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 120s
+      # The process answers only after its pre-readiness warm-up (#8021): 160-280s measured on
+      # 2026-11-30, and Root 46425958296 was marked unhealthy at 220s (120s + 10 retries). A start
+      # period only stops early failures from counting; the first success still marks it healthy.
+      start_period: 420s
 
   source-ingest-controller-migrate:
     profiles: ["root", "workers"]
@@ -2091,6 +2094,8 @@ services:
       LIFECYCLE_PROJECTOR_RECLASSIFY_INTERVAL_SECONDS: ${LIFECYCLE_PROJECTOR_RECLASSIFY_INTERVAL_SECONDS:-10}
       LIFECYCLE_PROJECTOR_RECLASSIFY_BATCH_SIZE: ${LIFECYCLE_PROJECTOR_RECLASSIFY_BATCH_SIZE:-1000}
       LIFECYCLE_PROJECTOR_MAX_TICKS: ${LIFECYCLE_PROJECTOR_MAX_TICKS:-0}
+      # Ephemeral heartbeat on the container filesystem, outside bff-data.
+      LIFECYCLE_PROJECTOR_HEALTH_FILE: /tmp/lifecycle-projector.health
       LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS: ${LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS:-120}
       PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED: ${PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED:-false}
       GIT_SHA: ${GIT_SHA:-unknown}
@@ -2102,7 +2107,15 @@ services:
       telemetry:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-m", "services.trade_journey.lifecycle_projector", "healthcheck"]
+      test:
+        - CMD-SHELL
+        - >-
+          read -r written ready extra < "$${LIFECYCLE_PROJECTOR_HEALTH_FILE:-/tmp/lifecycle-projector.health}" &&
+          [ "$$ready" = 1 ] && [ -z "$$extra" ] &&
+          max_age=$${LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS:-120} &&
+          case "$$written:$$max_age" in *[!0-9:]*|:*|*:) exit 1;; esac &&
+          age=$$(( $$(date +%s) - written )) &&
+          [ "$$age" -ge 0 ] && [ "$$age" -le "$$max_age" ]
       interval: 15s
       timeout: 10s
       retries: 20

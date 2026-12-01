@@ -1,0 +1,88 @@
+{
+  "task": "COLLECTOR-CI-FIXTURE-DETERMINISM-20261130",
+  "base_dev_commit": "2a4f0788613f0aecc45bc6ff1d2451cb7faf5fe6",
+  "problem_register_row": "Required check that fails under CI load (market-data owner) - RC1 market-data required-check determinism",
+  "related_record": "COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113 (independent post-deploy Collector acceptance stays on its original record)",
+  "dev_already_contains_a_correction": false,
+  "dev_check": "At the base commit both fixture sources are unchanged: the VIX test takes the ambient clock and the flat-layout test dot-copies the live checkout.",
+  "incidents": [
+    {
+      "id": 1,
+      "test": "deploy/collector/tests/test_spiders_and_pollers.py::test_taifex_vix_is_incremental_and_idempotent",
+      "ci_job": "https://github.com/ajoe734/pantheon/actions/runs/46449224737/job/141962376674",
+      "cause": "Recorded November fixture (daily file 202611) run at an ambient Taipei December instant: TaifexVixSpider treats 202611 as a prior month, so the ledger skips it and the second run emits no item (ids2 empty).",
+      "prior_reproduction": {
+        "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/taifex-month-ci-8119.vkchk4_p/evidence.json",
+        "sha256": "229cbff79b072c0399ceed7f4508dca512b5e57780df4f02c076e47d511e711d"
+      },
+      "fix": "Pin the existing run_source started_at/finished_at inputs (fetched_at derives from finished_at) to the recorded instant 2026-11-14T02:00:00Z (10:00 Asia/Taipei). Same-day refetch id prefix 'taifex-vix-daily-202611-', ids2 <= ids1, single item and ledger assertions unchanged."
+    },
+    {
+      "id": 2,
+      "test": "deploy/collector/tests/test_collector_host_layout_build.py::test_flat_star_copy_would_miss_vendor_only_if_not_dot_copy",
+      "ci_job": "https://github.com/ajoe734/pantheon/actions/runs/46444342597/job/141944574382",
+      "cause": "cp -a dot-copy of the live checkout raced a __pycache__ entry that disappeared mid-copy.",
+      "fix": "Stage with the existing _host helper (ignores __pycache__ and .pytest_cache) into an isolated copy, then run the same cp -a '<src>/.' dot-copy and assert vendor/security_listing.py is still present. Build-layout and vendored-equality tests untouched."
+    }
+  ],
+  "reproduction": {
+    "method": "Pytest plugin /tmp/ccfd-repro/ambient_clock.py pins collector_stack.bundle's ambient datetime.now via AMBIENT_UTC (no test or product edit); base tree = git archive of the base commit.",
+    "vix": [
+      {
+        "tree": "base",
+        "ambient_utc": "2026-11-30T15:59:00Z (Taipei Nov 30 23:59)",
+        "exit": 0,
+        "result": "1 passed",
+        "log_sha256": "fc4efa05ec8ff7ed11c8f5fb2578bb82b5de5a8d34ed02c3e116981f5db95c2e"
+      },
+      {
+        "tree": "base",
+        "ambient_utc": "2026-11-30T16:02:28Z (Taipei Dec 1 00:02)",
+        "exit": 1,
+        "result": "1 failed: assert (set() <= {...} and 0 == 1)",
+        "log_sha256": "ec5d46a5029039129fe937e0f1a14464b8f3e53d3fc4ead92441b50b0bb112f8"
+      },
+      {
+        "tree": "fixed",
+        "ambient_utc": "2026-11-30T15:59:00Z",
+        "exit": 0,
+        "result": "1 passed"
+      },
+      {
+        "tree": "fixed",
+        "ambient_utc": "2026-11-30T16:02:28Z",
+        "exit": 0,
+        "result": "1 passed"
+      },
+      {
+        "tree": "base",
+        "ambient_utc": "real clock 2026-11-30T16:23Z",
+        "result": "1 failed"
+      },
+      {
+        "tree": "fixed",
+        "ambient_utc": "real clock 2026-11-30T16:23Z",
+        "result": "1 passed"
+      }
+    ],
+    "cp_race": {
+      "method": "/tmp/ccfd-repro/churn.py creates and deletes files in every __pycache__ under the tree while the test runs 40 times",
+      "base": {
+        "pass": 26,
+        "fail": 14,
+        "error": "cp: cannot stat '.../vendor/__pycache__/churn161.cpython-312.pyc': No such file or directory"
+      },
+      "fixed": {
+        "pass": 40,
+        "fail": 0
+      }
+    }
+  },
+  "exact_head_focused_results": {
+    "head": "filled-by-closeout (see PR head)",
+    "targeted": "deploy/collector/tests/test_collector_host_layout_build.py + test_spiders_and_pollers.py -k 'host_layout or flat_star or vix or taifex': 15 passed",
+    "collector_suite": "python -m pytest deploy/collector/tests: 325 passed, 6 skipped"
+  },
+  "scope": "Two fixture sources, problem-register row, this evidence. No runtime writer, scheduled job or product change.",
+  "post_merge_verification": "pending: after supervisor integration confirm both fixes on dev and rerun the two tests."
+}

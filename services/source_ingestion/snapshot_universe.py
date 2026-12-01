@@ -484,6 +484,19 @@ class SnapshotUniverse:
             thread.join(timeout=5)
         self._sweep_thread = None
 
+    def _static_stored(self, symbol: str, key: str, stored_by_key: Mapping[str, str]) -> bool:
+        """Whether static member ``symbol`` already has a stored daily snapshot under any key of its instrument.
+
+        SOURCE-INGEST-COLD-START-BOUNDED-20261130: persona static members are bare codes (``2330``) while the
+        store keys the official projection by venue (``2330.TWSE``); ``store.get("2330")`` is ``None`` for a
+        stored ``2330.TWSE``, so the bare-code check re-seeded every static member from thousands of run files
+        on every sweep (about 27 s each on hosted).  The member key (``member_key``) is the identity here.
+        """
+        if self.store.get(symbol, DAILY_SNAPSHOT_DATASET) is not None:
+            return True
+        stored = stored_by_key.get(key)
+        return stored is not None and self.store.get(stored, DAILY_SNAPSHOT_DATASET) is not None
+
     def sweep(self, *, force: bool = False) -> dict[str, Any]:
         """Withdraw non-members and expired members; seed static members missing from the store."""
         with self._lock:
@@ -516,9 +529,14 @@ class SnapshotUniverse:
             self._transitions_total += len(transitions)
             del self._transitions[:-MAX_TRANSITIONS_KEPT]
             seeded = []
+            stored_by_key: dict[str, str] = {}
+            for sym in self.store.live_symbols():
+                stored_by_key.setdefault(member_key(sym), sym)
             for key, symbol in statics.items():
-                if self.store.get(symbol, DAILY_SNAPSHOT_DATASET) is None and self.seed(symbol) is not None:
-                    seeded.append(symbol)
+                if not self._static_stored(symbol, key, stored_by_key):
+                    snapshot = self.seed(symbol)
+                    if snapshot is not None or int((self._last_seed or {}).get("records") or 0) > 0:
+                        seeded.append(symbol)
                 self._members.setdefault(key, {"symbol": symbol, "last_requested_date": today, "origin": "governed"})
             self._apply_deferred_touches()
             self._write_state()

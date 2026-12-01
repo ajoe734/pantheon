@@ -992,6 +992,17 @@ class ExtractionLedger:
             )
             return int(cursor.lastrowid) if cursor.lastrowid is not None else None
 
+    def tag_model_answer_shape_retry(self, event_id: int, job_id: str) -> None:
+        """Label the existing paid outcome for read-only per-version acceptance.
+
+        No extra event: keep the normal outcome and usage, prefixing its bounded
+        detail with the retry class and immutable queue job id.
+        """
+        prefix = f"{MODEL_ANSWER_SHAPE_RETRY}:{job_id}: "
+        with self._conn() as c:
+            c.execute("UPDATE events SET detail = substr(? || detail, 1, 500) WHERE id = ?",
+                      (prefix, event_id))
+
     def events(self, source_id: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as c:
             rows = c.execute(
@@ -1100,7 +1111,7 @@ class FixedDefectOutcome:
     """A terminal extraction failure caused by our own defect that a deployed fix removed.
 
     Records whose newest outbox version was closed ``skipped`` with a matching
-    ``skip_reason`` are eligible for at most one re-attempt, ordered after fresh
+    ``skip_reason`` are eligible for at most one re-attempt per fix code, ordered after fresh
     relevant records and within the 400-call daily cap and the existing
     per-record attempt limits (3 a day, 6 in total).
     """
@@ -1201,12 +1212,7 @@ FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
             "OpenClaw adapter structured validator rejected hypothesis_card_model_schema() "
             "with OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH for unsupported keyword anyOf"
         ),
-        required_substrings=("anyOf",),
-        any_substrings=(
-            "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH",
-            "unsupported schema keyword",
-            "invalid_schema",
-        ),
+        required_substrings=("unsupported schema keyword(s) ['anyOf']",),
     ),
     FixedDefectOutcome(
         code="prompt_unstated_abstention_max_length",
@@ -1282,6 +1288,28 @@ def is_fixed_defect_input_answer(outcome: str | None, detail: str | None) -> boo
     text = str(detail or "").strip()
     skip_reason = f"{prefix}: {text}" if text else prefix
     return fixed_defect_for_skip_reason(skip_reason) is not None
+
+
+# Model-answer variability, deliberately separate from repaired software defects.
+MODEL_ANSWER_SHAPE_RETRY = "model_answer_shape_retry"
+MODEL_ANSWER_SHAPE_ERROR_CODES = frozenset({
+    "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH", "OPENCLAW_TOOL_ARGS_INVALID_JSON",
+})
+
+
+def is_model_answer_shape_failure(reason: str | None) -> bool:
+    prefix = "hypothesis_extraction_failed: invalid_schema: "
+    text = str(reason or "")
+    if not text.startswith(prefix) or fixed_defect_for_skip_reason(text) is not None:
+        return False
+    detail = text[len(prefix):].strip()
+    if detail.startswith("{"):
+        try:
+            return json.loads(detail).get("error_code") in MODEL_ANSWER_SHAPE_ERROR_CODES
+        except (ValueError, AttributeError, TypeError):
+            return False
+    # Direct provider errors carry CODE: message instead of the HTTP JSON body.
+    return detail.split(":", 1)[0] in MODEL_ANSWER_SHAPE_ERROR_CODES
 
 
 def call_usage(result: Any) -> Optional[dict[str, Optional[int]]]:
@@ -1365,7 +1393,7 @@ class HypothesisExtractor:
     def extract(self, source: Any, *, digest: str = "", reuse_answers: bool = True) -> ExtractionOutcome:
         """Extract (or replay the cached card for) one source version.
 
-        ``reuse_answers=False`` (a fixed-defect re-attempt) skips the reuse of an
+        ``reuse_answers=False`` (a fixed-defect or answer-shape retry) skips the reuse of an
         earlier answer for the same extraction input and always makes the call,
         within the per-source attempt limits and the daily cap.
         """
@@ -1557,8 +1585,8 @@ class HypothesisExtractor:
         self, sid: str, status: str, detail: str, extra: Optional[dict[str, Any]] = None,
         *, usage: Optional[Mapping[str, Any]] = None,
     ) -> ExtractionOutcome:
-        self._ledger.record(sid, status, detail, usage=usage)
-        return ExtractionOutcome(status, detail=detail, extra=extra or {})
+        event_id = self._ledger.record(sid, status, detail, usage=usage)
+        return ExtractionOutcome(status, detail=detail, extra={**(extra or {}), "event_id": event_id})
 
 
 def card_to_strategy_seed_metadata(card: Mapping[str, Any]) -> dict[str, Any]:

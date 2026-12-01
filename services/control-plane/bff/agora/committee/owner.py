@@ -97,6 +97,19 @@ def _citations(refs: Any, known: set) -> dict:
             "unresolved_item_ids": [r for r in refs if r not in known]}
 
 
+# Same bound as the cycle proposal's own reason (CycleProposal.reason, max_length=4000).
+_DECISION_REASON_MAX = 4000
+
+
+def _decision_reason(d: Mapping[str, Any]) -> dict:
+    """The meeting_action record's own recorded reason, verbatim; nothing derived or truncated."""
+    if d.get("kind") != "meeting_action":
+        return {}
+    reason = d.get("reason")
+    ok = isinstance(reason, str) and reason.strip() and len(reason) <= _DECISION_REASON_MAX
+    return {"reason": reason if ok else None}
+
+
 def project_packet(packet: Mapping[str, Any]) -> dict:
     """Case file(s) of an OODA packet plus the decisions that cite them."""
     cycle = packet.get("persona_cycle")
@@ -116,7 +129,7 @@ def project_packet(packet: Mapping[str, Any]) -> dict:
     known = {i["item_id"] for c in out for g in c["groups"].values() for i in g["items"]}
     decisions = [{"kind": d.get("kind"), "status": d.get("status"), "case_file_id": d.get("case_file_id"),
                   "case_file_scope": d.get("case_file_scope"),
-                  "none_applicable_reason": d.get("none_applicable_reason"),
+                  "none_applicable_reason": d.get("none_applicable_reason"), **_decision_reason(d),
                   **_citations(d.get("cited_case_file_item_ids"), known)}
                  for d in cycle.get("decisions") or [] if isinstance(d, Mapping)]
     return {"status": "ok", "reason": None, "case_files": out, "decisions": decisions}

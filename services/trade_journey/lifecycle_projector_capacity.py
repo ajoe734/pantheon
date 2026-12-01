@@ -1979,8 +1979,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(f"capacity schema already exists and is not fresh: {schema}")
 
     teardown = False
+    store = None
     try:
-        store = ProjectionStore(args.projection_dsn, schema=schema, bootstrap=True)
+        store = ProjectionStore(
+            args.projection_dsn, schema=schema, bootstrap=True, reuse_connections=True
+        )
         projector = RelationalLifecycleProjector(store, deployment_sha=identity["commit"])
         report = run_capacity_benchmark(
             projector,
@@ -2008,6 +2011,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         explain_plans = explain_bff_read_paths(args.projection_dsn, schema)
     finally:
+        if store is not None:
+            store.close()
         teardown = _teardown_capacity_schema(args.projection_dsn, schema)
 
     corpus_config = {

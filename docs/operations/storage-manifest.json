@@ -6236,6 +6236,28 @@
  ],
  "runtime_budgets": [
   {
+   "name": "/tmp/lifecycle-projector.health",
+   "kind": "ephemeral_health_file",
+   "owner": "trade_journey / RC3 WP3.4",
+   "task": "TRADE-JOURNEY-PROJECTOR-HEALTHCHECK-NO-PROCESS-20261130",
+   "register_class": "RC3",
+   "writer": "services/trade_journey/lifecycle_projector.py ContainerHealthFile.maybe_write, called by run_worker after polling",
+   "bound_status": "bounded",
+   "cadence": "At most once per 5 seconds (17280 rewrites/day); every 5 to 30 seconds as completed poll ticks permit, with idle wait capped at 30 seconds; blocked polling stops refresh and expires readiness",
+   "count_at_hosted_scale": "One steady file on the single projector container filesystem, plus one transient same-directory .tmp sibling during atomic replace; outside all volumes",
+   "size": "Epoch seconds plus a 0/1 readiness bit and newline, normally 13 bytes and always under 2 KB; transient replacement has the same bound",
+   "growth_per_day": "0 net bytes and 0 net files; overwrite only, no history",
+   "cap": "One health file under 2 KB, plus at most one transient .tmp replacement; no append or unbounded names",
+   "cleanup": "Atomic rename consumes .tmp; finally removes a failed temporary write; startup removes any old health and .tmp files; container recreation on every deploy discards both",
+   "readers": [
+    "docker-compose.yml loop-run-projector-scheduler CMD-SHELL healthcheck"
+   ],
+   "bound_proof": {
+    "file": "services/trade_journey/lifecycle_projector.py",
+    "contains": "CONTAINER_HEALTH_WRITE_SECONDS = 5.0"
+   }
+  },
+  {
    "bound_proof": {
     "contains": "MAX_PARTITIONS",
     "file": "services/source_ingestion/daily_bars_completion.py"
@@ -6755,6 +6777,72 @@
     "file": "deploy/collector/collector_stack/state.py",
     "contains": "RATE_LIMIT_BACKOFF_SECONDS = 86400"
    }
+  },
+  {
+   "name": "source-ingest instrument authority summary (instrument_authority_summary.json)",
+   "owner": "source_ingestion",
+   "writer": "services/source_ingestion/runtime.py _InstrumentAuthoritySummary.save_if_dirty (path SOURCE_INGEST_INSTRUMENT_AUTHORITY_SUMMARY_PATH, default <SOURCE_INGEST_DATA_DIR>/instrument_authority_summary.json; off|0|false|no disables it)",
+   "readers": [
+    "services/source_ingestion/runtime.py _InstrumentAuthoritySummary.load (the pre-/readyz instrument authority warm-up and every later run-file authority computation)"
+   ],
+   "register_class": "RC2",
+   "task": "SOURCE-INGEST-COLD-START-BOUNDED-20261130",
+   "cadence": "rewritten atomically (temp file in the same directory + os.replace) at the end of a run-file authority computation that read at least one date directory or saw one disappear: the cold-start warm-up and social pulls that need authority; an unchanged store writes nothing",
+   "cap": "one entry per normalized/tw_price_daily/date=* directory the scan reads (directories covered by daily_bars manifests are not kept): its run-file signatures (name, inode, mtime_ns, size; about 60 B per file) and its canonical symbols as indices into one shared symbol table (about 5 B per symbol and date); measured 1,177,563 B for 100 dates x 9 run files x 2,400 symbols and 2,325,168 B for 200 dates; at the hosted 8,881 run files this is about 0.5 MB of signatures plus about 12 KB per stored date",
+   "size_per_day": "about 12 KB per new trading date (2,400 symbols) plus about 60 B per new run file",
+   "growth": "with the stored run-file dates, never with the number of restarts",
+   "cleanup": "date directories no longer present are dropped on the next write (retain); a temp file is removed when its write fails; deleting the file is safe (the next start does one full read and rewrites it)",
+   "validity": "reused for a date directory only when its run files are exactly the recorded signatures; a missing, unreadable, corrupt (schema, root, index) or foreign summary falls back to the full read and logs source_ingest_summary_fallback with the reason",
+   "bound_proof": {
+    "file": "services/source_ingestion/runtime.py",
+    "contains": "summary.retain({name for name, _ in scan_dirs})"
+   }
+  },
+  {
+   "task": "PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130",
+   "register_class": "RC2",
+   "owner": "paper execution / persona-loop",
+   "writers": [
+    "existing binding-scoped #intraday-settlement and #intraday-enqueued records",
+    "existing replacement signal queue and normal lifecycle emitter",
+    "existing persona-scoped MemberVirtualBooks JSON atomic replacement"
+   ],
+   "cadence": "Existing PAPER_PRODUCER_INTERVAL_SECONDS=60 tick. No new job, emitter, queue or key family. Retired discovery is limited to PENDING_DISCOVERY_DAYS=45; decision records retain the existing 30-day TTL.",
+   "count_at_hosted_scale": "Three paper personas, one member/symbol and one daily decision each: at most three newly released retired-binding decisions per trading day. Release is once per parked decision; existing signal-id fences cover transport replay.",
+   "size": "Recorded hosted-shape synthetic-retimed fixture: settlement 18263 B including 687 B retirement context, pending 17378 B unchanged, release marker 90 B, queued signal 21436 B including the existing imported park payload. Variable payload size follows the existing decision/artifact shape; these are measurements, not enforced byte caps.",
+   "growth_per_day": "At the current three-decision daily scale: about 2.07 KB/day added settlement context, <=270 B/day release markers and <=64.4 KB/day transient queued signals. Existing normal order lifecycle event families are reused, at most one execution chain per decision; no new emitter. Member observations remain one mark/member/symbol/session; key migration removes superseded envelope copies.",
+   "cap": "One settlement and enqueue marker per original decision via SET NX; approximately 90 retained decisions / 30 days at current scale (context about 61.9 KB, markers <=8.1 KB). No new aggregate Redis/queue byte cap. One current book key per observed member/symbol; existing per-book observations have no retention/count cap (RC3 residual, not introduced by R2).",
+   "cleanup": "Redis SET NX uses the existing 30-day TTL without refresh on reads; queues drain through existing ack/fences. Member JSON replaces atomically and removes obsolete observed-member scope keys after successful validation. Existing atomic temp cleanup and lifecycle/telemetry retention are unchanged.",
+   "readers": [
+    "services/execution/lean_runtime/paper_signal_producer.py",
+    "services/execution/lean_runtime/member_virtual_book.py",
+    "services/execution/lean_runtime/paper_runtime.py"
+   ],
+   "bound_proof": {
+    "file": "services/execution/lean_runtime/intraday_settlement.py",
+    "contains": "PENDING_DISCOVERY_DAYS = 45"
+   }
+  },
+ {
+  "task": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
+  "register_class": "RC1 / WP1.3",
+  "owner": "paper execution / persona-loop",
+  "writer": "Existing services.worker_health.write_health atomic replacement of PAPER_PRODUCER_HEALTH_FILE; existing producer operational logger",
+  "cadence": "Unchanged 60 s sleep after each completed iteration; whole tick budget 60 s at hosted interval, <=120 s between health writes plus local write/scheduling overhead; existing health TTL 180 s. No new recurring job, emitter, queue, cache or file family.",
+  "count_at_hosted_scale": "One health file, atomically replaced; at most one functional reason per active binding plus one tick/startup reason (4 + 1 at observed hosted scale). Existing retired_binding_issues/settlement_waits retained. One transient atomic-write temp file, removed in finally.",
+  "size": "New functional fields about 0.5-1 KiB for four typical binding reasons; reason strings have no hard byte limit. Count bound, not a hard byte cap. Existing diagnostics are unchanged in cardinality.",
+  "growth_per_day": "0 retained health-history bytes/day: replacement, not append, <=1440 writes/day at 60 s sleep. No log on unchanged reason; one warning per newly observed binding/reason, one info per recovered binding, tick warning/info only on change. At 114 discovered bindings a typical outage onset/recovery adds <=228 lines; distinct reasons and flapping add transitions.",
+  "cap": "One current health JSON and at most one temp file; functional_reasons <= discovered non-retired bindings + 1 (timeout records unfinished active bindings). Existing operational log retention/byte cap is not changed or newly imposed; lack of a repository-declared producer log cap is an RC3 residual for the coordinator.",
+  "cleanup": "Atomic replace drops prior snapshot; write_health finally removes temp files. Successful functional recovery clears functional_degraded_since/reasons; binding logging state is replaced on completed ticks, with no durable history.",
+  "readers": [
+   "services/execution/lean_runtime/paper_signal_producer.py:healthcheck",
+   "services/control-plane/bff/downstream_health_monitor.py:_probe_file_health",
+   "acceptance/probes/paper-producer-functional"
+  ],
+  "bound_proof": {
+   "file": "services/execution/lean_runtime/paper_signal_producer.py",
+   "contains": "def _tick_budget(interval: float) -> float:"
   }
+ }
  ]
 }

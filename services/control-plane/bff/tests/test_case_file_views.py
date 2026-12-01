@@ -766,3 +766,75 @@ def test_deliberative_meeting_case_file_privacy_audience_and_missing_case_file_b
             assert "case_file" not in resp.text
             assert f"Summary memo for {forbidden_id}" not in resp.text
         assert not any(path.startswith("/api/consult/memos") for _, _, path, *_ in calls)
+
+
+# Original W48 tickets whose declined meeting_action reasons were missing from the
+# tenant-dev case_file_view (BFF-MEETING-ACTION-DECISION-REASON-20261130).
+W48_DECLINED = ("rt-action-2062525f1f69efb40a3dee02571203bc", "rt-action-ac71eba28b4007b1941a4c4adceab910")
+
+
+def test_declined_meeting_action_decisions_publish_their_own_recorded_reason(seeded, tmp_path, monkeypatch):
+    case = compose("persona-a")
+    shared = [i for i in items(case) if i.get("relevance_scope") != "persona_private"]
+    private = [i for i in items(case) if i.get("relevance_scope") == "persona_private"]
+    assert len(shared) >= 2 and private
+    first, second = shared[0]["item_id"], shared[1]["item_id"]
+    reason_a = ("Declining: the ticket asks for a momentum re-baseline but the cited inputs only cover "
+                "the 2026-W47 window; " + "inputs incomplete. " * 40).strip()
+    reason_b = "Declining: baseline already reviewed in the prior cycle; no new evidence changes it."
+    assert len(reason_a) > 500 and reason_a != reason_b
+
+    def declined(tid, cited, reason):
+        return {"kind": "meeting_action", "status": "declined", "reason": reason, "ticket_id": tid,
+                "case_file_id": case["case_file_id"], "cited_case_file_item_ids": [cited],
+                "none_applicable_reason": None}
+
+    legacy = {k: v for k, v in declined("rt-action-legacy", first, "x").items() if k != "reason"}
+    decisions = [
+        declined(W48_DECLINED[0], first, reason_a),
+        declined(W48_DECLINED[1], second, reason_b),
+        # Non-meeting decision: its own reason/none_applicable_reason semantics are untouched.
+        {"kind": "no_action", "status": "no_action", "reason": "NO_ACTION_PRIVATE_NOTE",
+         "case_file_id": case["case_file_id"], "cited_case_file_item_ids": [],
+         "none_applicable_reason": "no case-file item applies to a quiet day"},
+        legacy,
+        declined("rt-action-nontext", first, {"text": "not a string"}),
+        declined("rt-action-blank", first, "   "),
+        declined("rt-action-oversize", first, "y" * 4001),
+        # Same status and same citation as the first decline: binding stays per-record.
+        declined("rt-action-same-cite", first, "Separate record, separate reason."),
+    ]
+    packet = packet_with(case, decisions=decisions)
+    h = headers()
+    r = packet_client(packet, tmp_path, monkeypatch).get("/bff/ooda/packets/cycle-1", headers=h)
+    assert r.status_code == 200, r.text
+    got = r.json()["data"]["case_file_view"]["decisions"]
+    assert [d["status"] for d in got] == [d["status"] for d in decisions]  # order preserved
+    assert got[0]["reason"] == reason_a  # verbatim, not truncated
+    assert got[0]["cited_item_ids"] == [first] and got[0]["unresolved_item_ids"] == []
+    assert got[1]["reason"] == reason_b and got[1]["cited_item_ids"] == [second]
+    assert "reason" not in got[2]
+    assert got[2]["none_applicable_reason"] == "no case-file item applies to a quiet day"
+    assert got[0]["none_applicable_reason"] is None and got[1]["none_applicable_reason"] is None
+    assert [g["reason"] for g in got[3:7]] == [None, None, None, None]
+    assert got[7]["reason"] == "Separate record, separate reason." and got[7]["cited_item_ids"] == [first]
+
+    # Another persona's view: private memory still withheld, the authorized decision reasons still projected.
+    other = packet_client(packet_with(case, persona_ids=("persona-b",), decisions=decisions), tmp_path, monkeypatch,
+                          store_name=f"other-{uuid4()}.json")
+    view = other.get("/bff/ooda/packets/cycle-1", headers=h).json()["data"]["case_file_view"]
+    other_ids = {i["item_id"] for g in view["case_files"][0]["groups"].values() for i in g["items"]}
+    assert not ({p["item_id"] for p in private} & other_ids)
+    assert view["case_files"][0]["private_items_withheld"] == len(private)
+    assert [d.get("reason") for d in view["decisions"][:2]] == [reason_a, reason_b]
+
+    # Tenant boundary: a tenant-a caller cannot read a tenant-b packet at all, and the tenant-b
+    # caller gets the existing fail-closed view for a case file composed under tenant-a.
+    foreign = packet_client(packet_with(case, tenant_id="tenant-b", decisions=decisions), tmp_path, monkeypatch,
+                            store_name=f"foreign-{uuid4()}.json")
+    denied = foreign.get("/bff/ooda/packets/cycle-1", headers=h)
+    assert denied.status_code == 404 and reason_b not in denied.text
+    mismatched = foreign.get("/bff/ooda/packets/cycle-1", headers=headers("tenant-b"))
+    assert mismatched.status_code == 200
+    assert mismatched.json()["data"]["case_file_view"] == {
+        "status": "unavailable", "reason": "case_file_invalid", "case_file": None}

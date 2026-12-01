@@ -127,19 +127,33 @@ class GuardedDocker(a.Docker):
         self.barrier = barrier
         self.executable = executable
 
-    def call(self, *args):
+    def call(self, *args, timeout_seconds=300):
         self.barrier.check()
+        timeout_seconds = a.docker_deadline(args, timeout_seconds)
+        operation, services = a.docker_call_identity(args)
+        if operation == "compose up":
+            # Keep stdout a single readback document. No rendered config/argv.
+            print(json.dumps({"operation": "restore-compose-up", "services": services,
+                              "deadline_seconds": timeout_seconds}, sort_keys=True),
+                  file=__import__("sys").stderr, flush=True)
         environment = {k: v for k, v in os.environ.items() if k not in
                        {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"}}
         command = [self.executable, "--host", "unix:///var/run/docker.sock", *args]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, env=environment) as process:
-            deadline = time.monotonic() + 300
+        started = time.monotonic()
+        try:
+            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True, env=environment)
+        except OSError as error:
+            raise a.DockerOperationError("Docker artifact operation failed", args,
+                                         time.monotonic() - started, timeout_seconds) from error
+        with child as process:
+            deadline = started + timeout_seconds
             try:
                 while True:
                     self.barrier.check()
                     if time.monotonic() > deadline:
-                        raise a.ArtifactError("Docker artifact operation timed out")
+                        raise a.DockerOperationError("Docker artifact operation timed out", args,
+                                                     time.monotonic() - started, timeout_seconds)
                     try:
                         output, stderr = process.communicate(timeout=.1)
                         break
@@ -147,9 +161,10 @@ class GuardedDocker(a.Docker):
                         continue
                 self.barrier.check()
                 if process.returncode:
-                    raise a.ArtifactError("Docker artifact operation failed") from subprocess.CalledProcessError(process.returncode, command, output=None, stderr=a.redact_docker_stderr(stderr))
+                    raise a.DockerOperationError("Docker artifact operation failed", args,
+                                                 time.monotonic() - started, timeout_seconds) from subprocess.CalledProcessError(process.returncode, command, output=None, stderr=a.redact_docker_stderr(stderr))
                 return output
-            except BaseException:
+            except BaseException as error:
                 # Stay in the remote watchdog's PGID so its STOP/TERM contains
                 # the Docker CLI too. Locally terminate only our exact child;
                 # the outer watchdog owns cleanup of remaining descendants.
@@ -160,6 +175,9 @@ class GuardedDocker(a.Docker):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.communicate()
+                if isinstance(error, OSError):
+                    raise a.DockerOperationError("Docker artifact operation failed", args,
+                                                 time.monotonic() - started, timeout_seconds) from error
                 raise
 
 
@@ -679,17 +697,18 @@ class RestoreCAS:
             raise a.ArtifactError("current public BFF source is not bound to its admitted image")
         return "available_matching_source"
 
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         mutating = args[:2] == ("image", "load") or (args[0] == "compose" and "up" in args)
         if mutating: self.check()
-        result = self.docker.call(*args)
         if args[0] == "compose" and "up" in args:
+            # A failed/timed-out CLI can already have replaced containers.
+            # Preserve cancellation checks without reapplying pre-mutation CAS.
             self.replaced = True
             tail_index = args.index("--wait-timeout") + 2 if "--wait-timeout" in args else args.index("--force-recreate") + 1
             self.recreated_services.update(args[tail_index:])
         elif args[:1] == ("start",) and len(args) == 2:
             self.started_containers.add(args[1])
-        return result
+        return self.docker.call(*args, **kwargs)
 
 
 def _seal_candidate(args, identity, lease_id, outer, folder, compose, docker, http, barrier):
