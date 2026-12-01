@@ -41,6 +41,7 @@ from services.control_plane.bff.openclaw_ops_client import OpenClawOpsClient, Op
 
 from contextvars import ContextVar
 
+from .capability_catalog import catalog_meta
 from .service import (
     IntegrationsService,
     REQUEST_DRY_RUN_CONTEXT,
@@ -566,7 +567,7 @@ def create_integrations_router(
         return {
             "data": page_items,
             "page_info": {"next_page_token": next_page_token, "total": total},
-            "meta": _read_meta("tools", "tool_list", snapshot_at=snapshot_at, total=total),
+            "meta": catalog_meta("tools", "tool_list", snapshot_at=snapshot_at, total=total),
         }
 
     @router.post("/bff/tools", status_code=201)
@@ -803,7 +804,7 @@ def create_integrations_router(
         return {
             "data": page_items,
             "page_info": {"next_page_token": next_page_token, "total": total},
-            "meta": _read_meta("skills", "skill_list", snapshot_at=snapshot_at, total=total),
+            "meta": catalog_meta("skills", "skill_list", snapshot_at=snapshot_at, total=total),
         }
 
     @router.post("/bff/skills", status_code=201)
