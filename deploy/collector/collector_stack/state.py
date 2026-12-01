@@ -283,6 +283,21 @@ class CollectorStateStore:
         return state
 
     @_transaction
+    def close_capture_state(self, source_id: str, trade_date: str) -> dict[str, Any]:
+        snapshot = self._load_all().get("close_capture", {}).get(source_id, {})
+        return dict(snapshot) if snapshot.get("trade_date") == trade_date else {}
+
+    @_transaction
+    def record_close_capture(self, source_id: str, snapshot: Mapping[str, Any]) -> None:
+        data = self._load_all()
+        data.setdefault("close_capture", {})[source_id] = dict(snapshot)
+        self._save_all(data)
+
+    @_transaction
+    def close_capture_status(self) -> dict[str, Any]:
+        return dict(self._load_all().get("close_capture", {}))
+
+    @_transaction
     def get_daily_quota_usage(self, quota_key: str, date_str: str) -> int:
         data = self._load_all()
         return int((data.get("quotas", {}).get(quota_key) or {}).get(date_str) or 0)
