@@ -1869,3 +1869,100 @@ def test_observe_gives_the_cycle_at_most_the_last_twenty_pool_observation_rows(s
                                   "gross_limit": 2.0, "drawdown": 0.0, "drawdown_limit": 0.1} for d in days]
     bundle = controller.owners.observe(persona)
     assert [r["date"] for r in bundle["observations"]] == days[-20:]
+
+
+@pytest.mark.parametrize("payload", ["mandate", "case_file"])
+def test_utf8_budget_refuses_the_complete_prompt_before_broker_or_model(system, monkeypatch, payload):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    extra = "界" * 23000
+    if payload == "mandate":
+        persona["mandate"] = extra
+    else:
+        original = controller.owners.case_file
+        def case_file(*args):
+            result = original(*args)
+            result["uncut_case_file"] = extra
+            return result
+        monkeypatch.setattr(controller.owners, "case_file", case_file)
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == "turn_input_budget_exceeded"
+    assert cycle["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert state["turns"] == 0 and state["broker_runs"] == {}
+    if payload == "case_file":
+        assert next(iter(cycle["case_files"].values()))["uncut_case_file"] == extra
+    else:
+        assert persona["mandate"] == extra
+    expected = sorted(({"key": key, "bytes": len(json.dumps(value, ensure_ascii=False).encode())}
+                       for key, value in cycle["observe_bundle"].items()), key=lambda x: (-x["bytes"], x["key"]))[:5]
+    assert cycle["largest_observe_keys"] == expected
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["failure_reason"] == cycle["failure_reason"]
+
+
+@pytest.mark.parametrize("mode", ["client", "gateway", "raised", "other"])
+def test_timeout_packet_keeps_elapsed_and_input_size_and_other_errors_keep_their_reason(system, monkeypatch, mode):
+    from integrations.openclaw.persona_ooda_runtime import run_persona_ooda_turn
+    controller, state, owner, _ = system
+    def runner(pid, prompt, **kwargs):
+        if mode == "raised":
+            raise TimeoutError("private exception detail")
+        def post(*args):
+            if mode == "client":
+                raise TimeoutError("private exception detail")
+            if mode == "other":
+                raise OSError("connection refused")
+            return b'{"status":"failed","error":{"message":"This operation was aborted"}}'
+        return run_persona_ooda_turn(pid, prompt, post=post)
+    controller.turn_runner = runner
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == ("agent_turn_or_schema_unavailable:ValueError" if mode == "other"
+                                       else "agent_turn_timeout")
+    assert cycle["turn_input_bytes"] >= cycle["turn_input_chars"] > 0
+    assert isinstance(cycle["turn_elapsed_ms"], int) and cycle["turn_elapsed_ms"] >= 0
+    if mode != "raised":
+        assert cycle["turn"]["status"] == "error"
+        assert cycle["turn"]["elapsed_ms"] >= 0
+    assert "private exception detail" not in json.dumps(packet)
+    assert not cycle.get("decisions")
+
+
+def test_packet_and_model_use_identical_telemetry_projection(system, monkeypatch):
+    controller, state, owner, _ = system
+    original = controller.owners.observe
+    def observe(*args, **kwargs):
+        bundle = original(*args, **kwargs)
+        bundle["telemetry"][0]["_internal_cache"] = "large internal blob"
+        bundle["telemetry"][0]["positions"] = [{"instrument_id": "2330.TW", "quantity": 100,
+            "last_known_mark_lineage": {"blob": "x" * 8578}}]
+        return bundle
+    monkeypatch.setattr(controller.owners, "observe", observe)
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", run(1))
+    prompt = state["prompts"][persona["persona_id"]]
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    cycle = packet["persona_cycle"]
+    assert cycle["observe_bundle"]["telemetry"] == prompt_observe["telemetry"]
+    assert cycle["turn_input_bytes"] == len(prompt.encode())
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["observe_bundle"] == cycle["observe_bundle"]
+
+
+def test_brokered_turn_checks_utf8_bytes_at_the_boundary_before_registration():
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    calls = []
+    controller = object.__new__(PersonaCycleController)
+    controller.tool_broker = SimpleNamespace(register_run=lambda *args: calls.append(args) or {"run_ref": "r"})
+    def runner(*args, **kwargs):
+        calls.append("model")
+        raise RuntimeError("boundary reached model")
+    controller.turn_runner = runner
+    persona = {"persona_id": "p"}
+    exact = "界" * (TURN_INPUT_BYTES_BUDGET // 3) + "x" * (TURN_INPUT_BYTES_BUDGET % 3)
+    with pytest.raises(regime_consumer.ToolRecordError, match="^turn_input_budget_exceeded$"):
+        controller._brokered_turn(persona, exact + "x")
+    assert calls == []
+    with pytest.raises(RuntimeError, match="boundary reached model"):
+        controller._brokered_turn(persona, exact)
+    assert len(calls) == 2 and calls[-1] == "model"

@@ -717,6 +717,8 @@ class PersonaCycleController:
                     observe["pending_lesson_candidates"] = pending_lesson_count(cycle.get("lesson_governance"))
                 cycle["meetings"] = self._meeting_step(persona, observe, packet, snapshots)
             cycle["harness_loop"] = self._harness_loop().run(persona, packet)
+            # Internal policy consumes the owner data above; packet and model share one projection.
+            cycle["observe_bundle"] = bound_observe(observe)
             cycle.update(phase="terminal", failure_reason=failure)
             if failure:
                 packet["status"] = "observing"
@@ -764,7 +766,11 @@ class PersonaCycleController:
                 cycle["revision_turn_elapsed_ms" if revision else "turn_elapsed_ms"] = int(
                     (time.monotonic() - started) * 1000)
         if cycle is not None and hasattr(turn, "to_dict"):
-            cycle["revision_turn" if revision else "turn"] = turn.to_dict()
+            recorded = turn.to_dict()
+            if turn.status != "completed" and recorded.get("error") not in {
+                    AGENT_TURN_TIMEOUT, TURN_CONTEXT_OVERFLOW, "model_auth_failed"}:
+                recorded["error"] = "agent_turn_unavailable"
+            cycle["revision_turn" if revision else "turn"] = recorded
         if turn.status != "completed" or turn.persona_id != persona_id:
             if getattr(turn, "error", None) == TURN_CONTEXT_OVERFLOW:
                 raise ToolRecordError(TURN_CONTEXT_OVERFLOW)

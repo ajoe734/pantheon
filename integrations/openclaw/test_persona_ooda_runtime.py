@@ -185,3 +185,125 @@ def test_context_overflow_is_a_named_turn_error():
 
     turn = rt.run_persona_ooda_turn("p", "x", token="t", post=refused)
     assert turn.status == "error" and turn.error == rt.TURN_CONTEXT_OVERFLOW
+
+
+# --- PERSONA-CYCLE-TURN-INPUT-BYTE-BUDGET-20261201 --------------------------
+def _daily_runtime(days):
+    from datetime import date, timedelta
+    rows = []
+    for i in range(days):
+        stamp = (date(2026, 1, 1) + timedelta(days=i)).isoformat() + "T10:00:00Z"
+        rows.append({"as_of": stamp, "equity": 1_000_000, "drawdown": -0.01,
+                     "limits": {"gross": 2, "net": 1}, "breaches": [],
+                     "evidence": "r" * 1710})
+    assert 1800 < len(json.dumps(rows[0])) < 2000
+    return {"runtime_id": "runtime-hosted-shape", "_marks_by_symbol": {"2330": "i" * 10212},
+            "positions": [{"instrument_id": "2330.TW", "quantity": 100, "average_price": 900,
+                           "last_known_mark_price": 920, "last_known_mark_as_of": "2026-12-01T07:00:00Z",
+                           "realized_pnl": 100, "unrealized_pnl": 2000,
+                           "last_known_mark_lineage": {"source_ref": "marks://2330/2026-12-01", "data": "m" * 8578}}],
+            "last_lifecycle_identity": {"event_id": "e", "metadata": {"data": "x" * 8428}},
+            "pool_risk_snapshots": rows,
+            "pool_observations": [{"as_of": r["as_of"], "equity": r["equity"]} for r in rows],
+            "instrument_counterfactuals": [{"as_of": r["as_of"], "pnl": 2, "data": "c" * 350} for r in rows],
+            "future_daily_series": [{"as_of": r["as_of"], "value": 5} for r in rows]}
+
+
+def test_ninety_day_prompt_plateaus_and_retains_decision_values():
+    from services.persona.persona_cycle_controller import build_case_file_prompt
+    runtime = _daily_runtime(90)
+    original = json.dumps(runtime, ensure_ascii=False)
+    projected = rt.bound_observe({"telemetry": [runtime]})
+    summary = projected["telemetry"][0]
+    assert not any(k.startswith("_") for k in summary)
+    position = summary["positions"][0]
+    assert {k: v for k, v in position.items() if k != "last_known_mark_lineage"} == {
+        k: v for k, v in runtime["positions"][0].items() if k != "last_known_mark_lineage"}
+    assert position["last_known_mark_lineage"] == {
+        "source_ref": "marks://2330/2026-12-01", "sha256": rt._digest(runtime["positions"][0]["last_known_mark_lineage"])}
+    assert summary["pool_risk_snapshots"][-1] == runtime["pool_risk_snapshots"][-1]
+    for key in ("pool_risk_snapshots", "pool_observations", "instrument_counterfactuals", "future_daily_series"):
+        assert len(summary[key]) == rt.DAILY_SERIES_KEPT <= 5
+        elided = summary[key + "_elided"]
+        assert elided["length"] == 90
+        assert elided["first_as_of"] == runtime[key][0]["as_of"]
+        assert elided["last_as_of"] == runtime[key][-1]["as_of"]
+        assert elided["source_ref"] == "telemetry://runtime-summaries/runtime-hosted-shape"
+    assert json.dumps(runtime, ensure_ascii=False) == original
+    assert rt.bound_observe(projected) == projected
+    sizes = [len(build_case_file_prompt({"persona_id": "p", "mandate": "完整 mandate"},
+                                       {"telemetry": [_daily_runtime(n)]}, {"groups": {}}).encode("utf-8"))
+             for n in (rt.DAILY_SERIES_KEPT + 1, 10, 90)]
+    assert max(sizes) < rt.TURN_INPUT_BYTES_BUDGET == 65536
+    # Counts gain at most one digit; no daily payload accumulates after the kept window.
+    assert max(sizes) - min(sizes) <= 4
+
+
+def test_december_first_hosted_shape_projects_below_twenty_thousand_bytes():
+    # Synthetic structural fixture, not a copied hosted packet or hosted acceptance.
+    runtime = _daily_runtime(10)
+    runtime["_fixture_padding"] = ""
+    observe = {"telemetry": [runtime]}
+    runtime["_fixture_padding"] = "p" * (76570 - len(json.dumps(observe["telemetry"]).encode()))
+    assert len(json.dumps(observe["telemetry"]).encode()) == 76570
+    projected = rt.bound_observe(observe)
+    assert len(json.dumps(projected["telemetry"]).encode()) < 20000
+    assert rt.bound_observe(projected) == projected
+
+
+def test_recursive_references_internal_fields_and_original_quarter_rules():
+    observe = _hosted_observe()
+    runtime = observe["telemetry"][0]
+    runtime["nested"] = {"_private": "hidden", "lineage": {"a": "blob"},
+                         "mark_refs": ["large-mark"], "custom_lineage": {"b": "blob"}, "scalar": 27}
+    runtime["last_lifecycle_identity"] = {"metadata": {"large": "blob"}, "event_id": "event"}
+    observe["other"] = {"_public_contract": "unchanged", "items": list(range(65))}
+    projected = rt.bound_observe(observe)
+    summary = projected["telemetry"][0]
+    assert "_private" not in summary["nested"]
+    for key in ("lineage", "mark_refs", "custom_lineage"):
+        assert summary["nested"][key] == {"source_ref": "telemetry://runtime-summaries/rt-3b65a843",
+                                           "sha256": rt._digest(runtime["nested"][key])}
+    assert summary["nested"]["scalar"] == 27
+    assert summary["last_lifecycle_identity"]["event_id"] == "event"
+    assert set(summary["last_lifecycle_identity"]["metadata"]) == {"source_ref", "sha256"}
+    assert len(summary["quarter_equity_observations_elided"]["last_valued"]) == rt.VALUED_POINTS_KEPT
+    assert projected["other"]["items_elided"]["length"] == 65
+    assert projected["other"]["_public_contract"] == "unchanged"
+    assert rt.bound_observe(projected) == projected
+
+
+def test_client_deadline_and_gateway_abort_are_named_without_raw_errors(monkeypatch):
+    import io
+    import urllib.error
+    from types import SimpleNamespace
+    failures = [TimeoutError("secret timeout detail"), urllib.error.URLError(TimeoutError()),
+                urllib.error.HTTPError("http://gateway", 500, "failed", {}, io.BytesIO(
+                    b'{"error":{"message":"This operation was aborted"}}')),
+                {"status": "failed", "error": {"message": "This operation was aborted"}},
+                {"result": {"meta": {"rawError": "This operation was aborted"}}},
+                {"status": "aborted", "output": [{"content": [{"type": "output_text", "text": "partial"}]}]}]
+    for failure in failures:
+        ticks = iter([1.0, 1.125])
+        monkeypatch.setattr(rt, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+        def post(*args):
+            if isinstance(failure, Exception):
+                raise failure
+            return json.dumps(failure).encode()
+        turn = rt.run_persona_ooda_turn("p", "prompt", post=post)
+        assert turn.status == "error" and turn.error == "agent_turn_timeout"
+        assert turn.elapsed_ms == 125
+        assert "secret" not in json.dumps(turn.to_dict())
+    assert not rt.is_turn_timeout({"output": [{"text": "An earlier trade was aborted"}]})
+
+
+def test_gateway_timeout_status_and_plain_abort_reply_are_named():
+    import urllib.error
+    for failure in (urllib.error.HTTPError("http://gateway", 504, "timeout", {}, None),
+                    {"output": [{"content": [{"type": "output_text", "text": "This operation was aborted"}]}]}):
+        def post(*args):
+            if isinstance(failure, Exception):
+                raise failure
+            return json.dumps(failure).encode()
+        turn = rt.run_persona_ooda_turn("p", "prompt", post=post)
+        assert turn.status == "error" and turn.error == "agent_turn_timeout"

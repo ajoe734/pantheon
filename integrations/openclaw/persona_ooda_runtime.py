@@ -207,7 +207,7 @@ def build_ooda_prompt(persona: Mapping[str, Any], context_bundle: Mapping[str, A
 # the latest valued point and the last VALUED_POINTS_KEPT valued points without mark_refs, and a source_ref.
 PACKET_LIST_BOUND = 64
 VALUED_POINTS_KEPT = 5
-DAILY_SERIES_KEPT = 5
+DAILY_SERIES_KEPT = 1
 TURN_INPUT_BYTES_BUDGET = 65536
 TURN_INPUT_BUDGET_EXCEEDED = "turn_input_budget_exceeded"
 AGENT_TURN_TIMEOUT = "agent_turn_timeout"
@@ -246,7 +246,8 @@ def _reference(value: Any, source_ref: Optional[str]) -> Dict[str, Any]:
     # Projection is idempotent: packet compaction and prompt building may both run it.
     if isinstance(value, dict) and set(value) == {"source_ref", "sha256"}:
         return dict(value)
-    return {"source_ref": (value.get("source_ref") or source_ref) if isinstance(value, Mapping) else source_ref,
+    own_ref = value.get("source_ref") if isinstance(value, Mapping) else None
+    return {"source_ref": own_ref if isinstance(own_ref, str) and own_ref else source_ref,
             "sha256": _digest(value)}
 
 
@@ -264,8 +265,10 @@ def _bound_value(value: Any, source_ref: Optional[str], *, runtime: bool = False
                 out[key] = _reference(item, ref)
             elif isinstance(item, list) and (key in ALWAYS_ELIDED_KEYS
                                             or (not runtime and len(item) > PACKET_LIST_BOUND)):
-                out[f"{key}_elided"] = _bound_value(_elided(item, ref), ref, runtime=runtime)
-            elif runtime and isinstance(item, list) and len(item) > DAILY_SERIES_KEPT:
+                out[f"{key}_elided"] = _bound_value(_elided(item, ref), ref, runtime=runtime,
+                                                     parent_key=f"{key}_elided")
+            elif (runtime and isinstance(item, list) and len(item) > DAILY_SERIES_KEPT
+                  and not (parent_key == "quarter_equity_observations_elided" and key == "last_valued")):
                 summary = {"elided": True, "length": len(item), "sha256": _digest(item), "source_ref": ref}
                 stamps = [r["as_of"] for r in item if isinstance(r, Mapping) and r.get("as_of") is not None]
                 if stamps:
@@ -394,7 +397,7 @@ def run_persona_ooda_turn(
         except Exception:  # noqa: BLE001
             err_body = ""
         err = ("model_auth_failed" if exc.code in (401, 403)
-               else AGENT_TURN_TIMEOUT if is_turn_timeout(err_body)
+               else AGENT_TURN_TIMEOUT if exc.code in (408, 504) or is_turn_timeout(err_body)
                else TURN_CONTEXT_OVERFLOW if detect_context_overflow(err_body)
                else f"/v1/responses HTTP {exc.code}")
         try:
@@ -417,6 +420,8 @@ def run_persona_ooda_turn(
     if is_turn_timeout(data):
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=AGENT_TURN_TIMEOUT)
     text = _extract_text(data)
+    if is_turn_timeout(text):
+        return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=AGENT_TURN_TIMEOUT)
     if not text:
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error="empty decision text")
     used = data.get("model") if isinstance(data, dict) else None
