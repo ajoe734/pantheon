@@ -642,6 +642,94 @@ def _wait_builtin(service, statuses=("ok", "failed"), timeout=30.0):
     raise AssertionError(f"builtin ensure did not settle: {builtin_alpha_template_status(service)}")
 
 
+@pytest.mark.parametrize("prefix", ["/api/research", "/api/research-orchestrator"])
+def test_list_is_summary_detail_is_full_and_symbol_growth_is_bounded(monkeypatch, prefix):
+    from types import SimpleNamespace
+    from urllib.parse import quote
+
+    from acceptance.test_discovery_pipeline_day import hosted_shape_template_rows
+    from services.research import main
+
+    def run_shape(symbol_count):
+        rows = hosted_shape_template_rows(symbol_count)
+        # A future symbol-sized field at any structured boundary stays detail-only.
+        for row in rows:
+            ev = row["evaluation"]
+            if ev:
+                symbols = list(ev["per_symbol"])
+                ev["symbols"] = symbols
+                ev["future_symbol_statistics"] = dict.fromkeys(symbols, 0.5)
+                ev["future_scalar_metric"] = 0.789
+                ev["evaluation_context"]["symbols"] = symbols
+                ev["evaluation_context"]["symbol_selection"]["symbols"] = symbols
+                ev["pooled_ic"] = {**ev["pooled_ic"], "future_symbol_statistics": dict.fromkeys(symbols, 0.5)}
+                ev["intraday"] = {"horizons": [1, 5, 15, 30], "horizon_unit": "bars",
+                                   "pooled_ic": {"1b": 0.2}, "per_symbol_ic": ev["per_symbol_ic"],
+                                   "source_snapshot": {"snapshot_id": "minute-snap", "symbols": symbols}}
+        entries = {r["registry_id"]: SimpleNamespace(registry_id=r["registry_id"], metadata={
+            ALPHA_TEMPLATE_METADATA_KEY: {k: r[k] for k in (
+                "template_id", "name", "family", "scope", "status", "evaluation_ref", "duplicate_of")},
+            "alpha_template_evaluation": r["evaluation"],
+        }) for r in rows}
+        store = SimpleNamespace(get=entries.get, list_by_artifact_type=lambda _: list(entries.values()))
+        service = SimpleNamespace(store=store, _to_view=lambda e: SimpleNamespace(entry=e))
+        monkeypatch.setattr(main, "RegistryService", lambda _: service)
+        monkeypatch.setattr(main, "get_registry_store", lambda: store)
+        monkeypatch.setattr(main, "schedule_builtin_alpha_templates_ensure", lambda _: {"status": "ok"})
+        client = TestClient(main.app)
+        response = client.get(prefix + "/alpha-templates/evaluations")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["count"] == 182
+        evaluated = [r for r in body["items"] if r["evaluation"]]
+        assert len(evaluated) == 171
+        first = evaluated[0]
+        assert first["evaluation_detail"] == "summary"
+        assert first["evaluation_detail_path"].endswith(quote(first["template_id"], safe=""))
+        detail = client.get(prefix + "/alpha-templates/evaluations/" + quote(first["template_id"], safe=""))
+        assert detail.status_code == 200
+        full = next(r["evaluation"] for r in rows if r["template_id"] == first["template_id"])
+        assert detail.json()["evaluation"] == full
+        assert len(full["per_symbol"]) == symbol_count
+        for key, value in full.items():
+            if value is None or isinstance(value, (str, int, float, bool)):
+                assert first["evaluation"][key] == value
+        for key in ("decay", "ic_decay", "hit_rate_by_horizon", "observations_by_horizon"):
+            assert first["evaluation"][key] == full[key]
+        for row in evaluated:
+            ev = row["evaluation"]
+            assert not {"per_symbol", "per_symbol_ic", "symbols", "future_symbol_statistics"} & ev.keys()
+            assert set(ev["pooled_ic"]) == set(HORIZON_KEYS)
+            assert "symbols" not in ev["evaluation_context"]
+            assert "symbols" not in ev["evaluation_context"]["symbol_selection"]
+            assert "per_symbol_ic" not in ev["intraday"]
+            assert ev["intraday"]["source_snapshot"] == {"snapshot_id": "minute-snap"}
+            assert ev["evaluation_context"]["governed_snapshot_id"] == "gmd-hosted-shape"
+            assert ev["horizons"] == [1, 5, 20]
+        # Also preserve list filters and null evaluations for draft templates.
+        assert client.get(prefix + "/alpha-templates/evaluations?status=draft").json()["count"] == 11
+        return len(response.content)
+
+    small, large = run_shape(5), run_shape(120)
+    # Counts change a few scalar digits; symbol maps/lists would add megabytes.
+    assert large < small + 4096
+
+
+def test_list_read_import_does_not_load_numerical_runtime():
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, "-c", """
+import sys
+from services.research.alpha_templates import list_alpha_template_views, summarize_alpha_template_evaluation
+assert callable(list_alpha_template_views)
+assert summarize_alpha_template_evaluation(None) is None
+assert 'services.research.alpha_templates.evaluator' not in sys.modules
+assert 'numpy' not in sys.modules and 'pandas' not in sys.modules
+"""], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_read_routes_never_reregister_builtin_library_per_request(monkeypatch):
     import services.registry.alpha_template as at
     from services.research.main import app
