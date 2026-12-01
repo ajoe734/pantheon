@@ -63,7 +63,7 @@ class Docker(FakeDocker):
         self.http = None
         self.build_contract_drift = None
 
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         source = getattr(self, "source_row", None)
         if source and args[0] == "run":
             self.calls.append(args)
@@ -167,7 +167,7 @@ class Docker(FakeDocker):
             elif self.build_contract_drift == "context": row["build"]["context"] = "/unrelated/source"
             return json.dumps(model)
         try:
-            result = super().call(*args)
+            result = super().call(*args, **kwargs)
         except primitive.ArtifactError as error:
             raise d.a.ArtifactError(str(error)) from None
         if args[0] == "compose":
@@ -510,8 +510,8 @@ def test_cas_rechecks_live_images_after_archive_load_before_container_replacemen
     seal(case)
     case.docker.images.clear()
     original = case.docker.call
-    def drift(*args):
-        result = original(*args)
+    def drift(*args, **kwargs):
+        result = original(*args, **kwargs)
         if args[:2] == ("image", "load"):
             case.docker.containers[d.a.SERVICES[0]]["image_id"] = "sha256:" + "9" * 64
         return result
@@ -710,7 +710,7 @@ def test_real_compose_auth_defaults_require_representable_baseline(case, monkeyp
     if not legacy_fields:
         expected.update(dict.fromkeys(d.a.BASELINE_AUTH_FLAGS[1:], None))
     class RenderOnly:
-        def call(self, *args):
+        def call(self, *args, **kwargs):
             assert args[0] == "compose" and "config" in args
             environment = {"PATH": os.environ["PATH"], **{key: os.environ[key] for key in d.BASELINE_CONFIG if key in os.environ}}
             result = subprocess.run(["docker", *args], env=environment, capture_output=True, text=True, timeout=20)
@@ -737,7 +737,7 @@ def test_real_compose_literal_empty_or_omitted_auth_fields_can_be_represented(ca
     compose.write_text(json.dumps({"services": {service: {"image": "fixture-never-run", "environment": block["services"][service]["environment"]}
                                                 for block in [split_services(fields)] for service in d.CONFIG_SERVICES}}))
     class RenderOnly:
-        def call(self, *args):
+        def call(self, *args, **kwargs):
             assert args[0] == "compose" and "config" in args
             result = subprocess.run(["docker", *args], env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=20)
             if result.returncode:
@@ -1774,8 +1774,8 @@ def test_whole_stack_restore_rejects_unintended_or_invalid_owner_transitions(cas
     _drifted_candidate(case, owners=("governance",))
     original_call = case.docker.call
 
-    def faulty_call(*args):
-        res = original_call(*args)
+    def faulty_call(*args, **kwargs):
+        res = original_call(*args, **kwargs)
         if args[0] == "compose" and "up" in args and "governance" in args:
             if fault == "untouched_owner_recreated":
                 case.docker.owners["registry"]["container_id"] = "9" * 64
@@ -1797,7 +1797,7 @@ def test_whole_stack_restore_rejects_unintended_or_invalid_owner_transitions(cas
         # Owner was on candidate image before restore, but compose up did not recreate it;
         # then before _owners(docker) post-check it flips to baseline image out-of-band.
         baseline_gov_img = json.loads(case.args.manifest.read_bytes())["stack_baseline"]["services"]["governance"]["image_id"]
-        def untracked(*args):
+        def untracked(*args, **kwargs):
             if args[0] == "inspect" and args[2] == d.a.STACK_FORMAT and int(args[-1], 16) > len(d.a.SERVICES):
                 service, row = next((s, r) for s, r in case.docker.owners.items() if r and r["container_id"] == args[-1])
                 if service == "governance":
@@ -1808,7 +1808,7 @@ def test_whole_stack_restore_rejects_unintended_or_invalid_owner_transitions(cas
                     "container_id": "8" * 64, "image_id": baseline_gov_img,
                     "started_at": "2026-09-09T00:05:00Z", "restart_count": 0,
                 }
-            return original_call(*args)
+            return original_call(*args, **kwargs)
         case.docker.call = untracked
     else:
         case.docker.call = faulty_call
@@ -2063,3 +2063,118 @@ def test_driver_forwards_distinct_source_probe_reason_without_text(case, monkeyp
     record = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
     assert record["source_compatibility"] == {"reason": reason, "line": None}
     assert primitive.remote_failure_record(json.dumps(record).encode()) == record
+
+
+class DeadlineChild:
+    def __init__(self, *, code=None, stderr=''):
+        self.returncode = code
+        self.stderr = stderr
+        self.terminated = self.killed = False
+
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def poll(self): return self.returncode
+    def terminate(self):
+        self.terminated = True
+        self.returncode = -15
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+    def communicate(self, **kwargs):
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired(['fake-docker'], .1)
+        return '', self.stderr
+
+
+@pytest.mark.parametrize('args,seconds,operation,names', [
+    (('image', 'inspect', IDS[0]), 640, 'image inspect', []),
+    (('image', 'load', '--input', '/private/archive.tar'), 640, 'image load', []),
+    (('compose', '-f', '/private/secret.yml', 'config', '--images', 'source-ingest'),
+     640, 'compose config', ['source-ingest']),
+    (('stop', 'private-container'), 640, 'stop', []),
+    (('start', 'private-container'), 640, 'start', []),
+    (('tag', IDS[0], 'pantheon-operator-bff'), 640, 'tag', []),
+    (('compose', '-p', 'pantheon', '-f', '/private/secret.yml', 'up', '-d', '--pull', 'never',
+      '--wait', '--wait-timeout', '120', *d.a.SERVICES), 640, 'compose up', sorted(d.a.SERVICES)),
+    (('compose', '-f', '/private/secret.yml', 'up', '-d', 'source-ingest', 'registry'),
+     900, 'compose up', ['registry', 'source-ingest']),
+])
+def test_guarded_docker_timeout_names_call_and_keeps_other_deadlines(monkeypatch, capsys, args, seconds, operation, names):
+    child = DeadlineChild()
+    current = [0]
+    monkeypatch.setattr(d.time, 'monotonic', lambda: current[0])
+    def communicate(**kwargs):
+        if child.returncode is not None:
+            return '', ''
+        current[0] += 301 if operation != 'compose up' else seconds + 1
+        raise subprocess.TimeoutExpired(['fake-docker'], .1)
+    monkeypatch.setattr(child, 'communicate', communicate)
+    monkeypatch.setattr(d.subprocess, 'Popen', lambda *args, **kwargs: child)
+    with pytest.raises(d.a.DockerOperationError) as caught:
+        d.GuardedDocker(Barrier()).call(*args, timeout_seconds=seconds)
+    record = d.a.failure_record(caught.value, 'restore')
+    assert record['docker_call'] == {
+        'operation': operation, 'services': names,
+        'elapsed_seconds': 301 if operation != 'compose up' else seconds + 1,
+        'deadline_seconds': 300 if operation != 'compose up' else seconds}
+    assert record['exit_code'] == 75 and child.terminated
+    assert d.a.remote_failure_record(json.dumps(record).encode()) == record
+    assert '/private/' not in json.dumps(record) and 'secret.yml' not in json.dumps(record)
+    output = capsys.readouterr()
+    assert output.out == ''
+    if operation == 'compose up':
+        assert json.loads(output.err) == {'operation': 'restore-compose-up', 'services': names, 'deadline_seconds': seconds}
+    else:
+        assert output.err == ''
+
+
+def test_guarded_docker_exit_diagnostics_preserve_redaction(monkeypatch):
+    child = DeadlineChild(code=1, stderr='PANTHEON_TOKEN=hunter2 Bearer abc.def')
+    monkeypatch.setattr(d.subprocess, 'Popen', lambda *args, **kwargs: child)
+    with pytest.raises(d.a.DockerOperationError) as caught:
+        d.GuardedDocker(Barrier()).call('compose', '-f', '/private/secret.yml', 'up', '-d', 'source-ingest')
+    record = d.a.failure_record(caught.value, 'restore')
+    assert record['exit_code'] == 1
+    assert record['docker_call']['operation'] == 'compose up'
+    assert record['docker_call']['services'] == ['source-ingest']
+    assert record['docker_call']['elapsed_seconds'] >= 0
+    assert not any(v in json.dumps(record) for v in ('hunter2', 'abc.def', '/private/secret.yml'))
+    assert d.a.remote_failure_record(json.dumps(record).encode()) == record
+
+
+def test_restore_cas_tracks_partial_replacement_on_failed_compose(case, monkeypatch):
+    # Fail after the fake engine has recreated the trio. The next lease check
+    # must not reject those expected mutations as pre-replacement drift.
+    sealed = seal(case)
+    baseline = sealed['manifest']
+    candidate = json.loads(case.args.candidate_image_manifest.read_bytes())
+    cas = d.RestoreCAS(case.args, baseline, candidate, case.docker, case.http, case.barrier)
+    original = case.docker.call
+    def fail_after_replacement(*args, **kwargs):
+        if args[0] != 'compose' or 'up' not in args:
+            return original(*args, **kwargs)
+        assert kwargs['timeout_seconds'] == 640
+        case.docker.containers[d.a.SERVICES[0]]['image_id'] = case.docker.built[d.a.SERVICES[0]]['image_id']
+        raise d.a.DockerOperationError('fixture timeout', args, 641, 640)
+    monkeypatch.setattr(case.docker, 'call', fail_after_replacement)
+    with pytest.raises(d.a.DockerOperationError):
+        cas.call('compose', 'up', '-d', '--force-recreate', *d.a.SERVICES, timeout_seconds=640)
+    monkeypatch.setattr(case.docker, 'call', original)
+    cas.check()
+    assert cas.replaced and cas.recreated_services == set(d.a.SERVICES)
+    before = case.barrier.calls
+    case.barrier.fail_at = before + 1
+    with pytest.raises(d.a.ArtifactError, match='cancellation'):
+        cas.check()
+
+
+def test_guarded_docker_spawn_failure_names_call_without_exception_text(monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError('private env secret')
+    monkeypatch.setattr(d.subprocess, 'Popen', missing)
+    with pytest.raises(d.a.DockerOperationError) as caught:
+        d.GuardedDocker(Barrier()).call('image', 'inspect', IDS[0])
+    record = d.a.failure_record(caught.value, 'restore')
+    assert record['failure_kind'] == 'filesystem'
+    assert record['docker_call']['operation'] == 'image inspect'
+    assert 'private env secret' not in json.dumps(record)

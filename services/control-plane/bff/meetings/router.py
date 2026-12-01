@@ -20,6 +20,7 @@ from .client import (
     MeetingsOwnerNotFoundError,
     MeetingsOwnerUnavailableError,
     MeetingsOwnerValidationError,
+    MeetingsOwnerWriteOutcomeUnknownError,
     gate_panel_matches,
     shape_gate_panel_detail,
     shape_gate_panel_item,
@@ -78,6 +79,22 @@ def _default_bff_error(
             },
         },
     )
+
+
+def _owner_write_outcome_error(exc: MeetingsOwnerWriteOutcomeUnknownError) -> HTTPException:
+    # Keep the retry guidance in the deployed Pack D error.message as well as
+    # preserving reason/key for callers consuming the meetings error contract.
+    return HTTPException(status_code=504, detail={
+        **exc.payload,
+        "error": {
+            "code": ErrorCode.UPSTREAM_TIMEOUT.value,
+            "message": exc.payload["message"],
+            "details": {
+                "reason": exc.reason,
+                "idempotency_key": exc.payload["idempotency_key"],
+            },
+        },
+    })
 
 
 def _caller_context(
@@ -448,8 +465,8 @@ def create_meetings_router(
             utc_now=now_fn,
             write=True,
         )
-        clean_idem = str(idempotency_key or "").strip()
-        if not clean_idem:
+        clean_idem = idempotency_key
+        if not str(clean_idem or "").strip():
             raise err_fn(
                 400,
                 ErrorCode.VALIDATION_FAILED,
@@ -485,6 +502,8 @@ def create_meetings_router(
                 evidence_refs=body.evidence_refs,
                 attribution_record_id=body.attribution_record_id,
             )
+        except MeetingsOwnerWriteOutcomeUnknownError as exc:
+            raise _owner_write_outcome_error(exc) from exc
         except MeetingsOwnerValidationError as exc:
             raise err_fn(
                 exc.status_code,
@@ -563,7 +582,7 @@ def create_meetings_router(
                 "Authenticated operator identity is required to review a meeting",
                 "operator_required",
             )
-        clean_idem = str(idempotency_key or "").strip() or None
+        clean_idem = idempotency_key if str(idempotency_key or "").strip() else None
         snap = now_fn()
         try:
             reviewed_raw = make_client(tenant_id, operator_id).review_meeting(
@@ -572,6 +591,8 @@ def create_meetings_router(
                 reviewed_by=operator_id,
                 idempotency_key=clean_idem,
             )
+        except MeetingsOwnerWriteOutcomeUnknownError as exc:
+            raise _owner_write_outcome_error(exc) from exc
         except MeetingsOwnerNotFoundError as exc:
             raise err_fn(
                 404,

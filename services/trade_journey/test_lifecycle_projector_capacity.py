@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from math import ceil
 from argparse import Namespace
 from pathlib import Path
 from uuid import uuid4
@@ -598,11 +599,67 @@ def test_managed_collect_rejects_nonempty_gate_failures(tmp_path, monkeypatch):
         collect_managed_capacity_result(tmp_path)
 
 
-def test_run_capacity_benchmark_projects_full_small_scale_corpus(capacity_dsn):
+def test_run_capacity_benchmark_projects_full_small_scale_corpus(capacity_dsn, monkeypatch):
+    import psycopg
+
+    identity_queries = []
+    connect_calls = []
+    batch_counts = []
+
+    class Cursor:
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def __enter__(self):
+            self.cursor.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.cursor.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.cursor, name)
+
+        def execute(self, sql, params=None, **kwargs):
+            if ".identity_links AS link" in sql and "SELECT" in sql:
+                identity_queries.append(len(params) // 4)
+            return self.cursor.execute(sql, params, **kwargs)
+
+    class Connection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        def cursor(self, *args, **kwargs):
+            return Cursor(self.connection.cursor(*args, **kwargs))
+
+    def connect(*args, **kwargs):
+        connect_calls.append(1)
+        return Connection(psycopg.connect(*args, **kwargs))
+
     schema = _schema()
+    store = None
     try:
-        store = ProjectionStore(capacity_dsn, schema=schema, bootstrap=True)
+        store = ProjectionStore(
+            capacity_dsn, schema=schema, bootstrap=True, reuse_connections=True, connect=connect
+        )
         projector = RelationalLifecycleProjector(store, deployment_sha="capacity-test")
+        project_records = projector.project_records
+
+        def counted_batch(*args, **kwargs):
+            query_start, connect_start = len(identity_queries), len(connect_calls)
+            result = project_records(*args, **kwargs)
+            chunks = identity_queries[query_start:]
+            keys = sum(chunks)
+            assert len(chunks) == ceil(keys / 1000)
+            assert all(0 < chunk <= 1000 for chunk in chunks)
+            assert len(connect_calls) == connect_start
+            batch_counts.append(len(chunks))
+            return result
+
+        monkeypatch.setattr(projector, "project_records", counted_batch)
         report = run_capacity_benchmark(
             projector,
             total_events=2_000,
@@ -617,6 +674,7 @@ def test_run_capacity_benchmark_projects_full_small_scale_corpus(capacity_dsn):
         assert report.batch_latency_p95_seconds >= 0
         assert all(sample.events_applied == 500 for sample in report.samples)
         assert [sample.checkpoint for sample in report.samples] == [500, 1_000, 1_500, 2_000]
+        assert batch_counts == [1, 1, 1, 1]
 
         # Always record the host-dependent measurements (shown with ``-s``).
         print(
@@ -624,7 +682,10 @@ def test_run_capacity_benchmark_projects_full_small_scale_corpus(capacity_dsn):
             f"batch_latency_p95_s={report.batch_latency_p95_seconds:.3f} "
             f"batch_latency_s={[round(s.latency_seconds, 3) for s in report.samples]} "
             f"steady_rss_bytes={report.steady_rss_bytes} "
-            f"peak_rss_bytes={report.peak_rss_bytes}"
+            f"peak_rss_bytes={report.peak_rss_bytes} "
+            f"identity_queries_per_500_event_batch={batch_counts} "
+            f"identity_keys_per_query={identity_queries} "
+            f"connect_calls_including_bootstrap={len(connect_calls)}"
         )
         failures = report.gate_failures()
         # Latency/RSS are judged only on request; everything else (backlog age
@@ -641,6 +702,8 @@ def test_run_capacity_benchmark_projects_full_small_scale_corpus(capacity_dsn):
         assert summary["total_loop_runs"] == 300
         assert len(summary["samples"]) == 4
     finally:
+        if store is not None:
+            store.close()
         assert _teardown_capacity_schema(capacity_dsn, schema)
 
 

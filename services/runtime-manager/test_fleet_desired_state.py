@@ -358,6 +358,26 @@ class TestToDictShape(unittest.TestCase):
         self.assertIn("excluded_count", d)
         self.assertEqual(d["excluded_count"], 1)
 
+    def test_excluded_retirement_timestamp_survives_wire_projection(self):
+        import json
+
+        retired_at = "2026-11-27T04:00:00Z"
+        bindings = [
+            _b(),
+            _b(binding_id="retired", status="retired", retired_at=retired_at),
+            _b(binding_id="legacy-retired", status="retired"),
+            _b(binding_id="paused", status="paused"),
+        ]
+        state = build_fleet_desired_state(bindings)
+        wire = json.loads(json.dumps(state.to_dict(include_excluded=True)))
+        excluded = {binding["binding_id"]: binding for binding in wire["excluded"]}
+        self.assertEqual(excluded["retired"]["retired_at"], retired_at)
+        self.assertIsNone(excluded["legacy-retired"]["retired_at"])
+        self.assertIsNone(excluded["paused"]["retired_at"])
+        self.assertEqual(wire["active_count"], 1)
+        self.assertNotIn("retired_at", wire["bindings"][0])
+        self.assertNotIn("excluded", state.to_dict())
+
     def test_query_version_is_string(self):
         state = build_fleet_desired_state([])
         d = state.to_dict()

@@ -137,6 +137,40 @@ def test_projection_store_bootstrap_and_schema_idempotency(postgres_dsn: str) ->
         cur.execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
 
 
+def test_resolve_identities_scoped_chunked_lookup_matches_per_key(postgres_dsn):
+    import psycopg
+
+    schema = f"test_identity_batch_{uuid4().hex[:8]}"
+    store = ProjectionStore(postgres_dsn, schema=schema, bootstrap=True, reuse_connections=True)
+    now = datetime.now(timezone.utc)
+    found = {
+        ("tenant-a", "paper", "signal_id", "same-value"): "journey-a",
+        ("tenant-b", "paper", "signal_id", "same-value"): "journey-b",
+        ("tenant-a", "dev", "signal_id", "same-value"): "journey-dev",
+        ("tenant-a", "paper", "decision_id", "same-value"): "journey-decision",
+    }
+    try:
+        store.execute_batch_transaction("identity-test", "*", "*", BatchProjectionMutation(
+            receipts=[EventReceiptRow(
+                f"identity-event-{i}", i, f"identity-fingerprint-{i}", key[0], key[1],
+                journey, f"loop-{i}", "signal_generation", now, "applied", 0,
+            ) for i, (key, journey) in enumerate(found.items(), start=1)],
+            identity_links=[IdentityLinkRow(*key, journey, 1, 1, now, now)
+                            for key, journey in found.items()]
+        ))
+        missing = [("tenant-a", "paper", "signal_id", f"missing-{i}") for i in range(1001)]
+        keys = list(found) + missing
+        resolved = store.resolve_identities(keys + keys)
+        assert resolved == {**found, **dict.fromkeys(missing)}
+        for key in list(found) + missing[:1]:
+            assert resolved[key] == store.resolve_identity(*key)
+        assert store.resolve_identities(()) == {}
+    finally:
+        store.close()
+        with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
 def test_projection_store_atomic_batch_transaction(postgres_dsn: str) -> None:
     schema_name = f"test_proj_{uuid4().hex[:8]}"
     store = ProjectionStore(postgres_dsn, schema=schema_name, bootstrap=True)

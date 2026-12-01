@@ -2581,8 +2581,18 @@ def prune_orphan_worker_temp(
     return removed
 
 
-def prune_orphan_worktrees(config: dict[str, Any], state: dict[str, Any]) -> bool:
-    """Remove finished worker worktrees whose branches are merged."""
+def prune_orphan_worktrees(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    sweep_worker_temp: bool = False,
+) -> bool:
+    """Remove finished worker worktrees whose branches are merged.
+
+    The host-PID worker temp sweep runs only when ``sweep_worker_temp`` is set;
+    only the host Supervisor maintenance call does so. Inside an isolated PID
+    namespace live runners are invisible, so any other caller must not sweep.
+    """
     settings = worktree_cleanup_settings(config)
     interval = settings["orphan_prune_interval_seconds"]
     bucket = state.setdefault("worker_worktree_cleanup", {})
@@ -2593,10 +2603,11 @@ def prune_orphan_worktrees(config: dict[str, Any], state: dict[str, Any]) -> boo
         if last_dt is not None and (now - last_dt).total_seconds() < interval:
             return False
     bucket["last_orphan_prune_at"] = utc_now()
-    try:
-        prune_orphan_worker_temp(worker_temp_root(config))
-    except Exception:  # temp cleanup must never block worktree pruning
-        pass
+    if sweep_worker_temp:
+        try:
+            prune_orphan_worker_temp(worker_temp_root(config))
+        except Exception:  # temp cleanup must never block worktree pruning
+            pass
     return _cleanup_registered_worker_worktrees(
         config,
         state,

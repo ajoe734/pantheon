@@ -7,6 +7,7 @@ from services.execution.lean_runtime.intraday_settlement import (
     pending_record,
     plan_daily_next_open_decision,
     settle,
+    supersede_pending_decision,
 )
 
 
@@ -99,3 +100,40 @@ def test_advance_decision_settles_daily_and_does_not_grade():
     out = advance_decision(store, "d1", reader, now="2026-11-16T16:30:00+08:00")
     assert out["status"] == "settled"
     assert "d1#intraday-grade" not in store.records
+
+
+@pytest.mark.parametrize("retired_at", ["2026-11-15T10:00:00Z", "2026-11-16T04:00:00Z"])
+def test_publication_supersedes_before_or_after_target_open_without_grade(retired_at):
+    from services.execution.lean_runtime.intraday_settlement import grade
+    store = _Store()
+    pending = pending_record(_plan(), decision_id="d1", symbol="2330.TW", direction="LONG")
+    store.records["d1#intraday-pending"] = pending
+    outcome = supersede_pending_decision(store, "d1", binding_id="old", retired_at=retired_at)
+    assert outcome["status"] == "expired_no_price" and outcome["fill"] is None
+    assert outcome["reason"] == "superseded_by_publication"
+    assert outcome["retired_binding_id"] == "old"
+    assert outcome["target_day"] == "2026-11-16"
+    assert outcome["replacement_binding_id"] is None
+    assert outcome["expired_at"] == outcome["retired_at"] == retired_at
+    from services.execution.lean_runtime.intraday_settlement import parse_ts
+    assert outcome["target_open_before_retirement"] == (parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(retired_at))
+    before = dict(store.records)
+    assert supersede_pending_decision(store, "d1", binding_id="old", retired_at=retired_at,
+                                      replacement_binding_id="new") == outcome
+    assert store.records == before and store.records["d1#intraday-pending"] == pending
+    # Both ordinary and superseded expiry follow the same not-gradable branch.
+    assert grade(outcome, [], now=retired_at) == grade(
+        settle(pending, [], now="2026-11-17T09:00:00+08:00"), [], now=retired_at,
+    )
+    assert "d1#intraday-grade" not in store.records
+
+
+def test_publication_keeps_existing_settlement_and_ignores_missing_pending():
+    store = _Store()
+    existing = {"status": "settled", "fill": {"price": 104}}
+    store.records["d1#intraday-settlement"] = existing
+    assert supersede_pending_decision(store, "d1", binding_id="old",
+                                      retired_at="2026-11-16T10:00:00Z") is existing
+    assert supersede_pending_decision(store, "unknown", binding_id="old",
+                                      retired_at="2026-11-16T10:00:00Z") is None
+    assert store.records == {"d1#intraday-settlement": existing}

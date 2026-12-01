@@ -52,6 +52,8 @@ from services.source_ingestion.hypothesis_card import (
     HOSTED_DEFECT_CLOSED_SOURCE_BACKLOG,
     HOSTED_DEFECT_REATTEMPT_EXPECTED_CALLS,
     HOSTED_DEFECT_REATTEMPT_EXPECTED_DAYS,
+    MODEL_ANSWER_SHAPE_RETRY,
+    is_model_answer_shape_failure,
     MAX_RECORD_ATTEMPTS_PER_DAY,
     MAX_RECORD_ATTEMPTS_TOTAL,
     RECORD_DAILY_LIMIT,
@@ -118,6 +120,48 @@ LEASE_RECOVER_BATCH = 200
 DEFERRED_CANDIDATE_WINDOW = 500
 NEW_CANDIDATE_WINDOW = 500
 PRUNED_PAYLOAD_JSON = '{"_pruned":true}'
+
+
+_FIX_HISTORY_PREFIX = "fixed_defect_reattempt_history:"
+_LEGACY_FIX_PREFIX = "fixed_defect_reattempt:"
+
+
+def _fix_history(priority_reason: str | None) -> dict[str, float]:
+    """Durable fix codes in the priority carrier; legacy unlabelled flags name none.
+
+    JSON key order records the active (last selected) fix even when timestamps
+    tie. Legacy markers have an unknown selection time, represented by zero.
+    """
+    text = str(priority_reason or "")
+    if text.startswith(_FIX_HISTORY_PREFIX):
+        return dict(json.loads(text[len(_FIX_HISTORY_PREFIX):])["fixes"])
+    if text.startswith(_LEGACY_FIX_PREFIX):
+        code = text[len(_LEGACY_FIX_PREFIX):].split(":", 1)[0]
+        return {code: 0.0}
+    return {}
+
+
+def _priority_with_fix_history(previous: str | None, priority: str | None) -> str | None:
+    history = _fix_history(previous)
+    if not history:
+        return priority
+    return _FIX_HISTORY_PREFIX + json.dumps({"fixes": history, "priority": priority}, separators=(",", ":"))
+
+
+def _record_fix(previous: str | None, code: str, now: float) -> str:
+    history = _fix_history(previous)
+    # Never replace a selection timestamp, even if a future caller forgets the
+    # shared eligibility check. Current callers serialize through BEGIN IMMEDIATE.
+    if code in history:
+        raise ValueError(f"fixed defect already reattempted: {code}")
+    history[code] = now
+    return _FIX_HISTORY_PREFIX + json.dumps({"fixes": history, "priority": None}, separators=(",", ":"))
+
+
+def _untried_fixed_defect(reason: str | None, history: Mapping[str, float]) -> FixedDefectOutcome | None:
+    """One shared rule for skipped rows and dead letters, including legacy flags."""
+    defect = fixed_defect_for_skip_reason(reason)
+    return defect if defect is not None and defect.code not in history else None
 
 
 def _skip_code_sql(column: str = "skip_reason") -> str:
@@ -558,6 +602,7 @@ class DistillationJob:
     priority_reason: str | None = None
     demand_score: int = 0
     defect_reattempted: bool = False
+    defect_reattempts: dict[str, float] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         status = self.status.value if isinstance(self.status, DistillationJobStatus) else str(self.status)
@@ -587,6 +632,8 @@ class DistillationJob:
             "deferred_since": self.deferred_since,
             "priority_reason": self.priority_reason,
             "demand_score": self.demand_score,
+            "defect_reattempted": self.defect_reattempted,
+            "defect_reattempts": self.defect_reattempts,
         }
 
     @classmethod
@@ -622,6 +669,8 @@ class DistillationJob:
             deferred_since=data.get("deferred_since") or None,
             priority_reason=data.get("priority_reason") or None,
             demand_score=int(data.get("demand_score") or 0),
+            defect_reattempted=bool(data.get("defect_reattempted", False)),
+            defect_reattempts=dict(data.get("defect_reattempts") or _fix_history(data.get("priority_reason"))),
         )
 
     @property
@@ -660,6 +709,7 @@ class DistillationRunResult:
     superseded_dead_letters_resolved: int = 0
     extraction_dead_letters_redriven: int = 0
     defect_reattempted: int = 0
+    model_answer_shape_retried: int = 0
     # Claimed versions closed because a newer version of the source exists.
     superseded_versions: int = 0
     lease_lost: tuple[str, ...] = ()
@@ -682,6 +732,7 @@ class DistillationRunResult:
             "superseded_dead_letters_resolved": self.superseded_dead_letters_resolved,
             "extraction_dead_letters_redriven": self.extraction_dead_letters_redriven,
             "defect_reattempted": self.defect_reattempted,
+            "model_answer_shape_retried": self.model_answer_shape_retried,
             "superseded_versions": self.superseded_versions,
             "lease_lost": list(self.lease_lost),
             **({"extraction": dict(self.extraction)} if self.extraction is not None else {}),
@@ -924,7 +975,7 @@ class DistillationJobQueue:
             or "hypothesis_compiler_failed:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_rejected:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_not_expressible:%" not in str(defect_idx["sql"] or "")
-            or "priority_reason" not in str(defect_idx["sql"] or "")
+            or "defect_reattempted" in str(defect_idx["sql"] or "")
         ):
             connection.execute("DROP INDEX IF EXISTS distillation_outbox_defect_reattempt_idx")
         # Indexes support the bounded claim, lease recovery, pruning and the
@@ -945,9 +996,7 @@ class DistillationJobQueue:
                ON distillation_outbox(status, processed_at) WHERE pruned_at IS NULL""",
             """CREATE INDEX IF NOT EXISTS distillation_outbox_defect_reattempt_idx
                ON distillation_outbox(enqueued_at)
-               WHERE status = 'skipped' AND (defect_reattempted = 0
-                    OR (skip_reason LIKE 'hypothesis_not_expressible:%'
-                        AND COALESCE(priority_reason, '') NOT LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'))
+               WHERE status = 'skipped'
                  AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                       OR skip_reason LIKE 'no_hypothesis:%'
                       OR skip_reason LIKE 'hypothesis_compiler_failed:%'
@@ -1057,6 +1106,7 @@ class DistillationJobQueue:
             priority_reason=row["priority_reason"],
             demand_score=int(row["demand_score"]),
             defect_reattempted=bool(int(row["defect_reattempted"] or 0)) if "defect_reattempted" in row_keys else False,
+            defect_reattempts=_fix_history(row["priority_reason"]),
         )
 
     def _select_job(self, connection: sqlite3.Connection, job_id: str) -> sqlite3.Row | None:
@@ -1631,7 +1681,7 @@ class DistillationJobQueue:
                         placeholders = ", ".join("?" for _ in explicit_ids)
                         for row in connection.execute(
                             f"""
-                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted, priority_reason
                               FROM distillation_outbox
                              WHERE job_id IN ({placeholders})
                                AND status IN ('pending', 'retry_wait')
@@ -1650,7 +1700,7 @@ class DistillationJobQueue:
                         # order directly; LIMIT bounds rows read and parsed.
                         for row in connection.execute(
                             f"""
-                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted, priority_reason
                               FROM distillation_outbox
                              WHERE status = ? AND available_at <= ?
                                {tenant_clause}
@@ -1664,7 +1714,7 @@ class DistillationJobQueue:
                             # Ensure fresh due work is never hidden behind re-opened defect rows.
                             for row in connection.execute(
                                 f"""
-                                SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                                SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted, priority_reason
                                   FROM distillation_outbox
                                  WHERE status = ? AND available_at <= ?
                                    AND defect_reattempted = 0
@@ -1679,7 +1729,7 @@ class DistillationJobQueue:
                             # Papers (about 11 a day) are never starved by news volume.
                             for row in connection.execute(
                                 f"""
-                                SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                                SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted, priority_reason
                                   FROM distillation_outbox
                                  WHERE status = ? AND available_at <= ?
                                    AND EXISTS (
@@ -1698,7 +1748,7 @@ class DistillationJobQueue:
                         # window of it through its partial index.
                         for row in connection.execute(
                             f"""
-                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted
+                            SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted, priority_reason
                               FROM distillation_outbox
                              WHERE status = ? AND available_at <= ?
                                AND deferred_since IS NOT NULL
@@ -1763,9 +1813,7 @@ class DistillationJobQueue:
                                lease_token = ?,
                                lease_epoch = lease_epoch + 1,
                                lease_expires_at = ?,
-                               priority_reason = CASE
-                                   WHEN priority_reason LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'
-                                   THEN priority_reason ELSE ? END,
+                               priority_reason = ?,
                                demand_score = ?,
                                updated_at = ?
                          WHERE job_id = ?
@@ -1776,7 +1824,7 @@ class DistillationJobQueue:
                             worker_id,
                             token,
                             expires_at,
-                            priority_reason,
+                            _priority_with_fix_history(row["priority_reason"], priority_reason),
                             score,
                             effective_now,
                             str(row["job_id"]),
@@ -2294,6 +2342,7 @@ class DistillationJobQueue:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                current = self._select_job(connection, existing.job_id)
                 connection.execute(
                     """
                     UPDATE distillation_outbox
@@ -2303,16 +2352,14 @@ class DistillationJobQueue:
                            version = NULL, checksum = NULL,
                            last_error = NULL, skip_reason = NULL,
                            deferred_since = NULL,
-                           priority_reason = CASE
-                               WHEN priority_reason LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'
-                               THEN priority_reason ELSE NULL END,
+                           priority_reason = ?,
                            demand_score = 0,
                            lease_owner = NULL, lease_token = NULL,
                            lease_expires_at = NULL, lease_expiries = 0,
                            lease_started = 0, updated_at = ?
                      WHERE job_id = ?
                     """,
-                    (now, now, existing.job_id),
+                    (now, _priority_with_fix_history(current["priority_reason"], None), now, existing.job_id),
                 )
                 connection.execute(
                     """
@@ -2617,10 +2664,13 @@ class DistillationJobQueue:
         requested_by: str,
         note: str,
         now: float,
-        defect_reattempted: bool = False,
-        priority_reason: str | None = None,
+        defect: FixedDefectOutcome | None = None,
     ) -> bool:
-        if defect_reattempted:
+        if defect is not None:
+            current = self._select_job(connection, job_id)
+            if current is None:
+                return False
+            priority_reason = _record_fix(current["priority_reason"], defect.code, now)
             changed = connection.execute(
                 """
                 UPDATE distillation_outbox
@@ -2942,7 +2992,7 @@ class DistillationJobQueue:
                         continue
                     latest = connection.execute(
                         """
-                        SELECT job_id, source_digest, defect_reattempted
+                        SELECT job_id, source_digest, priority_reason
                           FROM distillation_outbox
                          WHERE source_id = ?
                          ORDER BY enqueued_at DESC, rowid DESC
@@ -2952,16 +3002,20 @@ class DistillationJobQueue:
                     ).fetchone()
                     if latest is None or str(latest["job_id"]) != job_id:
                         continue
-                    row_budget = min(budget, 1) if defect is not None else budget
-                    if len(redriven) >= cap or int(row["redrive_count"]) >= row_budget:
+                    if len(redriven) >= cap or int(row["redrive_count"]) >= budget:
                         continue
-                    if defect is not None and int(latest["defect_reattempted"] or 0) > 0:
-                        continue
+                    if defect is not None:
+                        defect = _untried_fixed_defect(reason_text, _fix_history(latest["priority_reason"]))
+                        if defect is None:
+                            continue
                     if remaining_daily is not None and len(redriven) >= remaining_daily:
                         continue
                     digest = str(latest["source_digest"] or row["source_digest"] or "")
                     if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
                         continue
+                    if defect is not None and defect.code == COMPILER_CONTRACT_DEFECT:
+                        if ledger is None or ledger.get_card(source_id, digest) is None:
+                            continue
                     redrive_note = (
                         f"fixed_defect_reattempt:{defect.code}:{requested_by}"
                         if defect is not None
@@ -2973,8 +3027,7 @@ class DistillationJobQueue:
                         requested_by=requested_by,
                         note=redrive_note,
                         now=effective_now,
-                        defect_reattempted=(defect is not None),
-                        priority_reason=redrive_note if defect is not None else None,
+                        defect=defect,
                     ):
                         redriven.append(job_id)
                 connection.execute("COMMIT")
@@ -2993,16 +3046,42 @@ class DistillationJobQueue:
         ledger: ExtractionLedger | None = None,
         exclude_job_ids: Sequence[str] | set[str] | frozenset[str] = (),
     ) -> list[str]:
-        """Re-open at most once records whose newest version was closed by a fixed defect.
+        return self._reattempt_closed_records(
+            requested_by=requested_by, limit=limit, tenant_id=tenant_id, now=now,
+            ledger=ledger, exclude_job_ids=exclude_job_ids, answer_shape=False,
+        )
 
-        Only ``skipped`` rows not retried for this fix that are still the
-        newest outbox version of their source and whose ``skip_reason`` matches
-        ``FIXED_DEFECT_REATTEMPT_OUTCOMES`` are eligible. Irrelevant,
-        admission-denied (redaction) and genuine model-abstained records never match.
+    def reattempt_model_answer_shape_records(
+        self, *, requested_by: str, limit: int = DEFAULT_DEFECT_REATTEMPT_LIMIT,
+        tenant_id: str | None = None, now: str | datetime | float | None = None,
+        ledger: ExtractionLedger | None = None,
+        exclude_job_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    ) -> list[str]:
+        """One paid retry per source version for a typed invalid model answer.
+
+        Uses the existing per-code carrier and scheduling flag, without naming
+        a software fix. Historic closed rows follow the same eligibility rule.
+        """
+        return self._reattempt_closed_records(
+            requested_by=requested_by, limit=limit, tenant_id=tenant_id, now=now,
+            ledger=ledger, exclude_job_ids=exclude_job_ids, answer_shape=True,
+        )
+
+    def _reattempt_closed_records(
+        self, *, requested_by: str, limit: int, tenant_id: str | None,
+        now: str | datetime | float | None, ledger: ExtractionLedger | None,
+        exclude_job_ids: Sequence[str] | set[str] | frozenset[str], answer_shape: bool,
+    ) -> list[str]:
+        """Re-open newest closed versions once per named retry or fixed-defect code.
+
+        Only unpruned ``skipped`` rows matching the selected retry class qualify.
+        Answer-shape variability is separate from FIXED_DEFECT_REATTEMPT_OUTCOMES.
+        Irrelevant, admission-denied and genuine abstained records never match.
         Stamped with ``defect_reattempted = 1`` so ``claim_due`` orders them
-        after fresh records. Compiler defects additionally use the existing
-        ``priority_reason`` fix marker: a prior card/citation retry must not
-        consume the compiler repair, and this compiler fix never reopens twice.
+        after fresh records. The structured ``priority_reason`` carrier retains
+        every fix code and selection time across priority writes, reset and deferral.
+        Legacy boolean-only rows can try each unrecorded fix once; ledger
+        limits and the daily cap still apply, so legacy rows cannot loop.
         """
         tenant = str(tenant_id or "").strip() or None
         if tenant_id is not None and tenant is None:
@@ -3036,18 +3115,15 @@ class DistillationJobQueue:
             try:
                 rows = connection.execute(
                     f"""
-                    SELECT job_id, source_id, source_digest, skip_reason
+                    SELECT job_id, source_id, source_digest, skip_reason, priority_reason
                       FROM distillation_outbox
                      WHERE status = 'skipped'
-                       AND (defect_reattempted = 0
-                            OR (skip_reason LIKE 'hypothesis_not_expressible:%'
-                                AND COALESCE(priority_reason, '') NOT LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'))
                        AND pruned_at IS NULL
                        AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                             OR skip_reason LIKE 'no_hypothesis:%'
                             OR skip_reason LIKE 'hypothesis_compiler_failed:%'
                             OR skip_reason LIKE 'hypothesis_rejected:%'
-                      OR skip_reason LIKE 'hypothesis_not_expressible:%')
+                            OR skip_reason LIKE 'hypothesis_not_expressible:%')
                        {tenant_clause}
                        AND NOT EXISTS (
                            SELECT 1
@@ -3066,9 +3142,17 @@ class DistillationJobQueue:
                         break
                     if remaining_daily is not None and len(reopened) >= remaining_daily:
                         break
-                    defect = fixed_defect_for_skip_reason(row["skip_reason"])
-                    if defect is None:
-                        continue
+                    history = _fix_history(row["priority_reason"])
+                    defect = None
+                    if answer_shape:
+                        if MODEL_ANSWER_SHAPE_RETRY in history or not is_model_answer_shape_failure(row["skip_reason"]):
+                            continue
+                        code = MODEL_ANSWER_SHAPE_RETRY
+                    else:
+                        defect = _untried_fixed_defect(row["skip_reason"], history)
+                        if defect is None:
+                            continue
+                        code = defect.code
                     job_id = str(row["job_id"])
                     if job_id in excluded:
                         continue
@@ -3085,7 +3169,7 @@ class DistillationJobQueue:
                         ).fetchone()
                         if payload_row is None or str(payload_row["payload_json"]) == PRUNED_PAYLOAD_JSON:
                             continue
-                    if defect.code == COMPILER_CONTRACT_DEFECT:
+                    if code == COMPILER_CONTRACT_DEFECT:
                         # Never spend another card call for a compiler-only defect.
                         if ledger is None or ledger.get_card(source_id, digest) is None:
                             continue
@@ -3116,13 +3200,10 @@ class DistillationJobQueue:
                                defect_reattempted = 1,
                                updated_at = ?
                          WHERE job_id = ? AND status = 'skipped'
-                           AND (defect_reattempted = 0
-                                OR (skip_reason LIKE 'hypothesis_not_expressible:%'
-                                    AND COALESCE(priority_reason, '') NOT LIKE 'fixed_defect_reattempt:compiler_contract_shape:%'))
                         """,
                         (
                             effective_now,
-                            f"fixed_defect_reattempt:{defect.code}:{requested_by}",
+                            _record_fix(row["priority_reason"], code, effective_now),
                             effective_now,
                             job_id,
                         ),
@@ -3837,7 +3918,7 @@ class DistillationWorker:
         processed = created = refreshed = skipped = failed = 0
         registry_synced = retried = dead_lettered = 0
         deferred = extraction_retried = 0
-        extraction_dead_letters_redriven = defect_reattempted = 0
+        extraction_dead_letters_redriven = defect_reattempted = model_answer_shape_retried = 0
         lease_lost: list[str] = []
 
         def run_batch(batch: Sequence[DistillationJob]) -> None:
@@ -3905,7 +3986,7 @@ class DistillationWorker:
 
         # Phase 2: after all due fresh records have run, redrive newest-version
         # extraction-unavailable dead letters and re-attempt newest-version
-        # fixed-defect records once, within the daily call cap, per-record
+        # fixed-defect/answer-shape records once, within the daily call cap, per-record
         # attempt limits (3/day, 6/total) and the tick extraction time budget.
         while (
             self._hypothesis_extractor is not None
@@ -3956,9 +4037,17 @@ class DistillationWorker:
                 ledger=ledger,
                 exclude_job_ids=phase1_job_ids,
             )
+            if reopened_ids:
+                defect_reattempted += len(reopened_ids)
+            else:
+                reopened_ids = self._queue.reattempt_model_answer_shape_records(
+                    requested_by=self._created_by, limit=step_limit,
+                    tenant_id=tenant_id, now=effective_now, ledger=ledger,
+                    exclude_job_ids=phase1_job_ids,
+                )
+                model_answer_shape_retried += len(reopened_ids)
             if not reopened_ids:
                 break
-            defect_reattempted += len(reopened_ids)
             reopened_claimed = self._queue.claim_due(
                 worker_id=self._worker_id,
                 lease_seconds=self._lease_seconds,
@@ -3986,6 +4075,7 @@ class DistillationWorker:
             superseded_dead_letters_resolved=len(superseded_resolved),
             extraction_dead_letters_redriven=extraction_dead_letters_redriven,
             defect_reattempted=defect_reattempted,
+            model_answer_shape_retried=model_answer_shape_retried,
             superseded_versions=len(superseded_versions),
             lease_lost=tuple(lease_lost),
             extraction=self._extraction_summary(),
@@ -4113,6 +4203,7 @@ class DistillationWorker:
             superseded_dead_letters_resolved=run_result.superseded_dead_letters_resolved,
             extraction_dead_letters_redriven=run_result.extraction_dead_letters_redriven,
             defect_reattempted=run_result.defect_reattempted,
+            model_answer_shape_retried=run_result.model_answer_shape_retried,
             superseded_versions=run_result.superseded_versions,
             lease_lost=run_result.lease_lost,
             extraction=run_result.extraction,
@@ -4220,8 +4311,7 @@ class DistillationWorker:
                     return "deferred", DEFERRAL_EXTRACTION_TICK_BUDGET
                 started = time.monotonic()
                 try:
-                    compiler_reattempt = job.defect_reattempted and str(job.priority_reason or "").startswith(
-                        f"fixed_defect_reattempt:{COMPILER_CONTRACT_DEFECT}:")
+                    compiler_reattempt = bool(job.defect_reattempts) and next(reversed(job.defect_reattempts)) == COMPILER_CONTRACT_DEFECT
                     if compiler_reattempt:
                         saved_card = self._hypothesis_extractor.ledger.get_card(source.source_id, version_key or "")
                         if saved_card is None:
@@ -4230,7 +4320,7 @@ class DistillationWorker:
                             return "skipped", "compiler_reattempt_card_missing"
                         outcome = ExtractionOutcome("card", card=saved_card, detail="cached")
                     elif job.defect_reattempted:
-                        # A fixed-defect re-attempt gets its one call even when
+                        # A fixed-defect or answer-shape retry gets its call even when
                         # an earlier answer exists for the same input.
                         outcome = self._hypothesis_extractor.extract(
                             source, digest=version_key or "", reuse_answers=False,
@@ -4239,6 +4329,13 @@ class DistillationWorker:
                         outcome = self._hypothesis_extractor.extract(source, digest=version_key or "")
                 finally:
                     self._tick_extraction_seconds += time.monotonic() - started
+                if (job.defect_reattempts
+                        and next(reversed(job.defect_reattempts)) == MODEL_ANSWER_SHAPE_RETRY
+                        and (outcome.extra or {}).get("event_id") is not None
+                        and outcome.detail != "cached"):
+                    self._hypothesis_extractor.ledger.tag_model_answer_shape_retry(
+                        outcome.extra["event_id"], job.job_id,
+                    )
                 if outcome.status == DEFERRAL_EXTRACTION_UNAVAILABLE:
                     self._tick_adapter_unavailable = True
                     self._queue.defer_budget(

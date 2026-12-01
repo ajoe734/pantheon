@@ -20,6 +20,12 @@ else:
 BACKEND = "ajoe734/pantheon"
 FRONTEND = "ajoe734/execute-plans"
 DEPLOY = "nonprod-deploy.yml"
+# Frontend only (DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130): a frontend commit also needs its
+# newest dev push run of this workflow to be completed/success, read as GitHub reports it (the
+# latest attempt). Job and step names are never read: the gate's hosted BFF identity stability
+# check is part of that conclusion, so a gate run that overlapped a deploy is skipped and a
+# rerun of that gate run makes the commit eligible again.
+FRONTEND_GATE = "pantheon-integration-gate.yml"
 ACTIVE = ("in_progress", "queued", "waiting", "pending", "requested")
 FAILED = ("failure", "timed_out")
 LEASE_STEP = "Acquire shared dev environment lease"
@@ -327,12 +333,51 @@ def on_dev(client, sha, tip):
 MAX_CANDIDATES = 30
 
 
-def newest_green_candidate(client, tip, served):
+def newest_by_sha(run_list):
+    """{sha: newest (highest id) dev push run} for one workflow's run list."""
+    newest = {}
+    for run in run_list:
+        if (not isinstance(run, dict) or run.get("head_branch") != "dev" or run.get("event") != "push"
+                or not run.get("head_sha") or type(run.get("id")) is not int):
+            continue
+        if run["head_sha"] not in newest or run["id"] > newest[run["head_sha"]]["id"]:
+            newest[run["head_sha"]] = run
+    return newest
+
+
+def newest_gate_runs(client, workflow):
+    """{sha: newest dev push run of workflow} from one list read. A rerun keeps its run id and
+    GitHub reports the latest attempt's status/conclusion on it, so a rerun decides."""
+    return newest_by_sha(runs(client, workflow, event="push"))
+
+
+def gate_skip(sha, gate_run):
+    """None when the commit's newest dev push gate run succeeded; else the skip record."""
+    if gate_run is None:
+        return {"frontend_sha": sha, "gate_run_id": None, "gate_status": "missing", "gate_conclusion": None}
+    if gate_run.get("status") == "completed" and gate_run.get("conclusion") == "success":
+        return None
+    return {"frontend_sha": sha, "gate_run_id": gate_run.get("id"),
+            "gate_status": gate_run.get("status"), "gate_conclusion": gate_run.get("conclusion"),
+            "gate_run_url": gate_run.get("html_url")}
+
+
+def newest_green_candidate(client, tip, served, gate=None, skips=None):
     """Newest commit with a successful dev push Branch CI run that is on dev and ahead of served.
 
+    With gate (the frontend only) the commit also needs its newest dev push run of that
+    workflow completed with conclusion success; otherwise it is skipped, appended to skips,
+    and the search continues with the next older commit. One extra list read per call.
+    With gate the commit's newest dev push Branch CI run must itself be green: an older
+    successful run of the same commit does not outvote a newer failed one. The backend
+    (gate=None) keeps reading any successful Branch CI run as before.
     Returns None when no such commit exists (including when served is already the newest).
     """
-    green = [run for run in runs(client, "branch-ci.yml", event="push") if _green(run)]
+    ci_runs = runs(client, "branch-ci.yml", event="push")
+    if gate:
+        ci_runs = list(newest_by_sha(ci_runs).values())
+    green = [run for run in ci_runs if _green(run)]
+    gate_runs = None
     seen = set()
     for run in sorted(green, key=lambda item: item["id"], reverse=True)[:MAX_CANDIDATES]:
         sha = run["head_sha"]
@@ -345,6 +390,14 @@ def newest_green_candidate(client, tip, served):
             continue
         if sha != tip and served and _compare_status(client, served, sha) != "ahead":
             continue
+        if gate:
+            if gate_runs is None:
+                gate_runs = newest_gate_runs(client, gate)
+            skip = gate_skip(sha, gate_runs.get(sha))
+            if skip:
+                if skips is not None:
+                    skips.append(skip)
+                continue
         return sha
     return None
 
@@ -409,10 +462,14 @@ def inspect_pair(backend, frontend, *, fe_url, bff_url, fetch=fetch_url_json):
         and (manifest["releaseAdmission"].get("backend") or {}).get("commitSha") == served_backend
         and (manifest["releaseAdmission"].get("frontend") or {}).get("commitSha") == served_frontend
     )
+    gate_skips = []
     candidates = select_pair(backend, frontend, backend_sha, frontend_sha,
                              served_backend if coherent_served else None,
-                             served_frontend if coherent_served else None)
+                             served_frontend if coherent_served else None,
+                             frontend_gate_skips=gate_skips)
     candidate_backend, candidate_frontend = candidates
+    if gate_skips:
+        result["frontend_gate_skips"] = gate_skips
     result["tip_backend_sha"], result["tip_frontend_sha"] = backend_sha, frontend_sha
     pending = [client.repository for client, cand in ((backend, candidate_backend), (frontend, candidate_frontend))
                if not cand]
@@ -443,18 +500,39 @@ def inspect_pair(backend, frontend, *, fe_url, bff_url, fetch=fetch_url_json):
     return {**result, "state": "ready"}
 
 
-def select_pair(backend, frontend, backend_tip, frontend_tip, served_backend, served_frontend):
+def select_pair(backend, frontend, backend_tip, frontend_tip, served_backend, served_frontend,
+                frontend_gate_skips=None):
     """Per repository: the newest green commit ahead of served, else the served commit itself
-    while it is still on dev (so the other repository can move alone), else None."""
+    while it is still on dev (so the other repository can move alone), else None. A frontend
+    commit is green only when its dev push integration gate is green too; the backend never
+    reads the gate. Frontend commits skipped for their gate are appended to frontend_gate_skips
+    with the frontend commit selected instead."""
     picked = []
-    for client, tip, served in ((backend, backend_tip, served_backend), (frontend, frontend_tip, served_frontend)):
-        cand = newest_green_candidate(client, tip, served)
+    skips = []
+    for client, tip, served, gate in ((backend, backend_tip, served_backend, None),
+                                      (frontend, frontend_tip, served_frontend, FRONTEND_GATE)):
+        cand = newest_green_candidate(client, tip, served, gate=gate, skips=skips if gate else None)
         if cand is None and served and on_dev(client, served, tip) and served != tip:
             cand = served
         if cand is None and served == tip and served:
             cand = served
         picked.append(cand)
+    if frontend_gate_skips is not None:
+        for skip in skips:
+            frontend_gate_skips.append({**skip, "selected_instead": picked[1],
+                                        "selected_instead_is_served": bool(picked[1]) and picked[1] == served_frontend})
     return tuple(picked)
+
+
+def merge_gate_skips(result, reselect_skips):
+    """Keep every frontend gate skip either selection observed. A commit skipped again by the
+    pre-dispatch re-selection carries that fresher record (gate state and selected_instead);
+    those records are marked selection=pre_dispatch."""
+    if not reselect_skips:
+        return result
+    fresh = {skip["frontend_sha"]: {**skip, "selection": "pre_dispatch"} for skip in reselect_skips}
+    merged = [fresh.pop(skip["frontend_sha"], skip) for skip in result.get("frontend_gate_skips") or []]
+    return {**result, "frontend_gate_skips": merged + list(fresh.values())}
 
 
 def reconcile(backend, frontend, *, fe_url, bff_url, apply=False, fetch=fetch_url_json, sleep=time.sleep,
@@ -477,8 +555,11 @@ def reconcile(backend, frontend, *, fe_url, bff_url, apply=False, fetch=fetch_ur
     # candidate that is no longer on dev, supersedes; a tip moving past an unchanged
     # candidate does not.
     now_backend, now_frontend = backend.get_ref("dev"), frontend.get_ref("dev")
+    reselect_skips = []
     reselected = select_pair(backend, frontend, now_backend, now_frontend,
-                             result.get("served_backend"), result.get("served_frontend"))
+                             result.get("served_backend"), result.get("served_frontend"),
+                             frontend_gate_skips=reselect_skips)
+    result = merge_gate_skips(result, reselect_skips)
     if reselected != (result["backend_sha"], result["frontend_sha"]):
         return {**result, "state": "superseded_before_dispatch"}
     active_url = busy(backend, frontend)
@@ -504,7 +585,34 @@ def reconcile(backend, frontend, *, fe_url, bff_url, apply=False, fetch=fetch_ur
 
 def summary_lines(result):
     """Deployed and acceptance are reported separately; acceptance is the verdict of the run's
-    dev-acceptance-stage job, and a release is 'accepted' only when that verdict is 'passed'."""
+    dev-acceptance-stage job, and a release is 'accepted' only when that verdict is 'passed'.
+    Frontend commits skipped for their integration gate are listed first, whatever the state."""
+    return frontend_gate_skip_lines(result) + _state_lines(result)
+
+
+def frontend_gate_skip_lines(result):
+    lines = []
+    for skip in result.get("frontend_gate_skips") or []:
+        if skip.get("gate_run_id") is None:
+            gate = f"no dev push `{FRONTEND_GATE}` run"
+        else:
+            gate = (f"`{FRONTEND_GATE}` run {skip.get('gate_run_id')} "
+                    f"{skip.get('gate_status')}/{skip.get('gate_conclusion')}")
+        instead = skip.get("selected_instead")
+        if not instead:
+            used = "no frontend commit selected"
+        elif skip.get("selected_instead_is_served"):
+            used = f"served frontend {instead} used"
+        else:
+            used = f"older frontend {instead} used"
+        if skip.get("selection") == "pre_dispatch":
+            used += " at pre-dispatch re-selection"
+        lines.append(f"- frontend gate skip: frontend {skip.get('frontend_sha')} held back ({gate}); "
+                     f"{used}; rerun that gate run to make the commit eligible\n")
+    return "".join(lines)
+
+
+def _state_lines(result):
     if result.get("state") == "report_only_no_deploy":
         return (f"- skipped: no release build input changed ({result.get('changed_file_count')} file(s) between "
                 f"served {result.get('served_backend_sha')} and {result.get('backend_sha')}); "

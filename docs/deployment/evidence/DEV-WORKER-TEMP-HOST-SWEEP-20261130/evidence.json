@@ -1,0 +1,16 @@
+{
+  "task_id": "DEV-WORKER-TEMP-HOST-SWEEP-20261130",
+  "replay_result_sha256": "5e54f2bcd0943f9eb15587308896f9e57185fb9e7e62940cf4a0b64dac595b73",
+  "replay_source": "pantheon-acceptance-evidence/worker-temp-pid-namespace-20261130.0r_g0lhg/result.json",
+  "change": "prune_orphan_worktrees(sweep_worker_temp=False) default; supervisor._run_reserved_worktree_prunes passes True",
+  "validation": [
+    "unittest rewrite.test_worker_workspace.WorkerTempDirTests: 6 passed (2 new: default no sweep; host flag removes orphan, keeps active)",
+    "unittest test_supervisor.OrphanUnmergedWorktreeStalenessTests: 4 passed on host PID and under unshare -Urpf --mount-proc"
+  ],
+  "residuals": [
+    "Baseline 3/4 failure replay in private PID with default-root mount was not re-run by this worker; relies on coordinator replay checksum above.",
+    "Runtime adoption of the fix goes through the existing promotion flow.",
+    "#8122 recovery events not attributed."
+  ],
+  "delivery_state": "merged pending"
+}

@@ -983,10 +983,18 @@ def test_dispatch_all_eight_proposal_kinds_to_real_owner_routes_and_read_back_li
 
     # Advance several downstream records on their owners and verify read_downstream_status reflects live changes
     # (a) Satisfy research demand via reconcile
-    owner_harness["research_module"].research_demand_store.reconcile(
+    # The member joins strictly after the demand was created, derived from the
+    # demand's own created_at so the fixture does not depend on today's date.
+    demand_store = owner_harness["research_module"].research_demand_store
+    demand = next(
+        d for d in demand_store.list(TENANT, SPONSOR) if d["demand_id"] == by_id["prop-research-1"]["downstream_id"]
+    )
+    created_at = datetime.fromisoformat(demand["created_at"].replace("Z", "+00:00"))
+    joined_at = (created_at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    demand_store.reconcile(
         TENANT,
         SPONSOR,
-        [{"artifact_ref": "strat-new-1", "joined_at": "2026-12-01T00:00:00Z"}],
+        [{"artifact_ref": "strat-new-1", "joined_at": joined_at}],
     )
     live_research = read_downstream_status("prop-research-1")
     assert live_research["status"] == "satisfied"

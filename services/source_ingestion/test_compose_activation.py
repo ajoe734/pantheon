@@ -73,6 +73,11 @@ def test_root_compose_wires_source_ingest_service_boundary() -> None:
     assert "os.environ.get('PORT','8097')" in healthcheck
     assert "/livez" in healthcheck
     assert "/readyz" not in healthcheck
+    # SOURCE-INGEST-HEALTH-START-PERIOD-20261130: the cold start (160-280s on 2026-11-30) must fit
+    # inside start period plus retries; Root 46425958296 rolled back at 120s + 10 retries (220s).
+    assert source_ingest["healthcheck"]["start_period"] == "420s"
+    assert source_ingest["healthcheck"]["interval"] == "10s"
+    assert source_ingest["healthcheck"]["retries"] == 10
 
     migration = services["source-ingest-controller-migrate"]
     assert migration["command"] == ["bash", "scripts/db_migrate.sh"]

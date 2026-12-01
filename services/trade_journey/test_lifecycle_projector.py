@@ -165,6 +165,9 @@ class _RecordingRelationalStore:
             (tenant_id, environment, identifier_type, identifier_value)
         )
 
+    def resolve_identities(self, keys):
+        return {key: self.identity_links.get(key) for key in keys}
+
     def get_receipts(self, event_ids):
         event_ids = tuple(event_ids)
         self.receipt_batch_calls.append(event_ids)
