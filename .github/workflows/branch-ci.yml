@@ -8,6 +8,15 @@ name: Branch CI Gate
 # The jobs "Commit trailers", "Runtime mirror guard", "Smoke acceptance" and
 # "Service suites" are the four required status checks on the dev branch
 # protection; master protection still requires only the first three.
+#
+# A pull request that changes only markdown no check reads (see
+# scripts/ci_docs_only_change.py, CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201) runs
+# "Commit trailers", "Runtime mirror guard" and, inside "Smoke acceptance",
+# only the dependency install and the build-input reader guard
+# (CI-READER-GUARD-ON-SCANNED-CHANGES-20261201 keeps that guard on every pull
+# request). Every other test job and Smoke step is skipped, and "Service
+# suites" passes with skipped legs. Pushes, including every dev merge, always
+# run everything.
 
 on:
   push:
@@ -199,9 +208,34 @@ jobs:
             echo "execute-plans is a separate repository; remove the embedded frontend mirror" >&2
             exit 1
           fi
+  # Not a required check. Its output is empty on pushes (job skipped) and when
+  # it fails, and every test job below then runs.
+  docs-only:
+    name: Classify docs-only change
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2  # the merge commit and both parents
+      - name: Classify the pull request diff
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
   packaging:
     name: Python packaging provision
     runs-on: ubuntu-24.04
+    needs:
+      - docs-only
+    if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -269,7 +303,23 @@ jobs:
         with:
           python-version: "3.12"
 
+      # CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201: Smoke always starts, so the reader
+      # guard below runs on every pull request. On a docs-only answer every step
+      # except the dependency install and the reader guard is skipped; the steps
+      # gated on steps.boundary see its skipped, empty outputs and skip too. A
+      # failed or empty answer runs everything.
+      - name: Classify docs-only change
+        id: docs_only
+        continue-on-error: true
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
       - name: Provision real worker sandbox
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
         run: bash scripts/ci/provision_worker_sandbox.sh
 
@@ -279,14 +329,17 @@ jobs:
           python3 -m pip install -r requirements.txt
 
       - name: BFF test architecture gate
+        if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py
 
       - name: BFF tenant fallback audit gate
+        if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m pytest -q services/control-plane/bff/tests/test_tenant_fallback_audit.py
 
       - name: Verify workflow contract
+        if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision
 
@@ -316,6 +369,7 @@ jobs:
       # RC3 WP3.2: a persistent writer in code with no entry in docs/operations/storage-manifest.json
       # (or a manifest entry the code no longer has) fails the pull request.
       - name: Storage manifest check
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
         run: |
           python3 -m unittest scripts.test_check_storage_manifest
@@ -325,18 +379,21 @@ jobs:
       # in other services. Fresh data dir avoids incompatible shared state; the
       # directory runs alone so no repo-wide conftest masks failures.
       - name: Install source ingestion dependencies
+        if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m pip install -r services/source_ingestion/requirements.txt
 
       # Design SD_MARKET_DATA_ONE_WRITE_PER_DAY sections 6 and 6A: fails a PR that grows a store
       # past its table row on hosted-shaped data (22,500 symbols, 500 days, 500-record batches).
       - name: Market data budget check
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
         run: |
           python3 -m pytest -q scripts/test_check_market_data_budget.py
           python3 scripts/check_market_data_budget.py --output /tmp/market-data-budget-report.json
 
       - name: Run source ingestion tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 25
         env:
           SOURCE_INGEST_TEST_POSTGRES_DSN: postgresql://pantheon:pantheon@localhost:5432/source_ingest_test
@@ -350,6 +407,7 @@ jobs:
       # mark source, state volumes) that went stale for days because no
       # workflow ran them. PostgreSQL backs the rendered BFF readiness test.
       - name: Run compose contract tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         env:
           DATABASE_URL: postgresql://pantheon:pantheon@localhost:5432/source_ingest_test
@@ -366,6 +424,7 @@ jobs:
       # paper lifecycle integration had no workflow, so stale-contract reds went
       # unnoticed. The runner has no writable /data; tests isolate their own outbox.
       - name: Run lean runtime and paper lifecycle tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q \
@@ -375,6 +434,7 @@ jobs:
       # Unconditional: the reconciliation-drift suite had no workflow, so a red
       # consumer test merged unnoticed. Whole directory, no known-failures list.
       - name: Run reconciliation drift tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/reconciliation-drift
@@ -383,6 +443,7 @@ jobs:
       # ran them. Each directory runs alone so one service's conftest cannot
       # mask another's failures. No known-failures list, deselect or skip.
       - name: Install service test dependencies
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
         run: |
           python3 -m pip install -r services/broker/requirements.txt
@@ -395,91 +456,109 @@ jobs:
           python3 -m pip install -r services/research-worker-gateway/requirements.txt
 
       - name: Run broker service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/broker
 
       - name: Run channels service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/channels
 
       - name: Run data-plane service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/data-plane
 
       - name: Run evaluation service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/evaluation
 
       - name: Run feedback service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/feedback
 
       - name: Run foundation service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/foundation
 
       - name: Run frontend service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/frontend
 
       - name: Run incident service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/incident
 
       - name: Run knowledge service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/knowledge
 
       - name: Run learning service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/learning
 
       - name: Run lineage-read service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/lineage-read
 
       - name: Run loop-control service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/loop-control
 
       - name: Run memory service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/memory
 
       - name: Run monitor-agent service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/monitor-agent
 
       - name: Run optimizer-svc service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/optimizer-svc
 
       - name: Run rankings service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/rankings
 
       - name: Run research-worker-gateway service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/research-worker-gateway
 
       - name: Run runtime_manager service tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         run: |
           python3 -m pytest -q services/runtime_manager
@@ -487,6 +566,7 @@ jobs:
       # Run the existing real boundary cases even for a workflow-only change.
       # unittest normally treats skipped tests as success; these are required.
       - name: Verify real worker sandbox boundaries
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 3
         env:
           PANTHEON_SANDBOX_BINARY: /usr/bin/bwrap
@@ -518,6 +598,7 @@ jobs:
           PY
 
       - name: Classify changed components
+        if: steps.docs_only.outputs.docs_only != 'true'
         id: boundary
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -612,7 +693,7 @@ jobs:
             scripts/test_backfill_hosted_chain_persona_scope.py
 
       - name: Run product or mixed smoke gate
-        if: steps.boundary.outputs.product_touched == 'true' || (steps.boundary.outputs.development_tooling_touched != 'true' && steps.boundary.outputs.product_touched != 'true')
+        if: steps.docs_only.outputs.docs_only != 'true' && (steps.boundary.outputs.product_touched == 'true' || (steps.boundary.outputs.development_tooling_touched != 'true' && steps.boundary.outputs.product_touched != 'true'))
         run: |
           if [[ -x scripts/run-acceptance.sh ]]; then
             ./scripts/run-acceptance.sh smoke
@@ -638,6 +719,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -718,6 +801,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -785,6 +870,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -838,6 +925,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -897,6 +986,9 @@ jobs:
     name: Test inventory guard
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    needs:
+      - docs-only
+    if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -917,6 +1009,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -954,14 +1048,22 @@ jobs:
       - service-suites-misc
       - test-inventory-guard
       - test-sweep
+      - docs-only
     steps:
+      # A leg may be skipped only when the docs-only classifier said so.
       - name: Require every leg to succeed
         env:
-          LEG_RESULTS: ${{ join(needs.*.result, ' ') }}
+          LEG_RESULTS: >-
+            ${{ needs.service-suites-postgres.result }} ${{ needs.service-suites-heavy.result }}
+            ${{ needs.service-suites-runtime.result }} ${{ needs.service-suites-misc.result }}
+            ${{ needs.test-inventory-guard.result }} ${{ needs.test-sweep.result }}
+          DOCS_ONLY: ${{ needs.docs-only.outputs.docs_only }}
         run: |
-          echo "leg results: $LEG_RESULTS"
+          echo "leg results: $LEG_RESULTS (docs_only=${DOCS_ONLY:-false})"
           for r in $LEG_RESULTS; do
-            [[ "$r" == "success" ]] || { echo "a Service suites leg did not succeed"; exit 1; }
+            [[ "$r" == "success" ]] && continue
+            [[ "$DOCS_ONLY" == "true" && "$r" == "skipped" ]] && continue
+            echo "a Service suites leg did not succeed"; exit 1
           done
 
   # Own job (and venv) so the research dependency set (QuantLib, mlflow,
@@ -974,6 +1076,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
