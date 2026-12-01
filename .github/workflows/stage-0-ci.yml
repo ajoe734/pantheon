@@ -94,6 +94,7 @@ jobs:
       verify_count: ${{ steps.detect.outputs.verify_count }}
       build_count: ${{ steps.detect.outputs.build_count }}
       global_changed: ${{ steps.detect.outputs.global_changed }}
+      docs_only: ${{ steps.docs_only.outputs.docs_only }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -116,9 +117,21 @@ jobs:
           STAGE0_HEAD_SHA: ${{ github.sha }}
         run: python3 scripts/ci_stage0.py detect-changes --github-output "$GITHUB_OUTPUT"
 
+      # CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201: a pull request that changes only
+      # markdown no check reads skips the baseline gate (same classifier as
+      # Branch CI Gate). Schedules and dispatches always answer false.
+      - name: Classify docs-only change
+        id: docs_only
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
   baseline:
     name: Run baseline stage-0 gate
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'stage0' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode == 'stage0') && needs.discover.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     needs:
       - discover
