@@ -6777,12 +6777,12 @@
    "name": "Collector transient recovery and availability snapshots",
    "task": "COLLECTOR-HOST-PAUSED-SOURCES-NEVER-RESUME-20261128",
    "owner": "collector / source_ingestion",
-   "writer": "existing collector-state.json and status.json atomic replacements; state/collector-state.lock (CollectorStateStore.transaction), state/arxiv-api.lock (ArxivPaperPoller.collect); existing BundleWriter only",
+   "writer": "existing collector-state.json and status.json atomic replacements; state/collector-state.lock (CollectorStateStore.transaction), state/request-gates/<host-sha256>.gate (PolicyEnforcedFetcher; supersedes arxiv-api.lock); existing BundleWriter only",
    "cadence": "existing GDELT hourly timer (24/day, <=48 HTTP requests/day); existing paper six-hour timers (4/day per source while healthy); a continuing 429 retries at most once per rolling 24h per source, or later Retry-After",
-   "size_per_day": "27 nullable retry_at fields: under 2 KB added to each replaced state/status file; two zero-byte lock files. Last complete hosted raw+metadata bytes/run: GDELT 11390, arXiv 47765, OpenAlex 213628, composite 474843. At normal cadence estimated 273360 / 191060 / 854512 / 1899372 bytes/day respectively",
+   "size_per_day": "27 nullable retry_at fields: under 2 KB added to each replaced state/status file; one zero-byte state lock plus the 50-byte arXiv host gate. Last complete hosted raw+metadata bytes/run: GDELT 11390, arXiv 47765, OpenAlex 213628, composite 474843. At normal cadence estimated 273360 / 191060 / 854512 / 1899372 bytes/day respectively",
    "growth": "retry fields overwrite in place, zero net daily growth; no availability event journal. Held states create 0 ingest runs or DLQ entries/day; before scoped scheduled failures ~778/day (dispatch audit)",
-   "cap": "one timestamp per configured source (27), two reasons per block history; one zero-byte file each at state/collector-state.lock and state/arxiv-api.lock, constant inode count 2 per host. Existing bundles age cap 90 days (~2160 GDELT runs / 360 per paper source at scheduled scale); existing bundles have no aggregate byte cap",
-   "cleanup": "state/status replaced atomically; existing daily 90-day bundle pruner; lock inodes stay empty. Existing GDELT ZIP/receipt cache and index retention are RC3 residuals; no new cache/history writer introduced",
+   "cap": "one timestamp per configured source (27), two reasons per block history; one zero-byte state/collector-state.lock and one 50-byte arXiv host gate (included in the gate budget below), constant inode count. Existing bundles age cap 90 days (~2160 GDELT runs / 360 per paper source at scheduled scale); existing bundles have no aggregate byte cap",
+   "cleanup": "state/status replaced atomically; existing daily 90-day bundle pruner; state lock stays empty; host gate records overwrite in place. Existing GDELT ZIP/receipt cache and index retention are RC3 residuals; no new cache/history writer introduced",
    "bound_proof": {
     "file": "deploy/collector/collector_stack/state.py",
     "contains": "RATE_LIMIT_BACKOFF_SECONDS = 86400"
@@ -6853,6 +6853,40 @@
    "file": "services/execution/lean_runtime/paper_signal_producer.py",
    "contains": "def _tick_budget(interval: float) -> float:"
   }
- }
+ },
+  {
+    "name": "Collector host request gates",
+    "task": "COLLECTOR-TW-CLOSE-VENUE-GATE-AND-LATE-RETRY-20261201",
+    "register_class": "RC2 / RC3",
+    "owner": "collector / market-data",
+    "writer": "collector_stack.fetchers.host_request_gate; state/request-gates/<sha256(host)>.gate",
+    "cadence": "Each configured TWSE/TPEx or export.arxiv.org request; website >=5 s and arXiv >=3 s after previous completion; OpenAPI own host policy 1 s; no new timer",
+    "count_at_hosted_scale": "Five configured gated hosts (www.twse.com.tw, www.tpex.org.tw, isin.twse.com.tw, openapi.twse.com.tw, export.arxiv.org); one inode per host",
+    "size": "50 bytes per gate, <=250 bytes total; two fixed-width timestamp/interval fields, overwrite/truncate on same flocked inode",
+    "growth_per_day": "0 retained bytes/day after first creation; existing request log line includes gate host/interval with no added log lines",
+    "cap": "One gate per configured gated request hostname; constant 50-byte data size for deployed intervals",
+    "cleanup": "Keep while collectors run; never unlink active flock inode. Obsolete gates and legacy arxiv-api.lock may be removed while collectors are stopped.",
+    "bound_proof": {
+      "file": "deploy/collector/collector_stack/fetchers.py",
+      "contains": "lock.write(f\"{time.time():024.6f} {interval:024.6f}\\n\")"
+    }
+  },
+  {
+    "name": "Collector same-day-close ledgers and existing close status snapshots",
+    "task": "COLLECTOR-TW-CLOSE-VENUE-GATE-AND-LATE-RETRY-20261201",
+    "register_class": "RC2 / RC3",
+    "owner": "collector / market-data",
+    "writer": "collector_stack.runner._mark and CollectorStateStore.record_close_capture; state/same-day-close/<source>.json plus existing collector-state/status snapshots",
+    "cadence": "At most 33 close ticks per trading day: 14:40..17:00 every 10 min, 17:20..23:00 every 20 min; a captured venue never requests again",
+    "count_at_hosted_scale": "Two ledger files, one entry per successful venue/trade date, <=400 dates each; two latest-date close snapshots in each existing state/status file",
+    "size": "Ledger measured 67 B/date, 26824 B/venue at 400 with standard close run ids; two current status entries about 1 KB/copy; existing source-state lock reused",
+    "growth_per_day": "About 134 B total per captured trading day until cap, then 0 net dated-entry growth; close snapshots replace with 0 history growth. <=18 extra empty partial bundles/venue/day (753/787 B measured offline = 13554/14166 B/day), plus existing index updates; successful bundle volume unchanged.",
+    "cap": "CLOSE_LEDGER_LIMIT = 400 per venue; snapshots retain only latest evaluated trade date. Existing daily 90-day bundle pruner: <=2970 close runs/venue, <=1620 added late runs; no aggregate byte/index cap (existing RC3 residual).",
+    "cleanup": "Ledger prunes oldest sorted ISO dates on every successful write; atomic JSON replacement cleans temp file in finally. Existing bundle pruner removes old runs; snapshots overwrite in place.",
+    "bound_proof": {
+      "file": "deploy/collector/collector_stack/runner.py",
+      "contains": "CLOSE_LEDGER_LIMIT = 400"
+    }
+  }
  ]
 }

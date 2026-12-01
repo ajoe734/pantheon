@@ -93,8 +93,6 @@ def _bff_client(*, fallback: bool = True) -> Iterator[TestClient]:
     else:
         read_store = create_read_surface_ports()
 
-    personas_service._SKILL_REGISTRY = {}
-    personas_service._TOOL_REGISTRY = {}
     personas_service._PERSONA_BFF_OVERLAY = {}
     service = PersonaService(
         read_store=read_store,

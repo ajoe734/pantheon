@@ -5029,5 +5029,3168 @@
         }
       }
     ]
+  },
+  "lag_20261201_provenance": {
+    "source_file": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/l2-compile-residuals-20261201/lag_answers_20261201.jsonl",
+    "sha256": "07d14fb3f35ed2a376a1252c840e72b5dedae14cf7411284290d473c1e9fe63e",
+    "capture": "2026-12-01 OpenClaw structured-extraction session answers correlated to hosted ledger events within 1 second; ledger cards read-only at 2026-12-01T11:49:23.866597+00:00"
+  },
+  "lag_20261201_answers": [
+    {
+      "session_file": "788027d1-753c-44c9-821e-40fa14a9808e.jsonl",
+      "answer_ts": "2026-12-01T06:10:23.238Z",
+      "model": "claude-opus-4-8",
+      "sid": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+      "ledger_event_id": 10232,
+      "ledger_event_ts": "2026-12-01T06:10:23.592002+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=Screen ranks memory names by Q3 gross margin and by sequential (Q2->Q3) gross-margin change; entry goes long high-margin integrated producers and short module makers with margin compression, keyed on quarterly gross_margin. Note: the catalogue has no sector/industry membership field that identifies ",
+      "low_lag_inputs": [
+        {
+          "name": "gross_margin",
+          "dataset": "tw_quarterly_statements",
+          "field": "gross_margin",
+          "availability_lag_days": 0
+        },
+        {
+          "name": "eps",
+          "dataset": "tw_quarterly_statements",
+          "field": "eps",
+          "availability_lag_days": 0
+        }
+      ],
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Screen ranks memory names by Q3 gross margin and by sequential (Q2->Q3) gross-margin change; entry goes long high-margin integrated producers and short module makers with margin compression, keyed on quarterly gross_margin. Note: the catalogue has no sector/industry membership field that identifies DRAM-module vs integrated-producer subgroups, so the screen uses gross_margin level and sequential change as proxies within the eligible universe; the memory-sector and producer-type conditions are not directly expressible from the catalogue.",
+        "dataset": "tw_quarterly_statements",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "gross_margin",
+              "dataset": "tw_quarterly_statements",
+              "field": "gross_margin",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "eps",
+              "dataset": "tw_quarterly_statements",
+              "field": "eps",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "op": "delta",
+            "args": [
+              {
+                "ref": "gross_margin"
+              },
+              {
+                "const_param": "gm_delta_window"
+              }
+            ]
+          },
+          "entry": {
+            "long_when": {
+              "op": "gt",
+              "args": [
+                {
+                  "ref": "gross_margin"
+                },
+                {
+                  "const_param": "high_margin_threshold"
+                }
+              ]
+            },
+            "short_when": {
+              "op": "lt",
+              "args": [
+                {
+                  "ref": "signal"
+                },
+                {
+                  "const_param": "compression_threshold"
+                }
+              ]
+            }
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold"
+            },
+            "flat_when": null
+          },
+          "strength": {
+            "op": "clip01",
+            "args": [
+              {
+                "op": "abs",
+                "args": [
+                  {
+                    "ref": "signal"
+                  }
+                ]
+              }
+            ]
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "min_history"
+              },
+              "liquidity_window": {
+                "const_param": "liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "min_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "eps"
+                    },
+                    {
+                      "const_param": "min_eps"
+                    }
+                  ]
+                },
+                "refresh": "quarterly"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "ref": "gross_margin"
+                },
+                "refresh": "quarterly",
+                "side": "top",
+                "count": {
+                  "const_param": "top_count"
+                }
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "op": "delta",
+                  "args": [
+                    {
+                      "ref": "gross_margin"
+                    },
+                    {
+                      "const_param": "gm_delta_window"
+                    }
+                  ]
+                },
+                "refresh": "quarterly",
+                "side": "bottom",
+                "count": {
+                  "const_param": "bottom_count"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "gm_delta_window": 1,
+          "high_margin_threshold": 50,
+          "compression_threshold": 0,
+          "hold": 2,
+          "min_eps": 0,
+          "top_count": 10,
+          "bottom_count": 10,
+          "min_size": 5,
+          "min_history": 8,
+          "liquidity_window": 20,
+          "min_traded_value": 10000000
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "gm_delta_window",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 4
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "high_margin_threshold",
+              "value_type": "number",
+              "current_value": 50,
+              "allowed_range": {
+                "min": 30,
+                "max": 70
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "compression_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": -10,
+                "max": 0
+              },
+              "step": 0.5
+            },
+            {
+              "parameter_key": "hold",
+              "value_type": "integer",
+              "current_value": 2,
+              "allowed_range": {
+                "min": 1,
+                "max": 4
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_eps",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": -5,
+                "max": 5
+              },
+              "step": 0.5
+            },
+            {
+              "parameter_key": "top_count",
+              "value_type": "integer",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 3,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "bottom_count",
+              "value_type": "integer",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 3,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_size",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 5,
+                "max": 5
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_history",
+              "value_type": "integer",
+              "current_value": 8,
+              "allowed_range": {
+                "min": 8,
+                "max": 8
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "liquidity_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 20,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_traded_value",
+              "value_type": "number",
+              "current_value": 10000000,
+              "allowed_range": {
+                "min": 10000000,
+                "max": 10000000
+              },
+              "step": 1
+            }
+          ],
+          "immutable_parameters": [
+            "min_size",
+            "min_history",
+            "liquidity_window",
+            "min_traded_value"
+          ]
+        }
+      }
+    },
+    {
+      "session_file": "3d840587-d2a6-42f9-ace2-c09f8e218d54.jsonl",
+      "answer_ts": "2026-12-01T06:14:09.652Z",
+      "model": "claude-opus-4-8",
+      "sid": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+      "ledger_event_id": 10233,
+      "ledger_event_ts": "2026-12-01T06:14:09.964448+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=screen_idea compiles to candidate_screen.v1 using gross_margin and revenue yoy filters/ranks; entry_idea is null so code applies its declared default (null entry/exit/strength with price-based signal).",
+      "low_lag_inputs": [
+        {
+          "name": "gross_margin",
+          "dataset": "tw_quarterly_statements",
+          "field": "gross_margin",
+          "availability_lag_days": 0
+        },
+        {
+          "name": "rev_yoy",
+          "dataset": "tw_monthly_revenue",
+          "field": "yoy",
+          "availability_lag_days": 0
+        }
+      ],
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "screen_idea compiles to candidate_screen.v1 using gross_margin and revenue yoy filters/ranks; entry_idea is null so code applies its declared default (null entry/exit/strength with price-based signal).",
+        "dataset": "tw_quarterly_statements",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "gross_margin",
+              "dataset": "tw_quarterly_statements",
+              "field": "gross_margin",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "rev_yoy",
+              "dataset": "tw_monthly_revenue",
+              "field": "yoy",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "close",
+              "dataset": "tw_price_daily",
+              "field": "close",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "ref": "close"
+          },
+          "entry": {
+            "long_when": null,
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": null,
+            "flat_when": null
+          },
+          "strength": {
+            "args": [
+              {
+                "ref": "gross_margin"
+              }
+            ],
+            "op": "clip01"
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "args": [
+                    {
+                      "ref": "gross_margin"
+                    },
+                    {
+                      "const_param": "min_gross_margin"
+                    }
+                  ],
+                  "op": "gt"
+                },
+                "refresh": "quarterly"
+              },
+              {
+                "kind": "filter",
+                "expression": {
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "min_rev_yoy"
+                    }
+                  ],
+                  "op": "gt"
+                },
+                "refresh": "monthly"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "ref": "rev_yoy"
+                },
+                "refresh": "monthly",
+                "side": "top",
+                "count": {
+                  "const_param": "count"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "min_size": 5,
+          "min_history_bars": 60,
+          "liquidity_window": 20,
+          "min_median_traded_value": 10000000,
+          "min_gross_margin": 60,
+          "min_rev_yoy": 0,
+          "count": 10
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "min_gross_margin",
+              "value_type": "number",
+              "current_value": 60,
+              "allowed_range": {
+                "min": 40,
+                "max": 70
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_rev_yoy",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": -20,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "count",
+              "value_type": "integer",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 5,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_size",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 1,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_history_bars",
+              "value_type": "integer",
+              "current_value": 60,
+              "allowed_range": {
+                "min": 20,
+                "max": 250
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "liquidity_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_median_traded_value",
+              "value_type": "number",
+              "current_value": 10000000,
+              "allowed_range": {
+                "min": 1000000,
+                "max": 100000000
+              },
+              "step": 1000000
+            }
+          ],
+          "immutable_parameters": []
+        }
+      }
+    },
+    {
+      "session_file": "99ef2171-7895-4584-a068-f4ee9928485c.jsonl",
+      "answer_ts": "2026-12-01T06:15:54.607Z",
+      "model": "claude-opus-4-8",
+      "sid": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+      "ledger_event_id": 10237,
+      "ledger_event_ts": "2026-12-01T06:15:54.924787+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Entry: long when monthly revenue yoy is strongly positive and same-day close price change is strongly positive (strong price response to good revenue news). Screen: select liquid large-cap stocks with record/strong revenue yoy, ranked by revenue growth. Market-sentiment-reversal and correction-phase",
+      "low_lag_inputs": [
+        {
+          "name": "rev_yoy",
+          "dataset": "tw_monthly_revenue",
+          "field": "yoy",
+          "availability_lag_days": 0
+        }
+      ],
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Entry: long when monthly revenue yoy is strongly positive and same-day close price change is strongly positive (strong price response to good revenue news). Screen: select liquid large-cap stocks with record/strong revenue yoy, ranked by revenue growth. Market-sentiment-reversal and correction-phase context are narrative and not expressible per-stock, so they are approximated by the revenue+price-response conditions.",
+        "dataset": "tw_monthly_revenue",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "rev_yoy",
+              "dataset": "tw_monthly_revenue",
+              "field": "yoy",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "close",
+              "dataset": "tw_price_daily",
+              "field": "close",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "op": "pct_change",
+            "args": [
+              {
+                "ref": "close"
+              },
+              {
+                "const_param": "price_response_window"
+              }
+            ]
+          },
+          "entry": {
+            "long_when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "rev_yoy_threshold"
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "op": "pct_change",
+                      "args": [
+                        {
+                          "ref": "close"
+                        },
+                        {
+                          "const_param": "price_response_window"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "price_response_threshold"
+                    }
+                  ]
+                }
+              ]
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold_bars"
+            },
+            "flat_when": null
+          },
+          "strength": {
+            "op": "clip01",
+            "args": [
+              {
+                "op": "pct_change",
+                "args": [
+                  {
+                    "ref": "close"
+                  },
+                  {
+                    "const_param": "price_response_window"
+                  }
+                ]
+              }
+            ]
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "screen_min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "screen_min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "screen_liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "screen_min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "screen_rev_yoy_min"
+                    }
+                  ]
+                },
+                "refresh": "monthly"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "ref": "rev_yoy"
+                },
+                "refresh": "monthly",
+                "side": "top",
+                "count": {
+                  "const_param": "screen_count"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "price_response_window": 1,
+          "rev_yoy_threshold": 0,
+          "price_response_threshold": 0.03,
+          "hold_bars": 5,
+          "screen_min_size": 4,
+          "screen_min_history_bars": 60,
+          "screen_liquidity_window": 20,
+          "screen_min_median_traded_value": 100000000,
+          "screen_rev_yoy_min": 0,
+          "screen_count": 20
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "price_response_window",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 5
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "rev_yoy_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 50
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "price_response_threshold",
+              "value_type": "number",
+              "current_value": 0.03,
+              "allowed_range": {
+                "min": 0,
+                "max": 0.1
+              },
+              "step": 0.01
+            },
+            {
+              "parameter_key": "hold_bars",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 1,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "screen_rev_yoy_min",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 50
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "screen_count",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 50
+              },
+              "step": 5
+            }
+          ],
+          "immutable_parameters": [
+            "screen_min_size",
+            "screen_min_history_bars",
+            "screen_liquidity_window",
+            "screen_min_median_traded_value"
+          ]
+        }
+      }
+    },
+    {
+      "session_file": "bebe6d86-0ee1-4906-a6b7-72874ea9aea8.jsonl",
+      "answer_ts": "2026-12-01T06:25:31.603Z",
+      "model": "claude-opus-4-8",
+      "sid": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+      "ledger_event_id": 10300,
+      "ledger_event_ts": "2026-12-01T06:25:32.019141+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days; dataset=tw_quarterly_statements; reason=Entry idea compiles to a quarterly gross-margin expansion AND revenue-acceleration long signal; screen idea compiles to filter+rank steps on PE and revenue YoY. All datasets/fields/operators are in the catalogue.",
+      "low_lag_inputs": [
+        {
+          "name": "gross_margin",
+          "dataset": "tw_quarterly_statements",
+          "field": "gross_margin",
+          "availability_lag_days": 0
+        },
+        {
+          "name": "rev_mom",
+          "dataset": "tw_monthly_revenue",
+          "field": "mom",
+          "availability_lag_days": 0
+        },
+        {
+          "name": "rev_yoy",
+          "dataset": "tw_monthly_revenue",
+          "field": "yoy",
+          "availability_lag_days": 0
+        }
+      ],
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Entry idea compiles to a quarterly gross-margin expansion AND revenue-acceleration long signal; screen idea compiles to filter+rank steps on PE and revenue YoY. All datasets/fields/operators are in the catalogue.",
+        "dataset": "tw_quarterly_statements",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "gross_margin",
+              "dataset": "tw_quarterly_statements",
+              "field": "gross_margin",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "rev_mom",
+              "dataset": "tw_monthly_revenue",
+              "field": "mom",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "rev_yoy",
+              "dataset": "tw_monthly_revenue",
+              "field": "yoy",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "pe_ratio",
+              "dataset": "tw_valuation_bwibbu",
+              "field": "pe_ratio",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "op": "and",
+            "args": [
+              {
+                "op": "gt",
+                "args": [
+                  {
+                    "op": "delta",
+                    "args": [
+                      {
+                        "ref": "gross_margin"
+                      },
+                      {
+                        "const_param": "gm_delta_window"
+                      }
+                    ]
+                  },
+                  {
+                    "const_param": "gm_expansion_threshold"
+                  }
+                ]
+              },
+              {
+                "op": "gt",
+                "args": [
+                  {
+                    "op": "delta",
+                    "args": [
+                      {
+                        "ref": "rev_mom"
+                      },
+                      {
+                        "const_param": "rev_accel_window"
+                      }
+                    ]
+                  },
+                  {
+                    "const_param": "rev_accel_threshold"
+                  }
+                ]
+              }
+            ]
+          },
+          "entry": {
+            "long_when": {
+              "op": "gt",
+              "args": [
+                {
+                  "ref": "signal"
+                },
+                {
+                  "const_param": "entry_threshold"
+                }
+              ]
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold_bars"
+            },
+            "flat_when": null
+          },
+          "strength": {
+            "op": "clip01",
+            "args": [
+              {
+                "op": "delta",
+                "args": [
+                  {
+                    "ref": "gross_margin"
+                  },
+                  {
+                    "const_param": "gm_delta_window"
+                  }
+                ]
+              }
+            ]
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "screen_min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "screen_min_history"
+              },
+              "liquidity_window": {
+                "const_param": "screen_liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "screen_min_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "screen_rev_yoy_min"
+                    }
+                  ]
+                },
+                "refresh": "monthly"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "ref": "pe_ratio"
+                },
+                "refresh": "daily",
+                "side": "top",
+                "count": {
+                  "const_param": "screen_count"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "gm_delta_window": 1,
+          "gm_expansion_threshold": 0,
+          "rev_accel_window": 1,
+          "rev_accel_threshold": 0,
+          "entry_threshold": 0,
+          "hold_bars": 189,
+          "screen_min_size": 1,
+          "screen_min_history": 252,
+          "screen_liquidity_window": 20,
+          "screen_min_traded_value": 10000000,
+          "screen_rev_yoy_min": 0,
+          "screen_count": 10
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "gm_delta_window",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 4
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "gm_expansion_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 5
+              },
+              "step": 0.5
+            },
+            {
+              "parameter_key": "rev_accel_window",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 6
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "rev_accel_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 10
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "hold_bars",
+              "value_type": "integer",
+              "current_value": 189,
+              "allowed_range": {
+                "min": 63,
+                "max": 252
+              },
+              "step": 21
+            },
+            {
+              "parameter_key": "screen_rev_yoy_min",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 50
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "screen_count",
+              "value_type": "integer",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 1,
+                "max": 50
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "screen_min_history",
+              "value_type": "integer",
+              "current_value": 252,
+              "allowed_range": {
+                "min": 60,
+                "max": 504
+              },
+              "step": 21
+            },
+            {
+              "parameter_key": "screen_liquidity_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 60
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "screen_min_traded_value",
+              "value_type": "number",
+              "current_value": 10000000,
+              "allowed_range": {
+                "min": 1000000,
+                "max": 100000000
+              },
+              "step": 1000000
+            },
+            {
+              "parameter_key": "screen_min_size",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 10
+              },
+              "step": 1
+            }
+          ],
+          "immutable_parameters": [
+            "entry_threshold",
+            "rev_accel_threshold",
+            "gm_expansion_threshold"
+          ]
+        }
+      }
+    },
+    {
+      "session_file": "0e3d3298-6eff-4970-adec-7d232ca58705.jsonl",
+      "answer_ts": "2026-12-01T06:44:08.039Z",
+      "model": "claude-opus-4-8",
+      "sid": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+      "ledger_event_id": 10323,
+      "ledger_event_ts": "2026-12-01T06:44:08.367282+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=",
+      "low_lag_inputs": [
+        {
+          "name": "rev_yoy",
+          "dataset": "tw_monthly_revenue",
+          "field": "yoy",
+          "availability_lag_days": 0
+        },
+        {
+          "name": "op_margin",
+          "dataset": "tw_quarterly_statements",
+          "field": "operating_margin",
+          "availability_lag_days": 0
+        }
+      ],
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": null,
+        "dataset": "tw_monthly_revenue",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "rev_yoy",
+              "dataset": "tw_monthly_revenue",
+              "field": "yoy",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "op_margin",
+              "dataset": "tw_quarterly_statements",
+              "field": "operating_margin",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "industry",
+              "dataset": "tw_industry_classification",
+              "field": "industry_code",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "args": [
+              {
+                "ref": "rev_yoy"
+              },
+              {
+                "const_param": "yoy_accel_window"
+              }
+            ],
+            "op": "delta"
+          },
+          "entry": {
+            "long_when": {
+              "args": [
+                {
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "yoy_double_digit_threshold"
+                    }
+                  ],
+                  "op": "gt"
+                },
+                {
+                  "args": [
+                    {
+                      "ref": "op_margin"
+                    },
+                    {
+                      "const_param": "op_margin_profit_threshold"
+                    }
+                  ],
+                  "op": "gt"
+                }
+              ],
+              "op": "and"
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "max_hold_bars"
+            },
+            "flat_when": {
+              "args": [
+                {
+                  "ref": "op_margin"
+                },
+                {
+                  "const_param": "op_margin_profit_threshold"
+                }
+              ],
+              "op": "lt"
+            }
+          },
+          "strength": {
+            "args": [
+              {
+                "args": [
+                  {
+                    "ref": "signal"
+                  }
+                ],
+                "op": "sign"
+              }
+            ],
+            "op": "clip01"
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "screen_min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "screen_min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "screen_liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "screen_min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "yoy_double_digit_threshold"
+                    }
+                  ],
+                  "op": "gt"
+                },
+                "refresh": "monthly"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "ref": "rev_yoy"
+                },
+                "refresh": "monthly",
+                "side": "top",
+                "count": {
+                  "const_param": "screen_rank_count"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "yoy_accel_window": 1,
+          "yoy_double_digit_threshold": 10,
+          "op_margin_profit_threshold": 0,
+          "max_hold_bars": 63,
+          "screen_min_size": 1,
+          "screen_min_history_bars": 60,
+          "screen_liquidity_window": 20,
+          "screen_min_median_traded_value": 10000000,
+          "screen_rank_count": 20
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "yoy_accel_window",
+              "value_type": "integer",
+              "current_value": 1,
+              "allowed_range": {
+                "min": 1,
+                "max": 6
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "yoy_double_digit_threshold",
+              "value_type": "number",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 0,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "op_margin_profit_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": -5,
+                "max": 10
+              },
+              "step": 0.5
+            },
+            {
+              "parameter_key": "max_hold_bars",
+              "value_type": "integer",
+              "current_value": 63,
+              "allowed_range": {
+                "min": 21,
+                "max": 252
+              },
+              "step": 21
+            },
+            {
+              "parameter_key": "screen_rank_count",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 50
+              },
+              "step": 5
+            }
+          ],
+          "immutable_parameters": [
+            "screen_min_size",
+            "screen_min_history_bars",
+            "screen_liquidity_window",
+            "screen_min_median_traded_value"
+          ]
+        }
+      }
+    },
+    {
+      "session_file": "159dd961-5671-4cba-bd79-5abcfa27a173.jsonl",
+      "answer_ts": "2026-12-01T06:44:24.177Z",
+      "model": "claude-opus-4-8",
+      "sid": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
+      "ledger_event_id": 10324,
+      "ledger_event_ts": "2026-12-01T06:44:24.464491+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Legacy card with no screen_idea or entry_idea; compiled rule_sketch as entry using monthly revenue YoY growth. Order backlog visibility is narrative-only with no catalogue field, so only the quantifiable positive-YoY condition is expressed.",
+      "low_lag_inputs": [
+        {
+          "name": "rev_yoy",
+          "dataset": "tw_monthly_revenue",
+          "field": "yoy",
+          "availability_lag_days": 0
+        }
+      ],
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Legacy card with no screen_idea or entry_idea; compiled rule_sketch as entry using monthly revenue YoY growth. Order backlog visibility is narrative-only with no catalogue field, so only the quantifiable positive-YoY condition is expressed.",
+        "dataset": "tw_monthly_revenue",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "rev_yoy",
+              "dataset": "tw_monthly_revenue",
+              "field": "yoy",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "ref": "rev_yoy"
+          },
+          "entry": {
+            "long_when": {
+              "args": [
+                {
+                  "ref": "rev_yoy"
+                },
+                {
+                  "const_param": "yoy_threshold"
+                }
+              ],
+              "op": "gt"
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold"
+            },
+            "flat_when": null
+          },
+          "strength": {
+            "args": [
+              {
+                "args": [
+                  {
+                    "ref": "rev_yoy"
+                  },
+                  {
+                    "const_param": "strength_scale"
+                  }
+                ],
+                "op": "div"
+              }
+            ],
+            "op": "clip01"
+          }
+        },
+        "parameters": {
+          "yoy_threshold": 0,
+          "hold": 60,
+          "strength_scale": 100
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "yoy_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "hold",
+              "value_type": "integer",
+              "current_value": 60,
+              "allowed_range": {
+                "min": 20,
+                "max": 252
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "strength_scale",
+              "value_type": "number",
+              "current_value": 100,
+              "allowed_range": {
+                "min": 20,
+                "max": 200
+              },
+              "step": 5
+            }
+          ],
+          "immutable_parameters": []
+        }
+      }
+    },
+    {
+      "session_file": "1d21f2be-c8dc-4c38-a925-9db5839e22e4.jsonl",
+      "answer_ts": "2026-12-01T06:53:55.233Z",
+      "model": "claude-opus-4-8",
+      "sid": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+      "ledger_event_id": 10332,
+      "ledger_event_ts": "2026-12-01T06:53:55.626152+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:inputs[2] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_market_institutional_flows; reason=Screen compiled from screen_idea: prefer fundamentally strong names (revenue growth, gross margin) and deprioritize high PE theme-only stocks. Entry compiled from entry_idea: long when foreign net shares turn less negative (improving) and index holds above its annual moving average; flat when foreig",
+      "low_lag_inputs": [
+        {
+          "name": "rev_yoy",
+          "dataset": "tw_monthly_revenue",
+          "field": "yoy",
+          "availability_lag_days": 0
+        },
+        {
+          "name": "gross_margin",
+          "dataset": "tw_quarterly_statements",
+          "field": "gross_margin",
+          "availability_lag_days": 0
+        }
+      ],
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Screen compiled from screen_idea: prefer fundamentally strong names (revenue growth, gross margin) and deprioritize high PE theme-only stocks. Entry compiled from entry_idea: long when foreign net shares turn less negative (improving) and index holds above its annual moving average; flat when foreign selling deteriorates.",
+        "dataset": "tw_market_institutional_flows",
+        "strategy_logic": {
+          "inputs": [
+            {
+              "name": "foreign_net",
+              "dataset": "tw_market_institutional_flows",
+              "field": "foreign_net_shares",
+              "availability_lag_days": 1
+            },
+            {
+              "name": "index_close",
+              "dataset": "tw_index_daily",
+              "field": "close",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "rev_yoy",
+              "dataset": "tw_monthly_revenue",
+              "field": "yoy",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "gross_margin",
+              "dataset": "tw_quarterly_statements",
+              "field": "gross_margin",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "pe",
+              "dataset": "tw_valuation_bwibbu",
+              "field": "pe_ratio",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "op": "delta",
+            "args": [
+              {
+                "ref": "foreign_net"
+              },
+              {
+                "const_param": "foreign_delta_window"
+              }
+            ]
+          },
+          "entry": {
+            "long_when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "op": "delta",
+                      "args": [
+                        {
+                          "ref": "foreign_net"
+                        },
+                        {
+                          "const_param": "foreign_delta_window"
+                        }
+                      ]
+                    },
+                    {
+                      "const_param": "foreign_improve_threshold"
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "index_close"
+                    },
+                    {
+                      "op": "ts_mean",
+                      "args": [
+                        {
+                          "ref": "index_close"
+                        },
+                        {
+                          "const_param": "annual_ma_window"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold_bars"
+            },
+            "flat_when": {
+              "op": "lt",
+              "args": [
+                {
+                  "op": "delta",
+                  "args": [
+                    {
+                      "ref": "foreign_net"
+                    },
+                    {
+                      "const_param": "foreign_delta_window"
+                    }
+                  ]
+                },
+                {
+                  "const_param": "foreign_improve_threshold"
+                }
+              ]
+            }
+          },
+          "strength": {
+            "op": "clip01",
+            "args": [
+              {
+                "op": "abs",
+                "args": [
+                  {
+                    "op": "delta",
+                    "args": [
+                      {
+                        "ref": "foreign_net"
+                      },
+                      {
+                        "const_param": "foreign_delta_window"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "kind": "factor_rule_v1",
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "screen_min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "screen_min_history"
+              },
+              "liquidity_window": {
+                "const_param": "screen_liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "screen_min_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "min_rev_yoy"
+                    }
+                  ]
+                },
+                "refresh": "monthly"
+              },
+              {
+                "kind": "filter",
+                "expression": {
+                  "op": "gt",
+                  "args": [
+                    {
+                      "ref": "gross_margin"
+                    },
+                    {
+                      "const_param": "min_gross_margin"
+                    }
+                  ]
+                },
+                "refresh": "quarterly"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "ref": "pe"
+                },
+                "refresh": "daily",
+                "side": "bottom",
+                "count": {
+                  "const_param": "screen_count"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "foreign_delta_window": 5,
+          "foreign_improve_threshold": 0,
+          "annual_ma_window": 240,
+          "hold_bars": 10,
+          "screen_min_size": 5,
+          "screen_min_history": 240,
+          "screen_liquidity_window": 20,
+          "screen_min_traded_value": 50000000,
+          "min_rev_yoy": 0,
+          "min_gross_margin": 0,
+          "screen_count": 30
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "foreign_delta_window",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 2,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "foreign_improve_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": -100000,
+                "max": 100000
+              },
+              "step": 10000
+            },
+            {
+              "parameter_key": "annual_ma_window",
+              "value_type": "integer",
+              "current_value": 240,
+              "allowed_range": {
+                "min": 120,
+                "max": 260
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "hold_bars",
+              "value_type": "integer",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 3,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_rev_yoy",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": -20,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_gross_margin",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 50
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "screen_count",
+              "value_type": "integer",
+              "current_value": 30,
+              "allowed_range": {
+                "min": 10,
+                "max": 100
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "screen_min_size",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 1,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "screen_min_history",
+              "value_type": "integer",
+              "current_value": 240,
+              "allowed_range": {
+                "min": 60,
+                "max": 260
+              },
+              "step": 10
+            },
+            {
+              "parameter_key": "screen_liquidity_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "screen_min_traded_value",
+              "value_type": "number",
+              "current_value": 50000000,
+              "allowed_range": {
+                "min": 10000000,
+                "max": 500000000
+              },
+              "step": 10000000
+            }
+          ],
+          "immutable_parameters": []
+        }
+      }
+    },
+    {
+      "session_file": "4de76433-90ed-4bcf-9bd2-075b07877147.jsonl",
+      "answer_ts": "2026-12-01T06:55:23.573Z",
+      "model": "claude-opus-4-8",
+      "sid": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+      "ledger_event_id": 10336,
+      "ledger_event_ts": "2026-12-01T06:55:23.913862+00:00",
+      "baseline_status": "not_expressible",
+      "baseline_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go; dataset=tw_monthly_revenue; reason=Screen selects textile/apparel candidates by grouping on industry and ranking on revenue YoY (share-gain proxy); entry goes long when monthly revenue YoY and quarterly gross margin both confirm positive growth, per the card's double-digit revenue and rising-margin thesis.",
+      "low_lag_inputs": [
+        {
+          "name": "rev_yoy",
+          "dataset": "tw_monthly_revenue",
+          "field": "yoy",
+          "availability_lag_days": 0
+        },
+        {
+          "name": "gross_margin",
+          "dataset": "tw_quarterly_statements",
+          "field": "gross_margin",
+          "availability_lag_days": 0
+        }
+      ],
+      "proposal": {
+        "outcome": "factor_rule",
+        "reason": "Screen selects textile/apparel candidates by grouping on industry and ranking on revenue YoY (share-gain proxy); entry goes long when monthly revenue YoY and quarterly gross margin both confirm positive growth, per the card's double-digit revenue and rising-margin thesis.",
+        "dataset": "tw_monthly_revenue",
+        "strategy_logic": {
+          "kind": "factor_rule_v1",
+          "inputs": [
+            {
+              "name": "rev_yoy",
+              "dataset": "tw_monthly_revenue",
+              "field": "yoy",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "gross_margin",
+              "dataset": "tw_quarterly_statements",
+              "field": "gross_margin",
+              "availability_lag_days": 0
+            },
+            {
+              "name": "industry_code",
+              "dataset": "tw_industry_classification",
+              "field": "industry_code",
+              "availability_lag_days": 0
+            }
+          ],
+          "signal": {
+            "args": [
+              {
+                "ref": "rev_yoy"
+              },
+              {
+                "const_param": "rev_yoy_threshold"
+              }
+            ],
+            "op": "sub"
+          },
+          "entry": {
+            "long_when": {
+              "args": [
+                {
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "rev_yoy_threshold"
+                    }
+                  ],
+                  "op": "gt"
+                },
+                {
+                  "args": [
+                    {
+                      "ref": "gross_margin"
+                    },
+                    {
+                      "const_param": "gross_margin_threshold"
+                    }
+                  ],
+                  "op": "gt"
+                }
+              ],
+              "op": "and"
+            },
+            "short_when": null
+          },
+          "exit": {
+            "max_holding_bars": {
+              "const_param": "hold_bars"
+            },
+            "flat_when": {
+              "args": [
+                {
+                  "ref": "rev_yoy"
+                },
+                {
+                  "const_param": "rev_yoy_threshold"
+                }
+              ],
+              "op": "lt"
+            }
+          },
+          "strength": {
+            "args": [
+              {
+                "args": [
+                  {
+                    "ref": "rev_yoy"
+                  },
+                  {
+                    "const_param": "rev_yoy_scale"
+                  }
+                ],
+                "op": "div"
+              }
+            ],
+            "op": "clip01"
+          },
+          "screen": {
+            "version": "candidate_screen.v1",
+            "min_size": {
+              "const_param": "min_size"
+            },
+            "eligibility": {
+              "min_history_bars": {
+                "const_param": "min_history_bars"
+              },
+              "liquidity_window": {
+                "const_param": "liquidity_window"
+              },
+              "min_median_traded_value": {
+                "const_param": "min_median_traded_value"
+              }
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "expression": {
+                  "args": [
+                    {
+                      "ref": "rev_yoy"
+                    },
+                    {
+                      "const_param": "rev_yoy_threshold"
+                    }
+                  ],
+                  "op": "gt"
+                },
+                "refresh": "monthly"
+              },
+              {
+                "kind": "rank",
+                "expression": {
+                  "ref": "rev_yoy"
+                },
+                "refresh": "monthly",
+                "side": "top",
+                "count": {
+                  "const_param": "top_count"
+                },
+                "group_by": {
+                  "industry_input": "industry_code"
+                }
+              }
+            ]
+          }
+        },
+        "parameters": {
+          "rev_yoy_threshold": 10,
+          "gross_margin_threshold": 0,
+          "rev_yoy_scale": 30,
+          "hold_bars": 126,
+          "min_size": 5,
+          "min_history_bars": 252,
+          "liquidity_window": 20,
+          "min_median_traded_value": 10000000,
+          "top_count": 10
+        },
+        "mutation_surface": {
+          "controls": [
+            {
+              "parameter_key": "rev_yoy_threshold",
+              "value_type": "number",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 0,
+                "max": 30
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "gross_margin_threshold",
+              "value_type": "number",
+              "current_value": 0,
+              "allowed_range": {
+                "min": 0,
+                "max": 50
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "rev_yoy_scale",
+              "value_type": "number",
+              "current_value": 30,
+              "allowed_range": {
+                "min": 10,
+                "max": 100
+              },
+              "step": 5
+            },
+            {
+              "parameter_key": "hold_bars",
+              "value_type": "integer",
+              "current_value": 126,
+              "allowed_range": {
+                "min": 20,
+                "max": 252
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "top_count",
+              "value_type": "integer",
+              "current_value": 10,
+              "allowed_range": {
+                "min": 1,
+                "max": 50
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_size",
+              "value_type": "integer",
+              "current_value": 5,
+              "allowed_range": {
+                "min": 1,
+                "max": 20
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_history_bars",
+              "value_type": "integer",
+              "current_value": 252,
+              "allowed_range": {
+                "min": 60,
+                "max": 504
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "liquidity_window",
+              "value_type": "integer",
+              "current_value": 20,
+              "allowed_range": {
+                "min": 5,
+                "max": 60
+              },
+              "step": 1
+            },
+            {
+              "parameter_key": "min_median_traded_value",
+              "value_type": "number",
+              "current_value": 10000000,
+              "allowed_range": {
+                "min": 1000000,
+                "max": 100000000
+              },
+              "step": 1000000
+            }
+          ],
+          "immutable_parameters": []
+        }
+      }
+    }
+  ],
+  "lag_20261201_cards": {
+    "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977": [
+      {
+        "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+        "digest": "sha256:0b0911f0a57ab7cc1bfada08f1a32bc5987fb89a89da4e8a224ac88aedbfda55",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 210,
+              "exact_text": "業者認為記憶體市況將趨於分歧，明年上半年DRAM供給恐將更缺，部分廠商採取惜售策略因應，NAND Flash後市相對緩和。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+              "start": 149
+            },
+            {
+              "end": 866,
+              "exact_text": "宇瞻表示，動態隨機存取記憶體（DRAM）廠產能優先分配給人工智慧（AI）應用，在產能排擠影響下，模組廠明年上半年DRAM缺貨情況恐將較今年加劇。因此預留部分貨源，以因應明年銷售需求，但須提列損失，影響第3季獲利表現。",
+              "source_record_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+              "start": 758
+            }
+          ],
+          "claim": "Taiwanese DRAM module makers face worsening DRAM shortages in H1 next year as DRAM capacity is prioritized for AI, leading some to hoard inventory, which pressures module-maker margins near-term but supports DRAM-exposed memory makers.",
+          "conditions": [
+            "DRAM supply remains constrained due to AI capacity prioritization",
+            "Consumer demand (phone/PC) softening limits module price pass-through",
+            "Low-cost inventory benefit continues to fade"
+          ],
+          "direction": "long_short",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 586,
+                "exact_text": "隨著記憶體價格漲幅已大，手機和個人電腦等消費市場需求趨緩，部分模組廠在產品漲價空間有限，原料成本持續上升，低價庫存效益趨緩影響下，第3季毛利率和獲利已面臨下滑壓力。",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+                "start": 504
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              }
+            ],
+            "statement": "Enter after Q3 earnings confirm the divergence: go long integrated DRAM producers reporting record margins and short module makers reporting sequential margin compression, as undersupply narrative builds into H1."
+          },
+          "horizon": "H1 next year (1-2 quarters)",
+          "mechanism": "DRAM foundry capacity is preferentially allocated to AI applications, squeezing out module makers' supply; rising input costs and fading low-cost inventory benefits compress module-maker gross margins, while persistent undersupply pushes DRAM prices higher, benefiting integrated DRAM producers like Nanya.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 586,
+                  "exact_text": "隨著記憶體價格漲幅已大，手機和個人電腦等消費市場需求趨緩，部分模組廠在產品漲價空間有限，原料成本持續上升，低價庫存效益趨緩影響下，第3季毛利率和獲利已面臨下滑壓力。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+                  "start": 504
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              "statement": "Module makers showing Q2-to-Q3 gross-margin decline will continue to see gross margins fall in the next quarter as low-cost inventory benefits fade.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 63,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 866,
+                  "exact_text": "宇瞻表示，動態隨機存取記憶體（DRAM）廠產能優先分配給人工智慧（AI）應用，在產能排擠影響下，模組廠明年上半年DRAM缺貨情況恐將較今年加劇。因此預留部分貨源，以因應明年銷售需求，但須提列損失，影響第3季獲利表現。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+                  "start": 758
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              "statement": "Integrated DRAM producers will show higher subsequent monthly revenue YoY growth than DRAM module makers, reflecting DRAM undersupply benefiting producers over squeezed module firms.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 42,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 210,
+                  "exact_text": "業者認為記憶體市況將趨於分歧，明年上半年DRAM供給恐將更缺，部分廠商採取惜售策略因應，NAND Flash後市相對緩和。",
+                  "source_record_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+                  "start": 149
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "The margin-divergence signal (producer high margin vs module margin decline) will predict relative stock price outperformance of DRAM producers over module makers.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 63,
+                "before": 0
+              }
+            }
+          ],
+          "rule_sketch": "Within memory sector, long integrated DRAM producers with high margins vs short module makers showing sequential gross-margin decline; condition on persistent DRAM undersupply regime.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 704,
+                "exact_text": "創見毛利率自第2季的77.03%，滑落至第3季的56.5%，每股純益也自第2季的27.7元，降至16.11元。宇瞻毛利率自第2季的51.25%，滑落至第3季的40.08%，每股純益自第2季的20.93元，降至15.34元。",
+                "source_record_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+                "start": 593
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "eps"
+              }
+            ],
+            "statement": "Step 1: Select Taiwan-listed memory names. Step 2: Separate integrated DRAM producers (high Q3 gross margin, record profit) from module makers. Step 3: Within module makers, identify those showing sequential gross-margin decline from Q2 to Q3."
+          },
+          "signal_inputs": [
+            "tw_quarterly_statements.gross_margin",
+            "tw_quarterly_statements.eps",
+            "tw_monthly_revenue.yoy",
+            "tw_valuation_bwibbu.pe_ratio"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan-listed memory makers and DRAM module/controller firms (e.g. Nanya, Winbond, Macronix, ADATA, Phison, Transcend, Apacer)"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+        "digest": "sha256:b7b819a5219b8c772f11f306e34adf8308071c57829fa6a55fefbf28e7b8bcc4",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 2299,
+              "exact_text": "測試2027續旺，法人看好2027年<a href=\"https://udn.com/search/tagging/2/%E7%87%9F%E6%94%B6\" rel=\"營收\" data-rel=\"/2/113679\" class=\"tag\"><strong>營收</strong></a>成長50%以上，毛利率維持60%以上",
+              "source_record_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+              "start": 2136
+            }
+          ],
+          "claim": "旺矽(6223) 受惠AI/HPC晶片測試需求升溫，法人預估2027年營收成長50%以上、毛利率維持60%以上，營運動能走強，後市展望正向。",
+          "conditions": [
+            "AI及HPC相關產品出貨比重持續提高",
+            "先進製程測試接點數持續增加",
+            "高階探針卡需求維持強勁",
+            "公司維持成本轉嫁能力"
+          ],
+          "direction": "long",
+          "horizon": "至2027年",
+          "mechanism": "先進製程晶片複雜度提高、測試接點數增加，推升高階探針卡需求；高附加價值產品出貨比重提高帶動毛利率改善，且公司具成本轉嫁能力，支撐獲利能力。",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 2490,
+                  "exact_text": "分析師指出，旺矽第3季毛利率達61.7%，優於上季的58.4%，單季稅後純益18.8億元，季增23%、年增114%，EPS為19.18元，顯示高階產品需求放量，帶動獲利能力顯著改善，單季毛利率突破60%，主要受惠AI及HPC相關產品出貨比重提高",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+                  "start": 2368
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              "statement": "旺矽季度毛利率在AI/HPC出貨比重提高帶動下，維持或高於60%水準。",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 2,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 4807,
+                  "exact_text": "由於AI及HPC晶片測試需求持續升溫，帶動測試介面大廠旺矽營運動能走強。隨先進製程晶片複雜度提高、測試接點數持續增加，旺矽高階探針卡需求維持強勁，第4季營收可望季增5至10%，第4季、明年毛利率有機會維持60%以上水準，營運成長動能延續至2027年",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+                  "start": 4683
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "mom"
+              },
+              "statement": "測試需求升溫使旺矽第4季營收季增5至10%，後續月營收年增維持正向。",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 4807,
+                  "exact_text": "由於AI及HPC晶片測試需求持續升溫，帶動測試介面大廠旺矽營運動能走強。隨先進製程晶片複雜度提高、測試接點數持續增加，旺矽高階探針卡需求維持強勁，第4季營收可望季增5至10%，第4季、明年毛利率有機會維持60%以上水準，營運成長動能延續至2027年",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+                  "start": 4683
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "營運動能走強與獲利能力改善，將帶動旺矽股價於消息確認後走高。",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 20,
+                "before": 1
+              }
+            }
+          ],
+          "rule_sketch": "篩選AI/HPC晶片測試供應鏈且營收年增與毛利率走升的個股，於獲利放量確認後做多。",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 2299,
+                "exact_text": "測試2027續旺，法人看好2027年<a href=\"https://udn.com/search/tagging/2/%E7%87%9F%E6%94%B6\" rel=\"營收\" data-rel=\"/2/113679\" class=\"tag\"><strong>營收</strong></a>成長50%以上，毛利率維持60%以上",
+                "source_record_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+                "start": 2136
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              }
+            ],
+            "statement": "篩選AI/HPC晶片測試介面(探針卡)供應鏈個股，聚焦毛利率維持60%以上且營收年增顯著的旺矽(6223)。"
+          },
+          "signal_inputs": [
+            "tw_monthly_revenue.yoy",
+            "tw_quarterly_statements.gross_margin",
+            "tw_quarterly_statements.eps",
+            "tw_price_daily.close"
+          ],
+          "testability": "testable",
+          "universe": "台股半導體測試介面(探針卡)供應鏈，聚焦旺矽(6223)"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+        "digest": "sha256:77140b6d328da3d34ff6c6258b8f18ef4108b94f3eb66cd5e7695c9131b8b8f6",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 5309,
+              "exact_text": "台積電昨天公布10月營收、第3季獲利及股利創新高，今天股價開高走高，終場大漲110元或4.81%",
+              "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+              "start": 5261
+            },
+            {
+              "end": 5721,
+              "exact_text": "10月台股隨著美國科技股修正，其實基本面沒有太大變化，改變的是市場情緒。10月回檔有兩大特色，一是利多不漲，像台積電公布財報出色卻漲不動",
+              "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+              "start": 5653
+            },
+            {
+              "end": 5862,
+              "exact_text": "市場情緒本週出現反轉，如輝達（NVIDIA）執行長黃仁勳婚外情事件，中間牽涉疑似間諜問題，這比英特爾財報還嚴重，但沒有感染其他半導體或AI科技族群全面重挫",
+              "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+              "start": 5785
+            }
+          ],
+          "claim": "A reversal in market sentiment, confirmed by strong price response to positive news (e.g. TSMC revenue), signals the end of a correction phase and a continued rebound in Taiwan equities led by large-cap tech.",
+          "conditions": [
+            "Prior correction phase driven by sentiment rather than fundamentals",
+            "Positive news (e.g. record monthly revenue) produces strong immediate positive price response",
+            "Negative news fails to trigger broad sector-wide declines"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 5913,
+                "exact_text": "台積電公布10月營收出色，今天股價立刻大漲回應。蔡明翰認為，台股10月以來的修正波已暫時告一段落",
+                "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+                "start": 5865
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Buy when a company reports record/strong monthly revenue and the stock responds with a strong same-day price gain, following a prior sentiment-driven correction."
+          },
+          "horizon": "days",
+          "mechanism": "During the October correction, the market ignored good news and over-reacted to bad news (sentiment-driven, not fundamental). When sentiment reverses, strong positive price reaction to good earnings/revenue news (TSMC up 4.81% on record revenue) and resistance to bad news indicates the correction has ended, enabling a broad rebound led by heavyweight tech stocks.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 5309,
+                  "exact_text": "台積電昨天公布10月營收、第3季獲利及股利創新高，今天股價開高走高，終場大漲110元或4.81%",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+                  "start": 5261
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "On days a large-cap tech stock reports record monthly revenue, the stock's same-day price change will be positive during a sentiment-reversal regime.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 1
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5913,
+                  "exact_text": "台股10月以來的修正波已暫時告一段落",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+                  "start": 5895
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "change_points"
+              },
+              "statement": "After the sentiment reversal, the index continues to rebound over the following days, with positive cumulative change points.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 3,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5721,
+                  "exact_text": "10月台股隨著美國科技股修正，其實基本面沒有太大變化，改變的是市場情緒。10月回檔有兩大特色，一是利多不漲，像台積電公布財報出色卻漲不動",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+                  "start": 5653
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "The same positive-revenue news produces a stronger price response in the sentiment-reversal regime than in the prior correction regime where good news was ignored.",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 0
+              }
+            }
+          ],
+          "rule_sketch": "Long large-cap tech when market sentiment reverses: positive revenue/earnings news produces strong same-day price gains and negative news fails to cause broad declines, after a prior correction.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 5309,
+                "exact_text": "台積電昨天公布10月營收、第3季獲利及股利創新高，今天股價開高走高，終場大漲110元或4.81%",
+                "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+                "start": 5261
+              },
+              {
+                "end": 5428,
+                "exact_text": "其他主要權值股方面，聯發科終場上漲160元或4.18%，收3990元；鴻海尾盤翻紅，小漲0.5元收242元；台達電上漲20元或1.57%，收在1295元",
+                "source_record_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+                "start": 5352
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Select large-cap technology stocks and high-priced stocks that are heavyweight index constituents (TSMC, MediaTek, Hon Hai, Delta), focusing on those reporting record monthly revenue."
+          },
+          "signal_inputs": [
+            "tw_monthly_revenue.yoy",
+            "tw_price_daily.close",
+            "tw_index_daily.change_points",
+            "tw_community_attention.engagement_weighted_sentiment"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan large-cap technology and high-priced stocks"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+        "digest": "sha256:09095ffed3f05326fda7fd8a38c4bb48fcbfa4974d9a4a928af5305774cd5d75",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 5452,
+              "exact_text": "毛利率擴張，主要來自產品組合改善，尤其是均熱片營收占比持續提升。",
+              "source_record_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+              "start": 5420
+            },
+            {
+              "end": 2881,
+              "exact_text": "健策是全球繪圖處理器（GPU）/特殊應用IC（ASIC）專案散熱產品的領導供應商，將受惠於晶片熱設計功耗（TDP）持續攀升的趨勢",
+              "source_record_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+              "start": 2817
+            }
+          ],
+          "claim": "Jentech (3653) earns rising gross margins and premium valuation as its high-customization vapor chamber (heat spreader) revenue mix climbs, driven by secular GPU/ASIC TDP increases.",
+          "conditions": [
+            "Continued rise in chip TDP",
+            "Increasing package warpage risk driving removable-lid heat spreader adoption",
+            "AI server demand not weaker than expected",
+            "Thermal spec upgrades not slower than expected"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 5393,
+                "exact_text": "健策第3季毛利率為 50%，高於前一季的46.8%及一年前的39%，創歷史新高",
+                "source_record_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+                "start": 5354
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "mom"
+              }
+            ],
+            "statement": "Enter long after the law-conference catalyst when the latest quarter shows gross margin expansion and revenue acceleration driven by the heat-spreader mix shift."
+          },
+          "horizon": "3Q-ahead (4Q this year to 3Q next year)",
+          "mechanism": "Rising chip thermal design power (TDP) and package warpage risk increase demand for highly customized vapor chambers and removable-lid heat spreaders. As these higher-value products grow as a share of Jentech's revenue mix, gross margin expands, supporting higher earnings and a premium valuation multiple.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 5452,
+                  "exact_text": "毛利率擴張，主要來自產品組合改善，尤其是均熱片營收占比持續提升。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+                  "start": 5420
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              "statement": "As the heat-spreader (vapor chamber) revenue mix continues to rise, Jentech's gross margin will continue to expand quarter-over-quarter.",
+              "test_kind": "dose_response",
+              "testability": "testable",
+              "window": {
+                "after": 90,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5610,
+                  "exact_text": "其中，插槽業務將受惠於新增客戶而進一步成長。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+                  "start": 5588
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              "statement": "With TDP rising and new socket customers added, Jentech's monthly revenue year-over-year growth will remain strongly positive into 2027.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 90,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5850,
+                  "exact_text": "下檔風險則包括全球 AI 伺服器需求弱於預期、散熱規格升級速度慢於預期等。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+                  "start": 5813
+                }
+              ],
+              "expected_sign": "-",
+              "observable": {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              "statement": "If global AI server demand weakens, the gross-margin expansion and premium multiple thesis breaks, so margins should contract in a weak-demand regime versus a strong-demand regime.",
+              "test_kind": "regime_split",
+              "testability": "testable",
+              "window": {
+                "after": 120,
+                "before": 0
+              }
+            }
+          ],
+          "rule_sketch": "Favor the stock when gross_margin expands quarter-over-quarter alongside revenue growth driven by product-mix shift toward high-margin heat spreaders, and when valuation multiple sits above historical range on rising forward EPS.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 2881,
+                "exact_text": "健策是全球繪圖處理器（GPU）/特殊應用IC（ASIC）專案散熱產品的領導供應商，將受惠於晶片熱設計功耗（TDP）持續攀升的趨勢",
+                "source_record_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+                "start": 2817
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_valuation_bwibbu",
+                "field": "pe_ratio"
+              },
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              }
+            ],
+            "statement": "Select Taiwan-listed heat-spreader/thermal supplier Jentech (3653), the leading supplier of GPU/ASIC thermal products whose vapor chamber (heat spreader) revenue share is rising."
+          },
+          "signal_inputs": [
+            "tw_quarterly_statements.gross_margin",
+            "tw_monthly_revenue.yoy",
+            "tw_valuation_bwibbu.pe_ratio",
+            "tw_monthly_revenue.mom",
+            "tw_quarterly_statements.eps"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan-listed thermal/heat-spreader supplier Jentech (3653)"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9910289:1b015781606c": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+        "digest": "sha256:3e48aef416b37544af7c31eec990bdf4964e4330e97967663a4b0c248689d837",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 2763,
+              "exact_text": "廠晉弘（6796）看好拋棄式<a href=\"https://udn.com/search/tagging/2/%E5%85%A7%E8%A6%96%E9%8F%A1\" rel=\"內視鏡\" data-rel=\"/2/239022\" class=\"tag\"><strong>內視鏡</strong></a>及遠距醫療商機，2027年",
+              "source_record_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+              "start": 2598
+            }
+          ],
+          "claim": "Chenghong (6796) 2027 revenue growth into double digits, driven by expanding disposable endoscope shipments and scale economics, should coincide with improving profitability (margins and earnings) and rising revenue momentum.",
+          "conditions": [
+            "Bronchoscope, arthroscope approvals translate into accelerated customer adoption in 2027",
+            "Unit cost reduction and operating expense control are achieved",
+            "Shipment scale expands as projected"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 5601,
+                "exact_text": "晉弘今年營運已逐步展現規模經濟效益，隨出貨規模擴大、毛利金額增加，加上營業費用控管，第3季本業已轉盈。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+                "start": 5550
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "operating_margin"
+              }
+            ],
+            "statement": "Enter long on 6796 after Q3 core operations turn profitable and as monthly revenue shows accelerating growth toward double-digit yoy, confirming scale economics."
+          },
+          "horizon": "2027 fiscal year (multi-quarter)",
+          "mechanism": "As bronchoscope and arthroscope products gain international sales approvals, the company accelerates customer adoption and expands medical consumable shipment volume; larger shipment scale plus lower unit cost and controlled operating expenses drive scale economies that improve gross margin amount and overall profitability, with Q3 core operations already turning profitable.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 5601,
+                  "exact_text": "晉弘今年營運已逐步展現規模經濟效益，隨出貨規模擴大、毛利金額增加，加上營業費用控管，第3季本業已轉盈。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+                  "start": 5550
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_quarterly_statements",
+                "field": "operating_margin"
+              },
+              "statement": "Scale economics and operating expense control should improve the company's operating margin over subsequent quarters.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 252,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5649,
+                  "exact_text": "將持續拓展客戶及擴大出貨，讓營收成長進一步反映在獲利表現上",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+                  "start": 5620
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_quarterly_statements",
+                "field": "eps"
+              },
+              "statement": "Improving profitability from scale economics should be reflected in rising quarterly EPS.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 252,
+                "before": 0
+              }
+            }
+          ],
+          "rule_sketch": "Track monthly revenue yoy/mom and quarterly gross_margin, operating_margin, eps for 6796; expect accelerating revenue and improving margins as shipments scale.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 2692,
+                "exact_text": "廠晉弘（6796）看好拋棄式<a href=\"https://udn.com/search/tagging/2/%E5%85%A7%E8%A6%96%E9%8F%A1\" rel=\"內視鏡\"",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+                "start": 2598
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_industry_classification",
+                "field": "industry_code"
+              },
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              }
+            ],
+            "statement": "Identify Chenghong (6796), a Taiwan medical device maker focused on disposable endoscopes with expanding international approvals and shipment scale."
+          },
+          "signal_inputs": [
+            "tw_monthly_revenue.yoy",
+            "tw_monthly_revenue.mom",
+            "tw_quarterly_statements.gross_margin",
+            "tw_quarterly_statements.operating_margin",
+            "tw_quarterly_statements.eps"
+          ],
+          "testability": "testable",
+          "universe": "Single stock: Chenghong 晉弘 (6796), Taiwan medical device maker"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
+        "digest": "sha256:c744b482ad64a43971679f1745a5fc2f46a974d41b4be0ef4755fa88b25c9d5f",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 2822,
+              "exact_text": "受惠全球半導體大廠持續擴廠，現有站點產品需求增加，目前在手訂單能見度已拉長至2027年第4季。",
+              "source_record_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
+              "start": 2775
+            },
+            {
+              "end": 5773,
+              "exact_text": "根據資料，佳宸科技累計前10月自結合併營收新台幣19.4億元，提前超越2025年全年15.4億元營收",
+              "source_record_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
+              "start": 5723
+            }
+          ],
+          "claim": "Chia-Chen Technology's revenue growth driven by semiconductor fab expansion demand and order visibility extended to Q4 2027 implies continued strong year-over-year revenue growth in coming months.",
+          "conditions": [
+            "Order backlog visibility extended to Q4 2027",
+            "New Guanyin plants raising monthly capacity over 50%",
+            "Cumulative 10-month 2026 revenue already exceeded full-year 2025 revenue"
+          ],
+          "direction": "long",
+          "horizon": "3-12 months",
+          "mechanism": "Global semiconductor fab expansion increases demand for wet cleaning process equipment at existing sites; Chia-Chen has order backlog visibility extended to Q4 2027 and new plants raising monthly capacity over 50%, so revenue should keep rising year-over-year as this backlog is delivered.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 5773,
+                  "exact_text": "根據資料，佳宸科技累計前10月自結合併營收新台幣19.4億元，提前超越2025年全年15.4億元營收",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
+                  "start": 5723
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              "statement": "Monthly revenue year-over-year growth should remain positive in the months following this announcement, reflecting the strong order backlog.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 60,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5707,
+                  "exact_text": "7月承租觀音一廠，預計第4季投產；觀音二廠預計2027年第1季投產，預期兩廠投產後，月產能可提升超過50%，緩解現有設備交付瓶頸。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
+                  "start": 5642
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "revenue"
+              },
+              "statement": "Reported monthly revenue levels should rise after new plant capacity comes online, reflecting the over 50% capacity increase.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 120,
+                "before": 20
+              }
+            }
+          ],
+          "rule_sketch": "Favor the stock when monthly revenue year-over-year growth is positive and order backlog visibility is long.",
+          "signal_inputs": [
+            "tw_monthly_revenue.yoy",
+            "tw_monthly_revenue.revenue",
+            "tw_monthly_revenue.mom"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan semiconductor wet-clean equipment supplier (Chia-Chen Technology, emerging stock board)"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+        "digest": "sha256:75a6e309db4f3f0b98f366ed7d4903fd068f337a8338608f3beccf64ba37838a",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 6130,
+              "exact_text": "若美國經濟數據未進一步強化Fed鷹派政策預期，加上外資賣壓逐步收斂，台股有機會延續築底反彈；反之，若美債殖利率與美元再度走高、AI科技股重新承壓，指數仍可能面臨較大幅度震盪。",
+              "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+              "start": 6043
+            }
+          ],
+          "claim": "After Taiwan's weighted index undergoes rapid correction, if US economic data does not further reinforce Fed hawkish expectations and foreign investor selling pressure converges, the index can extend a bottoming rebound; otherwise it faces larger swings.",
+          "conditions": [
+            "Index has undergone rapid correction releasing high-valuation pressure",
+            "US jobs/economic data does not further reinforce Fed hawkish expectations",
+            "Foreign investor selling pressure gradually converges",
+            "AI/semiconductor stocks do not come under renewed pressure"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 5823,
+                "exact_text": "短線操作宜避免在指數大幅反彈後追高，並持續觀察外資等資金動向、大型權值股能否穩定領軍、美債殖利率與美元走勢，以及指數能否有效站穩年線，作為判斷市場是否真正止穩的重要訊號。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                "start": 5738
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_market_institutional_flows",
+                "field": "foreign_net_shares"
+              },
+              {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              }
+            ],
+            "statement": "Avoid chasing highs after a large index rebound; wait for signals of stabilization such as converging foreign selling, large-cap weighted stocks leading steadily, and the index effectively holding its annual moving average before buying."
+          },
+          "horizon": "short-term (1-2 weeks)",
+          "mechanism": "Taiwan equities are in a high-volatility bottoming phase after rapid correction. Market focus shifts from themes to fundamentals; foreign capital flows, Fed policy expectations driven by US jobs data, and whether AI/semiconductor stocks stabilize directly drive Taiwan's AI supply chain and index direction. Converging foreign selling plus non-hawkish data supports rebound; rising US yields/USD and renewed AI pressure risk larger swings.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 6130,
+                  "exact_text": "若美國經濟數據未進一步強化Fed鷹派政策預期，加上外資賣壓逐步收斂，台股有機會延續築底反彈；反之，若美債殖利率與美元再度走高、AI科技股重新承壓，指數仍可能面臨較大幅度震盪。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                  "start": 6043
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_index_daily",
+                "field": "close"
+              },
+              "statement": "When foreign investor net selling converges (becomes less negative), the Taiwan weighted index tends to rise over the following days, consistent with the mechanism that converging foreign selling supports a bottoming rebound.",
+              "test_kind": "lead_lag",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 5
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5823,
+                  "exact_text": "短線操作宜避免在指數大幅反彈後追高，並持續觀察外資等資金動向、大型權值股能否穩定領軍、美債殖利率與美元走勢，以及指數能否有效站穩年線，作為判斷市場是否真正止穩的重要訊號。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                  "start": 5738
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_market_institutional_flows",
+                "field": "foreign_net_shares"
+              },
+              "statement": "Days with larger foreign net selling are associated with lower subsequent index returns, as persistent foreign selling pressure drives larger downside swings.",
+              "test_kind": "dose_response",
+              "testability": "testable",
+              "window": {
+                "after": 5,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5439,
+                  "exact_text": "近期AI科技股震盪加劇，市場對AI資本支出與實際獲利貢獻檢視日益嚴格，美國大型科技股及半導體族群能否止穩，也將直接牽動台灣AI供應鏈與半導體族群的投資氣氛。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                  "start": 5361
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "US large-cap tech/semiconductor stabilization leads Taiwan's semiconductor supply-chain stocks in the same direction, reflecting the stated linkage between US tech and Taiwan's AI supply chain.",
+              "test_kind": "cross_symbol_sign",
+              "testability": "testable",
+              "window": {
+                "after": 1,
+                "before": 1
+              }
+            }
+          ],
+          "rule_sketch": "In a post-correction bottoming regime, go long the index when foreign net flows turn less negative and US data is non-hawkish; reduce exposure when foreign selling and index volatility rise.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 5983,
+                "exact_text": "中長期仍可留意AI、先進製程、先進封裝、高速傳輸及AI伺服器等具結構性需求支撐的領域。不過，在市場由題材驅動逐漸回歸基本面的環境下，選股應更重視營收成長、毛利率、現金流及實質獲利能力，並適度降低僅具題材、但缺乏獲利支撐的高估值個股曝險。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+                "start": 5865
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              {
+                "dataset": "tw_valuation_bwibbu",
+                "field": "pe_ratio"
+              }
+            ],
+            "statement": "Focus on the Taiwan weighted index and the AI/advanced-process/advanced-packaging/high-speed-transmission/AI-server supply chain and large-cap weighted stocks, preferring names with revenue growth, gross margin, cash flow and real earnings while reducing exposure to high-valuation theme-only stocks lacking earnings support."
+          },
+          "signal_inputs": [
+            "tw_market_institutional_flows.foreign_net_shares",
+            "tw_index_daily.close",
+            "tw_macro_cbc.policy_rate",
+            "tw_price_daily.close"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan weighted index and AI/semiconductor supply chain, large-cap weighted stocks"
+        }
+      }
+    ],
+    "collector:collector-news-rss:news-udn-9910695:84f8de422bd8": [
+      {
+        "source_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+        "digest": "sha256:a8e409f149cf28ee859c3105a1c298e83f908ef4483e2efe3fb66ead3051aede",
+        "card": {
+          "cited_spans": [
+            {
+              "end": 2648,
+              "exact_text": "自大客戶爭取更多市占，成長動能延續至2027年上半年，加上印尼三廠投產後，自有成衣產能增加15%",
+              "source_record_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+              "start": 2600
+            },
+            {
+              "end": 2819,
+              "exact_text": "法人</strong></a>預期，明年營運可望雙位數增長，產品組合優化帶動平均單價及出貨量同步成長，調高投資評等及",
+              "source_record_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+              "start": 2761
+            }
+          ],
+          "claim": "Ruhong (1476) is gaining market share with its two largest customers and outgrowing peer Shenzhou International, which should translate into double-digit revenue and margin growth through 2027H1 and beyond, supporting price outperformance.",
+          "conditions": [
+            "Key customers (e.g. Nike) sustaining double-digit growth",
+            "High-margin Wellness and vertical-integration mix rising",
+            "Indonesia plant 3 reaches mass production in 2027Q4"
+          ],
+          "direction": "long",
+          "entry_idea": {
+            "cited_spans": [
+              {
+                "end": 5429,
+                "exact_text": "法人預估，第4季高毛利率客戶比重增加，垂直整合比重提升及產品漲價延續，帶動毛利率季增，並帶動單季獲利為全年高點。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+                "start": 5373
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              }
+            ],
+            "statement": "Enter long after monthly revenue confirms double-digit YoY growth with rising ASP and gross margin, as Q4 is guided to be the full-year profit peak on expanding high-margin mix and continued price hikes."
+          },
+          "horizon": "through 2027H1",
+          "mechanism": "Demand from key customers (e.g. Nike growing double-digits while rivals decline) lets Ruhong win share; rising ASPs from product price hikes, a richer high-margin Wellness mix, and greater vertical integration lift gross margin, while new Indonesia plant 3 adds ~15% apparel capacity to sustain double-digit revenue momentum.",
+          "origin": "news",
+          "predictions": [
+            {
+              "cited_spans": [
+                {
+                  "end": 2819,
+                  "exact_text": "法人</strong></a>預期，明年營運可望雙位數增長，產品組合優化帶動平均單價及出貨量同步成長，調高投資評等及",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+                  "start": 2761
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              "statement": "Ruhong's monthly revenue YoY will show double-digit growth in coming months as new customer share and ASP rise.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 60,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 5429,
+                  "exact_text": "法人預估，第4季高毛利率客戶比重增加，垂直整合比重提升及產品漲價延續，帶動毛利率季增，並帶動單季獲利為全年高點。",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+                  "start": 5373
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_quarterly_statements",
+                "field": "gross_margin"
+              },
+              "statement": "Quarterly gross margin will rise quarter-over-quarter as high-margin customer mix and vertical integration increase, with Q4 profit the full-year peak.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 90,
+                "before": 0
+              }
+            },
+            {
+              "cited_spans": [
+                {
+                  "end": 2819,
+                  "exact_text": "法人</strong></a>預期，明年營運可望雙位數增長，產品組合優化帶動平均單價及出貨量同步成長，調高投資評等及",
+                  "source_record_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+                  "start": 2761
+                }
+              ],
+              "expected_sign": "+",
+              "observable": {
+                "dataset": "tw_price_daily",
+                "field": "close"
+              },
+              "statement": "Following the analyst rating and target-price upgrade on these market-share and growth drivers, Ruhong's share price will outperform over the subsequent weeks.",
+              "test_kind": "event_window",
+              "testability": "testable",
+              "window": {
+                "after": 20,
+                "before": 5
+              }
+            }
+          ],
+          "rule_sketch": "Prefer the stock when monthly revenue YoY and quarterly gross margin are rising with accelerating ASP/mix; momentum thesis runs through 2027H1.",
+          "screen_idea": {
+            "cited_spans": [
+              {
+                "end": 5540,
+                "exact_text": "法人指出，儒鴻今年來自兩大客戶營收年增表現優於客戶自身，亦優於競爭對手申洲國際，上半年毛利率表現亦佳，主因在於耐吉雙位數成長，相較同業雙位數衰退，顯示在大客戶中持續取得市占。",
+                "source_record_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+                "start": 5453
+              }
+            ],
+            "signal_inputs": [
+              {
+                "dataset": "tw_monthly_revenue",
+                "field": "yoy"
+              },
+              {
+                "dataset": "tw_industry_classification",
+                "field": "industry_code"
+              }
+            ],
+            "statement": "Select Taiwan textile/apparel maker Ruhong (1476), identified as gaining market share with its two largest customers and outperforming peer Shenzhou International."
+          },
+          "signal_inputs": [
+            "tw_monthly_revenue.yoy",
+            "tw_quarterly_statements.gross_margin",
+            "tw_price_daily.close",
+            "tw_quarterly_statements.eps"
+          ],
+          "testability": "testable",
+          "universe": "Taiwan-listed textile/apparel maker Ruhong (1476) vs peer Shenzhou International"
+        }
+      }
+    ]
   }
 }

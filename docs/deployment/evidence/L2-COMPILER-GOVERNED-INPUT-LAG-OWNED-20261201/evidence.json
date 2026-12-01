@@ -1,0 +1,333 @@
+{
+  "task_id": "L2-COMPILER-GOVERNED-INPUT-LAG-OWNED-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "root_cause_class": "RC2 / existing discovery class; finishes merged #8106/#8150; no register edits",
+  "implementation": {
+    "prompt_contract": "catalogue_summary() adds min_availability_lags derived directly from list_feature_definitions(), grouped by dataset when all fields share one (min, unit) and per-field otherwise (tw_macro_cbc, tw_macro_dgbas). build_compile_prompt() states the exact rule for day-unit (availability_lag_days >= governed minimum) and minute-unit (availability_lag_days: 0 and availability_lag_minutes >= governed minimum) inputs. proposal_contract_example() stays valid and uses catalogue lag.",
+    "prompt_delta": {
+      "prompt_delta_bytes": 2060,
+      "prompt_delta_est_tokens": "686-687",
+      "prompt_plus_schema_est_tokens_after": "10238-11190 (cap 40000; all_within_input_limit=true)",
+      "extraction_prompt_unaffected": "build_hypothesis_prompt() projects only datasets and builtin_fields from catalogue_summary(), so extraction_input_digest() and cached extraction answers are unchanged."
+    },
+    "canonicalization": "_canonical_governed_input_lags() runs on the private copy after _pair_defaults() and before Draft7Validator(_PROPOSAL_SCHEMA) and validate_factor_rule_logic(). For each strategy_logic.inputs[] entry whose (dataset, field) is in get_feature_definition(): day-unit inputs with missing, null, or 0 <= availability_lag_days < min_availability_lag_days are raised to min_availability_lag_days; minute-unit inputs get availability_lag_days=0 when missing or null and availability_lag_minutes raised to min_availability_lag when missing, null, or < min_availability_lag. Values at or above minimum are never lowered. Wrong types (bool, string, float), negative integers, non-zero availability_lag_days on minute-unit inputs, availability_lag_minutes on day-unit inputs, and uncatalogued inputs are left untouched to fail with their existing named reasons. Screen inputs share strategy_logic.inputs[] (validate_screen checks declared_inputs and does not declare a separate inputs list), so screen and entry inputs receive identical treatment.",
+    "metric": "rule_drafts.artifact.raised_governed_input_lags (and CompileOutcome.artifact['raised_governed_input_lags']), recorded directly alongside converted_one_point_controls from #8167. One bounded integer per existing draft artifact (0 <= value <= len(inputs)); excluded from rule_fingerprint so raised and explicitly-lagged equivalent rules deduplicate identically.",
+    "retry_code": "l2_compiler_governed_input_lag_owned_20261201",
+    "retry": "Registered in FIXED_DEFECT_REATTEMPT_OUTCOMES and COMPILER_ONLY_DEFECTS in hypothesis_card.py; matched strictly against the machine reason before '; dataset=' via _matches_governed_lag_machine_reason() for full day/minute forms, the bare stable availability_lag_days form, and exact 90-char historical truncations. Unchanged DistillationWorker consumes this registry to reopen once per fix, retire cached compile_outcomes via retire_fixed_shape_outcome(), reuse the retained ledger card with zero card calls, and enforce 3/day, 6/total, and 400/day limits while excluding model-declared not_expressible and needs_data.",
+    "other_per_input_validator_values_not_owned": [
+      {
+        "field": "strategy_logic.inputs[].name",
+        "validator_rule": "Required valid identifier ^[A-Za-z][A-Za-z0-9_]*$, not reserved 'signal', unique across inputs[], and referenced consistently by expressions and screen steps.",
+        "disposition": "Model-owned semantic binding. Compiler must not invent or rename input identifiers because expressions and screen steps reference them by name."
+      },
+      {
+        "field": "strategy_logic.inputs[].dataset",
+        "validator_rule": "Required non-empty string present in the governed feature catalogue; must satisfy frequency isolation (minute datasets vs daily price datasets, matching parameters.bar_frequency) and industry_input must use tw_industry_classification.",
+        "disposition": "Model-owned trading content. Uncatalogued datasets map to needs_data demand accounting; compiler never fabricates data sources."
+      },
+      {
+        "field": "strategy_logic.inputs[].field",
+        "validator_rule": "Required non-empty string present in the governed feature catalogue for dataset; industry_input must use industry_code.",
+        "disposition": "Model-owned trading content. Unknown fields fail closed as unknown_field or unknown_screen_input; compiler never guesses field mappings."
+      },
+      {
+        "field": "strategy_logic.inputs[].availability_lag_days (non-zero on minute-unit or invalid type/negative)",
+        "validator_rule": "Must be a non-negative integer; must be 0 on minute-unit features.",
+        "disposition": "Only missing/null is set to 0 on minute-unit; a positive non-zero day lag on a minute-unit input is never lowered, and wrong types/negatives are never coerced."
+      },
+      {
+        "field": "strategy_logic.inputs[].availability_lag_minutes (on day-unit or invalid type/negative)",
+        "validator_rule": "Must be a non-negative integer and allowed only on minute-unit features.",
+        "disposition": "Not removed from day-unit inputs and wrong types/negatives are never coerced; keeps failing with existing named reasons."
+      },
+      {
+        "field": "screen.steps[].refresh vs input release_cadence (related screen per-input check)",
+        "validator_rule": "validate_screen() requires each referenced input to have a governed release_cadence and rejects step.refresh faster than any referenced input's release_cadence.",
+        "disposition": "Already sent in catalogue_summary()['screen']['release_cadences']; not silently altered because changing screen rebalance cadence alters strategy trading semantics."
+      },
+      {
+        "field": "parameters.bar_frequency vs intraday inputs (related strategy-level check)",
+        "validator_rule": "validate_factor_rule_logic() requires declared intraday bar_frequency to match declared INTRADAY_PRICE_VOLUME_DATASETS and forbids mixing daily price inputs.",
+        "disposition": "Model-owned strategy timeframe; never silently coerced between daily and intraday frequencies."
+      }
+    ]
+  },
+  "recorded_answers": {
+    "fixture": "services/source_ingestion/tests/fixtures/hypothesis_compile_live_recorded.json",
+    "fixture_sha256": "14169bdeaae7acc6f26382023bda507f4b6b0d7a8ce23f35e930fd7fcc71b013",
+    "provenance": {
+      "source_file": "/home/chloe_ong_dev_cctech_support_com/claude-evidence/l2-compile-residuals-20261201/lag_answers_20261201.jsonl",
+      "sha256": "07d14fb3f35ed2a376a1252c840e72b5dedae14cf7411284290d473c1e9fe63e",
+      "replay_report_sha256": "827369895e342ae84c3134aab2d608ceb829e91b3a00a9a70394710118000e89",
+      "model": "claude-opus-4-8",
+      "capture": "2026-12-01 OpenClaw structured-extraction session answers correlated to hosted ledger events within 1 second; ledger cards read-only at 2026-12-01T11:49:23.866597+00:00",
+      "shared_prompt_metrics": "prompt_delta_bytes=+2060, prompt_delta_est_tokens=686-687, prompt_plus_schema_delta_est_tokens=+685, max_input_tokens=40000, all_within_input_limit=true, converted_one_point_controls_on_compiled=0"
+    },
+    "replays": [
+      {
+        "session_file": "788027d1-753c-44c9-821e-40fa14a9808e.jsonl",
+        "answer_ts": "2026-12-01T06:10:23.238Z",
+        "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+        "ledger_event_id": 10232,
+        "outcome": "not_expressible",
+        "machine_reason": "conflicting_control_and_immutable:['liquidity_window', 'min_history', 'min_size', 'min_traded_value']",
+        "raised_lags": null,
+        "prompt_bytes": "23287->25347",
+        "est_tokens_with_schema": 10951
+      },
+      {
+        "session_file": "3d840587-d2a6-42f9-ace2-c09f8e218d54.jsonl",
+        "answer_ts": "2026-12-01T06:14:09.652Z",
+        "source_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+        "ledger_event_id": 10233,
+        "outcome": "compiled",
+        "machine_reason": "",
+        "raised_lags": 2,
+        "prompt_bytes": "22493->24553",
+        "est_tokens_with_schema": 10686
+      },
+      {
+        "session_file": "99ef2171-7895-4584-a068-f4ee9928485c.jsonl",
+        "answer_ts": "2026-12-01T06:15:54.607Z",
+        "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+        "ledger_event_id": 10237,
+        "outcome": "not_expressible",
+        "machine_reason": "omitted_screen_idea_input:tw_price_daily.close",
+        "raised_lags": null,
+        "prompt_bytes": "23265->25325",
+        "est_tokens_with_schema": 10944
+      },
+      {
+        "session_file": "bebe6d86-0ee1-4906-a6b7-72874ea9aea8.jsonl",
+        "answer_ts": "2026-12-01T06:25:31.603Z",
+        "source_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+        "ledger_event_id": 10300,
+        "outcome": "not_expressible",
+        "machine_reason": "conflicting_control_and_immutable:['gm_expansion_threshold', 'rev_accel_threshold']",
+        "raised_lags": null,
+        "prompt_bytes": "22807->24867",
+        "est_tokens_with_schema": 10791
+      },
+      {
+        "session_file": "0e3d3298-6eff-4970-adec-7d232ca58705.jsonl",
+        "answer_ts": "2026-12-01T06:44:08.039Z",
+        "source_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+        "ledger_event_id": 10323,
+        "outcome": "not_expressible",
+        "machine_reason": "omitted_screen_idea_input:tw_industry_classification.industry_code",
+        "raised_lags": null,
+        "prompt_bytes": "22811->24871",
+        "est_tokens_with_schema": 10792
+      },
+      {
+        "session_file": "159dd961-5671-4cba-bd79-5abcfa27a173.jsonl",
+        "answer_ts": "2026-12-01T06:44:24.177Z",
+        "source_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
+        "ledger_event_id": 10324,
+        "outcome": "compiled",
+        "machine_reason": "",
+        "raised_lags": 1,
+        "prompt_bytes": "21149->23209",
+        "est_tokens_with_schema": 10238
+      },
+      {
+        "session_file": "1d21f2be-c8dc-4c38-a925-9db5839e22e4.jsonl",
+        "answer_ts": "2026-12-01T06:53:55.233Z",
+        "source_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+        "ledger_event_id": 10332,
+        "outcome": "compiled",
+        "machine_reason": "",
+        "raised_lags": 2,
+        "prompt_bytes": "24003->26063",
+        "est_tokens_with_schema": 11190
+      },
+      {
+        "session_file": "4de76433-90ed-4bcf-9bd2-075b07877147.jsonl",
+        "answer_ts": "2026-12-01T06:55:23.573Z",
+        "source_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+        "ledger_event_id": 10336,
+        "outcome": "compiled",
+        "machine_reason": "",
+        "raised_lags": 2,
+        "prompt_bytes": "23113->25173",
+        "est_tokens_with_schema": 10893
+      }
+    ],
+    "result": "4 compiled (raised_governed_input_lags: 1, 2, 2, 2; higher lag foreign_net=1 preserved), 2 omitted_screen_idea_input (content failures: tw_price_daily.close, tw_industry_classification.industry_code), 2 conflicting_control_and_immutable (explicit dual-membership rejection from #8167). Zero failures for 'is below governed minimum'; no trading content fabricated."
+  },
+  "predeploy_readonly_measurement": {
+    "captured_at": "2026-12-01T11:49:23.866597+00:00",
+    "read_only": true,
+    "capture_command": "timeout 50 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/google_compute_engine chloe_ong_dev_cctech_support_com@35.194.154.62 sudo docker exec -i pantheon-strategy-distillation-worker-1 python - < /tmp/hosted_ro_lag_query.py",
+    "capture_query_sha256": "d8574eb5d7ad719298de7e3392a9951d986ecdf91ea3fa89289a8baf2ab064d0",
+    "capture_result_sha256": "ebea4c2fcaf04114f84ca9da2f662cf7743bcba8e3fd0fd8735f47c7589d4e99",
+    "counts": {
+      "matching_closed_rows": 8,
+      "all_lag_outbox_count": 8,
+      "compiler_lag_failures": 8,
+      "retained_cards": 8,
+      "eligible_before_global_cap": 8,
+      "can_reopen_now": 0,
+      "daily_calls_2026_11_30": "400/400 (compile_calls=80, unavailable=3, sources=309)",
+      "daily_calls_2026_12_01": "400/400 (compile_calls=99, unavailable=10, sources=345, unsent=1)",
+      "row_invariants": "all 8 rows have status=skipped, pruned_at=null, retained_card=true, matches_fix=true, untried_fix=true, eligible_before_global_cap=true, disposition=daily_global_cap"
+    },
+    "candidates": [
+      {
+        "job_id": "distill-f94dfc905485f3ade86838fe",
+        "source_id": "collector:collector-news-rss:news-cna-202611150073-aspx:a5fcfc981977",
+        "card_key": "5146b7b7528edb91283d34f493886ddb",
+        "attempts": "total=4,today=2",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days"
+      },
+      {
+        "job_id": "distill-0b8dccb8cc08c55172cf4e3e",
+        "source_id": "collector:collector-news-rss:news-udn-9907615:eaa116ebca0a",
+        "card_key": "5a869465088a501861aa4a380dfda422",
+        "attempts": "total=4,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days"
+      },
+      {
+        "job_id": "distill-7dce72141b9192876267a534",
+        "source_id": "collector:collector-news-rss:news-udn-9871858:7e3c66fc5891",
+        "card_key": "2fd98fc2b3369b47bb7e27d752a03de3",
+        "attempts": "total=4,today=2",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
+      },
+      {
+        "job_id": "distill-9ca9786cb8363b9d7f460d12",
+        "source_id": "collector:collector-news-rss:news-udn-9909486:b5e11db76dd3",
+        "card_key": "e2d3ec5046766076e7b4e7b5efef4c21",
+        "attempts": "total=4,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_quarterly_statements.gross_margin) availability_lag_days"
+      },
+      {
+        "job_id": "distill-c3293c5a3272ae6fb960efc8",
+        "source_id": "collector:collector-news-rss:news-udn-9910289:1b015781606c",
+        "card_key": "5468815e9ef0129e0f5b8a07ffd25072",
+        "attempts": "total=3,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
+      },
+      {
+        "job_id": "distill-5cda7b6fbd0fb9fab66fc3de",
+        "source_id": "collector:collector-news-rss:news-udn-9910174:c9a53d5cf976",
+        "card_key": "2ec7da9916f5e77cc7dcb25bb0249ac0",
+        "attempts": "total=3,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
+      },
+      {
+        "job_id": "distill-b1c0753e623dbf685e91997f",
+        "source_id": "collector:collector-news-rss:news-udn-9910495:ab6b27d84d93",
+        "card_key": "c3ec0bab51a8954269383be73123bb55",
+        "attempts": "total=4,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[2] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
+      },
+      {
+        "job_id": "distill-d5da415ecbc9a842519413b4",
+        "source_id": "collector:collector-news-rss:news-udn-9910695:84f8de422bd8",
+        "card_key": "09f4bf8c4f7da9016b7b532613ba46c4",
+        "attempts": "total=3,today=1",
+        "machine_reason": "invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is below go"
+      }
+    ],
+    "interaction_with_8150_and_8167": {
+      "8150_market_rows_open": 24,
+      "8150_market_cards_mentioning_nonzero_lag_datasets": 12,
+      "8150_empty_node_rows_open": 3,
+      "8150_empty_node_cards_mentioning_nonzero_lag_datasets": 0,
+      "8150_null_schema_rows_open": 1,
+      "8150_null_schema_cards_mentioning_nonzero_lag_datasets": 0,
+      "8167_numeric_rows_open": 4,
+      "8167_numeric_cards_mentioning_nonzero_lag_datasets": 1,
+      "analysis": "At PR time (2026-12-01 11:49Z, before #8150/#8167 deploy), 8 latest-version closed rows match this fix (all with retained cards, within 3/day and 6/total limits; 0 reopen immediately while 2026-12-01 daily budget is 400/400). If #8150 and #8167 deploy before this task, up to 13 additional reopened rows (12 from #8150 market + 1 from #8167 numeric whose retained cards reference tw_monthly_revenue, tw_quarterly_statements, or tw_macro_*) can hit availability_lag_days=0 and increase this rule's reopen set from 8 up to 21. If this task deploys in the same release as #8150/#8167, those 13 rows receive governed lags on their #8150/#8167 recompile and never fail lag validation, keeping this rule's reopen count at 8."
+    }
+  },
+  "runtime_budget": {
+    "new_writer_table_file_job_or_cadence": false,
+    "cadence": "Existing distillation controller/compiler and per-fix reattempt cadence unchanged; no new job or polling loop.",
+    "hosted_scale": "At measurement (2026-12-01 11:49Z): 8 matching closed rows with retained cards (up to 21 if #8150/#8167 deploy ahead of this fix), all within 3/day and 6/total per-source limits; 0 reopen while 2026-12-01 global cap is 400/400. Zero card extraction calls on reopen.",
+    "growth_per_day": "At most one fix-code entry in existing priority_reason history per reopened source and one bounded integer (raised_governed_input_lags) inside each existing rule_drafts.artifact JSON. All extraction + compile calls remain capped at 400/day, 3/source/day, 6/source lifetime.",
+    "cap_cleanup": "Existing outbox terminal payload pruning and draft/ledger lifecycle apply unchanged. No new persistent writer or storage owner."
+  },
+  "validation": {
+    "status": "passed on origin/dev base 48e374547; all bounded foreground validation batches exited 0",
+    "commands": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py -k 'governed_lag or eight_recorded_lag' --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "7 passed, 51 deselected in 3.83s; includes replay of all 8 recorded answers and read-only hosted probe"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_worker.py -k governed_lag --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "3 passed, 136 deselected in 7.99s; covers selector (all reason forms), cache retirement, limits, exclusions, and zero-card-call worker recompile"
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_semantic_extraction_admission.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "420 passed, 3 warnings in 95.08s"
+      },
+      {
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_feature_catalogue.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "50 passed in 4.50s"
+      },
+      {
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_semantic_extraction.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "40 passed in 4.76s"
+      },
+      {
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/registry/tests/test_strategy_artifact_bar_frequency.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "128 passed, 1 warning in 6.17s"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0
+      }
+    ]
+  },
+  "review": {
+    "required": "Codex exact-head review through canonical supervisor handoff; no self-approval",
+    "status": "pending handoff"
+  },
+  "hosted_acceptance": {
+    "status": "pending deployment and first full 24h observation; source review is not hosted acceptance",
+    "run": "Extract read_only_python from this JSON and execute with python -B inside deployed strategy-distillation-worker. SWITCH_AT is the exact hosted manifest switch; END_AT=SWITCH_AT+24h. Set L2_LEDGER=/data/source-ingest/l2_extraction_ledger.sqlite, COMPILER_DB=/data/source-ingest/hypothesis_compiler.sqlite, QUEUE_DB=/data/source-ingest/distill_job_queue.jsonl and SEED_STORE to the deployed seed store. No migrations, paid calls, queue reopens or writes.",
+    "read_only_python": "\"\"\"Read-only first-24h proof. Set SWITCH_AT, END_AT, L2_LEDGER, COMPILER_DB,\nQUEUE_DB, SEED_STORE. Execute with python -B; no constructors, calls or writes.\nIncomplete windows and absent drafts never pass.\n\"\"\"\nimport collections, datetime, json, os, re, sqlite3, time\nfrom pathlib import Path\nfrom services.source_ingestion.hypothesis_compiler import card_key\nfrom services.source_ingestion.hypothesis_card import COMPILER_GOVERNED_INPUT_LAG_DEFECT, fixed_defect_for_skip_reason\nfrom services.source_ingestion.distillation_worker import _fix_history\n\nstart, end = [datetime.datetime.fromisoformat(os.environ[k].replace(\"Z\", \"+00:00\")) for k in (\"SWITCH_AT\", \"END_AT\")]\nassert start.tzinfo and end.tzinfo and 0 < (end - start).total_seconds() <= 86400\nwindow = (start.isoformat(), end.isoformat())\ndeadline = time.monotonic() + 30\nconnections = []\n\ndef ro(key):\n    c = sqlite3.connect(Path(os.environ[key]).resolve().as_uri() + \"?mode=ro\", uri=True)\n    c.row_factory = sqlite3.Row\n    c.execute(\"PRAGMA query_only=ON\")\n    c.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)\n    c.execute(\"BEGIN\")\n    connections.append(c)\n    return c\n\ndef bounded(cursor, cap=5000):\n    rows = cursor.fetchmany(cap + 1)\n    assert len(rows) <= cap, \"read bound exceeded; no partial proof\"\n    return rows\n\ndef category(event):\n    status, detail = event[\"outcome\"], event[\"detail\"]\n    if status == \"not_expressible\":\n        return \"model_declared_not_expressible\" if detail.startswith(\"model_declared_not_expressible\") else \"validator_rejected\"\n    if status == \"needs_data\":\n        return \"needs_data_empty_dataset\" if \"; dataset=; reason=\" in detail else \"needs_data_catalogue_or_card\"\n    return status\n\ndef is_lag_below_min(event):\n    if event[\"outcome\"] != \"not_expressible\":\n        return False\n    machine = event[\"detail\"].split(\"; dataset=\", 1)[0]\n    if \"is below governed minimum\" in machine and (\"availability_lag_days\" in machine or \"availability_lag_minutes\" in machine):\n        return True\n    defect = fixed_defect_for_skip_reason(\"hypothesis_not_expressible: \" + event[\"detail\"])\n    return defect is not None and defect.code == COMPILER_GOVERNED_INPUT_LAG_DEFECT\n\ntry:\n    ledger, compiler, queue = [ro(k) for k in (\"L2_LEDGER\", \"COMPILER_DB\", \"QUEUE_DB\")]\n    events = [dict(r) for r in bounded(ledger.execute(\n        \"SELECT id,ts,source_id,outcome,detail FROM events WHERE julianday(ts)>=julianday(?) AND julianday(ts)<julianday(?) AND outcome IN ('compiled','support_added','not_expressible','needs_data','proposer_failed') ORDER BY id\",\n        window,\n    ))]\n    outcomes = collections.Counter(category(e) for e in events)\n    reasons = collections.Counter(e[\"detail\"].split(\"; dataset=\", 1)[0] for e in events if category(e) == \"validator_rejected\")\n    lag_failures = [e for e in events if is_lag_below_min(e)]\n    failures = collections.Counter(\n        (re.search(r\"OPENCLAW_[A-Z_]+\", e[\"detail\"]).group(0) if re.search(r\"OPENCLAW_[A-Z_]+\", e[\"detail\"]) else e[\"detail\"].split(\":\", 1)[0])\n        for e in events if e[\"outcome\"] == \"proposer_failed\"\n    )\n    drafts = []\n    for row in bounded(compiler.execute(\n        \"SELECT fingerprint,artifact,support_count,first_seen FROM rule_drafts WHERE julianday(first_seen)>=julianday(?) AND julianday(first_seen)<julianday(?)\",\n        window,\n    )):\n        artifact = json.loads(row[\"artifact\"])\n        drafts.append({\n            \"fingerprint\": row[\"fingerprint\"],\n            \"support_count\": row[\"support_count\"],\n            \"first_seen\": row[\"first_seen\"],\n            \"raised_governed_input_lags\": artifact.get(\"raised_governed_input_lags\"),\n            \"converted_one_point_controls\": artifact.get(\"converted_one_point_controls\"),\n        })\n    candidates = bounded(queue.execute(\n        \"SELECT job_id,source_id,source_digest,status,skip_reason,seed_id,registry_id,priority_reason FROM distillation_outbox WHERE priority_reason LIKE ?\",\n        (\"%\" + COMPILER_GOVERNED_INPUT_LAG_DEFECT + \"%\",),\n    ))\n    reopened = []\n    for row in candidates:\n        if not start.timestamp() <= _fix_history(row[\"priority_reason\"]).get(COMPILER_GOVERNED_INPUT_LAG_DEFECT, 0) < end.timestamp():\n            continue\n        item = dict(row)\n        card = ledger.execute(\"SELECT card FROM cards WHERE source_id=? AND digest=?\", (row[\"source_id\"], row[\"source_digest\"])).fetchone()\n        cached = compiler.execute(\"SELECT status,reason,fingerprint FROM compile_outcomes WHERE card_key=?\", (card_key(json.loads(card[0])),)).fetchone() if card else None\n        item[\"compile_outcome\"] = dict(cached) if cached else None\n        item[\"compile_events\"] = [e for e in events if e[\"source_id\"] == row[\"source_id\"]]\n        reopened.append(item)\n    fingerprints = {d[\"fingerprint\"] for d in drafts}\n    seeds = []\n    seed_path = Path(os.environ[\"SEED_STORE\"])\n    assert seed_path.stat().st_size <= 128 * 1024 * 1024, \"seed read byte bound exceeded\"\n    with seed_path.open() as stream:\n        for n, line in enumerate(stream, 1):\n            assert n <= 20000 and time.monotonic() <= deadline, \"seed read bound exceeded\"\n            if not line.strip():\n                continue\n            seed = json.loads(line)\n            fp = seed.get(\"metadata\", {}).get(\"hypothesis_card\", {}).get(\"factor_rule_v1\", {}).get(\"rule_fingerprint\")\n            if fp in fingerprints:\n                sid = seed.get(\"seed_id\")\n                reg_rows = bounded(queue.execute(\n                    \"SELECT DISTINCT registry_id FROM distillation_outbox WHERE seed_id=? AND registry_id IS NOT NULL AND registry_id<>''\",\n                    (sid,),\n                ))\n                seeds.append({\n                    \"seed_id\": sid,\n                    \"rule_fingerprint\": fp,\n                    \"source_ids\": seed.get(\"source_ids\"),\n                    \"registry_ids\": [r[\"registry_id\"] for r in reg_rows],\n                })\n    daily_calls = [dict(r) for r in bounded(ledger.execute(\n        \"SELECT day,n,compile_calls,cap FROM calls WHERE day>=? AND day<=?\",\n        (start.date().isoformat(), end.date().isoformat()),\n    ))]\n    full_day = (end - start).total_seconds() == 86400 and datetime.datetime.now(datetime.timezone.utc) >= end\n    completed_reopened = all(r[\"compile_events\"] and r[\"compile_outcome\"] for r in reopened)\n    stage_passed = (\n        full_day\n        and bool(drafts)\n        and not lag_failures\n        and completed_reopened\n        and all(d[\"raised_governed_input_lags\"] is not None for d in drafts)\n        and fingerprints <= {s[\"rule_fingerprint\"] for s in seeds}\n        and bool(daily_calls)\n        and all(r[\"n\"] <= r[\"cap\"] <= 400 for r in daily_calls)\n    )\n    print(json.dumps({\n        \"window\": window,\n        \"full_24h_observed\": full_day,\n        \"outcomes\": dict(outcomes),\n        \"validator_reasons\": dict(reasons),\n        \"proposer_failed_by_error_code\": dict(failures),\n        \"governed_lag_failures\": lag_failures,\n        \"rule_drafts_created\": len(drafts),\n        \"drafts\": drafts,\n        \"strategy_seed_matches\": seeds,\n        \"reopened_rows\": reopened,\n        \"daily_calls\": daily_calls,\n        \"remaining_reasons\": [e for e in events if e[\"outcome\"] in (\"not_expressible\", \"needs_data\", \"proposer_failed\")],\n        \"stage_passed\": stage_passed,\n    }, ensure_ascii=False))\nfinally:\n    for c in connections:\n        c.close()\n",
+    "scope": "Completed compile calls in the first 24h; outcomes split into compiled, support_added, model-declared not_expressible, needs_data (empty dataset separate from catalogue/card), each validator reason, and proposer_failed by error code; zero below-governed-minimum lag failures; raised_governed_input_lags per compiled draft; rule drafts, matching strategy seeds and registry_ids; reopened rows and their outcomes; daily cap compliance.",
+    "pass_conditions": "Full elapsed 24h, at least one draft created, all created drafts have raised_governed_input_lags and matching strategy seeds, zero below-governed-minimum lag failures on availability_lag_days or availability_lag_minutes, each observed reopened row has a completed compile event/outcome, daily calls within <=400 cap. Otherwise report remaining_reasons and stage_passed=false.",
+    "observed": null
+  },
+  "residual_findings": [
+    {
+      "owner": "RC2 discovery class coordinator / existing compiler-content lane",
+      "source": "2026-12-01T06:15:54.607Z (news-udn-9871858) and 2026-12-01T06:44:08.039Z (news-udn-9910289) recorded answers",
+      "reason": "omitted_screen_idea_input:tw_price_daily.close; omitted_screen_idea_input:tw_industry_classification.industry_code",
+      "disposition": "Model omitted required card screen_idea inputs from screen.steps. Content failure; no trading condition fabricated."
+    },
+    {
+      "owner": "RC2 discovery class coordinator / compiler proposer contract (#8167 lane)",
+      "source": "2026-12-01T06:10:23.238Z (news-cna-202611150073-aspx) and 2026-12-01T06:25:31.603Z (news-udn-9909486) recorded answers",
+      "reason": "conflicting_control_and_immutable:['liquidity_window', 'min_history', 'min_size', 'min_traded_value']; conflicting_control_and_immutable:['gm_expansion_threshold', 'rev_accel_threshold']",
+      "disposition": "Both answers were generated before #8167 deployed (prompt did not yet state immutable_parameters is non-numeric only). #8167 explicitly requires rejecting dual control+immutable membership; preserve that rule and re-observe after #8167 + this task deploy."
+    },
+    {
+      "owner": "RC2 discovery hosted acceptance lane",
+      "reason": "#8150 and #8167 have not yet deployed on hosted dev; 13 of their reopened rows reference non-zero-lag datasets and 2026-12-01 daily budget is 400/400.",
+      "disposition": "No manual reopen/call. Existing controller drains per-fix eligible rows within caps after deployment; observe first 24h via read_only_python probe."
+    },
+    {
+      "owner": "RC3 storage owner / existing ledger-draft retention class",
+      "reason": "Pre-existing ledger events, rule_drafts, and draft_support have no retention in code (carried forward from #8150/#8167).",
+      "disposition": "No new writer added here; keep in RC3 retention class."
+    },
+    {
+      "owner": "Task owner and hosted delivery coordinator",
+      "reason": "Deployed exact version and completed first-24h hosted observation do not exist for this task head yet.",
+      "disposition": "Do not report accepted or terminal done until deployed and first-24h read-only probe passes."
+    }
+  ]
+}

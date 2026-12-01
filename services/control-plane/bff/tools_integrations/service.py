@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse
 from services.control_plane.bff.auth.policy import bff_me_tenant_payload
 from services.control_plane.bff.command_adapters.contracts import resolve_final_idempotency_key
 from services.control_plane.bff.core.owner_reads import selected_tenant
+from .capability_catalog import tool_records, skill_records
 
 from services.control_plane.bff.models import (
     ActionCommandStatus,
@@ -1007,18 +1008,10 @@ class IntegrationsService:
         return self.read_store_fixture_records("mcp_tools")
 
     def merged_tool_records(self) -> List[Dict[str, Any]]:
-        return self.merge_registry_records(
-            self.tool_fixture_records(),
-            [],
-            ("tool_id", "id"),
-        )
+        return tool_records(self._read_store, stored_records=self.tool_fixture_records())
 
     def merged_skill_records(self) -> List[Dict[str, Any]]:
-        return self.merge_registry_records(
-            self.skill_fixture_records(),
-            [],
-            ("skill_id", "id"),
-        )
+        return skill_records(stored_records=self.skill_fixture_records())
 
     def merged_mcp_server_records(self) -> List[Dict[str, Any]]:
         return self.merge_registry_records(
