@@ -20,7 +20,7 @@
     "turn_input_bytes_budget": 65536,
     "packet_list_bound": 64,
     "quarter_valued_points_kept": 5,
-    "projection": "Drop underscore keys recursively only within telemetry summaries; lineage/mark_refs/*_lineage and last_lifecycle_identity.metadata become source_ref+sha256. Retain the newest daily row with full original values after projection, plus original count, hash, first/last as_of and runtime source_ref.",
+    "projection": "Drop underscore keys recursively only within telemetry summaries; lineage/mark_refs/*_lineage and last_lifecycle_identity.metadata become source_ref+sha256. Only top-level runtime-summary daily series (named pool_risk_snapshots, pool_observations, instrument_counterfactuals, or lists entirely of as_of-stamped rows) retain the newest row plus original count/hash/first/last as_of/source_ref. Positions never use the daily tail cut, even when dated. Arrays nested inside retained rows keep the existing PACKET_LIST_BOUND rule, including limits and breaches.",
     "failure_semantics": "Before broker registration or model call, reject complete initial/revision prompts above 65536 UTF-8 bytes with turn_input_budget_exceeded. Case files and mandate are never truncated. Client timeout, HTTP 408/504 and gateway aborts become agent_turn_timeout. Other cycle failure reasons remain unchanged; unknown transport errors are sanitized before storing the failed turn.",
     "diagnostics": "turn_input_bytes, largest_observe_keys (five top-level keys), turn_elapsed_ms and sanitized turn.elapsed_ms on timeout; revision_turn_input_bytes and revision_turn_elapsed_ms for a revision."
   },
@@ -28,7 +28,8 @@
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_cron_ooda_closure.py",
       "exit_code": 0,
-      "result": "130 passed, 1 existing StarletteDeprecationWarning in 95.12s; includes gateway plugin/broker integration after local npm ci --include=dev and npm run build"
+      "result": "130 passed, 1 existing StarletteDeprecationWarning in 95.12s; includes gateway plugin/broker integration after local npm ci --include=dev and npm run build",
+      "scope": "Original c92fde846 implementation, before review rework; current rework verification recorded separately."
     },
     {
       "command": "git diff --check",
@@ -51,17 +52,19 @@
   "synthetic": {
     "kind": "local structural fixtures, not hosted acceptance",
     "ninety_trading_days": {
-      "pool_risk_snapshot_bytes": 1847,
+      "pool_risk_snapshot_bytes": 1891,
       "lineage_payload_chars_per_position": 8578,
       "turn_prompt_bytes_by_days": {
-        "2": 6535,
-        "10": 6539,
-        "90": 6539
-      }
+        "2": 7270,
+        "10": 7274,
+        "90": 7274
+      },
+      "positions_count": 3,
+      "breaches_per_latest_snapshot": 2
     },
     "december_first_shape": {
       "input_telemetry_bytes": 76570,
-      "projected_telemetry_bytes": 4209,
+      "projected_telemetry_bytes": 4944,
       "threshold_bytes": 20000
     }
   },
@@ -77,17 +80,17 @@
         "packet_id": "ooda-persona-5a4f312b372a844dad1134b68a043bdcfae89b2004657fb5d64e32b2e662895e",
         "packet_created_at": "2026-12-01T10:00:42Z",
         "telemetry_bytes_before": 72476,
-        "telemetry_bytes_after": 22247,
+        "telemetry_bytes_after": 24453,
         "observe_bytes_before": 91199,
-        "observe_bytes_after": 40970,
+        "observe_bytes_after": 43176,
         "packet_payload_bytes_before": 125846,
-        "packet_payload_bytes_after": 75617,
+        "packet_payload_bytes_after": 77823,
         "turn_input_bytes_before": 100779,
-        "turn_input_bytes_after_by_observe_delta": 50550,
+        "turn_input_bytes_after_by_observe_delta": 52756,
         "largest_projected_observe_keys": [
           {
             "key": "telemetry",
-            "bytes": 22247
+            "bytes": 24453
           },
           {
             "key": "books",
@@ -106,7 +109,9 @@
             "bytes": 1580
           }
         ],
-        "projection_idempotent": true
+        "projection_idempotent": true,
+        "positions_count_before": 1,
+        "positions_count_after": 1
       },
       {
         "persona_id": "persona-6507750312870d03a241",
@@ -114,17 +119,17 @@
         "packet_id": "ooda-persona-774b342caefe38054b1f35e0c702c2c9acec7f1c8cbd7853681f7d297883c62c",
         "packet_created_at": "2026-12-01T10:03:51Z",
         "telemetry_bytes_before": 76570,
-        "telemetry_bytes_after": 21997,
+        "telemetry_bytes_after": 23958,
         "observe_bytes_before": 101429,
-        "observe_bytes_after": 46856,
+        "observe_bytes_after": 48817,
         "packet_payload_bytes_before": 123258,
-        "packet_payload_bytes_after": 68685,
+        "packet_payload_bytes_after": 70646,
         "turn_input_bytes_before": 114725,
-        "turn_input_bytes_after_by_observe_delta": 60152,
+        "turn_input_bytes_after_by_observe_delta": 62113,
         "largest_projected_observe_keys": [
           {
             "key": "telemetry",
-            "bytes": 21997
+            "bytes": 23958
           },
           {
             "key": "meeting_actions",
@@ -143,7 +148,9 @@
             "bytes": 2107
           }
         ],
-        "projection_idempotent": true
+        "projection_idempotent": true,
+        "positions_count_before": 1,
+        "positions_count_after": 1
       },
       {
         "persona_id": "persona-ee7112a829d38b9135ac",
@@ -151,17 +158,17 @@
         "packet_id": "ooda-persona-1729294da824eb8bf2bc24c368e7619d3ed60a9fe43a8ac084ce31fa0b426e21",
         "packet_created_at": "2026-12-01T10:07:43Z",
         "telemetry_bytes_before": 67720,
-        "telemetry_bytes_after": 22219,
+        "telemetry_bytes_after": 24431,
         "observe_bytes_before": 86379,
-        "observe_bytes_after": 40878,
+        "observe_bytes_after": 43090,
         "packet_payload_bytes_before": 121753,
-        "packet_payload_bytes_after": 76252,
+        "packet_payload_bytes_after": 78464,
         "turn_input_bytes_before": 95952,
-        "turn_input_bytes_after_by_observe_delta": 50451,
+        "turn_input_bytes_after_by_observe_delta": 52663,
         "largest_projected_observe_keys": [
           {
             "key": "telemetry",
-            "bytes": 22219
+            "bytes": 24431
           },
           {
             "key": "books",
@@ -180,7 +187,9 @@
             "bytes": 1598
           }
         ],
-        "projection_idempotent": true
+        "projection_idempotent": true,
+        "positions_count_before": 1,
+        "positions_count_after": 1
       }
     ]
   },
@@ -191,8 +200,8 @@
     "cadence": "Existing weekday daily cycle at 10:00Z: one terminal packet per enrolled persona/run; three trading personas on current hosted dev. Existing claim record is collapsed by packet_id.",
     "count": "3 terminal packets per trading day, about 90 at the existing 30-day retention window; additional existing cron runs/retries remain subject to 1000-record cap.",
     "daily_packet_payload_bytes_before": 370857,
-    "daily_packet_payload_bytes_after_projection": 220554,
-    "cap": "Each dispatched initial/revision prompt <=65536 UTF-8 bytes; oversized intact case files/mandates fail without a model call. Runtime list payloads retain one row; quarter summary retains five valued rows. Scalar fields are preserved and can still cause a named budget failure. Persisted store uses existing 30-day/1000-record caps, not a new absolute packet byte cap.",
+    "daily_packet_payload_bytes_after_projection": 226933,
+    "cap": "Each dispatched initial/revision prompt <=65536 UTF-8 bytes; oversized intact case files/mandates fail without a model call. Top-level runtime daily series retain one row; other arrays retain the existing 64-entry bound, and quarter summaries retain five valued rows. Scalar fields are preserved and can still cause a named budget failure. Persisted store uses existing 30-day/1000-record caps, not a new absolute packet byte cap.",
     "cleanup": "Existing append_ooda_packet / compact_ooda_packet_store pruning, deduplication and replay watermark unchanged; temporary local read-only packet copy removed after evidence extraction.",
     "storage_manifest": "docs/operations/storage-manifest.json already registers /data/bff/ooda_packets.json and ooda_packets.jsonl; no new storage destination. The old ~10KB estimate is stale (see residual)."
   },
@@ -236,12 +245,51 @@
     {
       "owner_domain": "persona-loop",
       "register_class": "Unbounded data reaches the model",
-      "finding": "The exact 12/01 hosted telemetry projects to 21997-22247 bytes, exceeding the 20000-byte structural-fixture threshold; the synthetic 76570-byte hosted-shape fixture passes. Remaining fields include mark calendar evidence, lifecycle identity fields, virtual-book facts and five valued quarter points, which the acceptance explicitly preserves. All three complete original prompts replay below 65536 bytes (50550/60152/50451). Do not claim the exact hosted telemetry is below 20000. A smaller exact-telemetry ceiling needs agreement on further field projection, not silent truncation."
+      "finding": "The exact 12/01 hosted telemetry now projects to 23958-24453 bytes with current holdings and complete nested risk arrays retained, exceeding the 20000-byte structural-fixture threshold; the synthetic 76570-byte hosted-shape fixture projects to 4944 bytes and passes. Remaining fields include mark calendar evidence, lifecycle identity fields, virtual-book facts and five valued quarter points, which acceptance preserves. All three complete original prompts replay below 65536 bytes (52756/62113/52663). Do not claim exact hosted telemetry is below 20000. A smaller exact-telemetry ceiling needs agreement on further field projection, not silent truncation."
     },
     {
       "owner_domain": "RC3 telemetry/storage",
       "register_class": "WP3.1 writer bounds",
-      "finding": "Telemetry writer still copies mark lineage/history; this task only projects Observe. Existing storage-manifest OODA ~10KB packet / ~30KB daily estimates predate intact case files and other data; measured projection-only daily total is 220554 bytes. Coordinator must refresh that existing writer entry and retain the existing count/retention caps. No new writer is introduced."
+      "finding": "Telemetry writer still copies mark lineage/history; this task only projects Observe. Existing storage-manifest OODA ~10KB packet / ~30KB daily estimates predate intact case files and other data; measured projection-only daily total is 226933 bytes. Coordinator must refresh that existing writer entry and retain existing count/retention caps. No new writer is introduced."
     }
-  ]
+  ],
+  "updated_at": "2026-12-01T12:00:19.984748+00:00",
+  "review_rework": {
+    "reopened_head": "c92fde846ca0f03517a8a796a1419452f6d60e04",
+    "request": "Restrict daily tail cuts to runtime-summary top-level daily series; preserve all current positions and nested limits/breaches.",
+    "anchor_commit": "625d9efa6",
+    "composition": "#8183 lands before #8179. This lane owns projection, byte cap, byte/time diagnostics and the single public agent_turn_timeout. #8179 owns absolute transport budget and completed/identity/proposal validation and must rebase onto this accepted source.",
+    "regressions": [
+      "Three simultaneous holdings retain instrument_id, quantity, average_price, last_known_mark_price/as_of, realized_pnl and unrealized_pnl; only mark lineage is projected.",
+      "Latest risk snapshot retains equity/drawdown and both gross/net breaches, including the nested limits.breaches list.",
+      "Dated positions and date-stamped rows nested within a retained snapshot are not mistaken for daily history.",
+      "Ordinary lists keep their values through 64 entries, and lists of 65 still use PACKET_LIST_BOUND elision."
+    ],
+    "hosted_replay": "Read the exact original 3527686-byte store again using pinned-host SSH; sha256 unchanged. Replayed locally without model calls or remote writes. All three existing one-position packets retain that position; the synthetic regression covers three positions.",
+    "validation": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py; .venv-pantheon/bin/python3 scripts/dev/provision_python_distribution.py --check-only",
+        "exit_code": 0,
+        "result": "Checkout-scoped interpreter inherits supervisor PANTHEON_DEPENDENCY_PYTHON; imports verified from foreign cwd with no PYTHONPATH."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -x integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_cron_ooda_closure.py",
+        "exit_code": 0,
+        "result": "131 passed, no skips, 1 existing StarletteDeprecationWarning in 93.88s; includes compiled gateway plugin/broker integration.",
+        "log_sha256": "ca8c9fc408189baee38fad6b13964a9623f27622f6e4dd6346a9d6d7aec61704"
+      },
+      {
+        "command": "npm ci --include=dev && npm run build",
+        "cwd": "integrations/openclaw/plugins/pantheon-persona-tools",
+        "exit_code": 0,
+        "result": "Local ignored dependencies and compiled plugin only; no tracked plugin source changes."
+      },
+      {
+        "command": "Read-only pinned-host SSH capture, local bound_observe replay, JSON validation, compileall, git diff --check",
+        "exit_code": 0,
+        "result": "Exact input store sha256 matches original evidence; all three prompt sizes <=65536, projection is idempotent, current positions counts preserved; raw local copy removed."
+      }
+    ],
+    "environment_setup": "Earlier uv-only batches lacked service and scientific dependencies and are not final validation. The complete provisioned-interpreter run above supersedes those setup attempts."
+  }
 }
