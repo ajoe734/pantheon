@@ -887,8 +887,10 @@ class FinMindTaiwanBrokerBulkBackfillAdapter(SourceConnectorProvider):
 class FinMindFetchError(RuntimeError):
     """A bounded, sanitized provider refusal, with safe quota metadata."""
 
-    def __init__(self, message: str, *, provider_msg: str = "", quota_meta: Mapping[str, Any] | None = None):
+    def __init__(self, message: str, *, provider_msg: str = "", quota_meta: Mapping[str, Any] | None = None,
+                 request_sent: bool = True):
         super().__init__(message)
+        self.request_sent = request_sent
         self.provider_msg = provider_msg
         self.quota_meta = dict(quota_meta or {})
 
@@ -968,6 +970,13 @@ def _quota_pause_until(meta: Mapping[str, Any], stamp: float) -> float:
     return until
 
 
+def _shared_finmind_budget() -> Any:
+    data_root = os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT")
+    if not data_root and os.environ.get("SOURCE_INGEST_DATA_DIR"):
+        data_root = str(Path(os.environ["SOURCE_INGEST_DATA_DIR"]) / "market_data_store")
+    return FinMindSharedRequestBudget(Path(data_root)) if data_root else None
+
+
 class FinMindSharedRequestBudget:
     """All hosted FinMind callers share a rolling 6000/h ledger; broker takes <=2400/h.
 
@@ -991,13 +1000,13 @@ class FinMindSharedRequestBudget:
             except FileNotFoundError:
                 state = {}
             except (ValueError, OSError) as exc:
-                raise FinMindQuotaError("FinMind shared request ledger unreadable; no request sent") from exc
+                raise FinMindQuotaError("FinMind shared request ledger unreadable; no request sent", request_sent=False) from exc
             events = [e for e in state.get("events", []) if float(e[0]) > stamp - 3600]
             if broker is not None:
                 if (len(events) >= 6000 or (broker and sum(bool(e[1]) for e in events) >= 2400)
                         or float(state.get("blocked_until", 0)) > stamp
                         or (float(state.get("observed_until", 0)) > stamp and int(state.get("remaining", 6000)) <= 0)):
-                    raise FinMindQuotaError("FinMind rolling account (6000/h) or broker self-limit (2400/h) exhausted; no request sent")
+                    raise FinMindQuotaError("FinMind rolling account (6000/h) or broker self-limit (2400/h) exhausted; no request sent", request_sent=False)
                 events.append([stamp, int(broker)])
                 if float(state.get("observed_until", 0)) > stamp:
                     state["remaining"] = max(0, int(state.get("remaining", 6000)) - 1)
@@ -1302,7 +1311,13 @@ class FinMindLiveFetcher:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """HTTP GET against FinMind API. Token is sent only as Authorization header."""
         raw, quota_meta = self._get_raw(url, token=token)
-        return self.parse_json_payload(raw, quota_meta)
+        try:
+            return self.parse_json_payload(raw, quota_meta)
+        except FinMindQuotaError:
+            budget = _shared_finmind_budget()
+            if budget:
+                budget.observe(quota_meta, quota_refused=True)
+            raise
 
     def _get_raw(
         self,
@@ -1311,10 +1326,7 @@ class FinMindLiveFetcher:
         token: str,
         max_bytes: int = _FINMIND_MAX_RESPONSE_BYTES,
     ) -> tuple[bytes, dict[str, Any]]:
-        data_root = os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT")
-        if not data_root and os.environ.get("SOURCE_INGEST_DATA_DIR"):
-            data_root = str(Path(os.environ["SOURCE_INGEST_DATA_DIR"]) / "market_data_store")
-        budget = FinMindSharedRequestBudget(Path(data_root)) if data_root else None
+        budget = _shared_finmind_budget()
         if budget:
             budget.acquire(broker=urlsplit(url).path.endswith(FINMIND_BROKER_DAILY_REPORT_ENDPOINT))
         request = urllib.request.Request(

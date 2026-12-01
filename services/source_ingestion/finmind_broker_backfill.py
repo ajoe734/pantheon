@@ -1003,6 +1003,7 @@ def run_whole_market_session(
         "plan_hourly_cap": FINMIND_PLAN_HOURLY_CAP, "hourly_self_limit": BACKFILL_HOURLY_SELF_LIMIT,
         "min_interval_seconds": max(DEFAULT_MIN_INTERVAL_SECONDS, min_interval_seconds),
         "max_wall_seconds": min(WHOLE_MARKET_MAX_WALL_SECONDS, max_wall_seconds),
+        "requests_limit": min(max_requests, BACKFILL_HOURLY_SELF_LIMIT),
         "license_scope": "vendor_research", "redistribution_allowed": False,
         "branch_detail_written": False, "fallback_required": False, "fresh": False,
     }
@@ -1094,7 +1095,10 @@ def run_whole_market_session(
             stamp = now()
             next_request = monotonic() + receipt["min_interval_seconds"]
             pause_until = _quota_pause_until(meta, stamp.timestamp())
-            rows = report.top_rows_from_payload(payload.get("data") or [], symbol=symbol,
+            raw_rows = [r for r in (payload.get("data") or []) if isinstance(r, Mapping)
+                        and str(r.get("date") or trade_date)[:10] == trade_date
+                        and str(r.get("stock_id") or r.get("data_id") or symbol) == symbol]
+            rows = report.top_rows_from_payload(raw_rows, symbol=symbol,
                                                 trade_date=trade_date, available_time=stamp.isoformat())
             batch.extend(report.compact_keyed_records(rows, run_id=run_id))
             attempted.add(symbol)
@@ -1110,6 +1114,8 @@ def run_whole_market_session(
                 stopped = "provider_rate_limit_header"
                 break
     except FinMindFetchError as exc:
+        if not getattr(exc, "request_sent", True):
+            receipt["requests_made"] -= 1
         provider_status = "provider_refused"
         stopped = _safe_reason(exc, token)
         receipt["provider_msg"] = sanitize_finmind_message(getattr(exc, "provider_msg", "") or str(exc), token)

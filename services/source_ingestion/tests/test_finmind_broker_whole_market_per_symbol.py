@@ -1,0 +1,232 @@
+"""Regression and bounded-runtime acceptance for the current-plan whole-market collector."""
+from __future__ import annotations
+
+import io
+import json
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from services.source_ingestion import finmind_broker_backfill as fbb
+from services.source_ingestion import daily_bars_store as dbs
+from services.source_ingestion.connectors import finmind_taiwan as fm
+
+DAY = "2026-11-30"
+NOW = datetime(2026, 11, 30, 12, 30, tzinfo=timezone.utc)
+TOKEN = "secret-token-full-0123456789"
+
+
+class Clock:
+    def __init__(self):
+        self.elapsed = 0.0
+
+    def now(self):
+        return NOW + timedelta(seconds=self.elapsed)
+
+    def monotonic(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        self.elapsed += seconds
+
+
+class Fetcher(fm.FinMindLiveFetcher):
+    def __init__(self, *, empty=(), meta=None):
+        super().__init__()
+        self.calls = []
+        self.empty, self.meta = set(empty), meta or {}
+
+    def resolve_token(self):
+        return TOKEN
+
+    def fetch_storage_objects_raw(self, *args):
+        raise fm.FinMindCredentialError("Your level is sponsor, need sponsorpro")
+
+    def fetch_broker_report(self, symbol, day):
+        self.calls.append((symbol, day))
+        return {"status": 200, "data": [] if symbol in self.empty else [
+            {"stock_id": symbol, "date": day, "securities_trader": "甲", "buy": 1000, "sell": 0},
+            {"stock_id": symbol, "date": day, "securities_trader": "乙", "buy": 0, "sell": 1000},
+        ]}, {"http_status": 200, **self.meta}
+
+
+def run(root, fetcher, symbols, clock=None, **kwargs):
+    clock = clock or Clock()
+    return fbb.run_whole_market_session(market_data_root=root, trade_date=DAY, fetcher=fetcher,
+        expected_symbols=set(symbols), now=clock.now, monotonic=clock.monotonic, sleep=clock.sleep, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def small_market(monkeypatch):
+    monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 2)
+    monkeypatch.delenv("FINMIND_BROKER_STORAGE_OBJECTS_ENABLED", raising=False)
+
+
+def test_current_plan_never_calls_refused_storage_objects(tmp_path):
+    # Only arguments supported on origin/dev: regression is the actual sponsorpro refusal, not a new API.
+    result = fbb.run_whole_market_session(market_data_root=tmp_path, trade_date=DAY,
+        fetcher=Fetcher(), expected_symbols={"1101", "2330"}, now=lambda: NOW)
+    assert result["status"] == "complete"
+    assert result["requests_made"] == 2
+    assert result["collection_mode"] == "per_symbol"
+    assert result["coverage"]["missing_count"] == 0
+
+
+def test_partial_window_resumes_without_refetching_persisted_symbols_and_prioritizes_paper(tmp_path):
+    clock = Clock()
+    first = Fetcher()
+    result = run(tmp_path, first, {"1101", "2317", "2330"}, clock, max_requests=1, active_symbols=["2330.TW"])
+    assert first.calls == [("2330", DAY)] and result["symbols_done"] == 1
+    assert result["status"] == "partial" and not result["fresh"] and not result["overdue"]
+    path = tmp_path / "progress/tw_broker_whole_market" / f"date={DAY}.json"
+    cursor = json.loads(path.read_text())
+    assert cursor["attempted_symbols"] == ["2330"]
+    assert cursor["first_observed_at"] == NOW.isoformat()
+    # The partition commits before the cursor: even a cursor lost to interruption cannot refetch it.
+    path.unlink()
+    again = Fetcher()
+    result = run(tmp_path, again, {"1101", "2317", "2330"})
+    assert {s for s, _ in again.calls} == {"1101", "2317"}
+    assert result["status"] == "complete" and result["symbols_done"] == 3
+    complete = Fetcher()
+    assert run(tmp_path, complete, {"1101", "2317", "2330"})["status"] == "already_complete"
+    assert complete.calls == []
+
+
+def test_empty_symbols_rotate_and_retry_but_not_stored_symbols(tmp_path):
+    first = Fetcher(empty={"1101"})
+    result = run(tmp_path, first, {"1101", "1102", "1103"}, max_requests=2)
+    assert result["symbols_done"] == 1 and result["last_empty_at"] == NOW.isoformat()
+    second = Fetcher()
+    result = run(tmp_path, second, {"1101", "1102", "1103"})
+    assert second.calls == [("1103", DAY), ("1101", DAY)]
+    assert result["status"] == "complete"
+
+
+def test_spacing_and_profile_budget_stop_before_http_timeout_and_flush(tmp_path):
+    clock, fetcher = Clock(), Fetcher()
+    result = run(tmp_path, fetcher, {str(1101 + i) for i in range(1000)}, clock, max_wall_seconds=60)
+    assert result["requests_made"] == len(fetcher.calls) < 40
+    assert clock.elapsed + fetcher.timeout_seconds + 5 <= 60
+    assert clock.elapsed == (len(fetcher.calls) - 1) * fbb.DEFAULT_MIN_INTERVAL_SECONDS
+    assert result["symbols_done"] == len(fetcher.calls)
+
+
+def test_retry_after_and_zero_remaining_stop_without_waiting_out_profile(tmp_path):
+    clock, fetcher = Clock(), Fetcher(meta={"retry_after_seconds": 3600, "ratelimit_remaining": 0})
+    result = run(tmp_path, fetcher, {"1101", "2330"}, clock)
+    assert result["requests_made"] == 1 and result["symbols_done"] == 1
+    assert result["stopped_reason"] == "provider_rate_limit_header" and clock.elapsed == 0
+
+
+def test_shared_rolling_self_limit_survives_restart_and_account_callers_share_cap(tmp_path):
+    clock = [10000.0]
+    budget = fm.FinMindSharedRequestBudget(tmp_path, clock=lambda: clock[0])
+    budget.acquire(broker=True)
+    # Seed a near-full durable hour, then exercise actual reservations at both boundaries.
+    state = json.loads(budget.path.read_text())
+    state["events"] = [[clock[0], 1] for _ in range(2399)]
+    budget.path.write_text(json.dumps(state))
+    budget.acquire(broker=True)
+    with pytest.raises(fm.FinMindQuotaError):
+        fm.FinMindSharedRequestBudget(tmp_path, clock=lambda: clock[0]).acquire(broker=True)
+    state = json.loads(budget.path.read_text())
+    state["events"].extend([[clock[0], 0] for _ in range(3599)])
+    budget.path.write_text(json.dumps(state))
+    budget.acquire(broker=False)
+    with pytest.raises(fm.FinMindQuotaError):
+        budget.acquire(broker=False)
+    clock[0] += 3601
+    budget.acquire(broker=True)
+    state = json.loads(budget.path.read_text())
+    assert len(state["events"]) == 1 and budget.path.stat().st_size < 200000
+
+
+def test_concurrent_reservations_never_overdraw_provider_remaining(tmp_path):
+    budget = fm.FinMindSharedRequestBudget(tmp_path)
+    budget.observe({"ratelimit_remaining": 3})
+    def acquire(_):
+        try:
+            budget.acquire(broker=True)
+            return True
+        except fm.FinMindQuotaError:
+            return False
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert sum(pool.map(acquire, range(12))) == 3
+    assert len(json.loads(budget.path.read_text())["events"]) == 3
+
+
+@pytest.mark.parametrize("http_code", [400, 200])
+def test_provider_plan_message_is_recorded_without_token_tail_or_token(tmp_path, monkeypatch, http_code):
+    body = json.dumps({"status": 400, "msg": f'Your level is sponsor, need sponsorpro; token_tail: 6789; {TOKEN}'}).encode()
+    monkeypatch.setenv("FINMIND_API_TOKEN", TOKEN)
+    def open_url(*args, **kw):
+        if http_code == 400:
+            raise urllib.error.HTTPError("https://api.finmindtrade.com/api/v4/taiwan_stock_trading_daily_report",
+                                         400, "Bad Request", {}, io.BytesIO(body))
+        class Response(io.BytesIO):
+            status = 200
+            headers = {}
+        return Response(body)
+    monkeypatch.setattr(fm, "open_external_url", open_url)
+    result = run(tmp_path, fm.FinMindLiveFetcher(), {"1101", "2330"})
+    assert result["status"] == "provider_refused"
+    assert result["provider_reason_code"] == "credential_or_plan_rejected"
+    assert "Your level is sponsor" in result["provider_msg"]
+    text = (tmp_path / "receipts/tw_broker_whole_market" / f"date={DAY}.json").read_text()
+    assert all(secret not in text for secret in (TOKEN, "token_tail", "6789"))
+    assert len(result["provider_msg"]) <= 300
+
+
+def test_actual_live_fetchers_share_ledger_and_respect_application_quota(tmp_path, monkeypatch):
+    monkeypatch.setenv("FINMIND_API_TOKEN", TOKEN)
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    calls = []
+    def open_url(*args, **kw):
+        calls.append(1)
+        class Response(io.BytesIO):
+            status = 200
+            headers = {}
+        return Response(b'{"status":402,"msg":"quota exceeded"}')
+    monkeypatch.setattr(fm, "open_external_url", open_url)
+    with pytest.raises(fm.FinMindQuotaError):
+        fm.FinMindLiveFetcher().fetch_broker_report("2330", DAY)
+    with pytest.raises(fm.FinMindQuotaError):
+        fm.FinMindLiveFetcher().fetch_dataset("TaiwanStockPrice", symbol="2330")
+    assert len(calls) == 1
+
+
+def test_verified_98_percent_coverage_still_requests_every_traded_symbol(tmp_path, monkeypatch):
+    monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1000)
+    expected = {str(1101 + i) for i in range(1100)}
+    missing = set(sorted(expected)[:22])
+    # No real sleeping; exercise >=1000-symbol readback through the existing persisted store.
+    fetcher = Fetcher(empty=missing)
+    result = fbb.run_whole_market_session(market_data_root=tmp_path, trade_date=DAY, fetcher=fetcher,
+        expected_symbols=expected, now=lambda: NOW, monotonic=lambda: 0, sleep=lambda _: None)
+    assert len(fetcher.calls) == 1100
+    assert result["status"] == "complete" and result["coverage"]["missing_ratio"] == 0.02
+    assert result["coverage"]["symbols_with_both_sides"] == 1078
+    assert result["rows_by_side"] == {"buy": 1078, "sell": 1078}
+    assert result["coverage"]["partition_verified"]
+
+
+@pytest.mark.parametrize("stamp,allowed", [
+    ("2026-11-30T22:00:00+00:00", True), ("2026-11-30T23:10:00+00:00", False),
+    ("2026-11-30T23:25:00+00:00", False), ("2026-12-01T00:55:00+00:00", False),
+    ("2026-12-01T05:30:00+00:00", True), ("2026-12-01T09:00:00+00:00", True),
+])
+def test_quiet_window_reserves_restore_budget(stamp, allowed):
+    assert fbb.broker_collection_window_open(datetime.fromisoformat(stamp), 480 + 600) is allowed
+
+
+def test_cursor_pruning_and_old_session_not_hidden_by_new_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(fbb, "CURSOR_RETENTION_SESSIONS", 2)
+    for day in ("2026-11-26", "2026-11-27", DAY):
+        fbb._save_cursor(fbb._cursor_path(tmp_path, day), {"trade_date": day, "complete": False})
+    assert len(list((tmp_path / "progress/tw_broker_whole_market").glob("*.json"))) == 2
+    assert fbb.oldest_pending_broker_session(tmp_path, DAY) == "2026-11-27"
+    assert fbb.broker_completion_due("2026-11-27").isoformat() == "2026-11-30T09:45:00+00:00"

@@ -14,6 +14,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from datetime import datetime, timezone
 
 # Step outcomes that are not failures. "skipped" covers schedule-gated steps.
 OK_STEP_OUTCOMES = frozenset({"success", "skipped"})
@@ -75,6 +76,7 @@ PROFILE_HOSTS: dict[str, str] = {
 }
 MORNING_SCHEDULES = frozenset({"0 7 * * 1-5", "0 8 * * 1-5"})
 AFTERNOON_SCHEDULES = frozenset({"30 10 * * 1-5", "30 12 * * 1-5"})
+BROKER_RESUME_SCHEDULES = frozenset({"30 11,13-21 * * 1-5", "0 22 * * 1-5", "0 6,9 * * 1-5"})
 FINMIND_PROFILES = frozenset(c for c in PROFILE_HOSTS if c.startswith("tw-finmind-"))
 DEFAULT_RUN_MAX_RECORDS = 500
 
@@ -100,7 +102,8 @@ def plan_run(schedule: str, finmind_token_present: bool) -> dict[str, object]:
     schedule = (schedule or "").strip()
     profiles = [
         c for c in PROFILE_HOSTS
-        if not (schedule in MORNING_SCHEDULES and c in FINMIND_PROFILES)
+        if not (schedule in BROKER_RESUME_SCHEDULES and c != "tw-finmind-broker-daily-report")
+        and not (schedule in MORNING_SCHEDULES and c in FINMIND_PROFILES)
         and not (schedule in AFTERNOON_SCHEDULES and c not in FINMIND_PROFILES)
         and not (c in FINMIND_PROFILES and not finmind_token_present)
     ]
@@ -126,8 +129,8 @@ def _read_json(path: Path) -> dict | None:
 
 
 # SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127: the whole-market broker run receipt. Only a complete session
-# passes; partial is never fresh, and a provider refusal (per-symbol fallback) fails the run so the
-# coordinator sees it.
+# passes as fresh. Per-symbol collection stays visible as progress until its deadline; overdue
+# partial/refused sessions fail. Legacy bulk refusals retain their failing semantics.
 OK_WHOLE_MARKET_STATUSES = frozenset({"complete", "already_complete"})
 
 
@@ -139,11 +142,21 @@ def _whole_market_row(wm: dict) -> tuple[str, str, bool]:
     cov = wm.get("coverage") if isinstance(wm.get("coverage"), dict) else {}
     if cov:
         parts.append(f"missing={cov.get('missing_count')}/{cov.get('expected_symbols')}")
+    if wm.get("collection_mode") == "per_symbol":
+        parts.append(f"progress={wm.get('symbols_done')}/{wm.get('symbols_total')}")
+        parts.append(f"due={wm.get('completion_due_at')}")
     if wm.get("fallback_required"):
         parts.append("per-symbol fallback")
     if wm.get("reason"):
         parts.append(str(wm["reason"]))
-    return status, "; ".join(parts), status in OK_WHOLE_MARKET_STATUSES
+    ok = status in OK_WHOLE_MARKET_STATUSES
+    if wm.get("collection_mode") == "per_symbol" and status in {"partial", "provider_refused", "credential_unavailable"}:
+        try:
+            due = datetime.fromisoformat(str(wm["completion_due_at"]).replace("Z", "+00:00"))
+            ok = due.tzinfo is not None and datetime.now(timezone.utc) < due
+        except (KeyError, ValueError, TypeError):
+            ok = False
+    return status, "; ".join(parts), ok
 
 
 def evaluate(step_outcomes: dict[str, str], outcomes_dir: Path) -> tuple[list[dict[str, str]], list[str]]:
@@ -175,8 +188,10 @@ def evaluate(step_outcomes: dict[str, str], outcomes_dir: Path) -> tuple[list[di
                 continue
             status = str(data.get("status") or "").strip().lower() or "unknown"
             reason = str(data.get("reason") or "")
-            add("connector", connector, status, reason, status in OK_CONNECTOR_STATUSES)
             wm = data.get("broker_whole_market")
+            collecting_ok = (connector == "tw-finmind-broker-daily-report" and status == "collecting"
+                             and isinstance(wm, dict) and _whole_market_row(wm)[2])
+            add("connector", connector, status, reason, status in OK_CONNECTOR_STATUSES or collecting_ok)
             if isinstance(wm, dict):
                 add("check", "tw_broker_top whole market", *_whole_market_row(wm))
 
@@ -215,12 +230,22 @@ def render(rows: list[dict[str, str]], failures: list[str]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--broker-lease-window", metavar="SCHEDULE", default=None)
     parser.add_argument("--plan", metavar="SCHEDULE", default=None, help="print the bounded runtime plan (GITHUB_OUTPUT lines) for this cron schedule and exit")
     parser.add_argument("--finmind-token-present", action="store_true")
     parser.add_argument("--outcomes-dir", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None, help="job summary file (GITHUB_STEP_SUMMARY)")
     parser.add_argument("--step", action="append", default=[], metavar="ID=OUTCOME")
     args = parser.parse_args(argv)
+    if args.broker_lease_window is not None:
+        if args.broker_lease_window in BROKER_RESUME_SCHEDULES | AFTERNOON_SCHEDULES:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
+            # Includes profile, restore, SSH setup, heartbeat stop and release/TTL headroom.
+            if not broker_collection_window_open(datetime.now(timezone.utc), 2100):
+                print("Broker collection lease not acquired: quiet or market window")
+                return 75
+        return 0
     if args.plan is not None:
         plan = plan_run(args.plan, args.finmind_token_present)
         print(f"hosts={plan['hosts']}")

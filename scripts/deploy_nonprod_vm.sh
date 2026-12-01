@@ -1049,6 +1049,7 @@ ssh_bash() {
     command_prefix+=" PANTHEON_BOUNDED_RUNTIME_HOSTS=$(shell_quote "${PANTHEON_BOUNDED_RUNTIME_HOSTS:-}")"
     command_prefix+=" PANTHEON_BOUNDED_RUNTIME_FINMIND=$(shell_quote "${PANTHEON_BOUNDED_RUNTIME_FINMIND:-false}")"
     command_prefix+=" PANTHEON_BOUNDED_RUNTIME_MAX_RECORDS=$(shell_quote "${PANTHEON_BOUNDED_RUNTIME_MAX_RECORDS:-}")"
+    command_prefix+=" FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=$(shell_quote "${FINMIND_BROKER_STORAGE_OBJECTS_ENABLED:-false}")"
     command_prefix+=" BROKER_BACKFILL=$(shell_quote "${BROKER_BACKFILL:-false}")"
     command_prefix+=" BROKER_BACKFILL_VERIFY_ONLY=$(shell_quote "${BROKER_BACKFILL_VERIFY_ONLY:-false}")"
     command_prefix+=" BROKER_BACKFILL_START_DATE=$(shell_quote "${BROKER_BACKFILL_START_DATE:-}")"
@@ -1261,6 +1262,7 @@ ssh_bash() {
       PANTHEON_BOUNDED_RUNTIME_HOSTS="${PANTHEON_BOUNDED_RUNTIME_HOSTS:-}" \
       PANTHEON_BOUNDED_RUNTIME_FINMIND="${PANTHEON_BOUNDED_RUNTIME_FINMIND:-false}" \
       PANTHEON_BOUNDED_RUNTIME_MAX_RECORDS="${PANTHEON_BOUNDED_RUNTIME_MAX_RECORDS:-}" \
+      FINMIND_BROKER_STORAGE_OBJECTS_ENABLED="${FINMIND_BROKER_STORAGE_OBJECTS_ENABLED:-false}" \
       BROKER_BACKFILL="${BROKER_BACKFILL:-false}" \
       BROKER_BACKFILL_VERIFY_ONLY="${BROKER_BACKFILL_VERIFY_ONLY:-false}" \
       BROKER_BACKFILL_START_DATE="${BROKER_BACKFILL_START_DATE:-}" \
@@ -2712,9 +2714,9 @@ print(json.dumps({"source_records": records}))
 FINMIND_RECORDS_PY
 }
 
-# SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127: tw_broker_top for the WHOLE market from one FinMind
-# SponsorPro whole-day parquet per published session (services/source_ingestion/finmind_broker_backfill.py
-# run_whole_market_session, the same bulk parquet adapter as the two-year backfill). It runs inside the
+# Whole-market tw_broker_top defaults to per-symbol requests with a durable session cursor.
+# SponsorPro whole-day parquet is available only with FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=true.
+# It runs inside the bounded
 # running source-ingest container against its own market_data_store; the token is passed by name from
 # this environment (docker exec -e NAME, never a value on a command line) and is never printed.
 # Sets BROKER_WHOLE_MARKET_JSON to the run receipt (counts, requests, bytes, coverage, status).
@@ -2732,6 +2734,8 @@ run_finmind_broker_whole_market() {
     -e PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=api.finmindtrade.com,storage.googleapis.com \
     -e SOURCE_INGEST_BOUNDED_TRADE_DATE="${SOURCE_INGEST_BOUNDED_TRADE_DATE:-}" \
     -e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-}" \
+    -e SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" \
+    -e FINMIND_BROKER_STORAGE_OBJECTS_ENABLED="${FINMIND_BROKER_STORAGE_OBJECTS_ENABLED:-false}" \
     -e PANTHEON_REFRESH_RUN_ID="${PANTHEON_REFRESH_RUN_ID:-}" \
     "${cid}" python3 - 2>/dev/null <<'BROKER_WHOLE_MARKET_PY'
 import json, os
@@ -2740,7 +2744,7 @@ from pathlib import Path
 
 from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
 from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-from services.source_ingestion.finmind_broker_backfill import run_whole_market_session
+from services.source_ingestion.finmind_broker_backfill import run_whole_market_session, oldest_pending_broker_session
 
 
 def session_day(day):
@@ -2765,7 +2769,10 @@ if explicit:
 data_dir = Path(os.environ.get("SOURCE_INGEST_DATA_DIR") or "/data/source-ingest")
 root = Path(os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT") or (data_dir / "market_data_store"))
 run_id = "broker-whole-market-" + (os.environ.get("PANTHEON_REFRESH_RUN_ID") or now.strftime("%Y%m%dT%H%M%SZ"))
-print(json.dumps(run_whole_market_session(market_data_root=root, trade_date=trade_date, run_id=run_id),
+trade_date = oldest_pending_broker_session(root, trade_date) if not explicit else trade_date
+print(json.dumps(run_whole_market_session(market_data_root=root, trade_date=trade_date, run_id=run_id,
+                 active_symbols=os.environ.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "").split(","),
+                 is_session_day=session_day),
                  ensure_ascii=False, sort_keys=True))
 BROKER_WHOLE_MARKET_PY
   )" || rc=$?
@@ -5113,31 +5120,13 @@ OUTCOME_PY
       || error "source-ingest /readyz did not become ready before bounded refresh preflight"
   fi
   resolve_bounded_source_refresh_active_symbols
+  local broker_whole_market=false
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-broker-daily-report" && "${BROKER_WHOLE_MARKET_DISABLED:-false}" != "true" ]]; then
-    # SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127: whole market first, from one whole-day file. Only a
-    # provider refusal (or a run that produced no receipt) falls back to the per-symbol path below.
-    BROKER_WHOLE_MARKET_JSON=""
-    run_finmind_broker_whole_market || true
-    [[ -n "${BROKER_WHOLE_MARKET_JSON:-}" ]] || BROKER_WHOLE_MARKET_JSON='{"status": "failed", "reason": "whole_market_run_no_receipt", "fallback_required": true, "requests_made": 0}'
-    export BROKER_WHOLE_MARKET_JSON
-    local wm_status wm_fallback
-    wm_status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status") or "failed")' "${BROKER_WHOLE_MARKET_JSON}")"
-    wm_fallback="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("true" if d.get("fallback_required") or d.get("status") == "failed" else "false")' "${BROKER_WHOLE_MARKET_JSON}")"
-    info "FinMind broker whole-market run: status=${wm_status} fallback=${wm_fallback}"
-    if [[ "${wm_fallback}" != "true" ]]; then
-      local wm_outcome_status="partial" wm_reason
-      [[ "${wm_status}" == "complete" || "${wm_status}" == "already_complete" ]] && wm_outcome_status="completed"
-      wm_reason="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("reason") or ("whole_market_" + str(d.get("status"))))' "${BROKER_WHOLE_MARKET_JSON}")"
-      write_bounded_refresh_outcome "${wm_outcome_status}" "${wm_reason}" '{"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "path": "whole_market_bulk_parquet"}'
-      trap - EXIT INT TERM
-      rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
-      return 0
-    fi
-    # Coordinator notice: the plan refused (or the run failed before) the whole-day file. The reason is the
-    # provider's own (token-free); the active symbols keep the per-symbol path so they are not left stale.
-    info "COORDINATOR NOTICE: FinMind whole-day broker file not stored (status=${wm_status}); falling back to the per-symbol path for the active symbols"
+    broker_whole_market=true
+    preflight_output='{"status":"proceed","reason":"whole_market_per_symbol_cursor"}'
+  else
+    preflight_output="$(check_taiwan_refresh_preflight "${force}")" || error "preflight execution failed: ${preflight_output}"
   fi
-  preflight_output="$(check_taiwan_refresh_preflight "${force}")" || error "preflight execution failed: ${preflight_output}"
   preflight_status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status") or "")' "${preflight_output}")"
 
   case "${preflight_status}" in
@@ -5179,7 +5168,7 @@ OUTCOME_PY
   steady_env="" running_image_id="" steady_ids=() bounded_containers=()
   # In a run, steady_env is the recorded pre-environment inside the state directory (never deleted here).
   [[ "${BOUNDED_RUN_MODE}" == "true" ]] || steady_env="$(mktemp)"
-  if [[ -z "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" ]]; then
+  if [[ -z "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" && "${broker_whole_market}" != "true" ]]; then
     info "bounded source refresh skipped: no_active_taiwan_symbols"
     write_bounded_refresh_outcome "skipped" "no_active_taiwan_symbols" '{"status": "skipped", "reason": "no_active_taiwan_symbols"}'
     trap - EXIT INT TERM
@@ -5425,6 +5414,23 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null || true)"
     [[ -n "${cid}" ]] || error "running source-ingest container not found inside the bounded runtime"
     info "reusing the bounded runtime of run ${PANTHEON_REFRESH_RUN_ID}; source-ingest is not recreated"
+  fi
+
+  if [[ "${broker_whole_market}" == "true" ]]; then
+    # Network I/O starts only after the bounded runtime has entered, with the steady controllers stopped.
+    run_finmind_broker_whole_market || true
+    [[ -n "${BROKER_WHOLE_MARKET_JSON:-}" ]] || BROKER_WHOLE_MARKET_JSON='{"status":"failed","reason":"whole_market_run_no_receipt"}'
+    export BROKER_WHOLE_MARKET_JSON
+    local wm_status wm_outcome_status="collecting" wm_reason
+    wm_status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status") or "failed")' "${BROKER_WHOLE_MARKET_JSON}")"
+    [[ "${wm_status}" == "complete" || "${wm_status}" == "already_complete" ]] && wm_outcome_status="completed"
+    [[ "${wm_status}" != "failed" ]] || wm_outcome_status="failed"
+    wm_reason="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("reason") or ("whole_market_" + str(d.get("status"))))' "${BROKER_WHOLE_MARKET_JSON}")"
+    write_bounded_refresh_outcome "${wm_outcome_status}" "${wm_reason}" '{"path":"whole_market_per_symbol"}'
+    restore_bounded_source_refresh 0
+    trap - EXIT INT TERM HUP PIPE
+    rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
+    return 0
   fi
 
   recover_bounded_source_refresh_dlq "${force}" "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" "${SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS}"

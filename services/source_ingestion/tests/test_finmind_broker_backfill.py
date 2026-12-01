@@ -410,6 +410,7 @@ def test_backfill_stops_when_stated_cap_would_be_exceeded(tmp_path) -> None:
 
 
 def test_backfill_skips_session_already_completed_by_whole_market_daily(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("FINMIND_BROKER_STORAGE_OBJECTS_ENABLED", "true")
     monkeypatch.setattr(fbb, "MIN_STORED_SYMBOLS", 1)
     # 2026-06-08 has both buy and sell sides for 2330; add a sell row for 2317 so both symbols are two-sided.
     two_sided_rows = ROWS + [

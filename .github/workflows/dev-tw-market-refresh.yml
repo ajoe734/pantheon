@@ -7,6 +7,11 @@ on:
     # FinMind broker reports publish at 18:00 Taipei (10:00 UTC); poll after publication.
     - cron: '30 10 * * 1-5'
     - cron: '30 12 * * 1-5'
+    # Resume whole-market broker collection in 480s slices of the existing 900s profile.
+    # Last normal window starts 22:00Z; no window is scheduled in 23:25Z..00:55Z.
+    - cron: '30 11,13-21 * * 1-5'
+    - cron: '0 22 * * 1-5'
+    - cron: '0 6,9 * * 1-5'
   workflow_dispatch:
     inputs:
       force:
@@ -52,6 +57,7 @@ jobs:
             d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${CONTROLLER}/scripts/dev_environment_lease.py" \
             6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${CONTROLLER}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
+          python3 scripts/tw_refresh_outcome_summary.py --broker-lease-window "${{ github.event.schedule }}"
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
           python3 "${CONTROLLER}/scripts/dev_environment_lease.py" acquire \
             --repository ajoe734/execute-plans \
@@ -129,7 +135,7 @@ jobs:
           python3 scripts/tw_refresh_outcome_summary.py "${plan_args[@]}" | tee -a "${GITHUB_OUTPUT}"
 
       - name: Execute bounded Taiwan market refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' }}
+        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13-21 * * 1-5' && github.event.schedule != '0 22 * * 1-5' && github.event.schedule != '0 6,9 * * 1-5' }}
         id: refresh
         continue-on-error: true
         env:
@@ -177,7 +183,7 @@ jobs:
           fi
 
       - name: Execute bounded TAIFEX contract refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' }}
+        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13-21 * * 1-5' && github.event.schedule != '0 22 * * 1-5' && github.event.schedule != '0 6,9 * * 1-5' }}
         id: taifex_refresh
         continue-on-error: true
         env:
@@ -235,9 +241,12 @@ jobs:
         if: ${{ github.event.schedule != '0 7 * * 1-5' && github.event.schedule != '0 8 * * 1-5' }}
         id: finmind_refresh
         continue-on-error: true
+        timeout-minutes: 15
         env:
           PANTHEON_DEPLOY_WORKTREE_ROOT: ${{ vars.DEV_DEPLOY_WORKTREE_ROOT }}
           TARGET_ENV: dev
+          SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: 900
+          DEV_DEPLOY_DEADLINE_SECONDS: 840
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
           PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.ld }}/state.json
           PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE: ${{ steps.lease.outputs.ld }}/heartbeat.pid
@@ -272,7 +281,7 @@ jobs:
           echo "FinMind broker refresh rc=${refresh_rc}"
 
       - name: Execute bounded Taiwan chip refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' }}
+        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13-21 * * 1-5' && github.event.schedule != '0 22 * * 1-5' && github.event.schedule != '0 6,9 * * 1-5' }}
         id: chip_refresh
         # Failure of a profile is reported by this step's own exit code (after the guarded
         # command returns 0, so the lease guard does not quarantine the lease) and by the
@@ -341,7 +350,7 @@ jobs:
 
       - name: Execute bounded FinMind fundamentals refresh
         # FinMind publishes after the close (18:00 Taipei = 10:00 UTC): never run on the 07:00/08:00 UTC crons.
-        if: ${{ github.event.schedule != '0 7 * * 1-5' && github.event.schedule != '0 8 * * 1-5' }}
+        if: ${{ github.event.schedule != '0 7 * * 1-5' && github.event.schedule != '0 8 * * 1-5' && github.event.schedule != '30 11,13-21 * * 1-5' && github.event.schedule != '0 22 * * 1-5' && github.event.schedule != '0 6,9 * * 1-5' }}
         id: finmind_fundamentals_refresh
         continue-on-error: true
         timeout-minutes: 15

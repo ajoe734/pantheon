@@ -3201,12 +3201,13 @@ def test_finmind_prepare_and_missing_secret_paths_exist():
     guard = script.index(
         '=~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation)$ && -z "${FINMIND_API_TOKEN:-}"'
     )
-    resolve = script.index("  resolve_bounded_source_refresh_active_symbols\n  if [[ \"${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}\" == \"tw-finmind-broker-daily-report\"")
+    resolve = script.index("  resolve_bounded_source_refresh_active_symbols\n  local broker_whole_market=false")
     assert guard < resolve
     assert '"skipped" "missing_credential"' in script[guard:guard + 600]
-    # SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127: the whole-market run comes before the per-symbol preflight.
-    assert resolve < script.index("    run_finmind_broker_whole_market || true\n", resolve) < script.index(
-        'preflight_output="$(check_taiwan_refresh_preflight', resolve)
+    # The default collector bypasses active-symbol freshness, then enters the bounded runtime before I/O.
+    hook = script.index("    run_finmind_broker_whole_market || true\n", resolve)
+    assert resolve < script.index('preflight_output="$(check_taiwan_refresh_preflight', resolve) < hook
+    assert script.index('manage_source_ingest_refresh_runtime "${steady_env}" "bounded"', resolve) < hook
 
 
 # --- COLLECTOR-STEADY-PULL-RESTORE-20261112: restore keeps the steady Collector pull ---
@@ -4091,3 +4092,55 @@ def test_chip_session_scheduler_proof_and_run_summary(tmp_path, monkeypatch, cap
     if expected_status == "not_yet_published":
         assert "::notice::Taiwan refresh" in summary
         assert "**Result: all statuses passing**" in summary
+
+
+# SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201: collection progress is not fresh and has a deadline.
+@pytest.mark.parametrize("hours,status,expected_ok", [
+    (1, "partial", True), (1, "provider_refused", True), (-1, "partial", False),
+    (-1, "provider_refused", False), (1, "failed", False),
+])
+def test_broker_progress_summary_fails_only_when_overdue(tmp_path, hours, status, expected_ok):
+    from scripts import tw_refresh_outcome_summary as summary
+    wm = {"collection_mode": "per_symbol", "status": status, "trade_date": "2026-11-30",
+          "symbols_done": 700, "symbols_total": 2000, "requests_made": 300,
+          "completion_due_at": (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()}
+    (tmp_path / "finmind-broker-refresh-outcome.json").write_text(json.dumps({
+        "status": "collecting", "reason": "window_exhausted", "broker_whole_market": wm}))
+    (tmp_path / "steady-restore-check.json").write_text(json.dumps({"status": "healthy"}))
+    rows, failures = summary.evaluate({"finmind_refresh": "success", "steady_check": "success"}, tmp_path)
+    assert (not failures) is expected_ok
+    row = next(r for r in rows if r["name"] == "tw_broker_top whole market")
+    assert "progress=700/2000" in row["reason"] and "due=" in row["reason"]
+    assert row["status"] == status
+
+
+def test_broker_only_resume_schedules_match_workflow_and_preserve_other_profile_budgets():
+    from scripts.tw_refresh_outcome_summary import BROKER_RESUME_SCHEDULES, plan_run
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+    steps = workflow["jobs"]["refresh"]["steps"]
+    schedules = {s["cron"] for s in (workflow.get("on") or workflow[True])["schedule"]}
+    for cron in BROKER_RESUME_SCHEDULES:
+        assert cron in schedules
+        plan = plan_run(cron, True)
+        assert plan["profiles"] == ["tw-finmind-broker-daily-report"]
+        assert plan["max_records"] == 500
+        for step in steps:
+            if step.get("id") in {"refresh", "taifex_refresh", "chip_refresh", "finmind_fundamentals_refresh"}:
+                assert f"github.event.schedule != '{cron}'" in step["if"]
+    fm = next(s for s in steps if s.get("id") == "finmind_refresh")
+    assert fm["timeout-minutes"] == 15
+    assert fm["env"]["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] == 900
+    acquire = next(s for s in steps if s.get("id") == "lease")
+    assert acquire["run"].index("--broker-lease-window") < acquire["run"].index("--ttl-seconds")
+    assert workflow["jobs"]["refresh"]["timeout-minutes"] == 150
+
+
+def test_delayed_broker_run_refuses_lease_before_quiet_window(monkeypatch, capsys):
+    from scripts import tw_refresh_outcome_summary as summary
+    class Delayed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(summary, "datetime", Delayed)
+    assert summary.main(["--broker-lease-window", "0 22 * * 1-5"]) == 75
+    assert "not acquired" in capsys.readouterr().out

@@ -7637,22 +7637,22 @@ def test_whole_market_in_container_python_runs_and_reports_missing_credential(tm
     proc, _ = _run_whole_market_func(tmp_path, "real")
     assert proc.returncode == 0, proc.stderr
     receipt = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert receipt["status"] == "credential_unavailable" and receipt["fallback_required"] is True
+    assert receipt["status"] == "credential_unavailable" and receipt["fallback_required"] is False
+    assert receipt["collection_mode"] == "per_symbol"
     assert receipt["trade_date"] == "2026-11-20" and receipt["requests_made"] == 0
     assert (tmp_path / "mds/receipts/tw_broker_whole_market/date=2026-11-20.json").is_file()
 
 
-def test_entrypoint_whole_market_complete_skips_per_symbol_path_and_refusal_falls_back() -> None:
+def test_entrypoint_whole_market_runs_inside_bounded_runtime_and_always_restores() -> None:
     text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     start = text.index("execute_bounded_source_refresh_entrypoint() {")
-    body = text[start:text.index('preflight_output="$(check_taiwan_refresh_preflight', start)]
+    body = text[start:]
     hook = body[body.index("    run_finmind_broker_whole_market || true\n"):]
-    # complete/already_complete -> completed; partial -> partial (never fresh); both return before any job.
-    assert '[[ "${wm_status}" == "complete" || "${wm_status}" == "already_complete" ]] && wm_outcome_status="completed"' in hook
-    assert 'local wm_outcome_status="partial"' in hook
-    assert hook.index('write_bounded_refresh_outcome "${wm_outcome_status}"') < hook.index("return 0") < hook.index("COORDINATOR NOTICE")
-    # The outcome file carries the receipt and, on fallback, a coordinator notice.
-    assert 'payload["broker_whole_market"] = wm' in text and 'payload["coordinator_notice"]' in text
+    assert body.index('manage_source_ingest_refresh_runtime "${steady_env}" "bounded"') < body.index("    run_finmind_broker_whole_market || true\n")
+    assert 'local wm_status wm_outcome_status="collecting"' in hook
+    assert 'wm_outcome_status="completed"' in hook
+    assert hook.index('write_bounded_refresh_outcome "${wm_outcome_status}"') < hook.index("restore_bounded_source_refresh 0") < hook.index("return 0")
+    assert 'payload["broker_whole_market"] = wm' in text
 
 
 # --- SOURCE-BROKER-TWO-YEAR-BACKFILL-HOSTED-20261127: two-year broker backfill inside source-ingest ---
