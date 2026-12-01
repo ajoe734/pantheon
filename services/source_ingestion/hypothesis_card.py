@@ -1188,7 +1188,10 @@ COMPILER_CONTRACT_SHAPE_PREFIXES = (
 
 
 COMPILER_NULL_EMPTY_MARKET_DEFECT = "l2_compiler_null_abstention_empty_nodes_market_20261201"
-COMPILER_ONLY_DEFECTS = frozenset({COMPILER_CONTRACT_DEFECT, COMPILER_NULL_EMPTY_MARKET_DEFECT})
+COMPILER_FIXED_NUMBERS_DEFECT = "l2_compiler_fixed_numbers_as_point_range_controls_20261201"
+COMPILER_FIXED_NUMBERS_REASON = "must be a mutable control, not in immutable_parameters"
+COMPILER_ONLY_DEFECTS = frozenset({COMPILER_CONTRACT_DEFECT, COMPILER_NULL_EMPTY_MARKET_DEFECT,
+                                   COMPILER_FIXED_NUMBERS_DEFECT})
 COMPILER_EMPTY_MARKET_PREFIXES = (
     "hypothesis_not_expressible: invalid_factor_rule:factor expression node must have keys",
     "hypothesis_not_expressible: invalid_factor_rule:screen market must be TW",
@@ -1196,6 +1199,13 @@ COMPILER_EMPTY_MARKET_PREFIXES = (
 
 
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
+    FixedDefectOutcome(
+        code=COMPILER_FIXED_NUMBERS_DEFECT,
+        fix="L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201",
+        description="Model-declared fixed numeric constants represented as one-point controls; reuse ledger card",
+        prefix="hypothesis_not_expressible: invalid_factor_rule:factor_rule_v1 numeric constant '",
+        required_substrings=(COMPILER_FIXED_NUMBERS_REASON,),
+    ),
     FixedDefectOutcome(
         code=COMPILER_NULL_EMPTY_MARKET_DEFECT,
         fix="L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201",
@@ -1292,8 +1302,21 @@ def fixed_defect_for_skip_reason(skip_reason: str | None) -> Optional[FixedDefec
     genuine model-abstained (``no_hypothesis`` without first-run ritual markers),
     untraced citation-rejected and unfixed schema/JSON failures never match.
     """
+    text = str(skip_reason or "").strip()
+    # Before this fix validate_proposal retained only 90 machine-reason chars.
+    # Accept only that exact historical truncation, anchored before model text.
+    # Reconstruct the known reason, never infer a match from narrative context.
+    prefix = "hypothesis_not_expressible: "
+    machine = text.removeprefix(prefix).split("; dataset=", 1)[0]
+    match = re.match(r"invalid_factor_rule:factor_rule_v1 numeric constant '([^']+)' ", machine)
+    if text.startswith(prefix) and match:
+        full = match[0] + COMPILER_FIXED_NUMBERS_REASON
+        if machine == full[:90]:
+            text = prefix + full
     for outcome in FIXED_DEFECT_REATTEMPT_OUTCOMES:
-        if outcome.matches(skip_reason):
+        # Machine reasons only; model-provided dataset/reason cannot select a fix.
+        candidate = text.split("; dataset=", 1)[0]
+        if outcome.matches(candidate if outcome.code == COMPILER_FIXED_NUMBERS_DEFECT else text):
             return outcome
     return None
 
