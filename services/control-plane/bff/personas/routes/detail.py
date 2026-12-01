@@ -619,6 +619,8 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
                 overlay=rb_overlay or None,
                 routed_strategies=_routed_strategies_for_persona(persona_id),
             )
+            dto["paperRuntime"] = (rb_overlay or {}).get("paperRuntime")
+            dto["paperRuntimeUnavailableReason"] = (rb_overlay or {}).get("paperRuntimeUnavailableReason")
             from ..risk_changes import project_risk_change
 
             project_risk_change(dto, raw, caller_tenant)

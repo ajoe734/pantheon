@@ -23,7 +23,7 @@ PERSONA = "persona-2448c7053e33ea48da47"
 
 
 def row(jid, name, probe_flag=False):
-    return {"journey_id": jid, "persona_id": PERSONA, "persona_name": name, "persona_is_probe": probe_flag}
+    return {"journey_id": jid, "persona_id": PERSONA, "persona_name": name, "persona_is_probe": probe_flag, "updated_at": "2026-11-30T23:40:48Z"}
 
 
 def fetcher(rows, filtered, total=None, filtered_total=None):
@@ -47,16 +47,16 @@ def test_executable_with_owner_header():
 
 
 def test_passes_on_readable_rows():
-    rows = [row("tj_a", FIXTURE["persona_names"][PERSONA]), row("tj_b", None)]
+    rows = [row("tj_b", None), row("tj_a", FIXTURE["persona_names"][PERSONA])]
     report = probe.check(fetcher(rows, [variance("tj_a")], 2, 1))
     assert report["passed"] and report["rows"] == 2 and report["recon_mismatch_rows"] == 1
 
 
-def test_hosted_20261120_recorded_bodies_pass():
+def test_hosted_20261120_readability_passes_but_old_tie_order_is_rejected():
     assert set(HOSTED["unfiltered"]) == {"data", "page_info", "meta"}
     bodies = {False: HOSTED["unfiltered"], True: HOSTED["recon_mismatch"]}
     report = probe.check(lambda path: bodies["attention=recon_mismatch" in path])
-    assert report["passed"], report
+    assert report["failed"] == ["default_page_not_event_time_desc"], report
     assert report["total"] == 158033 and report["recon_mismatch_total"] == 6941
 
 
@@ -84,7 +84,7 @@ def test_fails_when_filtered_row_is_not_variance():
 
 
 def test_fails_without_persona_name_or_probe_rows():
-    rows = [row("tj_a", None), row("tj_b", None, True)]
+    rows = [row("tj_b", None, True), row("tj_a", None)]
     report = probe.check(fetcher(rows, [variance("tj_a")], 2, 1))
     assert {f.split(":")[0] for f in report["failed"]} == {
         "persona_name_missing", "probe_persona_rows_listed"}
@@ -161,3 +161,28 @@ def test_fails_when_deferred_reconciliation_or_unproven_accounting_variance_is_r
     }
     report4 = probe.check(fetcher([row("tj_a", "n")], [conflicting_delta_row], 2, 1))
     assert "accounting_variance_missing_discrepancy:tj_conflicting_delta" in report4["failed"]
+
+
+ORDER_HOSTED = json.loads((ROOT / "fixtures" / "hosted_trade_journeys_list_order_20261201.json").read_text())
+
+
+def test_recorded_default_page_fails_then_same_rows_in_event_order_pass():
+    from datetime import datetime
+    rows = ORDER_HOSTED["default_page"]["data"]["items"]
+    # The captured response is retained intact; only the successful case reorders it.
+    def fetch(path):
+        if "attention=" in path:
+            return HOSTED["recon_mismatch"]
+        return ORDER_HOSTED["default_page"]
+    assert probe.check(fetch)["failed"] == ["default_page_not_event_time_desc"]
+    ordered = sorted(rows, key=lambda r: (datetime.fromisoformat(r["updated_at"].replace("Z", "+00:00")), r["journey_id"]), reverse=True)
+    assert ordered[0]["journey_id"].startswith("tj_57d5c248")
+    assert probe.check(fetcher(ordered, HOSTED["recon_mismatch"]["data"]["items"], 158131, 6941))["passed"]
+
+
+def test_order_check_parses_offsets_and_rejects_tie_inversion_or_missing_timestamp():
+    a = {**row("tj_a", "n"), "updated_at": "2026-12-01T07:40:48+08:00"}
+    b = {**row("tj_b", "n"), "updated_at": "2026-11-30T23:40:48Z"}
+    assert probe.check(fetcher([b, a], [], 10, 0))["passed"]
+    assert probe.check(fetcher([a, b], [], 10, 0))["failed"] == ["default_page_not_event_time_desc"]
+    assert probe.check(fetcher([{**a, "updated_at": None}], [], 10, 0))["failed"] == ["default_page_invalid_order_key"]
