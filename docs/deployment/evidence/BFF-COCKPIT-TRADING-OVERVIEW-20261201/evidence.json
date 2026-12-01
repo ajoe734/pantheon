@@ -3,20 +3,11 @@
   "owner": "Antigravity2",
   "reviewer": "Claude2",
   "delivery_state": "branch_ready_for_review",
-  "base_dev_sha": "2ba85f2c7",
+  "base_dev_sha": "2b8a2d249",
   "prerequisites_verified_in_head": [
-    {
-      "task_id": "BFF-PM12-HOLDING-MARK-STATE-20261201",
-      "commit": "32db7f497"
-    },
-    {
-      "task_id": "BFF-RISK-RUNTIME-CAPABILITY-20261201",
-      "commit": "efd3bd5ee"
-    },
-    {
-      "task_id": "PAPER-PAUSE-SURVIVES-REPLACE-20261201",
-      "commit": "2de60b769"
-    }
+    {"task_id": "BFF-PM12-HOLDING-MARK-STATE-20261201", "commit": "32db7f497"},
+    {"task_id": "BFF-RISK-RUNTIME-CAPABILITY-20261201", "commit": "efd3bd5ee"},
+    {"task_id": "PAPER-PAUSE-SURVIVES-REPLACE-20261201", "commit": "2de60b769"}
   ],
   "changed_files": [
     "services/control-plane/bff/management_read_models/trading_performance.py",
@@ -31,68 +22,76 @@
     "services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py",
     "docs/deployment/evidence/BFF-COCKPIT-TRADING-OVERVIEW-20261201/evidence.json"
   ],
+  "bulky_output_digest_references": {
+    "hosted_shape_full_payload_snapshot": {
+      "description": "Full 1296-line hosted-shape portfolio-book, quarterly-ranking, league, Trading Pulse, and cockpit sample payloads (prior revision before diff_budget compaction).",
+      "git_commit": "1087df4e72c2aa81e4dfc6450051be39b41c7340",
+      "path": "docs/deployment/evidence/BFF-COCKPIT-TRADING-OVERVIEW-20261201/evidence.json",
+      "lines": 1296,
+      "bytes": 59314,
+      "sha256": "03ed3e19a996918674bd8767e80c9a6aa67a6eb9a360b9944cbca5b74bd6a7d2"
+    }
+  },
   "acceptance_criteria": {
     "AC1_trading_scope": {
       "status": "verified",
-      "implementation": "Shared admit_trading_scope() in management_read_models/trading_performance.py enforces _pulse_operator_scope admission (tenant matched, binding not retired/failed, stage paper/canary/live, not probe/test, not non-trading such as Agora servant) across GET /bff/management/persona-league/rankings, GET /bff/management/quarterly-ranking, and GET /bff/management/portfolio-book summary.",
-      "test": "test_cockpit_trading_overview.py::test_trading_scope_admits_exact_three_personas_across_all_routes (173 personas / 169 retired probes / 1 Agora servant -> exact 3 trading personas on all three routes)."
+      "summary": "Shared admit_trading_scope() in trading_performance.py enforces _pulse_operator_scope admission (tenant matched, binding not retired/failed, stage paper/canary/live, not probe/test, not non-trading such as Agora servant) across /persona-league/rankings, /quarterly-ranking, and /portfolio-book summary; 173 personas (169 retired probes + 1 Agora servant) return exact 3 trading personas on all three routes.",
+      "test": "test_cockpit_trading_overview.py::test_trading_scope_admits_exact_three_personas_across_all_routes"
     },
     "AC2_one_performance_source": {
       "status": "verified",
-      "implementation": "Shared extract_binding_ledger_performance() reads binding-owned fill_cash_ledger_mark_to_market valuation (pnl, portfolio_value, initial_cash, cash, as_of, binding-owned currency rule); paper_owner/canary_owner/live_owner added to operational lifecycle states; paused/pending_pause bindings admitted; rows carry rank, pnl, return, return_on_capital, fill_count, currency, as_of.",
+      "summary": "Shared extract_binding_ledger_performance() reads binding-owned fill_cash_ledger_mark_to_market valuation (pnl, portfolio_value, initial_cash, cash, as_of, binding-owned currency rule); no second PnL calculation; _is_persona_lifecycle_operational admits paper_owner/canary_owner/live_owner; paused/pending_pause bindings admitted; rows carry rank, pnl, return, return_on_capital, fill_count, currency, as_of.",
       "test": "test_cockpit_trading_overview.py::test_unified_ranking_order_missing_monitoring_and_evaluator_fields"
     },
     "AC3_missing_monitoring_row_health_only": {
       "status": "verified",
-      "implementation": "Missing paper_runtime_monitoring stays visible in row_health_status='degraded' and row_health_degraded_checks=['paper_runtime_monitoring'] without withholding rank for paper personas with a valued ledger sample. Deterministic hosted values (衡岳 843.08, 澄川 436.05, 青禾 124.09 TWD on 100000 each) rank identically [1, 2, 3] across league, quarterly, and Trading Pulse.",
+      "summary": "Missing paper_runtime_monitoring stays visible in row_health_status='degraded' and row_health_degraded_checks=['paper_runtime_monitoring'] without withholding rank for paper personas with a valued ledger sample; hosted values (衡岳 843.08, 澄川 436.05, 青禾 124.09 TWD on 100000 each) rank identically [1, 2, 3] across league, quarterly, and Trading Pulse.",
       "test": "test_cockpit_trading_overview.py::test_unified_ranking_order_missing_monitoring_and_evaluator_fields"
     },
     "AC4_quarterly_ranking_partial_period_and_formula_preservation": {
       "status": "verified",
-      "implementation": "_pm12_quarter_metrics uses valued ledger samples inside the quarter window (skipping post-close marks_unavailable/missing_market_marks when valid known observations exist), emits partial_period/partial_period_start_at/partial_period_date when started inside the quarter, keeps pm12-return-on-capital-v2 and weights 0.35/0.25/0.25/0.15 unchanged, and names any remaining formula exclusion rule with its exact numbers in exclusion_details.",
-      "test": "test_cockpit_trading_overview.py::test_unified_ranking_order_missing_monitoring_and_evaluator_fields and test_quarterly_ranking_formula_exclusion_names_rule_with_numbers"
+      "summary": "_pm12_quarter_metrics uses valued ledger samples inside quarter window (skipping post-close marks_unavailable/missing_market_marks when known observations exist), emits partial_period/partial_period_start_at/partial_period_date when started inside quarter, keeps pm12-return-on-capital-v2 and weights 0.35/0.25/0.25/0.15 unchanged, and names any remaining formula exclusion rule with exact numbers in exclusion_details.",
+      "test": "test_cockpit_trading_overview.py::test_unified_ranking_order_missing_monitoring_and_evaluator_fields, test_quarterly_ranking_formula_exclusion_names_rule_with_numbers"
     },
     "AC5_portfolio_book_ledger_totals_and_null_reasons": {
       "status": "verified",
-      "implementation": "compute_trading_portfolio_totals() in trading_performance.py computes totalNav, totalCash, grossExposure (portfolio_value - cash), unrealizedPnl (ledger pnl - realized_pnl), pnlToday (latest minus last valued sample before 09:00 Asia/Taipei session), total_pnl, currency, as_of, and persona_breakdown from admitted trading runtimes; uncomputable values return null with explicit reason codes in unavailable_reasons (never 0).",
+      "summary": "compute_trading_portfolio_totals() computes totalNav, totalCash, grossExposure (portfolio_value - cash), unrealizedPnl (ledger pnl - realized_pnl), pnlToday (latest minus last valued sample before 09:00 Asia/Taipei), total_pnl, currency, as_of, and persona_breakdown from admitted trading runtimes; uncomputable values return null with reason codes in unavailable_reasons (never 0).",
       "test": "test_cockpit_trading_overview.py::test_portfolio_book_trading_scope_totals_counts_and_null_reasons"
     },
     "AC6_portfolio_book_trading_scope_counts_with_all_population_preserved": {
       "status": "verified",
-      "implementation": "Primary summary counts reflect admitted trading scope (3 pools, 3 paper runtimes on hosted); previous all-population counts are preserved under all_population_* keys (all_population_active_capital_pools=5, all_population_runtime_count=174, etc.).",
+      "summary": "Primary summary counts reflect trading scope (3 pools, 3 paper runtimes on hosted); previous all-population counts preserved under all_population_* keys (all_population_active_capital_pools=5, all_population_runtime_count=174, etc.).",
       "test": "test_cockpit_trading_overview.py::test_portfolio_book_trading_scope_totals_counts_and_null_reasons"
     },
     "AC7_cockpit_today_section": {
       "status": "verified",
-      "implementation": "GET /bff/management/cockpit adds data.today combining per-trading-persona daily_cycle from read_fleet_cycle_health (completed/running/failed/unobserved, updated_at, failure_reason) with latest_decision from Trading Pulse (action, quantity, status, reason, occurred_at), enforcing at most one read_fleet_cycle_health call per cockpit request.",
+      "summary": "GET /bff/management/cockpit adds data.today combining per-trading-persona daily_cycle from read_fleet_cycle_health (completed/running/failed/unobserved, updated_at, failure_reason) with latest_decision from Trading Pulse (action, quantity, status, reason, occurred_at); at most one read_fleet_cycle_health call per cockpit request.",
       "test": "test_cockpit_trading_overview.py::test_cockpit_today_attention_and_runtime_session_semantics"
     },
     "AC8_cockpit_deduplicated_attention_and_stale_classification": {
       "status": "verified",
-      "implementation": "build_cockpit_attention() emits one read-only deduplicated attention list with persona resolved from binding/runtime, plain-word what_happened/summary, incident's own severity and opened_at preserved without inflation, deduplicated operator_home.cards on cockpit, drift incident on non-current trading binding marked stale (binding_not_current_trading_binding), and infra incident whose component reads healthy marked stale (component_currently_healthy).",
+      "summary": "build_cockpit_attention() emits one read-only deduplicated attention list with persona resolved from binding/runtime, plain-word what_happened/summary, incident's own severity and opened_at preserved, deduplicated operator_home.cards on cockpit, non-current drift binding marked stale (binding_not_current_trading_binding), and healthy infra component marked stale (component_currently_healthy).",
       "test": "test_cockpit_trading_overview.py::test_cockpit_today_attention_and_runtime_session_semantics"
     },
     "AC9_runtime_health_trading_scope_and_taiwan_session": {
       "status": "verified",
-      "implementation": "get_operator_health_status() and cockpit system_health count admitted trading runtimes only; taiwan_session_state() evaluates 09:00-13:30 Asia/Taipei trading days via official TW holiday calendar so paused outside session reads status='ok' (expected) while zero running inside session reads status='degraded' with attention_required=true and active runtime-session-zero-running attention item.",
+      "summary": "get_operator_health_status() and cockpit system_health count trading runtimes only; taiwan_session_state() evaluates 09:00-13:30 Asia/Taipei trading days via official TW holiday calendar so paused outside session reads status='ok' (expected) while zero running inside session reads status='degraded' with active runtime-session-zero-running attention item.",
       "test": "test_cockpit_trading_overview.py::test_cockpit_today_attention_and_runtime_session_semantics"
     },
     "AC10_cockpit_timing_reuse_and_incomplete_sections": {
       "status": "verified",
-      "implementation": "All new sections reuse request-scoped reads; _pm12_persona_league_ranking_item projections drop from 340 (170*2) to 6 (3*2) on the 7-route hosted fanout; test_cockpit_idle_and_routes_cpu.py passes all bounds; compose_management_cockpit_sections explicitly names incomplete sections in data.incomplete_sections and meta.incomplete_sections.",
+      "summary": "New sections reuse request-scoped reads; _pm12_persona_league_ranking_item projections drop from 340 (170*2) to 6 (3*2) on 7-route hosted fanout; test_cockpit_idle_and_routes_cpu.py passes all bounds; compose_management_cockpit_sections names incomplete sections in data.incomplete_sections and meta.incomplete_sections.",
       "test": "test_cockpit_fanout_cpu.py, test_cockpit_idle_and_routes_cpu.py, test_cockpit_trading_overview.py::test_cockpit_names_incomplete_sections_when_not_completed"
     },
     "AC11_runtime_budget": {
       "status": "verified",
-      "details": {
-        "read_only": true,
-        "new_writers": 0,
-        "new_jobs": 0,
-        "new_services": 0,
-        "new_workflow_inputs": 0,
-        "new_cross_request_caches": 0,
-        "request_scoped_reuse_only": true
-      }
+      "read_only": true,
+      "new_writers": 0,
+      "new_jobs": 0,
+      "new_services": 0,
+      "new_workflow_inputs": 0,
+      "new_cross_request_caches": 0,
+      "request_scoped_reuse_only": true
     },
     "AC12_existing_tests_preserved_and_changes_justified": {
       "status": "verified",
@@ -102,14 +101,14 @@
           "test": "test_seven_concurrent_reads",
           "before": "assert calls['_pm12_persona_league_ranking_item'] == 170 * 2",
           "after": "assert calls['_pm12_persona_league_ranking_item'] == 3 * 2",
-          "justification": "AC 1 narrows rolling and quarterly ranking projections to the 3 admitted trading personas instead of projecting 165 retired probes and 2 non-trading rows. The updated assertion is stricter (verifies 56x fewer ranking projections while preserving single-read owner snapshot and 2-snapshot attach invariants)."
+          "justification": "AC 1 narrows rolling and quarterly ranking projections to the 3 admitted trading personas instead of 165 retired probes and 2 non-trading rows; stricter 56x projection reduction while preserving single-read owner snapshot and 2-snapshot attach invariants."
         },
         {
           "file": "services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
           "test": "test_strategy_enrichment_uses_only_admitted_ids_and_bounded_owner_contract",
           "before": "assert sum(c[0] == 'JOURNEY' for c in calls) == (2 if surface == 'pulse' else 0)",
           "after": "assert sum(c[0] == 'JOURNEY' for c in calls) == (2 if surface in {'pulse', 'cockpit'} else 0)",
-          "justification": "AC 7 requires GET /bff/management/cockpit data.today to include Trading Pulse's latest decision outcome, which calls the bounded journey reader once per cockpit request; rankings still makes strictly 0 journey reads."
+          "justification": "AC 7 requires GET /bff/management/cockpit data.today to include Trading Pulse's latest decision outcome via the bounded journey reader once per cockpit request; rankings still makes strictly 0 journey reads."
         },
         {
           "file": "services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
@@ -123,27 +122,27 @@
           "test": "test_crawl_reads_match_frozen_before_payload_and_do_not_scale_with_history",
           "before": "assert body == before",
           "after": "assert _strip_additive_payload(body) == before + assert additive_row_keys <= set(row.keys())",
-          "justification": "AC 2 and AC 7 add binding-owned return/ledger/outcome fields (return, return_on_capital, pnl_return, initial_cash, portfolio_value, cash, fill_count, currency, as_of, valuation_status, valuation_failure_reason, action, quantity, decision_status, reason). Zero pre-existing field values changed; full recursive equality on all pre-existing fields and all O(1) read-count invariants remain enforced."
+          "justification": "AC 2 and AC 7 add binding-owned return/ledger/outcome fields (return, return_on_capital, pnl_return, initial_cash, portfolio_value, cash, fill_count, currency, as_of, valuation_status, valuation_failure_reason, action, quantity, decision_status, reason). Zero pre-existing field values changed; full equality on all pre-existing fields and O(1) read-count invariants remain enforced."
         },
         {
           "file": "services/control-plane/bff/tests/test_bff_pm12_persona_league.py",
           "test": "test_pm12_quarterly_ranking_read_fanout_reduction_and_parity",
           "before": "assert len(items) == persona_count (3) and page_info.total == persona_count",
           "after": "assert len(items) == 1 (persona-alpha) and page_info.total == 1 (while /persona-league still asserts len == persona_count)",
-          "justification": "AC 1 scopes GET /bff/management/quarterly-ranking to admitted trading personas; only 1 of 3 fixture personas (persona-alpha) has a trading runtime binding. All fanout counters (0 route-policy, 0 allowed-actions, 1 runtime-bindings, 1 session bulk read) and 503 propagation assertions remain unchanged."
+          "justification": "AC 1 scopes GET /bff/management/quarterly-ranking to admitted trading personas; only 1 of 3 fixture personas (persona-alpha) has a trading runtime binding. All fanout counters and 503 propagation assertions remain unchanged."
         },
         {
           "file": "services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py",
           "test": "test_output_identical_to_unbounded_stream_for_166_personas[/bff/management/quarterly-ranking]",
           "before": "assert len(bounded['body']['data']['items']) >= PERSONA_COUNT",
           "after": "assert len(bounded['body']['data']['items']) >= 1",
-          "justification": "AC 1 narrows quarterly-ranking to admitted trading personas rather than the 166 unbound fixture personas, while keeping exact bounded-vs-unbounded owner evidence stream parity intact."
+          "justification": "AC 1 narrows quarterly-ranking to admitted trading personas rather than the 166 unbound fixture personas while keeping exact bounded-vs-unbounded owner evidence stream parity intact."
         }
       ]
     }
   },
   "frontend_contract_for_FE_COCKPIT_TRADING_OVERVIEW_20261201": {
-    "ranking_routes_additions": {
+    "ranking_routes": {
       "routes": [
         "GET /bff/management/persona-league/rankings",
         "GET /bff/management/quarterly-ranking",
@@ -151,81 +150,47 @@
         "GET /bff/management/trading-pulse/rankings"
       ],
       "row_fields": {
-        "rank": "int | null (1-based rank within admitted trading cohort)",
+        "rank": "int | null (1-based within admitted trading cohort)",
         "pnl": "float | null (binding-owned fill_cash_ledger_mark_to_market PnL)",
-        "return": "float | null (pnl / initial_cash fraction)",
-        "return_on_capital": "float | null (same as return)",
-        "pnl_return": "float | null (same as return)",
+        "return": "float | null (pnl / initial_cash fraction; mirrored in return_on_capital, pnl_return)",
         "initial_cash": "float | null",
         "portfolio_value": "float | null",
         "cash": "float | null",
         "fill_count": "int | null",
         "currency": "str | null (ISO 4217 e.g. 'TWD')",
-        "as_of": "str | null (RFC3339 UTC timestamp of valued ledger sample)",
+        "as_of": "str | null (RFC3339 UTC timestamp)",
         "row_health_status": "'ok' | 'degraded'",
         "row_health_degraded_checks": "list[str] (e.g. ['paper_runtime_monitoring'])",
-        "partial_period": "bool (quarterly-ranking: true when persona started inside quarter)",
-        "partial_period_start_at": "str | null (RFC3339 UTC of first valued sample in quarter)",
-        "partial_period_date": "str | null (YYYY-MM-DD of first valued sample in quarter)",
-        "exclusion_details": "list[{code, reason, numbers}] (quarterly/league: names any remaining formula exclusion rule with its exact numbers)"
+        "partial_period": "bool (quarterly-ranking: true when started inside quarter; pairs with partial_period_start_at, partial_period_date)",
+        "exclusion_details": "list[{code, reason, numbers}] (remaining formula exclusion rules with numbers)"
       }
     },
-    "portfolio_book_additions": {
+    "portfolio_book": {
       "route": "GET /bff/management/portfolio-book",
       "data_fields": {
-        "totalNav": "float | null (sum of trading-scope portfolio_value; null with reason if unavailable)",
+        "totalNav": "float | null (sum of trading-scope portfolio_value)",
         "totalCash": "float | null (sum of trading-scope cash)",
         "grossExposure": "float | null (sum of portfolio_value - cash)",
         "leverage": "float | null (grossExposure / totalNav)",
         "unrealizedPnl": "float | null (sum of ledger pnl - realized_pnl)",
-        "pnlToday": "float | null (sum of latest pnl minus last valued sample before 09:00 Asia/Taipei; null with unavailable_reasons['pnlToday'] when no current-session sample)",
+        "pnlToday": "float | null (latest pnl minus last valued sample before 09:00 Asia/Taipei; null with unavailable_reasons['pnlToday'] when absent)",
         "total_pnl": "float | null (sum of trading-scope ledger pnl)",
         "currency": "str | null ('TWD' when single-currency)",
-        "as_of": "str | null (latest valued sample timestamp)",
-        "unavailable_reasons": "dict[str, str] (reason codes for any null metric, never 0)",
+        "as_of": "str | null",
+        "unavailable_reasons": "dict[str, str] (explicit reason codes for any null metric, never 0)",
         "persona_breakdown": "list[{persona_id, persona_name, runtime_id, runtime_binding_id, capital_pool_id, deployment_stage, status, nav, portfolio_value, cash, initial_cash, gross_exposure, pnl, return, return_on_capital, realized_pnl, unrealized_pnl, pnl_today, fill_count, currency, as_of, valuation_status, valuation_failure_reason, unavailable_reasons}]",
-        "summary": {
-          "trading_scope_primary_counts": [
-            "active_capital_pools",
-            "active_capital_pool_count",
-            "trading_pool_count",
-            "trading_persona_count",
-            "runtime_count",
-            "active_runtime_count",
-            "paused_runtime_count",
-            "paper_runtime_count",
-            "live_runtime_count"
-          ],
-          "preserved_all_population_counts": [
-            "all_population_active_capital_pools",
-            "all_population_active_capital_pool_count",
-            "all_population_pool_count",
-            "all_population_binding_count",
-            "all_population_deployment_count",
-            "all_population_runtime_count",
-            "all_population_active_runtime_count",
-            "all_population_paper_runtime_count",
-            "all_population_live_runtime_count"
-          ]
-        }
+        "summary_trading_scope_counts": ["active_capital_pools", "active_capital_pool_count", "trading_pool_count", "trading_persona_count", "runtime_count", "active_runtime_count", "paused_runtime_count", "paper_runtime_count", "live_runtime_count"],
+        "summary_all_population_counts": ["all_population_active_capital_pools", "all_population_active_capital_pool_count", "all_population_pool_count", "all_population_binding_count", "all_population_deployment_count", "all_population_runtime_count", "all_population_active_runtime_count", "all_population_paper_runtime_count", "all_population_live_runtime_count"]
       }
     },
-    "cockpit_additions": {
+    "cockpit": {
       "route": "GET /bff/management/cockpit",
       "data_sections": {
-        "today": {
-          "items": "list[{persona_id, persona_name, runtime_id, runtime_binding_id, underlying_symbol, deployment_stage, runtime_status, daily_cycle: {status, updated_at, failure_reason, stage, last_packet_id}, latest_decision: {action, quantity, status, reason, occurred_at, symbol, journey_id, submitted_to_broker}}]",
-          "summary": "{persona_count, completed_count, running_count, failed_count, unobserved_count, unavailable_count}"
-        },
-        "attention": {
-          "items": "deduplicated read-only list of all active + stale items",
-          "active_items": "active items requiring operator attention",
-          "stale_items": "stale incidents (stale_reason: 'binding_not_current_trading_binding' | 'component_currently_healthy')",
-          "summary": "{total_count, active_count, stale_count, highest_active_severity, by_severity, read_only: true}"
-        },
+        "today": "items[{persona_id, persona_name, runtime_id, runtime_binding_id, underlying_symbol, deployment_stage, runtime_status, daily_cycle: {status, updated_at, failure_reason, stage, last_packet_id}, latest_decision: {action, quantity, status, reason, occurred_at, symbol, journey_id, submitted_to_broker}}] + summary{persona_count, completed_count, running_count, failed_count, unobserved_count, unavailable_count}",
+        "attention": "items (all), active_items, stale_items (stale_reason: 'binding_not_current_trading_binding' | 'component_currently_healthy'), summary{total_count, active_count, stale_count, highest_active_severity, by_severity, read_only: true}",
         "system_health": "{status: 'ok'|'degraded', summary, trading_runtimes_running, trading_runtimes_total, trading_runtimes_paused, session_state: 'in_session'|'outside_session', active_attention_count, stale_attention_count, kill_switch_status}",
-        "incomplete_sections": "list[str] (also mirrored in meta.incomplete_sections)",
-        "operator_home.cards": "deduplicated cockpit cards ['attention', 'governance', 'runtime', 'health'] (standalone /api/v1/operator/home unchanged)"
+        "incomplete_sections": "list[str] (mirrored in meta.incomplete_sections)",
+        "operator_home.cards": "deduplicated ['attention', 'governance', 'runtime', 'health'] on cockpit (standalone /api/v1/operator/home unchanged)"
       }
     }
   },
@@ -233,1064 +198,47 @@
     "route": "GET /bff/management/quarterly-ranking?quarter=2026-Q4",
     "formula": {
       "id": "pm12-quarterly-ranking-formula",
-      "formula_id": "pm12-quarterly-ranking-formula",
       "version": "pm12-return-on-capital-v2",
-      "formula_version": "pm12-return-on-capital-v2",
-      "weights": {
-        "pnl": 0.35,
-        "risk": 0.25,
-        "execution": 0.25,
-        "activity": 0.15
-      },
+      "weights": {"pnl": 0.35, "risk": 0.25, "execution": 0.25, "activity": 0.15},
       "pnl_formula": "clamp(50 + 100 * (pnl / capital), 0, 100)",
-      "pnl_return_unit": "fraction",
       "missing_pnl_policy": "unknown_component_and_overall_score_ineligible_for_allocation",
-      "score_field": "overall_score",
-      "components": [
-        {
-          "key": "pnl",
-          "label": "PnL",
-          "weight": 0.35
-        },
-        {
-          "key": "risk",
-          "label": "Risk",
-          "weight": 0.25
-        },
-        {
-          "key": "execution",
-          "label": "Execution",
-          "weight": 0.25
-        },
-        {
-          "key": "activity",
-          "label": "Activity",
-          "weight": 0.15
-        }
-      ],
-      "basis": "persona_return_on_capital_with_verified_period",
-      "policy": "read_only_governance_advisory",
-      "governance_evidence_refs": [
-        "pm12-quarterly-ranking-formula-v2-operator-20261112"
-      ],
-      "version_history": [
-        {
-          "id": "pm12-quarterly-ranking-formula-pm12-return-on-capital-v2",
-          "version": "pm12-return-on-capital-v2",
-          "formula_version": "pm12-return-on-capital-v2",
-          "effective_at": "2026-11-12T00:00:00Z",
-          "change_type": "pnl_return_on_capital",
-          "governance_evidence_refs": [
-            "pm12-quarterly-ranking-formula-v2-operator-20261112"
-          ],
-          "description": "Operator decision 2026-11-12: PnL divided by persona capital; weights unchanged."
-        },
-        {
-          "version": "pm12-default-v1",
-          "formula_version": "pm12-default-v1",
-          "effective_at": "2026-05-23T00:00:00Z",
-          "change_type": "baseline",
-          "governance_evidence_refs": [
-            "pm12-quarterly-ranking-formula-v1-governance"
-          ],
-          "description": "Historical absolute-PnL formula; existing snapshots remain readable."
-        }
-      ],
-      "change_control": {
-        "version_policy": "formula_version_changes_require_governance_evidence",
-        "requires_governance_evidence": true,
-        "governance_evidence_refs": [
-          "pm12-quarterly-ranking-formula-v2-operator-20261112"
-        ],
-        "authority": "read_only_governance_advisory"
-      }
+      "governance_evidence_refs": ["pm12-quarterly-ranking-formula-v2-operator-20261112"]
     },
-    "hosted_baseline_three_trading_personas_with_order_execution_obs": [
-      {
-        "persona_id": "persona-ee7112a829d38b9135ac",
-        "name": "衡岳",
-        "stage": "paper_running",
-        "eligible": true,
-        "rank": 1,
-        "score": 66.545078,
-        "overall_score": 66.545078,
-        "components": {
-          "overall_score": 66.545078,
-          "pnl_score": 50.84308,
-          "risk_score": 95.0,
-          "execution_score": 100.0,
-          "activity_score": 0.0
-        },
-        "evidence_refs": [
-          {
-            "ref_id": "telemetry-event:ev-rt-3b65a843-prior",
-            "source_type": "quarter_equity",
-            "runtime_id": "rt-3b65a843",
-            "observed_at": "2026-11-20T05:30:00Z"
-          },
-          {
-            "ref_id": "telemetry-event:ev-rt-3b65a843-nov30",
-            "source_type": "quarter_equity",
-            "runtime_id": "rt-3b65a843",
-            "observed_at": "2026-11-30T05:30:00Z"
-          }
-        ],
-        "telemetry_resolution": "fresh",
-        "source_confidence": "formal",
-        "partial_period": true,
-        "partial_period_start_at": "2026-11-20T05:30:00Z",
-        "partial_period_date": "2026-11-20",
-        "pnl": 843.08,
-        "return": 0.0084308,
-        "fill_count": 3,
-        "currency": "TWD",
-        "as_of": "2026-11-30T05:30:00Z",
-        "row_health_status": "degraded",
-        "row_health_degraded_checks": [
-          "paper_runtime_monitoring"
-        ]
-      },
-      {
-        "persona_id": "persona-6507750312870d03a241",
-        "name": "澄川",
-        "stage": "paper_running",
-        "eligible": true,
-        "rank": 2,
-        "score": 66.402617,
-        "overall_score": 66.402617,
-        "components": {
-          "overall_score": 66.402617,
-          "pnl_score": 50.43605,
-          "risk_score": 95.0,
-          "execution_score": 100.0,
-          "activity_score": 0.0
-        },
-        "evidence_refs": [
-          {
-            "ref_id": "telemetry-event:ev-rt-3252fa75-prior",
-            "source_type": "quarter_equity",
-            "runtime_id": "rt-3252fa75",
-            "observed_at": "2026-11-20T05:30:00Z"
-          },
-          {
-            "ref_id": "telemetry-event:ev-rt-3252fa75-nov30",
-            "source_type": "quarter_equity",
-            "runtime_id": "rt-3252fa75",
-            "observed_at": "2026-11-30T05:30:00Z"
-          }
-        ],
-        "telemetry_resolution": "fresh",
-        "source_confidence": "formal",
-        "partial_period": true,
-        "partial_period_start_at": "2026-11-20T05:30:00Z",
-        "partial_period_date": "2026-11-20",
-        "pnl": 436.05,
-        "return": 0.0043605,
-        "fill_count": 1,
-        "currency": "TWD",
-        "as_of": "2026-11-30T05:30:00Z",
-        "row_health_status": "degraded",
-        "row_health_degraded_checks": [
-          "paper_runtime_monitoring"
-        ]
-      },
-      {
-        "persona_id": "persona-2448c7053e33ea48da47",
-        "name": "青禾",
-        "stage": "paper_running",
-        "eligible": true,
-        "rank": 3,
-        "score": 66.255552,
-        "overall_score": 66.255552,
-        "components": {
-          "overall_score": 66.255552,
-          "pnl_score": 50.12409,
-          "risk_score": 94.848483,
-          "execution_score": 100.0,
-          "activity_score": 0.0
-        },
-        "evidence_refs": [
-          {
-            "ref_id": "telemetry-event:ev-rt-ad81501b-prior",
-            "source_type": "quarter_equity",
-            "runtime_id": "rt-ad81501b",
-            "observed_at": "2026-11-20T05:30:00Z"
-          },
-          {
-            "ref_id": "telemetry-event:ev-rt-ad81501b-nov30",
-            "source_type": "quarter_equity",
-            "runtime_id": "rt-ad81501b",
-            "observed_at": "2026-11-30T05:30:00Z"
-          }
-        ],
-        "telemetry_resolution": "fresh",
-        "source_confidence": "formal",
-        "partial_period": true,
-        "partial_period_start_at": "2026-11-20T05:30:00Z",
-        "partial_period_date": "2026-11-20",
-        "pnl": 124.09,
-        "return": 0.0012409,
-        "fill_count": 3,
-        "currency": "TWD",
-        "as_of": "2026-11-30T05:30:00Z",
-        "row_health_status": "degraded",
-        "row_health_degraded_checks": [
-          "paper_runtime_monitoring"
-        ]
-      }
+    "hosted_baseline_three_trading_personas": [
+      {"persona_id": "persona-ee7112a829d38b9135ac", "name": "衡岳", "rank": 1, "eligible": true, "overall_score": 66.545078, "pnl_score": 50.84308, "risk_score": 95.0, "execution_score": 100.0, "activity_score": 0.0, "pnl": 843.08, "return": 0.0084308, "fill_count": 3, "currency": "TWD", "as_of": "2026-11-30T05:30:00Z", "partial_period": true, "partial_period_date": "2026-11-20", "row_health_status": "degraded", "row_health_degraded_checks": ["paper_runtime_monitoring"]},
+      {"persona_id": "persona-6507750312870d03a241", "name": "澄川", "rank": 2, "eligible": true, "overall_score": 66.402617, "pnl_score": 50.43605, "risk_score": 95.0, "execution_score": 100.0, "activity_score": 0.0, "pnl": 436.05, "return": 0.0043605, "fill_count": 1, "currency": "TWD", "as_of": "2026-11-30T05:30:00Z", "partial_period": true, "partial_period_date": "2026-11-20", "row_health_status": "degraded", "row_health_degraded_checks": ["paper_runtime_monitoring"]},
+      {"persona_id": "persona-2448c7053e33ea48da47", "name": "青禾", "rank": 3, "eligible": true, "overall_score": 66.255552, "pnl_score": 50.12409, "risk_score": 94.848483, "execution_score": 100.0, "activity_score": 0.0, "pnl": 124.09, "return": 0.0012409, "fill_count": 3, "currency": "TWD", "as_of": "2026-11-30T05:30:00Z", "partial_period": true, "partial_period_date": "2026-11-20", "row_health_status": "degraded", "row_health_degraded_checks": ["paper_runtime_monitoring"]}
     ],
-    "hosted_baseline_without_order_execution_obs": [
-      {
-        "persona_id": "persona-ee7112a829d38b9135ac",
-        "name": "衡岳",
-        "eligible": false,
-        "rank": null,
-        "exclusion_codes": [
-          "unknown_fill_rate"
-        ],
-        "exclusion_details": [
-          {
-            "code": "unknown_fill_rate",
-            "reason": "Submitted order quantity or matching fill period is unknown",
-            "numbers": {
-              "numerator": null,
-              "denominator": null,
-              "fill_count": 3,
-              "reason": "no_submitted_orders"
-            }
-          }
-        ]
-      },
-      {
-        "persona_id": "persona-6507750312870d03a241",
-        "name": "澄川",
-        "eligible": false,
-        "rank": null,
-        "exclusion_codes": [
-          "unknown_fill_rate"
-        ],
-        "exclusion_details": [
-          {
-            "code": "unknown_fill_rate",
-            "reason": "Submitted order quantity or matching fill period is unknown",
-            "numbers": {
-              "numerator": null,
-              "denominator": null,
-              "fill_count": 1,
-              "reason": "no_submitted_orders"
-            }
-          }
-        ]
-      },
-      {
-        "persona_id": "persona-2448c7053e33ea48da47",
-        "name": "青禾",
-        "eligible": false,
-        "rank": null,
-        "exclusion_codes": [
-          "unknown_fill_rate"
-        ],
-        "exclusion_details": [
-          {
-            "code": "unknown_fill_rate",
-            "reason": "Submitted order quantity or matching fill period is unknown",
-            "numbers": {
-              "numerator": null,
-              "denominator": null,
-              "fill_count": 3,
-              "reason": "no_submitted_orders"
-            }
-          }
-        ]
-      }
-    ],
+    "without_order_execution_obs_exclusion": {
+      "all_three_exclusion_code": "unknown_fill_rate",
+      "reason": "Submitted order quantity or matching fill period is unknown",
+      "numbers_example": {"numerator": null, "denominator": null, "fill_count": "3/1/3", "reason": "no_submitted_orders"}
+    },
     "cross_route_rank_parity": {
-      "persona_league_rankings": [
-        {
-          "persona_id": "persona-ee7112a829d38b9135ac",
-          "name": "衡岳",
-          "rank": 1,
-          "eligible": true,
-          "pnl": 843.08,
-          "return": 0.0084308,
-          "fill_count": 3,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z",
-          "row_health_status": "degraded",
-          "row_health_degraded_checks": [
-            "paper_runtime_monitoring"
-          ]
-        },
-        {
-          "persona_id": "persona-6507750312870d03a241",
-          "name": "澄川",
-          "rank": 2,
-          "eligible": true,
-          "pnl": 436.05,
-          "return": 0.0043605,
-          "fill_count": 1,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z",
-          "row_health_status": "degraded",
-          "row_health_degraded_checks": [
-            "paper_runtime_monitoring"
-          ]
-        },
-        {
-          "persona_id": "persona-2448c7053e33ea48da47",
-          "name": "青禾",
-          "rank": 3,
-          "eligible": true,
-          "pnl": 124.09,
-          "return": 0.0012409,
-          "fill_count": 3,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z",
-          "row_health_status": "degraded",
-          "row_health_degraded_checks": [
-            "paper_runtime_monitoring"
-          ]
-        }
-      ],
-      "trading_pulse_rankings": [
-        {
-          "persona_id": "persona-ee7112a829d38b9135ac",
-          "persona_name": "衡岳",
-          "rank": 1,
-          "pnl": 843.08,
-          "return": 0.0084308,
-          "return_on_capital": 0.0084308,
-          "fill_count": 3,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z"
-        },
-        {
-          "persona_id": "persona-6507750312870d03a241",
-          "persona_name": "澄川",
-          "rank": 2,
-          "pnl": 436.05,
-          "return": 0.0043605,
-          "return_on_capital": 0.0043605,
-          "fill_count": 1,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z"
-        },
-        {
-          "persona_id": "persona-2448c7053e33ea48da47",
-          "persona_name": "青禾",
-          "rank": 3,
-          "pnl": 124.09,
-          "return": 0.0012409,
-          "return_on_capital": 0.0012409,
-          "fill_count": 3,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z"
-        }
-      ],
-      "order_identical": true,
-      "ranks_identical": [
-        1,
-        2,
-        3
-      ]
+      "routes": ["persona-league/rankings", "quarterly-ranking", "trading-pulse/rankings"],
+      "order": ["衡岳", "澄川", "青禾"],
+      "ranks_identical": [1, 2, 3],
+      "order_identical": true
     }
   },
-  "hosted_shape_samples": {
-    "portfolio_book_after_close_no_today_sample": {
-      "totalNav": 301403.22,
-      "totalCash": 256910.5,
-      "grossExposure": 44492.72,
-      "leverage": 0.147619,
-      "unrealizedPnl": 1403.22,
-      "pnlToday": null,
-      "total_pnl": 1403.22,
-      "currency": "TWD",
-      "as_of": "2026-11-30T05:30:00Z",
-      "unavailable_reasons": {
-        "pnlToday": "no_current_session_valuation"
-      },
-      "summary": {
-        "active_capital_pools": 3,
-        "active_capital_pool_count": 3,
-        "trading_pool_count": 3,
-        "trading_persona_count": 3,
-        "binding_count": 3,
-        "active_binding_count": 3,
-        "deployment_count": 0,
-        "runtime_count": 3,
-        "active_runtime_count": 0,
-        "paused_runtime_count": 3,
-        "paper_runtime_count": 3,
-        "live_runtime_count": 0,
-        "all_population_active_capital_pools": 5,
-        "all_population_active_capital_pool_count": 5,
-        "all_population_pool_count": 5,
-        "all_population_binding_count": 3,
-        "all_population_deployment_count": 0,
-        "all_population_runtime_count": 174,
-        "all_population_active_runtime_count": 1,
-        "all_population_paper_runtime_count": 174,
-        "all_population_live_runtime_count": 0,
-        "telemetry_runtime_count": 3,
-        "total_nav": 301403.22,
-        "total_cash": 256910.5,
-        "gross_exposure": 44492.72,
-        "leverage": 0.147619,
-        "unrealized_pnl": 1403.22,
-        "pnl_today": null,
-        "total_pnl": 1403.22,
-        "currency": "TWD",
-        "pnl_currency": "TWD",
-        "as_of": "2026-11-30T05:30:00Z",
-        "unavailable_reasons": {
-          "pnlToday": "no_current_session_valuation"
-        },
-        "max_drawdown": 0.0,
-        "average_fill_rate": 1.0,
-        "total_trades": 7,
-        "latest_telemetry_at": "2026-11-30T05:30:00Z"
-      },
-      "persona_breakdown": [
-        {
-          "persona_id": "persona-ee7112a829d38b9135ac",
-          "persona_name": "衡岳",
-          "runtime_id": "rt-3b65a843",
-          "runtime_binding_id": "rb-2b0df30559154a93902c209b0318d95c",
-          "capital_pool_id": "pool-persona-paper-ee7112a829d38b9135ac",
-          "deployment_stage": "paper",
-          "status": "paused",
-          "nav": 100843.08,
-          "portfolio_value": 100843.08,
-          "cash": 80048.0,
-          "initial_cash": 100000.0,
-          "gross_exposure": 20795.08,
-          "pnl": 843.08,
-          "return": 0.0084308,
-          "return_on_capital": 0.0084308,
-          "realized_pnl": 0.0,
-          "unrealized_pnl": 843.08,
-          "pnl_today": null,
-          "fill_count": 3,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z",
-          "valuation_status": "last_valued_sample",
-          "valuation_failure_reason": "missing_market_marks",
-          "unavailable_reasons": {
-            "pnl_today": "no_current_session_valuation"
-          }
-        },
-        {
-          "persona_id": "persona-6507750312870d03a241",
-          "persona_name": "澄川",
-          "runtime_id": "rt-3252fa75",
-          "runtime_binding_id": "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
-          "capital_pool_id": "pool-persona-paper-6507750312870d03a241",
-          "deployment_stage": "paper",
-          "status": "paused",
-          "nav": 100436.05,
-          "portfolio_value": 100436.05,
-          "cash": 90212.5,
-          "initial_cash": 100000.0,
-          "gross_exposure": 10223.55,
-          "pnl": 436.05,
-          "return": 0.0043605,
-          "return_on_capital": 0.0043605,
-          "realized_pnl": 0.0,
-          "unrealized_pnl": 436.05,
-          "pnl_today": null,
-          "fill_count": 1,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z",
-          "valuation_status": "last_valued_sample",
-          "valuation_failure_reason": "missing_market_marks",
-          "unavailable_reasons": {
-            "pnl_today": "no_current_session_valuation"
-          }
-        },
-        {
-          "persona_id": "persona-2448c7053e33ea48da47",
-          "persona_name": "青禾",
-          "runtime_id": "rt-ad81501b",
-          "runtime_binding_id": "rb-eb74118dd3ca4b169496b1c239087512",
-          "capital_pool_id": "pool-persona-paper-2448c7053e33ea48da47",
-          "deployment_stage": "paper",
-          "status": "paused",
-          "nav": 100124.09,
-          "portfolio_value": 100124.09,
-          "cash": 86650.0,
-          "initial_cash": 100000.0,
-          "gross_exposure": 13474.09,
-          "pnl": 124.09,
-          "return": 0.0012409,
-          "return_on_capital": 0.0012409,
-          "realized_pnl": 0.0,
-          "unrealized_pnl": 124.09,
-          "pnl_today": null,
-          "fill_count": 3,
-          "currency": "TWD",
-          "as_of": "2026-11-30T05:30:00Z",
-          "valuation_status": "last_valued_sample",
-          "valuation_failure_reason": "missing_market_marks",
-          "unavailable_reasons": {
-            "pnl_today": "no_current_session_valuation"
-          }
-        }
-      ]
-    },
-    "portfolio_book_with_today_sample": {
-      "totalNav": 301553.22,
-      "totalCash": 256910.5,
-      "grossExposure": 44642.72,
-      "leverage": 0.148043,
-      "unrealizedPnl": 1553.22,
-      "pnlToday": 150.0,
-      "total_pnl": 1553.22,
-      "currency": "TWD",
-      "as_of": "2026-12-01T05:30:00Z",
-      "unavailable_reasons": {},
-      "active_pool_count": null,
-      "runtime_count": null,
-      "active_runtime_count": null,
-      "paper_runtime_count": null,
-      "live_runtime_count": null,
-      "all_population_active_pool_count": null,
-      "all_population_runtime_count": null,
-      "all_population_active_runtime_count": null,
-      "all_population_paper_runtime_count": null,
-      "all_population_live_runtime_count": null,
-      "persona_breakdown": [
-        {
-          "persona_id": "persona-ee7112a829d38b9135ac",
-          "persona_name": "衡岳",
-          "runtime_id": "rt-3b65a843",
-          "runtime_binding_id": "rb-2b0df30559154a93902c209b0318d95c",
-          "capital_pool_id": "pool-persona-paper-ee7112a829d38b9135ac",
-          "deployment_stage": "paper",
-          "status": "paused",
-          "nav": 100893.08,
-          "portfolio_value": 100893.08,
-          "cash": 80048.0,
-          "initial_cash": 100000.0,
-          "gross_exposure": 20845.08,
-          "pnl": 893.08,
-          "return": 0.0089308,
-          "return_on_capital": 0.0089308,
-          "realized_pnl": 0.0,
-          "unrealized_pnl": 893.08,
-          "pnl_today": 50.0,
-          "fill_count": 3,
-          "currency": "TWD",
-          "as_of": "2026-12-01T05:30:00Z",
-          "valuation_status": "last_valued_sample",
-          "valuation_failure_reason": "missing_market_marks",
-          "unavailable_reasons": {}
-        },
-        {
-          "persona_id": "persona-6507750312870d03a241",
-          "persona_name": "澄川",
-          "runtime_id": "rt-3252fa75",
-          "runtime_binding_id": "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
-          "capital_pool_id": "pool-persona-paper-6507750312870d03a241",
-          "deployment_stage": "paper",
-          "status": "paused",
-          "nav": 100486.05,
-          "portfolio_value": 100486.05,
-          "cash": 90212.5,
-          "initial_cash": 100000.0,
-          "gross_exposure": 10273.55,
-          "pnl": 486.05,
-          "return": 0.0048605,
-          "return_on_capital": 0.0048605,
-          "realized_pnl": 0.0,
-          "unrealized_pnl": 486.05,
-          "pnl_today": 50.0,
-          "fill_count": 1,
-          "currency": "TWD",
-          "as_of": "2026-12-01T05:30:00Z",
-          "valuation_status": "last_valued_sample",
-          "valuation_failure_reason": "missing_market_marks",
-          "unavailable_reasons": {}
-        },
-        {
-          "persona_id": "persona-2448c7053e33ea48da47",
-          "persona_name": "青禾",
-          "runtime_id": "rt-ad81501b",
-          "runtime_binding_id": "rb-eb74118dd3ca4b169496b1c239087512",
-          "capital_pool_id": "pool-persona-paper-2448c7053e33ea48da47",
-          "deployment_stage": "paper",
-          "status": "paused",
-          "nav": 100174.09,
-          "portfolio_value": 100174.09,
-          "cash": 86650.0,
-          "initial_cash": 100000.0,
-          "gross_exposure": 13524.09,
-          "pnl": 174.09,
-          "return": 0.0017409,
-          "return_on_capital": 0.0017409,
-          "realized_pnl": 0.0,
-          "unrealized_pnl": 174.09,
-          "pnl_today": 50.0,
-          "fill_count": 3,
-          "currency": "TWD",
-          "as_of": "2026-12-01T05:30:00Z",
-          "valuation_status": "last_valued_sample",
-          "valuation_failure_reason": "missing_market_marks",
-          "unavailable_reasons": {}
-        }
-      ]
-    },
-    "cockpit_after_close_outside_session": {
-      "today": {
-        "items": [
-          {
-            "persona_id": "persona-ee7112a829d38b9135ac",
-            "persona_name": "衡岳",
-            "runtime_id": "rt-3b65a843",
-            "runtime_binding_id": "rb-2b0df30559154a93902c209b0318d95c",
-            "underlying_symbol": "0050.TWSE",
-            "deployment_stage": "paper",
-            "runtime_status": "paused",
-            "daily_cycle": {
-              "status": "completed",
-              "updated_at": "2026-12-01T06:10:00Z",
-              "failure_reason": null,
-              "stage": "closed",
-              "last_packet_id": "pkt-hengyue-20261201"
-            },
-            "latest_decision": {
-              "action": "buy",
-              "quantity": 50.0,
-              "status": "filled",
-              "reason": null,
-              "occurred_at": "2026-11-28T03:00:00Z",
-              "symbol": "0050.TWSE",
-              "journey_id": "tj-hengyue-latest",
-              "submitted_to_broker": null
-            }
-          },
-          {
-            "persona_id": "persona-6507750312870d03a241",
-            "persona_name": "澄川",
-            "runtime_id": "rt-3252fa75",
-            "runtime_binding_id": "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
-            "underlying_symbol": "2317.TWSE",
-            "deployment_stage": "paper",
-            "runtime_status": "paused",
-            "daily_cycle": {
-              "status": "failed",
-              "updated_at": "2026-12-01T06:12:00Z",
-              "failure_reason": "market_close_marks_delayed",
-              "stage": "failed",
-              "last_packet_id": "pkt-chengchuan-20261201"
-            },
-            "latest_decision": {
-              "action": "buy",
-              "quantity": 452,
-              "status": "failed",
-              "reason": "insufficient_cash",
-              "occurred_at": "2026-11-29T03:15:00Z",
-              "symbol": "2317.TWSE",
-              "journey_id": "tj-chengchuan-latest",
-              "submitted_to_broker": false
-            }
-          },
-          {
-            "persona_id": "persona-2448c7053e33ea48da47",
-            "persona_name": "青禾",
-            "runtime_id": "rt-ad81501b",
-            "runtime_binding_id": "rb-eb74118dd3ca4b169496b1c239087512",
-            "underlying_symbol": "2330.TWSE",
-            "deployment_stage": "paper",
-            "runtime_status": "paused",
-            "daily_cycle": {
-              "status": "unobserved",
-              "updated_at": null,
-              "failure_reason": "no_valid_daily_cycle_packet",
-              "stage": null,
-              "last_packet_id": null
-            },
-            "latest_decision": {
-              "action": null,
-              "quantity": null,
-              "status": "not_observed",
-              "reason": null,
-              "occurred_at": null,
-              "symbol": "2330.TWSE",
-              "journey_id": null,
-              "submitted_to_broker": null
-            }
-          }
-        ],
-        "summary": {
-          "persona_count": 3,
-          "completed_count": 1,
-          "running_count": 0,
-          "failed_count": 1,
-          "unobserved_count": 1,
-          "unavailable_count": 0
-        },
-        "meta": {
-          "snapshot_at": "2026-12-01T06:44:00Z",
-          "surfaces": {
-            "today": {
-              "status": "ok",
-              "source": "persona_cycle_owner",
-              "snapshot_at": "2026-12-01T06:44:00Z"
-            }
-          }
-        }
-      },
-      "attention": {
-        "items": [
-          {
-            "id": "inc-drift-chengchuan",
-            "incident_id": "inc-drift-chengchuan",
-            "source_type": "incident",
-            "category": "drift",
-            "attention_state": "active",
-            "stale": false,
-            "stale_reason": null,
-            "stale_detail": null,
-            "severity": "medium",
-            "status": "open",
-            "opened_at": "2026-11-20T05:00:00Z",
-            "updated_at": null,
-            "persona_id": "persona-6507750312870d03a241",
-            "persona_name": "澄川",
-            "runtime_id": "rt-3252fa75",
-            "binding_id": "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
-            "component": null,
-            "title": "drift:runtime_state observed=degraded",
-            "what_happened": "澄川's trading runtime state drifted to degraded.",
-            "summary": "澄川's trading runtime state drifted to degraded.",
-            "read_only": true,
-            "href": "/management/incidents/inc-drift-chengchuan"
-          },
-          {
-            "id": "inc-drift-qinghe",
-            "incident_id": "inc-drift-qinghe",
-            "source_type": "incident",
-            "category": "drift",
-            "attention_state": "active",
-            "stale": false,
-            "stale_reason": null,
-            "stale_detail": null,
-            "severity": "medium",
-            "status": "open",
-            "opened_at": "2026-11-20T05:01:00Z",
-            "updated_at": null,
-            "persona_id": "persona-2448c7053e33ea48da47",
-            "persona_name": "青禾",
-            "runtime_id": "rt-ad81501b",
-            "binding_id": "rb-eb74118dd3ca4b169496b1c239087512",
-            "component": null,
-            "title": "drift:runtime_state observed=degraded",
-            "what_happened": "青禾's trading runtime state drifted to degraded.",
-            "summary": "青禾's trading runtime state drifted to degraded.",
-            "read_only": true,
-            "href": "/management/incidents/inc-drift-qinghe"
-          },
-          {
-            "id": "inc-drift-hengyue",
-            "incident_id": "inc-drift-hengyue",
-            "source_type": "incident",
-            "category": "drift",
-            "attention_state": "active",
-            "stale": false,
-            "stale_reason": null,
-            "stale_detail": null,
-            "severity": "medium",
-            "status": "open",
-            "opened_at": "2026-11-20T05:02:00Z",
-            "updated_at": null,
-            "persona_id": "persona-ee7112a829d38b9135ac",
-            "persona_name": "衡岳",
-            "runtime_id": "rt-3b65a843",
-            "binding_id": "rb-2b0df30559154a93902c209b0318d95c",
-            "component": null,
-            "title": "drift:runtime_state observed=degraded",
-            "what_happened": "衡岳's trading runtime state drifted to degraded.",
-            "summary": "衡岳's trading runtime state drifted to degraded.",
-            "read_only": true,
-            "href": "/management/incidents/inc-drift-hengyue"
-          },
-          {
-            "id": "infra-bff-cc9b3fe6cf4375dbcd753607",
-            "incident_id": "infra-bff-cc9b3fe6cf4375dbcd753607",
-            "source_type": "incident",
-            "category": "infrastructure",
-            "attention_state": "stale",
-            "stale": true,
-            "stale_reason": "component_currently_healthy",
-            "stale_detail": "Component consultation-workflow-executor currently reads healthy.",
-            "severity": "high",
-            "status": "open",
-            "opened_at": "2026-11-18T00:00:00Z",
-            "updated_at": null,
-            "persona_id": null,
-            "persona_name": null,
-            "runtime_id": null,
-            "binding_id": null,
-            "component": "consultation-workflow-executor",
-            "title": "consultation-workflow-executor health check failed",
-            "what_happened": "Infrastructure component consultation-workflow-executor reported an earlier health failure, but currently reads healthy.",
-            "summary": "Infrastructure component consultation-workflow-executor reported an earlier health failure, but currently reads healthy.",
-            "read_only": true,
-            "href": "/management/incidents/infra-bff-cc9b3fe6cf4375dbcd753607"
-          },
-          {
-            "id": "inc-drift-stale-binding",
-            "incident_id": "inc-drift-stale-binding",
-            "source_type": "incident",
-            "category": "drift",
-            "attention_state": "stale",
-            "stale": true,
-            "stale_reason": "binding_not_current_trading_binding",
-            "stale_detail": "Binding rb-23c9d71a is not a current trading binding.",
-            "severity": "medium",
-            "status": "open",
-            "opened_at": "2026-11-16T05:00:00Z",
-            "updated_at": null,
-            "persona_id": "persona-ee7112a829d38b9135ac",
-            "persona_name": "衡岳",
-            "runtime_id": "rt-old-hengyue",
-            "binding_id": "rb-23c9d71a",
-            "component": null,
-            "title": "drift:runtime_state observed=degraded",
-            "what_happened": "衡岳 had a runtime state drift (degraded) on superseded binding rb-23c9d71a (no longer the active trading binding).",
-            "summary": "衡岳 had a runtime state drift (degraded) on superseded binding rb-23c9d71a (no longer the active trading binding).",
-            "read_only": true,
-            "href": "/management/incidents/inc-drift-stale-binding"
-          }
-        ],
-        "active_items": [
-          {
-            "id": "inc-drift-chengchuan",
-            "incident_id": "inc-drift-chengchuan",
-            "source_type": "incident",
-            "category": "drift",
-            "attention_state": "active",
-            "stale": false,
-            "stale_reason": null,
-            "stale_detail": null,
-            "severity": "medium",
-            "status": "open",
-            "opened_at": "2026-11-20T05:00:00Z",
-            "updated_at": null,
-            "persona_id": "persona-6507750312870d03a241",
-            "persona_name": "澄川",
-            "runtime_id": "rt-3252fa75",
-            "binding_id": "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
-            "component": null,
-            "title": "drift:runtime_state observed=degraded",
-            "what_happened": "澄川's trading runtime state drifted to degraded.",
-            "summary": "澄川's trading runtime state drifted to degraded.",
-            "read_only": true,
-            "href": "/management/incidents/inc-drift-chengchuan"
-          },
-          {
-            "id": "inc-drift-qinghe",
-            "incident_id": "inc-drift-qinghe",
-            "source_type": "incident",
-            "category": "drift",
-            "attention_state": "active",
-            "stale": false,
-            "stale_reason": null,
-            "stale_detail": null,
-            "severity": "medium",
-            "status": "open",
-            "opened_at": "2026-11-20T05:01:00Z",
-            "updated_at": null,
-            "persona_id": "persona-2448c7053e33ea48da47",
-            "persona_name": "青禾",
-            "runtime_id": "rt-ad81501b",
-            "binding_id": "rb-eb74118dd3ca4b169496b1c239087512",
-            "component": null,
-            "title": "drift:runtime_state observed=degraded",
-            "what_happened": "青禾's trading runtime state drifted to degraded.",
-            "summary": "青禾's trading runtime state drifted to degraded.",
-            "read_only": true,
-            "href": "/management/incidents/inc-drift-qinghe"
-          },
-          {
-            "id": "inc-drift-hengyue",
-            "incident_id": "inc-drift-hengyue",
-            "source_type": "incident",
-            "category": "drift",
-            "attention_state": "active",
-            "stale": false,
-            "stale_reason": null,
-            "stale_detail": null,
-            "severity": "medium",
-            "status": "open",
-            "opened_at": "2026-11-20T05:02:00Z",
-            "updated_at": null,
-            "persona_id": "persona-ee7112a829d38b9135ac",
-            "persona_name": "衡岳",
-            "runtime_id": "rt-3b65a843",
-            "binding_id": "rb-2b0df30559154a93902c209b0318d95c",
-            "component": null,
-            "title": "drift:runtime_state observed=degraded",
-            "what_happened": "衡岳's trading runtime state drifted to degraded.",
-            "summary": "衡岳's trading runtime state drifted to degraded.",
-            "read_only": true,
-            "href": "/management/incidents/inc-drift-hengyue"
-          }
-        ],
-        "stale_items": [
-          {
-            "id": "infra-bff-cc9b3fe6cf4375dbcd753607",
-            "incident_id": "infra-bff-cc9b3fe6cf4375dbcd753607",
-            "source_type": "incident",
-            "category": "infrastructure",
-            "attention_state": "stale",
-            "stale": true,
-            "stale_reason": "component_currently_healthy",
-            "stale_detail": "Component consultation-workflow-executor currently reads healthy.",
-            "severity": "high",
-            "status": "open",
-            "opened_at": "2026-11-18T00:00:00Z",
-            "updated_at": null,
-            "persona_id": null,
-            "persona_name": null,
-            "runtime_id": null,
-            "binding_id": null,
-            "component": "consultation-workflow-executor",
-            "title": "consultation-workflow-executor health check failed",
-            "what_happened": "Infrastructure component consultation-workflow-executor reported an earlier health failure, but currently reads healthy.",
-            "summary": "Infrastructure component consultation-workflow-executor reported an earlier health failure, but currently reads healthy.",
-            "read_only": true,
-            "href": "/management/incidents/infra-bff-cc9b3fe6cf4375dbcd753607"
-          },
-          {
-            "id": "inc-drift-stale-binding",
-            "incident_id": "inc-drift-stale-binding",
-            "source_type": "incident",
-            "category": "drift",
-            "attention_state": "stale",
-            "stale": true,
-            "stale_reason": "binding_not_current_trading_binding",
-            "stale_detail": "Binding rb-23c9d71a is not a current trading binding.",
-            "severity": "medium",
-            "status": "open",
-            "opened_at": "2026-11-16T05:00:00Z",
-            "updated_at": null,
-            "persona_id": "persona-ee7112a829d38b9135ac",
-            "persona_name": "衡岳",
-            "runtime_id": "rt-old-hengyue",
-            "binding_id": "rb-23c9d71a",
-            "component": null,
-            "title": "drift:runtime_state observed=degraded",
-            "what_happened": "衡岳 had a runtime state drift (degraded) on superseded binding rb-23c9d71a (no longer the active trading binding).",
-            "summary": "衡岳 had a runtime state drift (degraded) on superseded binding rb-23c9d71a (no longer the active trading binding).",
-            "read_only": true,
-            "href": "/management/incidents/inc-drift-stale-binding"
-          }
-        ],
-        "summary": {
-          "total_count": 5,
-          "active_count": 3,
-          "stale_count": 2,
-          "highest_active_severity": "medium",
-          "by_severity": {
-            "medium": 3
-          },
-          "read_only": true
-        },
-        "meta": {
-          "snapshot_at": "2026-12-01T06:44:00Z",
-          "surfaces": {
-            "attention": {
-              "status": "ok",
-              "source": "bff_composed",
-              "snapshot_at": "2026-12-01T06:44:00Z"
-            }
-          }
-        }
-      },
-      "system_health": {
-        "status": "ok",
-        "summary": "0 of 3 trading runtime(s) running (3 paused outside Taiwan session, expected).",
-        "trading_runtimes_running": 0,
-        "trading_runtimes_total": 3,
-        "trading_runtimes_paused": 3,
-        "session_state": "outside_session",
-        "active_attention_count": 3,
-        "stale_attention_count": 2,
-        "kill_switch_status": "armed"
-      },
-      "incomplete_sections": []
-    },
-    "cockpit_in_session_zero_running": {
-      "system_health": {
-        "status": "degraded",
-        "summary": "0 of 3 trading runtime(s) running during Taiwan session (attention required).",
-        "trading_runtimes_running": 0,
-        "trading_runtimes_total": 3,
-        "trading_runtimes_paused": 3,
-        "session_state": "in_session",
-        "active_attention_count": 4,
-        "stale_attention_count": 2,
-        "kill_switch_status": "armed"
-      },
-      "attention_active_ids": [
-        "runtime-session-zero-running",
-        "inc-drift-chengchuan",
-        "inc-drift-qinghe",
-        "inc-drift-hengyue"
-      ]
-    }
+  "hosted_shape_summary": {
+    "portfolio_book_after_close": {"totalNav": 301403.22, "totalCash": 256910.5, "grossExposure": 44492.72, "leverage": 0.147619, "unrealizedPnl": 1403.22, "pnlToday": null, "unavailable_reasons": {"pnlToday": "no_current_session_valuation"}, "total_pnl": 1403.22, "currency": "TWD", "as_of": "2026-11-30T05:30:00Z", "trading_pools": 3, "trading_runtimes": 3, "all_population_pools": 5, "all_population_runtimes": 174},
+    "portfolio_book_with_today_sample": {"totalNav": 301553.22, "totalCash": 256910.5, "grossExposure": 44642.72, "unrealizedPnl": 1553.22, "pnlToday": 150.0, "total_pnl": 1553.22, "as_of": "2026-12-01T05:30:00Z", "unavailable_reasons": {}},
+    "cockpit_outside_session": {"status": "ok", "trading_runtimes_running": 0, "trading_runtimes_paused": 3, "today": {"completed": 1, "failed": 1, "unobserved": 1}, "attention": {"active": 3, "stale": 2, "stale_reasons": ["component_currently_healthy", "binding_not_current_trading_binding"]}},
+    "cockpit_in_session_zero_running": {"status": "degraded", "attention_active_count": 4, "added_attention_id": "runtime-session-zero-running"}
   },
   "verification_runs": [
-    {
-      "batch": "Batch A (overview, pulse, league, cockpit, quarterly latency, linked evidence)",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_bff_pm12_persona_league.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py services/control-plane/bff/tests/test_quarter_evidence_linked_filter.py",
-      "exit_code": 0,
-      "result": "223 passed, 1 skipped"
-    },
-    {
-      "batch": "Batch B (fanout CPU, idle & routes CPU, request-scoped reads, concurrent league)",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_persona_league_concurrent_read.py",
-      "exit_code": 0,
-      "result": "35 passed, 1 skipped"
-    },
-    {
-      "batch": "Batch C (portfolio book, performance ranking, capital rebalance, alerts rail, operator home, BFF test arch, readonly QA)",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/test_bff_performance_ranking_read_model_contract.py services/control-plane/bff/test_bff_capital_ranking_rebalance_contract.py services/control-plane/bff/test_pkt012_alerts_rail_contract.py services/control-plane/bff/test_pkt013_operator_home_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
-      "exit_code": 0,
-      "result": "195 passed"
-    },
-    {
-      "batch": "Batch D (alerts acknowledge, incident router, mgmt read models router, mgmt read budget, pulse freshness, capital router)",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_alerts_acknowledge.py services/control-plane/bff/tests/test_incident_router.py services/control-plane/bff/tests/test_management_read_models_router.py services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_capital_router.py",
-      "exit_code": 0,
-      "result": "91 passed"
-    },
-    {
-      "batch": "Batch E (ranking evidence surfaces & PG snapshot owner)",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_ranking_evidence_surfaces_default_composition.py services/control-plane/bff/tests/test_ranking_snapshot_owner_postgres.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
-      "exit_code": 0,
-      "result": "69 passed, 8 skipped"
-    },
-    {
-      "batch": "Post-merge dev sync verification (BFF test arch, hosted-shape overview, newly merged holding-mark-reason test)",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/test_bff_pm12_holding_mark_reason_no_quote.py",
-      "exit_code": 0,
-      "result": "56 passed"
-    }
+    {"batch": "Batch A (overview, pulse, league, cockpit, quarterly latency, linked evidence)", "exit_code": 0, "result": "223 passed, 1 skipped"},
+    {"batch": "Batch B (fanout CPU, idle & routes CPU, request-scoped reads, concurrent league)", "exit_code": 0, "result": "35 passed, 1 skipped"},
+    {"batch": "Batch C (portfolio book, performance ranking, capital rebalance, alerts rail, operator home, BFF test arch, readonly QA)", "exit_code": 0, "result": "195 passed"},
+    {"batch": "Batch D (alerts ack, incident router, mgmt read models router, mgmt read budget, pulse freshness, capital router)", "exit_code": 0, "result": "91 passed"},
+    {"batch": "Batch E (cockpit, ranking evidence surfaces, PG snapshot owner, readonly QA)", "exit_code": 0, "result": "69 passed, 8 skipped"},
+    {"batch": "Post-reopen dev sync (2b8a2d249): overview + diff_budget (10 passed), strategy operational status (39 passed), arch + holding mark + fanout CPU (60 passed), pulse + league + cockpit + quarterly latency (210 passed), portfolio/ranking/operator-home contracts (93 passed), storage-manifest check (passed, 0 failures), diff_budget.py --base origin/dev (exit 0)", "exit_code": 0, "result": "412 passed + storage manifest & diff_budget exit 0"}
   ],
   "residual_findings_outside_scope": [
-    {
-      "finding": "Pre-existing failures in services/control-plane/bff/tests/test_persona_evaluator_mounted_ranking.py (3 failures reproduced on unmodified base dev c639c6f76: outcome['created']==0 with routing_failures=6 and unchanged ranking_snapshot_id after in-place store mutation).",
-      "disposition": "Recorded as residual finding outside task scope; evaluator code not touched per task rules."
-    },
-    {
-      "finding": "Pre-existing stale fixture assertions in test_pathreon_market_persona_fleet_contract.py (list_by_tenant_for_fleet assertions superseded by fa673ded7 BFF-COCKPIT-CPU-IDLE-AND-ROUTES-20261130, plus fixtures without quarter_equity_observations/order_execution_observations), test_ppl_alloc_012_ranking_projection.py (fixtures without quarter_equity_observations/order_execution_observations since pm12-return-on-capital-v2, and exclusion_reasons ordering on ineligible rows), test_bff_management_delta_routes.py (test_persona_league_heatmap expecting legacy pm12-default-v1), and test_execute_plans_final_live_wiring_contract.py (empty /bff/artifacts and /bff/alerts).",
-      "disposition": "Recorded as residual findings outside task scope; no unrelated test fixtures weakened or deleted."
-    },
-    {
-      "finding": "Cross-test process state leak in test_pm12_request_scoped_reads.py: running test_bff_b3_trading_pulse.py immediately after test_pm12_request_scoped_reads.py in the same pytest process causes tenant_scope_unverified failures, whereas test_bff_b3_trading_pulse.py passes 85/85 in isolation and alongside other suites.",
-      "disposition": "Recorded as residual finding outside task scope."
-    }
+    "Pre-existing failures in services/control-plane/bff/tests/test_persona_evaluator_mounted_ranking.py (3 failures reproduced on unmodified base dev c639c6f76: outcome['created']==0 with routing_failures=6 and unchanged ranking_snapshot_id after in-place store mutation); evaluator code not touched per task rules.",
+    "Pre-existing stale fixture assertions in test_pathreon_market_persona_fleet_contract.py (superseded by fa673ded7), test_ppl_alloc_012_ranking_projection.py (pre-v2 fixtures without quarter_equity_observations/order_execution_observations), test_bff_management_delta_routes.py (legacy pm12-default-v1), and test_execute_plans_final_live_wiring_contract.py (empty /bff/artifacts and /bff/alerts); no unrelated fixtures weakened or deleted.",
+    "Cross-test process state leak in test_pm12_request_scoped_reads.py: running test_bff_b3_trading_pulse.py immediately after test_pm12_request_scoped_reads.py in the same pytest process causes tenant_scope_unverified failures, whereas test_bff_b3_trading_pulse.py passes 85/85 in isolation and alongside other suites.",
+    "Pre-existing origin/dev (2b8a2d249) drift in docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json (outside this task's artifact contract): CI-READER-GUARD-ON-SCANNED-CHANGES-20261201 fails on unmodified origin/dev because collector bundle.py/pollers.py shifted non_reader_audit sha256 (2c621b60->f25ccbd3, count unchanged 303) and personas/service.py module-level _PM12_QUARTERLY_FORMULA_DOC_REF rows (lines 7727/15243, disposition retained_reader unchanged) hash the full module AST (44424c63 on inventory vs 45457536 on origin/dev vs fbfcb692 on this branch). Left untouched as outside task artifacts; pipeline/CI domain refresh needed or artifact-contract expansion if this PR should refresh the two personas/service.py rows."
   ]
 }
