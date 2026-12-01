@@ -21,8 +21,8 @@
         "outcome": "not_expressible",
         "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'neg_one' must be a mutable control, n; dataset=tw_margin_transactions; reason=",
         "prompt_bytes_before": 20219,
-        "prompt_bytes_after": 22169,
-        "prompt_delta_bytes": 1950
+        "prompt_bytes_after": 22277,
+        "prompt_delta_bytes": 2058
       },
       {
         "gateway_log_ts": "2026-12-01T03:59:24.843+00:00",
@@ -30,8 +30,8 @@
         "outcome": "not_expressible",
         "reason": "model_declared_not_expressible; dataset=; reason=The card has no entry_idea and no screen_idea; only a narrative rule_sketch tied to specific named event dates (Dec 1/Dec 3 congressional hearings) and an untradeable qualitative basket of 'Taiwan AI supply-chain names'. The catalogue provides no event-calendar/hearing-date input and no field identi",
         "prompt_bytes_before": 18939,
-        "prompt_bytes_after": 20889,
-        "prompt_delta_bytes": 1950
+        "prompt_bytes_after": 20997,
+        "prompt_delta_bytes": 2058
       },
       {
         "gateway_log_ts": "2026-12-01T04:10:34.537+00:00",
@@ -39,8 +39,8 @@
         "outcome": "not_expressible",
         "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'liquidity_window' must be a mutable c; dataset=tw_price_daily; reason=Entry idea: go long at the Taiwan session open after a night-session futures surge following an AI/SOX catalyst, conditioned on cleaner positioning (lower margin balance). Signal proxied by prior-day index change_points; screen selects a semiconductor-heavy universe via industry grouping and ranks b",
         "prompt_bytes_before": 20344,
-        "prompt_bytes_after": 22294,
-        "prompt_delta_bytes": 1950
+        "prompt_bytes_after": 22402,
+        "prompt_delta_bytes": 2058
       },
       {
         "gateway_log_ts": "2026-12-01T04:35:06.939+00:00",
@@ -48,8 +48,8 @@
         "outcome": "not_expressible",
         "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'liquidity_window' must be a mutable c; dataset=tw_price_daily; reason=Compiled entry_idea into signal/entry/exit/strength using short-term PE-ratio compression and price momentum; screen_idea into an industry-grouped liquidity screen. The event-date timing (Dec 1/Dec 3) and 'AI supply chain / Nvidia ecosystem' concept are not expressible as catalogue inputs, so they a",
         "prompt_bytes_before": 21086,
-        "prompt_bytes_after": 23036,
-        "prompt_delta_bytes": 1950
+        "prompt_bytes_after": 23144,
+        "prompt_delta_bytes": 2058
       },
       {
         "gateway_log_ts": "2026-12-01T04:40:57.653+00:00",
@@ -57,8 +57,8 @@
         "outcome": "not_expressible",
         "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'entry_threshold' must be a mutable co; dataset=tw_price_daily; reason=Screen filters by deepest 3-month cumulative decline within an industry group and ranks the most-declined; entry buys on a rebound reclaiming the 20-day MA with rising volume. Catalyst of US-tech rebound is not in catalogue and is omitted.",
         "prompt_bytes_before": 21048,
-        "prompt_bytes_after": 22998,
-        "prompt_delta_bytes": 1950
+        "prompt_bytes_after": 23106,
+        "prompt_delta_bytes": 2058
       },
       {
         "gateway_log_ts": "2026-12-01T04:50:45.799+00:00",
@@ -66,8 +66,8 @@
         "outcome": "not_expressible",
         "reason": "model_declared_not_expressible; dataset=; reason=The card's thesis is a discretionary, event-driven bet tied to specific calendar dates (Jensen Huang's Dec 1/Dec 3 congressional hearings) and an exogenous political catalyst that cannot be encoded as a factor rule. The card provides no entry_idea and no screen_idea, and its rule_sketch only says to",
         "prompt_bytes_before": 18939,
-        "prompt_bytes_after": 20889,
-        "prompt_delta_bytes": 1950
+        "prompt_bytes_after": 20997,
+        "prompt_delta_bytes": 2058
       },
       {
         "gateway_log_ts": "2026-12-01T04:56:10.298+00:00",
@@ -75,8 +75,8 @@
         "outcome": "not_expressible",
         "reason": "model_declared_not_expressible; dataset=; reason=The card is an index-level (大盤) view on TAIEX anchored to a fixed 35,442-point support level, long only when the index holds above that line with a KD-oversold rebound and short on an effective break below. The factor_rule_v1 contract compiles per-candidate cross-sectional screen and signal logic; i",
         "prompt_bytes_before": 19688,
-        "prompt_bytes_after": 21638,
-        "prompt_delta_bytes": 1950
+        "prompt_bytes_after": 21746,
+        "prompt_delta_bytes": 2058
       }
     ]
   },
@@ -111,7 +111,7 @@
     }
   ],
   "predeploy_readonly_measurement": {
-    "captured_at": "2026-12-01T05:18:10.111599+00:00",
+    "captured_at": "2026-12-01T05:25:17.096888+00:00",
     "read_only": true,
     "counts": {
       "empty_sibling:eligible": 2,
@@ -213,29 +213,33 @@
     "daily_calls": [
       {
         "day": "2026-12-01",
-        "n": 287,
+        "n": 294,
         "timeouts": 0,
         "billing": 0,
-        "unavailable": 4,
+        "unavailable": 5,
         "cap": 400,
-        "sources": 252,
+        "sources": 258,
         "unsent": 0,
-        "compile_calls": 36
+        "compile_calls": 37
       }
     ],
-    "global_remaining": 113
+    "global_remaining": 106,
+    "capture_query_python": "import sqlite3,json,datetime\nfrom pathlib import Path\ndef ro(name):\n c=sqlite3.connect(Path('/data/source-ingest',name).as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row;c.execute('PRAGMA query_only=ON');return c\nl,q,c=ro('l2_extraction_ledger.sqlite'),ro('distill_job_queue.jsonl'),ro('hypothesis_compiler.sqlite')\nevents=[dict(r) for r in l.execute(\"SELECT * FROM events WHERE ts >= '2026-12-01T03:10:54' ORDER BY ts\")]\nrows=[dict(r) for r in q.execute(\"\"\"SELECT job_id,source_id,source_digest,status,skip_reason,last_error,deferred_since,priority_reason,pruned_at FROM distillation_outbox o WHERE status IN ('skipped','retry_wait','dead_letter') AND pruned_at IS NULL AND (skip_reason LIKE 'hypothesis_not_expressible:%' OR skip_reason LIKE 'hypothesis_compiler_failed:%' OR skip_reason LIKE 'l2_extraction_attempts_exhausted:%' OR last_error='attempts_deferred' OR last_error LIKE 'hypothesis_compiler_failed:%') AND NOT EXISTS (SELECT 1 FROM distillation_outbox n WHERE n.source_id=o.source_id AND (n.enqueued_at>o.enqueued_at OR (n.enqueued_at=o.enqueued_at AND n.rowid>o.rowid))) ORDER BY enqueued_at,job_id\"\"\")]\nsids={r['source_id'] for r in rows}|{r['source_id'] for r in events}\ncards={sid:[dict(r) for r in l.execute('SELECT source_id,digest,card FROM cards WHERE source_id=?',(sid,))] for sid in sids}\nattempts={sid:[dict(r) for r in l.execute('SELECT * FROM record_attempts WHERE source_id=? ORDER BY day DESC,digest',(sid,))] for sid in sids}\ncounts=[dict(r) for r in l.execute(\"SELECT * FROM calls WHERE day='2026-12-01'\")]\nprint(json.dumps({'captured_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'events':events,'rows':rows,'cards':cards,'attempts':attempts,'daily_calls':counts,'drafts':[dict(r) for r in c.execute('SELECT * FROM rule_drafts')]},ensure_ascii=False))\n",
+    "capture_command": "timeout 50 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/google_compute_engine chloe_ong_dev_cctech_support_com@35.194.154.62 sudo docker exec -i pantheon-strategy-distillation-worker-1 python - < capture_query_python; classify locally with task-head fixed_defect_for_skip_reason and existing ledger limits",
+    "capture_sha256": "e00a14dbd963ed1844bb2a7e430ab172cda70a8220be1449c53bbecd1839fc8c",
+    "scope": "Newest retained rows only, already filtered against newer source versions; null refusal in ordinary retry_wait without a budget deferral is already due through normal retries, and is not counted as a reopen."
   },
   "prompt_budget": {
-    "delta_utf8_bytes": 1950,
-    "estimated_delta_tokens_ceil_bytes_over_3": 650,
+    "delta_utf8_bytes": 2058,
+    "estimated_delta_tokens_ceil_bytes_over_3": 686,
     "samples": 7,
     "before_range_bytes": [
       18939,
       21086
     ],
     "after_range_bytes": [
-      20889,
-      23036
+      20997,
+      23144
     ],
     "output_limit": "unchanged 3072 default"
   },
@@ -248,7 +252,28 @@
     "cap_and_cleanup": "Existing queue terminal retention 7d, resolved dead letters 30d, deferred TTL 14d and record-attempt retention 30d; history uses existing carrier. Existing general ledger events/draft rows lack retention; this change adds no store or cadence."
   },
   "validation": {
-    "status": "pending final focused tests"
+    "status": "passed",
+    "commands": [
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_hypothesis_extraction.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "370 passed, 3 warnings in 144.18s"
+      },
+      {
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_semantic_extraction_admission.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "32 passed, 3 warnings in 12.04s"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto",
+        "exit_code": 0
+      }
+    ],
+    "provisioning": "python3 scripts/dev/provision_python_distribution.py; checkout-scoped .venv-pantheon with supervisor dependency interpreter"
   },
   "hosted_acceptance": {
     "status": "pending deployment and first full 24h observation; local replay is not hosted acceptance",

@@ -635,7 +635,7 @@ def _proposal_schema() -> dict:
                            "const_param": {"type": ["string", "array", "null"]},
                            "const": {"type": ["number", "string", "array", "null"]},
                            "op": {"type": ["string", "array", "null"]},
-                           "args": {"type": ["array", "null"], "items": {"type": "object"}}}, ())
+                           "args": {"type": ["array", "string", "null"], "items": {"type": "object"}}}, ())
     nullable_expr = {**expr, "type": ["object", "null"]}
     param = expr
     input_schema = _object_schema({

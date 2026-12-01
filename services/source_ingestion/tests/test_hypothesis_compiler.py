@@ -994,7 +994,9 @@ def test_null_empty_market_acceptance_probe_is_read_only_and_reports_named_failu
     ledger.record("failed-source", "proposer_failed", "transport_error")
     with queue._connect() as c:
         c.execute("UPDATE distillation_outbox SET defect_reattempted=1,priority_reason=? WHERE source_id=?",
-                  ("fixed_defect_reattempt:l2_compiler_null_abstention_empty_nodes_market_20261201:ctl", "src-1"))
+                  ("fixed_defect_reattempt_history:" + json.dumps({"fixes": {
+                      "l2_compiler_null_abstention_empty_nodes_market_20261201": datetime.now(timezone.utc).timestamp()},
+                      "priority": None}), "src-1"))
     now = datetime.now(timezone.utc)
     paths = [ledger._path, str(tmp_path / "c.sqlite"), str(queue.path), str(seeds.path)]
     for k,v in {"SWITCH_AT":(now-timedelta(minutes=1)).isoformat(),
