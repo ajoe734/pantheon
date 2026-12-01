@@ -20,7 +20,7 @@
     "turn_input_bytes_budget": 65536,
     "packet_list_bound": 64,
     "quarter_valued_points_kept": 5,
-    "projection": "Drop underscore keys recursively only within telemetry summaries; lineage/mark_refs/*_lineage and last_lifecycle_identity.metadata become source_ref+sha256. Only top-level runtime-summary daily series (named pool_risk_snapshots, pool_observations, instrument_counterfactuals, or lists entirely of as_of-stamped rows) retain the newest row plus original count/hash/first/last as_of/source_ref. Positions never use the daily tail cut, even when dated. Arrays nested inside retained rows keep the existing PACKET_LIST_BOUND rule, including limits and breaches. At prompt build (build_case_file_prompt / build_proposal_case_prompt), byte-identical review_decision and prior_submission copies in CaseFile/ProposalCaseFiles meeting-action items are replaced by observe_ref anchors pointing to Observe when strictly smaller, and if the prompt still exceeds 65536 UTF-8 bytes, only returned prior_submission.evidence_refs preview excerpts are bounded on UTF-8 boundaries with truthful excerpt_truncated/excerpt_original_bytes/excerpt_kept_bytes metadata while preserving full review_decision reasons, ticket/revision/criteria, all artifact IDs/checksums, and untouched persisted observe_bundle/case_files.",
+    "projection": "Drop underscore keys recursively only within telemetry summaries; lineage/mark_refs/*_lineage and last_lifecycle_identity.metadata become source_ref+sha256. Only top-level runtime-summary daily series (named pool_risk_snapshots, pool_observations, instrument_counterfactuals, or lists entirely of as_of-stamped rows) retain the newest row plus original count/hash/first/last as_of/source_ref. Positions never use the daily tail cut, even when dated. Arrays nested inside retained rows keep the existing PACKET_LIST_BOUND rule, including limits and breaches. At prompt build (build_case_file_prompt / build_proposal_case_prompt), inputs whose original rendered prompt already fits within 65536 UTF-8 bytes are returned byte-exact with full canonical CaseFile/ProposalCaseFiles values and full Observe excerpts. Only after the original prompt exceeds 65536 UTF-8 bytes are byte-identical review_decision and prior_submission copies in CaseFile/ProposalCaseFiles meeting-action items replaced by observe_ref anchors pointing to Observe (when strictly smaller), and only if the deduplicated prompt still exceeds 65536 UTF-8 bytes are returned prior_submission.evidence_refs preview excerpts bounded on UTF-8 boundaries with truthful excerpt_truncated/excerpt_original_bytes/excerpt_kept_bytes metadata while preserving full review_decision reasons, ticket/revision/criteria, all artifact IDs/checksums, and untouched persisted observe_bundle/case_files.",
     "failure_semantics": "Before broker registration or model call, reject complete initial/revision prompts above 65536 UTF-8 bytes with turn_input_budget_exceeded. Case files, persona mandate, reviewer correction reasons, ticket obligations, and artifact IDs/checksums are never truncated to fit; if immutable inputs exceed 65536 UTF-8 bytes even with zero prior-preview excerpt bytes, the prompt fails closed with turn_input_budget_exceeded. Client timeout, HTTP 408/504 and gateway aborts become agent_turn_timeout. Other cycle failure reasons remain unchanged; unknown transport errors are sanitized before storing the failed turn.",
     "diagnostics": "turn_input_bytes, largest_observe_keys (five top-level keys), turn_elapsed_ms and sanitized turn.elapsed_ms on timeout; revision_turn_input_bytes and revision_turn_elapsed_ms for a revision."
   },
@@ -253,7 +253,7 @@
       "finding": "Telemetry writer still copies mark lineage/history; this task only projects Observe. Existing storage-manifest OODA ~10KB packet / ~30KB daily estimates predate intact case files and other data; measured projection-only daily total is 226933 bytes. Coordinator must refresh that existing writer entry and retain existing count/retention caps. No new writer is introduced."
     }
   ],
-  "updated_at": "2026-12-01T14:37:30+00:00",
+  "updated_at": "2026-12-01T17:43:11+00:00",
   "review_rework": {
     "reopened_head": "c92fde846ca0f03517a8a796a1419452f6d60e04",
     "request": "Restrict daily tail cuts to runtime-summary top-level daily series; preserve all current positions and nested limits/breaches.",
@@ -339,6 +339,68 @@
       },
       {
         "command": "npm_config_cache=/tmp/npm-cache-agy2 npm ci --include=dev && npm test",
+        "cwd": "integrations/openclaw/plugins/pantheon-persona-tools",
+        "exit_code": 0,
+        "result": "19 passed, 0 failed, 0 skipped; local ignored dependencies/dist only."
+      },
+      {
+        "command": "git diff --check && .venv-pantheon/bin/python3 -m compileall -q integrations/openclaw/persona_ooda_runtime.py services/persona/persona_cycle_controller.py && python3 -m json.tool docs/deployment/evidence/PERSONA-CYCLE-TURN-INPUT-BYTE-BUDGET-20261201/evidence.json >/dev/null",
+        "exit_code": 0,
+        "result": "Diff, compilation, JSON manifest, and embedded read-only acceptance probe fixture checks (4/4) all passed."
+      }
+    ]
+  },
+  "small_prompt_preservation_rework": {
+    "reopened_head": "112103c96db5d49c242a9b61b8eb7f6cbfca20a9",
+    "merged_dev_base": "2b8a2d249f10ccd176b664873ee0696d4c558986",
+    "merge_commit": "9e1112f86195d5fb8ba027ed3c631b1b76c67939",
+    "trigger": "CI run 46669839460 job 142797905549 (Service suites (postgres)) on PR #8183 head 112103c96 failed all 3 real-PostgreSQL lifecycle paths of services/consultation/tests/test_persona_meeting_action_loop.py::test_returned_correction_reaches_ordinary_persona_and_corrects_original_ticket[direct/start/human] because build_case_file_prompt unconditionally rewrote review_decision/prior_submission to observe_ref even when the original prompt already fit within 65536 UTF-8 bytes.",
+    "fix": "In services/persona/persona_cycle_controller.py, both build_case_file_prompt and build_proposal_case_prompt now render the full original prompt/case contract first and return it byte-exact whenever len(original.encode('utf-8')) <= TURN_INPUT_BYTES_BUDGET (65536). Only when the original prompt exceeds 65536 UTF-8 bytes do they apply _project_case_file_for_prompt (observe_ref deduplication on CaseFile/ProposalCaseFiles) and then _fit_prompt_within_budget (bounding returned prior_submission.evidence_refs[*].excerpt previews only if the deduplicated prompt still exceeds 65536 bytes). Persisted observe_bundle and case_files remain untouched, all receipts and 4-ticket budget proofs are preserved, and inherited tests are untouched.",
+    "full_runnable_page_measurement": {
+      "fixture": "services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page (untouched original test)",
+      "turn_input_bytes": 65480,
+      "turn_input_bytes_budget": 65536,
+      "meeting_envelope_bytes": 58793,
+      "meeting_case_items_bytes": 59396,
+      "packet_bytes": 137207,
+      "prior_evidence_reads": 32,
+      "list_reads": 3,
+      "failure_reason": null
+    },
+    "regressions": [
+      "test_small_returned_prompt_preserves_full_original_case_and_prompt_byte_exact: replaces the prior small-input dedup test to assert byte-exact original prompt, full canonical CaseFile review_decision/prior_submission values (no observe_ref), and full untruncated prior excerpts when already within 65536 bytes.",
+      "test_over_budget_returned_prompt_deduplicates_before_truncating_prior_excerpts: proves a returned prompt whose raw size exceeds 65536 but whose deduplicated size fits <=65536 applies observe_ref deduplication without truncating prior_submission excerpts.",
+      "test_small_revision_prompt_preserves_full_original_case_and_proposal_cases_byte_exact: proves build_proposal_case_prompt returns the byte-exact original revision prompt with full canonical CaseFile and ProposalCaseFiles values when already within 65536 bytes.",
+      "test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history, test_returned_work_with_oversize_immutable_inputs_still_fails_budget_before_broker, and test_revision_prompt_deduplicates_proposal_case_files_and_fits_budget all continue to pass unchanged."
+    ],
+    "validation": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py && .venv-pantheon/bin/python3 scripts/dev/provision_python_distribution.py --check-only",
+        "exit_code": 0,
+        "result": "Checkout-scoped .venv-pantheon provisioned from PANTHEON_DEPENDENCY_PYTHON and verified from foreign cwd with no PYTHONPATH."
+      },
+      {
+        "command": "Disposable postgres:16-alpine container with RESEARCH_MEETING_TEST_DSN -> .venv-pantheon/bin/python3 -m pytest -v services/consultation/tests/test_persona_meeting_action_loop.py",
+        "exit_code": 0,
+        "result": "6 passed, 0 failed, 0 skipped in 12.43s (direct/start/human returned correction paths and legacy revision-1 recovery paths all passed against real PostgreSQL; container removed on exit; original test untouched)."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py",
+        "exit_code": 0,
+        "result": "95 passed, 0 failed, 0 skipped, 1 existing StarletteDeprecationWarning in 80.83s (original test file untouched; full 4-ticket runnable page turn_input_bytes=65480 <= 65536)."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_cron_ooda_closure.py",
+        "exit_code": 0,
+        "result": "137 passed, 0 failed, 0 skipped, 1 existing StarletteDeprecationWarning in 90.30s (includes compiled gateway plugin/broker integration)."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_harness_cycle.py services/persona/test_harness_shadow_eval.py",
+        "exit_code": 0,
+        "result": "31 passed, 0 failed, 0 skipped, 1 existing StarletteDeprecationWarning in 21.03s."
+      },
+      {
+        "command": "npm_config_cache=/tmp/npm-cache-agy2 npm ci --include=dev --no-audit --no-fund && npm run build && npm test",
         "cwd": "integrations/openclaw/plugins/pantheon-persona-tools",
         "exit_code": 0,
         "result": "19 passed, 0 failed, 0 skipped; local ignored dependencies/dist only."
