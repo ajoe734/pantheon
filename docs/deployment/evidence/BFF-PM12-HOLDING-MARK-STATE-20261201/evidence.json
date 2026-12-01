@@ -49,6 +49,26 @@
       "command": "SHA-256 comparison of fixture_provenance.source_files plus field-by-field equality of extracted test fixtures against prior committed captures",
       "exit_code": 0,
       "result": "Both source file digests match; all retained telemetry/position and baseline expected fields equal their recorded values. Omitted input fields explicitly enumerated in fixture_provenance."
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter and pytest verified from foreign cwd with no PYTHONPATH."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py",
+      "exit_code": 0,
+      "result": "Rework verification: 87 passed, 3 existing dependency deprecation warnings in 46.14s; terminal exit 0 collected."
+    },
+    {
+      "command": "AST comparison of assertions to fd59ec18 and embedded fixture literal values to original capture files; SHA-256 comparison of source_files",
+      "exit_code": 0,
+      "result": "All 794 assertions unchanged. Both capture digests match. Every retained fixture field equals its original recorded value; omitted fields are enumerated above."
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base 74719df64 --head ddf8a67a0; git diff --check",
+      "exit_code": 0,
+      "result": "Evidence cap passes after rework anchor: 145 evidence lines (cap 400). No whitespace errors. Final changes add only fixture formatting and this verification summary."
     }
   ],
   "hosted_acceptance": {
