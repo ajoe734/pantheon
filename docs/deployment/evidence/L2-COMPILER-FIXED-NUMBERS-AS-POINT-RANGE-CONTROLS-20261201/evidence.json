@@ -1,0 +1,283 @@
+{
+  "task_id": "L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC2 / existing discovery class; residual of #8150; no register edits",
+  "implementation": {
+    "prompt_contract": "build_compile_prompt uses the same code-owned schema/example as #8150; states every numeric const_param needs parameters plus a control with range and positive step, immutable only for nonnumeric, fixed numbers use point ranges.",
+    "prompt_delta": "257 UTF-8 bytes (+85 or +86 estimated tokens with ceil(bytes/3), depending on original length); catalogue and example unchanged. Per-record measurements below.",
+    "canonicalization": "On a private copy after structural schema checks and before semantic validation, only referenced finite numeric parameters explicitly immutable and without a control are moved to point controls. Do not infer ranges, parameters or membership. Boolean/nonnumeric/missing/unlisted values retain existing validator failures.",
+    "step": "1 for all converted controls: (current_value-min)/step=0, including fractions and negative values. Integral numeric values use integer type and int JSON representation (e.g. 4.0 -> 4), fractional values use number. Tests call the actual strategy_artifact control alignment validator.",
+    "conflicts": "Any key listed both as a control and immutable fails conflicting_control_and_immutable; existing control ranges are preserved.",
+    "metric": "rule_drafts.artifact.converted_one_point_controls, also CompileOutcome.artifact; one bounded integer per existing draft. It measures conversions for that draft representation, not per-support-call conversion totals; fingerprint/dedup unchanged.",
+    "retry_code": "l2_compiler_fixed_numbers_as_point_range_controls_20261201",
+    "retry": "Registered in existing FIXED_DEFECT_REATTEMPT_OUTCOMES and COMPILER_ONLY_DEFECTS; unchanged DistillationWorker consumes this registry to select once per fix, reuse ledger card, retire matching compile cache, and apply source and daily budgets. No queue implementation fork.",
+    "historical_truncation": "Old validate_proposal machine reasons were capped at 90 chars before model context, truncating the stable reason differently by key. The selector recognizes only the exact expected 90-char prefix for the captured key, anchored to the machine reason before ; dataset=. New reasons retain up to 200 machine chars with model context bounded to 500 total. Content refusals and needs_data never match."
+  },
+  "recorded_answers": {
+    "fixture": "services/source_ingestion/tests/fixtures/hypothesis_compile_live_recorded.json",
+    "replays": [
+      {
+        "gateway_log_ts": "2026-12-01T03:58:31.735+00:00",
+        "source_id": "collector:collector-news-rss:news-cna-202611245001-aspx:df0e20da389b",
+        "outcome": "not_expressible",
+        "reason": "omitted_entry_idea_input:tw_margin_transactions.margin_change; dataset=tw_margin_transactions; reason=",
+        "converted_one_point_controls": null,
+        "prompt_bytes_before": 22277,
+        "prompt_bytes_after": 22534,
+        "prompt_delta_bytes": 257
+      },
+      {
+        "gateway_log_ts": "2026-12-01T04:10:34.537+00:00",
+        "source_id": "collector:collector-news-rss:news-cna-202611240021-aspx:3c47449b934c",
+        "outcome": "not_expressible",
+        "reason": "conflicting_control_and_immutable:['liquidity_window', 'min_history_bars', 'min_median_traded_value', 'min_size']; dataset=tw_price_daily; reason=Entry idea: go long at the Taiwan session open after a night-session futures surge following an AI/SOX catalyst, conditioned on cleaner positioning (lower margin balance). Signal proxied by prior-day index change_points; screen selects a semiconductor-heavy universe via industry grouping and ranks b",
+        "converted_one_point_controls": null,
+        "prompt_bytes_before": 22402,
+        "prompt_bytes_after": 22659,
+        "prompt_delta_bytes": 257
+      },
+      {
+        "gateway_log_ts": "2026-12-01T04:35:06.939+00:00",
+        "source_id": "collector:collector-news-rss:news-cna-202612010011-aspx:895f4febbb00",
+        "outcome": "not_expressible",
+        "reason": "omitted_entry_idea_input:tw_price_daily.close; dataset=tw_price_daily; reason=Compiled entry_idea into signal/entry/exit/strength using short-term PE-ratio compression and price momentum; screen_idea into an industry-grouped liquidity screen. The event-date timing (Dec 1/Dec 3) and 'AI supply chain / Nvidia ecosystem' concept are not expressible as catalogue inputs, so they a",
+        "converted_one_point_controls": null,
+        "prompt_bytes_before": 23144,
+        "prompt_bytes_after": 23401,
+        "prompt_delta_bytes": 257
+      },
+      {
+        "gateway_log_ts": "2026-12-01T04:40:57.653+00:00",
+        "source_id": "collector:collector-news-rss:news-udn-9912549:a83d4913ad7d",
+        "outcome": "compiled",
+        "reason": "",
+        "converted_one_point_controls": 5,
+        "prompt_bytes_before": 23106,
+        "prompt_bytes_after": 23363,
+        "prompt_delta_bytes": 257
+      }
+    ],
+    "result": "1 compiled (5 converted controls), 2 omitted required entry inputs, 1 explicitly conflicting control/immutable membership. No trading content fabricated; all four numeric-immutable failures removed."
+  },
+  "predeploy_readonly_measurement": {
+    "captured_at": "2026-12-01T07:22:16.441001+00:00",
+    "read_only": true,
+    "rows": [
+      {
+        "job_id": "distill-0b33c154284cc9cf08fd117b",
+        "source_id": "collector:collector-news-rss:news-cna-202611200217-aspx:6781638e12a2",
+        "source_digest": "sha256:d723734e880c2b81f960dc6d52e33b7ae40f580c2d3aa0d7b5a6d9b4e1cd7e39",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:factor_rule_v1 numeric constant 'one' must be a mutable control, not i; dataset=tw_index_daily; reason=Compiled rule_sketch (legacy card: entry_idea and screen_idea both null) into entry via a drawdown + institutional-selling-exhaustion long signal on the index. Signal measures depth of multi-week index drawdown; entry goes long when drawdown is extreme AND net institutional selling pressure (foreign",
+        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796106977.0030098},\"priority\":\"open_demand\"}",
+        "pruned_at": null,
+        "enqueued_at": 1796006516.5960681,
+        "attempts": {
+          "total": 4,
+          "today": 1
+        },
+        "retained_card": true,
+        "matches_fix": true,
+        "untried_fix": true,
+        "eligible_before_global_cap": true,
+        "disposition": "daily_global_cap"
+      },
+      {
+        "job_id": "distill-43732e698b9d7076a4b9949f",
+        "source_id": "collector:collector-news-rss:news-cna-202611200034-aspx:cc7f905d8441",
+        "source_digest": "sha256:5168845eda2cf07dfe8a774f3caf531cedfacd2636593b03697a0c4b42a5dcc5",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:factor_rule_v1 numeric constant 'reclaim_threshold' must be a mutable ; dataset=tw_index_daily; reason=Legacy card: no entry_idea and no screen_idea, so rule_sketch is compiled as entry. Index breaks below its 1-year (annual) moving average and fails to reclaim it within ~3 trading days -> short/consolidation signal. Screen is a minimal eligibility-only pass since the card is index-level with no cand",
+        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796107326.193406},\"priority\":\"demand_reader_not_configured\"}",
+        "pruned_at": null,
+        "enqueued_at": 1796007225.2113655,
+        "attempts": {
+          "total": 3,
+          "today": 1
+        },
+        "retained_card": true,
+        "matches_fix": true,
+        "untried_fix": true,
+        "eligible_before_global_cap": true,
+        "disposition": "daily_global_cap"
+      },
+      {
+        "job_id": "distill-8b38ab8b311045c20adf4f50",
+        "source_id": "collector:collector-news-rss:news-udn-9910482:cada3bb2a8d3",
+        "source_digest": "sha256:548240b803c22f49d9d18b5cd1082dc5bb183d1e6afd02f762ca06f6a6be8553",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:factor_rule_v1 numeric constant 'entry_threshold' must be a mutable co; dataset=tw_market_institutional_flows; reason=Legacy card with no entry_idea or screen_idea; compiled rule_sketch as entry signal. Persistent foreign net selling (negative ts_mean of foreign_net_shares) combined with rising usd_twd (positive delta) flags capital-rotation regimes; direction is short.",
+        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796107678.3206246},\"priority\":\"demand_reader_not_configured\"}",
+        "pruned_at": null,
+        "enqueued_at": 1796012286.8620787,
+        "attempts": {
+          "total": 3,
+          "today": 1
+        },
+        "retained_card": true,
+        "matches_fix": true,
+        "untried_fix": true,
+        "eligible_before_global_cap": true,
+        "disposition": "daily_global_cap"
+      },
+      {
+        "job_id": "distill-b10aeae20a0b7da6eada0497",
+        "source_id": "collector:collector-news-rss:news-udn-9910652:19f939784580",
+        "source_digest": "sha256:1824a94fa596f462bb6273718d5d16888d7c69877261d6153c78dd65bd262dbb",
+        "status": "skipped",
+        "skip_reason": "hypothesis_not_expressible: invalid_factor_rule:factor_rule_v1 numeric constant 'kd_mid' must be a mutable control, no; dataset=tw_index_daily; reason=Entry idea compiled from tw_index_daily.close KD-style low-to-strong momentum rebound; screen compiled from institutional foreign net buying with industry grouping. 'AI-benefited/optimistic-outlook' sector membership is not expressible from the catalogue, so the screen approximates sector relative s",
+        "priority_reason": "fixed_defect_reattempt_history:{\"fixes\":{\"compiler_contract_shape\":1796107990.6745644},\"priority\":\"open_demand\"}",
+        "pruned_at": null,
+        "enqueued_at": 1796015912.0150325,
+        "attempts": {
+          "total": 4,
+          "today": 1
+        },
+        "retained_card": true,
+        "matches_fix": true,
+        "untried_fix": true,
+        "eligible_before_global_cap": true,
+        "disposition": "daily_global_cap"
+      }
+    ],
+    "daily_calls": [
+      {
+        "day": "2026-12-01",
+        "n": 400,
+        "timeouts": 0,
+        "billing": 0,
+        "unavailable": 10,
+        "cap": 400,
+        "sources": 345,
+        "unsent": 1,
+        "compile_calls": 99
+      }
+    ],
+    "compiler_numeric_failures": [
+      {
+        "card_key": "ae2fcec259d1cf753e1abff68f5c2c84",
+        "status": "not_expressible",
+        "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'one' must be a mutable control, not i; dataset=tw_index_daily; reason=Compiled rule_sketch (legacy card: entry_idea and screen_idea both null) into entry via a drawdown + institutional-selling-exhaustion long signal on the index. Signal measures depth of multi-week index drawdown; entry goes long when drawdown is extreme AND net institutional selling pressure (foreign",
+        "dataset": "",
+        "fingerprint": "",
+        "created": "2026-12-01T06:39:07.462567+00:00"
+      },
+      {
+        "card_key": "bd68b3c29ab2588950a729e1afaff500",
+        "status": "not_expressible",
+        "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'reclaim_threshold' must be a mutable ; dataset=tw_index_daily; reason=Legacy card: no entry_idea and no screen_idea, so rule_sketch is compiled as entry. Index breaks below its 1-year (annual) moving average and fails to reclaim it within ~3 trading days -> short/consolidation signal. Screen is a minimal eligibility-only pass since the card is index-level with no cand",
+        "dataset": "",
+        "fingerprint": "",
+        "created": "2026-12-01T06:43:07.167586+00:00"
+      },
+      {
+        "card_key": "a91b5d26ae5b6e9b0668219b475a6d85",
+        "status": "not_expressible",
+        "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'entry_threshold' must be a mutable co; dataset=tw_market_institutional_flows; reason=Legacy card with no entry_idea or screen_idea; compiled rule_sketch as entry signal. Persistent foreign net selling (negative ts_mean of foreign_net_shares) combined with rising usd_twd (positive delta) flags capital-rotation regimes; direction is short.",
+        "dataset": "",
+        "fingerprint": "",
+        "created": "2026-12-01T06:50:10.751472+00:00"
+      },
+      {
+        "card_key": "845f6d5c4f0d93f7a8b07957a00752a4",
+        "status": "not_expressible",
+        "reason": "invalid_factor_rule:factor_rule_v1 numeric constant 'kd_mid' must be a mutable control, no; dataset=tw_index_daily; reason=Entry idea compiled from tw_index_daily.close KD-style low-to-strong momentum rebound; screen compiled from institutional foreign net buying with industry grouping. 'AI-benefited/optimistic-outlook' sector membership is not expressible from the catalogue, so the screen approximates sector relative s",
+        "dataset": "",
+        "fingerprint": "",
+        "created": "2026-12-01T06:54:37.307608+00:00"
+      }
+    ],
+    "matching_closed_rows": 4,
+    "eligible_before_global_cap": 4,
+    "can_reopen_now": 0,
+    "capture_command": "timeout 50 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/google_compute_engine chloe_ong_dev_cctech_support_com@35.194.154.62 sudo docker exec -i pantheon-strategy-distillation-worker-1 python - < capture_query_python",
+    "capture_query_python": "import sqlite3,json,time,datetime\nfrom pathlib import Path\ndeadline=time.monotonic()+30\ncs=[]\ndef ro(name):\n c=sqlite3.connect(Path('/data/source-ingest',name).as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row\n c.execute('PRAGMA query_only=ON');c.set_progress_handler(lambda:int(time.monotonic()>deadline),10000);c.execute('BEGIN');cs.append(c);return c\nq=ro('distill_job_queue.jsonl');l=ro('l2_extraction_ledger.sqlite');c=ro('hypothesis_compiler.sqlite')\ndef bounded(cursor,n=2000):\n rows=cursor.fetchmany(n+1);assert len(rows)<=n;return [dict(r) for r in rows]\nrows=bounded(q.execute(\"\"\"SELECT job_id,source_id,source_digest,status,skip_reason,priority_reason,pruned_at,enqueued_at FROM distillation_outbox o WHERE status='skipped' AND skip_reason LIKE 'hypothesis_not_expressible: invalid_factor_rule:factor_rule_v1 numeric constant %' AND NOT EXISTS (SELECT 1 FROM distillation_outbox n WHERE n.source_id=o.source_id AND (n.enqueued_at>o.enqueued_at OR (n.enqueued_at=o.enqueued_at AND n.rowid>o.rowid))) ORDER BY enqueued_at,job_id\"\"\"))\nday=datetime.datetime.now(datetime.timezone.utc).date().isoformat()\nfor r in rows:\n r['attempts']=dict(l.execute(\"SELECT COALESCE(SUM(total),0) total,COALESCE(SUM(CASE WHEN day=? THEN day_n ELSE 0 END),0) today FROM record_attempts WHERE source_id=?\",(day,r['source_id'])).fetchone())\n r['retained_card']=bool(l.execute('SELECT 1 FROM cards WHERE source_id=? AND digest=?',(r['source_id'],r['source_digest'])).fetchone())\nprint(json.dumps({'captured_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'read_only':True,'rows':rows,'daily_calls':bounded(l.execute('SELECT * FROM calls WHERE day=?',(day,))),'compiler_numeric_failures':bounded(c.execute(\"SELECT * FROM compile_outcomes WHERE status='not_expressible' AND reason LIKE 'invalid_factor_rule:factor_rule_v1 numeric constant %'\"))},ensure_ascii=False))\nfor db in cs:db.close()\n"
+  },
+  "runtime_budget": {
+    "new_writer_table_file_job_or_cadence": false,
+    "cadence": "Existing controller/compiler and per-fix reattempt cadence unchanged; no new polling process.",
+    "hosted_scale": "At measurement: 4 matching latest closed rows with retained cards, all within 3/day and 6 lifetime but global budget 400/400. 0 can reopen now; at most 4 compile calls when quota permits, no card calls. Expect more after #8150 deploys.",
+    "growth_per_day": "At most one existing per-record history marker per new fix per source; one bounded integer in each existing draft. No new row class or artifact per call. All card+compile calls together capped at 400/day, 3/source/day, 6/source lifetime.",
+    "cap_cleanup": "Existing outbox terminal payload prune/history retention and existing draft/ledger lifecycle apply. No new storage owner. Pre-existing ledger events and draft/support rows have no retention; residual retained below."
+  },
+  "validation": {
+    "status": "passed on rebased dev base 74719df64; final full batch terminal exit 0",
+    "commands": [
+      {
+        "command": "timeout 180 /tmp/l2-answer-shape-venv/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_hypothesis_extraction.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "377 passed, 3 warnings in 85.22s"
+      },
+      {
+        "command": "timeout 90 /tmp/l2-answer-shape-venv/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_semantic_extraction_admission.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "32 passed, 3 warnings in 6.29s"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 90 /tmp/l2-answer-shape-venv/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py -k fixed_numeric --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "5 passed, 46 deselected in 2.02s; probe reads leave database bytes unchanged, refuses missing seed/metric/no draft"
+      },
+      {
+        "command": "timeout 180 /tmp/l2-answer-shape-venv/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_semantic_extraction_admission.py --disable-warnings --maxfail=1",
+        "exit_code": 0,
+        "result": "410 passed, 3 warnings in 89.18s; includes tested read-only hosted probe"
+      },
+      {
+        "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto",
+        "exit_code": 0,
+        "result": "both scoped commits product delivery trailers valid"
+      },
+      {
+        "command": "git diff --check origin/dev...HEAD",
+        "exit_code": 0
+      }
+    ]
+  },
+  "review": {
+    "required": "Claude2 exact-head review through canonical supervisor handoff; no self-approval",
+    "status": "pending handoff"
+  },
+  "hosted_acceptance": {
+    "status": "pending deployment and first full 24h observation; source review is not hosted acceptance",
+    "run": "Extract read_only_python from this JSON and execute with python -B inside deployed strategy-distillation-worker. SWITCH_AT is the exact hosted manifest switch; END_AT=SWITCH_AT+24h. Set L2_LEDGER=/data/source-ingest/l2_extraction_ledger.sqlite, COMPILER_DB=/data/source-ingest/hypothesis_compiler.sqlite, QUEUE_DB=/data/source-ingest/distill_job_queue.jsonl and SEED_STORE to the deployed seed store. No migrations, paid calls, queue reopens or writes.",
+    "read_only_python": "\"\"\"Read-only first-24h proof. Set SWITCH_AT, END_AT, L2_LEDGER, COMPILER_DB,\nQUEUE_DB, SEED_STORE. Execute with python -B; no constructors, calls or writes.\nIncomplete windows and absent drafts never pass.\n\"\"\"\nimport collections, datetime, json, os, re, sqlite3, time\nfrom pathlib import Path\nfrom services.source_ingestion.hypothesis_compiler import card_key\nfrom services.source_ingestion.hypothesis_card import COMPILER_FIXED_NUMBERS_DEFECT, fixed_defect_for_skip_reason\nfrom services.source_ingestion.distillation_worker import _fix_history\n\nstart, end = [datetime.datetime.fromisoformat(os.environ[k].replace('Z', '+00:00')) for k in ('SWITCH_AT','END_AT')]\nassert start.tzinfo and end.tzinfo and 0 < (end-start).total_seconds() <= 86400\nwindow = (start.isoformat(), end.isoformat())\ndeadline = time.monotonic() + 30\nconnections = []\ndef ro(key):\n    c = sqlite3.connect(Path(os.environ[key]).resolve().as_uri()+'?mode=ro', uri=True)\n    c.row_factory = sqlite3.Row\n    c.execute('PRAGMA query_only=ON')\n    c.set_progress_handler(lambda: int(time.monotonic() > deadline),10000)\n    c.execute('BEGIN')\n    connections.append(c)\n    return c\n\ndef bounded(cursor, cap=5000):\n    rows = cursor.fetchmany(cap+1)\n    assert len(rows) <= cap, 'read bound exceeded; no partial proof'\n    return rows\n\ndef category(event):\n    status, detail = event['outcome'], event['detail']\n    if status == 'not_expressible':\n        return 'model_declared_not_expressible' if detail.startswith('model_declared_not_expressible') else 'validator_rejected'\n    if status == 'needs_data':\n        return 'needs_data_empty_dataset' if '; dataset=; reason=' in detail else 'needs_data_catalogue_or_card'\n    return status\n\ntry:\n    ledger, compiler, queue = [ro(k) for k in ('L2_LEDGER','COMPILER_DB','QUEUE_DB')]\n    events = [dict(r) for r in bounded(ledger.execute(\"SELECT id,ts,source_id,outcome,detail FROM events WHERE julianday(ts)>=julianday(?) AND julianday(ts)<julianday(?) AND outcome IN ('compiled','support_added','not_expressible','needs_data','proposer_failed') ORDER BY id\",window))]\n    outcomes = collections.Counter(category(e) for e in events)\n    reasons = collections.Counter(e['detail'].split('; dataset=',1)[0] for e in events if category(e)=='validator_rejected')\n    numeric_failures = [e for e in events if e['outcome']=='not_expressible' and\n                        (fixed_defect_for_skip_reason('hypothesis_not_expressible: '+e['detail']) is not None and\n                         fixed_defect_for_skip_reason('hypothesis_not_expressible: '+e['detail']).code==COMPILER_FIXED_NUMBERS_DEFECT)]\n    failures = collections.Counter((re.search(r'OPENCLAW_[A-Z_]+',e['detail']).group(0) if re.search(r'OPENCLAW_[A-Z_]+',e['detail']) else e['detail'].split(':',1)[0]) for e in events if e['outcome']=='proposer_failed')\n    drafts = []\n    for row in bounded(compiler.execute('SELECT fingerprint,artifact,support_count,first_seen FROM rule_drafts WHERE julianday(first_seen)>=julianday(?) AND julianday(first_seen)<julianday(?)',window)):\n        artifact = json.loads(row['artifact'])\n        drafts.append({'fingerprint':row['fingerprint'],'support_count':row['support_count'],'first_seen':row['first_seen'],\n                       'converted_one_point_controls':artifact.get('converted_one_point_controls'),\n                       'fixed_controls':[c for c in artifact['mutation_surface']['controls'] if c['allowed_range']['min']==c['allowed_range']['max']]})\n    candidates = bounded(queue.execute('SELECT job_id,source_id,source_digest,status,skip_reason,seed_id,priority_reason FROM distillation_outbox WHERE priority_reason LIKE ?',('%'+COMPILER_FIXED_NUMBERS_DEFECT+'%',)))\n    reopened = []\n    for row in candidates:\n        if not start.timestamp() <= _fix_history(row['priority_reason']).get(COMPILER_FIXED_NUMBERS_DEFECT,0) < end.timestamp(): continue\n        item = dict(row)\n        card = ledger.execute('SELECT card FROM cards WHERE source_id=? AND digest=?',(row['source_id'],row['source_digest'])).fetchone()\n        cached = compiler.execute('SELECT status,reason,fingerprint FROM compile_outcomes WHERE card_key=?',(card_key(json.loads(card[0])),)).fetchone() if card else None\n        item['compile_outcome'] = dict(cached) if cached else None\n        item['compile_events'] = [e for e in events if e['source_id']==row['source_id']]\n        reopened.append(item)\n    fingerprints = {d['fingerprint'] for d in drafts}\n    seeds = []\n    seed_path = Path(os.environ['SEED_STORE'])\n    assert seed_path.stat().st_size <= 128*1024*1024, 'seed read byte bound exceeded'\n    with seed_path.open() as stream:\n        for n,line in enumerate(stream,1):\n            assert n <= 20000 and time.monotonic() <= deadline, 'seed read bound exceeded'\n            seed = json.loads(line)\n            fp = seed.get('metadata',{}).get('hypothesis_card',{}).get('factor_rule_v1',{}).get('rule_fingerprint')\n            if fp in fingerprints: seeds.append({'seed_id':seed.get('seed_id'),'rule_fingerprint':fp,'source_ids':seed.get('source_ids')})\n    daily_calls = [dict(r) for r in bounded(ledger.execute('SELECT day,n,compile_calls,cap FROM calls WHERE day>=? AND day<=?',(start.date().isoformat(),end.date().isoformat())))]\n    full_day = (end-start).total_seconds()==86400 and datetime.datetime.now(datetime.timezone.utc)>=end\n    completed_reopened = all(r['compile_events'] and r['compile_outcome'] for r in reopened)\n    stage_passed = (full_day and bool(drafts) and not numeric_failures and completed_reopened and\n                    all(d['converted_one_point_controls'] is not None for d in drafts) and\n                    fingerprints <= {s['rule_fingerprint'] for s in seeds} and\n                    bool(daily_calls) and all(r['n']<=r['cap']<=400 for r in daily_calls))\n    print(json.dumps({'window':window,'full_24h_observed':full_day,'outcomes':dict(outcomes),\n        'validator_reasons':dict(reasons),'proposer_failed_by_error_code':dict(failures),\n        'fixed_numeric_failures':numeric_failures,'rule_drafts_created':len(drafts),'drafts':drafts,\n        'strategy_seed_matches':seeds,'reopened_rows':reopened,'daily_calls':daily_calls,\n        'remaining_reasons':[e for e in events if e['outcome'] in ('not_expressible','needs_data','proposer_failed')],\n        'stage_passed':stage_passed},ensure_ascii=False))\nfinally:\n    for c in connections: c.close()\n",
+    "scope": "Completed compile calls in the first 24h; each validator reason and proposer error; model-declared refusals separate; needs_data with empty dataset separate from catalogue/card demand; zero repaired numeric failures; per-draft conversions; seeds; reopened outcomes; daily caps. UTC-day compile_calls are aggregates, not exact arbitrary-window call totals.",
+    "pass_conditions": "Full elapsed 24h, at least one draft, all created drafts have conversion metric and matching seeds, zero repaired numeric failures, each observed reopened row has a completed compile event/outcome, daily calls within <=400 cap. Otherwise print all remaining reasons and stage_passed=false.",
+    "observed": null
+  },
+  "residual_findings": [
+    {
+      "owner": "RC2 discovery class coordinator / existing compiler-content lane",
+      "source": "03:58:31Z and 04:35:06Z recorded answers",
+      "reason": "omitted_entry_idea_input:tw_margin_transactions.margin_change; omitted_entry_idea_input:tw_price_daily.close",
+      "disposition": "The model omits required card inputs from entry. Content failure; no input or trading condition invented."
+    },
+    {
+      "owner": "RC2 discovery class coordinator / compiler proposer contract",
+      "source": "04:10:34Z recorded answer",
+      "reason": "conflicting_control_and_immutable:['liquidity_window', 'min_history_bars', 'min_median_traded_value', 'min_size']",
+      "disposition": "Task explicitly requires rejection of dual membership; do not silently remove one model declaration."
+    },
+    {
+      "owner": "RC2 discovery hosted acceptance lane",
+      "reason": "#8150 has not yet exposed all downstream numeric failures in hosted backlog; current 4 closed rows differ from the four recorded replay sources. Daily budget is 400/400.",
+      "disposition": "No manual reopen/call. Existing controller drains per-fix eligible rows within caps after deployment; remeasure and observe first 24h."
+    },
+    {
+      "owner": "RC3 storage owner / existing ledger-draft retention class",
+      "reason": "Existing ledger events, rule_drafts and draft_support have no retention in code.",
+      "disposition": "No new writer; preserve this residual from #8150, do not broaden task."
+    },
+    {
+      "owner": "Task owner and hosted delivery coordinator",
+      "reason": "Deployed exact version and completed 24h observation do not exist for this task head yet.",
+      "disposition": "Do not mark accepted or terminal done until hosted evidence exists."
+    }
+  ]
+}
