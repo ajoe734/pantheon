@@ -2883,3 +2883,65 @@ def test_blueprint_limits_evaluator_missing_facts_reduce_only_and_configured_bou
         bounds=parsed_bounds,
     )
     assert liq_err is not None and "max_order_pct_adv" in liq_err
+
+
+# Empty paper activation is not an order; facts that are present remain strict.
+import pytest
+from services.capital.risk_policy import RiskPolicyError
+
+
+@pytest.mark.parametrize("target", ["capital_pool_activation", "capital_binding_activation"])
+def test_empty_paper_activation_accepts_unobserved_sector_and_liquidity(target):
+    result = RiskPolicyEvaluator().evaluate(
+        {"risk_policy_id": "rp-gen2", "max_sector_exposure": 0.3,
+         "liquidity_constraints": {"max_order_pct_adv": 0.05}},
+        {"target_type": target, "stage": "paper", "target_weights": {}, "gross_exposure": 0.0},
+    )
+    assert not result.rejected
+
+
+@pytest.mark.parametrize("change", [
+    {"stage": "live"}, {"stage": "canary"}, {"stage": None},
+    {"target_weights": {"2330.TW": 0.1}}, {"gross_exposure": 0.1},
+    {"target_type": "rebalance_apply"}, {"sector_exposures": {}},
+    {"sector_exposures": {"tech": "unknown"}}, {"liquidity": {}},
+    {"liquidity": {"order_pct_adv": "unknown"}},
+])
+def test_empty_paper_exemption_does_not_hide_missing_or_malformed_facts(change):
+    with pytest.raises(RiskPolicyError, match="cannot be evaluated"):
+        RiskPolicyEvaluator().evaluate(
+            {"risk_policy_id": "rp-gen2", "max_sector_exposure": 0.3,
+             "liquidity_constraints": {"max_order_pct_adv": 0.05}},
+            {"target_type": "capital_pool_activation", "stage": "paper",
+             "target_weights": {}, "gross_exposure": 0.0, **change},
+        )
+
+
+@pytest.mark.parametrize("change", [
+    {"sector_exposures": {"tech": 0.4}}, {"liquidity": {"order_pct_adv": 0.06}},
+])
+def test_empty_paper_activation_still_checks_observed_breaches(change):
+    result = RiskPolicyEvaluator().evaluate(
+        {"risk_policy_id": "rp-gen2", "max_sector_exposure": 0.3,
+         "liquidity_constraints": {"max_order_pct_adv": 0.05}},
+        {"target_type": "capital_pool_activation", "stage": "paper",
+         "target_weights": {}, "gross_exposure": 0.0, **change},
+    )
+    assert result.rejected
+
+
+def test_empty_paper_activation_does_not_skip_policy_validation_or_order_facts():
+    with pytest.raises(RiskPolicyError, match="Malformed"):
+        RiskPolicyEvaluator().evaluate(
+            {"risk_policy_id": "rp-gen2", "max_sector_exposure": "unknown"},
+            {"target_type": "capital_pool_activation", "stage": "paper",
+             "target_weights": {}, "gross_exposure": 0.0},
+        )
+    result = RiskPolicyEvaluator().evaluate(
+        {"risk_policy_id": "rp-gen2", "max_sector_exposure": 0.3,
+         "liquidity_constraints": {"max_order_pct_adv": 0.05}},
+        {"target_type": "order", "runtime_action": "order_increase", "stage": "paper",
+         "target_weights": {}, "gross_exposure": 0.0},
+    )
+    assert {c.code for c in result.checks if c.status == "failed"} >= {
+        "sector_exposures_unavailable", "liquidity_unavailable"}
