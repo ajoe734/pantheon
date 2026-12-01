@@ -229,7 +229,8 @@ def system(tmp_path, monkeypatch, memory_service):
                         reg["calls"].append({"tool": "persona_proposal_submit", "outcome": "recorded", "canonical_ids": []})
                         reg["proposals"].append(proposal)
                 # The text reply is deliberately not the proposal channel any more.
-                result = {"output": [{"content": [{"type": "output_text", "text": "Cycle done."}]}]}
+                result = {"id": f"gw-run-{state['turns']}", "status": "completed",
+                          "output": [{"content": [{"type": "output_text", "text": "Cycle done."}]}]}
             else:
                 raise AssertionError(self.path)
             raw = json.dumps(result).encode()
@@ -1333,11 +1334,11 @@ def test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker(brokered):
     state["answer_fn"] = answer
     original_turn = controller.turn_runner
 
-    def dispatch(persona_id, prompt, *, session_user):
+    def dispatch(persona_id, prompt, *, session_user, **kwargs):
         # The OpenResponses user is the registered session identity; the gateway then runs the agent's tool calls.
         results = state["agent_turn"](session_user, state["script"](seen))
         seen["results"] = results
-        return original_turn(persona_id, prompt, session_user=session_user)
+        return original_turn(persona_id, prompt, session_user=session_user, **kwargs)
 
     controller.turn_runner = dispatch
     persona = owner.list_json()[0]

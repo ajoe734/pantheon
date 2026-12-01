@@ -58,6 +58,13 @@ MEETING_ACTION_ENVELOPE_BYTES = 196608
 MEETING_ACTION_ANALYSIS_BYTES = 8000
 MEETING_ACTION_CASE_BYTES = 65536
 MEETING_ACTION_TURN_BYTES = 524288
+# Daily proposal work (including multiple meeting actions) gets its own bound.
+# Other turn callers retain the runtime's existing 120-second default.
+DAILY_CYCLE_TURN_SECONDS = 180.0
+_TURN_FAILURE_REASONS = frozenset({
+    "turn_timeout", "turn_aborted", "turn_incomplete", "turn_failed",
+    "turn_transport_unavailable", "turn_response_invalid", "turn_empty_reply", "turn_identity_mismatch",
+})
 _REPLACEABLE_ORIGIN_REASONS = frozenset({
     "meeting_source_not_resolved",
     "meeting_source_content_missing",
@@ -679,7 +686,7 @@ class PersonaCycleController:
                 except CaseFileCitationError:
                     failure = "case_file_citation_invalid"
                 except ToolRecordError as exc:
-                    failure = (exc.reason if exc.reason.startswith(("persona_tools_blocked:", TURN_CONTEXT_OVERFLOW))
+                    failure = (exc.reason if exc.reason in _TURN_FAILURE_REASONS or exc.reason.startswith(("persona_tools_blocked:", TURN_CONTEXT_OVERFLOW))
                                else "tool_record_unavailable:" + exc.reason)
                 except ToolBrokerUnavailable as exc:
                     failure = "tool_broker_unavailable:" + str(exc)[:120]
@@ -743,14 +750,24 @@ class PersonaCycleController:
         broker = self._broker()
         session_user = f"daily-cycle-{uuid.uuid4().hex}"
         run = broker.register_run(persona_id, "daily_cycle", session_user)
-        turn = self.turn_runner(persona_id, prompt, session_user=session_user)
+        turn = self.turn_runner(persona_id, prompt, session_user=session_user,
+                                timeout_seconds=DAILY_CYCLE_TURN_SECONDS, whole_turn_timeout=True)
         if turn.status != "completed" or turn.persona_id != persona_id:
+            reason = getattr(turn, "failure_reason", "")
+            if turn.persona_id != persona_id:
+                reason = "turn_identity_mismatch"
+            if reason in _TURN_FAILURE_REASONS:
+                raise ToolRecordError(reason)
             if getattr(turn, "error", None) == TURN_CONTEXT_OVERFLOW:
                 raise ToolRecordError(TURN_CONTEXT_OVERFLOW)
             if getattr(turn, "error", None) == "model_auth_failed":
                 raise ToolRecordError(f"persona_tools_blocked:model_auth_failed:model={turn.model}")
             raise ValueError("agent_turn_unavailable")
         record = broker.run_record(run["run_ref"])
+        if isinstance(record, Mapping) and (
+                record.get("session_user") != session_user
+                or (getattr(turn, "response_id", "") and record.get("run_id") != turn.response_id)):
+            raise ToolRecordError("tool_record_ambiguous")
         if tool_use is not None and isinstance(record, Mapping):
             tool_use.update(run_ref=run["run_ref"], run_id=record.get("run_id"))
             calls = [c for c in (record.get("calls") or []) if isinstance(c, Mapping)]
