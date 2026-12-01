@@ -3753,6 +3753,7 @@ class StatusRootRoutingTests(unittest.TestCase):
             "scripts/git/check_commit_trailers.py",
             ".orchestrator/common.py",
             ".orchestrator/dispatch_policy.py",
+            ".orchestrator/review_independence.py",
             ".orchestrator/runtime_state.py",
             ".orchestrator/task_archive.py",
             ".orchestrator/multi_repo_registry.py",
@@ -11202,6 +11203,60 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         self.assertEqual(self.state, before)
         append.assert_not_called()
 
+    def test_resume_integration_replays_pr_1144_negated_note_and_instruction(self) -> None:
+        from scripts.git.test_task_review_merge_gate import research_refusals_events
+
+        for note in (
+            None,
+            "Changes required: tests miss the hosted shape",
+            "Hosted checks did not run so do not merge",
+            "Not ready: changes requested",
+            "Coverage is not sufficient so changes required",
+            "Cannot approve without tests so changes required",
+        ):
+            with self.subTest(note=note):
+                events = research_refusals_events(note)
+                binding = events[1]["review_binding"]
+                task_id = events[0]["task_id"]
+                task = self.state["tasks"][0]
+                task.update(id=task_id, reviewer="Claude2", status="blocked", waiting_for="Human/Ops")
+                self._set_pr_delivery_binding(pr=1144, head_sha=binding["head_sha"])
+                task[ai_status.APPROVAL_BINDING_KEY] = deepcopy(binding)
+                task[ai_status.GITHUB_REVIEW_BRIDGE_KEY] = {
+                    **binding, "decision": "approve", "mode": "pull_request_review",
+                    "github_review_id": 6114943422,
+                    "review_proof_ref": f"refs/tags/pantheon-review/approve/{binding['head_sha']}",
+                }
+                task["completion_tracks"] = {"hosted": {
+                    "status": "done", "evidence": ["https://github.com/ajoe734/pantheon/actions/runs/46559577049"],
+                }}
+                self.state["handoffs"] = []
+                self.state["blockers"] = [{
+                    "task_id": task_id, "owner": "Codex", "waiting_for": "Human/Ops",
+                    "message": events[5]["message"], "status": "open", "created_at": events[5]["ts"],
+                }]
+                audit_bytes = "".join(json.dumps(e) + "\n" for e in events)
+                ai_status.LOG_FILE.write_text(audit_bytes, encoding="utf-8")
+                before = deepcopy(self.state)
+                with (mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                      mock.patch.object(ai_status, "append_log") as append):
+                    if note is None:
+                        ai_status.command_resume_integration(self.state, [task_id, "Hosted proof recorded"])
+                        self.assertEqual(task["status"], "review_approved")
+                        self.assertNotIn("waiting_for", task)
+                        self.assertEqual(task[ai_status.APPROVAL_BINDING_KEY], binding)
+                        self.assertEqual(task[ai_status.DELIVERY_BINDING_KEY],
+                                         before["tasks"][0][ai_status.DELIVERY_BINDING_KEY])
+                        self.assertEqual(self.state["blockers"][0]["status"], "resolved")
+                        append.assert_called_once()
+                        self.assertEqual(append.call_args.args[0]["type"], "integration_resumed")
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "non-resumable"):
+                            ai_status.command_resume_integration(self.state, [task_id, "Hosted proof recorded"])
+                        self.assertEqual(self.state, before)
+                        append.assert_not_called()
+                self.assertEqual(ai_status.LOG_FILE.read_text(encoding="utf-8"), audit_bytes)
+
     def test_resume_integration_rejects_missing_exact_approval_without_mutation(self) -> None:
         task = self.state["tasks"][0]
         task["status"] = "blocked"
@@ -15764,6 +15819,177 @@ class DependencyTrackCommandTests(unittest.TestCase):
                 self.state,
                 ["CONSUMER", "PRODUCER", "operator-live", "Invalid override"],
             )
+
+
+class CoordinatorReviewExceptionTests(unittest.TestCase):
+    TASK = "TRADING-PULSE-HOSTED-ACCEPTANCE-20261122"
+
+    def setUp(self) -> None:
+        _setup_test_isolation(self)
+        self.addCleanup(_teardown_test_isolation, self)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TASK_")}
+        env.update(AI_NAME="Human/Ops", ORCH_RUN_ID="", TASK_REVIEW_EXCEPTION_EVIDENCE="")
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        import supervisor
+        self.supervisor = supervisor
+        self.config = {
+            "paths": {"state_file": str(ai_status.ORCHESTRATOR_STATE_FILE)},
+            "agents": {}, "providers": {},
+        }
+        for name in ("claude", "claude2", "codex", "antigravity", "copilot"):
+            self.config["agents"][name] = {
+                "id": name, "display_name": name.capitalize(), "provider": name,
+                "adapter": "codex", "max_parallel": 1 if name != "copilot" else 0,
+            }
+            self.config["providers"][name] = {"delivery_mode": "codex", "account": name}
+        self.runtime = {
+            "version": 2, "workers": {}, "queue": {"events": {}},
+            "delivery_health": {"version": 1, "endpoints": {}, "accounts": {}},
+        }
+        for name in self.config["agents"]:
+            for kind in ("endpoints", "accounts"):
+                self.runtime["delivery_health"][kind][name] = {
+                    "state": "healthy", "valid_until": "2999-01-01T00:00:00Z",
+                }
+        self._write_runtime()
+        patcher = mock.patch.object(ai_status, "load_config", return_value=self.config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.state = {"agents": [{"name": "Claude"}], "tasks": [{
+            "id": self.TASK, "title": "Hosted trading pulse acceptance",
+            "owner": "Claude", "reviewer": "Codex", "generation": 2,
+            "status": "todo", "artifacts": [], "acceptance": [], "depends_on": [],
+        }], "handoffs": [], "blockers": []}
+
+    def _write_runtime(self) -> None:
+        ai_status.ORCHESTRATOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ai_status.ORCHESTRATOR_STATE_FILE.write_text(json.dumps(self.runtime))
+
+    def _unavailable(self) -> None:
+        self.runtime["delivery_health"]["accounts"]["codex"].update(
+            state="retry_after", reason_kind="quota_terminal",
+        )
+        self.runtime["delivery_health"]["endpoints"]["antigravity"].update(
+            state="unavailable", reason_kind="auth",
+        )
+        self._write_runtime()
+
+    def _assign(self, owner="Claude", reviewer="Claude2") -> None:
+        # Real task_state rank/OS lock; no runtime loader or lock is patched.
+        with ai_status.canonical_task_state_lock(shared=False):
+            ai_status.command_assign(self.state, [self.TASK, owner, reviewer])
+
+    def _event(self) -> dict:
+        return json.loads(self._test_log_file.read_text().splitlines()[-1])
+
+    def test_replay_20261123_144550_refuses_available_other_family(self) -> None:
+        # Incident shape from task brief: Claude/Codex -> Claude/Claude2,
+        # 2026-11-23T14:45:50Z, no caller evidence. This is a scenario replay,
+        # not a claim that the fixture is a byte-exact historical health dump.
+        before = deepcopy(self.state)
+        with mock.patch.object(ai_status, "iso_now", return_value="2026-11-23T14:45:50Z"):
+            with self.assertRaisesRegex(SystemExit, r"codex.*TASK_REVIEW_EXCEPTION_EVIDENCE"):
+                self._assign()
+        self.assertEqual(self.state, before)
+        self.assertEqual(self._test_log_file.read_text(), "")
+
+    def test_all_other_families_unavailable_records_concrete_reasons_under_real_lock(self) -> None:
+        self._unavailable()
+        self._assign()
+        event = self._event()
+        self.assertEqual(event["type"], "task_reassigned")
+        self.assertIsNotNone(task_machine.validate_assignment_activity_event(event))
+        record = event["review_independence_exception"]
+        self.assertEqual(record["source"], "runtime_snapshot")
+        self.assertEqual({c["family"]: c["reason"] for c in record["considered"]}, {
+            "codex": "codex:terminal_quota:codex",
+            "antigravity": "antigravity:terminal_auth:antigravity",
+            "copilot": "copilot:configured_zero_capacity",
+            "piastra": "no_agent_configured",
+        })
+        self.assertEqual(self.state["tasks"][0]["generation"], 3)
+
+    def test_stated_reason_preserved_and_marked_as_caller(self) -> None:
+        raw = "codex=Operator chose continuity: " + "long evidence reference " * 10
+        with mock.patch.dict(os.environ, {"TASK_REVIEW_EXCEPTION_EVIDENCE": raw}):
+            self._assign()
+        record = self._event()["review_independence_exception"]
+        self.assertEqual(record["source"], "caller")
+        self.assertEqual(record["stated_evidence"], raw)
+        reasons = {c["family"]: c["reason"] for c in record["considered"]}
+        self.assertTrue(reasons["codex"].startswith("Operator chose continuity:"))
+        self.assertEqual(reasons["antigravity"], "available:antigravity")
+
+    def test_cross_family_has_no_exception_or_snapshot_read(self) -> None:
+        with mock.patch.object(self.supervisor, "load_runtime_state_snapshot") as snapshot:
+            self._assign("Claude", "Antigravity")
+        snapshot.assert_not_called()
+        self.assertNotIn("review_independence_exception", self._event())
+
+    def test_create_only_refuses_available_other_family_without_mutation(self) -> None:
+        self.state["tasks"] = []
+        before = deepcopy(self.state)
+        with mock.patch.dict(os.environ, {"TASK_ASSIGN_CREATE_ONLY": "1"}):
+            with self.assertRaisesRegex(SystemExit, "available.*codex"):
+                self._assign()
+        self.assertEqual(self.state, before)
+        self.assertEqual(self._test_log_file.read_text(), "")
+
+    def test_create_only_records_concrete_unavailability(self) -> None:
+        self.state["tasks"] = []
+        self._unavailable()
+        with mock.patch.dict(os.environ, {"TASK_ASSIGN_CREATE_ONLY": "1"}):
+            self._assign()
+        event = self._event()
+        self.assertEqual(event["type"], "assign")
+        self.assertEqual(event["new_reviewer"], "Claude2")
+        self.assertEqual(event["review_independence_exception"]["source"], "runtime_snapshot")
+        self.assertEqual(self.state["tasks"][0]["generation"], 1)
+        self.assertNotIn("no capacity evidence supplied", json.dumps(event))
+
+    def test_create_only_preserves_stated_reason(self) -> None:
+        self.state["tasks"] = []
+        raw = "codex=Explicit coordinator exception for this new task"
+        with mock.patch.dict(os.environ, {
+            "TASK_ASSIGN_CREATE_ONLY": "1", "TASK_REVIEW_EXCEPTION_EVIDENCE": raw,
+        }):
+            self._assign()
+        record = self._event()["review_independence_exception"]
+        self.assertEqual(record["stated_evidence"], raw)
+        self.assertEqual(record["source"], "caller")
+
+    def test_snapshot_read_failure_records_error_class_under_real_lock(self) -> None:
+        self.state["tasks"] = []
+        ai_status.ORCHESTRATOR_STATE_FILE.unlink()
+        ai_status.ORCHESTRATOR_STATE_FILE.mkdir()
+        self._assign()
+        reasons = self._event()["review_independence_exception"]["considered"]
+        self.assertEqual(len(reasons), 4)
+        self.assertTrue(all(c["reason"] == "evidence_unavailable:RuntimeError" for c in reasons))
+
+    def test_at_most_one_evidence_snapshot_per_assignment(self) -> None:
+        self._unavailable()
+        with mock.patch.object(
+            self.supervisor, "load_runtime_state_snapshot",
+            wraps=self.supervisor.load_runtime_state_snapshot,
+        ) as snapshot:
+            self._assign()
+        snapshot.assert_called_once_with(self.config)
+
+    def test_expected_pair_checks_still_precede_evidence_read(self) -> None:
+        for expected in ("TASK_ASSIGN_EXPECTED_OWNER", "TASK_ASSIGN_EXPECTED_REVIEWER"):
+            with self.subTest(expected=expected), mock.patch.dict(os.environ, {expected: "Codex2"}):
+                before = deepcopy(self.state)
+                with self.assertRaisesRegex(SystemExit, "assignment transition rejected"):
+                    self._assign()
+                self.assertEqual(self.state, before)
+
+    def test_malformed_evidence_cannot_bypass_available_family(self) -> None:
+        with mock.patch.dict(os.environ, {"TASK_REVIEW_EXCEPTION_EVIDENCE": "no explanation"}):
+            with self.assertRaisesRegex(SystemExit, "must use family=reason"):
+                self._assign()
 
 
 class TaskMetadataTests(unittest.TestCase):
