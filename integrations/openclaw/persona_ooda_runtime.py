@@ -207,6 +207,10 @@ def build_ooda_prompt(persona: Mapping[str, Any], context_bundle: Mapping[str, A
 # the latest valued point and the last VALUED_POINTS_KEPT valued points without mark_refs, and a source_ref.
 PACKET_LIST_BOUND = 64
 VALUED_POINTS_KEPT = 5
+DAILY_SERIES_KEPT = 5
+TURN_INPUT_BYTES_BUDGET = 65536
+TURN_INPUT_BUDGET_EXCEEDED = "turn_input_budget_exceeded"
+AGENT_TURN_TIMEOUT = "agent_turn_timeout"
 ALWAYS_ELIDED_KEYS = frozenset({"quarter_equity_observations"})
 
 
@@ -238,21 +242,44 @@ def _elided(value: list, source_ref: Optional[str]) -> Dict[str, Any]:
     return out
 
 
-def _bound_value(value: Any, source_ref: Optional[str]) -> Any:
+def _reference(value: Any, source_ref: Optional[str]) -> Dict[str, Any]:
+    # Projection is idempotent: packet compaction and prompt building may both run it.
+    if isinstance(value, dict) and set(value) == {"source_ref", "sha256"}:
+        return dict(value)
+    return {"source_ref": (value.get("source_ref") or source_ref) if isinstance(value, Mapping) else source_ref,
+            "sha256": _digest(value)}
+
+
+def _bound_value(value: Any, source_ref: Optional[str], *, runtime: bool = False,
+                 parent_key: str = "") -> Any:
     if isinstance(value, dict):
         runtime_id = value.get("runtime_id")
         ref = f"telemetry://runtime-summaries/{runtime_id}" if isinstance(runtime_id, str) and runtime_id else source_ref
         out: Dict[str, Any] = {}
         for key, item in value.items():
-            if isinstance(item, list) and (key in ALWAYS_ELIDED_KEYS or len(item) > PACKET_LIST_BOUND):
-                out[f"{key}_elided"] = _elided(item, ref)
+            if runtime and key.startswith("_"):
+                continue
+            if runtime and (key in {"lineage", "mark_refs"} or key.endswith("_lineage")
+                            or (parent_key == "last_lifecycle_identity" and key == "metadata")):
+                out[key] = _reference(item, ref)
+            elif isinstance(item, list) and (key in ALWAYS_ELIDED_KEYS
+                                            or (not runtime and len(item) > PACKET_LIST_BOUND)):
+                out[f"{key}_elided"] = _bound_value(_elided(item, ref), ref, runtime=runtime)
+            elif runtime and isinstance(item, list) and len(item) > DAILY_SERIES_KEPT:
+                summary = {"elided": True, "length": len(item), "sha256": _digest(item), "source_ref": ref}
+                stamps = [r["as_of"] for r in item if isinstance(r, Mapping) and r.get("as_of") is not None]
+                if stamps:
+                    summary.update(first_as_of=stamps[0], last_as_of=stamps[-1])
+                out[f"{key}_elided"] = summary
+                out[key] = _bound_value(item[-DAILY_SERIES_KEPT:], ref, runtime=True, parent_key=key)
             else:
-                out[key] = _bound_value(item, ref)
+                out[key] = _bound_value(item, ref, runtime=runtime or key == "telemetry", parent_key=key)
         return out
     if isinstance(value, list):
         return [
-            _elided(item, source_ref) if isinstance(item, list) and len(item) > PACKET_LIST_BOUND
-            else _bound_value(item, source_ref)
+            _bound_value({"items": item}, source_ref, runtime=True) if runtime and isinstance(item, list)
+            else _elided(item, source_ref) if isinstance(item, list) and len(item) > PACKET_LIST_BOUND
+            else _bound_value(item, source_ref, runtime=runtime, parent_key=parent_key)
             for item in value
         ]
     return value
@@ -272,6 +299,22 @@ TURN_CONTEXT_OVERFLOW = "turn_context_overflow"
 def detect_context_overflow(text: str) -> bool:
     """True when the gateway's reply says the prompt was refused for exceeding the model context."""
     return bool(_OVERFLOW_RE.search(text or ""))
+
+
+def is_turn_timeout(error: Any) -> bool:
+    """Classify transport deadlines and gateway aborts without persisting raw errors."""
+    if isinstance(error, TimeoutError):
+        return True
+    if isinstance(error, urllib.error.URLError):
+        return is_turn_timeout(error.reason)
+    if isinstance(error, Mapping):
+        return any(is_turn_timeout(error.get(k)) for k in
+                   ("error", "rawError", "message", "code", "status", "reason", "result", "meta", "stopReason"))
+    return str(error or "").strip().lower() in {
+        AGENT_TURN_TIMEOUT, "aborted", "aborterror", "timeout", "timeouterror", "timed out",
+        "this operation was aborted", "this operation was aborted.",
+        "the operation was aborted", "the operation was aborted.",
+    }
 
 
 HttpPost = Callable[[str, bytes, Dict[str, str], float], bytes]
@@ -351,19 +394,28 @@ def run_persona_ooda_turn(
         except Exception:  # noqa: BLE001
             err_body = ""
         err = ("model_auth_failed" if exc.code in (401, 403)
+               else AGENT_TURN_TIMEOUT if is_turn_timeout(err_body)
                else TURN_CONTEXT_OVERFLOW if detect_context_overflow(err_body)
                else f"/v1/responses HTTP {exc.code}")
+        try:
+            if exc.code not in (401, 403) and is_turn_timeout(json.loads(err_body)):
+                err = AGENT_TURN_TIMEOUT
+        except ValueError:
+            pass
         return PersonaOodaTurn(persona_id, "error", "", int((time.monotonic() - started) * 1000), model,
                                error=err)
     except Exception as exc:  # noqa: BLE001
         return PersonaOodaTurn(persona_id, "error", "", int((time.monotonic() - started) * 1000), model,
-                               error=TURN_CONTEXT_OVERFLOW if detect_context_overflow(str(exc))
+                               error=AGENT_TURN_TIMEOUT if is_turn_timeout(exc)
+                               else TURN_CONTEXT_OVERFLOW if detect_context_overflow(str(exc))
                                else f"/v1/responses failed: {exc}")
     elapsed = int((time.monotonic() - started) * 1000)
     try:
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except (ValueError, TypeError) as exc:
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=f"bad json: {exc}")
+    if is_turn_timeout(data):
+        return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error=AGENT_TURN_TIMEOUT)
     text = _extract_text(data)
     if not text:
         return PersonaOodaTurn(persona_id, "error", "", elapsed, model, error="empty decision text")

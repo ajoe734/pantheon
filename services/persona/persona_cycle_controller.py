@@ -15,6 +15,7 @@ import importlib
 import json
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -29,7 +30,9 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from integrations.openclaw.persona_ooda_runtime import (
+    AGENT_TURN_TIMEOUT, TURN_INPUT_BUDGET_EXCEEDED, TURN_INPUT_BYTES_BUDGET,
     AdapterToolBrokerClient, CycleProposal, TURN_CONTEXT_OVERFLOW, ToolBrokerUnavailable, build_brokered_cycle_prompt,
+    bound_observe, is_turn_timeout,
     run_persona_ooda_turn,
 )
 from services.control_plane.cron.persona_cron_registrar import PersonaCronRegistrar
@@ -57,7 +60,6 @@ MEETING_ACTION_PAGE_SIZE = 4
 MEETING_ACTION_ENVELOPE_BYTES = 196608
 MEETING_ACTION_ANALYSIS_BYTES = 8000
 MEETING_ACTION_CASE_BYTES = 65536
-MEETING_ACTION_TURN_BYTES = 524288
 _REPLACEABLE_ORIGIN_REASONS = frozenset({
     "meeting_source_not_resolved",
     "meeting_source_content_missing",
@@ -604,7 +606,11 @@ class PersonaCycleController:
                     turn_prompt = build_case_file_prompt(persona, observe, cycle_case)
                     cycle["turn_input_chars"] = len(turn_prompt)  # visible without gateway logs
                     cycle["turn_input_bytes"] = len(turn_prompt.encode("utf-8"))
-                    turn, output, returned = self._brokered_turn(persona, turn_prompt, tool_use)
+                    cycle["largest_observe_keys"] = sorted(
+                        ({"key": key, "bytes": len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))}
+                         for key, value in bound_observe(observe).items()),
+                        key=lambda item: (-item["bytes"], item["key"]))[:5]
+                    turn, output, returned = self._brokered_turn(persona, turn_prompt, tool_use, cycle)
                     cycle["turn"] = turn.to_dict()
                     cycle["output"] = output.model_dump(mode="json")
                     check_case_file_citations(output, cycle_case, returned)
@@ -624,8 +630,9 @@ class PersonaCycleController:
                         # The agent has not seen these decision-specific cases: show them, then re-decide.
                         revision_prompt = build_proposal_case_prompt(persona, observe, cycle_case, output, unseen)
                         cycle["revision_turn_input_chars"] = len(revision_prompt)
+                        cycle["revision_turn_input_bytes"] = len(revision_prompt.encode("utf-8"))
                         revised_turn, revised, revised_returned = self._brokered_turn(
-                            persona, revision_prompt, tool_use)
+                            persona, revision_prompt, tool_use, cycle, revision=True)
                         cycle["revision_turn"] = revised_turn.to_dict()
                         returned = sorted(set(returned) | set(revised_returned))
                         if not _same_proposals(output, revised, live_refs):
@@ -679,7 +686,8 @@ class PersonaCycleController:
                 except CaseFileCitationError:
                     failure = "case_file_citation_invalid"
                 except ToolRecordError as exc:
-                    failure = (exc.reason if exc.reason.startswith(("persona_tools_blocked:", TURN_CONTEXT_OVERFLOW))
+                    failure = (exc.reason if exc.reason.startswith(("persona_tools_blocked:", TURN_CONTEXT_OVERFLOW,
+                                                                   TURN_INPUT_BUDGET_EXCEEDED, AGENT_TURN_TIMEOUT))
                                else "tool_record_unavailable:" + exc.reason)
                 except ToolBrokerUnavailable as exc:
                     failure = "tool_broker_unavailable:" + str(exc)[:120]
@@ -731,22 +739,37 @@ class PersonaCycleController:
         return self.tool_broker
 
     def _brokered_turn(self, persona: Mapping[str, Any], prompt: str,
-                       tool_use: dict | None = None) -> tuple[Any, CaseFileTurnOutput, list[str]]:
+                       tool_use: dict | None = None, cycle: dict | None = None,
+                       *, revision: bool = False) -> tuple[Any, CaseFileTurnOutput, list[str]]:
         """Register the run with the broker as a daily cycle run, dispatch one turn, read that run's record.
 
         Proposals come only from the broker's per-run tool record; the turn's text is never parsed and an
         unusable record is never retried or filled in from text.
         """
         persona_id = persona["persona_id"]
-        if len(prompt.encode("utf-8")) > MEETING_ACTION_TURN_BYTES:
-            raise ToolRecordError("meeting_action_turn_input_budget_exceeded")
+        if len(prompt.encode("utf-8")) > TURN_INPUT_BYTES_BUDGET:
+            raise ToolRecordError(TURN_INPUT_BUDGET_EXCEEDED)
         broker = self._broker()
         session_user = f"daily-cycle-{uuid.uuid4().hex}"
         run = broker.register_run(persona_id, "daily_cycle", session_user)
-        turn = self.turn_runner(persona_id, prompt, session_user=session_user)
+        started = time.monotonic()
+        try:
+            turn = self.turn_runner(persona_id, prompt, session_user=session_user)
+        except Exception as exc:
+            if is_turn_timeout(exc):
+                raise ToolRecordError(AGENT_TURN_TIMEOUT) from exc
+            raise
+        finally:
+            if cycle is not None:
+                cycle["revision_turn_elapsed_ms" if revision else "turn_elapsed_ms"] = int(
+                    (time.monotonic() - started) * 1000)
+        if cycle is not None and hasattr(turn, "to_dict"):
+            cycle["revision_turn" if revision else "turn"] = turn.to_dict()
         if turn.status != "completed" or turn.persona_id != persona_id:
             if getattr(turn, "error", None) == TURN_CONTEXT_OVERFLOW:
                 raise ToolRecordError(TURN_CONTEXT_OVERFLOW)
+            if is_turn_timeout(getattr(turn, "error", None)):
+                raise ToolRecordError(AGENT_TURN_TIMEOUT)
             if getattr(turn, "error", None) == "model_auth_failed":
                 raise ToolRecordError(f"persona_tools_blocked:model_auth_failed:model={turn.model}")
             raise ValueError("agent_turn_unavailable")
