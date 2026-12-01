@@ -2,10 +2,10 @@
   "task_id": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
   "owner": "Codex2",
   "reviewer": "Claude",
-  "recorded_at": "2026-12-01T03:45:50.528393+00:00",
+  "recorded_at": "2026-12-01T03:48:08.188646+00:00",
   "delivery_state": "unmerged; BFF functional-reader repair locally validated for fresh independent Claude review on original PR #8147; hosted AC7 pending",
   "register_class": "RC1 / WP1.3 paper-signal-producer health row; precedent CONSULTATION-HEALTHCHECK-DEAD-LETTER-NOT-LIVENESS-20261118 (#7582)",
-  "base_commit": "380f04dd840a842af3564854180f937e02a57009",
+  "base_commit": "974ba2921ae1b8c8d31388fd7a7fdd74c26a23d4",
   "scope": [
     "Container status ok after each completed iteration, including caught binding/dependency failures; startup_gap remains degraded and shared worker_health still enforces first tick, mtime TTL and paper-only markers.",
     "functional_status, functional_reasons keyed by active binding id plus one tick/startup key, functional_degraded_since for continuous failure (unchanged across reason changes, cleared on recovery).",
@@ -166,6 +166,13 @@
     "durable_regression": "services/control-plane/bff/test_bff_downstream_health_monitor.py::TestFileWorkerHealthProbes::test_paper_producer_functional_payload_reaches_diagnostics",
     "runtime_budget_delta": "Reader only at existing BFF cadence; no job/emitter/writer added. Existing bounded monitor ledger/outbox/retention unchanged; health-file/logger manifest budget unchanged, reader registered.",
     "hosted_status": "AC7 pending; no merge, deployment or acceptance claimed.",
-    "verification_command": ".venv-pantheon/bin/python /tmp/paper_bff_reproducer.py (exit 0; original snapshots and SHA256 preserved; durable equivalent in named BFF regression)"
+    "verification_command": ".venv-pantheon/bin/python /tmp/paper_bff_reproducer.py (exit 0; original snapshots and SHA256 preserved; durable equivalent in named BFF regression)",
+    "pre_refresh_validated_head": "debdd2cf89140b91bd3b507d02a15f92102b61f5"
+  },
+  "review_base_refresh": {
+    "base": "974ba2921ae1b8c8d31388fd7a7fdd74c26a23d4",
+    "reason": "First handoff rejected because dev advanced by #8141; normal non-force dev merge preserves published task history.",
+    "validation": "git diff 380f04dd8..974ba2921 --stat: only docs/operations/problem-register.md (+1/-1). git diff debdd2cf8 HEAD -- services scripts acceptance docs/operations/storage-manifest.json docs/deployment/evidence/PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201/evidence.json: empty immediately after merge. Tested source/test/probe bytes unchanged; prior complete bounded batch results retained.",
+    "hosted_status": "AC7 remains pending."
   }
 }
