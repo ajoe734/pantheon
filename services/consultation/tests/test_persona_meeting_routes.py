@@ -379,6 +379,7 @@ def test_budgets_and_insufficient_participants_refusals(client: TestClient) -> N
         ("in_round", "leased", None, 3, 422),
         ("convened", "blocked", None, 3, 422),
         ("convened", "missing", None, 0, 422),
+        ("convened", "unavailable", None, 0, 422),
         ("convened", "unreadable", None, 0, 422),
         ("convened", "dead_letter", "consultation agent ensure failed", "invalid", 422),
         ("refused", "pending", None, 0, 202),
@@ -405,6 +406,17 @@ def test_weekly_budget_uses_owner_recovery_state_once_without_rewriting_history(
             "participants": [{"persona_id": "persona-weekly"}],
         })
         workflow.ensure_request(tenant_id=TENANT, request_id=meeting_id)
+    for suffix, tenant, week in [
+        ("other-tenant", "tenant-other", "2026-W49"),
+        ("other-week", TENANT, "2026-W48"),
+    ]:
+        store.put_meeting({
+            "meeting_id": f"mtg-budget-{suffix}",
+            "tenant_id": tenant,
+            "iso_week": week,
+            "status": "closed",
+            "participants": [{"persona_id": "persona-weekly"}],
+        })
     original_meetings = store.list_meetings()
     original_work = workflow.list_items(tenant_id=TENANT)
     rows = copy.deepcopy(original_work)
@@ -422,6 +434,8 @@ def test_weekly_budget_uses_owner_recovery_state_once_without_rewriting_history(
         return rows
 
     monkeypatch.setattr(workflow, "list_items", read_items)
+    if work_status == "unavailable":
+        monkeypatch.setattr(consultation_main, "workflow_state", None)
     response = client.post(
         "/api/consult/meetings",
         json={
@@ -436,7 +450,7 @@ def test_weekly_budget_uses_owner_recovery_state_once_without_rewriting_history(
     assert response.status_code == expected, response.text
     if expected == 422:
         assert response.json()["reason"] == "weekly_persona_budget_exceeded"
-    assert reads == [TENANT]
+    assert reads == ([] if work_status == "unavailable" else [TENANT])
     assert rows == supplied_rows
     for meeting in original_meetings:
         assert store.get_meeting(meeting["meeting_id"]) == meeting
