@@ -29,6 +29,21 @@
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py -k 'preserve_producer_valuation_failure_reason or recorded_20261201'",
       "exit_code": 0,
       "result": "10 passed, 74 deselected in 6.81s."
+    },
+    {
+      "command": "git fetch --no-tags origin dev && git rebase origin/dev",
+      "exit_code": 0,
+      "result": "Rebased cleanly onto 74719df64; no serving-binding or cockpit changes in task diff."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py",
+      "exit_code": 0,
+      "result": "87 passed, 3 existing dependency deprecation warnings in 48.73s after current-dev rebase. Includes full 84-case portfolio suite and 3 bounded owner-read regressions."
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD; SHA-256 plus JSON equality of both embedded captures against original source files",
+      "exit_code": 0,
+      "result": "No whitespace errors; both full captures match original source SHA-256 and unmodified JSON values."
     }
   ],
   "hosted_acceptance": {
@@ -3065,5 +3080,10 @@
     "mark_unavailable_reason": "Copy nullable position failure code only in existing failed-valuation branch; other mark states return null.",
     "last_known_mark_price": "For nonavailable marks preserve position last_known_mark_price, or the quote price before BFF clears a stale mark; available marks return null.",
     "null_rules": "Existing mark_price, market_value, notional and unrealized_pnl rules remain unchanged."
+  },
+  "review": {
+    "status": "pending",
+    "reviewer": "Claude2",
+    "manifest": "This committed evidence.json is the handoff review manifest. No independent approval or hosted acceptance claimed."
   }
 }
