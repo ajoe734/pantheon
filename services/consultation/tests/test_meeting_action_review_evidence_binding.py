@@ -265,13 +265,19 @@ def test_untrusted_or_unread_snapshot_never_binds(owner, mutate, detail):
     assert reviews == [] and rejected[0]["detail"] == detail
 
 
-def test_duplicate_and_contradictory_reviews_of_one_ticket_record_only_the_first(owner):
+@pytest.mark.parametrize("decisions", [("accept", "return"), ("return", "accept"), ("accept", "accept")])
+def test_duplicate_or_contradictory_reviews_of_one_ticket_reject_all_in_any_order(owner, tmp_path, decisions):
     read = read_w49(owner)
-    meeting = {"tenant_id": TENANT, "prior_actions": read["items"], "prior_action_evidence": read["evidence"]}
+    meeting = {"tenant_id": TENANT, "meeting_id": W49, "prior_actions": read["items"], "prior_action_evidence": read["evidence"]}
     _, reviews, rejected = meetings_mod._validate_adopted_actions(
-        {"action_reviews": [chair_review(), chair_review(decision="return")]}, meeting, set())
-    assert [r["decision"] for r in reviews] == ["accept"]
-    assert rejected == [{"action_id": TICKET, "reason": "invalid_review_criterion_or_evidence", "detail": "duplicate_review"}]
+        {"action_reviews": [chair_review(decision=d) for d in decisions]}, meeting, set())
+    assert reviews == []
+    assert rejected == [{"action_id": TICKET, "reason": "invalid_review_criterion_or_evidence",
+                         "detail": "duplicate_review"}] * 2
+    meeting["synthesis"] = {"action_reviews": reviews}
+    assert outputs.review_meeting_actions(meeting, transport=owner, store_path=tmp_path / "d.json") == []
+    assert owner.patches == []
+    assert read_w49(owner)["items"][0]["state"] == "submitted"
 
 
 def test_bound_review_dispatches_once_with_research_receipt(owner, tmp_path):

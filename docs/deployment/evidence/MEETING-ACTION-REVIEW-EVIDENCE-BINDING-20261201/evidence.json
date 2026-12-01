@@ -74,7 +74,7 @@
     ]
   },
   "residuals": [
-    "Real Research Postgres owner suite not runnable on worker host (no isolated DSN); scripted boundary mirrors CAS/idempotency/accept semantics.",
+    "Worker host has no isolated Research Postgres DSN; the coordinator has independently verified the local cross-owner Research evidence, so this is no longer an open residual for the worker.",
     "Hosted recovery requires deployment of this change, then coordinator-run preview/apply/probe.",
     "A distinct later Persona decision citing the approved result is left to natural occurrence; probe keeps it pending."
   ]

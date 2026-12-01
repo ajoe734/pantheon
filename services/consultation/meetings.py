@@ -2228,11 +2228,16 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
             continue
         source_ids.add(action["source_action_id"])
         actions.append({**action, "source_refs": list(refs), "state": "dispatch_pending"})
-    seen_reviews = set()
     raw_reviews = raw.get("action_reviews") or []
     if not isinstance(raw_reviews, list) or len(raw_reviews) > 8:
         rejected.append({"reason": "action_reviews_must_be_bounded_list"})
         return actions, [], rejected
+    # A ticket reviewed more than once in one chair turn is ambiguous: reject
+    # every review for it (order-independent) so none is dispatched.
+    review_counts: Dict[str, int] = {}
+    for item in raw_reviews:
+        if isinstance(item, Mapping) and isinstance(item.get("action_id"), str):
+            review_counts[item["action_id"]] = review_counts.get(item["action_id"], 0) + 1
     for item in raw_reviews:
         if not isinstance(item, Mapping):
             continue
@@ -2244,7 +2249,7 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
         # The model must compare the actual prior criterion and cite the submitted evidence it saw.
         reason = item.get("reason")
         detail = None
-        if tid in seen_reviews:
+        if review_counts[tid] > 1:
             detail = "duplicate_review"
         elif (snapshot.get("state") != "submitted" or type(snapshot.get("revision")) is not int
               or ("submitted_revision" in item and item.get("submitted_revision") != snapshot.get("revision"))):
@@ -2265,7 +2270,6 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
         if detail is not None:
             rejected.append({"action_id": tid, "reason": "invalid_review_criterion_or_evidence", "detail": detail})
             continue
-        seen_reviews.add(tid)
         # Persist the owner's trusted envelopes (not the model's citation shape),
         # bound to the exact submitted revision and verified digests it read.
         reviews.append({"action_id": tid, "decision": item["decision"], "reason": reason,

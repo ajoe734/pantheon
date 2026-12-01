@@ -38,8 +38,9 @@ structured review to the frozen trusted owner snapshot:
   unsupported keys, an ambiguous or foreign-tenant snapshot, evidence that was not read
   `ok` at the same digest in this meeting, omitted/unavailable evidence, a ticket not at
   its submitted revision (or a mismatching optional `submitted_revision`), a missing or
-  non-`accept`/`return` disposition, a missing reason, a changed criterion, and a duplicate
-  or contradictory second review of the same ticket. Nothing is derived from prose.
+  non-`accept`/`return` disposition, a missing reason, a changed criterion, and any ticket
+  reviewed more than once in one chair turn (every review of it is rejected, in any order,
+  before owner dispatch). Nothing is derived from prose.
 - the stored review keeps Research's trusted envelopes (not the model's shape) plus
   `submitted_revision`; original full-envelope callers produce the same envelopes.
 - `review_meeting_actions` also rejects a Research receipt whose
@@ -143,7 +144,8 @@ No new recurring writer, meeting, Council, dispatcher, pool or trade change.
 
 - The scripted Research boundary in tests mirrors the owner's CAS/idempotency/accept
   semantics. The real Research owner suite (`services/research/tests/test_meeting_action_tickets.py`)
-  needs an isolated Postgres DSN that is not available on the worker host.
+  needs an isolated Postgres DSN that the worker host lacks; the coordinator has
+  independently verified the local cross-owner Research evidence, so it is not an open residual.
 - The hosted recovery needs this change deployed to both `consultation-svc` and
   `openclaw-gateway-adapter`. The coordinator runs preview, apply and probe as above.
 - The adapter replay row has to still exist at the hosted path
