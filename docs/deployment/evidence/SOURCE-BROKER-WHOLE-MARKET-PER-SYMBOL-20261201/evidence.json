@@ -90,56 +90,16 @@
     }
   },
   "validation": [
-    {
-      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
-      "result": "157 passed in 25.77s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 600 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker' --disable-warnings",
-      "result": "18 passed, 145 deselected in 17.15s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 600 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-      "result": "50 passed in 68.62s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'whole_market' --disable-warnings",
-      "result": "4 passed, 291 deselected",
-      "exit_code": 0
-    },
-    {
-      "command": "python3 scripts/check_storage_manifest.py",
-      "result": "passed, failures=[]",
-      "exit_code": 0
-    },
-    {
-      "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check",
-      "result": "passed",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 300 env PYTHONPATH=<task-worktree> /tmp/source-survivorship-window-venv/bin/python /tmp/source-broker-scale.py",
-      "result": "Historical 480s-slice simulation passed; superseded by two-window simulation recorded below.",
-      "exit_code": 0
-    },
-    {
-      "command": "daily-verify against synthetic 2600-symbol keyed partition with real daily_bars universe, egress deny and no token",
-      "result": "pass, all data-file sizes/mtime unchanged",
-      "exit_code": 0
-    },
-    {
-      "command": "Expanded combined source/refresh/workflow pytest batch, timeout 240",
-      "result": "timeout (exit124), NOT passed; replaced by focused complete batches above",
-      "exit_code": 124
-    },
-    {
-      "command": "Initial 25-symbol checkpoint scale experiment",
-      "result": "stopped for excessive partition rewrite cost (exit143), NOT passed; replaced by final <=100-symbol checkpoint measurement",
-      "exit_code": 143
-    }
+    {"command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings", "result": "157 passed in 25.77s", "exit_code": 0},
+    {"command": "timeout 600 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker' --disable-warnings", "result": "18 passed, 145 deselected in 17.15s", "exit_code": 0},
+    {"command": "timeout 600 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings", "result": "50 passed in 68.62s", "exit_code": 0},
+    {"command": "timeout 120 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'whole_market' --disable-warnings", "result": "4 passed, 291 deselected", "exit_code": 0},
+    {"command": "python3 scripts/check_storage_manifest.py", "result": "passed, failures=[]", "exit_code": 0},
+    {"command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check", "result": "passed", "exit_code": 0},
+    {"command": "timeout 300 env PYTHONPATH=<task-worktree> /tmp/source-survivorship-window-venv/bin/python /tmp/source-broker-scale.py", "result": "Historical 480s-slice simulation passed; superseded by two-window simulation recorded below.", "exit_code": 0},
+    {"command": "daily-verify against synthetic 2600-symbol keyed partition with real daily_bars universe, egress deny and no token", "result": "pass, all data-file sizes/mtime unchanged", "exit_code": 0},
+    {"command": "Expanded combined source/refresh/workflow pytest batch, timeout 240", "result": "timeout (exit124), NOT passed; replaced by focused complete batches above", "exit_code": 124},
+    {"command": "Initial 25-symbol checkpoint scale experiment", "result": "stopped for excessive partition rewrite cost (exit143), NOT passed; replaced by final <=100-symbol checkpoint measurement", "exit_code": 143}
   ],
   "local_scale_measurement": {
     "kind": "local_simulation_not_hosted",
