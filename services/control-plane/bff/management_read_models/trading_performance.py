@@ -393,42 +393,6 @@ def admit_trading_scope(
     }
 
 
-def admit_legacy_fixture_trading_personas(
-    personas: Sequence[Mapping[str, Any]],
-    *,
-    tenant_id: Optional[str] = None,
-) -> Set[str]:
-    """Fallback admission for legacy fixture packs whose runtime_bindings are unlinked stubs.
-
-    Called ONLY when a store contains non-empty runtime_bindings where zero bindings carry
-    ``tenant_id`` or ``persona_id`` (so ``admit_trading_scope`` admits zero bindings).
-    Strictly preserves tenant matching, non-retired, non-probe, and non-trading exclusions
-    while admitting personas that explicitly declare a trading stage in metadata.
-    """
-    clean_tenant = str(tenant_id or "").strip() or None
-    admitted_ids: Set[str] = set()
-    for person in personas:
-        if not isinstance(person, Mapping):
-            continue
-        pid = str(person.get("persona_id") or person.get("id") or "").strip()
-        if not pid:
-            continue
-        p_tenant = str(person.get("tenant_id") or "").strip() or None
-        if clean_tenant and p_tenant != clean_tenant:
-            continue
-        if persona_is_retired(person) or is_probe_or_test_persona(person) or non_trading_identity_source(person):
-            continue
-        meta = person.get("metadata") if isinstance(person.get("metadata"), Mapping) else {}
-        stage = (
-            normalize_trading_stage(person)
-            or normalize_trading_stage(meta)
-            or str(person.get("capital_mode") or meta.get("capital_mode") or "").strip().lower()
-        )
-        if stage in TRADING_STAGES:
-            admitted_ids.add(pid)
-    return admitted_ids
-
-
 def taiwan_session_state(snapshot_at: Optional[Any] = None) -> Dict[str, Any]:
     """Return whether ``snapshot_at`` falls inside the regular Taiwan cash session (09:00-13:30 Asia/Taipei)."""
     if isinstance(snapshot_at, datetime):

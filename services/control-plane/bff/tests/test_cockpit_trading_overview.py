@@ -1000,63 +1000,181 @@ def test_cockpit_names_incomplete_sections_when_not_completed() -> None:
     assert composed["meta"]["incomplete_sections"] == incomplete
 
 
-def test_legacy_fixture_fallback_never_activates_on_hosted_tenant_bindings(
+def test_real_routes_exclude_incomplete_and_unlinked_bindings_even_with_paper_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from services.control_plane.bff.management_read_models.trading_performance import (
-        admit_legacy_fixture_trading_personas,
+    """AC1 fail-closed proof: real routes never admit personas from paper metadata alone
+    when runtime bindings are unlinked (no tenant/persona identity) or incomplete."""
+    # 1. Nonempty runtime_bindings with no tenant_id/persona_id + persona declaring paper metadata
+    # must return 0 admitted rows on both ranking routes (no metadata fallback).
+    unlinked_store = create_in_memory_read_surface_ports()
+    unlinked_personas = [
+        {
+            "id": "persona-paper-meta-only",
+            "persona_id": "persona-paper-meta-only",
+            "name": "Metadata Paper Only",
+            "tenant_id": TENANT_ID,
+            "lifecycle_state": "active",
+            "owner_lifecycle_state": "active",
+            "status": "active",
+            "metadata": {
+                "tenant_id": TENANT_ID,
+                "deployment_stage": "paper",
+                "capital_mode": "paper",
+                "persona_class": "trading",
+            },
+        }
+    ]
+    unlinked_runtimes = [
+        {
+            "id": "runtime-unlinked-001",
+            "runtime_id": "runtime-unlinked-001",
+            "deployment_stage": "paper",
+            "deployment_mode": "paper",
+            "status": "active",
+        }
+    ]
+    unlinked_store.list_personas = lambda *a, **kw: copy.deepcopy(unlinked_personas)
+    unlinked_store.get_persona = lambda pid, *a, **kw: next(
+        (copy.deepcopy(p) for p in unlinked_personas if p["id"] == pid), None
     )
+    unlinked_store.list_runtime_bindings = lambda *a, **kw: copy.deepcopy(unlinked_runtimes)
+    unlinked_store.list_bindings = lambda *a, **kw: []
+    unlinked_store.list_capital_pools = lambda *a, **kw: []
+    unlinked_store.list_deployment_plans = lambda *a, **kw: []
+    unlinked_store.list_telemetry_summaries = lambda *a, **kw: []
+    unlinked_store.get_telemetry_summary = lambda *a, **kw: None
+    unlinked_store.list_incidents = lambda *a, **kw: []
+    unlinked_store.list_evolution_decisions = lambda *a, **kw: []
+    unlinked_store.list_persona_league = lambda *a, **kw: []
+    unlinked_store.list_strategies = lambda *a, **kw: []
 
-    admitted = admit_legacy_fixture_trading_personas(
+    unlinked_client = _build_client(monkeypatch, unlinked_store)
+    q_unlinked = unlinked_client.get(
+        "/bff/management/quarterly-ranking?quarter=2026-Q4", headers=OPERATOR_HEADERS
+    )
+    l_unlinked = unlinked_client.get(
+        "/bff/management/persona-league/rankings?criteria=overall&limit=200",
+        headers=OPERATOR_HEADERS,
+    )
+    assert q_unlinked.status_code == 200, q_unlinked.text
+    assert l_unlinked.status_code == 200, l_unlinked.text
+    assert q_unlinked.json()["data"]["items"] == []
+    assert l_unlinked.json()["data"]["items"][0]["items"] == []
+
+    # 2. Hosted-shape tenant-bound store with extra paper-metadata persona whose bindings are
+    # incomplete/unlinked (missing persona_id, missing tenant_id, foreign tenant, non-trading
+    # stage, or failed status) must exclude that persona on all three routes.
+    store = _build_hosted_dev_store()
+    extra_pid = "persona-paper-incomplete-binding"
+    personas = store.list_personas()
+    personas.append(
+        {
+            "id": extra_pid,
+            "persona_id": extra_pid,
+            "name": "Incomplete Binding Paper",
+            "tenant_id": TENANT_ID,
+            "lifecycle_state": "paper_owner",
+            "owner_lifecycle_state": "paper_owner",
+            "status": "active",
+            "metadata": {
+                "tenant_id": TENANT_ID,
+                "deployment_stage": "paper",
+                "capital_mode": "paper",
+                "persona_class": "trading",
+            },
+        }
+    )
+    rbs = store.list_runtime_bindings()
+    rbs.extend(
         [
             {
-                "id": "p-paper",
+                "id": "rb-incomplete-no-persona",
+                "binding_id": "rb-incomplete-no-persona",
+                "runtime_id": "rt-incomplete-no-persona",
                 "tenant_id": TENANT_ID,
-                "lifecycle_state": "active",
-                "metadata": {"deployment_stage": "paper", "capital_mode": "paper"},
+                "deployment_stage": "paper",
+                "status": "active",
+                "metadata": {"tenant_id": TENANT_ID},
             },
             {
-                "id": "p-other-tenant",
+                "id": "rb-incomplete-no-tenant",
+                "binding_id": "rb-incomplete-no-tenant",
+                "runtime_id": "rt-incomplete-no-tenant",
+                "persona_id": extra_pid,
+                "deployment_stage": "paper",
+                "status": "active",
+            },
+            {
+                "id": "rb-incomplete-foreign-tenant",
+                "binding_id": "rb-incomplete-foreign-tenant",
+                "runtime_id": "rt-incomplete-foreign-tenant",
+                "persona_id": extra_pid,
                 "tenant_id": "other-tenant",
-                "lifecycle_state": "active",
-                "metadata": {"deployment_stage": "paper", "capital_mode": "paper"},
+                "deployment_stage": "paper",
+                "status": "active",
+                "metadata": {"tenant_id": "other-tenant"},
             },
             {
-                "id": "p-retired",
+                "id": "rb-incomplete-non-trading-stage",
+                "binding_id": "rb-incomplete-non-trading-stage",
+                "runtime_id": "rt-incomplete-non-trading-stage",
+                "persona_id": extra_pid,
                 "tenant_id": TENANT_ID,
-                "lifecycle_state": "retired",
-                "metadata": {"deployment_stage": "paper", "capital_mode": "paper"},
+                "deployment_stage": "none",
+                "status": "active",
+                "metadata": {"tenant_id": TENANT_ID},
             },
             {
-                "id": "p-probe",
+                "id": "rb-incomplete-failed",
+                "binding_id": "rb-incomplete-failed",
+                "runtime_id": "rt-incomplete-failed",
+                "persona_id": extra_pid,
                 "tenant_id": TENANT_ID,
-                "lifecycle_state": "active",
-                "metadata": {
-                    "deployment_stage": "paper",
-                    "strategy_family": "dev_paper_baseline",
-                    "provisioning_idempotency_key": "dev-paper-release-001",
-                    "data_scope": "test",
-                },
+                "deployment_stage": "paper",
+                "status": "failed",
+                "metadata": {"tenant_id": TENANT_ID},
             },
-            {
-                "id": "p-servant",
-                "tenant_id": TENANT_ID,
-                "lifecycle_state": "consultable",
-                "metadata": {"deployment_stage": "paper", "persona_class": "agora_servant"},
-            },
-        ],
-        tenant_id=TENANT_ID,
+        ]
     )
-    assert admitted == {"p-paper"}
+    store.list_personas = lambda *a, **kw: copy.deepcopy(personas)
+    store.list_runtime_bindings = lambda *a, **kw: copy.deepcopy(rbs)
 
-    # Hosted-shape store where all trading bindings are retired must stay fail-closed (0 items).
-    store = _build_hosted_dev_store()
+    client = _build_client(monkeypatch, store)
+    expected_ids = {t["persona_id"] for t in TRADERS}
+
+    q_resp = client.get("/bff/management/quarterly-ranking?quarter=2026-Q4", headers=OPERATOR_HEADERS)
+    l_resp = client.get(
+        "/bff/management/persona-league/rankings?criteria=overall&limit=200",
+        headers=OPERATOR_HEADERS,
+    )
+    pb_resp = client.get("/bff/management/portfolio-book", headers=OPERATOR_HEADERS)
+    assert q_resp.status_code == 200, q_resp.text
+    assert l_resp.status_code == 200, l_resp.text
+    assert pb_resp.status_code == 200, pb_resp.text
+
+    assert {item["persona_id"] for item in q_resp.json()["data"]["items"]} == expected_ids
+    assert {item["persona_id"] for item in l_resp.json()["data"]["items"][0]["items"]} == expected_ids
+    pb_data = pb_resp.json()["data"]
+    assert {item["persona_id"] for item in pb_data["persona_breakdown"]} == expected_ids
+    assert pb_data["summary"]["trading_persona_count"] == 3
+
+    # 3. Hosted-shape store where all trading bindings are retired must stay fail-closed (0 items).
+    retired_store = _build_hosted_dev_store()
     retired_rbs = [
         {**rb, "status": "retired", "retired_at": "2026-12-01T00:00:00Z"}
-        for rb in store.list_runtime_bindings()
+        for rb in retired_store.list_runtime_bindings()
     ]
-    store.list_runtime_bindings = lambda *a, **kw: copy.deepcopy(retired_rbs)
-    client = _build_client(monkeypatch, store)
-    resp = client.get("/bff/management/quarterly-ranking?quarter=2026-Q4", headers=OPERATOR_HEADERS)
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["data"]["items"] == []
+    retired_store.list_runtime_bindings = lambda *a, **kw: copy.deepcopy(retired_rbs)
+    retired_client = _build_client(monkeypatch, retired_store)
+    q_retired = retired_client.get(
+        "/bff/management/quarterly-ranking?quarter=2026-Q4", headers=OPERATOR_HEADERS
+    )
+    l_retired = retired_client.get(
+        "/bff/management/persona-league/rankings?criteria=overall&limit=200",
+        headers=OPERATOR_HEADERS,
+    )
+    assert q_retired.status_code == 200, q_retired.text
+    assert l_retired.status_code == 200, l_retired.text
+    assert q_retired.json()["data"]["items"] == []
+    assert l_retired.json()["data"]["items"][0]["items"] == []

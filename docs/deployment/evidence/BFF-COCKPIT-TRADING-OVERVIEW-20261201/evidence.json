@@ -16,6 +16,7 @@
     "services/control-plane/bff/pm12/service.py",
     "services/control-plane/bff/tests/test_cockpit_trading_overview.py",
     "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+    "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
     "services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
     "services/control-plane/bff/tests/test_bff_pm12_persona_league.py",
     "services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
@@ -35,8 +36,8 @@
   "acceptance_criteria": {
     "AC1_trading_scope": {
       "status": "verified",
-      "summary": "Shared admit_trading_scope() in trading_performance.py enforces _pulse_operator_scope admission (tenant matched, binding not retired/failed, stage paper/canary/live, not probe/test, not non-trading such as Agora servant) across /persona-league/rankings, /quarterly-ranking, and /portfolio-book summary; 173 personas (169 retired probes + 1 Agora servant) return exact 3 trading personas on all three routes.",
-      "test": "test_cockpit_trading_overview.py::test_trading_scope_admits_exact_three_personas_across_all_routes"
+      "summary": "Shared admit_trading_scope() in trading_performance.py enforces _pulse_operator_scope admission (tenant matched, binding not retired/failed, stage paper/canary/live, not probe/test, not non-trading such as Agora servant) across /persona-league/rankings, /quarterly-ranking, and /portfolio-book summary; 173 personas (169 retired probes + 1 Agora servant) return exact 3 trading personas on all three routes; real routes exclude incomplete/unlinked bindings even when persona metadata declares paper (zero metadata-only fallback in production).",
+      "test": "test_cockpit_trading_overview.py::test_trading_scope_admits_exact_three_personas_across_all_routes, test_cockpit_trading_overview.py::test_real_routes_exclude_incomplete_and_unlinked_bindings_even_with_paper_metadata"
     },
     "AC2_one_performance_source": {
       "status": "verified",
@@ -137,6 +138,13 @@
           "before": "assert len(bounded['body']['data']['items']) >= PERSONA_COUNT",
           "after": "assert len(bounded['body']['data']['items']) >= 1",
           "justification": "AC 1 narrows quarterly-ranking to admitted trading personas rather than the 166 unbound fixture personas while keeping exact bounded-vs-unbounded owner evidence stream parity intact."
+        },
+        {
+          "file": "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
+          "test": "test_paper_persona_fleet_rank_matches_quarterly_ranking_target, test_paper_rank_snapshot_is_captured_before_broader_fleet_reads",
+          "before": "Fixture created persona-20260528-04688755 with paper metadata only and no authoritative tenant/persona trading runtime binding or paper ledger telemetry.",
+          "after": "Fixture seeds an authoritative matching tenant/persona paper runtime binding, capital binding, and current-quarter fill_cash_ledger_mark_to_market telemetry via _seed_paper_trading_binding_and_ledger; preserves all rank-parity and read-order assertions and additionally asserts non-null rank==1 and non-null score.",
+          "justification": "COCKPIT_8203_BINDING_FIXTURES: removes admit_legacy_fixture_trading_personas from production so AC 1 stays fail-closed for unbound/incomplete bindings while keeping both legacy B3 tests passing with real non-vacuous rank/score parity."
         }
       ]
     }
@@ -234,8 +242,23 @@
     {"batch": "Batch D (alerts ack, incident router, mgmt read models router, mgmt read budget, pulse freshness, capital router)", "exit_code": 0, "result": "91 passed"},
     {"batch": "Batch E (cockpit, ranking evidence surfaces, PG snapshot owner, readonly QA)", "exit_code": 0, "result": "69 passed, 8 skipped"},
     {"batch": "Post-reopen dev sync (2b8a2d249): overview + diff_budget (10 passed), strategy operational status (39 passed), arch + holding mark + fanout CPU (60 passed), pulse + league + cockpit + quarterly latency (210 passed), portfolio/ranking/operator-home contracts (93 passed), storage-manifest check (passed, 0 failures), diff_budget.py --base origin/dev (exit 0)", "exit_code": 0, "result": "412 passed + storage manifest & diff_budget exit 0"},
-    {"batch": "Post-ci-red repair & origin/dev sync (3c769d958): isolated 10-file post-merge batch (test_bff_b3_persona_fleet 15, test_holdings_serving_binding 4, test_persona_provisioning_route_security 21, test_cockpit_trading_overview 7, test_bff_pm12_persona_league 56, test_bff_b3_trading_pulse 85, test_bff_pm12_portfolio_book_contract 84, test_bff_management_cockpit 33, test_cockpit_fanout_cpu 10, test_quarterly_ranking_read_latency 36 -> 351 passed), services/control_plane + holdings_serving_binding + provisioning_route_security (36 passed), 62 CI-required affected BFF/acceptance files sweep, check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "351 post-merge + 36 heavy-installs control-plane passed; all source CI failures fixed"}
+    {"batch": "Post-ci-red repair & origin/dev sync (3c769d958): isolated 10-file post-merge batch (test_bff_b3_persona_fleet 15, test_holdings_serving_binding 4, test_persona_provisioning_route_security 21, test_cockpit_trading_overview 7, test_bff_pm12_persona_league 56, test_bff_b3_trading_pulse 85, test_bff_pm12_portfolio_book_contract 84, test_bff_management_cockpit 33, test_cockpit_fanout_cpu 10, test_quarterly_ranking_read_latency 36 -> 351 passed), services/control_plane + holdings_serving_binding + provisioning_route_security (36 passed), 62 CI-required affected BFF/acceptance files sweep, check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "351 post-merge + 36 heavy-installs control-plane passed; all source CI failures fixed"},
+    {"batch": "COCKPIT_8203_BINDING_FIXTURES (removed admit_legacy_fixture_trading_personas from production, amended only the 2 legacy B3 paper-rank fixtures with real tenant/persona binding + paper ledger, added real-route incomplete/unlinked binding fail-closed test): overview+b3_persona_fleet (22 passed), league+pulse+cockpit+cpu+quarterly_latency (231 passed), portfolio_book+perf_ranking+arch+holdings_serving_binding+provisioning_route_security+services/control_plane (166 passed), concurrent_league+request_scoped_reads (14 passed, 1 skipped), freshness+alerts+incidents+mgmt_router+read_budget+capital_router+readonly_qa (121 passed), rebalance+alerts_rail+operator_home+linked_filter+ranking_surfaces (47 passed, 1 skipped), check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "601 passed, 2 skipped, 0 failed"}
   ],
+  "build_input_inventory_coordination": {
+    "status": "awaiting_shared_dev_inventory_refresh_and_human_ops_entry",
+    "checked_origin_dev_sha": "c6586308b4d327844c849f3d6f84dda16e8610ae",
+    "guard_test": "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory (still failing on stale shared docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json)",
+    "changed_production_files_reader_sites": {
+      "services/control-plane/bff/management_read_models/trading_performance.py": [],
+      "services/control-plane/bff/management_read_models/service.py": [],
+      "services/control-plane/bff/pm12/service.py": [],
+      "services/control-plane/bff/personas/service.py": [
+        {"file": "services/control-plane/bff/personas/service.py", "line": 7727, "kind": "path_reference", "expression": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md", "scope_sha256": "fbfcb6926e15458fae1ad97d4b31626cd4b5c54922352f65827f1eb58a5e9eda", "disposition": "retained_reader"},
+        {"file": "services/control-plane/bff/personas/service.py", "line": 15243, "kind": "path_reference", "expression": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md", "scope_sha256": "fbfcb6926e15458fae1ad97d4b31626cd4b5c54922352f65827f1eb58a5e9eda", "disposition": "retained_reader"}
+      ]
+    }
+  },
   "residual_findings_outside_scope": [
     "Pre-existing failures in services/control-plane/bff/tests/test_persona_evaluator_mounted_ranking.py (3 failures reproduced on unmodified base dev c639c6f76: outcome['created']==0 with routing_failures=6 and unchanged ranking_snapshot_id after in-place store mutation); evaluator code not touched per task rules.",
     "Pre-existing stale fixture assertions in test_pathreon_market_persona_fleet_contract.py (superseded by fa673ded7), test_ppl_alloc_012_ranking_projection.py (pre-v2 fixtures without quarter_equity_observations/order_execution_observations), test_bff_management_delta_routes.py (legacy pm12-default-v1), and test_execute_plans_final_live_wiring_contract.py (empty /bff/artifacts and /bff/alerts); no unrelated fixtures weakened or deleted.",
