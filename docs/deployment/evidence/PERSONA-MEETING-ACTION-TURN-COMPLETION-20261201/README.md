@@ -160,3 +160,11 @@ first; then #8179 must integrate it, reuse its timeout classifier and public
 reason, resolve both shared production files once, and rerun runtime/controller,
 existing adapter and full pool suites before a fresh exact-head review binding.
 This anchor is not ready for independent approval or integration.
+
+Interim terminal results and exact source hashes are in
+`precomposition-validation.json`: full adapter suite 337 passed; full runtime,
+pool, lesson and draft suites 141 passed; restored runner seams 5 passed. The
+initial broad batch ended with 334 passed, 4 skipped and three TLS fixture
+failures; corrected TLS cases passed in the later full runtime suite. No
+failed or still-running batch is counted passed. These are pre-composition
+checks, not the required final combined-source validation.

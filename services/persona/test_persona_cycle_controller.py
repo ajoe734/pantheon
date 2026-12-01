@@ -1099,7 +1099,7 @@ def test_blocked_tools_and_auth_failure_are_named_with_the_backend_used(system):
     from types import SimpleNamespace as NS
     base = controller.turn_runner
 
-    def blocked(persona_id, prompt, session_user=None, **kwargs):
+    def blocked(persona_id, prompt, session_user=None):
         return NS(status="completed", persona_id=persona_id, model="openclaw/x", error=None,
                   blocked_reason="persona_tools_blocked:missing_host_identity",
                   model_used="anthropic/claude-sonnet-4-6", provider="claude-cli")
@@ -1109,7 +1109,7 @@ def test_blocked_tools_and_auth_failure_are_named_with_the_backend_used(system):
     assert packet["persona_cycle"]["failure_reason"] == (
         "persona_tools_blocked:missing_host_identity:model=anthropic/claude-sonnet-4-6:provider=claude-cli")
 
-    def denied(persona_id, prompt, session_user=None, **kwargs):
+    def denied(persona_id, prompt, session_user=None):
         return NS(status="error", persona_id=persona_id, model="openclaw/x", error="model_auth_failed")
     controller.turn_runner = denied
     packet = controller.consume_run(owner.list_json()[0], "job-1", run(2))
@@ -1503,11 +1503,11 @@ def test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker(brokered):
     state["answer_fn"] = answer
     original_turn = controller.turn_runner
 
-    def dispatch(persona_id, prompt, *, session_user, **kwargs):
+    def dispatch(persona_id, prompt, *, session_user):
         # The OpenResponses user is the registered session identity; the gateway then runs the agent's tool calls.
         results = state["agent_turn"](session_user, state["script"](seen))
         seen["results"] = results
-        return original_turn(persona_id, prompt, session_user=session_user, **kwargs)
+        return original_turn(persona_id, prompt, session_user=session_user)
 
     controller.turn_runner = dispatch
     persona = owner.list_json()[0]
@@ -2014,7 +2014,7 @@ def test_turn_input_size_is_recorded_and_gateway_overflow_is_a_named_failure(sys
     assert cycle["turn_input_chars"] == len(state["prompts"][owner.list_json()[0]["persona_id"]])
     base = controller.turn_runner
 
-    def overflow(persona_id, prompt, session_user=None, **kwargs):
+    def overflow(persona_id, prompt, session_user=None):
         return SimpleNamespace(status="error", persona_id=persona_id, model="openclaw/x",
                                error="turn_context_overflow")
     controller.turn_runner = overflow
@@ -2022,7 +2022,7 @@ def test_turn_input_size_is_recorded_and_gateway_overflow_is_a_named_failure(sys
     assert refused["persona_cycle"]["failure_reason"] == "turn_context_overflow"
     assert refused["persona_cycle"]["turn_input_chars"] > 0
 
-    def overflow_text(persona_id, prompt, session_user=None, **kwargs):
+    def overflow_text(persona_id, prompt, session_user=None):
         return SimpleNamespace(status="completed", persona_id=persona_id, model="openclaw/x", error=None,
                                blocked_reason="turn_context_overflow", model_used="m", provider="p")
     controller.turn_runner = overflow_text

@@ -1,0 +1,311 @@
+..................F.F.F................................................. [ 21%]
+............................................sss.....s................... [ 42%]
+........................................................................ [ 63%]
+........................................................................ [ 84%]
+.....................................................                    [100%]
+=================================== FAILURES ===================================
+_____ test_whole_turn_deadline_closes_actual_slow_drip_http[headers-True] ______
+
+phase = 'headers', secure = True
+tmp_path = PosixPath('/tmp/pantheon-worker-temp/444392-codex-20261201T115703Z-5ddf3511/pytest-of-chloe_ong_dev_cctech_support_com/pytest-1/test_whole_turn_deadline_close1')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a83380>
+
+    @pytest.mark.parametrize("secure", [False, True])
+    @pytest.mark.parametrize("phase", ["headers", "body", "error_body"])
+    def test_whole_turn_deadline_closes_actual_slow_drip_http(phase, secure, tmp_path, monkeypatch):
+        import threading
+        import ssl
+        import subprocess
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    
+        disconnected = threading.Event()
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                try:
+                    if phase == "headers":
+                        self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                    else:
+                        self.send_response(504 if phase == "error_body" else 200)
+                        self.send_header("Content-Length", "100000")
+                        self.end_headers()
+                    for _ in range(200):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                        if disconnected.wait(0.01):
+                            break
+                except OSError:
+                    disconnected.set()
+    
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if secure:
+            cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", str(key), "-out", str(cert)],
+                           check=True, capture_output=True, timeout=15)
+            server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.load_cert_chain(cert, key)
+            server.socket = server_context.wrap_socket(server.socket, server_side=True)
+            trusted = ssl.create_default_context(cafile=str(cert))
+            from integrations.openclaw import deadline_transport
+            monkeypatch.setattr(deadline_transport.ssl, "create_default_context", lambda: trusted)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            turn = rt.run_persona_ooda_turn("p", "prompt", timeout_seconds=0.1, whole_turn_timeout=True,
+                                           gateway_url=f"{'https' if secure else 'http'}://127.0.0.1:{server.server_port}")
+>           assert turn.status == "error" and turn.failure_reason == "turn_timeout"
+E           AssertionError: assert ('error' == 'error'
+E             
+E               error and 'turn_transport_unavailable' == 'turn_timeout'
+E             
+E             - turn_timeout
+E             + turn_transport_unavailable)
+
+integrations/openclaw/test_persona_ooda_runtime.py:166: AssertionError
+_______ test_whole_turn_deadline_closes_actual_slow_drip_http[body-True] _______
+
+phase = 'body', secure = True
+tmp_path = PosixPath('/tmp/pantheon-worker-temp/444392-codex-20261201T115703Z-5ddf3511/pytest-of-chloe_ong_dev_cctech_support_com/pytest-1/test_whole_turn_deadline_close3')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a83650>
+
+    @pytest.mark.parametrize("secure", [False, True])
+    @pytest.mark.parametrize("phase", ["headers", "body", "error_body"])
+    def test_whole_turn_deadline_closes_actual_slow_drip_http(phase, secure, tmp_path, monkeypatch):
+        import threading
+        import ssl
+        import subprocess
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    
+        disconnected = threading.Event()
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                try:
+                    if phase == "headers":
+                        self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                    else:
+                        self.send_response(504 if phase == "error_body" else 200)
+                        self.send_header("Content-Length", "100000")
+                        self.end_headers()
+                    for _ in range(200):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                        if disconnected.wait(0.01):
+                            break
+                except OSError:
+                    disconnected.set()
+    
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if secure:
+            cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", str(key), "-out", str(cert)],
+                           check=True, capture_output=True, timeout=15)
+            server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.load_cert_chain(cert, key)
+            server.socket = server_context.wrap_socket(server.socket, server_side=True)
+            trusted = ssl.create_default_context(cafile=str(cert))
+            from integrations.openclaw import deadline_transport
+            monkeypatch.setattr(deadline_transport.ssl, "create_default_context", lambda: trusted)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            turn = rt.run_persona_ooda_turn("p", "prompt", timeout_seconds=0.1, whole_turn_timeout=True,
+                                           gateway_url=f"{'https' if secure else 'http'}://127.0.0.1:{server.server_port}")
+>           assert turn.status == "error" and turn.failure_reason == "turn_timeout"
+E           AssertionError: assert ('error' == 'error'
+E             
+E               error and 'turn_transport_unavailable' == 'turn_timeout'
+E             
+E             - turn_timeout
+E             + turn_transport_unavailable)
+
+integrations/openclaw/test_persona_ooda_runtime.py:166: AssertionError
+____ test_whole_turn_deadline_closes_actual_slow_drip_http[error_body-True] ____
+
+phase = 'error_body', secure = True
+tmp_path = PosixPath('/tmp/pantheon-worker-temp/444392-codex-20261201T115703Z-5ddf3511/pytest-of-chloe_ong_dev_cctech_support_com/pytest-1/test_whole_turn_deadline_close5')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7266b9a81190>
+
+    @pytest.mark.parametrize("secure", [False, True])
+    @pytest.mark.parametrize("phase", ["headers", "body", "error_body"])
+    def test_whole_turn_deadline_closes_actual_slow_drip_http(phase, secure, tmp_path, monkeypatch):
+        import threading
+        import ssl
+        import subprocess
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    
+        disconnected = threading.Event()
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                try:
+                    if phase == "headers":
+                        self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                    else:
+                        self.send_response(504 if phase == "error_body" else 200)
+                        self.send_header("Content-Length", "100000")
+                        self.end_headers()
+                    for _ in range(200):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                        if disconnected.wait(0.01):
+                            break
+                except OSError:
+                    disconnected.set()
+    
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if secure:
+            cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", str(key), "-out", str(cert)],
+                           check=True, capture_output=True, timeout=15)
+            server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.load_cert_chain(cert, key)
+            server.socket = server_context.wrap_socket(server.socket, server_side=True)
+            trusted = ssl.create_default_context(cafile=str(cert))
+            from integrations.openclaw import deadline_transport
+            monkeypatch.setattr(deadline_transport.ssl, "create_default_context", lambda: trusted)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            turn = rt.run_persona_ooda_turn("p", "prompt", timeout_seconds=0.1, whole_turn_timeout=True,
+                                           gateway_url=f"{'https' if secure else 'http'}://127.0.0.1:{server.server_port}")
+>           assert turn.status == "error" and turn.failure_reason == "turn_timeout"
+E           AssertionError: assert ('error' == 'error'
+E             
+E               error and 'turn_transport_unavailable' == 'turn_timeout'
+E             
+E             - turn_timeout
+E             + turn_transport_unavailable)
+
+integrations/openclaw/test_persona_ooda_runtime.py:166: AssertionError
+=============================== warnings summary ===============================
+../../../claude2-review-venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /tmp/claude2-review-venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:478: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+services/persona/test_pool_autonomy_cycle.py: 18 warnings
+  /tmp/claude2-review-venv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:484: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("shutdown")
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:563: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3620: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3638: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/main.py:3658: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/replication/gate.py:19: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/replication/gate_schema.py:80: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+
+services/persona/test_pool_autonomy_cycle.py: 30 warnings
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/replication/gate_schema.py:59: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/replication/gate_schema.py:121: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/replication/gate.py:1992: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    "timestamp": datetime.utcnow().isoformat() + "Z",
+
+services/persona/test_pool_autonomy_cycle.py::test_candidates_resolve_spec_admissions_to_approved_artifacts_and_unusable_entries_do_not_starve_supply
+services/persona/test_pool_autonomy_cycle.py::test_demand_driven_candidate_is_returned_only_for_opening_persona_and_tenant
+services/persona/test_pool_autonomy_cycle.py::test_persona_trial_count_charged_once_per_attempt_across_replays
+  /tmp/pantheon-worker-worktrees/pantheon/persona-meeting-action-turn-completion-20261201/services/research/replication/gate_schema.py:160: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED integrations/openclaw/test_persona_ooda_runtime.py::test_whole_turn_deadline_closes_actual_slow_drip_http[headers-True]
+FAILED integrations/openclaw/test_persona_ooda_runtime.py::test_whole_turn_deadline_closes_actual_slow_drip_http[body-True]
+FAILED integrations/openclaw/test_persona_ooda_runtime.py::test_whole_turn_deadline_closes_actual_slow_drip_http[error_body-True]
+3 failed, 334 passed, 4 skipped, 81 warnings in 228.08s (0:03:48)
