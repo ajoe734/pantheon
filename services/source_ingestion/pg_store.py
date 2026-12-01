@@ -246,11 +246,16 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         # default stays the full replay so direct callers and their tests keep the behaviour they were written for.
         self.startup_replay = bool(startup_replay)
         self.startup_facts: Dict[str, Any] = {}
-        # Lazy mode only: dedupe scope of this process's writes whose key or tenant is not round-trip exact through
-        # JSON/jsonb (float, object/array, ...).  The replay indexed those by ``str()`` of the in-process value, not
-        # of the stored one, so the lazy write dedupe does too.  Grows only with such writes in this process
-        # (expected none); never filled at construction.
-        self._lazy_inprocess_scope: Dict[tuple[str, str], tuple[str, str, Any]] = {}
+        # Lazy mode only, never filled at construction.  ``_lazy_inprocess_scope`` (keyed by record type, tenant and
+        # id, as the replay keyed records) holds this process's writes whose key or tenant is not round-trip exact
+        # through JSON/jsonb (float, object/array, ...): the replay indexed those by ``str()`` of the in-process value,
+        # not of the stored one, so the lazy write dedupe does too (expected none).  ``_lazy_inprocess_owner`` keeps
+        # the replay's owner entries the stored rows no longer show: those in-process forms, and a key an owner row
+        # was rewritten away from in this process (the replay never removed an owner entry).  Both grow only with
+        # such writes in this process.
+        self._lazy_inprocess_scope: Dict[tuple[str, str, str], tuple[str, Any, tuple[str, str, str]]] = {}
+        # (record type, tenant as the stored row reports it, id) of those writes' stored rows.
+        self._lazy_masked_rows: set[tuple[str, str, str]] = set()
         self._lazy_inprocess_owner: Dict[tuple[str, str, str], str] = {}
         super().__init__()
         if bootstrap:
@@ -561,6 +566,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
     def reload(self) -> None:
         self.clear()
         self._lazy_inprocess_scope.clear()
+        self._lazy_masked_rows.clear()
         self._lazy_inprocess_owner.clear()
         facts: Dict[str, Any] = {"mode": "replay" if self.startup_replay else "lazy"}
         facts.update(self._stored_size_facts())
@@ -651,33 +657,28 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self._knowledge_objects.pop(knowledge_object.knowledge_object_id, None)
         self._knowledge_objects_by_tenant.pop((knowledge_object.tenant_id, knowledge_object.knowledge_object_id), None)
 
-    def _lazy_dedupe_hit(self, record_type: str, metadata: Any, tenant_id: str | None, own_id: str) -> Any | None:
-        """The record that already owns this dedupe key for this tenant: this process's non-round-trip writes first
-        (keyed as the replay keyed them, by the in-process value), then the indexed owner table."""
+    def _lazy_owner(self, record_type: str, key: str, tenant: str) -> Any | None:
+        """The record the replay's dedupe map named as owner of ``key`` for ``tenant`` (normalized, "" untenanted):
+        this process's owner entries first (keyed as the replay keyed them), then the oldest indexed stored owner."""
         field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
-        key = _metadata_dedupe_text(metadata, field)
-        if not key:
-            return None
-        tenant_id = _normalized_tenant(tenant_id)
-        owner_id = self._lazy_inprocess_owner.get((record_type, tenant_id or "", key))
+        owner_id = self._lazy_inprocess_owner.get((record_type, tenant, key))
         if owner_id is not None:
-            if owner_id == own_id:
-                return None
-            scope = self._lazy_inprocess_scope.get((record_type, owner_id))
+            scope = self._lazy_inprocess_scope.get((record_type, tenant, owner_id))
             if scope is not None:
-                return scope[2]
-            owner = self._read_one(record_type, owner_id, tenant_id)
+                return scope[1]
+            owner = self._read_one(record_type, owner_id, tenant or None)
             if owner is not None:
                 return owner
         # Stored rows this process wrote with a non-round-trip key/tenant are matched by their in-process form above,
         # not by their stored form (the replay never indexed their stored form in this process).
-        masked = self._lazy_inprocess_scope
+        masked = self._lazy_masked_rows
         id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
 
         def _first(records: list[Any]) -> Any | None:
             return next(
                 (r for r in records
-                 if _metadata_dedupe_text(r.metadata, field) == key and (record_type, getattr(r, id_attr)) not in masked),
+                 if _metadata_dedupe_text(r.metadata, field) == key and (r.tenant_id or "") == tenant
+                 and (record_type, r.tenant_id or "", getattr(r, id_attr)) not in masked),
                 None,
             )
 
@@ -689,19 +690,47 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         # Oldest owner first: the replay indexed stored rows in append order and a later row with the same key
         # deduped to the earlier one, so the earliest stored owner is the one the replay answered with.
         records = self._fetch_records(
-            sql, (record_type, key, tenant_id or "", 1 + len(masked)), record_type, tenant_id=tenant_id
+            sql, (record_type, key, tenant, 1 + len(masked)), record_type, tenant_id=tenant or None
         )
         existing = _first(records)
-        if existing is None and (_may_be_nontext_str(key) or _may_be_nontext_str(tenant_id or "")):
+        if existing is None and (_may_be_nontext_str(key) or _may_be_nontext_str(tenant)):
             # A stored float or object/array key or tenant may print as this key/tenant (oldest owner first).
             nontext_sql = (
                 f"SELECT payload FROM {self.table} "
                 f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE} ORDER BY append_id ASC"
             )
-            existing = _first(self._fetch_records(nontext_sql, (record_type,), record_type, tenant_id=tenant_id))
-        if existing is None:
+            existing = _first(self._fetch_records(nontext_sql, (record_type,), record_type, tenant_id=tenant or None))
+        return existing
+
+    def _lazy_dedupe_hit(self, record_type: str, metadata: Any, tenant_id: str | None, own_id: str) -> Any | None:
+        """The record that already owns this write's dedupe key for its tenant, unless that is this record."""
+        key = _metadata_dedupe_text(metadata, _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type])
+        if not key:
             return None
-        return existing if getattr(existing, id_attr) != own_id else None
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        owner = self._lazy_owner(record_type, key, _normalized_tenant(tenant_id) or "")
+        return owner if owner is not None and getattr(owner, id_attr) != own_id else None
+
+    def _note_lazy_rewrite(self, record_type: str, record_id: str, record: Any) -> None:
+        """Before a stored write: when it moves this record off a key the record owns, keep that owner entry.  The
+        replay's dedupe map kept it, so a later record with the old key still deduped to this one in this process."""
+        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
+        tenant = record.tenant_id or ""
+        scope = self._lazy_inprocess_scope.get((record_type, tenant, record_id))
+        prior = scope[1] if scope is not None else self._read_one(record_type, record_id, tenant or None)
+        if prior is None:
+            return
+        prior_key = _metadata_dedupe_text(prior.metadata, field)
+        if (
+            not prior_key
+            or prior_key == _metadata_dedupe_text(record.metadata, field)
+            or (record_type, tenant, prior_key) in self._lazy_inprocess_owner
+        ):
+            return
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        owner = self._lazy_owner(record_type, prior_key, tenant)
+        if owner is not None and getattr(owner, id_attr) == record_id:
+            self._lazy_inprocess_owner[(record_type, tenant, prior_key)] = record_id
 
     def _note_lazy_write(self, record_type: str, record_id: str, record: Any) -> None:
         """Remember the in-process dedupe scope of a write whose key or tenant does not survive the JSON/jsonb round
@@ -710,14 +739,26 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         the value as written, before serialization."""
         field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
         metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        tenant = record.tenant_id or ""
         values = (metadata.get(field), metadata.get("tenant_id"))
+        prior = self._lazy_inprocess_scope.pop((record_type, tenant, record_id), None)
+        if prior is not None:
+            self._lazy_masked_rows.discard(prior[2])
         if all(v is None or isinstance(v, (str, int)) for v in values):
             # bool is an int; str/int/bool/None print the same after the round trip.
-            self._lazy_inprocess_scope.pop((record_type, record_id), None)
             return
-        tenant = _normalized_tenant(metadata.get("tenant_id")) or ""
         key = _metadata_dedupe_text(metadata, field)
-        self._lazy_inprocess_scope[(record_type, record_id)] = (tenant, key, record)
+        # The stored row reports the tenant as loaded back, which may print differently from ``tenant``: mask the row
+        # under the identity a stored-row lookup sees.
+        stored = self._fetch_records(
+            f"SELECT payload FROM {self.table} WHERE record_type = %s AND record_id = %s",
+            (record_type, _scoped_record_id(tenant or None, record_id)),
+            record_type,
+        )
+        stored_tenant = (stored[0].tenant_id or "") if stored else tenant
+        mask_key = (record_type, stored_tenant, record_id)
+        self._lazy_masked_rows.add(mask_key)
+        self._lazy_inprocess_scope[(record_type, tenant, record_id)] = (key, record, mask_key)
         if key:
             # Like the replay's dedupe map, an owner entry is never removed by a later rewrite of the same id.
             self._lazy_inprocess_owner[(record_type, tenant, key)] = record_id
@@ -727,6 +768,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             existing = self._lazy_dedupe_hit("source_record", source.metadata, source.tenant_id, source.source_id)
             if existing is not None:
                 return existing
+            self._note_lazy_rewrite("source_record", source.source_id, source)
             self._upsert("source_record", source.source_id, source.to_dict(), tenant_id=source.tenant_id)
             self._note_lazy_write("source_record", source.source_id, source)
             # Mirror the write into the source-record map the runtime's latest-record readback keeps
@@ -751,6 +793,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             existing = self._lazy_dedupe_hit("evidence_item", item.metadata, item.tenant_id, item.evidence_item_id)
             if existing is not None:
                 return existing
+            self._note_lazy_rewrite("evidence_item", item.evidence_item_id, item)
             self._upsert("evidence_item", item.evidence_item_id, item.to_dict(), tenant_id=item.tenant_id)
             self._note_lazy_write("evidence_item", item.evidence_item_id, item)
             return item

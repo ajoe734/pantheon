@@ -450,6 +450,100 @@ def test_padded_stored_tenant_ids_scope_dedupe_like_the_replay(pg_table, startup
     assert items == ["ev-000001", "ev-b"]
 
 
+_RESTART = object()
+
+
+def _scripted_write(repo, kind: str, i: int, tenant, key):
+    """Write record ``i`` with ``metadata.tenant_id = tenant`` and its dedupe key = ``key``; return what the add returned
+    as (id, tenant, dedupe text)."""
+    from services.knowledge.evidence.models import EvidenceItem
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    if kind == "source":
+        payload = _source_payload(i)
+        payload["metadata"].update({"tenant_id": tenant, "source_dedupe_key": key})
+        got = repo.add_source_record(SourceRecord.from_dict(payload))
+        return got.source_id, got.tenant_id, str(got.metadata.get("source_dedupe_key"))
+    parent = _source_payload(900000)
+    parent["metadata"].update({"tenant_id": tenant, "source_dedupe_key": f"parent-{tenant!r}"})
+    if repo.get_source_record("src-900000", tenant_id=SourceRecord.from_dict(parent).tenant_id) is None:
+        repo.add_source_record(SourceRecord.from_dict(parent))
+    payload = _item_payload(i)
+    payload["source_id"] = "src-900000"
+    payload["metadata"].update({"tenant_id": tenant, "evidence_dedupe_key": key})
+    got = repo.add_evidence_item(EvidenceItem.from_dict(payload))
+    return got.evidence_item_id, got.tenant_id, str(got.metadata.get("evidence_dedupe_key"))
+
+
+def _run_script(dsn: str, table: str, startup_replay: bool, kind: str, script: list) -> list:
+    repo = PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=startup_replay)
+    answers = []
+    for step in script:
+        if step is _RESTART:
+            repo.close()
+            repo = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=startup_replay)
+            answers.append("restart")
+            continue
+        answers.append(_scripted_write(repo, kind, *step))
+    repo.close()
+    psycopg = pytest.importorskip("psycopg")
+    record_type = "source_record" if kind == "source" else "evidence_item"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        stored = sorted(r[0] for r in conn.execute(
+            f"SELECT record_id FROM {table} WHERE record_type = %s", (record_type,)).fetchall())
+    return answers + [("stored", stored)]
+
+
+# Review REJECT P1 at 7851b3864: same id and key under two tenants, with scalar/non-text mixtures and a restart.
+_CROSS_TENANT_SCRIPTS = {
+    "float_same_id": [(1, "tenant-a", 1.5), (1, "tenant-b", 1.5), (2, "tenant-a", 1.5), (2, "tenant-b", 1.5),
+                      _RESTART, (3, "tenant-a", 1.5), (3, "tenant-b", "1.5")],
+    "scalar_rewrite_other_tenant": [(1, "tenant-a", 1.5), (1, "tenant-b", 1.5), (1, "tenant-b", "plain"),
+                                    (2, "tenant-a", 1.5), (2, "tenant-b", 1.5), _RESTART, (3, "tenant-a", "1.5")],
+    "dict_key_and_tenant": [(1, "tenant-a", {"zz": 1, "a": 2}), (1, {"zz": 1, "a": 2}, {"zz": 1, "a": 2}),
+                            (2, "tenant-a", {"zz": 1, "a": 2}), (2, {"zz": 1, "a": 2}, {"zz": 1, "a": 2}),
+                            (3, {"a": 2, "zz": 1}, {"a": 2, "zz": 1}), _RESTART,
+                            (4, {"zz": 1, "a": 2}, {"a": 2, "zz": 1}), (5, "tenant-a", {"a": 2, "zz": 1})],
+}
+
+# Review REJECT P2 at 7851b3864: same-id rewrites keep the replay's owner entry for the key they moved off.
+_REWRITE_KEYS = {"str": ("old-key", "new-key"), "int": (7, 8), "float": (1.5, 2.5), "dict": ({"zz": 1}, {"zz": 2})}
+
+
+def _rewrite_script(old, new) -> list:
+    return [(1, "tenant-a", old), (1, "tenant-a", new), (2, "tenant-a", old), (3, "tenant-a", new),
+            (2, "tenant-b", old), (1, "tenant-a", old), (4, "tenant-a", new), (1, "tenant-a", "third"),
+            (5, "tenant-a", old), (6, "tenant-a", new), _RESTART,
+            (7, "tenant-a", old), (7, "tenant-a", "moved"), (8, "tenant-a", old), (1, "tenant-a", old),
+            (9, "tenant-a", "third"), (10, "tenant-a", old)]
+
+
+@pytest.mark.parametrize("kind", ["source", "evidence"])
+@pytest.mark.parametrize("script", list(_CROSS_TENANT_SCRIPTS), ids=list(_CROSS_TENANT_SCRIPTS))
+def test_same_id_cross_tenant_writes_dedupe_like_the_replay(pg_table, kind, script):
+    if kind == "evidence" and script == "dict_key_and_tenant":
+        # Reads re-check the stored tenant, so an item under an object tenant cannot find its parent source once the
+        # tenant round-trips to another str() -- in both modes; the source variant covers the object tenant.
+        pytest.skip("object tenants cannot parent evidence items in either mode")
+    dsn, table = pg_table
+    steps = _CROSS_TENANT_SCRIPTS[script]
+    replay = _run_script(dsn, f"{table}_replay", True, kind, steps)
+    lazy = _run_script(dsn, f"{table}_lazy", False, kind, steps)
+    assert lazy == replay
+
+
+@pytest.mark.parametrize("kind", ["source", "evidence"])
+@pytest.mark.parametrize("key_type", list(_REWRITE_KEYS), ids=list(_REWRITE_KEYS))
+def test_same_id_key_rewrites_dedupe_like_the_replay(pg_table, kind, key_type):
+    dsn, table = pg_table
+    steps = _rewrite_script(*_REWRITE_KEYS[key_type])
+    replay = _run_script(dsn, f"{table}_replay", True, kind, steps)
+    lazy = _run_script(dsn, f"{table}_lazy", False, kind, steps)
+    assert lazy == replay
+    # The replay itself: the rewritten owner still answers for the key it moved off within the process.
+    assert replay[2][0] == ("src-000001" if kind == "source" else "ev-000001")
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Distillation queue: the constructing thread's SQLite work does not grow with the queue file.
 # ----------------------------------------------------------------------------------------------------------------
