@@ -80,10 +80,12 @@ abort/cancel/incomplete/late output, wrong persona/run/reference/citations,
 safe failure text, and a later normal run without duplicate notes/actions.
 Separate real HTTP and certificate-verified HTTPS slow drips cover headers,
 success bodies and error bodies. These are local fixtures, not hosted model
-or original-ticket execution evidence. Exact terminal test results are in
-`evidence.json` and the committed test logs: all 230 related tests passed;
-after rebasing on current dev, 36 focused transport/normal-entry/broker cases
-passed again. No hosted original-ticket completion is claimed by these tests.
+or original-ticket execution evidence. Final combined-source results are 451 passed and 4 skipped, including all six real
+PostgreSQL Consultation lifecycle cases; the four existing regime cases require
+uninstalled numpy and are not counted passed. Adapter suite: 341 passed;
+closure/harness: 22 passed; reader-inventory guard: 3 passed. Exact commands,
+terminal exit codes, source/log hashes and logs are in `evidence.json`.
+These are local fixtures, not hosted original-ticket execution evidence.
 
 ## Runtime budget and storage
 
@@ -162,7 +164,24 @@ its gateway `aborted` classification; cancellation remains `turn_aborted`.
 The production daily caller alone selects the absolute transport. No failed
 or ambiguous turn is retried and proposals from it never authorize owner writes.
 
-Initial combined-source focused checks: 46 passed (composition-focused.log).
-Full combined suites and PostgreSQL Consultation lifecycle verification remain
-pending at this anchor; it is not ready for independent approval. Earlier
-precomposition results remain historical and are not final combined validation.
+Combined-source validation is complete for independent review at source commit
+`257a524907b988fc7414fdac4aa771e2db8da2d0`. The initial combined batch exposed
+one non-daily elapsed-clock regression (450 passed, 4 skipped, 1 failed); that
+regression was fixed, runtime 38/38 passed, and the entire combined batch was
+rerun to 451 passed / 4 skipped. No failed batch is counted passed. See
+`composition-exploratory.json` for the original failure and missing-yaml
+collection issue. The final reader guard uses the system PyYAML path without
+modifying the shared venv. The local disposable PostgreSQL is removed after
+terminal output collection. Earlier precomposition checks remain historical.
+
+No deployment or original-ticket completion is claimed. After independent
+Claude2 review and supervisor merge, retain the separate hosted acceptance on
+this task: verify the served exact release, then observe the next genuine
+weekday daily run and the two original tickets in the existing Management UI
+with the existing read-only probes. No forced cron, paid retry, replay or trade.
+
+The runtime-budget baseline above is the preprojection 12/01 hosted read.
+Accepted #8183 replay projects 226933 bytes/day (three packets) versus the
+original 370857 bytes/day. No new post-deploy sizing measurement is claimed;
+the same 30-day/1000-record cap and cleanup apply. All four residual findings
+above remain assigned to their existing coordinator domains.

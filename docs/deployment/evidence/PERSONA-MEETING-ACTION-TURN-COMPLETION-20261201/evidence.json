@@ -28,16 +28,35 @@
   },
   "validation": [
     {
-      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py",
+      "command": "RESEARCH_MEETING_TEST_DSN=<isolated test PostgreSQL> timeout 420 /tmp/claude2-review-venv/bin/python -m pytest -q -ra --disable-warnings integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py services/persona/test_pool_autonomy_cycle.py services/persona/test_lesson_cycle.py services/persona/test_risk_policy_draft.py services/consultation/tests/test_persona_meeting_action_loop.py services/research/tests/test_meeting_action_tickets.py",
       "exit_code": 0,
-      "result": "230 passed, 1 warning in 194.51s",
-      "log": "focused-tests.log"
+      "result": "451 passed, 4 skipped, 1209 warnings in 240.23s; all 6 real PostgreSQL Consultation lifecycle cases passed (direct/start/human plus legacy recovery).",
+      "log": "composition-combined.log",
+      "limitation": "Four existing real-registry regime cases skipped at controller test line 1562 because numpy is not installed; not counted passed."
     },
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py -k 'whole_turn or daily_terminal or daily_failure or normal_daily_multi_action or actual_http_deadline or run_is_registered or blocked_tools or turn_input_size or cron_dispatched_cycle_turn'",
+      "command": "timeout 300 /tmp/claude2-review-venv/bin/python -m pytest -q services/openclaw-gateway-adapter/tests",
       "exit_code": 0,
-      "result": "36 passed, 99 deselected, 1 warning in 28.19s",
-      "log": "post-rebase-tests.log"
+      "result": "341 passed, 3 warnings in 35.18s",
+      "log": "composition-adapter.log"
+    },
+    {
+      "command": "timeout 120 /tmp/claude2-review-venv/bin/python -m pytest -q services/persona/test_cron_ooda_closure.py services/persona/test_harness_cycle.py",
+      "exit_code": 0,
+      "result": "22 passed, 1 warning in 17.17s",
+      "log": "composition-closure-harness.log"
+    },
+    {
+      "command": "PYTHONPATH=/usr/lib/python3/dist-packages timeout 120 /tmp/claude2-review-venv/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+      "exit_code": 0,
+      "result": "3 passed in 37.24s",
+      "log": "composition-inventory.log"
+    },
+    {
+      "command": "timeout 90 /tmp/claude2-review-venv/bin/python -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py",
+      "exit_code": 0,
+      "result": "38 passed in 5.42s; non-daily clock regression corrected before final combined batch",
+      "log": "composition-runtime.log"
     }
   ],
   "coverage": [
@@ -71,7 +90,11 @@
     "hosted_index_bytes": 2958,
     "measured_daily_compact_bytes": 370857,
     "cleanup": "existing write-time and startup compaction; dedupe by packet_id and retain replay watermarks; unchanged identity count",
-    "effective_broker_run_ttl_seconds": 3600
+    "effective_broker_run_ttl_seconds": 3600,
+    "prompt_utf8_byte_ceiling": 65536,
+    "prerequisite_projection_replay_daily_bytes": 226933,
+    "sizing_note": "370857 bytes/day is the original 12/01 hosted baseline; accepted #8183 projection replay is 226933 bytes/day. Neither is a post-deploy measurement. Existing writer cap/cleanup and this task occupancy remain unchanged.",
+    "test_database": "Single disposable postgres:16-alpine, task-only local port and tmpfs 256MiB; stopped and removed after terminal test collection. No hosted data or recurring work."
   },
   "residual_findings": [
     {
@@ -114,11 +137,36 @@
     "acceptance/probes/meeting-action-followthrough",
     "docs/deployment/evidence/PERSONA-MEETING-ACTION-EXECUTION-20261123/probe.py"
   ],
-  "validated_base_sha": "2de60b76917413c59628cd8e653e502400d36282",
+  "validated_base_sha": "75812f2d4e4e80c0d1b8279edddb62bf9e28e4cc",
   "source_sha256": {
-    "integrations/openclaw/persona_ooda_runtime.py": "898e7753697b7dacba5f84b0b28c099dbb50f3c65effe9c57bd3f138d0766b39",
-    "integrations/openclaw/test_persona_ooda_runtime.py": "de87a9717a2d8c156203033d7300a1b4b6a05b9a5de4e6e7521c9cbafa49418e",
-    "services/persona/persona_cycle_controller.py": "b564a1367983f571046a5d351c9f9b7c2abfda76c1bc0427712805e8262e9a64",
-    "services/persona/test_persona_cycle_controller.py": "555af7ae90f60ed6d3010c53007caa1851ba09c9e56052b06cb2f8fc3e4b4547"
+    "integrations/openclaw/deadline_transport.py": "76f42791b77532e5f3b3f150f8f70794bad9fb36f74c978a8edc55b4891c7856",
+    "integrations/openclaw/persona_ooda_runtime.py": "7d949d1ee0f2420226bd847b968976b4b25ea110968aa03369b9e3e43b75ebf2",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "ecbeb41bc2e5e3c1f138452d32d1909d8e3e826eaa389df7773c5d6388fa2f50",
+    "services/persona/persona_cycle_controller.py": "b436b87f5454784a153a6f43aaa7a9966dcd5780c0ee5fdb66ee074a36e44b6e",
+    "services/persona/test_persona_cycle_controller.py": "b988dfa3194079e9112a51557660f68cdba28cefdd96f31ff8466e26e0715740",
+    "services/openclaw-gateway-adapter/assistant_openclaw_provider.py": "ebb861c47e49d4b06374f29a1d77a95f7cd29568f90bb4585aa8cdeb03e1217f"
+  },
+  "source_composition": {
+    "pr": 8183,
+    "approved_head": "12b41b1946797b88d1385bb62730f110eb3a1370",
+    "merge_commit": "75812f2d4e4e80c0d1b8279edddb62bf9e28e4cc",
+    "canonical_functional_milestone": "done (verified governed show; 2026-12-01T21:33:23Z)",
+    "composition_anchor": "63d210939",
+    "validated_source_commit": "257a524907b988fc7414fdac4aa771e2db8da2d0",
+    "preserved": "Unchanged in-budget canonical prompt bytes, positions/risk arrays, 65536-byte initial/revision ceiling, input/time reporting, original injected runner contracts and one is_turn_timeout/agent_turn_timeout classifier.",
+    "source_ready_for_independent_review": true,
+    "hosted_acceptance": "pending original natural daily run; separate from source approval/merge"
+  },
+  "previous_validation": {
+    "ref": "8c88cd2aa858b56d51ccdaf4f037c967326c6df6:docs/deployment/evidence/PERSONA-MEETING-ACTION-TURN-COMPLETION-20261201/evidence.json",
+    "note": "Earlier 230/36 tests and precomposition checks are historical; final combined-source checks below supersede them."
+  },
+  "exploratory_validation": "composition-exploratory.json (failed first combined batch and missing-yaml collection; neither counted passed)",
+  "validation_log_sha256": {
+    "composition-combined.log": "30fe29a30047f25d1ce99d01d3d1425bb5cab4a9e9a4ff949bdc6738cbb139c4",
+    "composition-adapter.log": "21186511929471d45f54c0fce814fb2b5780768e53d9d93b84d9ee7e858e03fa",
+    "composition-closure-harness.log": "d979a36b390f3098626e5e64a892c8a528c0f086653d941bc58acd34afad4f15",
+    "composition-inventory.log": "585d962d0f58631d754f67901f2e14ae2a29fce24ee96c94dc8ab43cac5bcfb2",
+    "composition-runtime.log": "a6d6093e5338e12ffb37994ec0f05339b3f6ac65344f5e783d0140e1676f3348"
   }
 }
