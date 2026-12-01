@@ -82,18 +82,49 @@ def test_late_missing_twse_retries_and_captured_tpex_is_skipped(tmp_path, test_h
     assert json.loads((tmp_path / "status.json").read_text())["close_capture"][CLOSE_CAPTURE_SOURCES[0]] == snapshot
 
 
-def test_late_throttle_final_gave_up_and_no_request_after_2300(tmp_path, test_hasher):
+@pytest.mark.parametrize("final_delay_seconds", [4, 65, 299])
+def test_late_slots_survive_jitter_and_final_start_delay(tmp_path, test_hasher, final_delay_seconds):
     transport, calls = _transport({"twse": False, "tpex": True})
     runner = _runner(tmp_path, test_hasher, transport)
-    for tick in ("17:00", "17:10", "17:20", "22:40", "23:00"):
-        capture_same_day_close(runner, now=_taipei(tick) + timedelta(seconds=5), sleep_fn=lambda _: None)
-    assert len(calls) == 5  # TWSE four attempts, TPEx one
-    snapshot = json.loads((tmp_path / "bundles/status.json").read_text())["close_capture"][CLOSE_CAPTURE_SOURCES[0]]
-    assert snapshot["state"] == "gave_up" and snapshot["attempt_count"] == 4
-    assert snapshot["last_reason"].startswith("retry:")
-    assert snapshot["first_failure_at"] == "2026-11-12T09:00:05Z"
-    result = capture_same_day_close(runner, now=_taipei("23:20"), sleep_fn=lambda _: None)
-    assert result.state == "outside_window" and len(calls) == 5
+    # Every scheduled slot must run even when its process starts earlier relative
+    # to the calendar than the previous process (elapsed < 20 minutes).
+    for index in range(19):
+        delay = final_delay_seconds if index == 18 else (6 if index % 2 == 0 else 4)
+        now = _taipei("17:00") + timedelta(minutes=20 * index, seconds=delay)
+        result = capture_same_day_close(runner, now=now, sleep_fn=lambda _: None)
+        assert result.sources[CLOSE_CAPTURE_SOURCES[0]].startswith("retry:")
+        assert result.sources[CLOSE_CAPTURE_SOURCES[0]] != "retry:late_cooldown"
+        assert len(calls) == index + 2  # each TWSE slot plus the first TPEx success
+        if index < 18:
+            duplicate = capture_same_day_close(runner, now=now + timedelta(minutes=10), sleep_fn=lambda _: None)
+            assert duplicate.sources[CLOSE_CAPTURE_SOURCES[0]] == "retry:late_cooldown"
+        else:
+            duplicate = capture_same_day_close(runner, now=now, sleep_fn=lambda _: None)
+            assert duplicate.sources[CLOSE_CAPTURE_SOURCES[0]] == "retry:late_cooldown"
+        assert len(calls) == index + 2
+    for path in (tmp_path / "status.json", tmp_path / "bundles/status.json"):
+        snapshot = json.loads(path.read_text())["close_capture"][CLOSE_CAPTURE_SOURCES[0]]
+        assert snapshot["state"] == "gave_up" and snapshot["attempt_count"] == 19
+        assert snapshot["last_reason"].startswith("retry:")
+        assert snapshot["first_failure_at"] == "2026-11-12T09:00:06Z"
+        assert snapshot["last_attempt_at"] == now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for tick in ("23:05", "23:20"):
+        result = capture_same_day_close(runner, now=_taipei(tick), sleep_fn=lambda _: None)
+        assert result.state == "outside_window" and len(calls) == 20
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_delayed_final_tick_can_capture_or_publish_gave_up(tmp_path, test_hasher, recovers):
+    published = {"twse": False, "tpex": True}
+    transport, calls = _transport(published)
+    runner = _runner(tmp_path, test_hasher, transport)
+    capture_same_day_close(runner, now=_taipei("22:40"), sleep_fn=lambda _: None)
+    published["twse"] = recovers
+    result = capture_same_day_close(runner, now=_taipei("23:01"), sleep_fn=lambda _: None)
+    assert result.state == "attempted" and len(calls) == 3
+    snapshot = runner.state_store.close_capture_status()[CLOSE_CAPTURE_SOURCES[0]]
+    assert snapshot["state"] == ("captured" if recovers else "gave_up")
+    assert snapshot["attempt_count"] == 2
 
 
 def test_normal_day_remains_one_request_per_venue(tmp_path, test_hasher):

@@ -673,6 +673,7 @@ CLOSE_CAPTURE_SOURCES = (
 TAIPEI = timezone(timedelta(hours=8))
 WINDOW_START = dtime(14, 40)
 WINDOW_END = dtime(23, 0)
+FINAL_TICK_GRACE_END = dtime(23, 5)
 LATE_RETRY_START = dtime(17, 0)
 CLOSE_LEDGER_LIMIT = 400
 
@@ -736,9 +737,10 @@ def capture_same_day_close(
     clock = dtime(local.hour, local.minute)
     if local.weekday() >= 5 or trade_date in set(holidays):
         return CloseCaptureResult(trade_date, "not_trading_day")
-    if not WINDOW_START <= clock <= WINDOW_END:
+    if not WINDOW_START <= clock < FINAL_TICK_GRACE_END:
         return CloseCaptureResult(trade_date, "outside_window")
 
+    final_tick = clock >= WINDOW_END
     result = CloseCaptureResult(trade_date, "attempted")
     requested = False
     listing_exc_types = _listing_unavailable_types()
@@ -766,10 +768,13 @@ def capture_same_day_close(
             continue
         late = clock > LATE_RETRY_START
         if late and previous.get("last_attempt_at"):
-            elapsed = (now - datetime.fromisoformat(previous["last_attempt_at"].replace("Z", "+00:00"))).total_seconds()
-            if elapsed < 20 * 60:
+            # Calendar slots survive systemd/startup jitter while duplicate
+            # invocations in the same slot still make no request.
+            slot_start = local.replace(minute=local.minute // 20 * 20, second=0, microsecond=0)
+            last_attempt = datetime.fromisoformat(previous["last_attempt_at"].replace("Z", "+00:00"))
+            if last_attempt >= slot_start:
                 result.sources[source_id] = "retry:late_cooldown"
-                if clock == WINDOW_END:
+                if final_tick:
                     publish("gave_up", previous.get("last_reason"))
                 continue
         run_id = f"close-{trade_date}-{local.strftime('%H%M')}"
@@ -796,7 +801,7 @@ def capture_same_day_close(
             *listing_exc_types,
         ) as exc:
             result.sources[source_id] = f"failed:{type(exc).__name__}"
-            publish("gave_up" if clock == WINDOW_END else "retrying",
+            publish("gave_up" if final_tick else "retrying",
                     result.sources[source_id], attempted=True)
             continue
         if outcome.status == "complete":
@@ -806,6 +811,6 @@ def capture_same_day_close(
         else:
             # Page not published yet / fetch failed: retry through the final 23:00 tick.
             result.sources[source_id] = f"retry:{outcome.bundle.manifest.get('reason') or outcome.status}"
-            publish("gave_up" if clock == WINDOW_END else "retrying",
+            publish("gave_up" if final_tick else "retrying",
                     result.sources[source_id], attempted=True)
     return result

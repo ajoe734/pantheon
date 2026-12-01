@@ -302,9 +302,12 @@ OpenAPI publishes a day's rows only the next morning. `pantheon-collector-close.
 TWSE and TPEx are independent: each missing venue requests today's date once per tick;
 `/data/state/same-day-close/<source>.json` records success and all later ticks skip that venue.
 A normal day still makes one request per venue. A refusal or unpublished page exits 2
-(accepted by the unit); late calls less than 20 minutes after the previous attempt are skipped.
-The final 23:00 minute is included even if systemd starts the command a few seconds late;
-23:01 onwards is outside the window. Bundles remain `close-<date>-<HHMM>`.
+(accepted by the unit). Late retries admit at most one attempt per Taipei calendar slot
+(`HH:00`, `HH:20`, `HH:40`), so uneven systemd/startup delays do not skip the next tick.
+The final 23:00 slot accepts starts before 23:05 to tolerate timer/startup delays and
+publishes `gave_up` if still missing; duplicate calls in that slot make no request.
+23:05 onwards is outside the window. This grace adds no scheduled ticks or attempts.
+Bundles remain `close-<date>-<HHMM>`.
 The existing six-hourly source timers are unchanged. HTTP 429 still observes its rolling
 24-hour cooldown; connection reset/disconnect/parse errors do not become 429 pauses.
 
