@@ -66,6 +66,9 @@ _PY_STRIP_CHARS_SQL = "E'" + "".join(
     )
 ) + "'"
 _NORMALIZED_DEDUPE_KEY_EXPR = f"BTRIM({_DEDUPE_KEY_EXPR}, {_PY_STRIP_CHARS_SQL})"
+# The models' ``tenant_id`` strips the stored metadata value (and blank means untenanted), and the inherited replay
+# keyed its dedupe index by that stripped tenant: a padded stored tenant must scope like its stripped form.
+_NORMALIZED_TENANT_SCOPE_EXPR = f"BTRIM({_TENANT_SCOPE_EXPR}, {_PY_STRIP_CHARS_SQL})"
 _OBJECT_ID_EXPR = (
     "(CASE record_type "
     "WHEN 'source_record' THEN payload->>'source_id' "
@@ -86,9 +89,9 @@ _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
     ),
     (
         # Lazy write dedupe (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201): the stripped stored key per
-        # tenant, so existing padded keys dedupe without replaying the table at start.
-        "source_evidence_dedupe_norm_lookup_idx",
-        f"(record_type, {_NORMALIZED_DEDUPE_KEY_EXPR}, {_TENANT_SCOPE_EXPR}, append_id DESC)",
+        # stripped stored tenant, so existing padded keys and tenants dedupe without replaying the table at start.
+        "source_evidence_dedupe_norm_tenant_lookup_idx",
+        f"(record_type, {_NORMALIZED_DEDUPE_KEY_EXPR}, {_NORMALIZED_TENANT_SCOPE_EXPR}, append_id DESC)",
     ),
     (
         "source_evidence_object_id_lookup_idx",
@@ -116,6 +119,12 @@ EVIDENCE_STARTUP_REPLAY_ENV = "SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY"
 def _metadata_dedupe_text(metadata: Any, field: str) -> str:
     value = metadata.get(field) if isinstance(metadata, dict) else None
     return str(value).strip() if value not in (None, "") else ""
+
+
+def _normalized_tenant(value: Any) -> str | None:
+    """The tenant the models report for a stored ``metadata.tenant_id`` (stripped; blank is untenanted)."""
+    text = str(value).strip() if value is not None else ""
+    return text or None
 
 
 def _startup_replay_enabled() -> bool:
@@ -587,9 +596,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             return None
         sql = (
             f"SELECT payload FROM {self.table} "
-            f"WHERE record_type = %s AND {_NORMALIZED_DEDUPE_KEY_EXPR} = %s AND {_TENANT_SCOPE_EXPR} = %s "
+            f"WHERE record_type = %s AND {_NORMALIZED_DEDUPE_KEY_EXPR} = %s AND {_NORMALIZED_TENANT_SCOPE_EXPR} = %s "
             "ORDER BY append_id DESC LIMIT 1"
         )
+        tenant_id = _normalized_tenant(tenant_id)
         records = self._fetch_records(sql, (record_type, key, tenant_id or ""), record_type, tenant_id=tenant_id)
         existing = next((r for r in records if _metadata_dedupe_text(r.metadata, field) == key), None)
         if existing is None:
@@ -687,8 +697,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             if not isinstance(payload, dict):
                 continue
             if tenant_id is not _UNSCOPED:
-                t = payload.get("metadata", {}).get("tenant_id")
-                if (tenant_id is None and t) or (tenant_id is not None and t != tenant_id):
+                # Compare the tenant the model reports (stripped), as the replay's per-tenant maps did.
+                metadata = payload.get("metadata")
+                t = _normalized_tenant(metadata.get("tenant_id") if isinstance(metadata, dict) else None)
+                if t != _normalized_tenant(tenant_id):
                     continue
             results.append(loader(payload))
         return results

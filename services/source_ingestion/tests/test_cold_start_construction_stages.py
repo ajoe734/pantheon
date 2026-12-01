@@ -257,12 +257,65 @@ def test_lazy_write_dedupe_reads_the_normalized_key_index(pg_table):
     PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=False)
     sql = (
         f"SELECT payload FROM {table} WHERE record_type = %s AND {pg_store._NORMALIZED_DEDUPE_KEY_EXPR} = %s "
-        f"AND {pg_store._TENANT_SCOPE_EXPR} = %s ORDER BY append_id DESC LIMIT 1"
+        f"AND {pg_store._NORMALIZED_TENANT_SCOPE_EXPR} = %s ORDER BY append_id DESC LIMIT 1"
     )
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute("SET enable_seqscan = off")
         plan = json.dumps(conn.execute(f"EXPLAIN (FORMAT JSON) {sql}", ("source_record", "shared", "pantheon-dev")).fetchone()[0])
-    assert "source_evidence_dedupe_norm_lookup_idx" in plan
+    assert "source_evidence_dedupe_norm_tenant_lookup_idx" in plan
+
+
+@pytest.mark.parametrize("startup_replay", [True, False])
+def test_padded_stored_tenant_ids_scope_dedupe_like_the_replay(pg_table, startup_replay):
+    """Models strip ``metadata.tenant_id``; the replay keyed dedupe by that stripped tenant, so must the lazy path.
+
+    Review REJECT P2 at 8a329894e: a stored ``' pantheon-dev '`` tenant was compared raw, so lazy mode persisted a
+    duplicate (src-000002) where the replay returned src-000001.
+    """
+    from services.knowledge.evidence.models import EvidenceItem
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    dsn, table = pg_table
+    padded = " pantheon-dev "
+    writer = PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=startup_replay)
+    writer.add_source_record(SourceRecord.from_dict(_source_payload(1, tenant=padded, dedupe="shared-key")))
+    # Same process: the reviewer's reproduction, and an unpadded tenant writing the same key.
+    assert writer.add_source_record(
+        SourceRecord.from_dict(_source_payload(2, tenant=padded, dedupe="shared-key"))).source_id == "src-000001"
+    assert writer.add_source_record(
+        SourceRecord.from_dict(_source_payload(3, tenant="pantheon-dev", dedupe="shared-key"))).source_id == "src-000001"
+    # The evidence path finds the padded-tenant source and dedupes its key.
+    writer.add_evidence_item(EvidenceItem.from_dict(
+        {**_item_payload(1), "metadata": {"tenant_id": padded, "evidence_dedupe_key": "shared-ev"}}))
+    assert writer.get_source_record("src-000001", tenant_id="pantheon-dev").source_id == "src-000001"
+
+    # After a restart: source and evidence dedupe resolve to the padded-tenant owners.
+    restarted = PostgresSourceEvidenceRepository(dsn, table=table, bootstrap=False, startup_replay=startup_replay)
+    assert restarted.add_source_record(
+        SourceRecord.from_dict(_source_payload(4, tenant="\tpantheon-dev", dedupe="shared-key"))).source_id == "src-000001"
+    again = EvidenceItem.from_dict({**_item_payload(1), "evidence_item_id": "ev-again",
+                                    "metadata": {"tenant_id": "pantheon-dev", "evidence_dedupe_key": "shared-ev"}})
+    assert restarted.add_evidence_item(again).evidence_item_id == "ev-000001"
+
+    # A distinct tenant (also padded) owns its own record for the same key, and dedupes within itself only.
+    other = restarted.add_source_record(SourceRecord.from_dict(_source_payload(5, tenant=" tenant-b", dedupe="shared-key")))
+    assert other.source_id == "src-000005"
+    assert restarted.add_source_record(
+        SourceRecord.from_dict(_source_payload(6, tenant="tenant-b", dedupe="shared-key"))).source_id == "src-000005"
+    assert restarted.get_source_record("src-000005", tenant_id="pantheon-dev") is None
+    assert restarted.get_source_record("src-000001", tenant_id="tenant-b") is None
+    other_item = EvidenceItem.from_dict({**_item_payload(5), "evidence_item_id": "ev-b",
+                                         "metadata": {"tenant_id": "tenant-b", "evidence_dedupe_key": "shared-ev"}})
+    assert restarted.add_evidence_item(other_item).evidence_item_id == "ev-b"
+
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        stored = sorted(r[0] for r in conn.execute(
+            f"SELECT payload->>'source_id' FROM {table} WHERE record_type = 'source_record'").fetchall())
+        items = sorted(r[0] for r in conn.execute(
+            f"SELECT payload->>'evidence_item_id' FROM {table} WHERE record_type = 'evidence_item'").fetchall())
+    assert stored == ["src-000001", "src-000005"]
+    assert items == ["ev-000001", "ev-b"]
 
 
 # ----------------------------------------------------------------------------------------------------------------
