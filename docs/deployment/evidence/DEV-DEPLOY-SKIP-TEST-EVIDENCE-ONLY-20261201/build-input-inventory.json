@@ -168,14 +168,14 @@
     {"command": "timeout 120s .venv-pantheon/bin/python3 -c 'import json; from pathlib import Path; from scripts.test_auto_deploy_dev_pair import _repository_reader_sites; print(json.dumps(_repository_reader_sites(Path.cwd()), indent=2))'", "exit_status": 0, "stdout_bytes": 94596, "stdout_sha256": "4ec419c509d123ad388e5fa965bf12d9b066b2448add0c863e0175e650c3d2c6", "stderr": ""}
   ],
   "non_reader_audit": {
-    "count": 305,
-    "sha256": "a105d878bc9548be21d3d9426693abffc00556c39727a8afef76d71d0563c074"
+    "count": 304,
+    "sha256": "9b1e6eb5fc652333b7193d07b7db8005cfe1d6c00b2e4d03ebea9ccadb0d64cf"
   },
   "non_reader_audit_format": "SHA-256 of ASCII json.dumps(sorted((file, kind, expression, scope_sha256) for each remaining discovered site), separators=(comma, colon), ensure_ascii=True). Selector policy path constants excluded; all retained readers remain explicit above. _reader_audit_digest is executable specification. No newly discovered or changed site is trusted on mismatch.",
   "non_reader_summary": [
     {"disposition": "not_a_filesystem_reader", "count": 25},
     {"disposition": "not_release_input_reader", "count": 114},
-    {"disposition": "outside_candidates", "count": 123},
+    {"disposition": "outside_candidates", "count": 121},
     {"disposition": "text_only", "count": 42},
     {"disposition": "unused_configuration", "count": 1}
   ],
