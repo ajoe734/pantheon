@@ -4,7 +4,7 @@
   "owner": "Codex",
   "reviewer": "Claude",
   "register_class": "WP3.1/WP3.3 tw_broker_top whole market (market-data owner cb4f6795)",
-  "delivery_state": "Unmerged PR #8175; runtime-cost pre-review corrections prepared for independent Claude review. No approval, merge, deployment or hosted acceptance claimed.",
+  "delivery_state": "Unmerged PR #8175; source-owned stage-0 CI repair prepared for new exact-head Claude review. No merge, deployment or hosted acceptance claimed.",
   "operator_decision": "2026-12-01: use per-symbol collection on the current FinMind plan; no upgrade. Hosted workers are read-only and must not dispatch deployment/refresh workflows. Two-year bulk backfill stays disabled and out of scope.",
   "acceptance": {
     "1_current_plan_collection": {
@@ -320,5 +320,38 @@
       "result": "timeout exit124; NOT passed. The earlier standalone 50-test workflow batch passed; provisioned-interpreter focused deploy batch passed separately. No assertion failure reported before timeout.",
       "exit_code": 124
     }
-  ]
+  ],
+  "ci_red_repair_20261201": {
+    "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46612413639/job/142540737809",
+    "failed_head": "879a43d58284849b3a911ae3ad04bf2994042181",
+    "ci_result": "12 failed, 277 passed, 6 skipped in 361.89s; baseline stopped in scripts/test_deploy_nonprod_vm.py",
+    "root_cause": "The legacy _BoundedRuntimeHost fixture exercises the active-symbol controller and readback path, but inherited the new default whole-market branch. Its fake docker does not execute the collector Python payload, yielding whole_market_run_no_receipt_rc_0. The whole-market early return also bypasses the readback hang markers required by interruption scenarios.",
+    "repair": "Set BROKER_WHOLE_MARKET_DISABLED=true only in this legacy fixture, with explicit documentation. Dedicated whole-market shell harness and per-symbol collector tests remain enabled. No runtime defaults, collection behavior, schedule, quota or writer changed.",
+    "anchor_commit": "d2f4d02bb",
+    "dev_base": "ef377fab861353f8579224511d88c4d1602462e9",
+    "dev_integration_commit": "d7efbf5a0",
+    "validation": [
+      {
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py::test_next_run_restores_the_bounded_runtime_a_dead_run_left_before_recording_its_own -q --disable-warnings",
+        "result": "Before repair: reproduced whole_market_run_no_receipt_rc_0; 1 failed in 3.19s",
+        "exit_code": 1
+      },
+      {
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_finmind_broker_whole_market.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_broker_backfill.py -q --disable-warnings",
+        "result": "160 passed in 42.43s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+        "result": "Timeout exit 124 with 120 progress dots and no assertion failure reported; NOT passed. Replaced by bounded focused refresh and standalone workflow batches.",
+        "exit_code": 124
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker' --disable-warnings",
+        "result": "21 passed, 145 deselected in 10.19s",
+        "exit_code": 0
+      }
+    ],
+    "hosted_proof": "Still pending normal deployment and scheduled collection; no deploy/refresh dispatch authorized or performed by this worker."
+  }
 }
