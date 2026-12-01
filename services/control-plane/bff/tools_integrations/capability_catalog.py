@@ -16,7 +16,6 @@ from integrations.openclaw.persona_agent_sync import (
     PERSONA_PROPOSAL_TOOL,
 )
 from ..core.owner_reads import shared_persona_directory_list
-from ..personas.fleet_classification import classify_persona_list_scope, classify_persona_purpose
 
 
 # Caller paths are explicit, reviewed production wiring, verified against imports
@@ -47,6 +46,10 @@ def persona_directory(store: Any) -> tuple[list[dict], bool]:
 
 
 def uses_persona_agent_profile(persona: Mapping[str, Any]) -> bool:
+    # Import after catalog initialization: personas.__init__ loads its service,
+    # which consumes this same catalog when integrations is imported first.
+    from ..personas.fleet_classification import classify_persona_list_scope, classify_persona_purpose
+
     return (
         classify_persona_list_scope(persona) == "current"
         and classify_persona_purpose(persona)[0] == "trading"

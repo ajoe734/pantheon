@@ -5,6 +5,8 @@ import ast
 from copy import deepcopy
 import json
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -44,6 +46,23 @@ BINDINGS = [
     {"id": "failed-retired", "persona_id": "live", "status": "failed", "retired_at": NOW},
     {"id": "unmatched", "persona_id": "no-directory-entry", "status": "active"},
 ]
+
+
+@pytest.mark.parametrize("entrypoint", ["tools_integrations.router", "personas.service"])
+def test_capability_catalog_import_order_in_fresh_process(entrypoint):
+    # Pytest collection otherwise imports personas first and masks the cycle
+    # seen when the standalone OpenClaw operations suite starts integrations.
+    result = subprocess.run(
+        [sys.executable, "-c", (
+            f"import services.control_plane.bff.{entrypoint}; "
+            "from services.control_plane.bff.tools_integrations import capability_catalog; "
+            "assert capability_catalog.uses_persona_agent_profile("
+            "{'persona_class': 'trading', 'lifecycle_state': 'paper_owner'}); "
+            "assert len(capability_catalog.tool_records()) == 4"
+        )],
+        cwd=ROOT, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 class RiskReadStore:
