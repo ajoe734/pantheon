@@ -163,6 +163,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:paper-risk-journey",
         "probe:paper-risk-policy-binding",
         "probe:persona-member-book-admission",
+        "probe:persona-member-book-official-open",
         "probe:persona-pool-member-rules",
         "probe:persona-risk-profile-change",
         "probe:trade-journey-parked-expired",
@@ -172,6 +173,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     ]
     for probe_id in ("probe:paper-parked-decision-superseded", "probe:paper-producer-functional",
                      "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
+                     "probe:persona-member-book-official-open",
                      "probe:persona-risk-profile-change", "probe:trade-journey-parked-expired",
                      "probe:trade-journey-quantity-adjustment"):
         risk_probe = next(r for r in results if r["id"] == probe_id)
@@ -588,3 +590,104 @@ def test_manifest_without_pinned_transport_keeps_exact_artifact_and_verdict_shap
     assert check == {"id": stage.CRAWL_ID, "kind": "check", "owner": stage.CRAWL_OWNER,
                      "status": expected, "exit_code": code, "detail": detail, "seconds": 0.0,
                      "required": True, "failedRoutes": []}
+
+
+# --- probe:persona-member-book-official-open (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201) ---------
+def _official_open_probe():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    path = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "persona-member-book-official-open"
+    loader = SourceFileLoader("persona_member_book_official_open_probe", str(path))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+_OO_PID = "persona-2448c7053e33ea48da47"
+_OO_REF = "artifact-persona-paper-2448c7053e33ea48da47-v1"
+
+
+def _oo_book(latest, fills, mismatch=()):
+    return {"official_open": {"completed": 2, "no_official_open": [], "latest_official_bar": latest},
+            "open_mismatch": list(mismatch), "fills": fills}
+
+
+def _oo_fill(day, price, filled=True, reason=None, symbol="0050.TW"):
+    fill = {"symbol": symbol, "decision_time": "2026-11-27T05:30:00Z", "fill_time": f"{day}T05:30:00Z",
+            "price": price, "filled": filled, "reason": None if filled else "no_open_price"}
+    if reason:
+        fill["no_official_open_reason"] = reason
+    return fill
+
+
+def _oo_fetch(book, settlements=(), build="2026-12-01T13:00:00Z"):
+    detail = {"meta": {"surfaces": {"strategy_pool": {"status": "ok"}}},
+              "data": {"strategyPool": {"current": {"members": [{"artifact_ref": _OO_REF, "stage": "active"}]},
+                                        "memberVirtualBooks": [{"artifact_ref": _OO_REF, "status": "ok", "book": book}]}}}
+    journeys = [{"journey_id": f"j{i}", "symbol": symbol, "filled_quantity": 1000.0}
+                for i, (symbol, _, _) in enumerate(settlements)]
+    timelines = {f"j{i}": [{"stage": "signal_generation", "metadata": {"market_data": {
+        "price": price, "event_time": f"{day}T01:00:00Z", "settlement_mode": "delayed_simulated"}}}]
+        for i, (_, day, price) in enumerate(settlements)}
+    seen = []
+
+    def fetch(path):
+        seen.append(path)
+        if path == "/bff/version":
+            return {"data": {"build_time": build}}
+        if path.startswith("/bff/personas?"):
+            return {"data": {"items": [{"id": _OO_PID, "lifecycle_state": "paper_running"}]}}
+        if path == f"/bff/personas/{_OO_PID}":
+            return detail
+        if path.startswith("/bff/management/trade-journeys?"):
+            assert f"persona_id={_OO_PID}" in path
+            return {"data": {"items": journeys}}
+        journey = path.split("/bff/management/trade-journeys/", 1)[1].split("/", 1)[0]
+        return {"data": {"items": timelines[journey]}}
+
+    return fetch, seen
+
+
+def test_official_open_probe_passes_when_fills_complete_and_equal_the_settlement_price():
+    probe_module = _official_open_probe()
+    book = _oo_book("2026-12-02", [_oo_fill("2026-11-30", 95.35), _oo_fill("2026-12-01", None, False),
+                                   _oo_fill("2026-12-02", None, False)])
+    fetch, seen = _oo_fetch(book, [("0050.TW", "2026-11-30", 95.35)])
+    report = probe_module.run(fetch)
+    # 12-02 is the latest official bar (not older): its null open is not judged yet; 12-01 is older and
+    # unfilled with no named reason, so it fails.
+    assert report["passed"] is False and report["failed"][_OO_PID] == [
+        f"open_not_completed:{_OO_REF}:0050.TW:2026-12-01:reason=no_open_price"]
+    book["fills"][1] = _oo_fill("2026-12-01", None, False, reason="not_traded")
+    report = probe_module.run(_oo_fetch(book, [("0050.TW", "2026-11-30", 95.35)])[0])
+    assert report["passed"] is True and report["books_checked"] == 1
+    assert all(p.startswith("/bff/") for p in seen)
+
+
+def test_official_open_probe_fails_when_a_member_fill_differs_from_the_settlement_price():
+    probe_module = _official_open_probe()
+    book = _oo_book("2026-12-02", [_oo_fill("2026-11-30", 95.30)],
+                    mismatch=[{"symbol": "0050.TW", "event_time": "2026-11-30T05:30:00Z",
+                               "recorded_open": 95.30, "official_open": 95.35}])
+    report = probe_module.run(_oo_fetch(book, [("0050.TW", "2026-11-30", 95.35)])[0])
+    assert report["passed"] is False
+    assert report["failed"][_OO_PID] == [
+        f"fill_price_not_settlement:{_OO_REF}:0050.TW:2026-11-30:member=95.3:settlement=95.35"]
+    assert report["open_mismatch"] == [f"{_OO_REF}:0050.TW:2026-11-30T05:30:00Z:recorded=95.3:official=95.35"]
+
+
+def test_official_open_probe_skips_before_the_first_official_bar_after_deploy():
+    probe_module = _official_open_probe()
+    for book in (_oo_book("2026-12-01", [_oo_fill("2026-11-30", None, False)]),  # build session itself
+                 {"fills": [_oo_fill("2026-11-30", None, False)]}):  # runtime before this release
+        report = probe_module.run(_oo_fetch(book)[0])
+        assert report["skipped"] is True and report["passed"] is False
+        assert report["reason"] == probe_module.NO_BOOK
+
+
+def test_official_open_probe_without_credentials_exits_77():
+    path = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "persona-member-book-official-open"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_")}
+    done = subprocess.run([sys.executable, str(path)], env=env, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 77 and "skipped" in done.stdout

@@ -1,0 +1,119 @@
+{
+  "task_id": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "register": {
+    "class": "RC2",
+    "row": "Member virtual books never record a fill (OPS-REGISTER-FREEZE-MET-20261201, PR #8186)",
+    "operator_decision": "2026-12-01, relayed by 5724fc3b: fix; option (i), official open completion; no dependence on the relay-open settlement proposal (cb4f6795)"
+  },
+  "root_cause": "paper_runtime observes the member book at signal generation with open_price=market_data.open. The decision bar is the collector same-day close, and source_ingestion/requirement_state.py sets open None whenever collector_close is set, so every mark is recorded with open null. next_open_fills fills the decision of row i-1 at rows[i].open, so every fill is no_open_price. A later re-observation of the same bar with an official open raised 'conflicting virtual mark', so nothing ever completed the row.",
+  "summary": "MemberVirtualBooks completes a recorded null open, once, with the official session open of the same Asia/Taipei session, read through governed_official_open_source. That source uses DailyBarsReader on the governed daily_bars store, the store the member book admission fill already reads on hosted (MEMBER-BOOK-FILL-HOSTED-READER-20261127; paper-fleet-reconciler mounts /data/source-ingest read only, with pyarrow in its lock). Only rows whose source_id starts with tw-official: are used. Completion runs inside observe, under the existing file lock and atomic write, before the mark is compared and after it is appended. It also runs once at paper runtime start-up via complete_official_opens(), so existing hosted rows are completed on the first pass after deploy. A book-level official_open record names the source of every completion, every session without an official open (with its reason), every open_mismatch, and the latest official bar read. The snapshot reports official_open, open_mismatch and no_official_open_reason on unfilled fills.",
+  "changed_files": [
+    "services/execution/lean_runtime/member_virtual_book.py",
+    "services/execution/lean_runtime/test_member_virtual_book.py",
+    "services/execution/lean_runtime/paper_runtime.py",
+    "services/execution/lean_runtime/test_paper_runtime.py",
+    "acceptance/probes/persona-member-book-official-open",
+    "scripts/test_dev_acceptance_stage.py",
+    "docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json"
+  ],
+  "not_changed": "services/paper_fleet_reconciler/paper_fleet_reconciler.py and its test were not changed: the reconciler already keeps legacy *.member-books.json files and runs the paper runtime that owns the completion. The paper settlement path, source ingestion, the since_inception rule, the admission fill and the BFF projection (the book is passed through whole) were not changed either.",
+  "acceptance": {
+    "1_official_open_only_null_to_official": {
+      "status": "met",
+      "detail": "governed_official_open_source reads one session per call through DailyBarsReader.read_range(any_form=True, columns symbol/trade_date/open/source_id/trading_status). It keeps only rows whose source_id starts with tw-official:. MemberVirtualBooks accepts a result only when its source_ref is daily_bars:<same session>:tw-official:..., otherwise it is never used. The only row write is row['open'] = official open when the row's open is None. Close/price, exposure, direction, source_ref and event_time are untouched.",
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_null_open_is_completed_from_the_official_bar_and_fills_the_previous_decision",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_relay_or_collector_open_is_never_accepted_as_the_completion",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_governed_official_open_source_reads_only_tw_official_rows"
+      ]
+    },
+    "2_conflict_rule_mismatch_retry_no_official_open": {
+      "status": "met",
+      "detail": "_same_mark tolerates exactly one difference: a re-observation with a null open of a row whose open was completed from the official bar. Every other difference (close, exposure, direction, a different non-null open) still raises 'conflicting virtual mark for the same bar'. A recorded open that differs from the official open is left unchanged and reported as open_mismatch {recorded_open, official_open, source_ref}. A session not in the store stays null and is requested again on the next pass. A tw-official not_traded row, or one without a usable open, is recorded as no_official_open with its reason, stays no_open_price, and is not read again.",
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_close_or_exposure_difference_still_raises_conflicting_virtual_mark",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_differing_recorded_open_is_reported_and_never_overwritten",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_missing_official_bar_stays_null_and_completes_on_a_later_pass_then_a_pass_writes_nothing",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_suspended_session_stays_no_open_price_with_its_named_reason"
+      ]
+    },
+    "3_store_only_lock_atomic_legacy_read_only_idempotent": {
+      "status": "met",
+      "detail": "Writes go only to the store path through the existing <path>.lock flock and atomic_write_text. complete_official_opens writes only when the candidate differs from the stored books. Legacy *.member-books.json files are only read by _carry_legacy: carried rows are completed in member-books/<scope>.json and the legacy file stays byte for byte. PaperRuntimeService runs complete_official_opens() once at start-up for persona stores (first pass after deploy). A second pass with an unchanged official store writes nothing (bytes and mtime unchanged) and calls no reader for complete rows.",
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_book_carried_from_a_legacy_file_completes_in_member_books_and_the_legacy_file_stays_byte_for_byte",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_missing_official_bar_stays_null_and_completes_on_a_later_pass_then_a_pass_writes_nothing",
+        "services/execution/lean_runtime/test_paper_runtime.py::test_runtime_completes_recorded_null_opens_from_the_official_bar_on_its_first_pass"
+      ]
+    },
+    "4_fills_at_completed_open_equal_settlement": {
+      "status": "met_in_source; hosted equality pending acceptance 9",
+      "detail": "After completion, next_open_fills fills the decision of row i-1 at the completed open of row i. Returns, drawdown and the other snapshot metrics are computed by the unchanged code from those fills only. The paper settlement fills at the official D+1 first-bar open (official_daily_open_reader: official points that state their open; never a collector close), and the member fill is the tw-official daily bar open of the same session, so the two are equal. The test reproduces the hosted D=2026-11-27 decisions filled at the 2026-11-30 official open (0050.TW 95.35, 2317.TW 225.0, 2330.TW 2225.0): each gives fill price == official open, filled true, and fill_gaps empty. The release probe compares member fills with the persona's delayed_simulated settlement prices on hosted.",
+      "hosted_values_reproduced": {
+        "decision_session": "2026-11-27",
+        "fill_session": "2026-11-30",
+        "0050.TW": 95.35,
+        "2317.TW": 225.0,
+        "2330.TW": 2225.0
+      },
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_null_open_is_completed_from_the_official_bar_and_fills_the_previous_decision"
+      ]
+    },
+    "5_admitted_at_and_book_keys_and_existing_behaviour": {
+      "status": "met",
+      "detail": "Completion never touches admitted_at, binding/envelope keys or admission_fill. The carry across binding replacement and the admission gap fill (#7920) tests pass unchanged.",
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_completion_keeps_admitted_at_and_one_book_key_per_member",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_runtime_book_survives_a_binding_replacement_with_the_reconcilers_state_path",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_fill_runs_once_and_is_idempotent_across_restarts_and_envelope_replacements"
+      ]
+    },
+    "6_tests": {
+      "status": "met",
+      "detail": "All eight required cases are covered in test_member_virtual_book.py (see tests listed under 1 to 5), plus a test that a store with no official source is never completed."
+    },
+    "7_runtime_budget": {
+      "status": "met",
+      "persistent_writer": "existing member-books/<sha256(tenant, persona)>.json, one file per persona scope; no new file or directory",
+      "cadence": "existing cadence only: inside MemberVirtualBooks.observe (each signal_generation of a pool member mark), plus one complete_official_opens() pass at paper runtime start-up. No new loop, timer or process.",
+      "rows_touched": "at most one row per member per trading day (the null-open row of that session). Hosted: three trading members (persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, persona-6507750312870d03a241) plus the deploy probe members.",
+      "store_growth": "0 rows and 0 files: field fill only (open) plus one small book-level official_open record (one entry per completed, no-official-open or mismatched session; the same row bound). The store size cap and retention are unchanged, and nothing new needs cleaning.",
+      "reader_calls": "at most one source call per symbol per pass and one DailyBarsReader.read_range of one day per incomplete row. A session not yet stored costs no read (trade_dates check only). Complete rows and named no-official-open rows are never read again. A recorded non-null open is compared at most once per process.",
+      "failure_mode": "a store fault is logged and leaves the rows as recorded; the mark, the signal and the runtime start are never blocked"
+    },
+    "8_release_probe": {
+      "status": "met",
+      "probe": "acceptance/probes/persona-member-book-official-open (post-switch acceptance stage, discovered from acceptance/probes, listed in scripts/test_dev_acceptance_stage.py; not in the pre-switch path; never rolls back)",
+      "rule": "For books whose official_open.latest_official_bar is after the BFF build session: every fill on a session older than latest_official_bar is filled or names no_official_open_reason, and every filled fill on a session the persona's delayed_simulated paper settlement filled for the same symbol equals that settlement price. Exits 77 before the first official bar after deploy, and without viewer credentials.",
+      "tests": [
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_passes_when_fills_complete_and_equal_the_settlement_price",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_when_a_member_fill_differs_from_the_settlement_price",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_skips_before_the_first_official_bar_after_deploy",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_without_credentials_exits_77",
+        "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release"
+      ]
+    },
+    "9_hosted_acceptance": {
+      "status": "pending",
+      "detail": "Requires a Root serving this change and the first official daily bar after that deploy. Then, read only as the dev operator account: the probe passes, and BFF memberVirtualBooks for persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac and persona-6507750312870d03a241 shows filled true on settled days, with no_open_price only on sessions without an official open. This is not claimed by this source delivery."
+    }
+  },
+  "verification": {
+    "interpreter": ".venv-pantheon (scripts/dev/provision_python_distribution.py, dependencies from PANTHEON_DEPENDENCY_PYTHON)",
+    "commands": [
+      {
+        "cmd": "pytest -q services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py acceptance/test_persona_member_book_admission.py services/research/tests/test_governed_market_dataset.py",
+        "result": "335 passed, 2 skipped, 69 subtests passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "pytest -q scripts/test_dev_acceptance_stage.py",
+        "result": "45 passed",
+        "exit_code": 0
+      }
+    ]
+  }
+}
