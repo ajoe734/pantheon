@@ -66,6 +66,8 @@ from .connectors import (
     example_provider_catalog,
 )
 from .chip_publication_schedule import (
+    CHIP_PUBLICATION_SCHEDULES,
+    evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
 )
@@ -1420,6 +1422,14 @@ class SourceIngestionRuntime:
             connector_metadata,
             schedule,
         )
+        chip_verdict = None
+        if connector_id in CHIP_PUBLICATION_SCHEDULES:
+            metadata = getattr(latest_record, "metadata", {}) or {}
+            # A newer record from a failed/unaccepted run cannot prove freshness.
+            record_run = metadata.get("source_ingest_run_id") or metadata.get("ingest_run_id")
+            if latest_success_receipt is None or record_run != latest_success_receipt.ingest_run_id:
+                metadata = {}
+            chip_verdict = evaluate_chip_record_session(connector_id, record_metadata=metadata, now=now)
         is_taiwan = connector_id == "tw-twse-tpex-official-market"
         if is_taiwan and source_timestamp_dt is not None and source_timestamp_status == "valid":
             source_id_str = str(getattr(latest_record, "source_id", "") if latest_record is not None else "")
@@ -1449,6 +1459,8 @@ class SourceIngestionRuntime:
                     calendar_evidence=cal_ev,
                 )
                 stale = not tw_ok
+        elif chip_verdict is not None:
+            stale = chip_verdict.is_failure
         elif connector_id in FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS:
             stale = source_timestamp_status != "valid" or (
                 source_timestamp_dt is not None
@@ -1500,6 +1512,12 @@ class SourceIngestionRuntime:
         ):
             status = "stale" if stale else "degraded"
 
+        if chip_verdict is not None:
+            if status in {"fresh", "due"} and chip_verdict.status == "not_yet_published":
+                status = "not_yet_published"
+            elif status == "stale" and chip_verdict.status == "provider_publication_late":
+                status = "provider_publication_late"
+
         latest_run_payload = None
         if latest_run is not None:
             latest_run_payload = {
@@ -1513,6 +1531,7 @@ class SourceIngestionRuntime:
             }
 
         return {
+            **({"chip_publication": chip_verdict.to_dict()} if chip_verdict is not None else {}),
             "schema_version": "source_connector_freshness.v2",
             "status": status,
             "stale": stale,
@@ -1624,7 +1643,7 @@ class SourceIngestionRuntime:
         runs = grouped["runs_by_connector"].get(connector_id, ())
         receipts = grouped["ordered_receipts_by_connector"].get(connector_id, ())
         latest_run = grouped["latest_run_by_connector"].get(connector_id)
-        if connector_id == "tw-twse-tpex-official-market":
+        if connector_id == "tw-twse-tpex-official-market" or connector_id in CHIP_PUBLICATION_SCHEDULES:
             latest_record = self._latest_source_record_by_connector(
                 receipts_by_connector=grouped["ordered_receipts_by_connector"],
                 runs_by_connector=grouped["runs_by_connector"],
@@ -1964,11 +1983,12 @@ class SourceIngestionRuntime:
         connectors = list(self.manager.list_connectors())
         connector_ids.update(connector.connector_id for connector in connectors)
 
-        if "tw-twse-tpex-official-market" in connector_ids:
+        session_connector_ids = connector_ids & ({"tw-twse-tpex-official-market"} | set(CHIP_PUBLICATION_SCHEDULES))
+        if session_connector_ids:
             latest_by_connector = self._latest_source_record_by_connector(
                 receipts_by_connector=receipts_by_connector,
                 runs_by_connector=runs_by_connector,
-                connector_ids=("tw-twse-tpex-official-market",),
+                connector_ids=session_connector_ids,
             )
         else:
             latest_by_connector = {}
