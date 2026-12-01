@@ -285,10 +285,16 @@ jobs:
           PANTHEON_RUN_MAX_RECORDS: ${{ steps.plan.outputs.max_records }}
         run: |
           refresh_rc=0
-          if ! python3 scripts/tw_refresh_outcome_summary.py --broker-step-window "${SCHEDULE:-}"; then
+          window_rc=0
+          python3 scripts/tw_refresh_outcome_summary.py --broker-step-window "${SCHEDULE:-}" || window_rc=$?
+          if [[ "${window_rc}" -eq 75 ]]; then
             printf '%s\n' '{"connector_id":"tw-finmind-broker-daily-report","dataset":"tw_broker_top","log":"","reason":"quiet_or_market_window","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
             echo "FinMind broker refresh skipped: quiet_or_market_window"
             exit 0
+          elif [[ "${window_rc}" -ne 0 ]]; then
+            printf '%s\n' "{\"connector_id\":\"tw-finmind-broker-daily-report\",\"dataset\":\"tw_broker_top\",\"log\":\"\",\"reason\":\"broker_window_check_exit_${window_rc}\",\"status\":\"failed\"}" > "${REFRESH_OUTPUT_PATH}"
+            echo "FinMind broker refresh failed: broker_window_check_exit_${window_rc}" >&2
+            exit "${window_rc}"
           fi
           if [[ -z "${FINMIND_API_TOKEN}" ]]; then
             printf '%s\n' '{"connector_id":"tw-finmind-broker-daily-report","dataset":"tw_broker_top","log":"","reason":"missing_credential","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
