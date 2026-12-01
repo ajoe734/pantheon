@@ -7,6 +7,21 @@
   "scope": "Only E-4 in TelemetryIngestService._validate_evidence_contract changes in production code.",
   "source_baseline": "34a397c92dba06c3c7ec0a64e9e8d0640c594621",
   "implementation_anchor": "8a954cabaf8777221399fa104ab2075bcbf3c192",
+  "review_admission_refresh_20261201": {
+    "original_head": "71b5d3bfefddb1801d683b3c70485aea3393b738",
+    "original_ci": "https://github.com/ajoe734/pantheon/actions/runs/46564608221",
+    "original_ci_observation": "Branch CI Gate remained in_progress at source handoff preparation. Commit trailers, Runtime mirror guard, all four service-suite legs, aggregate Service suites and twelve test sweep shards passed. Smoke acceptance was still in_progress; the workflow is not claimed as passed.",
+    "admission_result": "Governed exact-original-head handoff exited 1: GitHub PR #8143 head does not contain current base 1f922b07985116185b280cfeae92a657d756822c (status=diverged, behind_by=37). No review transition or bypass was performed.",
+    "dev_base": "1f922b07985116185b280cfeae92a657d756822c",
+    "integration_commit": "bfd00e7790d2b483ab028a0c421dbe53d2368c8d",
+    "method": "Conflict-free merge of origin/dev into the original task branch, retaining all published history for a normal non-force push. E-4 production implementation and the authorized Root33 assertion are unchanged by this refresh. Original CI is evidence for the original head only; the refreshed delivery requires its own checks and independent review.",
+    "verification": {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_evidence_temporal_window.py services/execution/lean_runtime/test_paper_signal_producer.py::test_root33_recorded_refused_parks_pass_real_ingest_validation_with_equal_utc_instant",
+      "exit_code": 0,
+      "result": "37 passed in 3.21s on the merged tree; bounded foreground batch collected to terminal exit. Checkout-scoped interpreter provisioning also terminated with exit 0."
+    },
+    "hosted_acceptance": "Original AC7 remains external_wait: no deployed or accepted claim; after merge observe the 24 hours after the exact deploying Root for in-window temporal_violation dead letters."
+  },
   "base_refresh": {
     "integration_commit": "171dafa6b771e0d6e419fc5d2dff4c64cf7e9f3f",
     "previous_published_head": "7599befa3f25d9e8142338cb331c9239ae877023",
