@@ -54,6 +54,12 @@
       "log": "/tmp/bff-risk-private-after-fix.log"
     },
     {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "117 passed, 3 dependency deprecation warnings in 74.05s after the privacy fixture repair and base refresh; terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-revision-contracts.log"
+    },
+    {
       "command": "python3 scripts/dev/provision_python_distribution.py",
       "exit_code": 0,
       "result": "Checkout-scoped .venv-pantheon, supervisor dependency interpreter, imports verified from foreign cwd without PYTHONPATH."
