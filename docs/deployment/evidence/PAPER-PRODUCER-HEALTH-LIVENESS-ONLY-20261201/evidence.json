@@ -2,8 +2,8 @@
   "task_id": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
   "owner": "Codex2",
   "reviewer": "Claude",
-  "recorded_at": "2026-12-01T03:30:05.647828+00:00",
-  "delivery_state": "unmerged; refreshed source validated and published for exact-head independent Claude review; hosted AC7 pending",
+  "recorded_at": "2026-12-01T03:45:50.528393+00:00",
+  "delivery_state": "unmerged; BFF functional-reader repair locally validated for fresh independent Claude review on original PR #8147; hosted AC7 pending",
   "register_class": "RC1 / WP1.3 paper-signal-producer health row; precedent CONSULTATION-HEALTHCHECK-DEAD-LETTER-NOT-LIVENESS-20261118 (#7582)",
   "base_commit": "380f04dd840a842af3564854180f937e02a57009",
   "scope": [
@@ -13,14 +13,21 @@
     "Originating failure paths use transition-only binding warnings; successful ticks log recovery once. Per-tick observed reasons prevent repeated alternating lifecycle/journey failures from flooding logs. Main-loop tick failures/recovery log once on change.",
     "Overall Linux main-thread SIGALRM deadline spans discovery, production, external reads/writes and Agora consumer. BaseException subclass bypasses broad dependency Exception catches; no thread or child work continues after the deadline. Completion heartbeat is stamped after unwind.",
     "Executable read-only acceptance/probes/paper-producer-functional is automatically discovered by the existing post-switch stage. Local health-file read or existing pinned dev SSH + docker exec reads only the running producer health file. No change to workflow, pre-switch gates or rollback.",
-    "Probe exits 77 before the first completed tick (or missing transport), passes ok or continuous degradation <600 s, fails >=600 s with reasons; fails malformed state, stale heartbeat or unsafe marker."
+    "Probe exits 77 before the first completed tick (or missing transport), passes ok or continuous degradation <600 s, fails >=600 s with reasons; fails malformed state, stale heartbeat or unsafe marker.",
+    "Existing BFF paper-signal-producer file reader checks functional_status after successful liveness validation, reports functional_degraded with the binding/tick reasons immediately, and keeps legacy snapshots without functional_status compatible. Existing diagnostic route receives failure or healthy control; no release grace added to BFF."
   ],
   "verification": [
     {
+      "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/test_bff_downstream_health_monitor.py",
+      "exit_code": 0,
+      "result": "97 passed, 1 warning in 21.30s",
+      "output_sha256": "e87d556769addc2512329fe31e40980cf7414ca4602ea325655623d9daaa20cc"
+    },
+    {
       "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "244 passed, 3 warnings, 15 subtests passed in 25.39s",
-      "output_sha256": "b4e2088b67614c9e8268b065d729ad594e13a7ff44069a774f349f328cd947f2"
+      "result": "244 passed, 3 warnings, 15 subtests passed in 25.86s",
+      "output_sha256": "351fb3a202eee81ae55d4db452dce902f6be8a9a71326ad4764460d0a4b5d00f"
     },
     {
       "command": "timeout 120s .venv-pantheon/bin/python -m pytest -q scripts/test_deploy_nonprod_vm.py -k paper_signal_producer",
@@ -46,7 +53,7 @@
     {
       "command": "python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "production +256/-72 net184; tests +287/-21 net266; docs/evidence +133 before this final base note; evidence below400-line cap"
+      "result": "production +265/-72 net193; tests +379/-26 net353; final docs/evidence <=200 lines, below400-line cap"
     },
     {
       "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
@@ -55,9 +62,9 @@
     }
   ],
   "test_environment": {
-    "provision": "python3 scripts/dev/provision_python_distribution.py --recreate --quiet",
+    "provision": "python3 scripts/dev/provision_python_distribution.py --quiet",
     "dependency_python": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3",
-    "note": "Final commands use supervisor dependency interpreter through checkout-scoped .venv-pantheon. Initial exploratory run used a different existing dependency venv; it is superseded by these final results."
+    "note": "Current resumed worktree provisioned with python3 scripts/dev/provision_python_distribution.py --quiet; all three final bounded foreground batches exited 0 and their terminal output was collected."
   },
   "coverage": [
     "Four active market_input_unavailable bindings remain container healthy, reasons visible, unchanged faults log once per binding, changed reasons log once, recoveries log INFO.",
@@ -65,7 +72,8 @@
     "Repeated actual runtime-manager connection failures log once and keep fresh health. Desired/detail/malformed inventory failures clear prior diagnostic snapshots; authoritative empty inventory recovers.",
     "Real SIGALRM interrupts a blocking dependency call twice, escapes its Exception handler, names unfinished bindings, writes fresh health and cancels its timer; repeated timeout logs once.",
     "Healthcheck fails when an unfinished producer tick sees the unchanged health file at age 181 s (clock advanced in test); live capital/order/execution markers and startup_gap still fail.",
-    "Functional probe age boundary 0/599/600/601 seconds, first-tick 77, recovered ok, actual read-only file execution and stage discovery covered."
+    "Functional probe age boundary 0/599/600/601 seconds, first-tick 77, recovered ok, actual read-only file execution and stage discovery covered.",
+    "Producer payload builder -> BFF file reader -> GET /bff/v5/downstream-health: artifact_unavailable, market_input_unavailable and runtime-manager tick failure immediately report functional failure while shared Docker validator passes. Healthy control passes both; all three paper safety markers, 181-second heartbeat and legacy payload compatibility covered."
   ],
   "changed_existing_assertions": [
     "test_root33_retired_refused_lifecycle_is_diagnostic_and_logs_only_changes: same retired issue remains diagnostic; active issue now asserts status ok plus functional degraded/same reason; log assertions target originating binding warnings.",
@@ -73,7 +81,8 @@
     "Runner health/startup/inventory tests: active/tick faults now pass healthcheck with functional degraded; tick failures clear the three diagnostic collections; startup_gap still fails.",
     "scripts/test_deploy_nonprod_vm.py::test_paper_signal_producer_binding_recovery_and_health_lifecycle: preserve artifact_unavailable reason while asserting passing container health; empty discovery clears functional reasons. Discovery test doubles accept the new optional snapshot parameter.",
     "scripts/test_dev_acceptance_stage.py: new executable probe listed with existing paper probes and configuration-missing exit 77 checked.",
-    "services/execution/lean_runtime/test_current_artifact_signal.py: missing approved artifact still produces zero queued/enqueued signals; producer healthcheck passes, functional_status is degraded and functional_reasons maps the actual binding to its unchanged artifact_unavailable detail."
+    "services/execution/lean_runtime/test_current_artifact_signal.py: missing approved artifact still produces zero queued/enqueued signals; producer healthcheck passes, functional_status is degraded and functional_reasons maps the actual binding to its unchanged artifact_unavailable detail.",
+    "BFF paper-signal-producer safety test now covers capital, order and execution-mode markers with functional_status=ok; previously legacy-only case remains covered separately."
   ],
   "runtime_budget": {
     "new_job_emitter_or_persistent_writer": false,
@@ -122,5 +131,41 @@
   ],
   "tested_base_commit": "380f04dd840a842af3564854180f937e02a57009",
   "rebase_validation": "Published history preserved with normal dev merge. Base 380f04dd8 contains merged #8146 fixture clock. Focused producer/current-artifact/settlement/stage and deployment health suites rerun on composed tree.",
-  "contract_resolution": "Human/Ops added scripts/test_deploy_nonprod_vm.py, docs/operations/storage-manifest.json and services/execution/lean_runtime/test_current_artifact_signal.py; canonical task readback 2026-12-01 confirms all eight scoped paths."
+  "contract_resolution": "Human/Ops added the earlier deploy/storage/current-artifact paths and on 2026-12-01 the existing BFF reader and its test; governed canonical task readback confirms all ten scoped artifacts. RC1 / WP1.3; no declared task dependencies.",
+  "bff_reader_repair": {
+    "rejected_head": "90748f967757fb3dcc70b54fcc03240038912603",
+    "original_reproducer": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/paper-producer-bff-health-proof-8147.UCQREL/result.json",
+    "original_reproducer_sha256": "ed343a0dd00329484646d52c026f2a35ec1ff2228804f3854e9c4e07aabc34c9",
+    "source_only": true,
+    "verification": "Original candidate_degraded.json and candidate_healthy.json copied byte-for-byte into fresh temporary health files for current Docker/BFF validators; only the probe check snapshot degradation timestamp was varied for grace boundaries. Original evidence unchanged; original SHA256 verified before reproduction.",
+    "degraded": {
+      "docker_health_exit": 0,
+      "bff_file_probe": [
+        false,
+        500,
+        "paper-signal-producer functional_degraded: {\"scope-test-binding\": \"artifact_unavailable\"}"
+      ],
+      "post_switch_probe_age_exit": {
+        "0": 0,
+        "599": 0,
+        "600": 1,
+        "601": 1
+      }
+    },
+    "healthy": {
+      "docker_health_exit": 0,
+      "bff_file_probe": [
+        true,
+        200,
+        ""
+      ],
+      "post_switch_probe_exit": 0
+    },
+    "proof_file": "/tmp/paper-bff-repair-proof.json",
+    "proof_sha256": "9d2fe46c558bcae0a25ebc501c51dbefd5928480abc217b505ccbe387f2e68c2",
+    "durable_regression": "services/control-plane/bff/test_bff_downstream_health_monitor.py::TestFileWorkerHealthProbes::test_paper_producer_functional_payload_reaches_diagnostics",
+    "runtime_budget_delta": "Reader only at existing BFF cadence; no job/emitter/writer added. Existing bounded monitor ledger/outbox/retention unchanged; health-file/logger manifest budget unchanged, reader registered.",
+    "hosted_status": "AC7 pending; no merge, deployment or acceptance claimed.",
+    "verification_command": ".venv-pantheon/bin/python /tmp/paper_bff_reproducer.py (exit 0; original snapshots and SHA256 preserved; durable equivalent in named BFF regression)"
+  }
 }

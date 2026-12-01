@@ -6836,6 +6836,7 @@
   "cleanup": "Atomic replace drops prior snapshot; write_health finally removes temp files. Successful functional recovery clears functional_degraded_since/reasons; binding logging state is replaced on completed ticks, with no durable history.",
   "readers": [
    "services/execution/lean_runtime/paper_signal_producer.py:healthcheck",
+   "services/control-plane/bff/downstream_health_monitor.py:_probe_file_health",
    "acceptance/probes/paper-producer-functional"
   ],
   "bound_proof": {
