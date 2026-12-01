@@ -159,6 +159,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:mgmt-registry-pages-readable",
         "probe:mgmt-strategy-meeting-research-readable",
         "probe:paper-parked-decision-superseded",
+        "probe:paper-producer-functional",
         "probe:paper-risk-journey",
         "probe:paper-risk-policy-binding",
         "probe:persona-member-book-admission",
@@ -169,7 +170,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:trade-journey-readable",
         "probe:trading-pulse-operator",
     ]
-    for probe_id in ("probe:paper-parked-decision-superseded",
+    for probe_id in ("probe:paper-parked-decision-superseded", "probe:paper-producer-functional",
                      "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
                      "probe:persona-risk-profile-change", "probe:trade-journey-parked-expired",
                      "probe:trade-journey-quantity-adjustment"):

@@ -1255,7 +1255,12 @@ class TestFileWorkerHealthProbes:
         assert code == -1
         assert "stale" in reason
 
-    def test_paper_signal_producer_safety_markers_enforced(self, tmp_path):
+    @pytest.mark.parametrize("unsafe", [
+        {"live_capital_enabled": True},
+        {"live_order_submission_enabled": True},
+        {"execution_mode": "live"},
+    ])
+    def test_paper_signal_producer_safety_markers_enforced(self, tmp_path, unsafe):
         f = tmp_path / "paper-health.json"
         safe_payload = {
             "status": "ok",
@@ -1264,18 +1269,92 @@ class TestFileWorkerHealthProbes:
             "execution_mode": "paper",
             "live_capital_enabled": False,
             "live_order_submission_enabled": False,
+            "functional_status": "ok",
+            "functional_reasons": {},
         }
         f.write_text(json.dumps(safe_payload), encoding="utf-8")
         ok, code, reason = _probe_file_health(str(f), target_name="paper-signal-producer")
         assert ok is True
         assert code == 200
 
-        unsafe_payload = dict(safe_payload, live_capital_enabled=True)
+        unsafe_payload = dict(safe_payload, **unsafe)
         f.write_text(json.dumps(unsafe_payload), encoding="utf-8")
         ok, code, reason = _probe_file_health(str(f), target_name="paper-signal-producer")
         assert ok is False
         assert code == 500
         assert "safety marker mismatch" in reason or "paper execution markers invalid" in reason or "healthcheck failed" in reason
+
+    @pytest.mark.parametrize("binding_reason,tick_error", [
+        ("artifact_unavailable", None),
+        ("market_input_unavailable", None),
+        (None, "runtime-manager unreachable"),
+        (None, None),
+    ])
+    def test_paper_producer_functional_payload_reaches_diagnostics(self, tmp_path, binding_reason, tick_error):
+        from types import SimpleNamespace
+        from services.execution.lean_runtime.paper_signal_producer import _update_producer_health
+        from services.worker_health import healthcheck
+
+        # Exercise the producer's real payload builder, then the BFF file reader
+        # and diagnostic route. Functional failure must not fail Docker health.
+        f = tmp_path / "paper-health.json"
+        payload = dict(status="ok", ticks=1, worker_name="paper-signal-producer",
+                       execution_mode="paper", live_capital_enabled=False,
+                       live_order_submission_enabled=False)
+        producer = SimpleNamespace(
+            degraded_bindings={"scope-test-binding": binding_reason} if binding_reason else {},
+            settlement_waits=[],
+        )
+        _update_producer_health(payload, producer,
+                                [{"binding_id": "scope-test-binding", "status": "active"}],
+                                _utc_now_rfc3339(), None, tick_error)
+        f.write_text(json.dumps(payload), encoding="utf-8")
+        assert healthcheck(health_file=str(f), interval_seconds=60,
+                           worker_name="paper-signal-producer", expected={
+                               "execution_mode": "paper", "live_capital_enabled": False,
+                               "live_order_submission_enabled": False,
+                           }) == 0
+        ok, code, reason = _probe_file_health(str(f), target_name="paper-signal-producer")
+        expected_reason = binding_reason or tick_error
+        assert ok is (expected_reason is None)
+        assert code == (500 if expected_reason else 200)
+        if expected_reason:
+            # Immediate observation, even inside the release probe's grace.
+            assert "functional_degraded" in reason and expected_reason in reason
+            assert ("scope-test-binding" if binding_reason else "tick") in reason
+        else:
+            assert reason == ""
+
+        monitor = DownstreamHealthMonitor(telemetry_url="", incidents_url="",
+                                          state_path=str(tmp_path / "monitor.sqlite3"))
+        monitor._store.record_probe(DownstreamProbeResult(
+            target_name="paper-signal-producer", ok=ok, status_code=code,
+            latency_ms=0, checked_at=_utc_now_rfc3339(), failure_reason=reason,
+        ))
+        client, _ = TestBffDownstreamHealthRoute()._make_client(monitor)
+        response = client.get("/bff/v5/downstream-health", headers={"Authorization": OPERATOR_TOKEN})
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["overall_ok"] is ok
+        target = data["targets"]["paper-signal-producer"]
+        assert target["ok"] is ok
+        assert target["failure_reason"] == reason
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_paper_producer_heartbeat_and_legacy_payload(self, tmp_path, monkeypatch, legacy):
+        monkeypatch.setenv("PAPER_PRODUCER_INTERVAL_SECONDS", "60")
+        f = tmp_path / "paper-health.json"
+        payload = dict(status="ok", ticks=1, worker_name="paper-signal-producer",
+                       execution_mode="paper", live_capital_enabled=False,
+                       live_order_submission_enabled=False)
+        if not legacy:
+            payload.update(functional_status="ok", functional_reasons={})
+        f.write_text(json.dumps(payload), encoding="utf-8")
+        assert _probe_file_health(str(f), target_name="paper-signal-producer") == (True, 200, "")
+        stale = time.time() - 181
+        os.utime(f, (stale, stale))
+        ok, code, reason = _probe_file_health(str(f), target_name="paper-signal-producer")
+        assert ok is False and code == -1 and "stale" in reason
 
     def test_shadow_eval_scheduler_fail_closed_enforced(self, tmp_path):
         f = tmp_path / "shadow-health.json"

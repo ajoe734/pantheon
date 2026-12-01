@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+# acceptance-owner: PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201
+"""Post-switch, read-only producer health; 0 passing, 1 failed, 77 first tick pending.
+
+Uses PAPER_PRODUCER_HEALTH_FILE in-container, or the existing pinned dev SSH
+transport to read that file in the running producer. No tick, token or write.
+One read, <=1 MiB, <=20 seconds. No transport configured exits 77.
+"""
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+MAX_BYTES = 1024 * 1024
+# Return only operational fields; do not expose container env or credentials.
+HEALTH_READ = '''
+import json, os
+from pathlib import Path
+path = os.environ.get("PAPER_PRODUCER_HEALTH_FILE", "")
+if not path or not Path(path).exists():
+    print(json.dumps({"health": {"ticks": 0}}))
+else:
+    with open(path) as handle:
+        raw = handle.read(1048577)
+    if len(raw) > 1048576:
+        raise ValueError("health_size_exceeded")
+    state = json.loads(raw)
+    keys = ("worker_name", "ticks", "status", "execution_mode", "live_capital_enabled",
+            "live_order_submission_enabled", "functional_status", "functional_reasons",
+            "functional_degraded_since")
+    print(json.dumps({"health": {key: state.get(key) for key in keys},
+        "mtime": os.path.getmtime(path),
+        "interval": float(os.environ.get("PAPER_PRODUCER_INTERVAL_SECONDS", "60"))}))
+'''
+
+
+def check(snapshot, now=None):
+    now = now or datetime.now(timezone.utc)
+    state = snapshot["health"]
+    if state.get("ticks", 0) < 1:
+        return {"exit_code": 77, "waiting": "first_completed_tick"}
+    if (state.get("worker_name") != "paper-signal-producer" or state.get("status") != "ok"
+            or state.get("execution_mode") != "paper"
+            or state.get("live_capital_enabled") is not False
+            or state.get("live_order_submission_enabled") is not False):
+        return {"exit_code": 1, "failure": "producer_liveness_or_safety"}
+    if now.timestamp() - snapshot["mtime"] > max(60, int(snapshot["interval"]) * 3):
+        return {"exit_code": 1, "failure": "producer_heartbeat_stale"}
+    status = state.get("functional_status")
+    reasons = state.get("functional_reasons")
+    if not isinstance(reasons, dict) or status not in ("ok", "degraded"):
+        return {"exit_code": 1, "failure": "functional_status_unavailable"}
+    if status == "ok":
+        if reasons:
+            return {"exit_code": 1, "failure": "functional_status_inconsistent"}
+        return {"exit_code": 0, "functional_status": status}
+    since = datetime.fromisoformat(state["functional_degraded_since"].replace("Z", "+00:00"))
+    if since.tzinfo is None or since > now or not reasons:
+        return {"exit_code": 1, "failure": "functional_degradation_invalid"}
+    age = (now - since).total_seconds()
+    return {"exit_code": 0 if age < 600 else 1, "functional_status": status,
+            "degraded_seconds": age, "reasons": reasons}
+
+
+def read_snapshot():
+    if os.environ.get("PAPER_PRODUCER_HEALTH_FILE"):
+        result = subprocess.run([sys.executable, "-c", HEALTH_READ],
+                                capture_output=True, text=True, timeout=10)
+    elif os.environ.get("DEV_DEPLOY_SSH_HOST") and os.environ.get("DEV_DEPLOY_SSH_KEY_FILE"):
+        transport = Path(__file__).resolve().parents[2] / "scripts/dev_vm_ssh.sh"
+        command = ("timeout 10s docker exec pantheon-paper-signal-producer-1 python3 -c "
+                   + shlex.quote(HEALTH_READ))
+        result = subprocess.run([str(transport), "exec", command],
+                                capture_output=True, text=True, timeout=20)
+    else:
+        return None
+    if result.returncode or len(result.stdout.encode()) > MAX_BYTES:
+        raise ValueError("producer_health_read_failed")
+    return json.loads(result.stdout)
+
+
+def main():
+    try:
+        snapshot = read_snapshot()
+        result = check(snapshot) if snapshot is not None else {"exit_code": 77, "waiting": "health_read_configuration"}
+    except Exception as exc:
+        result = {"exit_code": 1, "failure": type(exc).__name__}
+    print(json.dumps(result, sort_keys=True))
+    return result["exit_code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
