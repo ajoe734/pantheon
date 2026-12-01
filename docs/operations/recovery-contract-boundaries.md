@@ -83,7 +83,20 @@ completion, or permission to merge another head.
 ### Review and recovery
 
 Typed `reopen`/`assign` still revoke approval. Explicit `do not merge` and
-`changes required/requested` notes still block. Generic `rejected`, `rejects`
+`changes required/requested` notes still block, including each bare marker.
+A marker negated by an immediately preceding whole word `no`, `not`, `without`
+or `nothing` is commentary, for example
+`No source/review changes required.` and `No further changes requested.`
+Only `source`, `review`, `code`, `further`, `any` or `marked` modifiers, separated
+by whitespace or slashes, may intervene. Negation in unrelated preceding prose
+does not suppress an instruction: `Hosted checks did not run so do not merge`,
+`Not ready: changes requested`, `Coverage is not sufficient so changes required`
+and `Cannot approve without tests so changes required` all revoke.
+Each occurrence is checked independently, so a later
+instruction still revokes; the `not` inside `do not merge` never negates itself.
+The same audit predicate applies on read to existing events for both merge and
+`resume_integration`; no audit rewrite or waiver is needed.
+Generic `rejected`, `rejects`
 and `revert` words no longer act as implicit decisions. Use typed rejection or
 an explicit hold to exercise review authority, not diagnostic prose.
 
