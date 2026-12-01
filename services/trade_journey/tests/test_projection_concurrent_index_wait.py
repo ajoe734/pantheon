@@ -247,6 +247,47 @@ def test_blocker_beyond_whole_bound_fails_closed_then_repairs(
     _assert_all_valid_no_ccnew(postgres_dsn, schema)
 
 
+def _bootstrap_release_after_old_cutoff(dsn: str, schema: str) -> None:
+    """Budget 8 s, lock_timeout 3 s: blocker ends at ~6.5 s, past the old 5 s SQL cutoff."""
+    store = ProjectionStore(
+        dsn,
+        schema=schema,
+        bootstrap=False,
+        migration_statement_timeout_seconds=8,
+        migration_lock_timeout_seconds=3,
+    )
+    blocker = _OldSnapshot(dsn, schema)
+    errors: list[BaseException] = []
+    worker = threading.Thread(target=_run_bootstrap, args=(store, errors))
+    worker.start()
+    try:
+        _wait_until_waiting(dsn)
+        time.sleep(6.5)
+        assert worker.is_alive(), errors
+    finally:
+        blocker.release()
+        worker.join(timeout=30)
+    assert not errors, errors
+
+
+def test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds(
+    postgres_dsn: str, prepared_schema: str
+) -> None:
+    _bootstrap_release_after_old_cutoff(postgres_dsn, prepared_schema)
+    _assert_all_valid_no_ccnew(postgres_dsn, prepared_schema)
+
+
+def test_repair_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds(
+    postgres_dsn: str, prepared_schema: str
+) -> None:
+    schema = prepared_schema
+    _cancelled_create(
+        postgres_dsn, schema, FIRST, "tenant_id, environment, last_occurred_at DESC, journey_id DESC"
+    )
+    _bootstrap_release_after_old_cutoff(postgres_dsn, schema)
+    _assert_all_valid_no_ccnew(postgres_dsn, schema)
+
+
 def test_unexpected_invalid_index_fails_closed_without_changes(
     postgres_dsn: str, prepared_schema: str
 ) -> None:

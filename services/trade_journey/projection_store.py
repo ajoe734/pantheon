@@ -893,9 +893,7 @@ class ProjectionStore:
                 lock_timeout_seconds=lk_timeout,
                 autocommit=True,
             ) as conn, conn.cursor() as cur:
-                self._apply_concurrent_statements(
-                    cur, statements, budget_seconds=stmt_timeout, cleanup_reserve_seconds=lk_timeout
-                )
+                self._apply_concurrent_statements(cur, statements, budget_seconds=stmt_timeout)
 
     def _apply_concurrent_statements(
         self,
@@ -903,7 +901,6 @@ class ProjectionStore:
         statements: Sequence[str],
         *,
         budget_seconds: float,
-        cleanup_reserve_seconds: float,
     ) -> None:
         """Run CONCURRENTLY migration statements under one absolute deadline.
 
@@ -912,14 +909,15 @@ class ProjectionStore:
         fails them whenever any transaction stays open briefly. Each statement
         instead gets statement_timeout = lock_timeout = the time left in the
         step. The whole step (catalog reads, repair, SQL, cleanup, verification)
-        ends by ``budget_seconds``; ``cleanup_reserve`` of it is kept back so a
-        failed CREATE can still drop its own INVALID index. Only indexes these
+        ends by ``budget_seconds``. A CREATE may use all of it so a blocker that
+        ends anywhere inside the budget still lets the build succeed; if the
+        budget is spent no cleanup time remains and the statement's own named
+        INVALID index is reported as residue for the next bootstrap. Only indexes these
         statements name are ever dropped; any other INVALID index fails closed.
         """
         started = time.monotonic()
-        reserve = min(cleanup_reserve_seconds, budget_seconds / 2.0)
         final_deadline = started + budget_seconds
-        main_deadline = final_deadline - reserve
+        main_deadline = final_deadline
         schema = self.schema
         known: list[str] = []
         expected: dict[str, _ExpectedIndex] = {}
