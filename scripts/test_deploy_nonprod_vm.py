@@ -1503,7 +1503,7 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     phase1_calls = 0
     active_failure_snapshots: list[tuple[dict[str, Any], int]] = []
 
-    def mock_fetch_phase1(url: str, token: str | None = None, *, raise_on_error: bool = False):
+    def mock_fetch_phase1(url: str, token: str | None = None, *, raise_on_error: bool = False, discovery_snapshot=None):
         nonlocal phase1_calls
         phase1_calls += 1
         if phase1_calls == 1:
@@ -1522,14 +1522,18 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     assert exit_code_degraded == 0
     assert len(active_failure_snapshots) == 1
     active_failure, active_healthcheck = active_failure_snapshots[0]
-    assert active_failure["status"] == "degraded"
+    assert active_failure["status"] == "ok"
+    assert active_failure["functional_status"] == "degraded"
+    assert active_failure["functional_reasons"]["rb-stale-001"].startswith("artifact_unavailable:")
     assert active_failure["ticks"] == 1
     assert active_failure["active_binding_count"] == 1
     assert active_failure["degraded_binding_count"] == 1
     assert active_failure["degraded_bindings"]["rb-stale-001"].startswith("artifact_unavailable:")
-    assert active_healthcheck == 1
+    assert active_healthcheck == 0
     payload_degraded = json.loads(health_file_degraded.read_text(encoding="utf-8"))
     assert payload_degraded["status"] == "ok"
+    assert payload_degraded["functional_status"] == "ok"
+    assert payload_degraded["functional_reasons"] == {}
     assert payload_degraded["ticks"] == 2
     assert payload_degraded["active_binding_count"] == 0
     assert payload_degraded["degraded_binding_count"] == 0
@@ -1547,7 +1551,7 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     monkeypatch.setenv("PAPER_PRODUCER_MAX_TICKS", "1")
     monkeypatch.setattr(
         "services.execution.lean_runtime.paper_signal_producer.fetch_eligible_paper_bindings",
-        lambda url, token=None, *, raise_on_error=False: [],
+        lambda url, token=None, *, raise_on_error=False, discovery_snapshot=None: [],
     )
 
     exit_code_restarted = main()
@@ -1563,7 +1567,7 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     # 3. Supported Recovery Procedure B: Replacement with valid active binding.
     #    Drives bounded production loop where tick 1 degrades stale binding, then tick 2 receives
     #    valid active binding. Producer purges stale degraded bindings from memory on tick,
-    #    transitions status=ok via production write_health, and healthcheck passes without restart.
+    #    restores functional_status=ok via write_health, with liveness passing throughout.
     health_file_valid = tmp_path / "paper-producer-valid-health.json"
     monkeypatch.setenv("PAPER_PRODUCER_HEALTH_FILE", str(health_file_valid))
     monkeypatch.setenv("PAPER_PRODUCER_MAX_TICKS", "2")
@@ -1571,7 +1575,7 @@ def test_paper_signal_producer_binding_recovery_and_health_lifecycle(
     valid_binding = BindingRef(binding_id="rb-valid-002", strategy_id="strat-002")
     phase3_calls = 0
 
-    def mock_fetch_phase3(url: str, token: str | None = None, *, raise_on_error: bool = False):
+    def mock_fetch_phase3(url: str, token: str | None = None, *, raise_on_error: bool = False, discovery_snapshot=None):
         nonlocal phase3_calls
         phase3_calls += 1
         if phase3_calls == 1:

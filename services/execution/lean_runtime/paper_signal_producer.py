@@ -2528,7 +2528,8 @@ class PaperSignalProducer:
         self._store_for = store_for
         self._strategy = strategy
         self._degraded_by_binding: dict[str, str] = {}
-        self._reported_failures: dict[str, str] = {}
+        self._reported_failures: dict[str, set[str]] = {}
+        self._observed_failures: dict[str, set[str]] = {}
         self.unfinished_bindings: set[str] = set()
         self.settlement_waits: list[dict[str, str]] = []
         # (symbol, session_date, bar_frequency, now) -> reconciled-only bars of that session.
@@ -2539,15 +2540,19 @@ class PaperSignalProducer:
 
     def _set_binding_failure(self, binding_id: str, reason: str) -> None:
         self._degraded_by_binding[binding_id] = reason
-        if self._reported_failures.get(binding_id) != reason:
+        observed = self._observed_failures.setdefault(binding_id, set())
+        if reason not in observed and reason not in self._reported_failures.get(binding_id, set()):
             log.warning("paper_signal_producer binding=%s reason=%s", binding_id, reason)
-            self._reported_failures[binding_id] = reason
+        observed.add(reason)
+        # Retain the transition even if an outer deadline interrupts this tick.
+        self._reported_failures.setdefault(binding_id, set()).add(reason)
 
     def _log_binding_recoveries(self) -> None:
         for bid in list(self._reported_failures):
             if bid not in self._degraded_by_binding:
                 log.info("paper_signal_producer binding=%s failure cleared: %s",
-                         bid, self._reported_failures.pop(bid))
+                         bid, sorted(self._reported_failures[bid]))
+        self._reported_failures = self._observed_failures
 
     @staticmethod
     def _lifecycle_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
@@ -3277,6 +3282,7 @@ class PaperSignalProducer:
         """Settle shared queues in target-open order, then create current decisions."""
         by_id = {_binding_dict_from_obj(b)["binding_id"]: _binding_dict_from_obj(b) for b in bindings}
         self._degraded_by_binding = {}
+        self._observed_failures = {}
         self.unfinished_bindings = set(by_id)
         self.settlement_waits = []
         now = parse_ts(now_iso)
@@ -3416,9 +3422,9 @@ def fetch_eligible_paper_bindings(
         # Preserve the active snapshot's existing all-or-nothing admission.
         hydrated = [_hydrate(binding) for binding in bindings]
     except Exception as e:
-        log.warning("Failed to fetch paper bindings from runtime-manager: %s", e)
         if raise_on_error:
-            raise
+            raise  # the runner logs tick failure transitions once
+        log.warning("Failed to fetch paper bindings from runtime-manager: %s", e)
         return []
 
     # Retirement is independent of active production. A stale or unreadable
@@ -3747,7 +3753,9 @@ def _update_producer_health(
     now_iso: str, startup_gap: str | None, tick_error: str | None = None,
 ) -> None:
     """Separate completed-loop liveness from binding/dependency functionality."""
-    by_id = {_binding_dict_from_obj(b)["binding_id"]: _binding_dict_from_obj(b) for b in bindings}
+    diagnostic_bindings = bindings if tick_error in (None, "tick_deadline_exceeded") else []
+    by_id = {b["binding_id"]: b for b in map(_binding_dict_from_obj, diagnostic_bindings)
+             if b.get("binding_id")}
     degraded, retired = {}, {}
     now = parse_ts(now_iso)
     # A failed tick cannot present the previous (or partial) tick's diagnostics.
@@ -3762,7 +3770,7 @@ def _update_producer_health(
             degraded[bid] = reason
     if tick_error == "tick_deadline_exceeded":
         # Discovery may not have returned; its snapshot identifies unvisited work.
-        unfinished = producer.unfinished_bindings or set(by_id)
+        unfinished = producer.unfinished_bindings
         for bid in unfinished:
             if bid in by_id and by_id[bid].get("status") != "retired":
                 degraded[bid] = "tick_deadline_exceeded"
@@ -3774,10 +3782,8 @@ def _update_producer_health(
     health["degraded_binding_count"] = len(degraded)
     health["active_binding_count"] = 0 if tick_error else sum(b.get("status") != "retired" for b in by_id.values())
     reasons = {**degraded}
-    if tick_error:
-        reasons["tick"] = tick_error
-    if startup_gap:
-        reasons["startup"] = startup_gap
+    if tick_error or startup_gap:
+        reasons["tick"] = tick_error or startup_gap
     health["functional_status"] = "degraded" if reasons else "ok"
     health["functional_reasons"] = reasons
     health["functional_degraded_since"] = (health.get("functional_degraded_since") or now_iso) if reasons else None
@@ -3907,7 +3913,15 @@ def main() -> int:  # pragma: no cover
                         health["agora_paper_intents"] = {"errors": 1}
                 health["enqueued_signal_count"] = sum(counts.values())
         except (Exception, _TickDeadlineExceeded) as exc:
-            tick_error = str(exc)
+            tick_error = str(exc) or type(exc).__name__
+            if isinstance(exc, _TickDeadlineExceeded) and not bindings:
+                producer.unfinished_bindings = {
+                    _binding_dict_from_obj(b)["binding_id"] for b in discovery_snapshot
+                    if _binding_dict_from_obj(b).get("binding_id")
+                }
+            if isinstance(exc, _TickDeadlineExceeded):
+                for bid in producer.unfinished_bindings:
+                    producer._set_binding_failure(bid, tick_error)
         # Heartbeat records completion, including handled dependency failures.
         completed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         _update_producer_health(health, producer, bindings or discovery_snapshot,
