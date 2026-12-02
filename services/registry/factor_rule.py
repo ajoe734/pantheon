@@ -1085,6 +1085,12 @@ def validate_factor_rule_logic(
     return result
 
 
+class FloatSeries(tuple):
+    """A tuple already known to hold only floats (the screen replay builds these once)."""
+
+    __slots__ = ()
+
+
 def _parse_timestamp_utc(value: Any, *, is_decision_time: bool = False) -> datetime:
     """Parse an ISO-8601 timestamp, date string, or datetime into an aware UTC datetime."""
     if isinstance(value, datetime):
@@ -1874,6 +1880,67 @@ def _eval_node_series(
     raise FactorRuleValidationError(f"unhandled operator '{op}'")
 
 
+_ELEMENTWISE_OPERATORS = frozenset({
+    "abs", "sign", "clip01", "log", "not", "add", "sub", "mul", "div", "ratio",
+    "signed_power", "max2", "min2", "gt", "lt", "and", "or",
+})
+_LAG_OPERATORS = frozenset({"lag", "delta", "pct_change"})
+_ROLLING_OPERATORS = frozenset({
+    "ts_mean", "ts_std", "ts_zscore", "ts_rank", "ts_min", "ts_max", "ts_sum", "ts_slope",
+    "ts_rsquare", "ts_resi", "ts_quantile", "ts_argmax", "ts_argmin", "ts_decay_linear",
+})
+
+
+def trailing_bars_required(
+    node: Mapping[str, Any],
+    parameters: Mapping[str, Any],
+    *,
+    signal_bars: int | None = None,
+) -> int | None:
+    """Upper bound on the trailing bars that determine the latest value of ``node``.
+
+    Every supported operator reads a bounded trailing window (elementwise, lag k, window d),
+    so the final value of the expression over the last N bars equals its value over the
+    whole history whenever N is at least this bound. ``None`` means no bound is known
+    (unknown operator, non-integer window, a ``signal`` ref without ``signal_bars``).
+    """
+    def walk(n: Any) -> int | None:
+        if not isinstance(n, Mapping):
+            return None
+        if "const_param" in n or "const" in n:
+            return 1
+        if "ref" in n:
+            if str(n["ref"]) == "signal":
+                return signal_bars
+            return 1
+        op = str(n.get("op", ""))
+        args = list(n.get("args", ()))
+        if op not in TIME_SERIES_OPERATORS or len(args) != OPERATOR_ARITY.get(op, -1):
+            return None
+        if op in _ELEMENTWISE_OPERATORS:
+            parts = [walk(a) for a in args]
+            return None if any(p is None for p in parts) else max(parts)
+        if op in _LAG_OPERATORS or op in _ROLLING_OPERATORS or op in {"ts_corr", "ts_cov"}:
+            window_arg = args[2] if op in {"ts_corr", "ts_cov"} else args[1]
+            if not isinstance(window_arg, Mapping) or "const_param" not in window_arg:
+                return None
+            try:
+                value = _resolve_scalar_param(window_arg, parameters)
+            except FactorRuleValidationError:
+                return None
+            if not _is_int(value):
+                return None
+            size = int(value)
+            series_args = args[:2] if op in {"ts_corr", "ts_cov"} else args[:1]
+            parts = [walk(a) for a in series_args]
+            if any(p is None for p in parts):
+                return None
+            return max(parts) + (size if op in _LAG_OPERATORS else size - 1)
+        return None
+
+    return walk(node)
+
+
 def evaluate_factor_expression(
     node: Mapping[str, Any],
     env: Mapping[str, Sequence[float]],
@@ -1883,7 +1950,8 @@ def evaluate_factor_expression(
     parsed = parse_factor_expression(
         node, allow_cross_sectional=False, allow_literal_constants=False
     )
-    tuple_env = {k: tuple(float(v) for v in seq) for k, seq in env.items()}
+    tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
+                 for k, seq in env.items()}
     series, _ = _eval_node_series(parsed, tuple_env, parameters)
     if not series or not math.isfinite(series[-1]):
         raise FactorRuleValidationError(
@@ -1902,8 +1970,13 @@ def evaluate_factor_rule_view(
     current_direction: str | None = None,
     symbol: str | None = None,
     include_position_state: bool = False,
+    _resolved_env: Mapping[str, tuple[float, ...]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a ``factor_rule_v1`` artifact into a structured directional view.
+
+    ``_resolved_env`` is the screen replay's already point-in-time resolved input
+    environment (identical to what ``resolve_point_in_time_inputs`` returns); it only
+    replaces that resolution step.
 
     Returns ``{"action", "direction", "signal", "momentum", "strength"}``,
     preserving full compatibility with the 2026-11-07 expression layer and
@@ -1938,7 +2011,7 @@ def evaluate_factor_rule_view(
     assert_governed_feature_inputs(validated_logic)
     assert_governed_feature_observations(validated_logic, features, decision_time)
 
-    env = resolve_point_in_time_inputs(
+    env = _resolved_env if _resolved_env is not None else resolve_point_in_time_inputs(
         validated_logic,
         closes,
         features=features,
@@ -1987,7 +2060,13 @@ def evaluate_factor_rule_view(
     action = "HOLD"
     direction = "FLAT"
 
-    for i in range(n):
+    # With the final bar's holding state supplied, the position and bars held there are
+    # overwritten, so earlier bars cannot change the outcome; replay only that bar.
+    first_bar = n - 1 if (
+        current_direction in {"LONG", "SHORT", "FLAT"} and holding_bars is not None
+        and math.isfinite(signal_series[-1])
+    ) else 0
+    for i in range(first_bar, n):
         sig_i = signal_series[i]
         if not math.isfinite(sig_i):
             continue
