@@ -42,7 +42,7 @@ def row(symbol: str, day: str, close: float, *, traded_value: float | None = 9_0
 
 
 def build_store(root: Path, days: int = 30, *, symbols=("2330.TW", "2317.TW"), skip: dict | None = None,
-                thin: tuple = (), short: tuple = (), low_tv: tuple = ()) -> list[str]:
+                thin: tuple = (), short: tuple = (), low_tv: tuple = (), traded_values: dict | None = None) -> list[str]:
     store = DailyBarsStore(root)
     ds = trading_days(days)
     for i, d in enumerate(ds):
@@ -52,10 +52,64 @@ def build_store(root: Path, days: int = 30, *, symbols=("2330.TW", "2317.TW"), s
                 continue
             if s in short and i < days - 4:
                 continue
-            tv = 100.0 if s in low_tv else 9_000_000.0
+            tv = (traded_values or {}).get(s, 100.0 if s in low_tv else 9_000_000.0)
             rows.append(row(s, d, 100.0 + i, traded_value=tv))
         store.write_day(d, rows, ingest_run_id=f"r-{d}")
     return ds
+
+
+def test_every_boundary_consumer_uses_one_liquidity_selection(tmp_path):
+    from services.research.alpha_templates.schedule import select_symbols
+    from services.research.alpha_replication.card_production_wiring import build_dataset_resolver
+    from services.source_ingestion import distillation_controller as controller
+
+    symbols = tuple(f"{1000 + i}.TW" for i in range(65))
+    values = {s: 9_000_000.0 + (i // 2) * 1_000_000 for i, s in enumerate(symbols)}
+    build_store(tmp_path, days=70, symbols=symbols, traded_values=values)
+    boundary = gmd.build_market_boundary(tmp_path, now=NOW)
+    expected = sorted(symbols, key=lambda s: (-values[s], s))[:60]
+    assert set(expected) != set(symbols[:60])
+    assert gmd.select_market_symbols(boundary) == expected
+    assert select_symbols(boundary.liquidity, 60)["symbols"] == expected
+    for dataset in (gmd.dataset_for(boundary, root=tmp_path),
+                    gmd.resolve_governed_dataset(root=tmp_path, now=NOW)):
+        assert {r["instrument"] for r in dataset["records"]} == set(expected)
+        assert dataset["market_boundary"]["symbol_selection"] == {
+            "rule": gmd.LIQUIDITY_SELECTION_RULE, "limit": 60,
+            "boundary_symbol_count": 65, "selected_count": 60}
+    companion = gmd.resolve_governed_dataset(root=tmp_path, now=NOW, symbols=[symbols[0]])
+    assert companion["companion_symbols"] == expected[:1]
+    explicit = gmd.dataset_for(boundary, symbols[:2], root=tmp_path)
+    assert {r["instrument"] for r in explicit["records"]} == set(symbols[:2])
+    assert explicit["market_boundary"]["symbol_selection"]["rule"] == "explicit_symbols"
+    env = {gmd.STORE_ROOT_ENV: str(tmp_path), "PANTHEON_L2_CARD_DATASET_ID": "governed-market:tw-daily"}
+    controller._BINDING_CACHE.clear()
+    binding = controller.card_dataset_binding_from_env(env, as_of=NOW)
+    assert binding["symbols"] == expected
+    assert binding["market_boundary"]["symbol_selection"] == dataset["market_boundary"]["symbol_selection"]
+    resolve = build_dataset_resolver(env, now=lambda: NOW)
+    for stored in (list(symbols[:60]), expected):
+        old = {**binding, "symbols": stored, "binding": "governed_reference"}
+        resolved = resolve(old)
+        assert {r["instrument"] for r in resolved["records"]} == set(expected)
+        assert resolved["snapshot_id"] == boundary.snapshot_id
+        assert resolved["market_boundary"]["symbol_selection"]["rule"] == gmd.LIQUIDITY_SELECTION_RULE
+        if stored != expected:
+            assert resolved["replaced_binding_symbols"] == stored
+        else:
+            assert "replaced_binding_symbols" not in resolved
+        assert old["symbols"] == stored  # no stored draft mutation
+
+
+def test_shared_liquidity_selection_ties_and_small_boundary(tmp_path):
+    from services.research.alpha_templates.schedule import select_symbols
+
+    build_store(tmp_path)
+    boundary = gmd.build_market_boundary(tmp_path, now=NOW, policy=SMALL)
+    assert gmd.select_market_symbols(boundary, 60) == ["2317.TW", "2330.TW"]
+    assert gmd.select_market_symbols(boundary, 1) == ["2317.TW"]
+    assert select_symbols(boundary.liquidity, 60)["symbols"] == ["2317.TW", "2330.TW"]
+    assert gmd.select_market_symbols(boundary, 0) == []
 
 
 def store_from_records(root: Path, records: list[dict]) -> Path:

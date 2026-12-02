@@ -36,6 +36,7 @@ DEFAULT_STORE_ROOT = "/data/source-ingest/market_data_store"
 SUPPORTED_SCHEMAS = ("daily_bars_manifest.v1", "daily_bars_manifest.v2")
 MIN_INSTRUMENTS = 2  # the backtest backends need at least two instruments in a dataset
 MAX_DATASET_SYMBOLS = 60  # records are Python objects (about 0.55 MiB per symbol over 483 days): one dataset must fit a 256 MiB service
+LIQUIDITY_SELECTION_RULE = "most_liquid_by_median_traded_value_of_newest_days"
 _READ_CHUNK = 20  # symbols per read; keeps the transient row dicts of one read small (DailyBarsReader allows 500)
 _LISTING_BATCH_DAYS = 8  # list_symbols caches one symbol set per day; clear it between batches
 
@@ -88,6 +89,27 @@ class MarketBoundary:
             "excluded": len(self.exclusions), "store_symbol_count": self.store_symbol_count,
             "exclusion_reasons": dict(sorted(reasons.items())), "policy": self.policy.as_dict(),
         }
+
+
+def select_market_symbols(
+    boundary: MarketBoundary | Mapping[str, float], n: int = MAX_DATASET_SYMBOLS, *,
+    exclude: Sequence[str] = (),
+) -> list[str]:
+    """One governed selection: median traded value descending, symbol ascending on ties.
+
+    The scheduler may pass its liquidity map directly. Exclusions let a single-symbol consumer choose
+    companions by the same rule without changing the requested symbols.
+    """
+    liquidity = boundary.liquidity if isinstance(boundary, MarketBoundary) else boundary
+    symbols = boundary.symbols if isinstance(boundary, MarketBoundary) else liquidity
+    excluded = set(exclude)
+    return sorted((s for s in symbols if s not in excluded), key=lambda s: (-liquidity[s], s))[:max(0, n)]
+
+
+def selection_summary(boundary: MarketBoundary, symbols: Sequence[str], *, default: bool) -> dict[str, Any]:
+    return {"rule": LIQUIDITY_SELECTION_RULE if default else "explicit_symbols",
+            "limit": MAX_DATASET_SYMBOLS if default else len(symbols),
+            "boundary_symbol_count": len(boundary.symbols), "selected_count": len(symbols)}
 
 
 def store_root(env: Mapping[str, str] | None = None) -> Path:
@@ -260,10 +282,10 @@ def dataset_for(
     boundary: MarketBoundary, symbols: Sequence[str] | None = None, *, root: str | Path | None = None,
     strategy_id: str = "governed-market-dataset", env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Records for ``symbols`` of the boundary (default: the first ``MAX_DATASET_SYMBOLS``), in the shape the
+    """Records for ``symbols`` of the boundary (default: the most liquid ``MAX_DATASET_SYMBOLS``), in the shape the
     gate and the template search read: ``dataset_id`` is the snapshot id; nothing is filled or imputed."""
     _require_worker()
-    wanted = list(dict.fromkeys(symbols)) if symbols is not None else list(boundary.symbols[:MAX_DATASET_SYMBOLS])
+    wanted = list(dict.fromkeys(symbols)) if symbols is not None else select_market_symbols(boundary)
     if not wanted:
         raise GovernedMarketDatasetError("dataset_symbols_missing", "no symbol requested")
     if len(wanted) > MAX_DATASET_SYMBOLS:
@@ -297,7 +319,9 @@ def dataset_for(
     return {
         "dataset_id": boundary.snapshot_id, "strategy_id": strategy_id,
         "source_dataset_refs": [f"daily_bars:{boundary.snapshot_id}"], "data_frequency": "daily",
-        "records": records, "market_boundary": boundary.summary(), "bars_not_point_in_time": unavailable,
+        "records": records, "market_boundary": {
+            **boundary.summary(), "symbol_selection": selection_summary(boundary, wanted, default=symbols is None)},
+        "bars_not_point_in_time": unavailable,
     }
 
 
@@ -450,8 +474,7 @@ def resolve_governed_dataset(
     if chosen is not None and len(set(chosen)) < min_instruments:
         # A one-symbol rule still needs a dataset of at least two instruments: add the most liquid symbols of
         # the boundary (real bars, named in ``companion_symbols``); the rule still trades only its own symbols.
-        ranked = sorted((s for s in boundary.symbols if s not in set(chosen)), key=lambda s: (-boundary.liquidity[s], s))
-        companions = ranked[:min_instruments - len(set(chosen))]
+        companions = select_market_symbols(boundary, min_instruments - len(set(chosen)), exclude=chosen)
         chosen = list(chosen) + companions
     dataset = dataset_for(boundary, chosen, root=root, strategy_id=strategy_id, env=env)
     if companions:
