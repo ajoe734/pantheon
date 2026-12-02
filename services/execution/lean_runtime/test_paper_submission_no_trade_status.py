@@ -132,7 +132,7 @@ def produce_case(case, tmp_path, monkeypatch, *, before=False):
 
 @pytest.mark.parametrize("case", NO_TRADE_CASES)
 def test_submission_no_trade_adds_only_statuses_and_skips_telemetry(case, tmp_path, monkeypatch):
-    before, _, _, _ = produce_case(case, tmp_path / "before", monkeypatch, before=True)
+    before, baseline_telemetry, _, _ = produce_case(case, tmp_path / "before", monkeypatch, before=True)
     after, telemetry, algo, service = produce_case(case, tmp_path / "after", monkeypatch)
     assert len(before) == len(after) == len(telemetry) == 1
     event = after[0]
@@ -146,6 +146,10 @@ def test_submission_no_trade_adds_only_statuses_and_skips_telemetry(case, tmp_pa
     changed["metadata"].pop("decision_status")
     assert changed == baseline
     assert telemetry[0]["metadata"]["risk_status"] == "skipped"
+    changed_telemetry = deepcopy(telemetry)
+    for key in ("order_status", "decision_status", "risk_status"):
+        changed_telemetry[0]["metadata"].pop(key)
+    assert changed_telemetry == baseline_telemetry
     assert algo._last_submission_outcome["status"] == "no_trade"
     assert algo.active_order_reservations() == []
     # Completed-submission replay still uses the stored outcome, not event statuses.
