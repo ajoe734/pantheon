@@ -42,6 +42,12 @@ class Client:
         # dev push runs of pantheon-integration-gate.yml: (run_id, sha, status, conclusion)
         self.gate = []
         self.gate_reads = 0
+        # CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202: per-run Branch CI jobs and check-run
+        # annotations for reader-audit verification. Unspecified Branch CI run ids default to
+        # a matched Smoke acceptance job with empty annotations so existing tests keep their
+        # contract; tests may override with explicit payloads or Exceptions.
+        self.ci_jobs = {}
+        self.annotations = {}
 
     def get_ref(self, ref):
         self.reads += 1
@@ -54,8 +60,33 @@ class Client:
             if isinstance(comparison, Exception):
                 raise comparison
             return comparison
+        if "/check-runs/" in path and "/annotations" in path:
+            job_id = int(urlparse(path).path.split("/")[-2])
+            payload = self.annotations.get(job_id, [])
+            if isinstance(payload, Exception):
+                raise payload
+            return payload
         if "/jobs" in path:
             run_id = int(urlparse(path).path.split("/")[-2])
+            if run_id in self.ci_jobs:
+                payload = self.ci_jobs[run_id]
+                if isinstance(payload, Exception):
+                    raise payload
+                return payload
+            ci_run_shas = {1: self.sha, **{rid: sha for rid, sha, _ in self.extra_ci}}
+            deploy_ids = {run["id"] for run in self.deploys}
+            if run_id in ci_run_shas and run_id not in deploy_ids and run_id not in self.failed_steps:
+                return {"total_count": 1, "jobs": [{
+                    "id": 1000 + run_id,
+                    "run_id": run_id,
+                    "head_sha": ci_run_shas[run_id],
+                    "head_branch": "dev",
+                    "name": "Smoke acceptance",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [{"name": "Build-input reader inventory guard",
+                               "status": "completed", "conclusion": "success"}],
+                }]}
             step = self.failed_steps.get(run_id, "Deploy dev VM stack under lease")
             return {"jobs": [{"name": "Deploy dev under shared environment lease",
                 "steps": [{"name": step, "conclusion": "failure"}]}]}
@@ -755,13 +786,15 @@ def test_repository_readers_are_covered_by_build_input_inventory():
     assert not errors, "Update reader inventory and explicit retained inputs:\n" + "\n".join(errors)
 
 
-# CI-READER-GUARD-ON-SCANNED-CHANGES-20261201: the guard scans every non-test source
-# file, so its trigger must not be narrower than its input.
+# CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202: the guard scans every non-test source
+# file and runs unconditionally on every pull request to dev and every dev push,
+# advisory (continue-on-error: true) on every event while still writing its error
+# annotation and step summary when the audit does not match.
 BRANCH_CI = ".github/workflows/branch-ci.yml"
 READER_GUARD_NODE = (
     "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory"
 )
-READER_GUARD_CONTINUE_ON_ERROR = "${{ github.event_name == 'push' }}"
+READER_GUARD_CONTINUE_ON_ERROR = True
 _SKIP_SIGNALS = ("steps.boundary", "delivery_touched", "product_touched", "tooling_only",
                  "development_tooling_touched", "component_boundary", "git diff", "exit 0",
                  "docs_only", "--name-only")
@@ -777,7 +810,7 @@ def _runs_reader_guard(step):
 
 
 def _reader_guard_placement_errors(workflow):
-    """Errors unless the guard runs, blocking, in a required job on every pull request to dev."""
+    """Errors unless the guard runs, advisory, in Smoke acceptance on every PR to dev and every dev push."""
     errors = []
     triggers = workflow.get("on", workflow.get(True)) or {}
     pull_request = triggers.get("pull_request") if isinstance(triggers, dict) else None
@@ -785,6 +818,11 @@ def _reader_guard_placement_errors(workflow):
         errors.append("workflow does not run on pull requests to dev")
     elif set(pull_request) - {"branches"}:
         errors.append(f"pull_request trigger is narrowed by {sorted(set(pull_request) - {'branches'})}")
+    push = triggers.get("push") if isinstance(triggers, dict) else None
+    if not isinstance(push, dict) or "dev" not in (push.get("branches") or []):
+        errors.append("workflow does not run on push to dev")
+    elif set(push) - {"branches"}:
+        errors.append(f"push trigger is narrowed by {sorted(set(push) - {'branches'})}")
     jobs = workflow.get("jobs") or {}
     placed = [(job_id, step) for job_id, job in jobs.items()
               for step in job.get("steps") or [] if _runs_reader_guard(step)]
@@ -796,15 +834,16 @@ def _reader_guard_placement_errors(workflow):
         errors.append(f"reader guard moved to job {job_id!r}, not the required Smoke acceptance job")
     if "if" in step:
         errors.append(f"reader guard step has a condition: {step['if']}")
-    # Blocking on pull requests, never failing a push: the dev pair selector reads the run
-    # conclusion of dev push Branch CI runs (auto_deploy_dev_pair.ci_passed/_green).
-    if step.get("continue-on-error") != READER_GUARD_CONTINUE_ON_ERROR:
-        errors.append(f"reader guard must be blocking on pull requests and non-failing on push: "
+    # Advisory on every event (pull_request and push): never changes the job or run
+    # conclusion; writes ::error annotation and step summary, and the dev pair selector
+    # reads the Smoke acceptance check-run annotations to fail open when the audit fails.
+    if step.get("continue-on-error") is not READER_GUARD_CONTINUE_ON_ERROR:
+        errors.append(f"reader guard must be advisory on every event (pull_request and push): "
                       f"continue-on-error={step.get('continue-on-error')!r}")
     text = json.dumps({"run": step.get("run"), "env": step.get("env"), "with": step.get("with")})
     errors += [f"reader guard step reads {signal!r}" for signal in _SKIP_SIGNALS if signal in text]
     pending, seen = [job_id], set()
-    while pending:  # the job and every job it needs must start on every pull request
+    while pending:  # the job and every job it needs must start on every pull request and dev push
         current = pending.pop()
         if current in seen:
             continue
@@ -823,6 +862,10 @@ def test_reader_guard_runs_unconditionally_on_every_pull_request():
     workflow = _load_branch_ci()
     assert _reader_guard_placement_errors(workflow) == []
     step = next(s for s in workflow["jobs"]["smoke"]["steps"] if _runs_reader_guard(s))
+    assert step.get("continue-on-error") is True
+    assert "::error title=Build-input reader inventory guard::" in step["run"]
+    assert "$GITHUB_STEP_SUMMARY" in step["run"]
+    assert 'exit "$status"' in step["run"]
     for node in ("test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
                  "test_reader_guard_runs_unconditionally_on_every_pull_request"):
         assert f"scripts/test_auto_deploy_dev_pair.py::{node}" in step["run"]
@@ -849,7 +892,8 @@ def _guard(w):
     lambda w: _guard(w).update({"if": "steps.boundary.outputs.product_touched == 'true'"}),
     lambda w: _guard(w).update({"if": "github.event_name == 'push'"}),
     lambda w: _guard(w).update({"if": "${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}"}),
-    lambda w: _guard(w).update({"continue-on-error": True}),
+    lambda w: _guard(w).update({"continue-on-error": "${{ github.event_name == 'push' }}"}),
+    lambda w: _guard(w).update({"continue-on-error": False}),
     lambda w: _guard(w).pop("continue-on-error"),
     lambda w: _guard(w).update({"continue-on-error": "${{ github.event_name == 'pull_request' }}"}),
     lambda w: _guard(w).update({"run": "if [[ \"${{ steps.boundary.outputs.delivery_touched }}\" != true ]]; then exit 0; fi\n"
@@ -861,11 +905,17 @@ def _guard(w):
     lambda w: w.get("on", w.get(True))["pull_request"].update({"paths": ["services/**"]}),
     lambda w: w.get("on", w.get(True))["pull_request"].update({"paths-ignore": ["docs/**"]}),
     lambda w: w.get("on", w.get(True))["pull_request"].update({"branches": ["master"]}),
+    lambda w: w.get("on", w.get(True))["push"].update({"paths": ["services/**"]}),
+    lambda w: w.get("on", w.get(True))["push"].update({"paths-ignore": ["docs/**"]}),
+    lambda w: w.get("on", w.get(True))["push"].update({"branches": ["master"]}),
     _move_guard_to_misc,
     lambda w: w["jobs"]["smoke"]["steps"].remove(_guard(w)),
 ], ids=["delivery_touched", "product_touched", "event_condition", "docs_only_step",
-        "never_blocks", "blocks_dev_push", "blocks_only_on_push", "shell_boundary_skip", "shell_path_skip", "docs_only_job", "needed_job_condition",
-        "pr_paths", "pr_paths_ignore", "pr_not_dev", "moved_to_other_job", "removed"])
+        "blocks_pull_requests", "explicit_false", "blocks_all_events", "blocks_only_on_push",
+        "shell_boundary_skip", "shell_path_skip", "docs_only_job", "needed_job_condition",
+        "pr_paths", "pr_paths_ignore", "pr_not_dev",
+        "push_paths", "push_paths_ignore", "push_not_dev",
+        "moved_to_other_job", "removed"])
 def test_reader_guard_placement_check_rejects_narrowed_trigger(mutate):
     workflow = _load_branch_ci()
     mutate(workflow)
@@ -1552,3 +1602,329 @@ def test_backend_branch_ci_selection_is_unchanged_by_the_frontend_newest_run_rul
     backend.extra_ci = [(2, B, "failure")]
     result = run(apply=True)
     assert result["state"] == "dispatched" and backend.dispatches[0][1]["ref"] == B
+
+
+# ---- advisory reader guard fail-open skip (CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202) ----
+from scripts.auto_deploy_dev_pair import (
+    MAX_CHECK_RUN_ANNOTATIONS,
+    READER_GUARD_JOB,
+    READER_GUARD_STEP,
+    candidate_reader_audit,
+)
+
+# Real 2026-12-01 / 2026-12-02 dev push Branch CI rows from ajoe734/pantheon:
+# - 2b8a2d249 (#8199): Smoke acceptance job 142877870852 (run 46700524089 attempt 1)
+#   reported job=success and guard step=success under continue-on-error, while its
+#   check-run annotations carried the two failure annotations below.
+# - 3c769d958: run 46719397382 (conclusion=success), Smoke acceptance job 142953611796
+#   (job=success, guard step=success) with the exact same two failure annotations.
+# - e5cdd3421 (#8197): run 46731994933 (conclusion=success), Smoke acceptance job
+#   143004025547 (job=success, guard step=success) with annotations=[].
+# - ead5e9ca3: run 46790382883 (conclusion=success), Smoke acceptance job 143154990236
+#   with benign notice/warning annotations (apt mirror fallback) and no failure annotation.
+SHA_8199 = "2b8a2d249f10ccd176b664873ee0696d4c558986"
+RUN_8199 = 46700524089
+JOB_8199 = 142877870852
+
+SHA_3C76 = "3c769d958718d5a1fdd1bed1535aa5d251840a2a"
+RUN_3C76 = 46719397382
+JOB_3C76 = 142953611796
+
+SHA_8197 = "e5cdd342124bcc2928c28eba8b0b8d94007c5204"
+RUN_8197 = 46731994933
+JOB_8197 = 143004025547
+
+SHA_APT_WARN = "ead5e9ca3e71ea4c39a6c278b035789bd7cd3092"
+RUN_APT_WARN = 46790382883
+JOB_APT_WARN = 143154990236
+
+
+def _smoke_jobs_payload(run_id, job_id, sha, *, job_status="completed", job_conclusion="success",
+                        step_status="completed", step_conclusion="success",
+                        include_guard_step=True, total_count=23, head_branch="dev"):
+    steps = []
+    if include_guard_step:
+        steps.append({
+            "name": READER_GUARD_STEP,
+            "status": step_status,
+            "conclusion": step_conclusion,
+            "number": 11,
+        })
+    return {
+        "total_count": total_count,
+        "jobs": [
+            {
+                "id": job_id,
+                "run_id": run_id,
+                "head_sha": sha,
+                "head_branch": head_branch,
+                "name": READER_GUARD_JOB,
+                "status": job_status,
+                "conclusion": job_conclusion,
+                "steps": steps,
+            }
+        ],
+    }
+
+
+def _real_failed_guard_annotations(sha):
+    return [
+        {
+            "path": ".github",
+            "blob_href": f"https://github.com/ajoe734/pantheon/blob/{sha}/.github",
+            "start_line": 2269,
+            "end_line": 2269,
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Process completed with exit code 1.",
+            "raw_details": "",
+        },
+        {
+            "path": ".github",
+            "blob_href": f"https://github.com/ajoe734/pantheon/blob/{sha}/.github",
+            "start_line": 2268,
+            "end_line": 2268,
+            "annotation_level": "failure",
+            "title": READER_GUARD_STEP,
+            "message": (
+                "Build-input reader inventory guard failed on push; "
+                "refresh docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/"
+                "build-input-inventory.json"
+            ),
+            "raw_details": "",
+        },
+    ]
+
+
+def _setup_audit_case(sha, run_id, job_id, annotations, files=None, *, run_conclusion="success"):
+    backend, frontend, manifest, version, run = setup_pair(OLD, F)
+    backend.sha = sha
+    backend.ci = "cancelled"  # ignore synthetic id=1 run; use the exact real run_id below
+    backend.extra_ci = [(run_id, sha, run_conclusion)]
+    backend.ci_jobs[run_id] = _smoke_jobs_payload(run_id, job_id, sha, total_count=1)
+    backend.annotations[job_id] = annotations
+    if files is None:
+        files = [{"filename": "docs/operations/problem-register.md", "status": "modified"}]
+    backend.comparisons[f"{OLD}...{sha}"] = report_compare(files=files, commits=[{"sha": sha}])
+    return backend, frontend, run
+
+
+def test_real_20261201_e5cdd3421_matched_audit_skips_non_build_input_only_change():
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [])
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    assert result["changed_file_count"] == 1
+    assert result["reader_audit"] == {
+        "matched": True,
+        "reason": "matched",
+        "commit_sha": SHA_8197,
+        "run_id": RUN_8197,
+        "job_id": JOB_8197,
+        "detail": None,
+    }
+    assert not backend.dispatches
+    text = summary_lines(result)
+    assert "skipped" in text and "reader audit matched" in text
+    assert str(RUN_8197) in text and str(JOB_8197) in text
+
+
+def test_real_20261201_2b8a2d249_failed_audit_never_skips_even_when_run_and_step_report_success():
+    # Replay the real Smoke acceptance job 142877870852 and its two failure annotations:
+    # GitHub reports job conclusion=success and guard step conclusion=success under
+    # continue-on-error: true; only the check-run annotations expose the guard failure.
+    backend, _, run = _setup_audit_case(
+        SHA_8199, RUN_8199, JOB_8199, _real_failed_guard_annotations(SHA_8199)
+    )
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_8199
+    audit = result["reader_audit"]
+    assert audit["matched"] is False and audit["reason"] == "guard_failed"
+    assert audit["commit_sha"] == SHA_8199
+    assert audit["run_id"] == RUN_8199 and audit["job_id"] == JOB_8199
+    assert "Build-input reader inventory guard failed on push" in audit["detail"]
+    assert result["non_build_input_changed_file_count"] == 1
+    text = summary_lines(result)
+    assert "reader audit did not match" in text and "guard_failed" in text
+    assert str(RUN_8199) in text and str(JOB_8199) in text and "- deployed: pending" in text
+
+
+def test_real_20261201_2b8a2d249_cancelled_attempt_fails_open_in_candidate_reader_audit():
+    # Actual latest state of run 46700524089 (attempt 2 cancelled): candidate_reader_audit
+    # refuses any non-green newest run for the commit.
+    backend = Client(BACKEND, SHA_8199)
+    backend.ci = "cancelled"
+    backend.extra_ci = [(RUN_8199, SHA_8199, "cancelled")]
+    audit = candidate_reader_audit(backend, SHA_8199)
+    assert audit["matched"] is False and audit["reason"] == "branch_ci_run_not_green"
+    assert audit["run_id"] == RUN_8199
+
+
+def test_real_20261201_3c769d958_green_run_with_failed_guard_annotation_dispatches():
+    # Real 2026-12-01 18:50Z dev push run 46719397382 actually finished conclusion=success
+    # with Smoke acceptance job 142953611796 and guard step conclusion=success, while the
+    # check-run annotations carried the two failure annotations.
+    backend, _, run = _setup_audit_case(
+        SHA_3C76, RUN_3C76, JOB_3C76, _real_failed_guard_annotations(SHA_3C76)
+    )
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_3C76
+    assert result["reader_audit"]["matched"] is False
+    assert result["reader_audit"]["reason"] == "guard_failed"
+    assert result["reader_audit"]["run_id"] == RUN_3C76 and result["reader_audit"]["job_id"] == JOB_3C76
+
+
+def test_real_20261202_benign_notice_and_warning_annotations_still_skip():
+    # Real run 46790382883 job 143154990236: apt mirror fallback emitted notice+warning
+    # annotations on a passing Smoke acceptance run; those are not failure annotations.
+    benign = [
+        {
+            "annotation_level": "notice",
+            "title": "",
+            "message": "falling back to registered Ubuntu mirror mirrors.mit.edu (noble), signed-by /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+        },
+        {
+            "annotation_level": "warning",
+            "title": "",
+            "message": "primary apt update failed (exit 124)",
+        },
+    ]
+    backend, _, run = _setup_audit_case(SHA_APT_WARN, RUN_APT_WARN, JOB_APT_WARN, benign)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    assert result["reader_audit"]["matched"] is True
+    assert not backend.dispatches
+
+
+def test_build_input_change_never_skips_and_makes_zero_reader_audit_reads():
+    files = [
+        {"filename": "docs/operations/problem-register.md", "status": "modified"},
+        {"filename": "services/control-plane/bff/main.py", "status": "modified"},
+    ]
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [], files=files)
+    paths, original = [], backend.request
+    backend.request = lambda method, path: paths.append(path) or original(method, path)
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert "reader_audit" not in result
+    assert not any("/check-runs/" in p or f"/actions/runs/{RUN_8197}/jobs" in p for p in paths)
+
+
+def test_reader_audit_checks_exact_selected_ancestor_not_dev_tip():
+    # Dev tip B has cancelled CI; older green ancestor SHA_8197 is selected.
+    # Its audit (not tip B's) decides whether the non-build-input-only release skips.
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.ci = "cancelled"
+    backend.extra_ci = [(RUN_8197, SHA_8197, "success")]
+    backend.ci_jobs[1] = _smoke_jobs_payload(1, 1001, B, total_count=1)
+    backend.annotations[1001] = _real_failed_guard_annotations(B)  # tip would fail
+    backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(RUN_8197, JOB_8197, SHA_8197, total_count=1)
+    backend.annotations[JOB_8197] = []  # selected ancestor matched
+    backend.comparisons[f"{SHA_8197}...{B}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_8197}"] = report_compare(
+        files=[{"filename": "docs/operations/problem-register.md", "status": "modified"}],
+        commits=[{"sha": SHA_8197}],
+    )
+    skipped = run(apply=True)
+    assert skipped["state"] == "report_only_no_deploy"
+    assert skipped["reader_audit"]["commit_sha"] == SHA_8197 and skipped["reader_audit"]["matched"] is True
+    assert not backend.dispatches
+
+    # Flip: selected ancestor's audit failed while tip's matched -> must dispatch ancestor, never skip.
+    backend.annotations[1001] = []
+    backend.annotations[JOB_8197] = _real_failed_guard_annotations(SHA_8197)
+    dispatched = run(apply=True)
+    assert dispatched["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_8197
+    assert dispatched["reader_audit"]["commit_sha"] == SHA_8197
+    assert dispatched["reader_audit"]["matched"] is False
+
+
+def test_reader_audit_rejects_smoke_job_bound_to_different_commit():
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [])
+    backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(RUN_8197, JOB_8197, SHA_8199, total_count=1)
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert result["reader_audit"]["matched"] is False
+    assert result["reader_audit"]["reason"] == "smoke_job_commit_mismatch"
+
+
+@pytest.mark.parametrize("failure_mode,expected_reason", [
+    ("runs_api_error", "unreadable_runs"),
+    ("jobs_api_error", "unreadable_jobs"),
+    ("annotations_api_error", "unreadable_annotations"),
+    ("missing_smoke_job", "smoke_job_missing"),
+    ("missing_guard_step", "guard_step_missing"),
+    ("guard_step_skipped", "guard_step_not_success"),
+    ("guard_step_failure", "guard_step_not_success"),
+    ("untitled_failure_annotation", "smoke_job_failure_annotation"),
+    ("annotations_truncated", "annotations_possibly_truncated"),
+    ("jobs_truncated", "jobs_list_truncated"),
+    ("malformed_annotations", "unreadable_annotations"),
+    ("newer_non_green_run", "branch_ci_run_not_green"),
+])
+def test_missing_failed_unknown_or_unreadable_reader_audit_never_skips(failure_mode, expected_reason):
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [])
+    if failure_mode == "runs_api_error":
+        original = backend.request
+        def fail_head_sha(method, path):
+            if "branch-ci.yml" in path and f"head_sha={SHA_8197}" in path:
+                raise ControllerError("GitHub 503")
+            return original(method, path)
+        backend.request = fail_head_sha
+    elif failure_mode == "jobs_api_error":
+        backend.ci_jobs[RUN_8197] = ControllerError("GitHub 502")
+    elif failure_mode == "annotations_api_error":
+        backend.annotations[JOB_8197] = ControllerError("GitHub 403 checks:read missing")
+    elif failure_mode == "missing_smoke_job":
+        backend.ci_jobs[RUN_8197] = {"total_count": 1, "jobs": [{"id": 1, "name": "Commit trailers"}]}
+    elif failure_mode == "missing_guard_step":
+        backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(
+            RUN_8197, JOB_8197, SHA_8197, include_guard_step=False, total_count=1
+        )
+    elif failure_mode == "guard_step_skipped":
+        backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(
+            RUN_8197, JOB_8197, SHA_8197, step_conclusion="skipped", total_count=1
+        )
+    elif failure_mode == "guard_step_failure":
+        backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(
+            RUN_8197, JOB_8197, SHA_8197, step_conclusion="failure", total_count=1
+        )
+    elif failure_mode == "untitled_failure_annotation":
+        backend.annotations[JOB_8197] = [{
+            "annotation_level": "failure", "title": "", "message": "Process completed with exit code 137.",
+        }]
+    elif failure_mode == "annotations_truncated":
+        backend.annotations[JOB_8197] = [
+            {"annotation_level": "notice", "title": "", "message": f"note {i}"}
+            for i in range(MAX_CHECK_RUN_ANNOTATIONS)
+        ]
+    elif failure_mode == "jobs_truncated":
+        backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(RUN_8197, JOB_8197, SHA_8197, total_count=200)
+    elif failure_mode == "malformed_annotations":
+        backend.annotations[JOB_8197] = {"not": "a list"}
+    elif failure_mode == "newer_non_green_run":
+        backend.extra_ci.append((RUN_8197 + 1, SHA_8197, "failure"))
+
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_8197
+    assert result["reader_audit"]["matched"] is False
+    assert result["reader_audit"]["reason"] == expected_reason
+    assert "reader audit did not match" in summary_lines(result)
+
+
+def test_reader_audit_adds_at_most_three_reads_on_non_build_input_only_candidate():
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [])
+    paths, original = [], backend.request
+    backend.request = lambda method, path: paths.append(path) or original(method, path)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    audit_paths = [
+        p for p in paths
+        if f"head_sha={SHA_8197}" in p
+        or f"/actions/runs/{RUN_8197}/jobs" in p
+        or f"/check-runs/{JOB_8197}/annotations" in p
+    ]
+    assert len(audit_paths) == 3

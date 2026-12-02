@@ -346,13 +346,16 @@ jobs:
         run: |
           python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision
 
-      # CI-READER-GUARD-ON-SCANNED-CHANGES-20261201: the build-input reader guard
-      # scans every non-test source file COPY . puts in the image, so any diff can
-      # change its result. No path or boundary condition: it runs on every pull
-      # request and fails it. On a push it reports but does not fail the run,
-      # because the dev pair selector reads the dev push Branch CI run conclusion.
+      # CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202 (operator decision 2026-12-02):
+      # the build-input reader guard runs unconditionally on every pull request
+      # and every dev push with no path or classification condition. It is
+      # advisory on every event (continue-on-error: true) so it writes its error
+      # annotation and step summary when the audit does not match without failing
+      # the job or workflow run. The dev pair selector reads this job's check-run
+      # annotations for the exact candidate head and fails open (does not skip)
+      # whenever the audit is not known to have matched.
       - name: Build-input reader inventory guard
-        continue-on-error: ${{ github.event_name == 'push' }}
+        continue-on-error: true
         env:
           EVENT: ${{ github.event_name }}
         run: |
