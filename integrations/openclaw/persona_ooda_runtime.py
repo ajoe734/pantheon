@@ -133,9 +133,30 @@ class AdapterToolBrokerClient:
             raise ToolBrokerUnavailable("broker_response_invalid")
         return data
 
-    def register_run(self, persona_id: str, purpose: str, session_user: str) -> Dict[str, Any]:
-        data = self._request("POST", self._base, json.dumps(
-            {"persona_id": persona_id, "purpose": purpose, "session_user": session_user}).encode("utf-8"))
+    def register_run(
+        self,
+        persona_id: str,
+        purpose: str,
+        session_user: str,
+        *,
+        tenant_id: Optional[str] = None,
+        snapshot_id: Optional[str] = None,
+        profile_revision: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "persona_id": persona_id,
+            "purpose": purpose,
+            "session_user": session_user,
+        }
+        for key, value in (
+            ("tenant_id", tenant_id),
+            ("snapshot_id", snapshot_id),
+            ("profile_revision", profile_revision),
+        ):
+            clean = str(value or "").strip() if value is not None else ""
+            if clean:
+                payload[key] = clean
+        data = self._request("POST", self._base, json.dumps(payload).encode("utf-8"))
         run = data.get("run")
         if not isinstance(run, dict) or not run.get("run_ref"):
             raise ToolBrokerUnavailable("broker_registration_invalid")

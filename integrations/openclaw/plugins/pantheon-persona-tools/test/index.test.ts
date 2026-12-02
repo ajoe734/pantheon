@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import plugin, {
+  MAX_CAPABILITY_CURSOR_CHARS,
   PANTHEON_TOOLS,
+  TOOL_CAPABILITY_SNAPSHOT,
   TOOL_MENTAL_MODEL,
   TOOL_PROPOSAL,
   TOOL_RECALL,
@@ -86,10 +88,10 @@ test("manifest contracts.tools lists exactly the registered tools and they are o
   assert.deepEqual(pkg.openclaw.extensions, ["./dist/src/index.js"]);
 });
 
-test("registers three tools with JSON-schema parameters and no reflect tool", () => {
+test("registers four tools with JSON-schema parameters and no reflect tool", () => {
   const { factory, toolOptions } = harness();
   const tools = factory({ agentId: "persona-alpha", sessionKey: "k" });
-  assert.deepEqual(tools.map((t: any) => t.name), [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_PROPOSAL]);
+  assert.deepEqual(tools.map((t: any) => t.name), [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL]);
   assert.deepEqual(toolOptions, { names: [...PANTHEON_TOOLS], optional: true });
   for (const tool of tools) {
     assert.equal(tool.parameters.type, "object");
@@ -102,7 +104,16 @@ test("registers three tools with JSON-schema parameters and no reflect tool", ()
   assert.deepEqual(recall.required, ["query"]);
   assert.deepEqual(recall.properties.bank.enum, ["own", "facts"]);
   assert.equal(recall.properties.persona_id, undefined); // the agent cannot name a persona
-  assert.ok(tools[2].parameters.properties.kind.enum.includes("meeting_action"));
+  const snapshot = tools[2].parameters;
+  assert.equal(snapshot.required, undefined); // accepts {}
+  assert.deepEqual(Object.keys(snapshot.properties).sort(), ["cursor", "include_schema_ref", "limit", "query"]);
+  assert.equal(snapshot.properties.cursor.maxLength, MAX_CAPABILITY_CURSOR_CHARS);
+  assert.equal(MAX_CAPABILITY_CURSOR_CHARS, 512);
+  assert.equal(snapshot.properties.query.maxLength, 200);
+  for (const forbidden of ["tenant_id", "persona_id", "role", "endpoint", "snapshot_id", "purpose"]) {
+    assert.equal(snapshot.properties[forbidden], undefined);
+  }
+  assert.ok(tools[3].parameters.properties.kind.enum.includes("meeting_action"));
 });
 
 test("no identity from the host means no tool is exposed", () => {
@@ -251,10 +262,53 @@ test("panel interpretation run: the broker's narrower tool set is what the hook 
       : { status: 403, body: { error: "refused", reason: "tool_not_allowed_for_purpose" } },
   });
   assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "a" }, HOOK_CTX), undefined);
-  for (const toolName of [TOOL_MENTAL_MODEL, TOOL_PROPOSAL]) {
+  for (const toolName of [TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL]) {
     const out = await hook({ toolName, params: {}, toolCallId: "b" }, HOOK_CTX);
     assert.match(out.blockReason, /tool_not_allowed_for_purpose/);
   }
+});
+
+test("V02: warm daily_cycle cache for the same agentId cannot widen a concurrent panel_interpretation session", async () => {
+  const dailyCtx = { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openresponses-user:daily-1", runId: "r-daily" };
+  const panelCtx = { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openresponses-user:panel-1", runId: "r-panel" };
+  const { hook } = harness({
+    respond: (call) => {
+      if (call.body.session_key === dailyCtx.sessionKey) {
+        return { status: 200, body: { allowed: true, allowed_tools: [...PANTHEON_TOOLS] } };
+      }
+      if (call.body.tool === TOOL_RECALL) {
+        return { status: 200, body: { allowed: true, allowed_tools: [TOOL_RECALL] } };
+      }
+      return { status: 403, body: { error: "refused", reason: "tool_not_allowed_for_purpose" } };
+    },
+  });
+  // Warm the daily_cycle session cache with all four Pantheon tools.
+  assert.equal(await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "d1" }, dailyCtx), undefined);
+  // Concurrent panel_interpretation session for the SAME agentId is still denied capability snapshot and non-profile tools.
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "p1" }, panelCtx), undefined);
+  const deniedSnap = await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "p2" }, panelCtx);
+  assert.equal(deniedSnap.block, true);
+  assert.match(deniedSnap.blockReason, /tool_not_allowed_for_purpose/);
+  assert.equal((await hook({ toolName: "exec", params: {} }, panelCtx)).block, true);
+});
+
+test("capability snapshot forwards max-length Unicode query and opaque bounded cursor", async () => {
+  // 4-byte UTF-8 emojis (UTF-16 surrogate pairs) + CJK totaling 200 UTF-16 code units (>500 UTF-8 bytes).
+  const unicodeQuery = `${"台股查詢🔍".repeat(33)}台股`;
+  assert.equal(unicodeQuery.length, 200);
+  assert.ok(Buffer.byteLength(unicodeQuery, "utf8") > 512);
+  const opaqueCursor = `${"a".repeat(166)}.${"0".repeat(64)}`;
+  assert.ok(opaqueCursor.length <= MAX_CAPABILITY_CURSOR_CHARS);
+  const { calls, hook, factory } = harness();
+  const params = { query: unicodeQuery, cursor: opaqueCursor, limit: 1 };
+  assert.equal(await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params, toolCallId: "tc-cur" }, HOOK_CTX), undefined);
+  const snapTool = factory({ agentId: HOOK_CTX.agentId, sessionKey: HOOK_CTX.sessionKey })
+    .find((t: any) => t.name === TOOL_CAPABILITY_SNAPSHOT);
+  const res = await snapTool.execute("tc-cur", params);
+  assert.deepEqual(res.details, { ok: true });
+  const callBody = calls[1]!.body;
+  assert.equal(callBody.tool, TOOL_CAPABILITY_SNAPSHOT);
+  assert.deepEqual(callBody.params, params);
 });
 
 test("config parsing", () => {

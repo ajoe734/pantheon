@@ -221,6 +221,48 @@ def test_broker_client_registers_and_reads_the_run_record_with_the_service_token
         rt.AdapterToolBrokerClient("http://adapter:1", "", post=post).register_run("p", "daily_cycle", "u")
 
 
+def test_broker_client_register_run_wires_optional_capability_binding_and_preserves_legacy_3_fields():
+    calls = []
+
+    def post(url, body, headers, timeout):
+        payload = json.loads(body)
+        calls.append(payload)
+        return json.dumps({"status": "ok", "run": {"run_ref": f"ptr-{len(calls)}"}}).encode()
+
+    client = rt.AdapterToolBrokerClient("http://adapter:1/", "svc", post=post)
+    # Full trusted binding serialized onto the single registration path.
+    assert client.register_run(
+        "persona-crypto",
+        "daily_cycle",
+        "u-bound",
+        tenant_id="tenant-a",
+        snapshot_id="snap-v1",
+        profile_revision="persona-tool-profile-v2",
+    ) == {"run_ref": "ptr-1"}
+    assert calls[-1] == {
+        "persona_id": "persona-crypto",
+        "purpose": "daily_cycle",
+        "session_user": "u-bound",
+        "tenant_id": "tenant-a",
+        "snapshot_id": "snap-v1",
+        "profile_revision": "persona-tool-profile-v2",
+    }
+    # Blank/None optional fields are omitted (never send empty strings; exact legacy 3-field payload).
+    assert client.register_run(
+        "persona-crypto",
+        "daily_cycle",
+        "u-legacy",
+        tenant_id="   ",
+        snapshot_id=None,
+        profile_revision="",
+    ) == {"run_ref": "ptr-2"}
+    assert calls[-1] == {
+        "persona_id": "persona-crypto",
+        "purpose": "daily_cycle",
+        "session_user": "u-legacy",
+    }
+
+
 def test_blocked_tools_report_and_backend_actually_used_are_named():
     def fake_post(url, body, headers, timeout):
         return json.dumps({"model": "anthropic/claude-sonnet-4-6", "provider": "claude-cli", "output": [

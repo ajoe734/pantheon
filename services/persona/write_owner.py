@@ -789,6 +789,77 @@ def _persona_record_to_json(record: Mapping[str, Any]) -> dict[str, Any]:
     return PersonaBody.model_validate(record).model_dump(mode="json")
 
 
+_FORBIDDEN_CAPABILITY_SURFACE_MARKERS = (
+    "shell", "exec", "bash", "secret", "token", "credential", "admin",
+    "order", "trade", "trading", "broker", "capital", "runtime_binding",
+    "runtimebinding", "lifecycle_promote", "deploy", "live_execute",
+)
+
+
+def _is_forbidden_persona_capability(entry: Mapping[str, Any]) -> bool:
+    fields = (
+        str(entry.get("capability_id") or ""),
+        str(entry.get("name") or ""),
+        str(entry.get("tool_name") or ""),
+        str(entry.get("category") or ""),
+        str(entry.get("side_effects") or ""),
+    )
+    joined = " ".join(fields).lower()
+    return any(marker in joined for marker in _FORBIDDEN_CAPABILITY_SURFACE_MARKERS)
+
+
+def _filter_disclosable_requestable_capabilities(
+    raw_items: Any,
+    admitted_tenant: str,
+) -> list[dict[str, Any]]:
+    """Return only governance-approved disclosable requestable capabilities for admitted_tenant.
+
+    Non-disclosable, cross-tenant, and forbidden-surface entries are silently omitted
+    with zero leaked names or counts.
+    """
+    if not isinstance(raw_items, list):
+        return []
+    visible: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("disclosable") is not True:
+            continue
+        item_tenant = str(item.get("tenant_id") or "").strip()
+        if item_tenant and item_tenant != admitted_tenant:
+            continue
+        allowed_tenants = item.get("allowed_tenants")
+        if isinstance(allowed_tenants, list):
+            normalized_allowed = {str(t).strip() for t in allowed_tenants if str(t).strip()}
+            if admitted_tenant not in normalized_allowed:
+                continue
+        if _is_forbidden_persona_capability(item):
+            continue
+        cap_id = str(item.get("capability_id") or item.get("name") or "").strip()
+        if not cap_id:
+            continue
+        visible.append(
+            {
+                "capability_id": cap_id,
+                "name": str(item.get("name") or cap_id).strip()[:120],
+                "applicable_questions": str(
+                    item.get("applicable_questions") or item.get("description") or ""
+                ).strip()[:300],
+                "input_type": str(item.get("input_type") or "unknown").strip()[:120],
+                "output_type": str(item.get("output_type") or "unknown").strip()[:120],
+                "data_scope": str(item.get("data_scope") or "unknown").strip()[:120],
+                "side_effects": str(item.get("side_effects") or "read_only").strip()[:80],
+                "version": str(item.get("version") or "unknown").strip()[:80],
+                "cost": str(item.get("cost") or "unknown").strip()[:120],
+                "quota": str(item.get("quota") or "unknown").strip()[:120],
+                "schema_ref": str(item.get("schema_ref") or f"schema:requestable:{cap_id}").strip()[:200],
+                "server_id": str(item.get("server_id") or "unknown").strip()[:120],
+                "schema_digest": str(item.get("schema_digest") or "unknown").strip()[:128],
+            }
+        )
+    return visible
+
+
 def _is_private_persona(record: Any) -> bool:
     tenant = record.tenant_id if isinstance(record, PersonaBody) else (record.get("tenant_id") if isinstance(record, dict) else None)
     if bool(tenant and str(tenant).strip()):
@@ -1872,7 +1943,9 @@ def create_app(
 
     @app.get("/api/personas/{persona_id}/action-capability")
     def action_capability(
-        persona_id: str, run_purpose: str = "daily_cycle",
+        persona_id: str,
+        run_purpose: str = "daily_cycle",
+        snapshot_id: str | None = Query(default=None),
         required_data: list[str] = Query(default=[]),
         authorization: str | None = Header(default=None),
         tenant_id: str = Header(alias="X-Tenant-Id"),
@@ -1882,15 +1955,55 @@ def create_app(
             persona = persistent_owner.get(persona_id).model_dump(mode="json")
             if persona.get("tenant_id") != admitted:
                 raise HTTPException(status_code=404, detail="Persona not found")
+            explicit_snapshot_id = str(snapshot_id or "").strip() or None
             try:
-                snapshot = persistent_capability_owner.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
+                if explicit_snapshot_id is not None:
+                    raw_snapshot = persistent_capability_owner.get(explicit_snapshot_id).model_dump(mode="json")
+                    snap_meta = raw_snapshot.get("metadata") if isinstance(raw_snapshot.get("metadata"), Mapping) else {}
+                    snap_tenant = str(snap_meta.get("tenant_id") or "").strip()
+                    if raw_snapshot.get("persona_id") != persona_id or (snap_tenant and snap_tenant != admitted):
+                        raise HTTPException(status_code=404, detail="Capability snapshot not found")
+                    snapshot = raw_snapshot
+                else:
+                    snapshot = persistent_capability_owner.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
             except CapabilitySnapshotNotFound:
+                if explicit_snapshot_id is not None:
+                    raise HTTPException(status_code=404, detail="Capability snapshot not found")
                 snapshot = None
+            except HTTPException:
+                raise
             except Exception:
                 return evaluate_participant_action_capability(persona, None, owner_available=False)
-            return evaluate_participant_action_capability(
+            evaluated = evaluate_participant_action_capability(
                 persona, snapshot, run_purpose=run_purpose,
                 requirements={"required_data": required_data}, resolver=action_policy_resolver)
+            if snapshot is not None:
+                snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+                persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+                evaluated.setdefault("snapshot_id", snapshot.get("snapshot_id"))
+                evaluated["snapshot_binding"] = "explicit_snapshot_id" if explicit_snapshot_id else "latest_for_purpose"
+                evaluated["generated_at"] = snapshot.get("generated_at")
+                evaluated["restrictions"] = list(snapshot.get("restrictions") or [])
+                evaluated["source_refs"] = list(snapshot.get("source_refs") or [])
+                evaluated["effective_skills"] = list(snapshot.get("effective_skills") or [])
+                evaluated["snapshot_effective_tools"] = list(snapshot.get("effective_tools") or [])
+                evaluated["capabilities"] = list(snapshot.get("capabilities") or [])
+                evaluated["allowed_capabilities"] = list(snapshot.get("allowed_capabilities") or [])
+                evaluated["profile_revision"] = (
+                    str(snap_meta.get("profile_revision") or persona_meta.get("profile_revision") or "").strip() or None
+                )
+                evaluated["expires_at"] = snap_meta.get("expires_at")
+                evaluated["access_status"] = snap_meta.get("access_status")
+                raw_tool_pins = snap_meta.get("tool_pins")
+                evaluated["tool_pins"] = (
+                    {str(k): dict(v) for k, v in raw_tool_pins.items() if isinstance(v, Mapping)}
+                    if isinstance(raw_tool_pins, Mapping)
+                    else {}
+                )
+                evaluated["requestable_capabilities"] = _filter_disclosable_requestable_capabilities(
+                    snap_meta.get("requestable_capabilities"), admitted
+                )
+            return evaluated
         except PersonaAuthorityError as exc:
             raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc
         except PersonaNotFound as exc:
@@ -2064,15 +2177,50 @@ def create_app(
         except PersonaOwnerError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    def _authorize_snapshot_read(
+        snapshot: CapabilitySnapshotBody,
+        raw_persona: Mapping[str, Any] | None,
+        authorization: str | None,
+        tenant_id: str | None,
+    ) -> None:
+        snap_meta = snapshot.metadata if isinstance(snapshot.metadata, Mapping) else {}
+        snap_tenant = str(snap_meta.get("tenant_id") or "").strip()
+        persona_tenant = str((raw_persona or {}).get("tenant_id") or "").strip()
+        has_private = bool(raw_persona and _is_private_persona(raw_persona)) or bool(snap_tenant)
+        if not authorization:
+            if tenant_id or has_private:
+                raise HTTPException(status_code=401, detail="UNAUTHORIZED: Missing authorization")
+            return
+        try:
+            authority = _authenticate_persona_read(authorization)
+            if tenant_id or (has_private and authority.token_kind != "service"):
+                _, admitted = resolve_persona_tenant_scope(authorization, tenant_id, authority=authority)
+                if (persona_tenant and persona_tenant != admitted) or (snap_tenant and snap_tenant != admitted):
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Capability snapshot {snapshot.snapshot_id!r} not found",
+                    )
+                if has_private and not persona_tenant and not snap_tenant:
+                    raise HTTPException(status_code=403, detail="FORBIDDEN: Snapshot has no tenant binding")
+        except PersonaAuthorityError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc
+
     @app.get(
         "/api/capability-snapshots/{snapshot_id}",
         response_model=CapabilitySnapshotBody,
     )
-    def get_capability_snapshot(snapshot_id: str) -> CapabilitySnapshotBody:
+    def get_capability_snapshot(
+        snapshot_id: str,
+        authorization: str | None = Header(default=None),
+        tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+    ) -> CapabilitySnapshotBody:
         try:
-            return persistent_capability_owner.get(snapshot_id)
+            snapshot = persistent_capability_owner.get(snapshot_id)
         except CapabilitySnapshotNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raw_persona = persistent_owner._records.get(snapshot.persona_id)
+        _authorize_snapshot_read(snapshot, raw_persona, authorization, tenant_id)
+        return snapshot
 
     @app.get(
         "/api/personas/{persona_id}/capability-snapshot",
@@ -2080,12 +2228,19 @@ def create_app(
     )
     def get_capability_snapshot_for_persona(
         persona_id: str,
+        run_purpose: str | None = Query(default=None),
+        authorization: str | None = Header(default=None),
+        tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
     ) -> CapabilitySnapshotBody:
         try:
-            persistent_owner.get(persona_id)
-            return persistent_capability_owner.get_for_persona(persona_id)
+            raw_persona = persistent_owner._records.get(persona_id)
+            if raw_persona is None:
+                raise PersonaNotFound(f"Persona {persona_id!r} not found")
+            snapshot = persistent_capability_owner.get_for_persona(persona_id, run_purpose)
         except (PersonaNotFound, CapabilitySnapshotNotFound) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        _authorize_snapshot_read(snapshot, raw_persona, authorization, tenant_id)
+        return snapshot
 
     @app.get("/api/personas/{persona_id}/training-target")
     def get_persona_training_target(
