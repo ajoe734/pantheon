@@ -35,26 +35,34 @@ from services.source_ingestion.survivorship_attestation import attest_daily_bars
 
 FAMILY_TRIAL_BUDGET = 500
 RUN_BUDGET = 50
-# Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125):
+# Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125, re-derived by
+# TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
 # 1. Memory guard: peak RSS of evaluate_template_candidate is not driven by symbols x days alone. Measured in a
-#    standalone Python 3.12 process on the dev VM over recorded TWSE series (KMID): the interpreter baseline before
-#    evaluation is 118 MiB (123,731,968 B), 2x680 peaked at 364 MiB (381,681,664 B, +246 MiB) and 10x520 peaked at
-#    316 MiB (+198 MiB). One evaluation therefore adds up to 246 MiB (257,949,696 B) over the process baseline.
+#    standalone Python 3.12 process on the dev VM over the recorded top-60/61 two-year TWSE export (numeric codes,
+#    qlib_alpha158:KMID compiled by compile_template with the default whole_governed_tw_boundary.v1 screen, the real
+#    §10 gate): interpreter baseline before evaluation 115.3-116.7 MB; 60x487 and 61x487 each peaked at +322.4 to
+#    +323.2 MiB (largest 338,949,000 B). One evaluation therefore adds up to 324 MiB (339,738,624 B) over the process
+#    baseline (before the replay it was 246 MiB, measured at 2x680, when 60x485 could not run at all).
 #    Before evaluating, we read process RSS (/proc/self/statm) and the container memory limit (/sys/fs/cgroup/memory.max,
 #    falling back to RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the 1024 MiB compose limit of research-orchestrator-svc)
-#    and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 246 MiB exceeds 90% of the limit
+#    and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 324 MiB exceeds 90% of the limit
 #    (or when RSS or the limit is unreadable).
-# 2. Symbol-day guard (second bound): the registry replays the screen once per trading day over the whole market
-#    (43.6 s for 2x520, 161.6 s for 5x520, 286.6 s for 10x520 at ~90 MiB). 10x520 = 5200 symbol-days remains the second
-#    bound; a boundary above either guard is refused before compiling or spending a family trial, never truncated.
-# Service cap measured with the governed dataset loaded and one 60x485 real backtest; see task evidence.
+# 2. Symbol-day guard (second bound): the replay is linear in bars (per symbol-day cost 0.185 ms at 240 days and
+#    0.210 ms at 485 days, ratio 1.13); one full evaluation took 13.1-13.9 s at 60x487/61x487 (29,220-29,707
+#    symbol-days, 0.45-0.47 ms per symbol-day including the gate), against the 287 s at which the former 10x520 bound
+#    (5,200 symbol-days, per-day replay) was measured. Time alone would allow about 600,000 symbol-days, but the memory
+#    increment above is only measured up to 29,707 symbol-days, so the bound is 30,000 (the hosted 60x500 boundary is
+#    admitted, +1.0% over the largest measured boundary, and runs about 14 s); a boundary above either guard is
+#    refused before compiling or spending a family trial, never truncated.
+# Service cap measured with the governed dataset loaded and one 60x485 real backtest; see task evidence
+# (docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json).
 # The source-attestation preflight runs before either resource guard.
-EVALUATION_MEMORY_INCREMENT_BYTES = 246 * 1024 * 1024
+EVALUATION_MEMORY_INCREMENT_BYTES = 324 * 1024 * 1024
 DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
-MAX_EVALUATION_SYMBOL_DAYS = 5200
+MAX_EVALUATION_SYMBOL_DAYS = 30000
 _UNSET = object()
 # Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
 # hosted combined cold read took 64.399 s; allow 25.601 s margin (39.8%). No
