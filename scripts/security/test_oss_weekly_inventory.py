@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.security import oss_weekly_inventory as inv
 from scripts.security.dependabot_reachability import flatten_alert_pages
@@ -65,20 +68,121 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             inv.http_json("https://evil.example.com/x")
 
-    def test_size_cap_marks_truncation_incomplete(self) -> None:
-        report = {"components": [{"x": "y" * 100} for _ in range(100)], "truncated": False}
-        out = inv.enforce_cap(report, cap=2000)
-        self.assertTrue(out["truncated"] and out["incomplete"])
-        self.assertLess(len(json.dumps(out)), 2100)
+    def test_size_cap_bounds_exact_cli_bytes(self) -> None:
+        for cap in (2000, 2163, 5000):
+            report = {"week": "2026-W49", "unavailable": ["x"], "truncated": False,
+                      "components": [{"x": "y" * 100} for _ in range(100)],
+                      "images": [{"i": "z" * 50} for _ in range(20)], "actions": [], "lock_files": []}
+            out = inv.enforce_cap(report, cap=cap)
+            self.assertLessEqual(len(inv.serialize(out)), cap)
+            self.assertTrue(out["truncated"] and out["incomplete"])
+            self.assertEqual(out["kept_counts"]["components"], len(out["components"]))
+            self.assertEqual(out["truncated_counts"]["components"], 100)
+
+    def test_cli_output_file_is_within_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            make_repo(root)
+            (root / "dependencies/locks/big.txt").write_text(
+                "".join(f"pkg{i}==1.0.{i}\n" for i in range(400)))
+            out = root / "r.json"
+            with mock.patch.object(inv, "MAX_BYTES", 6000), contextlib.redirect_stdout(io.StringIO()):
+                rc = inv.main(["--repo-root", d, "--today", "2026-12-02", "--json-output", str(out)])
+            self.assertEqual(rc, 0)
+            self.assertLessEqual(out.stat().st_size, 6000)
+            data = json.loads(out.read_text())
+            self.assertTrue(data["incomplete"])
+            self.assertEqual(data["previous"], {"status": "missing"})
+
+    def test_untruncated_report_is_not_incomplete(self) -> None:
+        report = {"components": [], "truncated": False}
+        self.assertNotIn("incomplete", inv.enforce_cap(report, cap=1000))
+
+    def test_metadata_over_cap_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            inv.enforce_cap({"meta": "m" * 500, "components": []}, cap=100)
 
     def test_staleness(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "r.json"
             self.assertEqual(inv.staleness(p, TODAY)["status"], "missing")
+            self.assertEqual(inv.staleness(None, TODAY)["status"], "missing")
+            p.write_text("not json")
+            self.assertEqual(inv.staleness(p, TODAY)["status"], "unreadable")
             p.write_text(json.dumps({"generated_on": "2026-11-20", "week": "x"}))
             self.assertEqual(inv.staleness(p, TODAY)["status"], "stale")
-            p.write_text(json.dumps({"generated_on": "2026-12-01", "week": "x"}))
-            self.assertEqual(inv.staleness(p, TODAY)["status"], "fresh")
+            p.write_text(json.dumps({"generated_on": "2026-11-25", "week": "x", "incomplete": True}))
+            fresh = inv.staleness(p, TODAY)
+            self.assertEqual((fresh["status"], fresh["complete"]), ("fresh", False))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(inv.main(["--today", "2026-12-02", "--check-staleness", str(p)]), 0)
+                self.assertEqual(inv.main(["--today", "2026-12-20", "--check-staleness", str(p)]), 3)
+                self.assertEqual(inv.main(["--today", "2026-12-02", "--check-staleness",
+                                           str(Path(d) / "none.json")]), 3)
+
+    def test_previous_report_embedded(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            make_repo(Path(d))
+            prev = Path(d) / "prev.json"
+            prev.write_text(json.dumps({"generated_on": "2026-11-17", "week": "2026-W47"}))
+            r = inv.build_report(Path(d), TODAY, None, "sha", 10, previous=prev, environment="e")
+        self.assertEqual(r["previous"]["status"], "stale")  # missed W48 is explicit
+        self.assertEqual((r["artifact_name"], r["environment"]), ("oss-weekly-inventory-2026-W49", "e"))
+
+
+def art(i: int, week: str, created: str, run: int, branch: str = "dev", expired: bool = False) -> dict:
+    return {"id": i, "name": inv.ARTIFACT_PREFIX + week, "created_at": created, "expired": expired,
+            "workflow_run": {"id": run, "head_branch": branch, "head_sha": f"s{i}"}}
+
+
+class SupersessionTests(unittest.TestCase):
+    def test_window_names_span_year_boundary(self) -> None:
+        names = inv.window_names(dt.date(2027, 1, 5))
+        self.assertEqual(names[0], "oss-weekly-inventory-2027-W01")
+        self.assertEqual(names[1], "oss-weekly-inventory-2026-W53")
+        self.assertEqual(len(names), inv.MAX_LIVE_WEEKS + 1)
+
+    def test_same_week_reruns_keep_current_run_only(self) -> None:
+        listing = [art(1, "2026-W49", "2026-12-01T01:00:00Z", 10),
+                   art(2, "2026-W49", "2026-12-02T05:00:00Z", 11),
+                   art(3, "2026-W49", "2026-12-02T06:00:00Z", 12),
+                   art(4, "2026-W48", "2026-11-24T01:00:00Z", 9)]
+        plan = inv.plan_artifacts(listing, TODAY, current_run_id=11)
+        self.assertEqual([k["id"] for k in plan["keep"]], [2, 4])
+        self.assertEqual(sorted(x["id"] for x in plan["delete"]), [1, 3])
+        self.assertEqual(plan["previous"]["id"], 4)
+
+    def test_pre_upload_selects_newest_prior_report(self) -> None:
+        listing = [art(1, "2026-W48", "2026-11-24T01:00:00Z", 9),
+                   art(2, "2026-W48", "2026-11-25T01:00:00Z", 8)]
+        plan = inv.plan_artifacts(listing, TODAY)
+        self.assertEqual((plan["previous"]["id"], plan["previous"]["run_id"]), (2, 8))
+        # mid-week rerun after this week's scheduled run compares against it
+        listing.append(art(5, "2026-W49", "2026-12-01T01:00:00Z", 10))
+        self.assertEqual(inv.plan_artifacts(listing, TODAY)["previous"]["id"], 5)
+
+    def test_live_count_capped_and_other_branches_deleted(self) -> None:
+        listing = [art(i, f"2026-W{49 - i:02d}", f"2026-11-{28 - i:02d}T00:00:00Z", 100 + i)
+                   for i in range(7)]
+        listing.append(art(50, "2026-W49", "2026-12-02T00:00:00Z", 200, branch="feature"))
+        listing.append(art(51, "2026-W40", "2026-10-01T00:00:00Z", 201, expired=True))
+        listing.append({"id": 52, "name": "unrelated", "workflow_run": {}})
+        plan = inv.plan_artifacts(listing + listing[:1], TODAY, current_run_id=100)
+        self.assertEqual(len(plan["keep"]), inv.MAX_LIVE_WEEKS)
+        self.assertEqual(sorted(x["id"] for x in plan["delete"]), [5, 6, 50])
+
+    def test_no_previous_is_none(self) -> None:
+        self.assertIsNone(inv.plan_artifacts([], TODAY)["previous"])
+
+    def test_cli_plan_accepts_api_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "l.json"
+            p.write_text(json.dumps([{"total_count": 1, "artifacts": [art(1, "2026-W48", "x", 9)]},
+                                     {"total_count": 0, "artifacts": []}]))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(inv.main(["--today", "2026-12-02", "--plan-artifacts", str(p)]), 0)
+            self.assertEqual(json.loads(buf.getvalue())["previous"]["id"], 1)
 
     def test_deployed_receipt_readback(self) -> None:
         with tempfile.TemporaryDirectory() as d:

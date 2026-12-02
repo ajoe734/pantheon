@@ -25,6 +25,11 @@ on:
     # Weekly OSS inventory: Tuesday 01:00 UTC = 09:00 Asia/Taipei
     - cron: "0 1 * * 2"
   workflow_dispatch:
+    inputs:
+      allow_missing_previous:
+        description: "Weekly OSS inventory: accept a missing previous report (first run only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -77,10 +82,23 @@ jobs:
 
   weekly-oss-inventory:
     # Separate from the daily security gate: failure here never changes it.
+    # Storage bound: one artifact per ISO week (same-week reruns are deleted
+    # after upload), at most 5 weeks live, each <= 10 MiB, 30-day retention,
+    # dev only, serialized by concurrency, <= 3 manual dispatches per UTC day.
     name: Weekly OSS inventory
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 1 * * 2'
+    if: github.ref == 'refs/heads/dev' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '0 1 * * 2')
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    concurrency:
+      group: oss-weekly-inventory
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INV: scripts/security/oss_weekly_inventory.py
+      MAX_DISPATCH_PER_DAY: "3"
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -90,21 +108,98 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Bound manual reruns per day
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          n="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow dependency-alert-reachability.yml \
+            --event workflow_dispatch --created ">=$(date -u +%F)" --limit 50 --json databaseId --jq length)"
+          echo "manual dispatches today (UTC, incl. this run): $n / $MAX_DISPATCH_PER_DAY" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$n" -gt "$MAX_DISPATCH_PER_DAY" ]; then
+            echo "::error::weekly OSS inventory manual dispatch limit reached for today"
+            exit 1
+          fi
+
+      - name: Select previous weekly report
+        id: select
+        run: |
+          today="$(date -u +%F)"
+          echo "TODAY=$today" >> "$GITHUB_ENV"
+          : > "$RUNNER_TEMP/pages.json"
+          for name in $(python "$INV" --today "$today" --window-names); do
+            gh api --paginate "/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=100" \
+              >> "$RUNNER_TEMP/pages.json"
+          done
+          jq -s . "$RUNNER_TEMP/pages.json" > "$RUNNER_TEMP/listing.json"
+          python "$INV" --today "$today" --plan-artifacts "$RUNNER_TEMP/listing.json" > "$RUNNER_TEMP/plan.json"
+          echo "name=$(jq -r .current_name "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/previous"
+          prev_run="$(jq -r '.previous.run_id // empty' "$RUNNER_TEMP/plan.json")"
+          prev_name="$(jq -r '.previous.name // empty' "$RUNNER_TEMP/plan.json")"
+          if [ -n "$prev_run" ]; then
+            echo "previous report: $prev_name from run $prev_run" | tee -a "$GITHUB_STEP_SUMMARY"
+            # A failed download leaves the file absent, which the gate reports as missing.
+            gh run download "$prev_run" --repo "$GITHUB_REPOSITORY" --name "$prev_name" \
+              --dir "$RUNNER_TEMP/previous" || echo "::warning::previous report download failed"
+          else
+            echo "previous report: none within the 5 live weeks" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Build bounded weekly inventory
         run: |
-          python scripts/security/oss_weekly_inventory.py \
+          python "$INV" \
             --repo-root "$GITHUB_WORKSPACE" \
             --head-sha "$GITHUB_SHA" \
+            --today "$TODAY" \
+            --environment "github-hosted/${{ runner.os }}/$GITHUB_REF/${{ github.event_name }}" \
             --online \
+            --previous-report "$RUNNER_TEMP/previous/oss-weekly-inventory.json" \
             --deployed-receipt docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/live_probe_summary.json \
             --json-output "$RUNNER_TEMP/oss-weekly-inventory.json" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           test "$(stat -c %s "$RUNNER_TEMP/oss-weekly-inventory.json")" -le 10485760
 
-      - name: Upload weekly inventory (same-week reruns supersede)
+      - name: Upload weekly inventory
         uses: actions/upload-artifact@v4
         with:
-          name: oss-weekly-inventory-${{ github.run_id }}
+          name: ${{ steps.select.outputs.name }}
           path: ${{ runner.temp }}/oss-weekly-inventory.json
           if-no-files-found: error
           retention-days: 30
+
+      - name: Supersede same-week and over-count artifacts
+        run: |
+          : > "$RUNNER_TEMP/pages.json"
+          for name in $(python "$INV" --today "$TODAY" --window-names); do
+            gh api --paginate "/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=100" \
+              >> "$RUNNER_TEMP/pages.json"
+          done
+          jq -s . "$RUNNER_TEMP/pages.json" > "$RUNNER_TEMP/listing.json"
+          python "$INV" --today "$TODAY" --plan-artifacts "$RUNNER_TEMP/listing.json" \
+            --current-run-id "$GITHUB_RUN_ID" > "$RUNNER_TEMP/plan.json"
+          jq -e --argjson run "$GITHUB_RUN_ID" \
+            '.current_name as $c | [.keep[] | select(.run_id == $run and .name == $c)] | length == 1' \
+            "$RUNNER_TEMP/plan.json" >/dev/null \
+            || { echo "::error::this run's artifact is not the kept one for its week"; exit 1; }
+          for id in $(jq -r '.delete[].id' "$RUNNER_TEMP/plan.json"); do
+            gh api -X DELETE "/repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done
+          echo "live weekly reports: $(jq '.keep | length' "$RUNNER_TEMP/plan.json"); deleted: $(jq '.delete | length' "$RUNNER_TEMP/plan.json")" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail on missing or stale previous report
+        env:
+          ALLOW_MISSING: ${{ inputs.allow_missing_previous && 'true' || 'false' }}
+        run: |
+          set +e
+          result="$(python "$INV" --today "$TODAY" --check-staleness "$RUNNER_TEMP/previous/oss-weekly-inventory.json")"
+          rc=$?
+          set -e
+          echo "previous report check: $result" | tee -a "$GITHUB_STEP_SUMMARY"
+          status="$(echo "$result" | jq -r .status)"
+          if [ "$rc" -eq 0 ]; then exit 0; fi
+          if [ "$status" = "missing" ] && [ "$ALLOW_MISSING" = "true" ]; then
+            echo "::warning::previous weekly report missing; accepted by allow_missing_previous"
+            exit 0
+          fi
+          echo "::error::previous weekly report is $status (missed schedule or lost artifact)"
+          exit 1

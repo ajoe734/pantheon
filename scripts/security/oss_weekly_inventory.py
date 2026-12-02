@@ -5,8 +5,10 @@ Recomputes, from the current checkout, what is declared/locked/built (Python
 constraints + locks, Dockerfile/compose images, GitHub Actions) and optionally
 resolves the official latest stable release from allowlisted registries.
 Unknown states are separate fields, never blank success. Output is a single
-bounded JSON artifact (default cap 10 MiB) keyed by ISO week so same-week
-reruns supersede; a staleness check marks missing/old reports explicitly.
+bounded JSON artifact (cap 10 MiB on the exact written bytes) named by ISO
+week; plan_artifacts() selects the previous week's report and the same-week /
+over-count artifacts the workflow deletes, and staleness() marks a missing,
+unreadable or old previous report explicitly.
 Read-only: never bumps pins, deploys, or approves anything.
 """
 
@@ -25,6 +27,9 @@ from typing import Any, Callable
 
 MAX_BYTES = 10 * 1024 * 1024
 STALE_AFTER_DAYS = 8
+ARTIFACT_PREFIX = "oss-weekly-inventory-"
+MAX_LIVE_WEEKS = 5  # 30-day retention spans at most 5 ISO weeks
+REPORT_BRANCH = "dev"
 ALLOWED_HOSTS = {"pypi.org", "registry.npmjs.org"}
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 PIN_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)(?:\[[^]]+\])?\s*==\s*([^\s;#\\]+)")
@@ -178,7 +183,8 @@ def decide(comp: dict) -> str:
 
 def build_report(root: Path, today: dt.date, fetch: Fetcher | None, head_sha: str,
                  max_lookups: int, owners_hint: str = "see OSS_INTEGRATION_CHECKLIST.md",
-                 receipt: Path | None = None) -> dict:
+                 receipt: Path | None = None, previous: Path | None = None,
+                 environment: str = "unknown") -> dict:
     files, comps = scan_python(root)
     images, actions = scan_images(root), scan_actions(root)
     # one lookup per distinct package; constraints are the shared baseline
@@ -209,7 +215,11 @@ def build_report(root: Path, today: dt.date, fetch: Fetcher | None, head_sha: st
         "week": iso_week(today),
         "generated_on": today.isoformat(),
         "head_sha": head_sha,
-        "supersedes": "same-week reruns replace earlier reports (same artifact name)",
+        "artifact_name": artifact_name(today),
+        "environment": environment,
+        "supersedes": "same-week reruns replace earlier reports: the workflow deletes older "
+                      "artifacts with the same week name (plan_artifacts)",
+        "previous": staleness(previous, today),
         "next_check": (today + dt.timedelta(days=7)).isoformat(),
         "lock_files": files,
         "counts": {"python_components": len(comps), "images": len(images),
@@ -256,29 +266,128 @@ def deployed_readback(receipt: Path | None, root: Path, today: dt.date) -> dict:
     return out
 
 
-def enforce_cap(report: dict, cap: int = MAX_BYTES) -> dict:
-    """Drop lock-transitive rows first, mark truncation explicitly."""
-    def size() -> int:
-        return len(json.dumps(report, sort_keys=True).encode())
-    if size() <= cap:
+def serialize(report: dict) -> bytes:
+    """The exact bytes the CLI writes; the size cap is measured on these."""
+    return (json.dumps(report, indent=1, sort_keys=True) + "\n").encode()
+
+
+TRUNCATABLE = ("components", "images", "actions", "lock_files")
+
+
+def enforce_cap(report: dict, cap: int | None = None) -> dict:
+    """Bound the final serialized bytes (metadata included) to ``cap``.
+
+    Rows are dropped from the tail of each collection in TRUNCATABLE order
+    (lock-transitive Python rows first); truncation is explicit and marks the
+    report incomplete. Raises ValueError if metadata alone exceeds the cap.
+    """
+    cap = MAX_BYTES if cap is None else cap
+    if len(serialize(report)) <= cap:
         return report
     report["truncated"] = True
     report["incomplete"] = True  # truncated report cannot be judged complete
-    comps = report["components"]
-    while comps and size() > cap:
-        comps.pop()
-    report["truncated_note"] = "components truncated to fit size cap"
+    report["truncated_note"] = "rows dropped from the tail to fit the size cap"
+    report["truncated_counts"] = {k: len(report.get(k, [])) for k in TRUNCATABLE}
+    for key in TRUNCATABLE:
+        rows = report.get(key, [])
+        if len(serialize(report)) <= cap:
+            break
+        full = list(rows)
+        lo, hi = 0, len(full)  # largest prefix that fits (binary search)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            report[key] = full[:mid]
+            if len(serialize(report)) <= cap:
+                lo = mid
+            else:
+                hi = mid - 1
+        report[key] = full[:lo]
+    report["kept_counts"] = {k: len(report.get(k, [])) for k in TRUNCATABLE}
+    if len(serialize(report)) > cap:
+        # kept_counts added a few bytes; trim one more row at a time if needed
+        for key in reversed(TRUNCATABLE):
+            while report.get(key) and len(serialize(report)) > cap:
+                report[key].pop()
+                report["kept_counts"][key] = len(report[key])
+    if len(serialize(report)) > cap:
+        raise ValueError("report metadata alone exceeds size cap")
     return report
 
 
 def staleness(report_path: Path | None, today: dt.date) -> dict:
     if report_path is None or not report_path.is_file():
         return {"status": "missing"}
-    data = json.loads(report_path.read_text(encoding="utf-8"))
-    gen = dt.date.fromisoformat(data["generated_on"])
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        gen = dt.date.fromisoformat(data["generated_on"])
+    except (ValueError, KeyError, TypeError) as exc:
+        return {"status": "unreadable", "reason": type(exc).__name__}
     age = (today - gen).days
     return {"status": "stale" if age > STALE_AFTER_DAYS else "fresh", "age_days": age,
-            "week": data.get("week"), "complete": not data.get("incomplete", False)}
+            "week": data.get("week"), "head_sha": data.get("head_sha"),
+            "complete": not data.get("incomplete", False)}
+
+
+def artifact_name(day: dt.date) -> str:
+    return ARTIFACT_PREFIX + iso_week(day)
+
+
+def window_names(today: dt.date, weeks: int = MAX_LIVE_WEEKS + 1) -> list[str]:
+    """Artifact names for this ISO week and the previous ``weeks - 1`` weeks.
+
+    The workflow queries the artifacts API once per name (exact ``name=``
+    filter), so the reader never pages through repository-wide artifacts.
+    """
+    return [artifact_name(today - dt.timedelta(weeks=i)) for i in range(weeks)]
+
+
+def plan_artifacts(listing: list[dict], today: dt.date, current_run_id: int | None = None,
+                   max_live: int = MAX_LIVE_WEEKS, branch: str = REPORT_BRANCH) -> dict:
+    """Select the previous report and the artifacts to delete.
+
+    * environment: only artifacts written by runs on ``branch`` are kept;
+    * same week: newest wins (the current run's artifact when given);
+    * count: at most ``max_live`` weeks stay live, older ones are deleted.
+    ``previous`` is the newest kept artifact not written by the current run,
+    from any week: a mid-week rerun compares against this week's scheduled
+    report, while a skipped schedule leaves an older (stale) previous.
+    """
+    current = artifact_name(today)
+
+    def mine(a: dict) -> bool:
+        return current_run_id is not None and (a.get("workflow_run") or {}).get("id") == current_run_id
+
+    seen: set[int] = set()
+    rows = []
+    for art in listing:
+        if not isinstance(art, dict) or art.get("expired") or art.get("id") in seen:
+            continue
+        if not str(art.get("name", "")).startswith(ARTIFACT_PREFIX):
+            continue
+        seen.add(art["id"])
+        rows.append(art)
+    delete = [a for a in rows if (a.get("workflow_run") or {}).get("head_branch") != branch]
+    rows = [a for a in rows if a not in delete]
+    by_week: dict[str, list[dict]] = {}
+    for art in rows:
+        by_week.setdefault(art["name"], []).append(art)
+    kept: dict[str, dict] = {}
+    for name, arts in by_week.items():
+        arts.sort(key=lambda a: (mine(a), a.get("created_at", ""), a["id"]), reverse=True)
+        kept[name] = arts[0]
+        delete.extend(arts[1:])
+    weeks = sorted(kept, reverse=True)  # names embed YYYY-Www, so lexical == chronological
+    for name in weeks[max_live:]:
+        delete.append(kept.pop(name))
+    others = [a for a in kept.values() if not mine(a)]
+    prev = max(others, key=lambda a: (a.get("created_at", ""), a["id"])) if others else None
+    brief = lambda a: {"id": a["id"], "name": a["name"], "created_at": a.get("created_at"),  # noqa: E731
+                       "run_id": (a.get("workflow_run") or {}).get("id"),
+                       "head_sha": (a.get("workflow_run") or {}).get("head_sha")}
+    return {"current_name": current,
+            "previous": brief(prev) if prev else None,
+            "keep": [brief(kept[n]) for n in sorted(kept, reverse=True)],
+            "delete": [brief(a) for a in delete]}
 
 
 def to_markdown(report: dict) -> str:
@@ -292,6 +401,9 @@ def to_markdown(report: dict) -> str:
              f"- truncated: {report['truncated']}",
              "- dispositions: " + ", ".join(f"{k}={v}" for k, v in sorted(disp.items())),
              "- unavailable: " + "; ".join(report["unavailable"])]
+    pv = report.get("previous", {})
+    lines.append(f"- previous report: {pv.get('status')}"
+                 + (f" (week {pv.get('week')}, age {pv.get('age_days')}d)" if "age_days" in pv else ""))
     d = report.get("deployed", {})
     lines.append(f"- deployed readback: {d.get('status')} "
                  + (f"(sha `{str(d.get('pantheon_sha'))[:12]}`, gateway {d.get('gateway_openclaw_version')}, "
@@ -311,17 +423,34 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--deployed-receipt", type=Path,
                    help="P0-A live_probe_summary.json (repo-relative) for deployed runner/digest readback")
     p.add_argument("--check-staleness", type=Path, help="previous report path; exit 3 if missing/stale")
+    p.add_argument("--previous-report", type=Path, help="previous week's report, embedded as `previous`")
+    p.add_argument("--environment", default="unknown", help="e.g. github-hosted/ubuntu-latest/refs/heads/dev")
+    p.add_argument("--window-names", action="store_true", help="print artifact names to query, one per line")
+    p.add_argument("--plan-artifacts", type=Path,
+                   help="JSON list of artifact objects (or of {artifacts:[...]} pages); prints the plan")
+    p.add_argument("--current-run-id", type=int)
     a = p.parse_args(argv)
     today = dt.date.fromisoformat(a.today) if a.today else dt.datetime.now(dt.timezone.utc).date()
+    if a.window_names:
+        print("\n".join(window_names(today)))
+        return 0
+    if a.plan_artifacts is not None:
+        raw = json.loads(a.plan_artifacts.read_text(encoding="utf-8") or "[]")
+        listing = []
+        for item in raw if isinstance(raw, list) else [raw]:
+            listing.extend(item["artifacts"] if isinstance(item, dict) and "artifacts" in item else [item])
+        print(json.dumps(plan_artifacts(listing, today, a.current_run_id), sort_keys=True))
+        return 0
     if a.check_staleness is not None:
         s = staleness(a.check_staleness, today)
         print(json.dumps(s))
         return 0 if s["status"] == "fresh" else 3
     report = build_report(a.repo_root.resolve(), today, http_json if a.online else None,
-                          a.head_sha, a.max_lookups, receipt=a.deployed_receipt)
+                          a.head_sha, a.max_lookups, receipt=a.deployed_receipt,
+                          previous=a.previous_report, environment=a.environment)
     print(to_markdown(report))
     if a.json_output:
-        a.json_output.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        a.json_output.write_bytes(serialize(report))
     return 0
 
 
