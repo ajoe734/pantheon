@@ -17,7 +17,7 @@ preordered = False
         result = summary([current, backfill], preordered=preordered, runs=[run])
 >       assert result["source_timestamp"] == CURRENT
 E       AssertionError: assert '2025-12-02T06:00:00Z' == '2026-12-02T06:00:00Z'
-E         
+E
 E         - 2026-12-02T06:00:00Z
 E         ?    ^
 E         + 2025-12-02T06:00:00Z
@@ -41,7 +41,7 @@ preordered = True
         result = summary([current, backfill], preordered=preordered, runs=[run])
 >       assert result["source_timestamp"] == CURRENT
 E       AssertionError: assert '2025-12-02T06:00:00Z' == '2026-12-02T06:00:00Z'
-E         
+E
 E         - 2026-12-02T06:00:00Z
 E         ?    ^
 E         + 2025-12-02T06:00:00Z
@@ -59,7 +59,7 @@ timestamp = '2026-12-02T16:15:01Z'
         result = summary([current, invalid])
 >       assert result["source_timestamp"] == CURRENT
 E       AssertionError: assert '2026-12-02T16:15:01Z' == '2026-12-02T06:00:00Z'
-E         
+E
 E         - 2026-12-02T06:00:00Z
 E         ?            ^  ^^  ^
 E         + 2026-12-02T16:15:01Z
@@ -77,7 +77,7 @@ timestamp = 'not-a-date'
         result = summary([current, invalid])
 >       assert result["source_timestamp"] == CURRENT
 E       AssertionError: assert 'not-a-date' == '2026-12-02T06:00:00Z'
-E         
+E
 E         - 2026-12-02T06:00:00Z
 E         + not-a-date
 
@@ -106,7 +106,7 @@ _____ test_chooses_maximum_timestamp_across_all_successes_not_first_valid ______
         ]
 >       assert summary(list(reversed(receipts)))["source_timestamp"] == CURRENT
 E       AssertionError: assert '2025-12-02T06:00:00Z' == '2026-12-02T06:00:00Z'
-E         
+E
 E         - 2026-12-02T06:00:00Z
 E         ?    ^
 E         + 2025-12-02T06:00:00Z
@@ -125,7 +125,7 @@ timestamp = None, status = 'missing'
         result = summary([item])
 >       assert result["source_timestamp_status"] == status
 E       AssertionError: assert 'valid' == 'missing'
-E         
+E
 E         - missing
 E         + valid
 
@@ -139,7 +139,7 @@ ________ test_uses_parsed_time_not_lexical_order_and_revalidates_status ________
         result = summary([current, backfill])
 >       assert result["source_timestamp"] == current.source_timestamp
 E       AssertionError: assert '2026-12-02T05:59:59Z' == '2026-12-02T14:00:00+08:00'
-E         
+E
 E         - 2026-12-02T14:00:00+08:00
 E         + 2026-12-02T05:59:59Z
 

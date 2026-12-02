@@ -17,9 +17,10 @@
       "origin_dev_commit": "61046bd01bead95fa84aff1bfc37f2f676f61e84",
       "runtime_sha256": "0229e1bbe6b5454e0421cc4d0987623cab37480c438be1a5fdcfc246b72e81f3",
       "method": "Load the SHA-pinned original method via replay_hosted.baseline_method, replace only SourceIngestionRuntime._connector_freshness_summary_from_snapshot in the isolated pytest process, and run the new regression file.",
+      "command": ".venv-pantheon/bin/python3 -c 'import runpy,sys; from pathlib import Path; import pytest; from services.source_ingestion.runtime import SourceIngestionRuntime; probe=runpy.run_path(\"docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/replay_hosted.py\"); SourceIngestionRuntime._connector_freshness_summary_from_snapshot=probe[\"baseline_method\"](Path(\"/tmp/source-freshness-baseline-runtime.py\")); sys.exit(pytest.main([\"-q\",\"services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py\"]))'",
       "result": "8 failed, 18 passed (expected regression failures)",
       "exit_code": 1,
-      "output": "baseline-regression.log"
+      "output": "baseline-regression.log (terminal text with trailing whitespace removed)"
     },
     "fixed": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_receipt_tie_order.py services/source_ingestion/tests/test_registry_receipt_summary.py",
@@ -33,7 +34,7 @@
       "exit_code": 0,
       "output": "synthetic-replay.log"
     },
-    "diff_check": {"command": "git diff --check", "exit_code": 0}
+    "diff_check": {"command": "git diff --check origin/dev...HEAD", "exit_code": 0}
   },
   "hosted_acceptance": {
     "status": "pending",
