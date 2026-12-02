@@ -1,0 +1,62 @@
+{
+  "task_id": "SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "problem_class": "RC2: health that lies / source freshness; market-data owner cb4f6795",
+  "root_cause": "Freshness conflated completion order with source-data recency, so a later backfill hid current-session completed receipts.",
+  "change": "Select the maximum parsed, future-tolerance-valid source timestamp across completed receipts in one reverse pass. Keep latest-success, latest-run, receipt, failure, watermark and scheduling semantics. No valid timestamp remains stale, including a missing timestamp incorrectly labelled valid. Publication-based chip and FinMind paths retain their latest-completed-receipt contract.",
+  "scope": {
+    "shared_callers": 4,
+    "extra_store_reads": 0,
+    "selection_cost": "O(receipts already supplied) time, O(1) extra memory; existing ordering unchanged",
+    "runtime_writer_changes": false,
+    "hosted_access_by_worker": false
+  },
+  "validation": {
+    "baseline": {
+      "origin_dev_commit": "61046bd01bead95fa84aff1bfc37f2f676f61e84",
+      "runtime_sha256": "0229e1bbe6b5454e0421cc4d0987623cab37480c438be1a5fdcfc246b72e81f3",
+      "method": "Load the SHA-pinned original method via replay_hosted.baseline_method, replace only SourceIngestionRuntime._connector_freshness_summary_from_snapshot in the isolated pytest process, and run the new regression file.",
+      "result": "8 failed, 18 passed (expected regression failures)",
+      "exit_code": 1,
+      "output": "baseline-regression.log"
+    },
+    "fixed": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_receipt_tie_order.py services/source_ingestion/tests/test_registry_receipt_summary.py",
+      "result": "94 passed, 1 existing Starlette deprecation warning",
+      "exit_code": 0,
+      "output": "focused-tests.log"
+    },
+    "synthetic_replay": {
+      "command": ".venv-pantheon/bin/python3 docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/verify_replay_local.py --baseline-runtime /tmp/source-freshness-baseline-runtime.py",
+      "result": "Passed actual executable exits 0/1/77, historical cutoff, unchanged snapshot bytes; audit hook rejects file writes and network sockets. Synthetic local inputs only.",
+      "exit_code": 0,
+      "output": "synthetic-replay.log"
+    },
+    "diff_check": {"command": "git diff --check", "exit_code": 0}
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "market-data coordinator cb4f6795",
+    "trigger": "After the first Root serves the reviewed source change",
+    "probe": "replay_hosted.py",
+    "instructions": "README.md",
+    "network": "none",
+    "snapshot_mount": "read-only",
+    "now": "2026-12-02T16:10:00Z",
+    "required_result": "Pinned origin/dev code stale; served code fresh on identical actual incident snapshot; record terminal output, exit code, Root identity and immutable served image digest.",
+    "retention_caveat": "Exit 77 is unavailable evidence if retention removed the incident; use an existing incident snapshot, never trigger a collection to manufacture proof.",
+    "evidence_refs": []
+  },
+  "runtime_budget": {
+    "new_writer": false,
+    "recurring_cadence": "none",
+    "persistent_size_bytes": 0,
+    "persistent_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "No runtime files created. One manual read-only probe after delivery; Docker --rm removes its container. Local synthetic verification uses TemporaryDirectory cleanup. Fixed task evidence is retained in Git."
+  },
+  "residual_findings": [],
+  "remaining_delivery": "Independent Claude exact-head review, required CI and canonical supervisor integration remain pending; hosted replay is owned by cb4f6795. Local results do not claim merged, deployed or accepted."
+}

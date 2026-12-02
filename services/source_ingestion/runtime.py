@@ -1458,6 +1458,8 @@ class SourceIngestionRuntime:
                 source_timestamp_status = "future"
             elif source_timestamp_status in {"unknown", "missing", "invalid", "future"}:
                 source_timestamp_status = "valid"
+        elif not publication_based:
+            source_timestamp_status = "missing"
         latest_run_at = self._run_effective_at(latest_run) if latest_run else None
         latest_run_status = self._run_status_value(latest_run) if latest_run else None
         next_due_at: str | None = None

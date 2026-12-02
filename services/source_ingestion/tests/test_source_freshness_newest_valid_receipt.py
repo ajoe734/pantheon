@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from services.source_ingestion.runtime import SourceIngestionRuntime
+from services.source_ingestion.chip_publication_schedule import CHIP_PUBLICATION_SCHEDULES
 from services.source_ingestion.scheduler import IngestReceipt
 
 CONNECTOR = "collector-tw-twse-price-history"
@@ -26,7 +27,7 @@ def receipt(run_id, source_timestamp, finished_at, **changes):
     )
 
 
-def summary(receipts, *, preordered=False, connector_id=CONNECTOR, runs=()):
+def summary(receipts, *, preordered=False, connector_id=CONNECTOR, runs=(), latest_record=None):
     runtime = SourceIngestionRuntime.__new__(SourceIngestionRuntime)
     runtime.DEFAULT_STALE_THRESHOLD_SECONDS = 86400
     runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS = 300
@@ -34,7 +35,7 @@ def summary(receipts, *, preordered=False, connector_id=CONNECTOR, runs=()):
         connector_id, connector_metadata={},
         schedule=SimpleNamespace(enabled=True, interval_seconds=86400),
         watermark=None, runs=runs, receipts=receipts, now=NOW,
-        _preordered_receipts=preordered,
+        _preordered_receipts=preordered, latest_record=latest_record,
     )
 
 
@@ -113,8 +114,7 @@ def test_only_old_receipts_stay_stale():
     ("not-a-date", "invalid"), ("2027-12-02T06:00:00Z", "future"), (None, "missing"),
 ])
 def test_no_valid_receipt_keeps_diagnostic_and_does_not_claim_fresh(timestamp, status):
-    item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
-                   source_timestamp_status="missing" if timestamp is None else "valid")
+    item = receipt("invalid", timestamp, "2026-12-02T16:05:00Z")
     result = summary([item])
     assert result["source_timestamp_status"] == status
     assert result["age_seconds"] is None and result["stale"] is True
@@ -133,3 +133,30 @@ def test_fundamental_publication_path_keeps_latest_completed_receipt(connector_i
     backfill = receipt("backfill", OLD, "2026-12-02T16:05:00Z")
     result = summary([current, backfill], connector_id=connector_id)
     assert result["source_timestamp"] == OLD and result["stale"] is True
+
+
+@pytest.mark.parametrize("connector_id", CHIP_PUBLICATION_SCHEDULES)
+def test_chip_publication_path_keeps_latest_receipt_and_accepted_record_lineage(connector_id):
+    current = receipt("current", CURRENT, "2026-12-02T16:00:00Z")
+    backfill = receipt("backfill", OLD, "2026-12-02T16:05:00Z")
+    record = SimpleNamespace(metadata={"date": "2025-12-02", "source_ingest_run_id": "backfill"})
+    before_backfill = summary([backfill], connector_id=connector_id, latest_record=record)
+    with_current_history = summary([current, backfill], connector_id=connector_id, latest_record=record)
+    assert with_current_history == before_backfill
+    assert with_current_history["stale"] is True
+
+
+def test_uses_parsed_time_not_lexical_order_and_revalidates_status():
+    current = replace(receipt("current", "2026-12-02T14:00:00+08:00", "2026-12-02T16:00:00Z"),
+                      source_timestamp_status="future")
+    backfill = receipt("backfill", "2026-12-02T05:59:59Z", "2026-12-02T16:05:00Z")
+    result = summary([current, backfill])
+    assert result["source_timestamp"] == current.source_timestamp
+    assert result["source_timestamp_status"] == "valid" and result["age_seconds"] == 36600
+
+
+def test_no_completed_receipts_cannot_supply_source_timestamp():
+    failed = replace(receipt("failed", CURRENT, "2026-12-02T16:05:00Z"), status="failed")
+    result = summary([failed])
+    assert result["source_timestamp"] is None and result["age_seconds"] is None
+    assert result["stale"] is True and result["last_success_at"] is None
