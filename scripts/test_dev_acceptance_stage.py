@@ -907,6 +907,130 @@ def test_official_open_probe_passes_a_completed_or_named_first_observation_of_th
         assert report["passed"] is True and report["failed"] == {} and report["books_checked"] == 1
 
 
+def _oo_main(monkeypatch, capsys, probe_module, details, *, journeys=None, build=_OO_BUILD):
+    """Run probe_module.main() with mocked BFF responses and return (exit_code, report)."""
+    fetch, _ = _oo_fetch(details, journeys, build=build)
+    base = "https://bff.example"
+    monkeypatch.setenv("ACCEPTANCE_BFF_URL", base)
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", "viewer")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", "secret")
+
+    def fake_request(req):
+        url = req.full_url
+        assert url.startswith(base)
+        path = url[len(base):]
+        if path == "/bff/auth/dev-login":
+            return {"access_token": "tok"}
+        return fetch(path)
+
+    monkeypatch.setattr(probe_module, "_request", fake_request)
+    rc = probe_module.main()
+    out = capsys.readouterr().out
+    return rc, json.loads(out)
+
+
+def test_official_open_probe_fails_structural_errors_even_without_a_post_build_bar(monkeypatch, capsys):
+    """Root 46939789344 regression: structural failures (such as official_open_summary_missing) must exit 1
+    even when latest_official_bar is None or not after the Taipei build session; never mask as exit 77."""
+    probe_module = _official_open_probe()
+    build = "2026-12-02T18:28:10Z"  # 2026-12-03 02:28:10 Asia/Taipei -> build_session 2026-12-03
+    third = "persona-2448c7053e33ea48da47"
+    stale = {"fills": [_oo_fill("2026-12-02", None, False)]}
+    root_details = {
+        third: _oo_detail({"artifact-persona-paper-06d4775a9b6a8f63b311": stale}),
+        _OO_PID: _oo_detail({"artifact-persona-paper-039ad01f8bcd2b4aa466": stale}),
+        _OO_OTHER: _oo_detail({"artifact-persona-paper-a81b4fd15944698341aa": stale}),
+    }
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, root_details, build=build)
+    assert rc == 1
+    assert report["skipped"] is False and report["passed"] is False and "reason" not in report
+    assert report["build_session"] == "2026-12-03" and report["latest_official_bar"] is None
+    assert report["trading_personas"] == 3 and report["books_checked"] == 0
+    assert report["failed"] == {
+        third: ["official_open_summary_missing:artifact-persona-paper-06d4775a9b6a8f63b311"],
+        _OO_PID: ["official_open_summary_missing:artifact-persona-paper-039ad01f8bcd2b4aa466"],
+        _OO_OTHER: ["official_open_summary_missing:artifact-persona-paper-a81b4fd15944698341aa"],
+    }
+    assert report["results"] == {third: "failed", _OO_PID: "failed", _OO_OTHER: "failed"}
+
+    # Even when another trading persona is validly waiting on the build session, every structural failure
+    # still takes precedence over the NO_BOOK skip.
+    waiting = _oo_detail({_OO_REF: _oo_book("2026-12-03", [])})
+    no_coverage = {"official_open": {"completed": 0, "no_official_open": [], "latest_official_bar": "2026-12-03"},
+                   "open_mismatch": [], "fills": []}
+    current_missing = {
+        "meta": {"surfaces": {"strategy_pool": {"status": "ok"}, "member_virtual_books": {"status": "ok"}}},
+        "data": {"ownerLifecycleState": "paper_running", "strategyPool": {"current": None, "memberVirtualBooks": []}},
+    }
+    cases = {
+        "summary_missing": (_oo_detail({"artifact-b": stale}), ["official_open_summary_missing:artifact-b"]),
+        "coverage_missing": (_oo_detail({"artifact-b": no_coverage}), ["official_open_coverage_missing:artifact-b"]),
+        "book_missing": (_oo_detail({}, members=["artifact-b"]), ["member_book_missing:artifact-b"]),
+        "book_unavailable": (_oo_detail({"artifact-b": None}),
+                             ["member_virtual_books_unavailable:unavailable",
+                              "member_book_unavailable:artifact-b:member_book_missing_incomplete_or_mismatched"]),
+        "surface_unavailable": (_oo_detail({}, surfaces={"strategy_pool": {"status": "unavailable", "reason": "owner_http_503"},
+                                                         "member_virtual_books": {"status": "unavailable",
+                                                                                  "reason": "current_pool_unavailable"}}),
+                                ["strategy_pool_unavailable:owner_http_503",
+                                 "member_virtual_books_unavailable:current_pool_unavailable"]),
+        "current_missing": (current_missing, ["strategy_pool_current_missing"]),
+    }
+    for name, (bad_detail, expected) in cases.items():
+        rc, report = _oo_main(monkeypatch, capsys, probe_module, {_OO_PID: waiting, _OO_OTHER: bad_detail}, build=build)
+        assert rc == 1, name
+        assert report["skipped"] is False and report["passed"] is False and "reason" not in report, name
+        assert report["failed"] == {_OO_OTHER: expected}, name
+        assert report["results"] == {_OO_PID: "ok", _OO_OTHER: "failed"}, name
+
+
+def test_official_open_probe_waiting_and_qualifying_bar_controls(monkeypatch, capsys):
+    """Focused controls for valid waiting (77), structural failure with qualifying bar elsewhere (1),
+    and complete structures with a qualifying bar after the Taipei build session (0)."""
+    probe_module = _official_open_probe()
+    build = "2026-12-02T18:28:10Z"  # 2026-12-03 02:28:10 Asia/Taipei
+    third = "persona-2448c7053e33ea48da47"
+
+    # Complete structures still waiting on the Taipei build session itself (2026-12-03) -> skip 77.
+    for bar in ("2026-12-03", None):
+        details = {
+            third: _oo_detail({"artifact-a": _oo_book(bar, [])}),
+            _OO_PID: _oo_detail({"artifact-b": _oo_book(bar, [])}),
+            _OO_OTHER: _oo_detail({"artifact-c": _oo_book(bar, [])}),
+        }
+        rc, report = _oo_main(monkeypatch, capsys, probe_module, details, build=build)
+        assert rc == 77
+        assert report["skipped"] is True and report["passed"] is False
+        assert report["reason"] == probe_module.NO_BOOK
+        assert report["build_session"] == "2026-12-03" and report["latest_official_bar"] == bar
+        assert report["failed"] == {} and report["books_checked"] == 0
+
+    # One structural error while two other books already have a qualifying bar (2026-12-04 > 2026-12-03) -> fail 1.
+    qualifying = _oo_book("2026-12-04", [])
+    mixed = {
+        third: _oo_detail({"artifact-a": {"fills": []}}),
+        _OO_PID: _oo_detail({"artifact-b": qualifying}),
+        _OO_OTHER: _oo_detail({"artifact-c": qualifying}),
+    }
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, mixed, build=build)
+    assert rc == 1
+    assert report["skipped"] is False and report["passed"] is False and "reason" not in report
+    assert report["books_checked"] == 2 and report["latest_official_bar"] == "2026-12-04"
+    assert report["failed"] == {third: ["official_open_summary_missing:artifact-a"]}
+
+    # All three complete structures with a qualifying bar (2026-12-04 > 2026-12-03) -> pass 0.
+    ready = {
+        third: _oo_detail({"artifact-a": qualifying}),
+        _OO_PID: _oo_detail({"artifact-b": qualifying}),
+        _OO_OTHER: _oo_detail({"artifact-c": qualifying}),
+    }
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, ready, build=build)
+    assert rc == 0
+    assert report["skipped"] is False and report["passed"] is True and "reason" not in report
+    assert report["books_checked"] == 3 and report["latest_official_bar"] == "2026-12-04"
+    assert report["failed"] == {}
+
+
 def test_official_open_probe_without_credentials_exits_77():
     env = {k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_")}
     done = subprocess.run([sys.executable, str(_OO_PATH)], env=env, capture_output=True, text=True, timeout=30)

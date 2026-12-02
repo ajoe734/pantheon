@@ -91,9 +91,9 @@
     "8_release_probe": {
       "status": "met",
       "probe": "acceptance/probes/persona-member-book-official-open (post-switch acceptance stage, discovered from acceptance/probes, listed in scripts/test_dev_acceptance_stage.py; not in the pre-switch path; never rolls back)",
-      "coverage": "Every non-retired persona is read; a persona is trading when its owner lifecycle (ownerLifecycleState, else lifecycle_state/state) is paper_running or paper_owner. Every current member of a trading persona must have an ok memberVirtualBooks row with an official_open summary. An unavailable strategy_pool or member_virtual_books surface, a missing or unavailable member book, or a book without official_open fails by name (never a silent skip). After the newest official bar is past the build session, a book still on an older bar is reported as pending and the probe exits 77, never passed.",
+      "coverage": "Every non-retired persona is read; a persona is trading when its owner lifecycle (ownerLifecycleState, else lifecycle_state/state) is paper_running or paper_owner. Every current member of a trading persona must have an ok memberVirtualBooks row with an official_open summary (including its unresolved and observations coverage lists). An unavailable strategy_pool or member_virtual_books surface, a missing or unavailable member book, or a book without official_open or its coverage lists fails by name with exit 1 (never a silent skip, even when no post-build official bar has arrived yet). When zero failures exist and the newest bar is not after the Taipei build session, the probe exits 77 (NO_BOOK). After the newest official bar is past the build session, a book still on an older bar is reported as pending and the probe exits 77 unless something failed, never passed.",
       "settlement_source": "The authoritative journey detail DTO GET /bff/management/trade-journeys/{id} (stage_events.fill_management: succeeded paper_fill_simulated with price and fill_quantity > 0; session from stage_events.trade_decision.execution_target_bar_start), listed per persona with include_probe=true and from=<a week before the oldest judged fill>. The timeline DTO is not used: _timeline_event strips price and metadata. A truncated listing, a journey whose read_state is not formal or that cannot be attributed to a session, or two journeys with different prices for one session fail the member fills they could cover as settlement_unverified; they never prove equality.",
-      "rule": "For books whose official_open.latest_official_bar is after the BFF build session: every fill on a session older than latest_official_bar is filled or names no_official_open_reason, and every filled fill on any session the persona's paper settlement filled for the same symbol, including a fill on the latest official session itself, equals that settlement price (the older-than-latest rule applies only to null-open coverage). Exits 77 before the first official bar after deploy, while books are pending that bar, and without viewer credentials.",
+      "rule": "Structural failures take precedence over skip states: any trading persona failure returns skipped=false, passed=false (exit 1) regardless of whether a post-build official bar exists. For books whose official_open.latest_official_bar is after the BFF build session (Asia/Taipei): every fill on a session older than latest_official_bar is filled or names no_official_open_reason, and every filled fill on any session the persona's paper settlement filled for the same symbol, including a fill on the latest official session itself, equals that settlement price (the older-than-latest rule applies only to null-open coverage). With zero failures, exits 77 before the first official bar after deploy, while books are pending that bar, and without viewer credentials.",
       "tests": [
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_reads_the_settlement_price_from_the_real_bff_journey_detail",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_compares_a_fill_on_the_latest_official_session_with_the_settlement",
@@ -102,8 +102,11 @@
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_reports_open_mismatch_without_failing_on_it",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_every_trading_member_without_a_ready_book",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_is_pending_while_a_book_has_not_read_the_latest_official_bar",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_keeps_a_book_behind_the_newest_official_bar_pending_even_after_the_build",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_never_proves_equality_from_an_incomplete_settlement_read",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_skips_before_the_first_official_bar_after_deploy",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_structural_errors_even_without_a_post_build_bar",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_waiting_and_qualifying_bar_controls",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_without_credentials_exits_77",
         "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_an_older_unresolved_first_observation_of_the_real_snapshot",
@@ -210,5 +213,74 @@
     "fix": "governed_official_open_source derives latest_official_bar from the newest stored date (bounded lookback of 8) that has a tw-official row for the symbol; each date is read at most once per call, so the read budget is unchanged.",
     "regression": "test_governed_official_open_watermark_ignores_collector_only_dates: official 2026-11-27 plus collector-only 2026-11-30 gives latest_official_bar=2026-11-27 (probe stays skipped, exit 77); no official rows gives None.",
     "verification": "test_member_virtual_book, test_paper_runtime, paper_fleet_reconciler, test_dev_acceptance_stage: 371 passed, 2 skipped, 69 subtests."
+  },
+  "reopen_probe_precedence_fix": {
+    "scope_tag": "MEMBER_BOOK_8192_HOSTED_STRUCTURE_FAILURE_MUST_NOT_BE_A_SKIP",
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "base_ref": "3d373cc724e9983e18ed14448a3a3ab0a6fa1a5f",
+    "prior_functional_merge": {
+      "pr": 8192,
+      "approved_head_sha": "3c73aa4053bc6bf5c1a087acc16aadb55f9713e6",
+      "merge_commit_sha": "4c18bfa081c63eff3dcdd2fe195409f6b98d9016",
+      "first_release_root": 46898535632,
+      "first_release_artifact": 15630115024,
+      "first_release_pair": {
+        "frontend_sha": "f7e5191ebad908aa35e37a19c25e74b9bbca54f1",
+        "backend_sha": "9932edbc6d89d8f90e169c0fb1df8c7eafce7807",
+        "bff_build_time": "2026-12-02T14:15:49Z",
+        "probe_reason": "no_member_book_with_an_official_bar_after_bff_build"
+      }
+    },
+    "incident_provenance": {
+      "root_run": 46939789344,
+      "frontend_sha": "4a26edd76fa64e9bee8958394fcb6bc90bc6a7b9",
+      "backend_sha": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
+      "verdict_artifact": "https://github.com/ajoe734/pantheon/actions/runs/46939789344/artifacts/15647705339",
+      "readback_evidence": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/member-book-8192-root47-probe-masking-20261202/readback.json",
+      "readback_sha256": "90060c398be4c06a57c412fc103db6f03fa709a6c156d356ddf20658101d2e1f",
+      "defect": "Official live Dev Root 46939789344 reported official_open_summary_missing for all three trading personas (persona-2448c7053e33ea48da47, persona-6507750312870d03a241, persona-ee7112a829d38b9135ac) while latest_official_bar was null. Because run() evaluated newest is None or newest <= build_day before checking failed, the probe emitted skipped=true, reason=no_member_book_with_an_official_bar_after_bff_build, and exit 77, masking three structural failures as a skip."
+    },
+    "fix": "In acceptance/probes/persona-member-book-official-open: (1) run() now checks `if failed:` before `if newest is None or newest <= build_day:`, emitting skipped=false, passed=false (exit 1) with no skip reason whenever any trading persona failed; (2) member_books() also checks that official_open carries unresolved and observations lists (official_open_coverage_missing) so incomplete summary structures fail even before a post-build bar arrives. Strict Asia/Taipei build-session cutoff (newest > build_day), pending semantics, negative/settlement checks, and post-switch non-rollback execution are preserved.",
+    "scoped_changed_files": [
+      "acceptance/probes/persona-member-book-official-open",
+      "scripts/test_dev_acceptance_stage.py",
+      "docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json"
+    ],
+    "not_changed": "No runtime writer, paper action, BFF/reconciler source, workflow, manual release, storage-manifest, build-input-inventory, or authentication change.",
+    "runtime_budget": "Unchanged: read-only post-switch probe classification fix only; 0 new writers, rows, files, or recurring jobs.",
+    "hosted_acceptance": "Still external_wait (unchanged): new probe classification is not hosted acceptance. AC9 still requires a Dev Root serving #8192 and this probe plus the next genuine tw-official daily bar after deploy, then read-only BFF memberVirtualBooks verification for persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
+    "residual_finding": {
+      "class": "RC2",
+      "owner": "persona-loop coordinator 77b586b6",
+      "detail": "Hosted Root 46939789344 read-side official_open_summary_missing for persona-2448c7053e33ea48da47, persona-6507750312870d03a241, and persona-ee7112a829d38b9135ac belongs to RC2 persona-loop coordinator 77b586b6. Raw provenance preserved here without rewriting product data."
+    },
+    "verification": [
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py",
+        "result": "56 passed, 1 warning in 8.04s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py scripts/test_dev_acceptance_stage.py",
+        "result": "98 passed, 1 warning, 6 subtests passed in 27.93s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py -k test_repository_readers_are_covered_by_build_input_inventory",
+        "result": "1 passed, 248 deselected in 35.31s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; Ran 11 tests in 3.310s OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 -m py_compile acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py && git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ]
   }
 }
