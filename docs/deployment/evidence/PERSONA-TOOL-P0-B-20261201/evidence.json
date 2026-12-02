@@ -5,16 +5,56 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
-  "base_dev_sha": "b8184cdb77197456d71f9aecd150af31e0ad041e",
+  "base_dev_sha": "ef7bf60761772aa2b2f5e5fd30d1fb91c323c21c",
   "anchor_commits": [
     "b6e5a0cae394bc5ecd0ec4cc1b61314cc5d77467",
-    "1418ea48b65dea90a6c3ded0d773dbb3a0dd5c57"
+    "1418ea48b65dea90a6c3ded0d773dbb3a0dd5c57",
+    "daebb7cda8fcbf5c4952f5b1d672e05ca6b8fd88",
+    "2fa456ca7e74f7115bf83307831e4c22aa816bda",
+    "1b003ef42d536ae6bf68a3560550fa3da4d15f23"
   ],
   "delivery_states": {
     "merged": false,
     "deployed": false,
     "accepted": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. All in-contract implementation and verification suites (1,424 Python tests, 20/20 TypeScript plugin tests, storage manifest, and CI test inventory) pass on top of origin/dev b8184cdb7; ready for PR handoff and independent Codex review."
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. All three Codex REJECT findings on PR #8242 head 1029198e7 are closed and verified on top of current origin/dev ef7bf6076 (1,466 Python pytest passes, 20/20 TypeScript plugin tests, storage manifest 382 entries / 0 failures with bounded=30, ci_test_inventory ok, diff_budget exit 0); ready for fresh exact-head PR #8242 independent Codex review."
+  },
+  "codex_reject_1029198e7_closure": {
+    "rejected_head": "1029198e74d6fbc6162e845e1c011c8d11f18bdb",
+    "findings_closed": [
+      {
+        "id": "P1-daily-caller-and-client-wiring",
+        "finding": "persona_cycle_controller.py:959 and AdapterToolBrokerClient.register_run sent only 3 fields, causing session_tenant_binding_missing / owner_reads=[] / effective=[] through the actual daily caller.",
+        "fix": "Extended AdapterToolBrokerClient.register_run in integrations/openclaw/persona_ooda_runtime.py with optional tenant_id/snapshot_id/profile_revision (omitting blank/None values so 3-field legacy callers remain identical) and wired CycleOwners.run_capability_binding in services/persona/persona_cycle_controller.py to read owner-authenticated tenant_id and original recorded snapshot_id/profile_revision from persona_owner + persistent capability snapshot owner (failing closed on missing/mismatched/cross-tenant owner evidence; preserving 3-arg test doubles).",
+        "proof_tests": [
+          "integrations/openclaw/test_persona_ooda_runtime.py::test_broker_client_register_run_wires_optional_capability_binding_and_preserves_legacy_3_fields",
+          "services/persona/test_persona_cycle_controller.py::test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_real_client_and_broker",
+          "services/persona/test_persona_cycle_controller.py::test_daily_run_capability_binding_fails_closed_on_mismatched_tenant_or_cross_tenant_snapshot"
+        ],
+        "verified_outcome": "Through real PersonaCycleController._brokered_turn -> AdapterToolBrokerClient -> PersonaToolBroker -> Persona write_owner HTTP app: owner_reads=[('persona-cycle-test', 'tenant-a', 'daily_cycle', 'snap-daily-v1')], catalog_status='verified', snapshot_id='snap-daily-v1' even after snap-daily-v2 is created, degraded_reasons=[], all 5 tools effective; forged/mismatched tenant and cross-tenant snapshot fail closed."
+      },
+      {
+        "id": "P1-gateway-policy-and-live-runtime-evidence",
+        "finding": "main.py:_persona_gateway_catalog_get treated config.get agent allowlist as live catalog, ignored plugins.enabled=false and global tools.deny, and invented server_id/version/schema_digest from adapter-local constants.",
+        "fix": "Rewrote _persona_gateway_catalog_get in services/openclaw-gateway-adapter/main.py to query live Gateway tools.effective (with live tools.catalog enrichment when fields are omitted), enforce full layered Gateway/plugin/defaults/agent/byProvider/sandbox policy (_gateway_plugin_enabled, _gateway_policy_layers, _gateway_tool_policy_allows), and keep omitted runtime identity fields as 'unknown'. Updated PersonaToolBroker._capability_snapshot in services/openclaw-gateway-adapter/persona_tool_broker.py to fail closed on unknown server_id/version/schema_digest (availability_status='unknown', reason='runtime_identity_unverified', invocable=false).",
+        "proof_tests": [
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p0b_production_gateway_catalog_reader_enforces_policy_and_runtime_evidence",
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog"
+        ],
+        "verified_outcome": "Exact Codex reproduction (plugins.enabled=false + global tools.deny=['persona_memory_recall']) excludes all disabled/denied brokered tools from effective and moves them to unknown_or_degraded; plugins.deny/allow, defaults/byProvider denies, runtime RPC outage, and omitted runtime identities all fail closed against the production reader."
+      },
+      {
+        "id": "P2-bounded-ttl-cap-pruning-and-storage-manifest",
+        "finding": "_Store.register/find_for_session only inserted/filtered without deleting expired runs/calls or enforcing row caps; storage-manifest entries for persona_tool_broker.py/runs/calls remained unreviewed.",
+        "fix": "Added real SQLite DELETE pruning and hard row caps (MAX_RUNS = 500, MAX_CALLS = 10000, run_ttl_seconds = 3600s default / min 60s) in _Store._prune_locked and _Store._enforce_calls_cap_locked on register, find_for_session, and run_record. Reconciled ONLY the 3 existing broker entries in docs/operations/storage-manifest.json: marked sqlite_connect:services/openclaw-gateway-adapter/persona_tool_broker.py and table:runs as bounded (bound_proof MAX_RUNS = 500) and recorded RC3 WP3.1 coordination on shared table:calls (persona_tool_broker.py bounded with MAX_CALLS = 10000 + run TTL/cap cascade; memory_llm_bridge.py and hypothesis_card.py daily counter tables remain unreviewed under RC3 WP3.1 without touching Source Ingest entries).",
+        "proof_tests": [
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p0b_store_prunes_expired_runs_and_calls_and_enforces_hard_caps",
+          "scripts/check_storage_manifest.py",
+          "scripts/test_check_storage_manifest.py"
+        ],
+        "verified_outcome": "Clock-controlled proof confirms: post-TTL lookup refuses 403 run_not_registered and deletes expired runs+calls to (0,0); post-revocation snapshot returns owner_status='revoked', effective=[], invocable=false and post-TTL registration retains (1,0) with expired run_record=None; MAX_RUNS eviction deletes oldest run+calls with 403 run_not_registered and run_record=None; MAX_CALLS eviction retains only the newest max_calls rows; check_storage_manifest passes with 382 entries, 0 failures (bounded=30, unreviewed=333)."
+      }
+    ]
   },
   "traceability": {
     "requirements_covered": ["REQ-002", "REQ-014", "REQ-016"],
@@ -61,69 +101,79 @@
   },
   "changed_files_and_symbols": [
     {"path": "integrations/openclaw/persona_agent_sync.py", "symbols": ["PERSONA_CAPABILITY_SNAPSHOT_TOOL", "LEGACY_PERSONA_BROKERED_TOOLS", "PERSONA_BROKERED_TOOLS", "PERSONA_TOOL_PROFILE_REVISION", "persona_tool_profile_revision", "assert_persona_agent_tool_profile"]},
+    {"path": "integrations/openclaw/persona_ooda_runtime.py", "symbols": ["AdapterToolBrokerClient.register_run"]},
     {"path": "integrations/openclaw/plugins/pantheon-persona-tools/openclaw.plugin.json", "symbols": ["contracts.tools"]},
     {"path": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts", "symbols": ["TOOL_CAPABILITY_SNAPSHOT", "sessionCacheKey", "register"]},
-    {"path": "services/openclaw-gateway-adapter/persona_tool_broker.py", "symbols": ["PersonaToolBroker.register_run", "PersonaToolBroker._execute", "PersonaToolBroker._capability_snapshot", "http_capability_get", "CapabilityCallError", "GatewayCatalogError"]},
-    {"path": "services/openclaw-gateway-adapter/main.py", "symbols": ["_persona_gateway_catalog_get", "PersonaToolRunRegistration", "register_persona_tool_run", "_PERSONA_TOOL_BROKER"]},
+    {"path": "services/openclaw-gateway-adapter/persona_tool_broker.py", "symbols": ["MAX_RUNS", "MAX_CALLS", "_Store._prune_locked", "_Store._enforce_calls_cap_locked", "PersonaToolBroker.register_run", "PersonaToolBroker._execute", "PersonaToolBroker._capability_snapshot", "http_capability_get", "CapabilityCallError", "GatewayCatalogError"]},
+    {"path": "services/openclaw-gateway-adapter/main.py", "symbols": ["_gateway_plugin_enabled", "_gateway_policy_layers", "_gateway_tool_policy_allows", "_extract_runtime_tool_records", "_persona_gateway_catalog_get", "PersonaToolRunRegistration", "register_persona_tool_run", "_PERSONA_TOOL_BROKER"]},
+    {"path": "services/persona/persona_cycle_controller.py", "symbols": ["_supports_register_run_binding", "CycleOwners._capability_snapshot_owner", "CycleOwners.run_capability_binding", "PersonaCycleController._brokered_turn"]},
     {"path": "services/persona/write_owner.py", "symbols": ["_filter_disclosable_requestable_capabilities", "action_capability"]},
     {"path": "services/control-plane/bff/tools_integrations/capability_catalog.py", "symbols": ["tool_records"]},
+    {"path": "docs/operations/storage-manifest.json", "symbols": ["sqlite_connect:services/openclaw-gateway-adapter/persona_tool_broker.py", "table:runs", "table:calls (RC3 WP3.1 coordination)"]},
     {"path": "integrations/openclaw/test_persona_agent_sync.py", "symbols": ["profile/validator/legacy tests"]},
+    {"path": "integrations/openclaw/test_persona_ooda_runtime.py", "symbols": ["test_broker_client_register_run_wires_optional_capability_binding_and_preserves_legacy_3_fields"]},
     {"path": "integrations/openclaw/test_trading_persona_agent_adapter.py", "symbols": ["updated 5-tool allowlist assertions"]},
     {"path": "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts", "symbols": ["4-tool registration and V02 session cache isolation tests"]},
-    {"path": "services/openclaw-gateway-adapter/test_persona_tool_broker.py", "symbols": ["P0-B snapshot unit tests", "test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog"]},
+    {"path": "services/openclaw-gateway-adapter/test_persona_tool_broker.py", "symbols": ["P0-B snapshot unit tests", "test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog", "test_p0b_production_gateway_catalog_reader_enforces_policy_and_runtime_evidence", "test_p0b_store_prunes_expired_runs_and_calls_and_enforces_hard_caps"]},
+    {"path": "services/persona/test_persona_cycle_controller.py", "symbols": ["test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_real_client_and_broker", "test_daily_run_capability_binding_fails_closed_on_mismatched_tenant_or_cross_tenant_snapshot"]},
     {"path": "services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py", "symbols": ["updated 5-tool catalog assertions"]},
     {"path": "services/control-plane/bff/tests/test_tools_integrations_router.py", "symbols": ["updated 5-tool catalog assertion"]},
     {"path": "services/control-plane/bff/tests/test_risk_runtime_capability.py", "symbols": ["test_capability_catalog_import_order_in_fresh_process"]}
   ],
   "legacy_inventory_and_cleanup": {
-    "search_scope": "Repo-wide grep across services/, integrations/, scripts/ for PERSONA_AGENT_TOOL_PROFILE, PERSONA_BROKERED_TOOLS, tool_records, capability_catalog, pantheon-persona-tools, persona_capability_snapshot, persona_mental_model_read.",
+    "search_scope": "Repo-wide grep across services/, integrations/, scripts/ for PERSONA_AGENT_TOOL_PROFILE, PERSONA_BROKERED_TOOLS, tool_records, capability_catalog, pantheon-persona-tools, persona_capability_snapshot, persona_mental_model_read, register_run.",
     "deleted_files": [],
-    "deletion_justification": "No standalone legacy file was made dead by P0-B; legacy behaviors superseded in-place (agent-only plugin hook cache key in src/index.ts and implicit else-proposal fallthrough in persona_tool_broker.py:_execute) were removed directly in their owning files.",
+    "deletion_justification": "No standalone legacy file was made dead by P0-B; legacy behaviors superseded in-place (agent-only plugin hook cache key in src/index.ts, implicit else-proposal fallthrough in persona_tool_broker.py:_execute, and config-allowlist/constant-metadata Gateway reader in main.py) were removed directly in their owning files.",
     "reuse_refactor_replace_delete_matrix": [
-      {"surface": "services/persona/write_owner.py (PersistentCapabilitySnapshotOwner + GET /api/personas/{id}/action-capability)", "disposition": "reuse_and_extend_inplace", "single_writer": "services/persona/write_owner.py", "consumers": ["PersonaToolBroker (http_capability_get)", "BFF personas/routes/detail.py", "persona_cycle_controller.py"]},
-      {"surface": "services/openclaw-gateway-adapter/persona_tool_broker.py (_Store + PersonaToolBroker._execute)", "disposition": "refactor_inplace_delete_implicit_fallthrough", "single_writer": "PersonaToolBroker._Store (persona-tool-broker.sqlite3)", "consumers": ["services/openclaw-gateway-adapter/main.py", "pantheon-persona-tools plugin"]},
+      {"surface": "services/persona/write_owner.py (PersistentCapabilitySnapshotOwner + GET /api/personas/{id}/action-capability)", "disposition": "reuse_and_extend_inplace", "single_writer": "services/persona/write_owner.py", "consumers": ["PersonaToolBroker (http_capability_get)", "BFF personas/routes/detail.py", "CycleOwners (persona_cycle_controller.py)"]},
+      {"surface": "integrations/openclaw/persona_ooda_runtime.py (AdapterToolBrokerClient.register_run) + services/persona/persona_cycle_controller.py (_brokered_turn / CycleOwners.run_capability_binding)", "disposition": "reuse_single_registration_path", "single_writer": "PersonaToolBroker._Store (via POST /api/openclaw-adapter/agents/persona-tools/runs)", "consumers": ["PersonaCycleController._brokered_turn", "legacy 3-field callers/test doubles until scheduled retirement"]},
+      {"surface": "services/openclaw-gateway-adapter/persona_tool_broker.py (_Store + PersonaToolBroker._execute)", "disposition": "refactor_inplace_with_real_ttl_and_row_cap_pruning", "single_writer": "PersonaToolBroker._Store (persona-tool-broker.sqlite3)", "consumers": ["services/openclaw-gateway-adapter/main.py", "pantheon-persona-tools plugin"]},
       {"surface": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts (before_tool_call cache)", "disposition": "replace_agent_only_cache_with_session_scoped_cache", "single_writer": "plugin runtime memory (session-scoped)", "consumers": ["OpenClaw Gateway 2026.7.1"]},
       {"surface": "integrations/openclaw/persona_agent_sync.py (LEGACY_PERSONA_BROKERED_TOOLS / allow_legacy=True)", "disposition": "bounded_rolling_compatibility", "consumers": ["Managed-dev v1-synced persona agents (RES-P0A-001)"], "retirement_milestone": "PERSONA-TOOL-P0-C-20261201 after enrolled agents re-sync to persona-tool-profile-v2"},
-      {"surface": "services/openclaw-gateway-adapter/tool_workflow_bridge.py (list_effective_tools degraded allowlist)", "disposition": "retain_operator_only", "consumers": ["GET /api/openclaw-adapter/tools (X-Operator-Id)"], "boundary": "Never read by PersonaToolBroker; Persona uses live Gateway config.get RPC via _persona_gateway_catalog_get."}
+      {"surface": "services/openclaw-gateway-adapter/tool_workflow_bridge.py (list_effective_tools degraded allowlist)", "disposition": "retain_operator_only", "consumers": ["GET /api/openclaw-adapter/tools (X-Operator-Id)"], "boundary": "Never read by PersonaToolBroker; Persona uses live Gateway config.get + tools.effective/tools.catalog RPC via _persona_gateway_catalog_get."}
     ]
   },
   "runtime_budget": {
     "recurring_jobs_added": 0,
     "new_persistent_writers_added": 0,
-    "modified_existing_writer": "services/openclaw-gateway-adapter/persona_tool_broker.py:_Store (persona-tool-broker.sqlite3, already registered in docs/operations/storage-manifest.json)",
-    "cadence": "Per registered Persona daily_cycle / panel_interpretation run (~3-10 runs/day at hosted scale); zero background timers or polling loops.",
-    "hosted_size_and_count": "3 nullable text columns (tenant_id, snapshot_id, profile_revision; <=440 bytes/row) added to existing runs table via idempotent ALTER TABLE.",
-    "growth_per_day": "<=5 KB/day incremental before TTL pruning.",
-    "cap_and_cleanup": "Pruned automatically on registration/lookup by run_ttl_seconds (default 3600s); check_storage_manifest.py passed with 0 failures."
+    "modified_existing_writer": "services/openclaw-gateway-adapter/persona_tool_broker.py:_Store (SQLite tables runs, calls, authorizations; reconciled in docs/operations/storage-manifest.json)",
+    "cadence": "Per registered Persona daily_cycle / panel_interpretation run (~3-10 runs/day, <=44 calls/run, <=45 authorizations/day at hosted scale); zero background timers or polling loops.",
+    "hosted_size_and_count": "runs: 3 additive text columns (tenant_id, snapshot_id, profile_revision; <=440 bytes/row) capped at MAX_RUNS = 500; calls: capped at MAX_CALLS = 10000; authorizations: capped at MAX_AUTHORIZATIONS = 2000.",
+    "growth_per_day": "<=5 KB/day incremental for 3 capability binding columns before 3600s TTL pruning; steady state strictly bounded by TTL and hard row caps.",
+    "cap_and_cleanup": "Expired runs (expires_at <= now, default run_ttl_seconds = 3600s, min 60s) and their calls are deleted by _Store._prune_locked on register, find_for_session, and run_record; orphan calls and rows exceeding MAX_RUNS = 500 or MAX_CALLS = 10000 are evicted oldest-first; authorizations are deleted on first use and on TTL (600s) / MAX_AUTHORIZATIONS (2000). Shared manifest table:calls retains RC3 WP3.1 tracking for memory_llm_bridge.py and hypothesis_card.py while recording persona_tool_broker.py's MAX_CALLS = 10000 bound. check_storage_manifest.py passed with 382 entries, 0 failures (bounded=30, unreviewed=333)."
   },
   "negative_and_security_samples": [
     "Cross-tenant readback (tenant-beta reading tenant-alpha persona/snapshot_id) -> 404 from Persona owner; zero leaked names or counts.",
     "Non-disclosable or other-tenant requestable_capabilities -> silently omitted; total_visible reflects only session-visible items.",
     "Forged params (tenant_id, persona_id, endpoint, role) -> 422 extra_forbidden; unregistered run -> 403 run_not_registered.",
+    "Forged/mismatched tenant on daily caller dict or cross-tenant snapshot in capability owner -> CycleOwners.run_capability_binding omits invalid evidence so broker fails closed as unknown.",
     "V02 purpose/session isolation: panel_interpretation refuses persona_capability_snapshot (403 tool_not_allowed_for_purpose) even with warm daily_cycle cache for the same agentId.",
-    "V04 Gateway config.get outage -> gateway_status=unavailable, effective=[] (never falls back to operator bridge degraded allowlist).",
-    "V04 Gateway plugin disabled -> brokered tools move to unknown_or_degraded (absent_from_gateway_catalog).",
+    "V04 Gateway config.get or tools.effective/tools.catalog RPC outage -> gateway_status=unavailable, effective=[] (never falls back to config allowlist or operator bridge degraded allowlist).",
+    "V04 Production Gateway policy enforcement: plugins.enabled=false, plugins.deny, plugins.allow, global tools.deny, agents.defaults.tools.deny, and byProvider deny exclude disallowed tools from effective.",
+    "V04 Unknown runtime identity (omitted server_id/version/schema_digest) -> availability_status=unknown, reason=runtime_identity_unverified, invocable=false (never invented from adapter constants).",
     "V04 Schema digest / server identity pin mismatch -> unknown_or_degraded (schema_digest_mismatch / server_identity_mismatch).",
     "Persona owner unavailable -> owner_status=unavailable, effective=[]; Persona suspended/revoked -> owner_status=revoked, effective=[].",
+    "Clock-controlled TTL expiry, revocation, and MAX_RUNS/MAX_CALLS cap eviction: expired or cap-evicted runs and their calls are deleted from SQLite, return run_record=None, and refuse calls with 403 run_not_registered.",
     "Cursor tampering -> 422 invalid_cursor; expired cursor -> 422 expired_cursor; unknown schema_ref -> status=not_found.",
     "S01 untrusted descriptions -> control-char stripped, length-bounded, treat_as_data=true + data_handling_notice."
   ],
   "rollback_and_readback": {
-    "legacy_run_registration_compatible": "POST /api/openclaw-adapter/agents/persona-tools/runs with 3-field legacy payload returns 201 and preserves exact legacy run_record schema.",
-    "historical_session_readback": "Session 1 bound to snap-alpha-v1 continues reading snap-alpha-v1 after snap-alpha-v2 is created; Session 2 reads snap-alpha-v2; Session 1 gains no snap-alpha-v2 tools.",
+    "legacy_run_registration_compatible": "POST /api/openclaw-adapter/agents/persona-tools/runs with 3-field legacy payload returns 201 and preserves exact legacy run_record schema; AdapterToolBrokerClient.register_run(persona_id, purpose, session_user) emits the exact 3-field payload.",
+    "historical_session_readback": "Both broker unit/HTTP tests and daily PersonaCycleController._brokered_turn verify Session 1 bound to original snapshot_id continues reading snap-v1 after snap-v2 is created; Session 2 reads snap-v2; Session 1 gains no snap-v2 tools.",
     "rollback_procedure": "Revert PR commit on dev; additive SQLite columns on runs table remain safe for previous broker binaries; legacy 3-tool profiles remain accepted during rolling transition."
   },
   "verification": {
     "commands": [
-      {"command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/tests/test_risk_runtime_capability.py", "exit_code": 0, "result": "13 passed (fresh-process import-order subprocesses for tools_integrations.router and personas.service verify exact PERSONA_AGENT_TOOL_PROFILE['allow'] contract)."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/openclaw-gateway-adapter/test_persona_tool_broker.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_trading_persona_agent_adapter.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py", "exit_code": 0, "result": "161 passed, 4 skipped (opt-in Hindsight); includes real adapter HTTP entry + real Persona write_owner + _persona_gateway_catalog_get E2E."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_ooda_runtime.py services/control-plane/bff/tests/test_risk_runtime_capability.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py", "exit_code": 0, "result": "202 passed, 4 skipped (opt-in Hindsight); covers production _persona_gateway_catalog_get negatives, clock-controlled TTL/revocation/cap bounds, AdapterToolBrokerClient 3-field + binding serialization, real HTTP adapter + Persona write_owner E2E, and fresh-process risk capability import-order subprocesses."},
       {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py", "exit_code": 0, "result": "224 passed, 35 subtests passed."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_b2_003_capabilities.py services/control-plane/bff/tests/test_persona_subroute_private_visibility.py services/control-plane/bff/tests/test_agora_servant_data_tools.py services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/test_openclaw_ops_surface.py services/control-plane/bff/test_mcp_tool_import.py services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py", "exit_code": 0, "result": "406 passed, 1 skipped."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py scripts/test_openclaw_gateway_plugin_rollback_contract.py services/control-plane/bff/tests/test_persona_paper_enrollment.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_persona_create_owner_contract.py services/memory/test_mental_models.py scripts/test_ci_runtime_suite_bounds.py", "exit_code": 0, "result": "383 passed, 4 skipped."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/", "exit_code": 0, "result": "225 passed, 3 subtests passed."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py", "exit_code": 0, "result": "25 passed."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py services/persona/test_pool_autonomy_cycle.py", "exit_code": 0, "result": "281 passed; includes end-to-end daily _brokered_turn binding with real AdapterToolBrokerClient + real PersonaToolBroker + real Persona write_owner HTTP app plus negative tenant/snapshot fail-closed proofs."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_b2_003_capabilities.py services/control-plane/bff/tests/test_persona_subroute_private_visibility.py services/control-plane/bff/tests/test_agora_servant_data_tools.py", "exit_code": 0, "result": "188 passed."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/ services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py scripts/test_openclaw_gateway_plugin_rollback_contract.py services/memory/test_mental_models.py", "exit_code": 0, "result": "275 passed, 4 skipped, 3 subtests passed."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_paper_enrollment.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py services/control-plane/bff/tests/test_persona_create_owner_contract.py", "exit_code": 0, "result": "114 passed."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/test_openclaw_ops_surface.py services/control-plane/bff/test_mcp_tool_import.py services/control-plane/bff/test_bff_runtimes_contract.py", "exit_code": 0, "result": "39 passed."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_runtime_suite_bounds.py services/control-plane/bff/tests/test_tenant_fallback_audit.py", "exit_code": 0, "result": "143 passed, 1 skipped."},
       {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test", "exit_code": 0, "result": "20/20 passed, tsc --noEmit clean."},
-      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check", "exit_code": 0, "result": "storage_manifest passed (382 entries, 0 failures), 11 unittest ok, test inventory ok."}
+      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0, "result": "storage_manifest passed (382 entries, 0 failures; bounded=30, unbounded=19, unreviewed=333), 11 unittest ok, ci_test_inventory ok, diff_budget exit 0."}
     ]
   },
   "residual_findings": [
@@ -136,7 +186,7 @@
     {
       "id": "RES-P0B-003",
       "severity": "tracked_retirement",
-      "summary": "LEGACY_PERSONA_BROKERED_TOOLS / allow_legacy=True rolling compatibility in persona_agent_sync.py is retained so v1-synced managed-dev agents (RES-P0A-001) keep operating until re-sync.",
+      "summary": "LEGACY_PERSONA_BROKERED_TOOLS / allow_legacy=True rolling compatibility in persona_agent_sync.py and 3-field register_run compatibility are retained so existing callers and v1-synced managed-dev agents (RES-P0A-001) keep operating until re-sync.",
       "required_action": "Retire in PERSONA-TOOL-P0-C-20261201 once all enrolled agents sync to persona-tool-profile-v2."
     },
     {
