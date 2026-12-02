@@ -1,29 +1,16 @@
 #!/usr/bin/env python3
 """Read-only acceptance probe for BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202.
 
-Verifies on a live BFF instance (GET requests only; zero writes):
-  1. GET /bff/management/data-sources (full list) still includes all connectors,
-     including those marked with stored connector metadata `is_real: false` or a
-     non-empty `fixture` value.
-  2. GET /bff/management/data-sources/summary and GET /bff/management/data-sources?view=summary
-     exclude every marked connector from `items`, `total_items`, `returned_items`,
-     and `degraded_items`, while reporting the excluded count in
-     `data.summary.excluded_test_items`.
-  3. `summary.total_items + summary.excluded_test_items == full_list_total`
-     and `summary.excluded_test_items == count(marked connectors in full list)`.
-  4. No marked connector appears in the summary, no unmarked connector is dropped
-     from the summary, and every expected excluded ID (if supplied) is present in
-     the full list with a test marker and absent from the summary.
+Issues GET requests only (zero writes) to verify:
+  1. GET /bff/management/data-sources keeps every connector, including those marked
+     in stored connector metadata with `is_real: false` or a non-empty `fixture`.
+  2. GET /bff/management/data-sources/summary and ?view=summary exclude all marked
+     connectors from items/totals/degraded_items and report `excluded_test_items`.
+  3. summary.total_items + summary.excluded_test_items == full_list_total and
+     summary.excluded_test_items == count(marked connectors in full list).
 
 Usage:
-  PANTHEON_OPERATOR_TOKEN=... python3 probe_summary_exclusion.py \
-      --base-url https://bff.example.internal
-
-  # Optional: explicitly assert the five hosted test connectors
-  PANTHEON_OPERATOR_TOKEN_FILE=/run/secrets/op_token python3 probe_summary_exclusion.py \
-      --base-url https://bff.example.internal \
-      --expect-excluded-ids \
-      conn-dev-product-20260913T040439Z-7935481ca72f49629606e01098c3a54e,dev-paper-us-equity-simulation,hosted-all12-h12-01a11-20261023-9aeb-conn,hosted-all12-h12-01a11-20261026-d834-conn,hosted-all12-h12-claude-20261027-4923-conn
+  PANTHEON_OPERATOR_TOKEN=... python3 probe_summary_exclusion.py --base-url <BFF_URL> [--expect-excluded-ids id1,id2]
 """
 from __future__ import annotations
 
@@ -50,68 +37,43 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 def _is_explicit_false_is_real(value: Any) -> bool:
-    if value is False:
-        return True
-    if isinstance(value, str):
-        return value.strip().lower() == "false"
-    return False
+    return value is False or (isinstance(value, str) and value.strip().lower() == "false")
 
 
 def _has_non_empty_fixture(value: Any) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    return bool(value)
+    return bool(value.strip()) if isinstance(value, str) else bool(value)
 
 
 def _iter_connector_metadata_maps(item: Mapping[str, Any]) -> List[Mapping[str, Any]]:
     """Collect stored connector metadata mappings from a full-list item (v2 or legacy)."""
     maps: List[Mapping[str, Any]] = []
-
-    def _collect(container: Optional[Mapping[str, Any]], *, recurse_nested: bool = True) -> None:
+    for container in (item, item.get("desired"), item.get("instance")):
         if not isinstance(container, Mapping):
-            return
+            continue
         cc = container.get("connector_config")
         if isinstance(cc, Mapping):
             pub = cc.get("public")
-            if isinstance(pub, Mapping):
-                cm = pub.get("connector_metadata")
-                if isinstance(cm, Mapping):
-                    maps.append(cm)
-            cm_direct = cc.get("connector_metadata")
-            if isinstance(cm_direct, Mapping):
-                maps.append(cm_direct)
-        cm_top = container.get("connector_metadata")
-        if isinstance(cm_top, Mapping):
-            maps.append(cm_top)
-        meta = container.get("metadata")
-        if isinstance(meta, Mapping):
-            maps.append(meta)
-        if recurse_nested:
-            for nested_key in ("desired", "instance"):
-                nested = container.get(nested_key)
-                if isinstance(nested, Mapping):
-                    _collect(nested, recurse_nested=False)
-
-    _collect(item, recurse_nested=True)
+            if isinstance(pub, Mapping) and isinstance(pub.get("connector_metadata"), Mapping):
+                maps.append(pub["connector_metadata"])
+            if isinstance(cc.get("connector_metadata"), Mapping):
+                maps.append(cc["connector_metadata"])
+        for key in ("connector_metadata", "metadata"):
+            if isinstance(container.get(key), Mapping):
+                maps.append(container[key])
     return maps
 
 
 def is_marked_test_connector(item: Mapping[str, Any]) -> bool:
-    """Return True iff stored connector metadata marks `is_real: false` or a non-empty `fixture`.
-
-    Reads only stored connector metadata markers (never provider names or IDs).
-    """
-    for meta in _iter_connector_metadata_maps(item):
-        if _is_explicit_false_is_real(meta.get("is_real")) or _has_non_empty_fixture(meta.get("fixture")):
-            return True
-    return False
+    """Return True iff stored connector metadata marks is_real=false or non-empty fixture."""
+    return any(
+        _is_explicit_false_is_real(m.get("is_real")) or _has_non_empty_fixture(m.get("fixture"))
+        for m in _iter_connector_metadata_maps(item)
+    )
 
 
 def _full_item_id(item: Mapping[str, Any]) -> str:
-    instance = item.get("instance")
-    inst_map = instance if isinstance(instance, Mapping) else {}
+    inst = item.get("instance")
+    inst_map = inst if isinstance(inst, Mapping) else {}
     return str(
         item.get("source_instance_id")
         or inst_map.get("data_source_id")
@@ -127,25 +89,25 @@ def _summary_item_id(item: Mapping[str, Any]) -> str:
     return str(item.get("id") or "")
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def resolve_operator_auth_header(
     token_env: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
 ) -> str:
-    """Resolve an Authorization header value from the environment without printing secrets."""
+    """Resolve an Authorization header from the environment without printing secrets."""
     env = os.environ if environ is None else environ
     candidates: Sequence[str] = (token_env,) if token_env else DEFAULT_TOKEN_ENVS
     for name in candidates:
         file_path = (env.get(f"{name}_FILE") or "").strip()
-        if file_path:
-            raw = Path(file_path).read_text(encoding="utf-8").strip()
-            if raw:
-                return raw if raw.lower().startswith("bearer ") else f"Bearer {raw}"
-        raw = (env.get(name) or "").strip()
+        raw = Path(file_path).read_text(encoding="utf-8").strip() if file_path else ""
+        if not raw:
+            raw = (env.get(name) or "").strip()
         if raw:
             return raw if raw.lower().startswith("bearer ") else f"Bearer {raw}"
-    raise RuntimeError(
-        f"No operator token found in environment (checked: {', '.join(candidates)} and *_FILE variants)."
-    )
+    raise RuntimeError(f"No operator token found in environment (checked: {', '.join(candidates)} and *_FILE variants).")
 
 
 def _http_get_json(
@@ -162,10 +124,7 @@ def _http_get_json(
         encoded = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
         if encoded:
             url = f"{url}?{encoded}"
-    headers = {
-        "Authorization": auth_header,
-        "Accept": "application/json",
-    }
+    headers = {"Authorization": auth_header, "Accept": "application/json"}
     if tenant:
         headers["X-Tenant-Id"] = tenant
     req = urllib.request.Request(url, headers=headers, method="GET")
@@ -199,15 +158,11 @@ def _fetch_all_pages(
     first_summary: Dict[str, Any] = {}
     seen_tokens: Set[str] = set()
     page_token: Optional[str] = None
-    pages = 0
-
-    for _ in range(MAX_PAGES):
-        q: Dict[str, Any] = dict(base_query or {})
-        q["page_size"] = page_size
+    for pages in range(1, MAX_PAGES + 1):
+        q: Dict[str, Any] = {**(base_query or {}), "page_size": page_size}
         if page_token is not None:
             q["page_token"] = page_token
         payload = fetch(path, q)
-        pages += 1
         data = payload.get("data")
         if not isinstance(data, Mapping):
             raise RuntimeError(f"GET {path} missing 'data' object")
@@ -218,9 +173,7 @@ def _fetch_all_pages(
         page_items = data.get("items")
         if not isinstance(page_items, list):
             raise RuntimeError(f"GET {path} missing 'data.items' list")
-        for row in page_items:
-            if isinstance(row, Mapping):
-                all_items.append(dict(row))
+        all_items.extend(dict(row) for row in page_items if isinstance(row, Mapping))
         page_info = payload.get("page_info") if isinstance(payload.get("page_info"), Mapping) else {}
         next_token = page_info.get("next_page_token")
         if not next_token:
@@ -230,7 +183,6 @@ def _fetch_all_pages(
             raise RuntimeError(f"GET {path} repeated page_token {next_token_str!r}")
         seen_tokens.add(next_token_str)
         page_token = next_token_str
-
     raise RuntimeError(f"GET {path} exceeded {MAX_PAGES}-page safety cap")
 
 
@@ -246,12 +198,9 @@ def verify_summary_exclusion(
 ) -> Dict[str, Any]:
     """Validate summary exclusion invariants against collected full-list and summary payloads."""
     errors: List[str] = []
-
-    full_status = str(full_summary.get("status") or "")
-    summary_status = str(summary_obj.get("status") or "")
-    if full_status == "unavailable":
+    if str(full_summary.get("status") or "") == "unavailable":
         errors.append("full_list_unavailable")
-    if summary_status == "unavailable":
+    if str(summary_obj.get("status") or "") == "unavailable":
         errors.append("summary_unavailable")
 
     full_by_id: Dict[str, Mapping[str, Any]] = {}
@@ -263,19 +212,13 @@ def verify_summary_exclusion(
             errors.append("full_list_item_missing_id")
             continue
         full_by_id[cid] = item
-        if is_marked_test_connector(item):
-            marked_full_ids.append(cid)
-        else:
-            unmarked_full_ids.append(cid)
+        (marked_full_ids if is_marked_test_connector(item) else unmarked_full_ids).append(cid)
 
-    marked_set = set(marked_full_ids)
-    unmarked_set = set(unmarked_full_ids)
-
-    summary_ids = [_summary_item_id(item) for item in summary_items]
-    summary_id_set = set(summary_ids)
+    marked_set, unmarked_set = set(marked_full_ids), set(unmarked_full_ids)
+    summary_id_set = {_summary_item_id(item) for item in summary_items}
 
     full_total_reported = full_summary.get("total_items")
-    if isinstance(full_total_reported, bool) or not isinstance(full_total_reported, int):
+    if not _is_strict_int(full_total_reported):
         errors.append(f"full_summary_total_items_invalid:{full_total_reported!r}")
         full_total = len(full_items)
     else:
@@ -284,7 +227,7 @@ def verify_summary_exclusion(
             errors.append(f"full_list_count_mismatch:reported={full_total},collected={len(full_items)}")
 
     summary_total_reported = summary_obj.get("total_items")
-    if isinstance(summary_total_reported, bool) or not isinstance(summary_total_reported, int):
+    if not _is_strict_int(summary_total_reported):
         errors.append(f"summary_total_items_invalid:{summary_total_reported!r}")
         summary_total = len(summary_items)
     else:
@@ -293,7 +236,7 @@ def verify_summary_exclusion(
             errors.append(f"summary_count_mismatch:reported={summary_total},collected={len(summary_items)}")
 
     excluded_reported = summary_obj.get("excluded_test_items")
-    if isinstance(excluded_reported, bool) or not isinstance(excluded_reported, int) or excluded_reported < 0:
+    if not _is_strict_int(excluded_reported) or excluded_reported < 0:
         errors.append(f"summary_excluded_test_items_invalid:{excluded_reported!r}")
         excluded_count = -1
     else:
@@ -314,36 +257,33 @@ def verify_summary_exclusion(
     leaked_marked_ids = sorted(marked_set & summary_id_set)
     if leaked_marked_ids:
         errors.append(f"marked_connectors_present_in_summary:{','.join(leaked_marked_ids)}")
-
     missing_real_ids = sorted(unmarked_set - summary_id_set)
     if missing_real_ids:
         errors.append(f"unmarked_connectors_missing_from_summary:{','.join(missing_real_ids)}")
-
-    unexpected_summary_ids = sorted(summary_id_set - set(full_by_id.keys()))
+    unexpected_summary_ids = sorted(summary_id_set - set(full_by_id))
     if unexpected_summary_ids:
         errors.append(f"summary_ids_missing_from_full_list:{','.join(unexpected_summary_ids)}")
 
     missing_expected_from_full: List[str] = []
-    unmarked_expected_in_full: List[str] = []
-    leaked_expected_in_summary: List[str] = []
     if expect_excluded_ids is not None:
+        unmarked_expected: List[str] = []
+        leaked_expected: List[str] = []
         for expected_id in sorted({s.strip() for s in expect_excluded_ids if s.strip()}):
             if expected_id not in full_by_id:
                 missing_expected_from_full.append(expected_id)
             elif expected_id not in marked_set:
-                unmarked_expected_in_full.append(expected_id)
+                unmarked_expected.append(expected_id)
             if expected_id in summary_id_set:
-                leaked_expected_in_summary.append(expected_id)
+                leaked_expected.append(expected_id)
         if missing_expected_from_full:
             errors.append(f"expected_marked_connectors_missing_from_full:{','.join(missing_expected_from_full)}")
-        if unmarked_expected_in_full:
-            errors.append(f"expected_connectors_lack_markers:{','.join(unmarked_expected_in_full)}")
-        if leaked_expected_in_summary:
-            errors.append(f"expected_marked_connectors_in_summary:{','.join(leaked_expected_in_summary)}")
+        if unmarked_expected:
+            errors.append(f"expected_connectors_lack_markers:{','.join(unmarked_expected)}")
+        if leaked_expected:
+            errors.append(f"expected_marked_connectors_in_summary:{','.join(leaked_expected)}")
 
     if view_summary_items is not None and view_summary_obj is not None:
-        view_ids = [_summary_item_id(item) for item in view_summary_items]
-        if set(view_ids) != summary_id_set:
+        if {_summary_item_id(item) for item in view_summary_items} != summary_id_set:
             errors.append("view_summary_items_differ_from_summary")
         for key in ("total_items", "excluded_test_items", "degraded_items"):
             if view_summary_obj.get(key) != summary_obj.get(key):
@@ -380,26 +320,16 @@ def run_probe(
 ) -> Dict[str, Any]:
     """Run the read-only GET probe against a BFF base URL (or an injected fetch callable)."""
     getter = fetch or (
-        lambda path, query: _http_get_json(
-            base_url,
-            path,
-            query,
-            auth_header,
-            tenant=tenant,
-            timeout=timeout,
-        )
+        lambda path, query: _http_get_json(base_url, path, query, auth_header, tenant=tenant, timeout=timeout)
     )
-    full_items, full_summary, _full_data, full_pages = _fetch_all_pages(
+    full_items, full_summary, _, full_pages = _fetch_all_pages(
         getter, "/bff/management/data-sources", page_size=page_size
     )
-    summary_items, summary_obj, _summary_data, summary_pages = _fetch_all_pages(
+    summary_items, summary_obj, _, summary_pages = _fetch_all_pages(
         getter, "/bff/management/data-sources/summary", page_size=page_size
     )
-    view_items, view_summary_obj, _view_data, view_pages = _fetch_all_pages(
-        getter,
-        "/bff/management/data-sources",
-        base_query={"view": "summary"},
-        page_size=page_size,
+    view_items, view_summary_obj, _, view_pages = _fetch_all_pages(
+        getter, "/bff/management/data-sources", base_query={"view": "summary"}, page_size=page_size
     )
     report = verify_summary_exclusion(
         full_items=full_items,
@@ -411,44 +341,23 @@ def run_probe(
         expect_excluded_ids=expect_excluded_ids,
     )
     report["base_url"] = base_url.rstrip("/")
-    report["pages"] = {
-        "full_list": full_pages,
-        "summary": summary_pages,
-        "view_summary": view_pages,
-    }
+    report["pages"] = {"full_list": full_pages, "summary": summary_pages, "view_summary": view_pages}
     return report
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--base-url",
-        default=os.getenv("PANTHEON_BFF_BASE_URL") or os.getenv("BFF_BASE_URL") or "",
-        help="BFF base URL (or set PANTHEON_BFF_BASE_URL / BFF_BASE_URL).",
-    )
-    parser.add_argument(
-        "--tenant",
-        default=os.getenv("PANTHEON_TENANT_ID") or None,
-        help="Optional X-Tenant-Id header value.",
-    )
-    parser.add_argument(
-        "--token-env",
-        default=None,
-        help="Explicit environment variable name holding the operator token (also checks <NAME>_FILE).",
-    )
+    parser.add_argument("--base-url", default=os.getenv("PANTHEON_BFF_BASE_URL") or os.getenv("BFF_BASE_URL") or "")
+    parser.add_argument("--tenant", default=os.getenv("PANTHEON_TENANT_ID") or None)
+    parser.add_argument("--token-env", default=None, help="Env var holding operator token (also checks <NAME>_FILE).")
     parser.add_argument("--page-size", type=int, default=200, help="Page size for GET requests (1..200).")
     parser.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout in seconds.")
-    parser.add_argument(
-        "--expect-excluded-ids",
-        default="",
-        help="Optional comma-separated connector IDs that must appear marked in the full list and be absent from summary.",
-    )
+    parser.add_argument("--expect-excluded-ids", default="", help="Comma-separated connector IDs expected marked.")
     args = parser.parse_args(argv)
     if not args.base_url.strip():
         parser.error("--base-url is required (or set PANTHEON_BFF_BASE_URL / BFF_BASE_URL)")
     if not (1 <= args.page_size <= 200):
         parser.error("--page-size must be between 1 and 200")
-
     try:
         auth_header = resolve_operator_auth_header(token_env=args.token_env)
         expected_ids = [s.strip() for s in args.expect_excluded_ids.split(",") if s.strip()] or None
@@ -463,7 +372,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Exception as exc:
         print(json.dumps({"read_only": True, "passed": False, "errors": [str(exc)]}, sort_keys=True))
         return 1
-
     print(json.dumps(report, sort_keys=True, ensure_ascii=False))
     return 0 if report.get("passed") else 1
 
