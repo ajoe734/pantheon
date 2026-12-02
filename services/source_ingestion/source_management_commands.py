@@ -1609,6 +1609,7 @@ def build_run_derived_observed_state(
     freshness: Mapping[str, Any],
     run_status: str,
     observed_at: str | None = None,
+    freshness_input: Mapping[str, Any] | None = None,
 ) -> SourceObservedState:
     """Project one completed ingest run onto the instance's observed state.
 
@@ -1700,6 +1701,10 @@ def build_run_derived_observed_state(
     revision = prior.observed_revision if reuse else ((prior.observed_revision + 1) if prior is not None else 1)
     usage = dict(prior.usage) if prior is not None else {}
     usage["credential"] = credential_flags
+    if freshness_input:
+        # Receipt-bound record pointer (run id + source id) so a restarted process can re-read the one
+        # record the freshness rule ranked, by key, instead of scanning history.
+        usage["freshness_input"] = {k: str(v) for k, v in freshness_input.items()}
     return SourceObservedState(
         source_instance_id=instance.data_source_id,
         desired_revision=desired.revision,
@@ -1731,6 +1736,7 @@ def record_run_observed_state(
     freshness: Mapping[str, Any],
     run_status: str,
     observed_at: str | None = None,
+    freshness_input: Mapping[str, Any] | None = None,
 ) -> SourceObservedState | None:
     """One bounded write: look up the instance by connector id, rewrite its run-derived record.
 
@@ -1750,6 +1756,7 @@ def record_run_observed_state(
         freshness=freshness,
         run_status=run_status,
         observed_at=observed_at,
+        freshness_input=freshness_input,
     )
     store.save_run_observed_snapshot(observed)
     return observed

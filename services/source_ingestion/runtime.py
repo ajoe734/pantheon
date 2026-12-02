@@ -1712,6 +1712,22 @@ class SourceIngestionRuntime:
             with self._registry_cache_lock:
                 self._run_winner_records[connector_id] = (run_id, best[1])
 
+    def _persisted_run_winner(self, connector_id: str, run_id: str) -> SourceRecord | None:
+        """The receipt-bound freshness record named by the instance's last run-derived snapshot (keyed read)."""
+        mgmt = self.source_management_store
+        instance = mgmt.get_instance_by_connector_id(connector_id)
+        if instance is None:
+            return None
+        prior = mgmt.get_latest_observed_snapshot(instance.data_source_id)
+        pointer = (prior.usage or {}).get("freshness_input") if prior is not None else None
+        if not isinstance(pointer, Mapping) or str(pointer.get("run_id") or "") != run_id:
+            return None
+        source_id = str(pointer.get("source_id") or "")
+        record = self.evidence_repository.get_source_record(source_id) if source_id else None
+        if record is None or record.connector_id != connector_id:
+            return None
+        return record
+
     def record_run_observed_state(
         self,
         connector_id: str,
@@ -1738,12 +1754,20 @@ class SourceIngestionRuntime:
             latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
             config = self.connector_store.get_config(connector_id)
             latest_record = None
+            freshness_input: dict[str, str] | None = None
             if connector_id == "tw-twse-tpex-official-market" or connector_id in CHIP_PUBLICATION_SCHEDULES:
                 with self._registry_cache_lock:
                     winner = self._run_winner_records.get(connector_id)
                 latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
                 if winner is not None and latest_completed is not None and winner[0] == latest_completed.ingest_run_id:
                     latest_record = winner[1]
+                    freshness_input = {"run_id": winner[0], "source_id": winner[1].source_id}
+                elif latest_completed is not None:
+                    # Restart / cold cache: the pointer persisted with the last run-derived snapshot is
+                    # re-read by key (one lookup), only while it still names the latest completed run.
+                    latest_record = self._persisted_run_winner(connector_id, str(latest_completed.ingest_run_id))
+                    if latest_record is not None:
+                        freshness_input = {"run_id": str(latest_completed.ingest_run_id), "source_id": latest_record.source_id}
             freshness = self._connector_freshness_summary_from_snapshot(
                 connector_id,
                 connector_metadata=(config.connector.metadata if config is not None else {}),
@@ -1761,6 +1785,7 @@ class SourceIngestionRuntime:
                 connector_id=connector_id,
                 freshness=freshness,
                 run_status=run_status,
+                freshness_input=freshness_input,
             ) is not None
         except Exception:
             logging.getLogger(__name__).warning(

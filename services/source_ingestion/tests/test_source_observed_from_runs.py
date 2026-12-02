@@ -584,3 +584,53 @@ def test_maintained_success_matches_existing_runtime_tie_rule(tmp_path):
     assert observed.ingest_run_id == existing.ingest_run_id, (
         f'existing={existing.ingest_run_id}/{existing.source_timestamp}; '
         f'run-derived={observed.ingest_run_id}/{observed.source_timestamp}')
+
+
+def test_failed_run_freshness_matches_full_rule_with_empty_winner_cache(tmp_path, monkeypatch):
+    """R5 P1: after a restart the winner cache is empty; the persisted pointer keeps the record input."""
+    from dataclasses import replace as _replace
+    from datetime import datetime as _dt
+
+    from services.source_ingestion import runtime as rt
+    from services.source_ingestion.connectors import TaifexDerivativesChipAdapter
+    from services.source_ingestion.connectors.base import IngestRun
+    from services.source_ingestion.source_management_import import import_configured_connectors
+    from services.source_ingestion.tests.test_chip_readback_published_session_freshness import freshness
+    from services.source_ingestion.tests.test_runtime_latest_source_record import _make_record
+
+    now = _dt.fromisoformat("2026-11-29T23:40:00+00:00")
+
+    class Clock(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    runtime = rt.SourceIngestionRuntime(data_dir=tmp_path)
+    try:
+        cid = "tw-taifex-tx-daily"
+        conn = _replace(TaifexDerivativesChipAdapter().connector(), connector_id=cid)
+        runtime.manager.register_connector(conn)
+        runtime.connector_store.upsert_config(conn, {"mode": "static_records", "records": []})
+        runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+        _, receipt = freshness(cid, now, "2026-11-27")
+        runtime.store.upsert_run(IngestRun(ingest_run_id="run-chip", connector_id=cid, source_type=conn.source_type, trigger_type="scheduled", trace_id="t", status="completed", started_at="2026-11-29T23:39:00Z", finished_at="2026-11-29T23:39:01Z"))
+        runtime.store.upsert_receipt(_replace(receipt, started_at="2026-11-29T23:39:00Z", finished_at="2026-11-29T23:39:01Z"))
+        row = _make_record("chip-friday", cid, dataset="taifex_tx_daily", run_id="run-chip", trade_date="2026-11-27", available_time="2026-11-27T16:30:00Z", created_at=now.isoformat())
+        runtime.evidence_repository.add_source_record(row)
+        monkeypatch.setattr(rt, "datetime", Clock)
+        import_configured_connectors(management_store=runtime.source_management_store, connector_store=runtime.connector_store, schedule_config_store=runtime.schedule_config_store, runtime=runtime, exclude_test_fixtures=False)
+        # The completed run's own observed write persists the record pointer.
+        runtime._note_run_winner_record(cid, "run-chip", [row])
+        assert runtime.record_run_observed_state(cid, run_status="completed", run_id="run-chip", records=[row])
+        runtime.store.upsert_run(IngestRun(ingest_run_id="run-failed", connector_id=cid, source_type=conn.source_type, trigger_type="scheduled", trace_id="t", status="failed", started_at="2026-11-29T23:39:59Z", finished_at="2026-11-29T23:40:00Z"))
+        runtime.store.upsert_receipt(_replace(receipt, ingest_run_id="run-failed", status="failed", started_at="2026-11-29T23:39:59Z", finished_at="2026-11-29T23:40:00Z", typed_failure={"category": "network", "code": "timeout"}))
+        expected = runtime._connector_freshness_summary(cid)
+        runtime._run_winner_records.clear()  # process restart
+        assert runtime.record_run_observed_state(cid, run_status="failed")
+        inst = runtime.source_management_store.get_instance_by_connector_id(cid)
+        cold = runtime.source_management_store.get_latest_observed_snapshot(inst.data_source_id)
+        assert cold.freshness["status"] == expected["status"]
+        assert cold.freshness["stale"] == expected["stale"]
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()

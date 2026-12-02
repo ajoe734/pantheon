@@ -332,5 +332,11 @@
     "p1_ac3": "Maintained per-connector freshness winners keep a bounded (depth 4) candidate list per slot; a completed->failed receipt demotion after a watermark failure falls back to the previous winner with no rebuild. Rebuild only when a slot list is truncated and exhausted. Regression test_watermark_failure_does_not_rebuild_entire_connector_history (100 and 200 prior pairs) asserts zero rebuilds.",
     "p2_ac2": "Receipt fact key now mirrors runtime._ordered_run_receipts: (finished_at, run position or -1 for receipt-only, run id), so receipt-only rows sort before run-backed on same-second ties. Regression test_maintained_success_matches_existing_runtime_tie_rule.",
     "tests": "review repro 3 passed; focused source-ingestion suites 316 passed; scheduler/pipeline/runtime/freshness subset 238 passed, 1 skipped (all exit 0). No existing assertion changed."
+  },
+  "r5_restart_fix": {
+    "finding": "R5 P1 AC2: volatile _run_winner_records lost after restart, failed chip run wrote stale=true",
+    "fix": "record_run_observed_state persists a receipt-bound pointer {run_id, source_id} in observed usage.freshness_input (rewritten with the single run-derived record, no extra rows); on a cold cache the pointer is re-read by key via evidence_repository.get_source_record, only while its run_id equals the latest completed receipt. No history scan.",
+    "test": "test_source_observed_from_runs.py::test_failed_run_freshness_matches_full_rule_with_empty_winner_cache",
+    "focused_suites": "317 passed"
   }
 }
