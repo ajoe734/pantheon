@@ -539,28 +539,49 @@ def parse_topic_summary(topic: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _shape_meeting_conclusion(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _shape_meeting_conclusion(
+    raw: Mapping[str, Any],
+    *,
+    allow_counts: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Fixed-size summary of stored synthesis; never copy text or identities."""
     synthesis = raw.get("synthesis")
-    if not isinstance(synthesis, Mapping):
-        return None
     convened_by = raw.get("convened_by")
     kind = convened_by.get("kind") if isinstance(convened_by, Mapping) else None
     if not isinstance(kind, str) or kind not in {"persona", "operator", "agora_user", "trader"}:
         kind = None
 
-    def count(key: str) -> int:
-        items = synthesis.get(key)
-        return len(items) if isinstance(items, list) else 0
+    if isinstance(synthesis, Mapping):
+        def count(key: str) -> int:
+            items = synthesis.get(key)
+            return len(items) if isinstance(items, list) else 0
 
-    memo_id = synthesis.get("dissent_memo_id")
-    return {
-        "proposal_count": count("proposals"),
-        "adopted_action_count": count("actions"),
-        "rejected_action_count": count("rejected_actions"),
-        "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
-        "convened_by_kind": kind,
-    }
+        memo_id = synthesis.get("dissent_memo_id")
+        return {
+            "proposal_count": count("proposals"),
+            "adopted_action_count": count("actions"),
+            "rejected_action_count": count("rejected_actions"),
+            "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
+            "convened_by_kind": kind,
+        }
+
+    if allow_counts and synthesis is None:
+        counts = raw.get("conclusion_counts")
+        if isinstance(counts, Mapping):
+            return {
+                "proposal_count": _non_negative_int(counts.get("proposal_count")),
+                "adopted_action_count": _non_negative_int(counts.get("adopted_action_count")),
+                "rejected_action_count": _non_negative_int(counts.get("rejected_action_count")),
+                "has_dissent_memo": counts.get("has_dissent_memo") is True,
+                "convened_by_kind": kind,
+            }
+    return None
 
 
 def _execution_fields(raw: Mapping[str, Any]) -> Dict[str, Any]:
@@ -847,6 +868,7 @@ def shape_meeting_list_item(
         if isinstance(p, Mapping)
     ]
     shaped = _strip_private_fields(dict(raw)) or {}
+    shaped.pop("conclusion_counts", None)
     if not _can_view_trader(meeting_trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
         for k in list(shaped.keys()):
             if k in _TRADER_IDENTITY_KEYS:
@@ -884,7 +906,7 @@ def shape_meeting_list_item(
         "created_at": raw.get("created_at"),
         "closed_at": raw.get("closed_at"),
         "topic_summary": parse_topic_summary(raw.get("topic")),
-        "conclusion": _shape_meeting_conclusion(raw),
+        "conclusion": _shape_meeting_conclusion(raw, allow_counts=True),
         **_execution_fields(raw),
         "href": f"/management/meetings/{quote(meeting_id, safe='')}" if meeting_id else None,
     })
