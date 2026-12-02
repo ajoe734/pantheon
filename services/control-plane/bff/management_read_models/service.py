@@ -72,7 +72,7 @@ from services.control_plane.bff.models import (
     fail_closed_redacted_refs,
     redact_evidence_refs,
 )
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FuturesTimeoutError, wait as _futures_wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as _FuturesTimeoutError, wait as _futures_wait
 from services.control_plane.bff.core.owner_reads import (
     authorization,
     cached_owner_call,
@@ -176,6 +176,14 @@ _HUMAN_INBOX_CONTRIBUTOR_EXECUTOR = ThreadPoolExecutor(
 _HEALTH_OWNER_READ_EXECUTOR = ThreadPoolExecutor(
     max_workers=16,
     thread_name_prefix="bff-health-owner-read",
+)
+# Composite sections may submit and join leaf reads in the owner pool. Keep
+# them out of that pool: eight concurrent cockpits can start all five independent
+# sections without occupying any of the 16 leaf-owner workers. Threads are lazy,
+# process-wide, and capped; no per-request executor or background polling.
+_COCKPIT_SECTION_EXECUTOR = ThreadPoolExecutor(
+    max_workers=40,
+    thread_name_prefix="bff-cockpit-section",
 )
 _MANAGEMENT_STORE_OVERRIDE: ContextVar[Optional[Any]] = ContextVar(
     "bff_management_store_override", default=None
@@ -6246,55 +6254,65 @@ class ManagementService:
                         _warm = submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, getattr(raw_store, warm_name), warm_key=warm_name)
                         if _warm is not None:
                             cockpit_warm_futures.append(_warm)
+            pending: Dict[Any, str] = {}
+            results: Dict[str, Dict[str, Any]] = {}
+
+            def submit(name: str, surface: str, fn: Any) -> None:
+                pending[_COCKPIT_SECTION_EXECUTOR.submit(
+                    copy_context().run, _section, name, surface, fn,
+                )] = name
+
+            def read_inbox() -> Dict[str, Any]:
+                fn = self.get_human_inbox
+                try:
+                    params = inspect.signature(fn).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "compact" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    return fn(compact=True)
+                return fn()
+
             try:
-                # Health is computed once; operator_home reuses it instead of recomputing.
-                runtime_health = _section("runtime_health", "health_status", lambda: self.get_operator_health_status(snapshot_at=snap))
-                operator_home = _section(
-                    "operator_home", "operator_home",
-                    lambda: self.get_operator_home(snapshot_at=snap, health_payload=runtime_health)
-                    if "groups" in runtime_health else self.get_operator_home(snapshot_at=snap),
-                )
-                trading_pulse = _section("trading_pulse", "management_trading_pulse", lambda: self.get_trading_pulse(snapshot_at=snap, include_outcomes=True))
-                _section("today", "today", lambda: self._build_cockpit_today_section(trading_pulse=trading_pulse, snapshot_at=snap))
-                tail_tasks: List[Tuple[str, str, Callable[[], Dict[str, Any]]]] = [
-                    (
-                        "attention",
-                        "attention",
-                        lambda: self._build_cockpit_attention_section(
-                            runtime_health=runtime_health,
-                            trading_pulse=trading_pulse,
-                            snapshot_at=snap,
-                        ),
-                    ),
-                ]
+                submit("runtime_health", "health_status", lambda: self.get_operator_health_status(snapshot_at=snap))
+                submit("trading_pulse", "management_trading_pulse", lambda: self.get_trading_pulse(snapshot_at=snap, include_outcomes=True))
                 if human_inbox is None:
-                    def _read_cockpit_human_inbox() -> Dict[str, Any]:
-                        fn = self.get_human_inbox
-                        try:
-                            params = inspect.signature(fn).parameters
-                        except (TypeError, ValueError):
-                            params = {}
-                        if "compact" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                            return fn(compact=True)
-                        return fn()
-                    tail_tasks.append(("human_inbox", "human_inbox", _read_cockpit_human_inbox))
+                    submit("human_inbox", "human_inbox", read_inbox)
                 else:
                     sections["human_inbox"] = human_inbox
-                tail_tasks.append(("alerts", "alerts", lambda: self.get_operator_alerts(snapshot_at=snap)))
-                tail_tasks.append(("anomalies", "management_anomalies", lambda: self.get_management_anomalies(snapshot_at=snap)))
-                tail_futures = [
-                    _HEALTH_OWNER_READ_EXECUTOR.submit(
-                        copy_context().run,
-                        _section,
-                        name,
-                        surface_key,
-                        fn,
+                submit("alerts", "alerts", lambda: self.get_operator_alerts(snapshot_at=snap))
+                submit("anomalies", "management_anomalies", lambda: self.get_management_anomalies(snapshot_at=snap))
+                attention_submitted = False
+                while pending:
+                    done, _ = _futures_wait(
+                        pending, timeout=remaining_management_read_budget(),
+                        return_when=FIRST_COMPLETED,
                     )
-                    for name, surface_key, fn in tail_tasks
-                ]
-                _futures_wait(tail_futures)
+                    if not done:
+                        raise TimeoutError("cockpit section read budget exhausted")
+                    for future in done:
+                        name = pending.pop(future)
+                        results[name] = future.result()
+                        if name == "runtime_health":
+                            health = results[name]
+                            submit(
+                                "operator_home", "operator_home",
+                                lambda: self.get_operator_home(snapshot_at=snap, health_payload=health)
+                                if "groups" in health else self.get_operator_home(snapshot_at=snap),
+                            )
+                        elif name == "trading_pulse":
+                            submit("today", "today", lambda: self._build_cockpit_today_section(
+                                trading_pulse=results["trading_pulse"], snapshot_at=snap,
+                            ))
+                    if not attention_submitted and {"runtime_health", "trading_pulse"} <= results.keys():
+                        attention_submitted = True
+                        submit("attention", "attention", lambda: self._build_cockpit_attention_section(
+                            runtime_health=results["runtime_health"],
+                            trading_pulse=results["trading_pulse"], snapshot_at=snap,
+                        ))
                 return self.compose_management_cockpit_sections(sections, snapshot_at=snap)
             finally:
+                for future in pending:
+                    future.cancel()
                 for wf in cockpit_warm_futures:
                     if not wf.done():
                         wf.cancel()
