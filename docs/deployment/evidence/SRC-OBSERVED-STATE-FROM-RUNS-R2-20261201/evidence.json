@@ -387,5 +387,10 @@
     "p1_ac2": "No-startup-index revision (SRC_R2_NO_STARTUP_INDEX): the evidence-table recovery (_recover_run_winner_bounded, _read_run_source_records, run-id index) is removed. When a connector has neither an in-process winner nor a persisted freshness_input pointer, record_run_observed_state makes NO evidence-table read and the observed state reports health_state=unknown (existing enum) with reason pending_next_completed_run (failed runs stay degraded with run_failed:<code> plus the same reason). The connector's next completed run passes its own rows, writes the pointer, and reads run-derived (600 s price history, <=86400 s daily). Health/freshness still come from the existing _connector_freshness_summary_from_snapshot rule.",
     "p1_ac3_ac4": "AC3/AC4 restated: no startup code, no DDL, no index. pg_store.py is not touched by this PR (source_evidence_source_run_idx and _SOURCE_RUN_ID_EXPR reverted); the in-memory run index is removed so there is no added startup work. Legacy path read cost is zero regardless of stored history (tests: 2000 stored rows, Postgres-shaped owner whose connection/get/list raise). Per-run write remains one bounded upsert.",
     "focused_suites": "336 passed, 71 skipped (observed/controller/import/contracts/commands/pg bootstrap DDL/cold-start stages)"
+  },
+  "zero_record_completed_run": {
+    "behaviour": "A completed run with no records carries the previous winner (in-process) or the persisted pointer (keyed newest-snapshot read + keyed get_source_record) forward to the new run id; state stays run-derived, freshness from the existing per-connector rule (not_yet_published/degraded unchanged). No evidence-table scan; pg_store.py untouched.",
+    "tests": "test_zero_record_completed_run_stays_run_derived x4 (file/pg-keyed-only x warm/cold_pointer); fail without the change, pass with it",
+    "acceptance_unchanged": "pending only for legacy instances with no winner/pointer, each turning run-derived within one cadence"
   }
 }

@@ -1705,7 +1705,21 @@ class SourceIngestionRuntime:
         produced, with that run as the accepted run, so no stored record is read.  The winner is kept
         per connector (one slot) and is only consulted while its run is the latest completed one.
         """
-        if not records or not run_id:
+        if not run_id:
+            return
+        if not records:
+            # A completed run that delivered nothing new (provider still serving the prior session, or
+            # every row deduped) keeps the previous winner: carry it forward to this run, in process or
+            # by the persisted pointer (keyed read), so the state stays run-derived.
+            with self._registry_cache_lock:
+                held = self._run_winner_records.get(connector_id)
+            if held is None:
+                carried = self._persisted_run_winner(connector_id, None)
+                if carried is not None:
+                    held = (run_id, carried)
+            if held is not None:
+                with self._registry_cache_lock:
+                    self._run_winner_records[connector_id] = (run_id, held[1])
             return
         active_symbols = _active_contract_symbols()
         best: tuple[tuple[Any, ...], SourceRecord] | None = None
@@ -1721,7 +1735,7 @@ class SourceIngestionRuntime:
             with self._registry_cache_lock:
                 self._run_winner_records[connector_id] = (run_id, best[1])
 
-    def _persisted_run_winner(self, connector_id: str, run_id: str) -> SourceRecord | None:
+    def _persisted_run_winner(self, connector_id: str, run_id: str | None) -> SourceRecord | None:
         """The receipt-bound freshness record named by the instance's last run-derived snapshot (keyed read)."""
         mgmt = self.source_management_store
         instance = mgmt.get_instance_by_connector_id(connector_id)
@@ -1732,7 +1746,7 @@ class SourceIngestionRuntime:
         pointer = None
         for snap in mgmt.list_observed_snapshots(instance.data_source_id, limit=int(getattr(mgmt, "max_observed_snapshots_per_instance", 100))):
             candidate = (snap.usage or {}).get("freshness_input")
-            if isinstance(candidate, Mapping) and str(candidate.get("run_id") or "") == run_id:
+            if isinstance(candidate, Mapping) and (run_id is None or str(candidate.get("run_id") or "") == run_id):
                 pointer = candidate
                 break
         if pointer is None:

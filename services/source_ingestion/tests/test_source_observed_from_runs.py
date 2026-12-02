@@ -948,3 +948,38 @@ def test_pg_store_declares_no_run_index():
 
     assert not hasattr(pg_store, '_SOURCE_RUN_ID_EXPR')
     assert 'source_evidence_source_run_idx' not in {n for n, _ in pg_store._CONCURRENT_LOOKUP_INDEX_SPECS}
+
+
+@pytest.mark.parametrize('cache', ['warm', 'cold_pointer'])
+@pytest.mark.parametrize('store_shape', ['file', 'pg_keyed_only'])
+def test_zero_record_completed_run_stays_run_derived(tmp_path, monkeypatch, cache, store_shape):
+    """A completed run that delivered no rows carries the previous winner/pointer forward (no pending, no scan)."""
+    from dataclasses import replace
+
+    runtime, cid, instance, row = _legacy_chip_runtime(tmp_path, monkeypatch, 'legacy_import')
+    try:
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id='run-chip', records=[row])
+        first = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert first.usage['freshness_input'] == {'run_id': 'run-chip', 'source_id': 'chip-friday'}
+        # A second completed run: same session still served, nothing new delivered.
+        old_run = runtime.store.read_connector_latest_freshness_facts(cid)['runs'][-1]
+        old_receipt = runtime.store.read_connector_latest_freshness_facts(cid)['receipts'][-1]
+        runtime.store.upsert_run(replace(old_run, ingest_run_id='run-chip-2', started_at='2026-11-29T23:41:00Z',
+                                         finished_at='2026-11-29T23:41:01Z'))
+        runtime.store.upsert_receipt(replace(old_receipt, ingest_run_id='run-chip-2', started_at='2026-11-29T23:41:00Z',
+                                             finished_at='2026-11-29T23:41:01Z'))
+        if cache == 'cold_pointer':
+            runtime._run_winner_records.clear()
+        reads = _arm_zero_evidence_reads(runtime, monkeypatch)
+        if store_shape == 'pg_keyed_only':
+            repo = runtime.evidence_repository
+            for name in ('list_source_records', 'read_source_records_page', 'list_source_records_page', 'iter_source_records'):
+                monkeypatch.setattr(repo, name, lambda *a, _n=name, **k: (_ for _ in ()).throw(AssertionError(_n)), raising=False)
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id='run-chip-2', records=[])
+        observed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert 'pending_next_completed_run' not in observed.reasons
+        assert observed.health_state.value != 'unknown'
+        assert observed.usage['freshness_input'] == {'run_id': 'run-chip-2', 'source_id': 'chip-friday'}
+        assert set(reads) <= {'get_source_record'}, reads  # keyed lookup only, never a scan
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
