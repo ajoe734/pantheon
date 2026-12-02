@@ -95,14 +95,17 @@ def _latest(book):
     return latest if isinstance(latest, str) and latest else None
 
 
-def judged_fills(book):
-    """[(code, session, fill)] of the fills older than the book's latest official bar."""
+def judged_fills(book, include_latest=False):
+    """[(code, session, fill)] of the fills older than the book's latest official bar.
+
+    ``include_latest`` also keeps fills on the latest official session itself: the null-open coverage rule
+    only judges older observations, but a filled fill is compared with the paper settlement on every day."""
     latest = _latest(book)
     out = []
     for fill in book.get("fills") or []:
         if isinstance(fill, dict):
             day = _session(fill.get("fill_time"))
-            if day is not None and latest is not None and day < latest:
+            if day is not None and latest is not None and (day < latest or (include_latest and day == latest)):
                 out.append((_code(fill.get("symbol")), day, fill))
     return out
 
@@ -114,11 +117,13 @@ def check_book(ref, book, settlements):
     failures, reported = [], set()
     prices = settlements.get("prices") or {}
     unverified = settlements.get("unverified") or {}
-    for code, day, fill in judged_fills(book):
+    latest_bar = _latest(book)
+    for code, day, fill in judged_fills(book, include_latest=True):
         if fill.get("filled") is not True:
-            if not fill.get("no_official_open_reason"):
-                reported.add((str(fill.get("symbol")), day))
-                failures.append(f"open_not_completed:{ref}:{fill.get('symbol')}:{day}:reason={fill.get('reason')}")
+            if day < latest_bar:
+                if not fill.get("no_official_open_reason"):
+                    reported.add((str(fill.get("symbol")), day))
+                    failures.append(f"open_not_completed:{ref}:{fill.get('symbol')}:{day}:reason={fill.get('reason')}")
             continue
         price = _number(fill.get("price"))
         blocker = unverified.get("*") or unverified.get(code)
@@ -327,7 +332,8 @@ def run(fetch) -> dict:
             if late:
                 pending[pid] = late
             failures = []
-            sessions = [day for _, book in ready for _, day, fill in judged_fills(book) if fill.get("filled") is True]
+            sessions = [day for _, book in ready for _, day, fill in judged_fills(book, include_latest=True)
+                        if fill.get("filled") is True]
             settlements = {"prices": {}, "unverified": {}}
             if sessions:
                 since = (date.fromisoformat(min(sessions)) - timedelta(days=SETTLEMENT_LOOKBACK_DAYS)).isoformat()

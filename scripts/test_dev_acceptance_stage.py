@@ -698,6 +698,28 @@ def test_official_open_probe_reads_the_settlement_price_from_the_real_bff_journe
         f"fill_price_not_settlement:{_OO_REF}:2317.TW:2026-11-27:member=217.0:settlement=217.5"]
 
 
+def test_official_open_probe_compares_a_fill_on_the_latest_official_session_with_the_settlement():
+    probe_module = _official_open_probe()
+    hosted = _oo_hosted_bff()
+    # latest official bar == the settled day 2026-11-27: the fill is on the newest session, still compared.
+    book = _oo_book("2026-11-27", [_oo_fill("2026-11-27", 217.5)])
+    fetch, seen = _oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})}, hosted)
+    report = probe_module.run(fetch)
+    assert report["passed"] is True and report["books_checked"] == 1 and report["failed"] == {}
+    assert any(p.startswith("/bff/management/trade-journeys/tj_e6eb7d82") for p in seen)
+    book["fills"][0]["price"] = 217.0
+    report = probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})}, hosted)[0])
+    assert report["passed"] is False and report["failed"][_OO_PID] == [
+        f"fill_price_not_settlement:{_OO_REF}:2317.TW:2026-11-27:member=217.0:settlement=217.5"]
+
+
+def test_official_open_probe_does_not_fail_an_unfilled_latest_session_fill_without_a_reason():
+    probe_module = _official_open_probe()
+    book = _oo_book("2026-11-27", [_oo_fill("2026-11-27", None, False)], unresolved=[])
+    report = probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})})[0])
+    assert report["failed"] == {}
+
+
 def test_official_open_probe_requires_a_completed_open_or_a_named_reason():
     probe_module = _official_open_probe()
     book = _oo_book("2026-12-02", [_oo_fill("2026-12-01", None, False), _oo_fill("2026-12-02", None, False)])
