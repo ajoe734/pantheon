@@ -263,6 +263,12 @@ class _StartupStage:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         if exc_type is not None:
             self.facts["error"] = exc_type.__name__
+            # A typed construction failure (e.g. EvidenceBootstrapLockTimeout) carries the facts the stage line
+            # would otherwise have read from the object it never built.
+            failure_facts = getattr(exc, "startup_facts", None)
+            if isinstance(failure_facts, Mapping):
+                for key, value in failure_facts.items():
+                    self.facts.setdefault(key, value)
         self.clock.record(self.name, time.monotonic() - self._t0, self.facts)
         return False
 
