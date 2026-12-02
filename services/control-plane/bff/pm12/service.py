@@ -1627,6 +1627,54 @@ def _management_telemetry_rollup(records: List[Dict[str, Any]]) -> Dict[str, Any
     }
 
 
+def _management_portfolio_book_index_relations(
+    bindings: List[Dict[str, Any]],
+    deployment_plans: List[Dict[str, Any]],
+    runtime_bindings: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Pre-index bindings, deployment plans, and runtime bindings once in O(N)."""
+    bindings_by_pool: Dict[str, List[Dict[str, Any]]] = {}
+    for b in bindings:
+        if not isinstance(b, dict):
+            continue
+        pid = str(b.get("capital_pool_id") or b.get("pool_id") or "").strip()
+        if pid:
+            bindings_by_pool.setdefault(pid, []).append(b)
+
+    plans_by_pool: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    plans_by_binding: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    for idx, p in enumerate(deployment_plans):
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("capital_pool_id") or p.get("target_pool_id") or p.get("pool_id") or "").strip()
+        if pid:
+            plans_by_pool.setdefault(pid, []).append((idx, p))
+        for raw_bid in (p.get("binding_ids") or []):
+            bid = str(raw_bid)
+            if bid:
+                plans_by_binding.setdefault(bid, []).append((idx, p))
+
+    runtimes_by_pool: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    runtimes_by_plan: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    for idx, r in enumerate(runtime_bindings):
+        if not isinstance(r, dict):
+            continue
+        pid = str(r.get("capital_pool_id") or r.get("pool_id") or "").strip()
+        if pid:
+            runtimes_by_pool.setdefault(pid, []).append((idx, r))
+        plan_id = str(r.get("plan_id") or r.get("deployment_plan_id") or "").strip()
+        if plan_id:
+            runtimes_by_plan.setdefault(plan_id, []).append((idx, r))
+
+    return {
+        "bindings_by_pool": bindings_by_pool,
+        "plans_by_pool": plans_by_pool,
+        "plans_by_binding": plans_by_binding,
+        "runtimes_by_pool": runtimes_by_pool,
+        "runtimes_by_plan": runtimes_by_plan,
+    }
+
+
 def _management_portfolio_book_entry(
     pool: Dict[str, Any],
     *,
@@ -1634,30 +1682,57 @@ def _management_portfolio_book_entry(
     deployment_plans: List[Dict[str, Any]],
     runtime_bindings: List[Dict[str, Any]],
     telemetry_by_runtime_id: Dict[str, Dict[str, Any]],
+    relation_index: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     pool_id = str(pool.get("pool_id") or pool.get("id") or "").strip()
-    pool_bindings = [
-        b for b in bindings
-        if str(b.get("capital_pool_id") or b.get("pool_id") or "").strip() == pool_id
-    ]
-    pool_binding_ids = {
-        str(b.get("binding_id") or b.get("id") or b.get("persona_capital_binding_id") or "").strip()
-        for b in pool_bindings
-    }
-    pool_binding_ids.discard("")
-    pool_plans = [
-        p for p in deployment_plans
-        if str(p.get("capital_pool_id") or p.get("target_pool_id") or p.get("pool_id") or "").strip() == pool_id
-        or bool(pool_binding_ids.intersection(str(v) for v in (p.get("binding_ids") or [])))
-    ]
-    pool_plan_ids = {str(p.get("plan_id") or p.get("id") or "").strip() for p in pool_plans}
-    pool_plan_ids.discard("")
+    if relation_index is not None:
+        pool_bindings = list(relation_index["bindings_by_pool"].get(pool_id, ()))
+        pool_binding_ids = {
+            str(b.get("binding_id") or b.get("id") or b.get("persona_capital_binding_id") or "").strip()
+            for b in pool_bindings
+        }
+        pool_binding_ids.discard("")
+        matched_plans: Dict[int, Dict[str, Any]] = {}
+        for idx, p in relation_index["plans_by_pool"].get(pool_id, ()):
+            matched_plans[idx] = p
+        plans_by_binding = relation_index["plans_by_binding"]
+        for bid in pool_binding_ids:
+            for idx, p in plans_by_binding.get(bid, ()):
+                matched_plans[idx] = p
+        pool_plans = [matched_plans[idx] for idx in sorted(matched_plans)]
+        pool_plan_ids = {str(p.get("plan_id") or p.get("id") or "").strip() for p in pool_plans}
+        pool_plan_ids.discard("")
+        matched_runtimes: Dict[int, Dict[str, Any]] = {}
+        for idx, r in relation_index["runtimes_by_pool"].get(pool_id, ()):
+            matched_runtimes[idx] = r
+        runtimes_by_plan = relation_index["runtimes_by_plan"]
+        for plan_id in pool_plan_ids:
+            for idx, r in runtimes_by_plan.get(plan_id, ()):
+                matched_runtimes[idx] = r
+        pool_runtimes = [matched_runtimes[idx] for idx in sorted(matched_runtimes)]
+    else:
+        pool_bindings = [
+            b for b in bindings
+            if str(b.get("capital_pool_id") or b.get("pool_id") or "").strip() == pool_id
+        ]
+        pool_binding_ids = {
+            str(b.get("binding_id") or b.get("id") or b.get("persona_capital_binding_id") or "").strip()
+            for b in pool_bindings
+        }
+        pool_binding_ids.discard("")
+        pool_plans = [
+            p for p in deployment_plans
+            if str(p.get("capital_pool_id") or p.get("target_pool_id") or p.get("pool_id") or "").strip() == pool_id
+            or bool(pool_binding_ids.intersection(str(v) for v in (p.get("binding_ids") or [])))
+        ]
+        pool_plan_ids = {str(p.get("plan_id") or p.get("id") or "").strip() for p in pool_plans}
+        pool_plan_ids.discard("")
 
-    pool_runtimes = [
-        r for r in runtime_bindings
-        if str(r.get("capital_pool_id") or r.get("pool_id") or "").strip() == pool_id
-        or str(r.get("plan_id") or r.get("deployment_plan_id") or "").strip() in pool_plan_ids
-    ]
+        pool_runtimes = [
+            r for r in runtime_bindings
+            if str(r.get("capital_pool_id") or r.get("pool_id") or "").strip() == pool_id
+            or str(r.get("plan_id") or r.get("deployment_plan_id") or "").strip() in pool_plan_ids
+        ]
     pool_runtime_ids = list(
         dict.fromkeys(
             str(r.get("runtime_id") or r.get("id") or r.get("binding_id") or "").strip()
@@ -1753,10 +1828,10 @@ def _management_portfolio_book_entry(
     }
 
 
-def _management_portfolio_telemetry_snapshot(
+def _management_portfolio_telemetry_snapshot_with_raw(
     read_store: Any, runtime_bindings: List[Dict[str, Any]],
-) -> Dict[str, Dict[str, Any]]:
-    """Read one owner collection for this portfolio projection, preserving lookup order."""
+) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    """Read one owner telemetry collection for this portfolio projection, returning indexed + raw lists."""
     runtime_ids = list(
         dict.fromkeys(
             rid
@@ -1768,31 +1843,44 @@ def _management_portfolio_telemetry_snapshot(
         )
     )
     if not runtime_ids:
-        return {}
+        return {}, []
     list_summaries = getattr(read_store, "list_telemetry_summaries", None)
     if callable(list_summaries):
         wanted = set(runtime_ids)
         raw_summaries = list_summaries() or []
-        summary_iter = list(raw_summaries.values()) if isinstance(raw_summaries, dict) else list(raw_summaries)
+        summary_iter = [
+            s for s in (list(raw_summaries.values()) if isinstance(raw_summaries, dict) else list(raw_summaries))
+            if isinstance(s, dict)
+        ]
         first_match: Dict[str, Dict[str, Any]] = {}
         for summary in summary_iter:
-            if not isinstance(summary, dict):
-                continue
             for key in ("runtime_id", "id"):
                 runtime_id = summary.get(key)
                 if isinstance(runtime_id, str) and runtime_id in wanted:
                     first_match.setdefault(runtime_id, summary)
-        return {runtime_id: first_match[runtime_id] for runtime_id in runtime_ids if runtime_id in first_match}
+        indexed = {runtime_id: first_match[runtime_id] for runtime_id in runtime_ids if runtime_id in first_match}
+        return indexed, summary_iter
     # Existing get-only read surfaces retain their original lookup contract.
     get_summary = getattr(read_store, "get_telemetry_summary", None)
     if get_summary is None:
-        return {}
-    result = {}
+        return {}, []
+    result: Dict[str, Dict[str, Any]] = {}
+    raw_list: List[Dict[str, Any]] = []
     for runtime_id in runtime_ids:
         summary = get_summary(runtime_id)
         if summary is not None:
             result[runtime_id] = summary
-    return result
+            if isinstance(summary, dict):
+                raw_list.append(summary)
+    return result, raw_list
+
+
+def _management_portfolio_telemetry_snapshot(
+    read_store: Any, runtime_bindings: List[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Read one owner collection for this portfolio projection, preserving lookup order."""
+    indexed, _ = _management_portfolio_telemetry_snapshot_with_raw(read_store, runtime_bindings)
+    return indexed
 
 
 def _management_portfolio_book_pool_sources(
@@ -1800,31 +1888,41 @@ def _management_portfolio_book_pool_sources(
     *,
     status: Optional[str] = None,
     risk_policy_ref: Optional[str] = None,
+    build_entries: bool = True,
 ) -> Dict[str, Any]:
     capital_pools = (read_store.list_capital_pools(status=status, risk_policy_ref=risk_policy_ref) or []) if hasattr(read_store, "list_capital_pools") else []
     bindings = (read_store.list_bindings() or []) if hasattr(read_store, "list_bindings") else []
     deployment_plans = (read_store.list_deployment_plans() or []) if hasattr(read_store, "list_deployment_plans") else []
     runtime_bindings = (read_store.list_runtime_bindings() or []) if hasattr(read_store, "list_runtime_bindings") else []
 
-    telemetry_by_runtime_id = _management_portfolio_telemetry_snapshot(read_store, runtime_bindings)
+    telemetry_by_runtime_id, telemetry_summaries = _management_portfolio_telemetry_snapshot_with_raw(read_store, runtime_bindings)
+    relation_index = _management_portfolio_book_index_relations(bindings, deployment_plans, runtime_bindings)
 
-    entries = [
-        _management_portfolio_book_entry(
-            pool,
-            bindings=bindings,
-            deployment_plans=deployment_plans,
-            runtime_bindings=runtime_bindings,
-            telemetry_by_runtime_id=telemetry_by_runtime_id,
+    entries: List[Dict[str, Any]] = []
+    if build_entries:
+        entries = sorted(
+            (
+                _management_portfolio_book_entry(
+                    pool,
+                    bindings=bindings,
+                    deployment_plans=deployment_plans,
+                    runtime_bindings=runtime_bindings,
+                    telemetry_by_runtime_id=telemetry_by_runtime_id,
+                    relation_index=relation_index,
+                )
+                for pool in capital_pools
+            ),
+            key=lambda entry: str(entry.get("pool_id") or ""),
         )
-        for pool in capital_pools
-    ]
     return {
         "capital_pools": capital_pools,
         "bindings": bindings,
         "deployment_plans": deployment_plans,
         "runtime_bindings": runtime_bindings,
         "telemetry_by_runtime_id": telemetry_by_runtime_id,
-        "entries": sorted(entries, key=lambda entry: str(entry.get("pool_id") or "")),
+        "telemetry_summaries": telemetry_summaries,
+        "relation_index": relation_index,
+        "entries": entries,
     }
 
 
@@ -1844,13 +1942,15 @@ def _pm12_portfolio_book_response(
         read_store,
         status=qp.get("status"),
         risk_policy_ref=qp.get("risk_policy_ref"),
+        build_entries=False,
     )
-    entries = sources["entries"]
     all_pools = sources["capital_pools"]
     all_bindings = sources["bindings"]
     all_plans = sources["deployment_plans"]
     all_runtimes = sources["runtime_bindings"]
     telemetry_by_runtime_id = sources["telemetry_by_runtime_id"]
+    telemetry_summaries = sources.get("telemetry_summaries") or []
+    relation_index = sources.get("relation_index")
 
     # Resolve caller tenant and persona directory once (reusing request-scoped snapshots).
     from ..core.owner_reads import (
@@ -1953,18 +2053,14 @@ def _pm12_portfolio_book_response(
                 if pool_id:
                     trading_pool_ids.add(pool_id)
 
-        # Match telemetry by (runtime_id, binding_id) when available so retired bindings cannot leak.
-        list_summaries_fn = getattr(read_store, "list_telemetry_summaries", None)
+        # Match telemetry by (runtime_id, binding_id) from the single collection already read.
         telemetry_by_rb_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        if callable(list_summaries_fn):
-            raw_list = list_summaries_fn() or []
-            iter_list = list(raw_list.values()) if isinstance(raw_list, dict) else list(raw_list)
-            for rec in iter_list:
-                if isinstance(rec, dict):
-                    r_rid = str(rec.get("runtime_id") or rec.get("id") or "").strip()
-                    r_bid = str(rec.get("runtime_binding_id") or rec.get("binding_id") or "").strip()
-                    if r_rid and r_bid:
-                        telemetry_by_rb_key[(r_rid, r_bid)] = rec
+        for rec in telemetry_summaries:
+            if isinstance(rec, dict):
+                r_rid = str(rec.get("runtime_id") or rec.get("id") or "").strip()
+                r_bid = str(rec.get("runtime_binding_id") or rec.get("binding_id") or "").strip()
+                if r_rid and r_bid:
+                    telemetry_by_rb_key[(r_rid, r_bid)] = rec
 
         perf_rows: List[Dict[str, Any]] = []
         admitted_telemetry_records: List[Dict[str, Any]] = []
@@ -1988,11 +2084,29 @@ def _pm12_portfolio_book_response(
         trading_totals = _compute_trading_portfolio_totals(perf_rows)
 
         explicit_pool_filter = qp.get("capitalPoolId") or qp.get("capital_pool_id") or qp.get("pool")
-        if not explicit_pool_filter:
-            entries = [
-                entry for entry in entries
-                if str(entry.get("pool_id") or entry.get("id") or "").strip() in trading_pool_ids
+        target_pools = (
+            all_pools
+            if explicit_pool_filter
+            else [
+                pool for pool in all_pools
+                if isinstance(pool, dict)
+                and str(pool.get("pool_id") or pool.get("id") or "").strip() in trading_pool_ids
             ]
+        )
+        entries = sorted(
+            (
+                _management_portfolio_book_entry(
+                    pool,
+                    bindings=all_bindings,
+                    deployment_plans=all_plans,
+                    runtime_bindings=all_runtimes,
+                    telemetry_by_runtime_id=telemetry_by_runtime_id,
+                    relation_index=relation_index,
+                )
+                for pool in target_pools
+            ),
+            key=lambda entry: str(entry.get("pool_id") or ""),
+        )
 
         entries = _filter_by_common_identifiers(
             entries,
@@ -2123,6 +2237,20 @@ def _pm12_portfolio_book_response(
             },
         }
 
+    entries = sorted(
+        (
+            _management_portfolio_book_entry(
+                pool,
+                bindings=all_bindings,
+                deployment_plans=all_plans,
+                runtime_bindings=all_runtimes,
+                telemetry_by_runtime_id=telemetry_by_runtime_id,
+                relation_index=relation_index,
+            )
+            for pool in all_pools
+        ),
+        key=lambda entry: str(entry.get("pool_id") or ""),
+    )
     entries = _filter_by_common_identifiers(
         entries,
         persona_id=qp.get("personaId") or qp.get("persona_id"),

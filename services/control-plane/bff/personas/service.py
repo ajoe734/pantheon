@@ -7992,6 +7992,7 @@ def _pm12_read_fn_accepts(read_fn: Any, name: str) -> bool:
 def _pm12_read_all_evidence_pages(
     read_fn: Any, quarter_window: Optional[Dict[str, Any]] = None,
     *, _legacy: bool = False, _deadline: Optional[float] = None,
+    source_out: Optional[List[str]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Read every owner evidence page exactly (no truncation, no ordering
     assumption), or return ``None`` when the owner is unavailable.
@@ -8059,6 +8060,10 @@ def _pm12_read_all_evidence_pages(
         first = _wait(_submit(None))
         if not first.available:
             return None
+        if source_out is not None and not source_out:
+            first_source = getattr(first, "source", None)
+            if isinstance(first_source, str) and first_source.strip():
+                source_out.append(first_source.strip())
         if not getattr(first, "owner_hints_applied", True):
             # First page already contains the full legacy population. Keep all
             # subsequent pages on it, with no repeated capability probes.
@@ -8111,6 +8116,8 @@ def _pm12_read_all_evidence_pages(
 def _pm12_public_quarter_evidence_refs(
     identity: OperatorIdentity,
     quarter_window: Dict[str, Any],
+    *,
+    source_out: Optional[List[str]] = None,
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, bool]:
     store = _get_active_read_store()
     # Availability is decided by the read that produced the rows, never by a
@@ -8120,13 +8127,16 @@ def _pm12_public_quarter_evidence_refs(
     read_fn = getattr(store, "read_evidence_refs", None) if store is not None else None
     try:
         if callable(read_fn):
-            all_rows = _pm12_read_all_evidence_pages(read_fn, quarter_window)
+            all_rows = _pm12_read_all_evidence_pages(read_fn, quarter_window, source_out=source_out)
             if all_rows is not None:
                 raw_evidence_refs = all_rows
                 evidence_dataset_available = True
         elif store is not None:
             raw_evidence_refs = list(store.list_evidence_refs() or [])
-            evidence_dataset_available = store.dataset_source("evidence_refs") not in ("missing", "unavailable")
+            src = store.dataset_source("evidence_refs")
+            evidence_dataset_available = src not in ("missing", "unavailable")
+            if source_out is not None and not source_out and isinstance(src, str) and src.strip():
+                source_out.append(src.strip())
     except Exception:
         raw_evidence_refs = []
         evidence_dataset_available = False
@@ -9566,7 +9576,7 @@ def _pm12_filter_persona_items(
 
 # --- _pm12_persona_league_rows ---
 @request_read_scope()
-def _pm12_persona_league_rows(
+def _pm12_persona_league_rows_impl(
     *,
     state: Optional[str] = None,
     archetype: Optional[str] = None,
@@ -9579,6 +9589,7 @@ def _pm12_persona_league_rows(
     include_advisory: bool = False,
     reuse_request_read: bool = False,
     on_records_read: Optional[Callable[[], None]] = None,
+    trading_scope_only: bool = False,
 ) -> List[Dict[str, Any]]:
     raw_records = _list_persona_records(tenant_id, reuse_request_read=reuse_request_read)
     if not include_advisory:
@@ -9771,6 +9782,9 @@ def _pm12_persona_league_rows(
     enriched_rows: List[Dict[str, Any]] = []
     for raw in raw_records:
         persona_id = str(raw.get("persona_id") or raw.get("id") or "").strip()
+        if trading_scope_only and persona_id not in admitted_trading_ids:
+            if _persona_record_projected_state(raw) == "retired" or admitted_trading_ids:
+                continue
         persona_bindings = bindings_by_persona.get(persona_id, [])
         persona_sessions = sessions_by_persona.get(persona_id, []) if sessions_by_persona is not None else None
         projected = _project_persona_league_row(
@@ -9784,6 +9798,8 @@ def _pm12_persona_league_rows(
             routed_strategies=int(routed_strategy_counts.get(persona_id, 0)),
         )
         if projected.get("state") == "retired":
+            if trading_scope_only:
+                continue
             retired_row = _enrich_persona_item_with_bindings(projected, bindings=[], runtimes=[], persona=raw, league_entry={}, authoritative_sessions=[], persona_sessions=[])
             retired_row["trading_scope_admitted"] = False
             enriched_rows.append(retired_row)
@@ -9832,6 +9848,8 @@ def _pm12_persona_league_rows(
             if admitted_rb_id:
                 enriched_row["runtime_binding_id"] = admitted_rb_id
         enriched_rows.append(enriched_row)
+    if trading_scope_only:
+        enriched_rows = [row for row in enriched_rows if row.get("trading_scope_admitted", True)]
     rows = sorted(
         enriched_rows,
         key=lambda row: str(row.get("name") or row.get("id") or ""),
@@ -9842,6 +9860,40 @@ def _pm12_persona_league_rows(
         archetype=archetype,
         q=q,
     )
+
+
+def _pm12_persona_league_rows(
+    *,
+    state: Optional[str] = None,
+    archetype: Optional[str] = None,
+    q: str = "",
+    tenant_id: Optional[str] = None,
+    include_route_policy: bool = True,
+    include_health: bool = True,
+    include_allowed_actions: bool = True,
+    routed_strategy_counts: Optional[Mapping[str, int]] = None,
+    include_advisory: bool = False,
+    reuse_request_read: bool = False,
+    on_records_read: Optional[Callable[[], None]] = None,
+    trading_scope_only: bool = False,
+) -> List[Dict[str, Any]]:
+    return _pm12_persona_league_rows_impl(
+        state=state,
+        archetype=archetype,
+        q=q,
+        tenant_id=tenant_id,
+        include_route_policy=include_route_policy,
+        include_health=include_health,
+        include_allowed_actions=include_allowed_actions,
+        routed_strategy_counts=routed_strategy_counts,
+        include_advisory=include_advisory,
+        reuse_request_read=reuse_request_read,
+        on_records_read=on_records_read,
+        trading_scope_only=trading_scope_only,
+    )
+
+
+_DEFAULT_PM12_PERSONA_LEAGUE_ROWS = _pm12_persona_league_rows
 
 
 # --- _pm12_persona_league_rows_shared ---
@@ -9863,11 +9915,15 @@ def _pm12_league_rows_cache_clear() -> None:
     _pm12_league_snapshots.clear()
 
 
-def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
+def _pm12_persona_league_rows_shared(
+    *,
+    tenant_id: Optional[str],
+    trading_scope_only: bool = False,
+) -> List[Dict[str, Any]]:
     """Borrow only in internal read composers; public callers get isolated copies."""
     import weakref
 
-    def compute() -> List[Dict[str, Any]]:
+    def compute_full() -> List[Dict[str, Any]]:
         return _pm12_persona_league_rows(
             tenant_id=tenant_id,
             include_route_policy=False,
@@ -9876,25 +9932,65 @@ def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[s
             reuse_request_read=cockpit_read_reuse.get(),
         )
 
+    def compute_trading_scope() -> List[Dict[str, Any]]:
+        return _pm12_persona_league_rows_impl(
+            tenant_id=tenant_id,
+            include_route_policy=False,
+            include_health=False,
+            include_allowed_actions=False,
+            reuse_request_read=cockpit_read_reuse.get(),
+            trading_scope_only=True,
+        )
+
     store = _get_active_read_store()
     try:
-        key = (weakref.ref(store), id(_persona_provisioning_store()),
-               str(tenant_id or "").strip(), selected_tenant.get(),
-               hashlib.sha256((owner_authorization.get() or "").encode()).digest())
-        hash(key)
+        full_key = (weakref.ref(store), id(_persona_provisioning_store()),
+                    str(tenant_id or "").strip(), selected_tenant.get(),
+                    hashlib.sha256((owner_authorization.get() or "").encode()).digest())
+        hash(full_key)
     except TypeError:
-        return compute()
+        if trading_scope_only and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS:
+            return compute_trading_scope()
+        rows = compute_full()
+        return _pm12_trading_scope_rows(rows) if trading_scope_only else rows
     _pm12_league_snapshots.ttl = min(_PM12_LEAGUE_ROWS_REUSE_SECONDS, 30.0)
-    rows = _pm12_league_snapshots.read(key, compute)
+    if trading_scope_only and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS:
+        # Join a live or in-flight full-population snapshot when one is already
+        # active (e.g. concurrent persona-league + quarterly-ranking); otherwise
+        # project only trading-scope admitted personas into a compact snapshot.
+        now = _pm12_league_snapshots.clock()
+        with _pm12_league_snapshots.lock:
+            hit = _pm12_league_snapshots.entries.get(full_key)
+            full_active = (hit is not None and hit[0] > now) or (full_key in _pm12_league_snapshots.inflight)
+        if full_active:
+            full_rows = _pm12_league_snapshots.read(full_key, compute_full)
+            rows = _pm12_trading_scope_rows(full_rows)
+            return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
+        key: Any = ("trading_scope",) + full_key
+        rows = _pm12_league_snapshots.read(key, compute_trading_scope)
+        return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
+    rows = _pm12_league_snapshots.read(full_key, compute_full)
+    if trading_scope_only:
+        rows = _pm12_trading_scope_rows(rows)
     return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
 
 
-def _pm12_borrowed_league_rows(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
+def _pm12_borrowed_league_rows(
+    *,
+    tenant_id: Optional[str],
+    trading_scope_only: bool = False,
+) -> List[Dict[str, Any]]:
     token = _pm12_borrow_rows.set(cockpit_read_reuse.get())
     try:
+        if trading_scope_only and _pm12_persona_league_rows_shared is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED:
+            return _pm12_persona_league_rows_shared(tenant_id=tenant_id, trading_scope_only=True)
         return _pm12_persona_league_rows_shared(tenant_id=tenant_id)
     finally:
         _pm12_borrow_rows.reset(token)
+
+
+_DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED = _pm12_persona_league_rows_shared
+_DEFAULT_PM12_BORROWED_LEAGUE_ROWS = _pm12_borrowed_league_rows
 
 
 def _pm12_trading_scope_rows(all_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -18911,12 +19007,23 @@ class PersonaService:
         identity: Any,
         caller_tenant_id: str,
         snapshot_at: Optional[str] = None,
+        trading_scope_only: bool = False,
     ) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         quarter_window = _pm12_quarter_window(quarter, snap)
-        all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
-        rows = _pm12_trading_scope_rows(all_rows)
+        if (
+            trading_scope_only
+            and _pm12_borrowed_league_rows is _DEFAULT_PM12_BORROWED_LEAGUE_ROWS
+            and _pm12_persona_league_rows_shared is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED
+            and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS
+        ):
+            rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id, trading_scope_only=True)
+            all_rows = rows
+        else:
+            all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+            rows = _pm12_trading_scope_rows(all_rows)
         ranked_items = _pm12_quarterly_items_shared(rows, quarter_window=quarter_window)
+        evidence_source_out: List[str] = []
         (
             public_evidence_refs,
             canonical_evidence_refs,
@@ -18925,6 +19032,7 @@ class PersonaService:
         ) = _pm12_public_quarter_evidence_refs(
             identity,
             quarter_window,
+            source_out=evidence_source_out,
         )
         ranked_items = _pm12_attach_ranking_evidence(
             ranked_items,
@@ -18946,6 +19054,7 @@ class PersonaService:
             "canonical_evidence_refs": canonical_evidence_refs,
             "redacted_count": redacted_count,
             "evidence_dataset_available": evidence_dataset_available,
+            "evidence_dataset_source": evidence_source_out[0] if evidence_source_out else None,
             "ranking_snapshot_id": ranking_snapshot_id,
         }
 
@@ -19325,6 +19434,7 @@ class PersonaService:
                 identity=identity,
                 caller_tenant_id=caller_tenant_id,
                 snapshot_at=snapshot_at,
+                trading_scope_only=True,
             )
             snap = ctx["snap"]
             ranked_items = ctx["ranked_items"]
@@ -19542,6 +19652,7 @@ class PersonaService:
                 identity=identity,
                 caller_tenant_id=caller_tenant_id,
                 snapshot_at=snapshot_at,
+                trading_scope_only=True,
             )
             snapshot_at = ctx["snap"]
             ranked_items = ctx["ranked_items"]
@@ -19576,11 +19687,13 @@ class PersonaService:
             formula = _pm12_quarter_formula_payload()
             source_surfaces = _pm12_persona_league_source_surfaces(snapshot_at, read_store=self._read_store)
             formula_surface = _composed_surface_status(snapshot_at=snapshot_at, available=True)
+            evidence_dataset_source = ctx.get("evidence_dataset_source")
             evidence_surface = self._dataset_surface_status(
                 "evidence_refs",
                 read_store=self._read_store,
                 snapshot_at=snapshot_at,
                 has_data=evidence_dataset_available,
+                source=evidence_dataset_source,
                 missing_message="Evidence reference read surface is unavailable.",
             )
             knowledge_surface = self._dataset_surface_status(
@@ -19588,6 +19701,7 @@ class PersonaService:
                 read_store=self._read_store,
                 snapshot_at=snapshot_at,
                 has_data=evidence_dataset_available,
+                source=evidence_dataset_source,
                 missing_message="Knowledge evidence read surface is unavailable.",
             )
             quarterly_surface = _aggregate_group_surface(
@@ -19778,11 +19892,13 @@ class PersonaService:
 
             source_surfaces = _pm12_persona_league_source_surfaces(snapshot_at, read_store=self._read_store)
             formula_surface = _composed_surface_status(snapshot_at=snapshot_at, available=True)
+            evidence_dataset_source = ctx.get("evidence_dataset_source")
             evidence_surface = self._dataset_surface_status(
                 "evidence_refs",
                 read_store=self._read_store,
                 snapshot_at=snapshot_at,
                 has_data=evidence_dataset_available,
+                source=evidence_dataset_source,
                 missing_message="Evidence reference read surface is unavailable.",
             )
             knowledge_surface = self._dataset_surface_status(
@@ -19790,6 +19906,7 @@ class PersonaService:
                 read_store=self._read_store,
                 snapshot_at=snapshot_at,
                 has_data=evidence_dataset_available,
+                source=evidence_dataset_source,
                 missing_message="Knowledge evidence read surface is unavailable.",
             )
             quarterly_surface = _aggregate_group_surface(

@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import inspect
 import os
+import re
 import uuid
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, status
+
+from services.control_plane.bff.core.owner_reads import ReadSnapshots, selected_tenant
 
 try:
     from services.source_ingestion.connector_definitions import calculate_source_allowed_actions
@@ -55,6 +62,123 @@ SOURCE_COMMANDS_DISABLED_REASON = "source_management_commands_disabled"
 SOURCE_COMMANDS_DISABLED_MESSAGE = (
     f"Source management commands are disabled: set {BFF_SOURCE_COMMANDS_FLAG}=1 to enable data source writes."
 )
+
+
+_DATA_SOURCES_SUMMARY_CACHE_TTL_SECONDS = 30.0
+_DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(
+    entries=16,
+    bytes_limit=2 * 1024 * 1024,
+    ttl=_DATA_SOURCES_SUMMARY_CACHE_TTL_SECONDS,
+)
+_DEGRADED_HEALTH_RE = re.compile(r"degrad|fail|unavail|error|stale|unhealthy|down|offline", re.IGNORECASE)
+
+
+def clear_data_sources_summary_cache() -> None:
+    """Clear the bounded in-process data-sources summary cache."""
+    _DATA_SOURCES_SUMMARY_CACHE.clear()
+
+
+def _extract_freshness_label(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        for key in ("status", "state", "label"):
+            val = raw.get(key)
+            if val not in (None, ""):
+                return str(val)
+        return None
+    text = str(raw).strip()
+    return text or None
+
+
+def _extract_reason_label(observed: Mapping[str, Any], inst: Mapping[str, Any]) -> Optional[str]:
+    for source_map in (observed, inst):
+        raw_reason = source_map.get("reason")
+        if raw_reason not in (None, ""):
+            return str(raw_reason)
+        raw_reasons = source_map.get("reasons")
+        if isinstance(raw_reasons, list):
+            for entry in raw_reasons:
+                if isinstance(entry, Mapping):
+                    msg = entry.get("reason") or entry.get("message") or entry.get("code")
+                    if msg not in (None, ""):
+                        return str(msg)
+                elif entry not in (None, ""):
+                    return str(entry)
+    return None
+
+
+def _project_v2_source_summary_item(
+    inst: Mapping[str, Any],
+    observed: Mapping[str, Any],
+) -> Dict[str, Any]:
+    inst_id = str(inst.get("data_source_id") or inst.get("source_instance_id") or inst.get("connector_id") or "")
+    name = str(
+        inst.get("display_name")
+        or inst.get("name")
+        or inst.get("connector_id")
+        or inst.get("provider")
+        or inst_id
+    )
+    status_val = str(
+        observed.get("health_state")
+        or inst.get("health_state")
+        or inst.get("status")
+        or observed.get("effective_lifecycle")
+        or inst.get("lifecycle_state")
+        or "unknown"
+    )
+    observed_at_raw = (
+        observed.get("observed_at")
+        or observed.get("last_run_at")
+        or inst.get("observed_at")
+        or inst.get("last_heartbeat_at")
+        or inst.get("updated_at")
+    )
+    observed_at = str(observed_at_raw) if observed_at_raw not in (None, "") else None
+    freshness = _extract_freshness_label(
+        observed.get("freshness") if observed.get("freshness") is not None else inst.get("freshness")
+    )
+    reason = _extract_reason_label(observed, inst)
+    return {
+        "id": inst_id,
+        "name": name,
+        "status": status_val,
+        "observed_at": observed_at,
+        "freshness": freshness,
+        "reason": reason,
+    }
+
+
+def _project_legacy_source_summary_item(row: Mapping[str, Any]) -> Dict[str, Any]:
+    inst_id = str(row.get("connector_id") or row.get("source_instance_id") or row.get("id") or "")
+    name = str(row.get("display_name") or row.get("name") or row.get("provider") or inst_id)
+    status_val = str(row.get("health") or row.get("health_state") or row.get("status") or row.get("state") or "unknown")
+    observed_at_raw = row.get("observed_at") or row.get("last_heartbeat_at") or row.get("updated_at")
+    observed_at = str(observed_at_raw) if observed_at_raw not in (None, "") else None
+    freshness = _extract_freshness_label(row.get("freshness"))
+    reason = _extract_reason_label({}, row)
+    return {
+        "id": inst_id,
+        "name": name,
+        "status": status_val,
+        "observed_at": observed_at,
+        "freshness": freshness,
+        "reason": reason,
+    }
+
+
+def _summarize_source_summary_items(items: List[Dict[str, Any]]) -> Tuple[int, Optional[str]]:
+    degraded = 0
+    latest_observed: Optional[str] = None
+    for item in items:
+        st = str(item.get("status") or "")
+        if _DEGRADED_HEALTH_RE.search(st):
+            degraded += 1
+        obs = item.get("observed_at")
+        if isinstance(obs, str) and obs and (latest_observed is None or obs > latest_observed):
+            latest_observed = obs
+    return degraded, latest_observed
 
 
 def bff_source_commands_enabled() -> bool:
@@ -231,6 +355,261 @@ def create_datasources_router(
     # READ ROUTES (SD-SRCM-03 §5.2)
     # -------------------------------------------------------------------------
 
+    async def _build_data_sources_summary_response(
+        *,
+        page_token: Optional[str],
+        page_size: int,
+        source_kind: Optional[str],
+        lifecycle_state: Optional[str],
+        authorization: Optional[str],
+    ) -> Dict[str, Any]:
+        identity = extract_identity(authorization)
+        require_read_role(identity)
+
+        snapshot_at = utc_now()
+        client = _client_getter()
+        store = _resolve_store()
+        caller_digest = hashlib.sha256(str(authorization or "").encode("utf-8")).digest()
+        tenant_scope = selected_tenant.get()
+        client_scope = (
+            (type(client).__qualname__, getattr(client, "_base_url", None), bool(client.configured))
+            if type(client) is SourceManagementClient
+            else (type(client).__qualname__, id(client), bool(client.configured))
+        )
+        store_scope = id(store) if store is not None else None
+        cache_key = (
+            "data_sources_summary",
+            caller_digest,
+            tenant_scope,
+            client_scope,
+            store_scope,
+            source_kind or "",
+            lifecycle_state or "",
+        )
+
+        def _fetch_v2_summary_sync() -> Optional[Tuple[str, Dict[str, Any]]]:
+            if not client.configured:
+                return None
+            try:
+                sources_resp = client.list_sources(source_kind=source_kind, lifecycle_state=lifecycle_state)
+                v2_sources = list(sources_resp.get("sources") or [])
+            except Exception:
+                return None
+            if len(v2_sources) == 0:
+                return ("empty_v2", {})
+
+            def _read_one(inst: Dict[str, Any]) -> Dict[str, Any]:
+                inst_id = str(inst.get("data_source_id") or inst.get("source_instance_id") or "")
+                embedded_obs = inst.get("observed")
+                if isinstance(embedded_obs, Mapping):
+                    observed: Mapping[str, Any] = embedded_obs
+                else:
+                    try:
+                        detail_resp = client.get_source(inst_id)
+                        observed = detail_resp.get("observed") or {}
+                    except Exception:
+                        observed = {
+                            "effective_lifecycle": inst.get("lifecycle_state", "configured_disabled"),
+                            "health_state": inst.get("status") or "healthy",
+                        }
+                return _project_v2_source_summary_item(inst, observed)
+
+            if len(v2_sources) > 1:
+                with ThreadPoolExecutor(max_workers=min(6, len(v2_sources))) as pool:
+                    summary_items = list(pool.map(_read_one, v2_sources))
+            else:
+                summary_items = [_read_one(inst) for inst in v2_sources]
+            return (
+                "ok",
+                {
+                    "items": summary_items,
+                    "status": "ok",
+                    "source": "service_client",
+                    "reason": None,
+                    "snapshot_at": snapshot_at,
+                },
+            )
+
+        def _load_summary_sync() -> Tuple[str, Dict[str, Any]]:
+            v2_result = _fetch_v2_summary_sync()
+            if v2_result is not None and v2_result[0] == "ok":
+                return v2_result
+            v2_store_empty = v2_result is not None and v2_result[0] == "empty_v2"
+            if read_source_connector_registry is None:
+                if store is None:
+                    registry: Dict[str, Any] = {"source": "missing", "connectors": []}
+                else:
+                    try:
+                        registry = store.get_source_connector_registry()
+                    except Exception:
+                        registry = {"source": "unavailable", "connectors": []}
+                return _project_registry_summary(registry, v2_store_empty=v2_store_empty)
+            return ("unavailable", {"_needs_async_registry": True, "v2_store_empty": v2_store_empty})
+
+        def _project_registry_summary(
+            registry: Dict[str, Any], *, v2_store_empty: bool
+        ) -> Tuple[str, Dict[str, Any]]:
+            src = str(registry.get("source") or "missing")
+            raw_items = list(registry.get("connectors") or [])
+            summary_items = [
+                _project_legacy_source_summary_item(row)
+                for row in raw_items
+                if isinstance(row, Mapping)
+            ]
+            is_empty_v2_legacy = (
+                v2_store_empty
+                and src not in ("missing", "unavailable")
+                and len(summary_items) > 0
+            )
+            if src in ("missing", "unavailable"):
+                return (
+                    "unavailable",
+                    {
+                        "items": [],
+                        "status": "unavailable",
+                        "source": src,
+                        "reason": registry.get("reason") or "management data sources are currently unavailable.",
+                        "snapshot_at": snapshot_at,
+                    },
+                )
+            if is_empty_v2_legacy:
+                surface_state = "degraded"
+                effective_source = "legacy_projection"
+                reason = str(registry.get("reason") or EMPTY_V2_STORE_FALLBACK_REASON)
+            else:
+                surface_state = "ok" if summary_items else "degraded"
+                effective_source = src
+                reason = str(registry.get("reason")) if registry.get("reason") else None
+            return (
+                "ok",
+                {
+                    "items": summary_items,
+                    "status": surface_state,
+                    "source": effective_source,
+                    "reason": reason,
+                    "snapshot_at": snapshot_at,
+                },
+            )
+
+        status_tag, cached_body = await asyncio.to_thread(
+            _DATA_SOURCES_SUMMARY_CACHE.read, cache_key, _load_summary_sync
+        )
+        if status_tag == "unavailable" and cached_body.get("_needs_async_registry"):
+            try:
+                reg_res = read_source_connector_registry(store)
+                registry = await reg_res if inspect.isawaitable(reg_res) else reg_res
+            except Exception:
+                registry = {"source": "unavailable", "connectors": []}
+            if not isinstance(registry, Mapping):
+                registry = {"source": "unavailable", "connectors": []}
+            status_tag, cached_body = _project_registry_summary(
+                registry, v2_store_empty=bool(cached_body.get("v2_store_empty"))
+            )
+            if status_tag == "ok":
+                await asyncio.to_thread(
+                    _DATA_SOURCES_SUMMARY_CACHE.read,
+                    cache_key,
+                    lambda: (status_tag, cached_body),
+                )
+
+        all_items: List[Dict[str, Any]] = list(cached_body.get("items") or [])
+        surface_state = str(cached_body.get("status") or "unavailable")
+        effective_source = str(cached_body.get("source") or "missing")
+        reason = cached_body.get("reason")
+        cached_snap = str(cached_body.get("snapshot_at") or snapshot_at)
+
+        start = 0
+        if page_token:
+            try:
+                start = int(page_token)
+            except (TypeError, ValueError):
+                start = 0
+        page_items = all_items[start : start + page_size]
+        next_page_token = str(start + page_size) if start + page_size < len(all_items) else None
+        degraded_count, latest_observed = _summarize_source_summary_items(all_items)
+
+        surface: Dict[str, Any] = {
+            "status": surface_state,
+            "source": effective_source,
+        }
+        if reason:
+            surface["reason"] = reason
+            if surface_state == "degraded":
+                surface["message"] = reason
+        if surface_state == "unavailable":
+            surface["message"] = "Source-ingest registry is unavailable or unconfigured."
+            surface["staleness"] = {
+                "served_from": "unverifiable" if effective_source == "missing" else effective_source,
+                "last_known_at": cached_snap,
+            }
+
+        meta: Dict[str, Any] = {
+            **snapshot_meta(cached_snap),
+            "source_commands_enabled": bff_source_commands_enabled(),
+            "view": "summary",
+            "status": surface_state,
+            "source": effective_source,
+            "surfaces": {
+                "data_sources": surface,
+            },
+        }
+        if reason and surface_state in ("degraded", "unavailable"):
+            meta["degradation"] = {"reason": reason}
+            if surface_state == "degraded":
+                meta["reason"] = reason
+
+        summary_obj: Dict[str, Any] = {
+            "total_items": len(all_items),
+            "returned_items": len(page_items),
+            "degraded_items": degraded_count,
+            "observed_at": latest_observed,
+            "status": surface_state,
+            "source": effective_source,
+        }
+        data_obj: Dict[str, Any] = {
+            "id": "management-data-sources-summary",
+            "items": page_items,
+            "summary": summary_obj,
+            "status": surface_state,
+            "source": effective_source,
+        }
+        if reason and surface_state == "degraded":
+            summary_obj["reason"] = reason
+            data_obj["reason"] = reason
+
+        return {
+            "data": data_obj,
+            "page_info": {
+                "next_page_token": next_page_token,
+                "total": len(all_items),
+                "page_size": page_size,
+                "returned": len(page_items),
+                "has_more": next_page_token is not None,
+            },
+            "meta": meta,
+        }
+
+    @router.get(
+        "/bff/management/data-sources/summary",
+        response_model=DataSourcesEnvelope,
+        response_model_exclude={"items"},
+    )
+    async def bff_management_data_sources_summary(
+        page_token: Optional[str] = Query(default=None),
+        page_size: int = Query(default=50, ge=1, le=200),
+        source_kind: Optional[str] = Query(default=None),
+        lifecycle_state: Optional[str] = Query(default=None),
+        authorization: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        """Compact summary view of data sources for the Control Room card (bounded 30 s cache)."""
+        return await _build_data_sources_summary_response(
+            page_token=page_token,
+            page_size=page_size,
+            source_kind=source_kind,
+            lifecycle_state=lifecycle_state,
+            authorization=authorization,
+        )
+
     @router.get(
         "/bff/management/data-sources",
         response_model=DataSourcesEnvelope,
@@ -241,13 +620,24 @@ def create_datasources_router(
         page_size: int = Query(default=50, ge=1, le=200),
         source_kind: Optional[str] = Query(default=None),
         lifecycle_state: Optional[str] = Query(default=None),
+        view: Optional[str] = Query(default=None),
         authorization: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
         """BFF BFFGAP-DATASOURCES: Canonical Data-source registry and instances.
 
         Returns v2 rows when available, and an explicit degraded legacy projection
-        during migration when v2 is empty or unconfigured.
+        during migration when v2 is empty or unconfigured. Pass ``view=summary``
+        for the compact Control Room card projection backed by a bounded 30 s
+        single-flight in-process cache.
         """
+        if str(view or "").strip().lower() == "summary":
+            return await _build_data_sources_summary_response(
+                page_token=page_token,
+                page_size=page_size,
+                source_kind=source_kind,
+                lifecycle_state=lifecycle_state,
+                authorization=authorization,
+            )
         identity = extract_identity(authorization)
         require_read_role(identity)
 
@@ -946,6 +1336,8 @@ def create_datasources_router(
             res = client.execute_command(cmd_payload, idempotency_key=clean_idempotency_key)
         except SourceManagementClientError as exc:
             raise _map_client_error(exc)
+
+        _DATA_SOURCES_SUMMARY_CACHE.clear()
 
         receipt = res.get("receipt") or res
         receipt_redacted = redact_sensitive_values(receipt)
