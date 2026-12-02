@@ -556,19 +556,18 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 )
                 executed: list[str] = []
                 try:
-                    if "change_xid" not in state:
-                        self._execute_ddl_with_lock_retry(
-                            conn, f"ALTER TABLE {self.table} ADD COLUMN IF NOT EXISTS change_xid xid8",
-                            "add_change_xid", budget,
-                        )
-                        executed.append("add_change_xid")
-                    if missing or rewrite_columns:
-                        alterations = ", ".join(
+                    if missing or rewrite_columns or "change_xid" not in state:
+                        alterations = [
                             ("DROP COLUMN " + name + ", ADD COLUMN " if rewrite_columns and name in _REWRITTEN_PROJECTIONS and name in state else "ADD COLUMN IF NOT EXISTS ")
                             + f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED"
                             for name, (kind, expr) in projections.items()
                             if name in missing or (rewrite_columns and name in _REWRITTEN_PROJECTIONS)
-                        )
+                        ]
+                        if "change_xid" not in state:
+                            # Nullable, no default: a catalog addition, no rewrite
+                            # or payload backfill on an already current table.
+                            alterations.append("ADD COLUMN IF NOT EXISTS change_xid xid8")
+                        alterations = ", ".join(alterations)
                         self._execute_ddl_with_lock_retry(conn, f"ALTER TABLE {self.table} {alterations}", "alter_table", budget)
                         executed.append("alter_table")
                         state = self._read_projection_state(conn, {**projections, "change_xid": None})
@@ -1677,6 +1676,10 @@ def read_source_records_page(
     return matching[start:end], (end if end < len(matching) else None)
 
 
+class SourceAdmissionCapacityError(RuntimeError):
+    """Discovery cannot advance safely beyond its configured row cap."""
+
+
 @dataclass
 class SourceAdmissionCache:
     """Disposable, bounded discovery and admission memo for one controller.
@@ -1822,7 +1825,7 @@ def read_source_records_for_tenant(
 
     read_started = time.monotonic()
     if summary is not None:
-        summary.update(source_read_statements=0, source_longest_read_upper_seconds=0.0)
+        summary.update(source_read_statements=0, source_longest_read_upper_seconds=0.0, source_payloads_decoded=0)
     try:
         if limit is None:
             rows = read_rows(f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params)
@@ -1907,7 +1910,7 @@ def read_source_records_for_tenant(
                 append_id = int(append_id)
                 if append_id not in cache.revisions:
                     if len(cache.revisions) >= cache.max_entries:
-                        raise RuntimeError("source admission memo capacity exceeded; increase cap before retry")
+                        raise SourceAdmissionCapacityError("source admission memo capacity exceeded; increase cap before retry")
                     cache.prune_ids.append(append_id)
                     cache.dirty.add(append_id)
                 elif cache.revisions[append_id] != revision:
@@ -1993,7 +1996,7 @@ def read_source_records_for_tenant(
                            source_payloads_decoded=summary.get("source_payloads_decoded", 0),
                            source_pending_reads=len(cache.dirty), source_memo_rows=len(cache.revisions))
 
-    except EvidenceValidationError:
+    except (EvidenceValidationError, SourceAdmissionCapacityError):
         raise
     except Exception as exc:
         raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None

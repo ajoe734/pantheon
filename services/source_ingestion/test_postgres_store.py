@@ -496,7 +496,7 @@ def bounded_distillation_pg(monkeypatch):
     monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_TABLE", f"{schema}.source_evidence")
     with psycopg.connect(dsn) as conn:
         conn.execute(f'CREATE SCHEMA "{schema}"')
-        conn.execute(f"CREATE TABLE {table} (append_id bigserial PRIMARY KEY, record_type text, payload jsonb)")
+        conn.execute(f"CREATE TABLE {table} (append_id bigserial PRIMARY KEY, record_type text, payload jsonb, change_xid xid8 DEFAULT pg_current_xact_id(), evidence_tenant_id text GENERATED ALWAYS AS (payload->'metadata'->>'tenant_id') STORED)")
     try:
         yield psycopg, dsn, table
     finally:
@@ -543,7 +543,7 @@ def test_bounded_distillation_real_pg_backlog_and_revisions(bounded_distillation
         batch = read()
         assert len(batch) == expected_size
         assert summary["eligible_source_count"] == 205
-        assert summary["source_summary_origin"] == "source-ingest.postgres.eligible_fingerprints"
+        assert summary["source_summary_origin"] == "source-ingest.postgres.change_xid_memo"
         batches.extend(source.source_id for source in batch)
         for source in batch:
             job = queue.enqueue_source_record(source)
@@ -555,7 +555,7 @@ def test_bounded_distillation_real_pg_backlog_and_revisions(bounded_distillation
     # A revision retains its old append_id, so an enduring high-water mark
     # would lose it. Each catch-up starts a new read-only snapshot instead.
     with psycopg.connect(dsn) as conn:
-        conn.execute(f"UPDATE {table} SET payload = jsonb_set(payload, '{{title}}', '\"Revised paper\"') "
+        conn.execute(f"UPDATE {table} SET change_xid = pg_current_xact_id(), payload = jsonb_set(payload, '{{title}}', '\"Revised paper\"') "
                      "WHERE payload->>'source_id' = 'paper-1'")
     revised = read()
     assert [s.source_id for s in revised] == ["paper-1"]
@@ -612,6 +612,24 @@ def admission_pg_fake(monkeypatch):
     def fingerprint(payload):
         return hashlib.md5(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
+    state.revisions = {}
+    state.fingerprints = {}
+    state.next_xid = 10
+    state.fail_page_after = None
+
+    class QueryCanceled(Exception):
+        sqlstate = "57014"
+
+    def sync():
+        for i, payload in state.rows.items():
+            fp = fingerprint(payload)
+            if state.fingerprints.get(i) != fp:
+                state.revisions[i] = str(state.next_xid)
+                state.next_xid += 1
+                state.fingerprints[i] = fp
+
+    state.sync = sync
+
     class Connection:
         def __enter__(self):
             state.connected += 1
@@ -624,29 +642,44 @@ def admission_pg_fake(monkeypatch):
             state.statements.append((sql, params))
             if sql.startswith("SET"):
                 return _FakeCursor([])
-            assert "COUNT(" not in sql
-            assert params[:2] == ("source_record", "tenant-a")
-            assert "collector_market_bundle" in sql and "'normalized'" in sql
-            if sql.startswith("SELECT payload"):
+            if not sql.startswith("SELECT payload"):
+                sync()
+            assert "COUNT(" not in sql and "collector_market_bundle" not in sql
+            if sql.startswith("SELECT pg_snapshot_xmin"):
+                rows, names = [(str(state.next_xid),)], ("high_bound",)
+            elif sql.startswith("SELECT payload"):
                 assert "append_id = ANY(%s)" in sql
-                assert len(params[2]) <= 100
+                assert len(params[1]) <= 100
                 if state.fail_payload:
                     raise RuntimeError("payload read failed")
                 if state.before_payload:
                     callback, state.before_payload = state.before_payload, None
                     callback()
-                rows = [(payload, i, fingerprint(payload)) for i in params[2]
+                    sync()
+                rows = [(payload, i, fingerprint(payload), state.revisions[i]) for i in params[1]
                         if (payload := state.rows.get(i)) is not None]
-                names = ("payload", "append_id", "payload_fingerprint")
+                names = ("payload", "append_id", "payload_fingerprint", "change_xid")
+            elif sql.startswith("SELECT append_id FROM"):
+                assert "payload" not in sql
+                rows = [(i,) for i in params[1] if i in state.rows]
+                names = ("append_id",)
             else:
-                assert "md5(payload::text)" in sql
-                assert "WITH batch AS MATERIALIZED" in sql
-                after, page_size = params[-2:]
-                assert page_size == 10_000
-                assert "WHERE append_id > %s ORDER BY append_id ASC LIMIT %s" in sql
-                rows = [(i, None if payload.get("status") == "rejected" else fingerprint(payload))
-                        for i, payload in sorted(state.rows.items()) if i > after][:page_size]
-                names = ("append_id", "payload_fingerprint")
+                assert "payload" not in sql and "md5" not in sql and "->" not in sql
+                assert params[0] == "tenant-a" and "evidence_tenant_id = %s" in sql
+                if "AND append_id > %s" in sql:
+                    after, page_size = params[-2:]
+                    if after == state.fail_page_after:
+                        state.fail_page_after = None
+                        raise QueryCanceled("middle page")
+                    ids = [i for i in sorted(state.rows) if i > after][:page_size]
+                else:
+                    low, high = map(int, params[1:3])
+                    after = (int(params[3]), params[4]) if len(params) == 6 else (-1, -1)
+                    ids = [i for i in sorted(state.rows, key=lambda i: (int(state.revisions[i]), i))
+                           if low <= int(state.revisions[i]) < high
+                           and (int(state.revisions[i]), i) > after][:params[-1]]
+                rows = [(i, state.revisions[i]) for i in ids]
+                names = ("append_id", "change_xid")
             return _FakeCursor([dict(zip(names, row)) for row in rows] if state.dict_rows else rows)
 
     def connect(dsn, **kwargs):
@@ -699,7 +732,7 @@ def test_admission_fingerprints_skip_history_and_detect_old_revisions(admission_
     lookups.clear()
     assert read()[0] == []
     assert lookups == []
-    assert len([sql for sql, _ in pg.statements if "md5(payload::text)" in sql]) == 1
+    assert not any("md5(payload::text)" in sql for sql, _ in pg.statements)
     assert not any(sql.startswith("SELECT payload") for sql, _ in pg.statements)
 
     pg.rows[1]["title"] = "old append id revised"
@@ -748,15 +781,15 @@ def test_admission_cache_cap_never_loses_rows(admission_pg_fake, tmp_path):
     from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
 
     cache = SourceAdmissionCache(max_entries=1)
-    summary = {}
-    for _ in range(2):
-        batch = read_source_records_for_tenant(
-            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100, summary=summary,
+    with pytest.raises(RuntimeError, match="memo capacity exceeded"):
+        read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100,
             admission_cache=cache, already_admitted=lambda _: True,
         )
-        assert batch == []
-        assert len(cache.checked) == 1
-    assert summary["source_payloads_decoded"] == 249
+    # Fail closed before advancing over an untracked id. No source is treated
+    # as admitted and no unbounded fallback memo is allocated.
+    assert len(cache.revisions) == 1 and cache.baseline_after == 1
+    assert not cache.checked
 
 
 def test_admission_hosted_shape_matches_legacy(bounded_distillation_pg, tmp_path, monkeypatch):
@@ -887,7 +920,7 @@ def test_admission_hosted_shape_matches_legacy(bounded_distillation_pg, tmp_path
         if tick == 4:
             # Old append-id revision, one new append, scope/status/market traps.
             with real_connect(dsn) as conn:
-                conn.execute(f"UPDATE {table} SET payload = jsonb_set(payload, '{{title}}', '\"Revised old paper\"') "
+                conn.execute(f"UPDATE {table} SET change_xid = pg_current_xact_id(), payload = jsonb_set(payload, '{{title}}', '\"Revised old paper\"') "
                              "WHERE append_id = 1")
                 conn.execute(f"INSERT INTO {table} (record_type, payload) VALUES ('source_record', %s::jsonb)",
                              (json.dumps({**base, "source_id": "new-paper"}),))
@@ -999,5 +1032,244 @@ def test_admission_projection_advances_past_ineligible_page(admission_pg_fake, t
         admission_cache=cache, already_admitted=lambda _: False,
     )
     assert [s.source_id for s in batch] == ["after-ineligible-page"]
-    assert summary["eligible_source_count"] == summary["source_payloads_decoded"] == 1
+    assert summary["eligible_source_count"] == 1
+    assert summary["source_payloads_decoded"] == 10001
     assert list(cache.pending) == [10001]
+
+
+@pytest.mark.parametrize("dict_rows", [False, True])
+def test_change_reader_cancellation_keeps_middle_page_progress(admission_pg_fake, tmp_path, dict_rows):
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+    pg = admission_pg_fake
+    pg.dict_rows = dict_rows
+    base = pg.rows[1]
+    pg.rows = {i: {**base, "source_id": f"s-{i}"} for i in range(1, 20002)}
+    pg.fail_page_after = 10000
+    cache, summary = SourceAdmissionCache(), {}
+
+    def read():
+        return read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100,
+            admission_cache=cache, summary=summary, already_admitted=lambda s: s.source_id != "s-1",
+        )
+
+    assert [s.source_id for s in read()] == ["s-1"]
+    assert summary["source_read_partial"] and cache.baseline_after == 10000
+    cache.confirm_admitted()
+    pg.statements.clear()
+    assert read() == []
+    pages = [params for sql, params in pg.statements if "AND append_id > %s" in sql]
+    assert pages[0][-2] == 10000
+    assert summary["source_eligibility_complete"] and len(cache.eligible) == 20001
+
+
+def test_change_reader_noop_revision_fetches_once(admission_pg_fake, tmp_path):
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+    pg, cache, summary = admission_pg_fake, SourceAdmissionCache(), {}
+    def read():
+        return read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100,
+            admission_cache=cache, summary=summary, already_admitted=lambda _: True,
+        )
+    assert read() == []
+    pg.revisions[1] = str(pg.next_xid)
+    pg.next_xid += 1
+    assert read() == [] and summary["source_payloads_decoded"] == 1
+    assert read() == [] and summary["source_payloads_decoded"] == 0
+
+
+def test_change_reader_lower_xid_commits_after_higher_read(bounded_distillation_pg, tmp_path):
+    """Both insert and old-id update races are covered with real snapshots."""
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+    psycopg, dsn, table = bounded_distillation_pg
+    cache, summary = SourceAdmissionCache(), {}
+    base = SourceRecord(source_id="lower", connector_id="conn", source_type="paper", title="Paper",
+                        content_ref="ref://paper", metadata={"tenant_id": "tenant-a"}).to_dict()
+    def read():
+        rows = read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100,
+            admission_cache=cache, summary=summary,
+        )
+        cache.confirm_admitted()
+        return [s.source_id for s in rows]
+    assert read() == []
+    for update in (False, True):
+        with psycopg.connect(dsn) as a, psycopg.connect(dsn, autocommit=True) as b:
+            low = int(a.execute("SELECT pg_current_xact_id()::text").fetchone()[0])
+            if update:
+                a.execute(f"UPDATE {table} SET change_xid=pg_current_xact_id(), "
+                          "payload=jsonb_set(payload, '{title}', '\"Revised\"') WHERE append_id=1")
+            else:
+                a.execute(f"INSERT INTO {table} (record_type,payload) VALUES ('source_record',%s::jsonb)",
+                          (json.dumps(base),))
+            high = int(b.execute("SELECT pg_current_xact_id()::text").fetchone()[0])
+            assert low < high
+            b.execute(f"INSERT INTO {table} (record_type,payload) VALUES ('source_record',%s::jsonb)",
+                      (json.dumps({**base, "source_id": f"higher-{update}"}),))
+            # B's committed payload is visible to a direct read, but the safe
+            # discovery watermark stays <= A while A has not committed.
+            assert b.execute(f"SELECT count(*) FROM {table} WHERE payload->>'source_id'=%s",
+                             (f"higher-{update}",)).fetchone()[0] == 1
+            if not update:
+                # A fresh reader may baseline B while A is still uncommitted.
+                cache = SourceAdmissionCache()
+                assert read() == [f"higher-{update}"]
+            else:
+                assert read() == []
+            assert int(cache.low_bound) <= low
+            a.commit()
+        assert read() == (["lower"] if not update else ["lower", f"higher-{update}"])
+        assert read() == []
+
+
+def test_change_marker_all_owner_writes_and_warm_bootstrap(monkeypatch):
+    import ast
+    import inspect
+    from services.source_ingestion import pg_store
+    from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
+    dsn = os.getenv("SOURCE_INGEST_TEST_POSTGRES_DSN") or os.getenv("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("test postgres not configured")
+    psycopg = pytest.importorskip("psycopg")
+    schema = "change_writer_" + uuid.uuid4().hex[:16]
+    table = f"{schema}.source_evidence"
+    statements = []
+    original = PostgresSourceEvidenceRepository._connect
+    class Conn:
+        def __init__(self, conn):
+            object.__setattr__(self, "conn", conn)
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+        def __setattr__(self, name, value):
+            setattr(self.conn, name, value)
+        def execute(self, sql, *args):
+            statements.append(sql)
+            return self.conn.execute(sql, *args)
+    monkeypatch.setattr(PostgresSourceEvidenceRepository, "_connect", lambda self: Conn(original(self)))
+    repo = None
+    try:
+        repo = PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=False)
+        with psycopg.connect(dsn) as conn:
+            # No default/backfill; xid8 stays stable across freeze.
+            assert conn.execute("SELECT column_default, data_type FROM information_schema.columns "
+                                "WHERE table_schema=%s AND column_name='change_xid'", (schema,)).fetchone() == (None, "xid8")
+        for kind in ("source_record", "evidence_item", "evidence_bundle", "knowledge_object"):
+            previous = None
+            for _ in range(2):
+                repo._upsert(kind, kind, {"metadata": {"tenant_id": "tenant-a"}}, "tenant-a")
+                with psycopg.connect(dsn) as conn:
+                    current = conn.execute(f"SELECT change_xid::text FROM {table} WHERE record_type=%s", (kind,)).fetchone()[0]
+                assert current is not None and current != previous
+                previous = current
+        # Pin the single SQL writer assumption: every INSERT/UPDATE emission in
+        # this owner remains in _upsert. A new writer must join this regression.
+        tree = ast.parse(inspect.getsource(pg_store))
+        writers = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                        text = child.value.lstrip().upper()
+                        if text.startswith(("INSERT INTO", "UPDATE ", "DELETE FROM")):
+                            writers.append(node.name)
+        assert set(writers) == {"_upsert"}
+        repo.close()
+        statements.clear()
+        repo = PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=False)
+        assert repo.startup_facts["ddl_skipped"] and repo.startup_facts["ddl_attempts"] == 0
+        assert not any(sql.startswith(("ALTER TABLE", "CREATE INDEX", "DROP INDEX")) for sql in statements)
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT indisvalid AND indisready FROM pg_index "
+                                "WHERE indexrelid=%s::regclass", (schema + ".source_evidence_change_xid_idx",)).fetchone()[0]
+    finally:
+        if repo:
+            repo.close()
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_change_reader_hosted_mix_and_jsonl_parity(bounded_distillation_pg, tmp_path, monkeypatch, capsys):
+    """The same 58k sources, old-id rewrites and admissions in both backends.
+
+    Opt-in because this compares whole-history SQL hashing and JSONL replay
+    repeatedly; CI's normal focused suite exercises the individual races.
+    """
+    if os.getenv("SOURCE_INGEST_CHANGE_SHAPE_BENCHMARK") != "1":
+        pytest.skip("set SOURCE_INGEST_CHANGE_SHAPE_BENCHMARK=1 for the hosted-mix comparison")
+    import time
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.distillation_worker import source_version_digest
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+    psycopg, dsn, table = bounded_distillation_pg
+    path = tmp_path / "parity.jsonl"
+    base = SourceRecord(source_id="paper", connector_id="papers", source_type="paper", title="Paper",
+                        content_ref="ref://paper", metadata={"tenant_id": "tenant-a"}).to_dict()
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f"INSERT INTO {table} (record_type,payload) SELECT "
+                     "CASE WHEN n<=58422 THEN 'source_record' ELSE 'evidence_item' END, "
+                     "%s::jsonb||jsonb_build_object('source_id','s-'||n,'metadata', "
+                     "jsonb_build_object('tenant_id','tenant-a','body', "
+                     "CASE WHEN n<=58422 THEN (SELECT string_agg(md5(n::text||'-'||k::text),'') "
+                     "FROM generate_series(1,64) k) ELSE repeat('e',640) END)) "
+                     "FROM generate_series(1,201858) n", (json.dumps(base),))
+        payloads = [row[0] for row in conn.execute(f"SELECT payload FROM {table} WHERE record_type='source_record' ORDER BY append_id")]
+    with path.open('w') as out:
+        for payload in payloads:
+            out.write(json.dumps({'record_type':'source_record','payload':payload})+'\n')
+    admitted = {(p['source_id'], source_version_digest(SourceRecord.from_dict(p))) for p in payloads[:-205]}
+    del payloads
+    cache = SourceAdmissionCache()
+    legacy_checked = {}
+    measurements = []
+    scope = "record_type='source_record' AND evidence_tenant_id='tenant-a'"
+    def is_admitted(source):
+        return (source.source_id, source_version_digest(source)) in admitted
+    for tick in range(6):
+        if tick == 1:
+            cache = SourceAdmissionCache()
+        if tick == 4:
+            with psycopg.connect(dsn) as conn:
+                conn.execute(f"UPDATE {table} SET change_xid=pg_current_xact_id(), payload=jsonb_set(payload,'{{title}}','\"revised\"') WHERE append_id=1")
+                conn.execute(f"UPDATE {table} SET change_xid=pg_current_xact_id(),payload=payload WHERE append_id=2")
+                payload = conn.execute(f"SELECT payload FROM {table} WHERE append_id=1").fetchone()[0]
+                extra = [dict(base,source_id='new'),dict(base,source_id='rejected',status='rejected'),
+                         dict(base,source_id='market',source_type='market',metadata={'tenant_id':'tenant-a','collector_market_bundle':True}),
+                         dict(base,source_id='foreign',metadata={'tenant_id':'tenant-b'}),dict(base,source_id='unowned',metadata={})]
+                for p in extra:
+                    conn.execute(f"INSERT INTO {table}(record_type,payload) VALUES('source_record',%s::jsonb)",(json.dumps(p),))
+            with path.open('a') as out:
+                for p in [payload,*extra]:
+                    out.write(json.dumps({'record_type':'source_record','payload':p})+'\n')
+        # Old #8208 algorithm: SQL hashes every eligible payload each tick,
+        # compares its admitted fingerprint, then fetches the changed ids.
+        begin = time.monotonic()
+        with psycopg.connect(dsn) as conn:
+            projection = conn.execute(f"SELECT append_id,md5(payload::text) FROM {table} WHERE {scope} "
+                "AND coalesce(payload->>'status','normalized')='normalized' "
+                "AND NOT (payload->>'source_type'='market' AND coalesce(payload->'metadata'->'collector_market_bundle','null'::jsonb) "
+                "NOT IN ('null'::jsonb,'false'::jsonb,'0'::jsonb,'\"\"'::jsonb,'[]'::jsonb,'{}'::jsonb)) ORDER BY append_id").fetchall()
+            ids = [i for i,fp in projection if legacy_checked.get(i)!=fp]
+            old = []
+            if ids:
+                for p,i,fp in conn.execute(f"SELECT payload,append_id,md5(payload::text) FROM {table} WHERE append_id=ANY(%s) ORDER BY append_id",(ids,)):
+                    source = SourceRecord.from_dict(p)
+                    if is_admitted(source):
+                        legacy_checked[i]=fp
+                    elif len(old)<100:
+                        old.append(source)
+        legacy_seconds = time.monotonic()-begin
+        summary={}
+        begin=time.monotonic()
+        actual=read_source_records_for_tenant(jsonl_path=path,tenant_id='tenant-a',limit=100,
+                                            already_admitted=is_admitted,admission_cache=cache,summary=summary)
+        new_seconds=time.monotonic()-begin
+        monkeypatch.setenv('SOURCE_INGEST_EVIDENCE_BACKEND','jsonl')
+        jsonl=read_source_records_for_tenant(jsonl_path=path,tenant_id='tenant-a',limit=100,already_admitted=is_admitted)
+        monkeypatch.setenv('SOURCE_INGEST_EVIDENCE_BACKEND','postgres')
+        assert [s.to_dict() for s in actual] == [s.to_dict() for s in old] == [s.to_dict() for s in jsonl]
+        assert len(actual)==[100,100,5,0,2,0][tick]
+        admitted.update((s.source_id,source_version_digest(s)) for s in actual)
+        cache.confirm_admitted()
+        measurements.append(dict(tick=tick,old_seconds=legacy_seconds,new_seconds=new_seconds,selected=len(actual),summary=summary))
+    print('CHANGE_SHAPE='+json.dumps(measurements),flush=True)
