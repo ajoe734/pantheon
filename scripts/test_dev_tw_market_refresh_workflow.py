@@ -531,6 +531,7 @@ sys.exit(1)
         encoding="utf-8",
     )
     deploy.chmod(0o755)
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", "2026-12-01T11:30:00Z")
     guard_calls = tmp_path / "guard_calls"
     guard_failed = tmp_path / "guard_failed"
     calls_file = tmp_path / "calls"
@@ -1048,26 +1049,73 @@ FULL_RUN_UNION = {
 }
 
 
-def _plan(schedule: str, token: bool) -> dict[str, str]:
-    args = ["python3", str(ROOT / "scripts/tw_refresh_outcome_summary.py"), "--plan", schedule]
+def _install_fixed_clock_summary_shim(scripts_dir: Path, now_iso: str) -> None:
+    """Test-only CLI wrapper that patches summary.datetime before invoking production main()."""
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    shim = scripts_dir / "tw_refresh_outcome_summary.py"
+    if shim.is_symlink() or shim.exists():
+        shim.unlink()
+    shim.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "from datetime import datetime\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "from scripts import tw_refresh_outcome_summary as summary\n"
+        f"_FIXED = datetime.fromisoformat({now_iso.replace('Z', '+00:00')!r})\n"
+        "class _FixedDateTime(datetime):\n"
+        "    @classmethod\n"
+        "    def now(cls, tz=None):\n"
+        "        return _FIXED.astimezone(tz) if tz is not None else _FIXED.replace(tzinfo=None)\n"
+        "summary.datetime = _FixedDateTime\n"
+        "raise SystemExit(summary.main())\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+
+
+def _plan(schedule: str, token: bool, now: str | None = None) -> dict[str, str]:
+    args = ["--plan", schedule]
     if token:
         args.append("--finmind-token-present")
-    out = subprocess.run(args, capture_output=True, text=True, check=True).stdout
+    if now is None:
+        cmd = [_sys.executable, str(ROOT / "scripts/tw_refresh_outcome_summary.py"), *args]
+    else:
+        code = (
+            "import sys\n"
+            "from datetime import datetime\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from scripts import tw_refresh_outcome_summary as summary\n"
+            f"_FIXED = datetime.fromisoformat({now.replace('Z', '+00:00')!r})\n"
+            "class _FixedDateTime(datetime):\n"
+            "    @classmethod\n"
+            "    def now(cls, tz=None):\n"
+            "        return _FIXED.astimezone(tz) if tz is not None else _FIXED.replace(tzinfo=None)\n"
+            "summary.datetime = _FixedDateTime\n"
+            "raise SystemExit(summary.main(sys.argv[1:]))\n"
+        )
+        cmd = [_sys.executable, "-c", code, *args]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     return dict(line.split("=", 1) for line in out.splitlines())
 
 
 def test_run_plan_names_the_egress_union_for_the_full_profile_set_and_each_schedule() -> None:
-    full = _plan("", True)  # a manual dispatch runs every profile
+    full = _plan("", True, now="2026-12-01T11:30:00Z")  # manual dispatch in allowed broker window runs every profile
     assert set(full["hosts"].split(",")) == FULL_RUN_UNION and len(full["hosts"].split(",")) == len(FULL_RUN_UNION)
     assert full["finmind"] == "true"
-    morning = _plan("0 7 * * 1-5", True)
+    assert full["broker_window_open"] == "true"
+    # Manual dispatch inside protected window (Taipei 07:30) omits broker host while keeping normal refresh + fundamentals.
+    preopen = _plan("", True, now="2026-12-01T23:30:35Z")
+    assert set(preopen["hosts"].split(",")) == FULL_RUN_UNION - {"storage.googleapis.com"}
+    assert preopen["finmind"] == "true"
+    assert preopen["broker_window_open"] == "false"
+    morning = _plan("0 7 * * 1-5", True, now="2026-12-01T07:00:00Z")
     assert set(morning["hosts"].split(",")) == {"openapi.taifex.com.tw", "www.taifex.com.tw", "openapi.twse.com.tw", "www.tpex.org.tw"}
     assert morning["finmind"] == "false"  # no FinMind profile in the run: the token never reaches the container
-    afternoon = _plan("30 10 * * 1-5", True)
+    afternoon = _plan("30 10 * * 1-5", True, now="2026-12-01T10:30:00Z")
     assert set(afternoon["hosts"].split(",")) == {"api.finmindtrade.com", "storage.googleapis.com"} and afternoon["finmind"] == "true"
     # Without the secret the FinMind steps skip with missing_credential and add neither hosts nor the token.
-    assert _plan("", False)["finmind"] == "false"
-    assert set(_plan("", False)["hosts"].split(",")) == FULL_RUN_UNION - {"api.finmindtrade.com", "storage.googleapis.com"}
+    assert _plan("", False, now="2026-12-01T11:30:00Z")["finmind"] == "false"
+    assert set(_plan("", False, now="2026-12-01T11:30:00Z")["hosts"].split(",")) == FULL_RUN_UNION - {"api.finmindtrade.com", "storage.googleapis.com"}
 
 
 def test_every_profile_of_the_workflow_is_inside_the_planned_union_and_runs_in_the_one_runtime() -> None:
@@ -1164,3 +1212,281 @@ def test_summary_whole_market_partial_or_refused_fails_the_run(tmp_path: Path, w
     assert f"check tw_broker_top whole market ({wm['status']}" in out
     if wm.get("fallback_required"):
         assert "per-symbol fallback" in table and "sponsorpro" in table
+
+
+# --- SOURCE-BROKER-REFRESH-DISPATCH-WINDOW-20261202 -------------------------
+# End-to-end workflow execution proofs for run 46770364252 (Taipei 07:30/08:30
+# workflow_dispatch with empty schedule) and dedicated broker cron boundaries.
+
+
+def _run_lease_step(
+    tmp_path: Path,
+    schedule: str,
+    now_iso: str,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    steps = {s.get("id"): s for s in _steps() if s.get("id")}
+    lease_run = steps["lease"]["run"]
+    assert "a4b0cdca261b714c386341534b07fc43badd1a7e" in lease_run
+    assert "sha256sum --check --strict" in lease_run
+    # Execute the exact post-pin lease admission lines from the workflow YAML.
+    body = lease_run.split("sha256sum --check --strict\n", 1)[1].replace("${{ github.event.schedule }}", schedule)
+    ctrl_dir = tmp_path / ".lease-controller/scripts"
+    ctrl_dir.mkdir(parents=True, exist_ok=True)
+    acquire_log = tmp_path / "lease_acquire.log"
+    cli = ctrl_dir / "dev_environment_lease.py"
+    cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "with open(os.environ['ACQUIRE_LOG'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", now_iso)
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir(exist_ok=True)
+    gh_out = tmp_path / "gh_output"
+    env = {
+        **os.environ,
+        "CONTROLLER": str(tmp_path / ".lease-controller"),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": "46770364252",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_REPOSITORY": "ajoe734/pantheon",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_OUTPUT": str(gh_out),
+        "ACQUIRE_LOG": str(acquire_log),
+        **(extra_env or {}),
+    }
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", body],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    acquires = acquire_log.read_text(encoding="utf-8").splitlines() if acquire_log.exists() else []
+    return proc, acquires
+
+
+@pytest.mark.parametrize(
+    "now_iso",
+    [
+        "2026-12-01T23:30:35Z",  # Taipei Wed 07:30:35 (run 46770364252)
+        "2026-12-02T00:30:00Z",  # Taipei Wed 08:30:00
+    ],
+)
+def test_workflow_dispatch_at_taipei_0730_and_0830_reaches_lease_runs_ordinary_profiles_and_suppresses_broker(
+    tmp_path: Path, now_iso: str
+) -> None:
+    steps = {s.get("id"): s for s in _steps() if s.get("id")}
+
+    # 1. Pre-lease step reaches dev_environment_lease.py acquire for workflow_dispatch (empty schedule).
+    lease_proc, acquires = _run_lease_step(tmp_path, "", now_iso)
+    assert lease_proc.returncode == 0, lease_proc.stdout + lease_proc.stderr
+    assert len(acquires) == 1 and json.loads(acquires[0])[0] == "acquire"
+
+    # 2. Plan step suppresses broker while preserving ordinary market, TAIFEX, chip, and fundamentals.
+    plan_out = tmp_path / "plan_output"
+    plan_proc = _run(
+        steps["plan"]["run"],
+        tmp_path,
+        {
+            **os.environ,
+            "SCHEDULE": "",
+            "HAS_FINMIND_TOKEN": "true",
+            "GITHUB_OUTPUT": str(plan_out),
+        },
+    )
+    assert plan_proc.returncode == 0, plan_proc.stdout + plan_proc.stderr
+    plan = dict(line.split("=", 1) for line in plan_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert plan["broker_window_open"] == "false"
+    assert "storage.googleapis.com" not in plan["hosts"].split(",")
+    assert int(plan["max_records"]) >= 3000
+
+    # 3. Ordinary market, TAIFEX, and chip steps run unchanged under the shared lease, and broker is suppressed
+    #    even when FORCE_REFRESH=true (force cannot bypass broker protection).
+    deploy_ok = """import json, os, sys
+a = sys.argv[1:]
+cid = a[a.index('--connector-id') + 1] if '--connector-id' in a else ('steady' if '--steady-check' in a else 'tw-twse-tpex-official-market')
+open(os.environ['CALLS'], 'a').write(cid + '\\n')
+out = a[a.index('--output') + 1]
+if '--steady-check' in a:
+    json.dump({'mode': 'collector_steady_pull', 'reason': '', 'status': 'healthy'}, open(out, 'w'))
+else:
+    json.dump({'connector_id': cid, 'log': '', 'reason': 'refreshed', 'status': 'completed'}, open(out, 'w'))
+sys.exit(0)
+"""
+    work = tmp_path / "exec"
+    env = _layout(work, deploy_ok)
+    _install_fixed_clock_summary_shim(work / "scripts", now_iso)
+    env.update(
+        FORCE_REFRESH="true",
+        SCHEDULE="",
+        FINMIND_API_TOKEN="secret-token",
+        PANTHEON_RUN_HOSTS=plan["hosts"],
+        PANTHEON_RUN_FINMIND=plan["finmind"],
+        PANTHEON_RUN_MAX_RECORDS=plan["max_records"],
+    )
+    market_proc = _run(steps["refresh"]["run"], work, {**env, "REFRESH_OUTPUT_PATH": str(work / "temp/tw-refresh-outcome.json")})
+    assert market_proc.returncode == 0, market_proc.stdout + market_proc.stderr
+    taifex_proc = _run(steps["taifex_refresh"]["run"], work, {**env, "REFRESH_OUTPUT_PATH": str(work / "temp/taifex-ssf-refresh-outcome.json")})
+    assert taifex_proc.returncode == 0, taifex_proc.stdout + taifex_proc.stderr
+    chip_proc = _run(steps["chip_refresh"]["run"], work, env)
+    assert chip_proc.returncode == 0, chip_proc.stdout + chip_proc.stderr
+
+    # Even if finmind_refresh's run script were entered directly with FORCE_REFRESH=true, it skips before any lease/deploy call.
+    finmind_out = work / "temp/finmind-broker-refresh-outcome.json"
+    finmind_proc = _run(steps["finmind_refresh"]["run"], work, {**env, "REFRESH_OUTPUT_PATH": str(finmind_out)})
+    assert finmind_proc.returncode == 0, finmind_proc.stdout + finmind_proc.stderr
+    finmind_payload = json.loads(finmind_out.read_text(encoding="utf-8"))
+    assert finmind_payload["status"] == "skipped" and finmind_payload["reason"] == "quiet_or_market_window"
+
+    calls = (work / "calls").read_text(encoding="utf-8").splitlines()
+    assert "tw-twse-tpex-official-market" in calls
+    assert "tw-taifex-futures-options-chip" in calls
+    for chip_cid in _CHIPS:
+        assert chip_cid in calls
+    assert "tw-finmind-broker-daily-report" not in calls
+
+    steady_proc = _run(
+        steps["steady_check"]["run"],
+        work,
+        {
+            **env,
+            "STEADY_CHECK_OUTPUT_PATH": str(work / "temp/steady-restore-check.json"),
+            "REFRESH_OUTCOME_PATH": str(work / "temp/tw-refresh-outcome.json"),
+        },
+    )
+    assert steady_proc.returncode == 0, steady_proc.stdout + steady_proc.stderr
+
+    # 4. Summary passes both when finmind_refresh is skipped by workflow `if:` and when skipped at step boundary.
+    rc_if_skip, out_if_skip, _ = _run_summary(
+        work / "temp",
+        {
+            "taifex_refresh": "success",
+            "finmind_refresh": "skipped",
+            "refresh": "success",
+            "chip_refresh": "success",
+            "finmind_fundamentals_refresh": "skipped",
+            "steady_check": "success",
+        },
+    )
+    assert rc_if_skip == 0, out_if_skip
+    rc_step_skip, out_step_skip, _ = _run_summary(
+        work / "temp",
+        {
+            "taifex_refresh": "success",
+            "finmind_refresh": "success",
+            "refresh": "success",
+            "chip_refresh": "success",
+            "finmind_fundamentals_refresh": "skipped",
+            "steady_check": "success",
+        },
+    )
+    assert rc_step_skip == 0, out_step_skip
+
+
+def test_dedicated_broker_cron_lease_step_refuses_protected_and_allows_permitted_windows(tmp_path: Path) -> None:
+    for idx, now_iso in enumerate(("2026-12-01T22:20:00Z", "2026-12-01T23:30:35Z", "2026-12-02T00:30:00Z")):
+        proc, acquires = _run_lease_step(tmp_path / f"blocked-{idx}", "30 11,13 * * 1-5", now_iso)
+        assert proc.returncode == 75
+        assert "Broker collection lease not acquired" in proc.stdout
+        assert acquires == []
+    for idx, now_iso in enumerate(("2026-12-01T11:30:00Z", "2026-12-01T13:30:00Z", "2026-12-01T22:19:59Z")):
+        proc, acquires = _run_lease_step(tmp_path / f"allowed-{idx}", "30 11,13 * * 1-5", now_iso)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert len(acquires) == 1 and json.loads(acquires[0])[0] == "acquire"
+
+
+@pytest.mark.parametrize("env_value", ["2026-12-01T11:30:00Z", "not-a-timestamp"])
+def test_workflow_steps_ignore_pantheon_refresh_now_env_override(tmp_path: Path, env_value: str) -> None:
+    steps = {s.get("id"): s for s in _steps() if s.get("id")}
+    protected_now = "2026-12-01T23:30:35Z"  # Taipei 07:30:35
+
+    lease_proc, acquires = _run_lease_step(
+        tmp_path / "lease",
+        "30 11,13 * * 1-5",
+        protected_now,
+        extra_env={"PANTHEON_REFRESH_NOW": env_value},
+    )
+    assert lease_proc.returncode == 75
+    assert acquires == []
+
+    plan_out = tmp_path / "plan_output"
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", protected_now)
+    plan_proc = _run(
+        steps["plan"]["run"],
+        tmp_path,
+        {
+            **os.environ,
+            "SCHEDULE": "",
+            "HAS_FINMIND_TOKEN": "true",
+            "GITHUB_OUTPUT": str(plan_out),
+            "PANTHEON_REFRESH_NOW": env_value,
+        },
+    )
+    assert plan_proc.returncode == 0, plan_proc.stdout + plan_proc.stderr
+    plan = dict(line.split("=", 1) for line in plan_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert plan["broker_window_open"] == "false"
+
+    work = tmp_path / "step"
+    env = _layout(work, "import sys\nsys.exit(99)\n")
+    _install_fixed_clock_summary_shim(work / "scripts", protected_now)
+    finmind_out = work / "temp/finmind-broker-refresh-outcome.json"
+    finmind_proc = _run(
+        steps["finmind_refresh"]["run"],
+        work,
+        {
+            **env,
+            "SCHEDULE": "",
+            "FORCE_REFRESH": "true",
+            "FINMIND_API_TOKEN": "secret-token",
+            "PANTHEON_REFRESH_NOW": env_value,
+            "PANTHEON_RUN_HOSTS": plan["hosts"],
+            "PANTHEON_RUN_FINMIND": plan["finmind"],
+            "PANTHEON_RUN_MAX_RECORDS": plan["max_records"],
+            "REFRESH_OUTPUT_PATH": str(finmind_out),
+        },
+    )
+    assert finmind_proc.returncode == 0, finmind_proc.stdout + finmind_proc.stderr
+    payload = json.loads(finmind_out.read_text(encoding="utf-8"))
+    assert payload["status"] == "skipped" and payload["reason"] == "quiet_or_market_window"
+    assert not (work / "calls").exists()
+
+
+def test_workflow_dispatch_manual_short_broker_leg_runs_when_window_allows(tmp_path: Path) -> None:
+    steps = {s.get("id"): s for s in _steps() if s.get("id")}
+    deploy_ok = """import json, os, sys
+a = sys.argv[1:]
+open(os.environ['CALLS'], 'a').write(json.dumps(a) + '\\n')
+json.dump({'connector_id': 'tw-finmind-broker-daily-report', 'log': '', 'reason': 'refreshed', 'status': 'completed'}, open(a[a.index('--output') + 1], 'w'))
+sys.exit(0)
+"""
+    env = _layout(tmp_path, deploy_ok)
+    now_iso = "2026-12-01T11:30:00Z"
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", now_iso)
+    plan = _plan("", True, now=now_iso)
+    assert plan["broker_window_open"] == "true"
+    assert "storage.googleapis.com" in plan["hosts"].split(",")
+    finmind_out = tmp_path / "temp/finmind-broker-refresh-outcome.json"
+    proc = _run(
+        steps["finmind_refresh"]["run"],
+        tmp_path,
+        {
+            **env,
+            "SCHEDULE": "",
+            "FINMIND_API_TOKEN": "secret-token",
+            "PANTHEON_RUN_HOSTS": plan["hosts"],
+            "PANTHEON_RUN_FINMIND": plan["finmind"],
+            "PANTHEON_RUN_MAX_RECORDS": plan["max_records"],
+            "REFRESH_OUTPUT_PATH": str(finmind_out),
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = [json.loads(line) for line in (tmp_path / "calls").read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1 and "--connector-id" in calls[0] and "tw-finmind-broker-daily-report" in calls[0]
+    assert json.loads(finmind_out.read_text(encoding="utf-8"))["status"] == "completed"

@@ -6,7 +6,7 @@
   "review_status": "ready_for_independent_review",
   "pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "original_design_head": "3e2bd168b6e5345753e8d851ccd02717d8768c36",
-  "validated_dev_base": "9d070b8f47653020f8dda2d0787822fff8dda0e4",
+  "validated_dev_base": "d0718c824276108f90643b8d0add349b6a109549",
   "observed_at": "2026-12-02T01:20:00Z",
   "scope": "Source documentation only: 22 byte-identical design files plus this review-admission evidence manifest. Original commits retain Codex attribution. No implementation dispatch or hosted operations.",
   "validation": {
