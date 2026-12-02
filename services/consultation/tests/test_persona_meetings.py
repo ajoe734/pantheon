@@ -4007,3 +4007,60 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
     assert consultation_main.store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-2')['next_due_at']
     assert ConsultationServiceClient(base_url=stack['api_url'], token=SERVICE_TOKEN,
         tenant_id='tenant-other', service_actor=ACTOR).get_meeting(created['meeting_id']) is None
+
+
+# --- CONSULT-MTG-DEAD-LETTER-ANY-ROUND-20261202: recorded hosted shape (mtg-4aa14e1dff8715bf) ---
+
+def _later_round_fixture(rounds_status):
+    meetings = []
+    wf = []
+    for mid, rnd, status, wf_status in rounds_status:
+        meetings.append({
+            "meeting_id": mid, "meeting_type": "MT-2", "topic": "W49 optimisation review",
+            "status": status, "round": rnd, "outcome": None, "tenant_id": "t1",
+            "created_at": "2026-11-30T10:00:00Z", "participants": [],
+        })
+        if wf_status:
+            wf.append({
+                "tenant_id": "t1", "request_id": mid, "status": wf_status, "attempt_count": 3,
+                "blocked_count": 3, "last_error": "persona agent answer is not valid JSON",
+                "updated_at": 1764497829.0,
+            })
+    return _FakeMeetingStore(meetings), _FakeWorkflowState(wf)
+
+
+def test_dead_letter_at_round_1_and_2_is_execution_failed():
+    st, wf = _later_round_fixture([
+        ("mtg-4aa14e1dff8715bf", 1, "in_round", "dead_letter"),
+        ("mtg-r2", 2, "in_round", "dead_letter"),
+        ("mtg-7087ea03a30a391a", 0, "convened", "dead_letter"),
+    ])
+    up = meetings_mod.list_meetings_view(st, tenant_id="t1", status="upcoming", workflow_state=wf)
+    assert up["items"] == []
+    assert up["summary"]["dead_letter_count"] == 3
+    inc = meetings_mod.list_meetings_view(
+        st, tenant_id="t1", status="upcoming", workflow_state=wf, include_failed=True
+    )
+    by_id = {i["meeting_id"]: i for i in inc["items"]}
+    row = by_id["mtg-4aa14e1dff8715bf"]
+    assert row["effective_status"] == "execution_failed"
+    assert row["status"] == "in_round" and row["round"] == 1
+    es = row["execution_state"]
+    assert es["status"] == "dead_letter" and es["attempt_count"] == 3 and es["max_attempts"] == 3
+    assert by_id["mtg-r2"]["effective_status"] == "execution_failed"
+    assert st.get_meeting("mtg-4aa14e1dff8715bf")["status"] == "in_round"  # never rewritten
+
+
+def test_redriven_or_closed_round_1_meeting_keeps_stored_status():
+    st, wf = _later_round_fixture([
+        ("m-pending", 1, "in_round", "pending"),
+        ("m-leased", 1, "in_round", "leased"),
+        ("m-done", 1, "in_round", "completed"),
+        ("m-closed", 1, "closed", "dead_letter"),
+        ("m-refused", 1, "refused", "dead_letter"),
+    ])
+    d = lambda mid: meetings_mod.get_meeting_detail_view(st, tenant_id="t1", meeting_id=mid, workflow_state=wf)
+    for mid in ("m-pending", "m-leased", "m-done"):
+        assert d(mid)["effective_status"] == "in_round"
+    assert d("m-closed")["effective_status"] == "closed"
+    assert d("m-refused")["effective_status"] == "refused"

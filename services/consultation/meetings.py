@@ -4442,8 +4442,9 @@ def _effective_status(meeting: Mapping[str, Any], execution_state: Optional[Mapp
         execution_state
         and execution_state.get("status") == "dead_letter"
         and stored.lower() in _ACTIVE_MEETING_STATUSES
-        and int(meeting.get("round") or 0) == 0
     ):
+        # Projection only: any round. A redriven work item leaves dead_letter
+        # and the meeting reads its stored status again.
         return "execution_failed"
     return stored
 
