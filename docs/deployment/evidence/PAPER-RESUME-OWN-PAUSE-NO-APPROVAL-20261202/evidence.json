@@ -1,0 +1,14 @@
+{
+  "task_id": "PAPER-RESUME-OWN-PAUSE-NO-APPROVAL-20261202",
+  "kind": "functional",
+  "change": "require_final_command_preconditions exempts ResumePaperRuntime from approval evidence only when the resolved binding is paper, status paused, session_admission.reason_code operator_requested_pause (_is_operator_paused_paper_resume). Catalog requires_approval unchanged.",
+  "tests": {
+    "test_runtime_resume_operator_pause.py": "12 passed (hosted shape rt-49c1c3d1 / rb-23c9d71a...; other reasons, active, live stage, missing session_admission, missing binding still 409 APPROVAL_EVIDENCE_MISSING; no token 428; viewer 403; requires_approval set pinned)",
+    "test_runtime_pause_operator_expiry.py": "7 passed unchanged (market_input_* resume still 409 MARKET_ADMISSION_PAUSE)",
+    "test_management_domain_actions.py": "22 passed unchanged",
+    "test_tenant_fallback_audit.py": "140 passed, 1 skipped unchanged"
+  },
+  "changed_assertions": "none; no existing test weakened or deleted",
+  "runtime_budget": "no new job, writer or recurring read; one binding read on ResumePaperRuntime only",
+  "hosted_acceptance": "pending coordinator/operator acceptance task on persona-d64835a203ce276b8fbb"
+}

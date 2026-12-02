@@ -1294,6 +1294,36 @@ def _require_human_gate_security_preconditions(
     return evidence
 
 
+def _is_operator_paused_paper_resume(cmd: OperatorCommand, read_store: Optional[Any]) -> bool:
+    """Operator decision 2026-12-02: a paper ResumePaperRuntime of a binding the
+    operator paused (session_admission.reason_code == operator_requested_pause,
+    status paused) needs confirm token and audit memo only, no approval evidence.
+    Any other resume keeps the catalog requires_approval rule. Reads the same
+    binding that _validate_resume_paper_runtime resolves; no extra writer/job."""
+    if getattr(cmd.command, "value", cmd.command) != "ResumePaperRuntime":
+        return False
+    if read_store is None or not hasattr(read_store, "get_runtime_binding_by_runtime_id"):
+        return False
+    params = cmd.params or {}
+    runtime_id = str(
+        params.get("runtime_id") or params.get("runtimeId")
+        or params.get("entity_id") or params.get("entityId") or ""
+    ).strip()
+    if not runtime_id:
+        return False
+    try:
+        binding = read_store.get_runtime_binding_by_runtime_id(runtime_id)
+    except Exception:
+        return False
+    if not isinstance(binding, dict):
+        return False
+    stage = str(binding.get("deployment_mode") or binding.get("deployment_stage") or binding.get("stage") or "").strip().lower()
+    if stage != "paper" or str(binding.get("status") or "").strip().lower() != "paused":
+        return False
+    admission = (binding.get("metadata") or {}).get("session_admission")
+    return isinstance(admission, dict) and admission.get("reason_code") == "operator_requested_pause"
+
+
 def require_final_command_preconditions(
     *,
     cmd: OperatorCommand,
@@ -1339,6 +1369,14 @@ def require_final_command_preconditions(
         CommandType.APPROVE_DECISION,
         CommandType.REJECT_DECISION,
     )
+    # Operator decision 2026-12-02: paper resume of an operator pause needs confirm + memo only.
+    if (
+        getattr(entry, "requires_approval", False)
+        and not owner_verifies_approval
+        and not approval_decision_id
+        and _is_operator_paused_paper_resume(cmd, read_store)
+    ):
+        owner_verifies_approval = True
     if getattr(entry, "requires_approval", False) and not owner_verifies_approval and not approval_decision_id:
         raise _final_precondition_error(
             cmd=cmd,
