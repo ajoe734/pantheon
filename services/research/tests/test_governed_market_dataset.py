@@ -87,6 +87,9 @@ def test_every_boundary_consumer_uses_one_liquidity_selection(tmp_path):
     binding = controller.card_dataset_binding_from_env(env, as_of=NOW)
     assert binding["symbols"] == expected
     assert binding["market_boundary"]["symbol_selection"] == dataset["market_boundary"]["symbol_selection"]
+    probe = gmd.probe_selection(tmp_path, snapshot_id=boundary.snapshot_id)
+    assert probe["canonical_boundary_count"] == 65 and set(probe["symbols"]) == set(expected)
+    assert probe["status"] == "passed" and probe["screen_market_symbol_count"] == 60
     resolve = build_dataset_resolver(env, now=lambda: NOW)
     for stored in (list(symbols[:60]), expected):
         old = {**binding, "symbols": stored, "binding": "governed_reference"}
