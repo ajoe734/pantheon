@@ -3231,3 +3231,507 @@ def test_heartbeat_retention_job_reports_14d_phase_failure_independently(
         assert p_ok["total_rows_deleted"] == 2
 
     asyncio.run(_run_scenario())
+
+
+def test_14d_anchor_checkpoint_is_transaction_safe_under_late_commit(
+    pg_cluster: str,
+) -> None:
+    """TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC 1: anchor_checkpoint_seq must never advance past a lower-sequence uncommitted writer regardless of row age (no ingested_at age heuristic)."""
+    import asyncpg  # type: ignore[import]
+    from services.telemetry.heartbeat_retention import (
+        resolve_protected_telemetry_anchor_event_ids,
+        run_heartbeat_retention_on_connection,
+        sync_protected_telemetry_anchors,
+    )
+
+    now = datetime(2026, 12, 2, 8, 0, 0, tzinfo=timezone.utc)
+    old_ts = now - timedelta(days=30)
+    stale_ingested_at = now - timedelta(seconds=120)
+
+    async def _run_scenario(db_name: str, *, pre_sync_base: bool) -> None:
+        db_dsn = await _create_migrated_db(pg_cluster, db_name, with_trade_journey=False)
+        conn = await asyncpg.connect(db_dsn)
+        writer_conn = await asyncpg.connect(db_dsn)
+        try:
+            base_ev = _build_hosted_event(
+                "signal_generation",
+                runtime_id="rt-late-1",
+                created_at=old_ts,
+                event_id="evt-late-base",
+            )
+            await conn.execute(
+                """
+                INSERT INTO public.telemetry_events (event_id, event_type, created_at, ingested_at, payload)
+                VALUES ($1, $2, $3, $4, $5::jsonb)
+                """,
+                base_ev["event_id"],
+                base_ev["event_type"],
+                old_ts,
+                stale_ingested_at,
+                json.dumps(base_ev),
+            )
+            if pre_sync_base:
+                pre_sync = await sync_protected_telemetry_anchors(conn, chunk_size=10)
+                assert pre_sync["complete"] is True
+                assert pre_sync["settled"] is True
+                assert pre_sync["anchor_checkpoint_seq"] == 1
+                expected_held_checkpoint = 1
+            else:
+                expected_held_checkpoint = 0
+
+            # Start an uncommitted transaction inserting a lower-sequence unique pnl_snapshot
+            # with ingested_at older than 60s (would have bypassed the old age heuristic).
+            late_pnl_ev = _build_hosted_event(
+                "pnl_snapshot",
+                runtime_id="rt-late-1",
+                created_at=old_ts + timedelta(minutes=1),
+                event_id="evt-late-pnl",
+                metrics={"pnl": 42.5, "portfolio_value": 100042.5},
+                pnl_as_of=(old_ts + timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+            )
+            writer_tx = writer_conn.transaction()
+            await writer_tx.start()
+            late_seq = int(
+                await writer_conn.fetchval(
+                    """
+                    INSERT INTO public.telemetry_events (event_id, event_type, created_at, ingested_at, payload)
+                    VALUES ($1, $2, $3, $4, $5::jsonb)
+                    RETURNING ingested_seq
+                    """,
+                    late_pnl_ev["event_id"],
+                    late_pnl_ev["event_type"],
+                    old_ts + timedelta(minutes=1),
+                    stale_ingested_at,
+                    json.dumps(late_pnl_ev),
+                )
+            )
+            assert late_seq == 2
+
+            # Commit a higher-sequence row with ingested_at also older than 60s.
+            later_ev = _build_hosted_event(
+                "signal_generation",
+                runtime_id="rt-late-1",
+                created_at=old_ts + timedelta(minutes=2),
+                event_id="evt-late-later-visible",
+            )
+            later_seq = int(
+                await conn.fetchval(
+                    """
+                    INSERT INTO public.telemetry_events (event_id, event_type, created_at, ingested_at, payload)
+                    VALUES ($1, $2, $3, $4, $5::jsonb)
+                    RETURNING ingested_seq
+                    """,
+                    later_ev["event_id"],
+                    later_ev["event_type"],
+                    old_ts + timedelta(minutes=2),
+                    stale_ingested_at,
+                    json.dumps(later_ev),
+                )
+            )
+            assert later_seq == 3
+
+            # While writer_tx is still uncommitted, sync must NOT advance anchor_checkpoint_seq to 3.
+            mid_sync = await sync_protected_telemetry_anchors(
+                conn,
+                chunk_size=10,
+                writer_fence_lock_timeout_ms=50,
+            )
+            assert mid_sync["settled"] is False
+            assert mid_sync["anchor_checkpoint_seq"] == expected_held_checkpoint
+            if not pre_sync_base:
+                assert mid_sync["complete"] is False
+
+            # resolve_protected_telemetry_anchor_event_ids matches visible reference without advancing checkpoint.
+            mid_ref = await _reference_protected_telemetry_anchor_event_ids(conn)
+            mid_resolved = await resolve_protected_telemetry_anchor_event_ids(conn, chunk_size=10)
+            assert mid_ref == {"evt-late-base", "evt-late-later-visible"}
+            assert mid_resolved == mid_ref
+            persisted_ckpt = int(
+                await conn.fetchval(
+                    "SELECT anchor_checkpoint_seq FROM public.telemetry_retention_14d_state WHERE state_id = 'default'"
+                )
+            )
+            assert persisted_ckpt == expected_held_checkpoint
+
+            # Running retention while writer_tx is uncommitted must not delete rows or advance past the hole.
+            mid_ret = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=10,
+                max_batches=5,
+                anchor_chunk_size=10,
+            )
+            assert mid_ret.status == "ok"
+            assert mid_ret.telemetry_events_rows_deleted == 0
+            assert mid_ret.phases["telemetry_events_14d"]["anchor_checkpoint_seq"] == expected_held_checkpoint
+            assert mid_ret.phases["telemetry_events_14d"]["prune_cursor_seq"] <= expected_held_checkpoint
+
+            # Now commit the lower-sequence pnl_snapshot row.
+            await writer_tx.commit()
+
+            # Next resolve & retention pass must pick up seq=2 and protect the unique pnl observation.
+            final_ref = await _reference_protected_telemetry_anchor_event_ids(conn)
+            final_resolved = await resolve_protected_telemetry_anchor_event_ids(conn, chunk_size=10)
+            assert final_ref == {"evt-late-base", "evt-late-pnl", "evt-late-later-visible"}
+            assert final_resolved == final_ref
+            persisted_ckpt_after = int(
+                await conn.fetchval(
+                    "SELECT anchor_checkpoint_seq FROM public.telemetry_retention_14d_state WHERE state_id = 'default'"
+                )
+            )
+            assert persisted_ckpt_after == 3
+
+            post_ret = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=10,
+                max_batches=5,
+                anchor_chunk_size=10,
+            )
+            assert post_ret.status == "ok"
+            remaining_ids = {
+                str(r["event_id"])
+                for r in await conn.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert "evt-late-pnl" in remaining_ids
+            assert remaining_ids == {"evt-late-base", "evt-late-pnl", "evt-late-later-visible"}
+        finally:
+            await writer_conn.close()
+            await conn.close()
+
+    asyncio.run(_run_scenario("test_14d_late_commit_presynced", pre_sync_base=True))
+    asyncio.run(_run_scenario("test_14d_late_commit_cold", pre_sync_base=False))
+
+
+def test_14d_anchor_integrity_detects_truncated_missing_and_partially_lost_anchors(
+    pg_cluster: str,
+) -> None:
+    """TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC 1: truncated, dropped, partially deleted, or altered anchor state is detected and rebuilt before pruning without manually resetting checkpoint."""
+    import asyncpg  # type: ignore[import]
+    from services.telemetry.heartbeat_retention import (
+        resolve_protected_telemetry_anchor_event_ids,
+        run_heartbeat_retention_on_connection,
+        sync_protected_telemetry_anchors,
+    )
+
+    now = datetime(2026, 12, 2, 8, 0, 0, tzinfo=timezone.utc)
+    old_ts = now - timedelta(days=30)
+
+    async def _seed_ten_signals(conn: Any, prefix: str) -> None:
+        await conn.execute("TRUNCATE public.telemetry_events RESTART IDENTITY")
+        await conn.execute("DELETE FROM public.telemetry_retention_14d_anchors")
+        await conn.execute(
+            """
+            UPDATE public.telemetry_retention_14d_state
+            SET anchor_checkpoint_seq     = 0,
+                anchor_min_source_seq     = 0,
+                anchor_ready              = FALSE,
+                anchor_row_count          = 0,
+                anchor_digest_lo          = 0,
+                anchor_digest_hi          = 0,
+                prune_cursor_seq          = 0,
+                prune_first_young_seq     = NULL,
+                pending_recheck_event_ids = ARRAY[]::text[]
+            WHERE state_id = 'default'
+            """
+        )
+        rows = []
+        for i in range(1, 11):
+            ev = _build_hosted_event(
+                "signal_generation",
+                runtime_id="rt-trunc-1",
+                created_at=old_ts + timedelta(minutes=i),
+                event_id=f"{prefix}-e{i}",
+            )
+            rows.append((ev["event_id"], ev["event_type"], old_ts + timedelta(minutes=i), json.dumps(ev)))
+        await conn.executemany(
+            "INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload) VALUES ($1, $2, $3, $4::jsonb)",
+            rows,
+        )
+
+    async def _verify_all_recovery_modes() -> None:
+        db_dsn = await _create_migrated_db(pg_cluster, "test_14d_anchor_integrity", with_trade_journey=False)
+        conn = await asyncpg.connect(db_dsn)
+        try:
+            # Initialize schema once
+            await sync_protected_telemetry_anchors(conn, chunk_size=10)
+
+            # 1. TRUNCATE only telemetry_retention_14d_anchors while keeping state intact:
+            #    resolve must rebuild (never return empty) and retention must NOT delete e1/e10.
+            await _seed_ten_signals(conn, "trunc")
+            # Multi-chunk build (chunk_size=3 forces ON CONFLICT DO UPDATE across chunks)
+            # followed by a verification sync must keep rebuilt=False (proving incremental
+            # 128-bit XOR digest matches stored rows without false rebuilds).
+            first_sync = await sync_protected_telemetry_anchors(conn, chunk_size=3)
+            assert first_sync["complete"] is True
+            verify_sync = await sync_protected_telemetry_anchors(conn, chunk_size=3)
+            assert verify_sync["complete"] is True
+            assert verify_sync["rebuilt"] is False
+            assert await resolve_protected_telemetry_anchor_event_ids(conn, chunk_size=3) == {
+                "trunc-e1",
+                "trunc-e10",
+            }
+            await conn.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+            # Do NOT touch telemetry_retention_14d_state!
+            trunc_sync = await sync_protected_telemetry_anchors(conn, chunk_size=5)
+            assert trunc_sync["rebuilt"] is True
+            assert trunc_sync["complete"] is True
+            resolved_after_trunc = await resolve_protected_telemetry_anchor_event_ids(conn, chunk_size=5)
+            assert resolved_after_trunc == {"trunc-e1", "trunc-e10"}
+
+            # Truncate again and verify incomplete bounded rebuild performs ZERO deletions!
+            await conn.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+            partial_ret = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=10,
+                max_batches=1,
+                anchor_chunk_size=3,
+            )
+            assert partial_ret.status == "ok"
+            assert partial_ret.phases["telemetry_events_14d"]["anchor_sync_complete"] is False
+            assert partial_ret.telemetry_events_rows_deleted == 0
+            assert int(await conn.fetchval("SELECT COUNT(*) FROM public.telemetry_events")) == 10
+
+            # Now truncate again and run a full retention pass without resetting checkpoint:
+            # must rebuild anchors before pruning and preserve e1 & e10.
+            await conn.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+            ret_after_trunc = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=10,
+                max_batches=5,
+                anchor_chunk_size=5,
+            )
+            assert ret_after_trunc.status == "ok"
+            assert ret_after_trunc.telemetry_events_rows_deleted == 8
+            remaining_trunc = {
+                str(r["event_id"])
+                for r in await conn.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_trunc == {"trunc-e1", "trunc-e10"}
+
+            # 2. Partial loss: delete only oldest_per_binding while keeping newest_per_binding and state.
+            await _seed_ten_signals(conn, "part")
+            assert await resolve_protected_telemetry_anchor_event_ids(conn, chunk_size=10) == {
+                "part-e1",
+                "part-e10",
+            }
+            await conn.execute(
+                "DELETE FROM public.telemetry_retention_14d_anchors WHERE rule_name = 'oldest_per_binding'"
+            )
+            ret_after_part = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=10,
+                max_batches=5,
+                anchor_chunk_size=5,
+            )
+            assert ret_after_part.status == "ok"
+            assert ret_after_part.telemetry_events_rows_deleted == 8
+            remaining_part = {
+                str(r["event_id"])
+                for r in await conn.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_part == {"part-e1", "part-e10"}
+
+            # 3. In-place corruption (same row count, surviving event_id exists in telemetry_events):
+            #    128-bit XOR digest must detect it and rebuild before pruning.
+            await _seed_ten_signals(conn, "corrupt")
+            assert await resolve_protected_telemetry_anchor_event_ids(conn, chunk_size=10) == {
+                "corrupt-e1",
+                "corrupt-e10",
+            }
+            await conn.execute(
+                """
+                UPDATE public.telemetry_retention_14d_anchors
+                SET event_id = 'corrupt-e5'
+                WHERE rule_name = 'oldest_per_binding'
+                """
+            )
+            ret_after_corrupt = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=10,
+                max_batches=5,
+                anchor_chunk_size=5,
+            )
+            assert ret_after_corrupt.status == "ok"
+            assert ret_after_corrupt.telemetry_events_rows_deleted == 8
+            remaining_corrupt = {
+                str(r["event_id"])
+                for r in await conn.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_corrupt == {"corrupt-e1", "corrupt-e10"}
+
+            # 4. Missing table: DROP telemetry_retention_14d_anchors while keeping state.
+            await _seed_ten_signals(conn, "dropped")
+            assert await resolve_protected_telemetry_anchor_event_ids(conn, chunk_size=10) == {
+                "dropped-e1",
+                "dropped-e10",
+            }
+            await conn.execute("DROP TABLE public.telemetry_retention_14d_anchors")
+            ret_after_drop = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=10,
+                max_batches=5,
+                anchor_chunk_size=5,
+            )
+            assert ret_after_drop.status == "ok"
+            assert ret_after_drop.telemetry_events_rows_deleted == 8
+            remaining_drop = {
+                str(r["event_id"])
+                for r in await conn.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_drop == {"dropped-e1", "dropped-e10"}
+        finally:
+            await conn.close()
+
+    asyncio.run(_verify_all_recovery_modes())
+
+
+def test_14d_recheck_and_window_deletion_share_single_max_batches_budget(
+    pg_cluster: str,
+) -> None:
+    """TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC 6: recheck deletion and normal window deletion share one max_batches budget (default cap 20x5000)."""
+    import asyncpg  # type: ignore[import]
+    from services.telemetry.heartbeat_retention import (
+        DEFAULT_BATCH_SIZE,
+        DEFAULT_MAX_BATCHES_PER_RUN,
+        run_heartbeat_retention_on_connection,
+        sync_protected_telemetry_anchors,
+    )
+
+    assert DEFAULT_BATCH_SIZE == 5000
+    assert DEFAULT_MAX_BATCHES_PER_RUN == 20
+
+    now = datetime(2026, 12, 2, 8, 0, 0, tzinfo=timezone.utc)
+    old_ts = now - timedelta(days=30)
+
+    async def _seed_and_position(
+        conn: Any,
+        *,
+        prefix: str,
+        cursor_seq: int,
+        pending_ids: list[str],
+    ) -> None:
+        await conn.execute("TRUNCATE public.telemetry_events RESTART IDENTITY")
+        await sync_protected_telemetry_anchors(conn, chunk_size=20)
+        rows = []
+        for i in range(1, 11):
+            ev = _build_hosted_event(
+                "signal_generation",
+                runtime_id="rt-budget-1",
+                created_at=old_ts + timedelta(minutes=i),
+                event_id=f"{prefix}-e{i}",
+            )
+            rows.append((ev["event_id"], ev["event_type"], old_ts + timedelta(minutes=i), json.dumps(ev)))
+        await conn.executemany(
+            "INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload) VALUES ($1, $2, $3, $4::jsonb)",
+            rows,
+        )
+        sync_res = await sync_protected_telemetry_anchors(conn, chunk_size=20)
+        assert sync_res["complete"] is True
+        await conn.execute(
+            """
+            UPDATE public.telemetry_retention_14d_state
+            SET prune_cursor_seq          = $1,
+                prune_first_young_seq     = NULL,
+                pending_recheck_event_ids = $2::text[]
+            WHERE state_id = 'default'
+            """,
+            cursor_seq,
+            pending_ids,
+        )
+
+    async def _verify_shared_budget() -> None:
+        db_dsn = await _create_migrated_db(pg_cluster, "test_14d_shared_budget", with_trade_journey=False)
+        conn = await asyncpg.connect(db_dsn)
+        try:
+            # 1. Exact reproducer from review: batch_size=2, max_batches=1, cursor=5, pending=[e2]
+            #    on 10 old rows must execute at most 1 batch (recheck only) and delete <= 2 rows.
+            await _seed_and_position(conn, prefix="b1", cursor_seq=5, pending_ids=["b1-e2"])
+            res1 = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=2,
+                max_batches=1,
+                anchor_chunk_size=20,
+            )
+            assert res1.status == "ok"
+            assert res1.telemetry_events_rows_deleted == 1
+            assert res1.telemetry_events_rows_deleted <= 2 * 1
+            p1 = res1.phases["telemetry_events_14d"]
+            assert p1["batches_executed"] == 1
+            assert p1["recheck_batches_executed"] == 1
+            assert p1["prune_windows_scanned"] == 0
+            assert p1["prune_cursor_seq"] == 5
+
+            # Next pass with max_batches=1 now has empty pending_recheck and runs 1 normal window (e6, e7).
+            res1_next = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=2,
+                max_batches=1,
+                anchor_chunk_size=20,
+            )
+            assert res1_next.status == "ok"
+            assert res1_next.telemetry_events_rows_deleted == 2
+            p1_next = res1_next.phases["telemetry_events_14d"]
+            assert p1_next["recheck_batches_executed"] == 0
+            assert p1_next["prune_windows_scanned"] == 1
+            assert p1_next["batches_executed"] == 1
+            assert p1_next["prune_cursor_seq"] == 7
+
+            # 2. Combined work within max_batches=2, batch_size=2, cursor=5, pending=[e2]:
+            #    1 recheck batch (e2) + 1 normal window batch (e6, e7) = 3 rows in 2 batches (<= 4 rows, <= 2 batches).
+            await _seed_and_position(conn, prefix="b2", cursor_seq=5, pending_ids=["b2-e2"])
+            res2 = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=2,
+                max_batches=2,
+                anchor_chunk_size=20,
+            )
+            assert res2.status == "ok"
+            assert res2.telemetry_events_rows_deleted == 3
+            assert res2.telemetry_events_rows_deleted <= 2 * 2
+            p2 = res2.phases["telemetry_events_14d"]
+            assert p2["recheck_batches_executed"] == 1
+            assert p2["prune_windows_scanned"] == 1
+            assert p2["recheck_batches_executed"] + p2["prune_windows_scanned"] == 2
+            assert p2["batches_executed"] == 2
+            assert p2["prune_cursor_seq"] == 7
+
+            # 3. Multi-batch recheck capped by max_batches=2, batch_size=2 with 5 pending IDs:
+            #    drains 4 IDs in 2 recheck batches, leaves 1 ID pending, and scans 0 normal windows.
+            await _seed_and_position(
+                conn,
+                prefix="b3",
+                cursor_seq=7,
+                pending_ids=["b3-e2", "b3-e3", "b3-e4", "b3-e5", "b3-e6"],
+            )
+            res3 = await run_heartbeat_retention_on_connection(
+                conn,
+                now=now,
+                batch_size=2,
+                max_batches=2,
+                anchor_chunk_size=20,
+            )
+            assert res3.status == "ok"
+            assert res3.telemetry_events_rows_deleted == 4
+            p3 = res3.phases["telemetry_events_14d"]
+            assert p3["recheck_batches_executed"] == 2
+            assert p3["prune_windows_scanned"] == 0
+            assert p3["batches_executed"] == 2
+            leftover_pending = list(
+                await conn.fetchval(
+                    "SELECT pending_recheck_event_ids FROM public.telemetry_retention_14d_state WHERE state_id = 'default'"
+                )
+            )
+            assert leftover_pending == ["b3-e6"]
+        finally:
+            await conn.close()
+
+    asyncio.run(_verify_shared_budget())
