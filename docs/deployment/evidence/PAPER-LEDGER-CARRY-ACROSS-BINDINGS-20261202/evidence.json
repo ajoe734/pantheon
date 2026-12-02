@@ -4,7 +4,7 @@
   "reviewer": "Claude",
   "register_class": "RC2",
   "coordination_owner": "persona-loop owner 77b586b6",
-  "implementation_stage": "source_ci_reader_inventory_scope_hold",
+  "implementation_stage": "source_reader_inventory_revalidation",
   "delivery": {
     "source": "Existing PR #8274 includes account ledger and summary recovery plus the two integration fixtures authorized by Human/Ops on 2026-12-02. Independent Claude exact-head review and canonical integration remain required.",
     "anchor": "4e1077f0d",
@@ -55,11 +55,11 @@
     "Automatic whole-runtime deletion is not inferred from binding retirement. Account files are retained until separately verified whole-runtime retirement and operator/storage-owner cleanup."
   ],
   "blocker": {
-    "status": "open",
+    "status": "resolved",
     "kind": "artifact_contract_scope",
     "required_actor": "Human/Ops",
     "required_artifact": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
-    "reason": "PR #8274 head 11f585899a45ec38dfecac840353451afe1bc627 fails Smoke acceptance because the member-book runtime reader fingerprint changed with this task's account-ledger enablement condition. The inventory path is outside the current artifact contract. Human/Ops must grant that exact path on this existing task before Codex2 can refresh its one reader row, rerun validation and resubmit a new exact head to Claude. No new task, changed gate or runtime workaround is needed.",
+    "reason": "Human/Ops added the exact inventory path to this existing task on 2026-12-02 at 20:26:18Z; the worker refreshed only the authorized runtime member-book row. Fresh validation and independent Claude review remain required.",
     "prior_scope_resolution": "Human/Ops granted both exact fixture paths and reopened the existing task on 2026-12-02 at 19:49Z. Both authorized fixtures now pass locally; source still requires independent Claude review and canonical integration.",
     "resolved_artifacts": [
       "services/execution/lean_runtime/test_member_virtual_book.py",
@@ -171,7 +171,7 @@
   "residual_findings": [
     {
       "finding": "Source head 11f585899 changes the effective member-book reader scope by enabling the existing persona-book branch under PANTHEON_PAPER_ACCOUNT_LEDGER despite an explicit binding-scoped lifecycle path. The build-input inventory still carries its predecessor fingerprint, making three smoke regressions fail.",
-      "disposition": "Open artifact-contract blocker on this existing RC2 task, waiting for Human/Ops to add docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json. Preserve the current audited_non_reader classification only after independent review of the runtime-volume scan; refresh that single row without changing guard tests, release gates, hosted state or retained build inputs. Source handoff must bind a fresh exact head to Claude."
+      "disposition": "Artifact-contract hold resolved by Human/Ops on 2026-12-02 at 20:26:18Z. Only the changed runtime member-book fingerprint is refreshed after read-only live mount verification. Scanner, test and workflow policy remain untouched. Fresh source validation and Claude exact-head review are required."
     },
     {
       "finding": "The checked-in PaperSignalProducer._shared_successor checks replacement_binding_id and account/persona equality but does not require replacement_kind=forward and replacement_parent_binding_id. The new ledger helper deliberately requires both edge endpoints, so older lineage lacking these fields will refuse adoption.",
@@ -199,8 +199,8 @@
     }
   ],
   "review": {
-    "status": "source_ci_return_waiting_for_artifact_contract",
-    "reason": "Prior exact-head approval was returned to the source owner after Smoke acceptance failed. Publish this diagnostic evidence on the same PR #8274 with auto-merge disabled. Do not hand off as ready until Human/Ops grants the missing inventory path and focused validation passes. A changed head requires fresh independent Claude review. No merged, deployed or accepted claim; the original hosted track remains pending."
+    "status": "source_revalidation_in_progress",
+    "reason": "Same PR #8274; current dev b8f53982b80051c5f07f34007f3f0a76335b608a merged without conflict. Fresh exact-head Claude review and normal canonical integration are required. Hosted completion remains pending; no hosted repair, deployment or capital operation performed."
   },
   "ci_reader_inventory_handback": {
     "head": "11f585899a45ec38dfecac840353451afe1bc627",
@@ -214,8 +214,20 @@
     "disposition": "audited_non_reader",
     "audit": "books_dir is the parent of resolved_lifecycle_path, derived from an explicit lifecycle outbox path, the configured performance ledger path, or /data/runtime/lifecycle-outbox. The glob reads legacy runtime member-book files rather than repository test/evidence inputs. This task changes the branch guard to preserve persona books when the reconciler supplies a binding-scoped lifecycle path; the scanner correctly binds that guard into the fingerprint. No need to suppress scanning or alter product behavior.",
     "in_memory_proposal_guard_errors": [],
-    "inventory_file_modified": false,
-    "required_followup": "Human/Ops extends this existing task artifact contract with the exact inventory path; Codex2 refreshes only this row after checking current base and live writers, reruns all three failing regressions and relevant delivery tests, updates evidence, pushes the same PR and requests fresh Claude exact-head review. Preserve the three-account/BFF/next-natural-replacement hosted acceptance track."
+    "inventory_file_modified": true,
+    "required_followup": "Run the complete reader scan, three original regressions and prior test scope; publish the new exact head on PR #8274 and hand off to Claude. Preserve all pending original hosted witnesses.",
+    "current_base": "b8f53982b80051c5f07f34007f3f0a76335b608a",
+    "live_path_verification": {
+      "method": "Read-only SSH docker inspect of the current dev paper-fleet-reconciler, selecting only PANTHEON_PERFORMANCE_STATE_ROOT and mount metadata; exit 0.",
+      "performance_state_root": "/data/runtime/paper-performance",
+      "runtime_mount": {
+        "type": "volume",
+        "name": "pantheon_runtime-data",
+        "destination": "/data/runtime"
+      },
+      "conclusion": "Reconciler supplies binding-scoped lifecycle outbox paths under this mounted root. books_dir is that parent, and the glob reads legacy runtime member books outside the repository build context. Existing audited_non_reader disposition retained.",
+      "no_hosted_write": true
+    }
   },
   "bff_read_path": {
     "trading_pulse": [
