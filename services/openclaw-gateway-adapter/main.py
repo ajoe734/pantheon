@@ -74,7 +74,9 @@ from persona_tool_broker import (
     adapter_memory_credential,
     BrokerConfig as PersonaToolBrokerConfig,
     BrokerRefusal as PersonaToolBrokerRefusal,
+    GatewayCatalogError as PersonaToolGatewayCatalogError,
     PersonaToolBroker,
+    http_capability_get as _persona_tool_http_capability_get,
     http_memory_get as _persona_tool_http_memory_get,
 )
 from session_lifecycle import (
@@ -2016,11 +2018,86 @@ def _persona_agent_registry_lookup(agent_id: str) -> Optional[Dict[str, Any]]:
     return next((a for a in agents if isinstance(a, dict) and str(a.get("id") or "") == agent_id), None)
 
 
+def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
+    """Read live Gateway tool catalog for one persona agent via authenticated config.get RPC.
+
+    Never falls back to the operator ToolWorkflowBridge degraded allowlist or local cache.
+    """
+    from integrations.openclaw.persona_agent_sync import PERSONA_BROKERED_TOOLS
+    from persona_tool_broker import _BUILTIN_CAPABILITY_METADATA
+
+    try:
+        snapshot = _OPENCLAW_AGENT_PROVIDER._gateway_call("config.get", timeout_seconds=8.0)
+    except Exception as exc:  # noqa: BLE001
+        raise PersonaToolGatewayCatalogError(f"gateway_config_unavailable:{type(exc).__name__}") from exc
+    if not isinstance(snapshot, dict) or snapshot.get("valid") is False:
+        raise PersonaToolGatewayCatalogError("gateway_config_invalid")
+    config = snapshot.get("config") if isinstance(snapshot.get("config"), dict) else {}
+    agents_cfg = config.get("agents") if isinstance(config.get("agents"), dict) else {}
+    entries = agents_cfg.get("list") if isinstance(agents_cfg.get("list"), list) else []
+    matches = [item for item in entries if isinstance(item, dict) and str(item.get("id") or "") == agent_id]
+    if len(matches) != 1:
+        return {
+            "status": "unavailable",
+            "reason": "gateway_agent_not_found",
+            "tools": [],
+            "runner": "unknown",
+            "deployed_version": os.getenv("PANTHEON_RELEASE_SHA") or os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown",
+            "gateway_digest": os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown",
+        }
+    entry = matches[0]
+    plugins_cfg = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
+    plugin_entries = plugins_cfg.get("entries") if isinstance(plugins_cfg.get("entries"), dict) else {}
+    persona_plugin = plugin_entries.get("pantheon-persona-tools")
+    plugin_disabled = isinstance(persona_plugin, dict) and persona_plugin.get("enabled") is False
+
+    tools_cfg = entry.get("tools") if isinstance(entry.get("tools"), dict) else {}
+    raw_allow = [str(t).strip() for t in (tools_cfg.get("allow") or []) if str(t).strip()]
+    raw_deny = {str(t).strip() for t in (tools_cfg.get("deny") or []) if str(t).strip()}
+    tools_out: List[Dict[str, Any]] = []
+    if "*" not in raw_deny:
+        for tool_name in raw_allow:
+            if tool_name in raw_deny:
+                continue
+            if plugin_disabled and tool_name in PERSONA_BROKERED_TOOLS:
+                continue
+            builtin = _BUILTIN_CAPABILITY_METADATA.get(tool_name, {})
+            tools_out.append({
+                "name": tool_name,
+                "server_id": builtin.get("server_id") or (
+                    "pantheon-persona-tools" if tool_name in PERSONA_BROKERED_TOOLS else "openclaw-gateway-builtin"
+                ),
+                "schema_digest": builtin.get("schema_digest") or "unknown",
+                "version": builtin.get("version") or "unknown",
+            })
+
+    def _extract_model(raw: Any) -> str:
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        if isinstance(raw, dict):
+            primary = str(raw.get("primary") or "").strip()
+            if primary:
+                return primary
+        return ""
+
+    defaults_cfg = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
+    runner = _extract_model(entry.get("model")) or _extract_model(defaults_cfg.get("model")) or "unknown"
+    return {
+        "status": "ok",
+        "runner": runner,
+        "deployed_version": os.getenv("PANTHEON_RELEASE_SHA") or os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown",
+        "gateway_digest": os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown",
+        "tools": tools_out,
+    }
+
+
 _PERSONA_TOOL_BROKER_CONFIG = PersonaToolBrokerConfig.from_env()
 _PERSONA_TOOL_BROKER = PersonaToolBroker(
     _PERSONA_TOOL_BROKER_CONFIG,
     agent_lookup=_persona_agent_registry_lookup,
     memory_get=_persona_tool_http_memory_get(_PERSONA_TOOL_BROKER_CONFIG),
+    capability_get=_persona_tool_http_capability_get(_PERSONA_TOOL_BROKER_CONFIG),
+    gateway_catalog_get=_persona_gateway_catalog_get,
 )
 _PERSONA_TOOLS_INTERNAL_PREFIX = "/internal/persona-tools/v1"
 
@@ -2063,6 +2140,9 @@ class PersonaToolRunRegistration(BaseModel):
     # The gateway session identity the dispatch will use (the OpenResponses `user` value
     # or the explicit session key); unique per run.
     session_user: str = Field(min_length=1, max_length=400)
+    tenant_id: Optional[str] = Field(default=None, max_length=120)
+    snapshot_id: Optional[str] = Field(default=None, max_length=160)
+    profile_revision: Optional[str] = Field(default=None, max_length=160)
 
 
 @app.post(f"{_AGENTS_API_PREFIX}/persona-tools/runs")
@@ -2071,7 +2151,15 @@ async def register_persona_tool_run(req: PersonaToolRunRegistration) -> JSONResp
     if not _PERSONA_TOOL_BROKER_CONFIG.enabled:
         return JSONResponse(status_code=404, content={"status": "disabled", "error_code": "PERSONA_TOOL_BROKER_DISABLED"})
     try:
-        run = await run_in_threadpool(_PERSONA_TOOL_BROKER.register_run, req.persona_id, req.purpose, req.session_user)
+        run = await run_in_threadpool(
+            _PERSONA_TOOL_BROKER.register_run,
+            req.persona_id,
+            req.purpose,
+            req.session_user,
+            tenant_id=req.tenant_id,
+            snapshot_id=req.snapshot_id,
+            profile_revision=req.profile_revision,
+        )
     except PersonaToolBrokerRefusal as exc:
         return JSONResponse(status_code=exc.status_code, content={
             "status": "refused", "error_code": "PERSONA_TOOL_RUN_REFUSED", "reason": exc.reason, "message": exc.message})

@@ -1447,3 +1447,428 @@ def test_p0b_forged_identity_purpose_guard_legacy_profile_and_pagination_cursor(
     legacy_record = broker.run_record(legacy_ref)
     assert "tenant_id" not in legacy_record and "snapshot_id" not in legacy_record
     assert broker.run_record(unbound_ref)["run_ref"] == unbound_ref
+
+
+def test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog(tmp_path, monkeypatch):
+    """Real adapter HTTP entry + real Persona write_owner FastAPI app + real _persona_gateway_catalog_get.
+
+    Covers:
+    - Two tenants (tenant-alpha, tenant-beta) with real persisted Persona & capability snapshots.
+    - Same Persona across two sessions & two revisions (snap-a-v1 vs snap-a-v2): historical session
+      reads its original snapshot_id and never gains snap-a-v2's added tool.
+    - Model tool call -> broker run record -> independent Persona owner HTTP readback match same snapshot_id.
+    - Cross-tenant readback returns 404 from Persona owner; forged params return 422; unregistered run returns 403.
+    - Gateway config.get unavailable fails closed (never substitutes operator bridge degraded allowlist).
+    - Gateway plugin disabled marks brokered tools absent_from_gateway_catalog in unknown_or_degraded.
+    - Persona owner revocation / unavailability fails closed with effective=[].
+    - Legacy 3-field run registration payload without tenant_id/snapshot_id still succeeds (201).
+    """
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+
+    import main as adapter_main
+    from services.persona.write_owner import (
+        CreatePersonaRequest,
+        PersistentCapabilitySnapshotOwner,
+        PersistentPersonaOwner,
+        UpsertCapabilitySnapshotRequest,
+        create_app as create_persona_app,
+    )
+
+    monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", "persona-svc-secret")
+    monkeypatch.setenv("PANTHEON_RELEASE_SHA", "test-release-sha-p0b")
+    monkeypatch.setenv("OPENCLAW_GATEWAY_IMAGE_DIGEST", "sha256:test-gateway-digest-p0b")
+
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "capability_snapshots.json")
+
+    def _seed_persona(persona_id: str, tenant_id: str) -> None:
+        from services.persona.harness import HarnessVersion, digest as harness_digest
+
+        persona_owner.create(
+            CreatePersonaRequest(
+                persona_id=persona_id,
+                name=f"Persona {persona_id}",
+                tenant_id=tenant_id,
+                mandate="TW equity paper research",
+                strategy_family="momentum",
+                actor_id="seed-owner",
+            )
+        )
+        surface = {
+            "identity_inputs": ["Paper research persona."],
+            "guardrails": {
+                "allowed_tools": list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+                "forbidden_solo_actions": ["trial_admission"],
+            },
+            "consult_policy": [{"action": "trial_admission", "required_roles": ["risk_persona"]}],
+            "tool_guidance": {"read": "Read governed workspace files."},
+            "skills": [],
+            "workflow": {"cadence_seconds": 3600, "steps": ["observe", "orient", "decide", "act", "learn"]},
+            "cycle_thresholds": {"minimum_evidence_count": 3, "minimum_confidence": 0.8},
+            "memory_retrieval_policy": {"scopes": ["own_private"], "max_items": 10, "minimum_confidence": 0.8},
+        }
+        harness_v1 = HarnessVersion(
+            persona_id=persona_id,
+            version=1,
+            parent_version=None,
+            patch_id=None,
+            created_at="2026-12-02T00:00:00Z",
+            created_by="seed-owner",
+            content_digest=harness_digest(surface),
+            surface=surface,
+        ).model_dump(mode="json")
+        rec = persona_owner._records.get(persona_id)
+        updated = dict(
+            rec,
+            lifecycle_state="paper_owner",
+            status="active",
+            metadata={
+                **dict(rec.get("metadata") or {}),
+                "persona_harness": {"active_version": 1, "versions": [harness_v1]},
+            },
+        )
+        persona_owner._records.compare_and_set(persona_id, rec, updated)
+
+    _seed_persona(ALPHA, "tenant-alpha")
+    _seed_persona(BETA, "tenant-beta")
+
+    # Tenant-alpha rev1 (without persona_mental_model_read) and rev2 (with persona_mental_model_read).
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            snapshot_id="snap-alpha-v1",
+            persona_id=ALPHA,
+            actor_id="seed-owner",
+            capabilities=["daily_cycle", "persona_capability_snapshot", "research_note"],
+            generated_at="2026-12-02T01:00:00Z",
+            effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+            effective_workflows=["persona_daily_cycle"],
+            restrictions=["paper_only"],
+            source_refs=["owner:persona:snap-alpha-v1"],
+            metadata={
+                "tenant_id": "tenant-alpha",
+                "profile_revision": "persona-tool-profile-v2:rev1",
+                "allowed_deliverables": ["research_note"],
+                "requestable_capabilities": [
+                    {
+                        "capability_id": "market_data_pit_read",
+                        "name": "PIT Market Data Read",
+                        "applicable_questions": "Read governed TW market bars.",
+                        "data_scope": "tw_equity_eod",
+                        "side_effects": "read_only",
+                        "disclosable": True,
+                        "allowed_tenants": ["tenant-alpha"],
+                    },
+                    {
+                        "capability_id": "hidden_tenant_beta_tool",
+                        "name": "Secret Beta Tool",
+                        "disclosable": True,
+                        "allowed_tenants": ["tenant-beta"],
+                    },
+                ],
+            },
+        )
+    )
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            snapshot_id="snap-alpha-v2",
+            persona_id=ALPHA,
+            actor_id="seed-owner",
+            capabilities=["daily_cycle", "persona_capability_snapshot", "research_note"],
+            generated_at="2026-12-02T02:00:00Z",
+            effective_tools=[
+                "read",
+                "persona_memory_recall",
+                "persona_mental_model_read",
+                "persona_capability_snapshot",
+                "persona_proposal_submit",
+            ],
+            effective_workflows=["persona_daily_cycle"],
+            restrictions=["paper_only"],
+            source_refs=["owner:persona:snap-alpha-v2"],
+            metadata={
+                "tenant_id": "tenant-alpha",
+                "profile_revision": "persona-tool-profile-v2:rev2",
+                "allowed_deliverables": ["research_note"],
+            },
+        )
+    )
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            snapshot_id="snap-beta-v1",
+            persona_id=BETA,
+            actor_id="seed-owner",
+            capabilities=["daily_cycle", "persona_capability_snapshot", "research_note"],
+            generated_at="2026-12-02T01:30:00Z",
+            effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+            effective_workflows=["persona_daily_cycle"],
+            restrictions=["paper_only"],
+            source_refs=["owner:persona:snap-beta-v1"],
+            metadata={
+                "tenant_id": "tenant-beta",
+                "profile_revision": "persona-tool-profile-v2:beta1",
+                "allowed_deliverables": ["research_note"],
+            },
+        )
+    )
+
+    persona_app = create_persona_app(owner=persona_owner, capability_owner=cap_owner)
+    persona_client = TestClient(persona_app)
+    owner_down = {"fail": False}
+
+    def _real_owner_capability_get(
+        persona_id: str,
+        *,
+        tenant_id: str,
+        run_purpose: str = "daily_cycle",
+        snapshot_id: str | None = None,
+    ) -> Dict[str, Any]:
+        if owner_down["fail"]:
+            raise CapabilityCallError(503, "persona_owner_unreachable")
+        params: Dict[str, str] = {"run_purpose": run_purpose}
+        if snapshot_id:
+            params["snapshot_id"] = snapshot_id
+        resp = persona_client.get(
+            f"/api/personas/{persona_id}/action-capability",
+            params=params,
+            headers={"Authorization": "Bearer persona-svc-secret", "X-Tenant-Id": tenant_id},
+        )
+        if resp.status_code != 200:
+            raise CapabilityCallError(resp.status_code, f"persona_http_{resp.status_code}")
+        return resp.json()
+
+    gateway_state: Dict[str, Any] = {
+        "fail": False,
+        "plugin_enabled": True,
+        "agents": [
+            {"id": ALPHA, "model": "anthropic/claude-opus-4-8", "tools": _profile()},
+            {"id": BETA, "model": "openai-api/gpt-6.2-sol", "tools": _profile()},
+        ],
+    }
+
+    def _fake_gateway_call(method: str, params=None, *, timeout_seconds=None):
+        assert method == "config.get"
+        if gateway_state["fail"]:
+            raise RuntimeError("gateway_connection_refused")
+        return {
+            "valid": True,
+            "hash": "gw-hash-p0b",
+            "config": {
+                "agents": {"list": copy.deepcopy(gateway_state["agents"])},
+                "plugins": {
+                    "entries": {
+                        "pantheon-persona-tools": {"enabled": gateway_state["plugin_enabled"]},
+                    }
+                },
+            },
+        }
+
+    broker_cfg = BrokerConfig(
+        enabled=True,
+        token="http-broker-secret",
+        state_path=str(tmp_path / "http_broker.sqlite3"),
+    )
+    broker = PersonaToolBroker(
+        broker_cfg,
+        agent_lookup=lambda aid: next((a for a in gateway_state["agents"] if a["id"] == aid), None),
+        memory_get=lambda path, params, actor_roles=None: {"hits": [], "answers": [], "persona_id": params.get("persona_id", "")},
+        capability_get=_real_owner_capability_get,
+        gateway_catalog_get=adapter_main._persona_gateway_catalog_get,
+    )
+
+    with patch.object(adapter_main, "_PERSONA_TOOL_BROKER_CONFIG", broker_cfg), patch.object(
+        adapter_main, "_PERSONA_TOOL_BROKER", broker
+    ), patch.object(
+        adapter_main, "_ASSISTANT_SERVICE_TOKEN", "adapter-svc-secret"
+    ), patch.object(
+        adapter_main, "_ASSISTANT_SERVICE_AUTH_REQUIRED", True
+    ), patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_fake_gateway_call):
+        adapter_client = TestClient(adapter_main.app)
+        auth_headers = {"Authorization": "Bearer http-broker-secret"}
+        svc_headers = {"X-Pantheon-Service-Token": "adapter-svc-secret"}
+
+        def _invoke_snapshot(agent_id: str, session_key: str, run_id: str, tc_id: str, params: Dict[str, Any]):
+            auth_resp = adapter_client.post(
+                "/internal/persona-tools/v1/authorize",
+                headers=auth_headers,
+                json={
+                    "tool": "persona_capability_snapshot",
+                    "agent_id": agent_id,
+                    "run_id": run_id,
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+            if auth_resp.status_code != 200:
+                return auth_resp
+            return adapter_client.post(
+                "/internal/persona-tools/v1/call",
+                headers=auth_headers,
+                json={
+                    "tool": "persona_capability_snapshot",
+                    "agent_id": agent_id,
+                    "run_id": run_id,
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+
+        # 1. Register Tenant A Session 1 bound to historical rev1 snapshot, Session 2 to rev2, Tenant B to beta-v1.
+        r_a1 = adapter_client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_headers,
+            json={
+                "persona_id": ALPHA,
+                "purpose": "daily_cycle",
+                "session_user": "s-alpha-rev1",
+                "tenant_id": "tenant-alpha",
+                "snapshot_id": "snap-alpha-v1",
+                "profile_revision": "persona-tool-profile-v2:rev1",
+            },
+        )
+        assert r_a1.status_code == 201, r_a1.text
+        run_a1 = r_a1.json()["run"]
+        assert run_a1["snapshot_id"] == "snap-alpha-v1" and run_a1["tenant_id"] == "tenant-alpha"
+
+        r_a2 = adapter_client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_headers,
+            json={
+                "persona_id": ALPHA,
+                "purpose": "daily_cycle",
+                "session_user": "s-alpha-rev2",
+                "tenant_id": "tenant-alpha",
+                "snapshot_id": "snap-alpha-v2",
+                "profile_revision": "persona-tool-profile-v2:rev2",
+            },
+        )
+        assert r_a2.status_code == 201, r_a2.text
+
+        r_b1 = adapter_client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_headers,
+            json={
+                "persona_id": BETA,
+                "purpose": "daily_cycle",
+                "session_user": "s-beta-rev1",
+                "tenant_id": "tenant-beta",
+                "snapshot_id": "snap-beta-v1",
+            },
+        )
+        assert r_b1.status_code == 201, r_b1.text
+
+        # Legacy 3-field payload without tenant_id/snapshot_id remains accepted (201).
+        r_legacy = adapter_client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_headers,
+            json={"persona_id": ALPHA, "purpose": "daily_cycle", "session_user": "s-legacy-http"},
+        )
+        assert r_legacy.status_code == 201, r_legacy.text
+
+        # 2. Invoke snapshot calls through real adapter HTTP routes and compare with independent Persona owner readback.
+        resp_a1 = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev1", "run-a1", "tc-a1", {})
+        assert resp_a1.status_code == 200, resp_a1.text
+        snap_a1 = resp_a1.json()["result"]
+        assert snap_a1["owner_status"] == "ok" and snap_a1["gateway_status"] == "ok"
+        assert snap_a1["snapshot_id"] == "snap-alpha-v1"
+        assert snap_a1["runtime"]["runner"] == "anthropic/claude-opus-4-8"
+        assert snap_a1["runtime"]["deployed_version"] == "test-release-sha-p0b"
+        assert snap_a1["runtime"]["gateway_digest"] == "sha256:test-gateway-digest-p0b"
+        assert {e["capability_id"] for e in snap_a1["effective"]} == {
+            "read",
+            "persona_memory_recall",
+            "persona_capability_snapshot",
+            "persona_proposal_submit",
+        }
+        assert [r["capability_id"] for r in snap_a1["requestable"]] == ["market_data_pit_read"]
+        assert "hidden_tenant_beta_tool" not in json.dumps(snap_a1)
+
+        resp_a2 = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev2", "run-a2", "tc-a2", {})
+        assert resp_a2.status_code == 200, resp_a2.text
+        snap_a2 = resp_a2.json()["result"]
+        assert snap_a2["owner_status"] == "ok" and snap_a2["gateway_status"] == "ok"
+        assert snap_a2["snapshot_id"] == "snap-alpha-v2"
+        assert {e["capability_id"] for e in snap_a2["effective"]} == set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+
+        resp_b1 = _invoke_snapshot(BETA, "agent:persona-beta:openai-user:s-beta-rev1", "run-b1", "tc-b1", {})
+        assert resp_b1.status_code == 200, resp_b1.text
+        snap_b1 = resp_b1.json()["result"]
+        assert snap_b1["owner_status"] == "ok" and snap_b1["gateway_status"] == "ok"
+        assert snap_b1["snapshot_id"] == "snap-beta-v1"
+        assert snap_b1["tenant_id"] == "tenant-beta"
+        assert snap_b1["runtime"]["runner"] == "openai-api/gpt-6.2-sol"
+        assert {e["capability_id"] for e in snap_b1["effective"]} == {
+            "read",
+            "persona_memory_recall",
+            "persona_capability_snapshot",
+            "persona_proposal_submit",
+        }
+
+        # Independent readback: broker run record AND Persona owner HTTP route match exact snapshot_id.
+        rec_a1 = adapter_client.get(
+            f"/api/openclaw-adapter/agents/persona-tools/runs/{run_a1['run_ref']}",
+            headers=svc_headers,
+        ).json()["record"]
+        assert rec_a1["snapshot_id"] == "snap-alpha-v1"
+        assert rec_a1["calls"][0]["canonical_ids"] == ["capability_snapshot:snap-alpha-v1"]
+        owner_readback_a1 = persona_client.get(
+            f"/api/personas/{ALPHA}/action-capability",
+            params={"run_purpose": "daily_cycle", "snapshot_id": "snap-alpha-v1"},
+            headers={"Authorization": "Bearer persona-svc-secret", "X-Tenant-Id": "tenant-alpha"},
+        )
+        assert owner_readback_a1.status_code == 200
+        assert owner_readback_a1.json()["snapshot_id"] == snap_a1["snapshot_id"] == rec_a1["snapshot_id"]
+        assert owner_readback_a1.json()["snapshot_binding"] == "explicit_snapshot_id"
+
+        # Cross-tenant owner readback -> 404 (no leak).
+        cross_tenant = persona_client.get(
+            f"/api/personas/{ALPHA}/action-capability",
+            params={"run_purpose": "daily_cycle", "snapshot_id": "snap-alpha-v1"},
+            headers={"Authorization": "Bearer persona-svc-secret", "X-Tenant-Id": "tenant-beta"},
+        )
+        assert cross_tenant.status_code == 404
+
+        # Forged parameters -> 422; unregistered run -> 403.
+        forged = _invoke_snapshot(
+            ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev1", "run-a1", "tc-forged", {"tenant_id": "tenant-beta"}
+        )
+        assert forged.status_code == 422
+        unreg = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-unregistered", "run-unreg", "tc-unreg", {})
+        assert unreg.status_code == 403 and unreg.json()["reason"] == "run_not_registered"
+
+        # 3. Gateway unavailable -> fails closed (zero effective tools; never operator bridge allowlist).
+        gateway_state["fail"] = True
+        gw_down = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev1", "run-a1", "tc-gw-down", {})
+        assert gw_down.status_code == 200
+        assert gw_down.json()["result"]["gateway_status"] == "unavailable"
+        assert gw_down.json()["result"]["effective"] == []
+        gateway_state["fail"] = False
+
+        # 4. Gateway plugin disabled -> brokered tools become absent_from_gateway_catalog (only builtin read effective).
+        gateway_state["plugin_enabled"] = False
+        plug_off = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev1", "run-a1", "tc-plug-off", {})
+        assert plug_off.status_code == 200
+        assert [e["capability_id"] for e in plug_off.json()["result"]["effective"]] == ["read"]
+        assert any(
+            u["capability_id"] == "persona_memory_recall" and u["reason"] == "absent_from_gateway_catalog"
+            for u in plug_off.json()["result"]["unknown_or_degraded"]
+        )
+        gateway_state["plugin_enabled"] = True
+
+        # 5. Persona owner unavailable -> fails closed with owner_status=unavailable and effective=[].
+        owner_down["fail"] = True
+        own_down = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev1", "run-a1", "tc-own-down", {})
+        assert own_down.status_code == 200
+        assert own_down.json()["result"]["owner_status"] == "unavailable"
+        assert own_down.json()["result"]["effective"] == []
+        owner_down["fail"] = False
+
+        # 6. Persona suspended / revoked in Persona owner -> effective=[] and owner_status=revoked.
+        rec = persona_owner._records.get(ALPHA)
+        persona_owner._records.compare_and_set(ALPHA, rec, dict(rec, status="suspended"))
+        revoked = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev1", "run-a1", "tc-revoked", {})
+        assert revoked.status_code == 200
+        assert revoked.json()["result"]["owner_status"] == "revoked"
+        assert revoked.json()["result"]["effective"] == []
