@@ -2164,12 +2164,44 @@ def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence
 
 
 def test_p0b_store_prunes_expired_runs_and_calls_and_enforces_hard_caps(tmp_path):
-    """Clock-controlled proof that runs and calls are genuinely deleted on TTL expiry and capped."""
+    """Clock-controlled proof of bound effects after TTL expiry, revocation, and MAX_RUNS/MAX_CALLS caps."""
     import sqlite3
 
     now = [1000.0]
     db_path = tmp_path / "bounded_broker.sqlite3"
     registry, memory = Registry(), Memory()
+    cap_state = {"access_status": "active", "status": "allowed", "executable": True, "denial_reasons": []}
+
+    def _cap_get(persona_id, *, tenant_id, run_purpose, snapshot_id=None):
+        return {
+            "persona_id": persona_id,
+            "snapshot_id": snapshot_id or "snap-bound-1",
+            "status": cap_state["status"],
+            "access_status": cap_state["access_status"],
+            "executable": cap_state["executable"],
+            "denial_reasons": list(cap_state["denial_reasons"]),
+            "effective_tools": list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            "snapshot_effective_tools": list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            "source_refs": ["persona-owner://snap-bound-1"],
+        }
+
+    def _gw_get(agent_id, *, session_key=""):
+        return {
+            "status": "ok",
+            "runner": "anthropic/claude-sonnet-4-6",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:gw-bound",
+            "tools": [
+                {
+                    "name": t,
+                    "server_id": "openclaw-gateway-core" if t == "read" else "pantheon-persona-tools",
+                    "version": "2026.7.1" if t == "read" else "0.2.0",
+                    "schema_digest": f"sha256:{t}",
+                }
+                for t in PERSONA_AGENT_TOOL_PROFILE["allow"]
+            ],
+        }
+
     broker = PersonaToolBroker(
         BrokerConfig(
             enabled=True,
@@ -2179,10 +2211,17 @@ def test_p0b_store_prunes_expired_runs_and_calls_and_enforces_hard_caps(tmp_path
             state_path=str(db_path),
             max_runs=3,
             max_calls=4,
-            limits={"persona_memory_recall": 20, "persona_mental_model_read": 20, "persona_proposal_submit": 20},
+            limits={
+                "persona_memory_recall": 20,
+                "persona_mental_model_read": 20,
+                "persona_proposal_submit": 20,
+                "persona_capability_snapshot": 20,
+            },
         ),
         agent_lookup=registry,
         memory_get=memory,
+        capability_get=_cap_get,
+        gateway_catalog_get=_gw_get,
         clock=lambda: now[0],
     )
 
@@ -2196,38 +2235,89 @@ def test_p0b_store_prunes_expired_runs_and_calls_and_enforces_hard_caps(tmp_path
             con.close()
 
     # 1. Register run 1 and execute one call -> 1 run, 1 call persisted.
-    reg1 = broker.register_run(ALPHA, "daily_cycle", "s-ttl-1")
+    reg1 = broker.register_run(ALPHA, "daily_cycle", "s-ttl-1", tenant_id="tenant-a", snapshot_id="snap-bound-1")
     resp1 = call(broker, "persona_memory_recall", {"query": "momentum"}, agent=ALPHA, run_id="r-ttl-1",
                  session_key="agent:persona-alpha:openai-user:s-ttl-1")
     assert resp1.status_code == 200
     assert _counts() == (1, 1)
     assert broker.run_record(reg1["run_ref"]) is not None
 
-    # 2. Advance clock past TTL (60s): lookup, readback, and next registration prune expired run + its call.
+    # 2. Exact Codex P2 reproduction: advance clock past TTL (60s); session lookup refuses expired run
+    #    and deletes both the expired run and its call; next registration retains only the fresh run.
     now[0] += 61.0
-    assert broker.run_record(reg1["run_ref"]) is None
+    expired_auth = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_memory_recall",
+            "agent_id": ALPHA,
+            "run_id": "r-ttl-1",
+            "session_key": "agent:persona-alpha:openai-user:s-ttl-1",
+            "tool_call_id": "tc-expired",
+            "params": {"query": "after-ttl"},
+        },
+        authorize_only=True,
+    )
+    assert expired_auth.status_code == 403 and expired_auth.body["reason"] == "run_not_registered"
     assert _counts() == (0, 0)
+    assert broker.run_record(reg1["run_ref"]) is None
 
-    # Register run 2 after expiry -> only run 2 exists (never retains expired run 1 or call 1).
-    reg2 = broker.register_run(ALPHA, "daily_cycle", "s-ttl-2")
+    # 2b. Expiry followed directly by next registration (without prior readback/lookup) also prunes.
+    reg_rev = broker.register_run(ALPHA, "daily_cycle", "s-rev", tenant_id="tenant-a", snapshot_id="snap-bound-1")
+    cap_state.update(access_status="revoked", status="downgraded_access", executable=False,
+                     denial_reasons=["capability_access_revoked"])
+    rev_resp = call(broker, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-rev",
+                    session_key="agent:persona-alpha:openai-user:s-rev")
+    assert rev_resp.status_code == 200
+    assert rev_resp.body["result"]["owner_status"] == "revoked"
+    assert rev_resp.body["result"]["effective"] == []
+    assert all(u["invocable"] is False for u in rev_resp.body["result"]["unknown_or_degraded"])
+    assert _counts() == (1, 1)
+
+    now[0] += 61.0
+    reg2 = broker.register_run(ALPHA, "daily_cycle", "s-ttl-2", tenant_id="tenant-a", snapshot_id="snap-bound-1")
     assert _counts() == (1, 0)
+    assert broker.run_record(reg_rev["run_ref"]) is None
     assert broker.run_record(reg2["run_ref"]) is not None
 
-    # 3. Verify hard row cap MAX_RUNS (3): registering 5 live runs retains only the newest 3 runs.
+    # 3. Verify hard row cap MAX_RUNS (3): record a call on reg2 BEFORE eviction, then register 4 more runs.
+    #    Evicted runs AND their calls are deleted and subsequent calls on evicted sessions fail with 403.
+    pre_evict = call(broker, "persona_memory_recall", {"query": "will-be-evicted"}, agent=ALPHA, run_id="r-ttl-2",
+                     session_key="agent:persona-alpha:openai-user:s-ttl-2")
+    assert pre_evict.status_code == 200
+    assert _counts() == (1, 1)
     refs = [reg2["run_ref"]]
     for idx in range(3, 7):
         now[0] += 1.0
         refs.append(broker.register_run(ALPHA, "daily_cycle", f"s-cap-{idx}")["run_ref"])
-    runs_n, _ = _counts()
+    runs_n, calls_n = _counts()
     assert runs_n == 3
+    assert calls_n == 0  # reg2's call was deleted when reg2 was evicted by MAX_RUNS
     assert broker.run_record(refs[0]) is None
+    evicted_auth = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_memory_recall",
+            "agent_id": ALPHA,
+            "run_id": "r-ttl-2",
+            "session_key": "agent:persona-alpha:openai-user:s-ttl-2",
+            "tool_call_id": "tc-evicted",
+            "params": {"query": "after-cap-eviction"},
+        },
+        authorize_only=True,
+    )
+    assert evicted_auth.status_code == 403 and evicted_auth.body["reason"] == "run_not_registered"
     assert broker.run_record(refs[-1]) is not None
 
-    # 4. Verify hard row cap MAX_CALLS (4): recording 6 calls retains at most 4 calls.
+    # 4. Verify hard row cap MAX_CALLS (4): recording 6 calls retains only the newest 4 calls (oldest evicted).
     latest_session = "agent:persona-alpha:openai-user:s-cap-6"
+    digests = []
     for i in range(6):
-        r = call(broker, "persona_memory_recall", {"query": f"q-{i}"}, agent=ALPHA, run_id="r-cap-6",
+        params = {"query": f"q-{i}"}
+        r = call(broker, "persona_memory_recall", params, agent=ALPHA, run_id="r-cap-6",
                  session_key=latest_session)
         assert r.status_code == 200
+        digests.append(r.body["result"])
     _, calls_n = _counts()
     assert calls_n == 4
+    rec = broker.run_record(refs[-1])
+    assert rec is not None and len(rec["calls"]) == 4
