@@ -57,6 +57,52 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(by[("numpy", "constraint")]["disposition"], "test_candidate_major")
         self.assertEqual(by[("anyio", "lock")]["latest_status"], "not_queried_lock_transitive")
 
+    def test_runner_python_separates_candidate_from_actual_runner(self) -> None:
+        # Research shape (2026-12-02 Dev readback): the image installs the py3.11 lock;
+        # the py3.12 vectorbt lock has no repo image. numpy 2.5.x requires Python >=3.12.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "dependencies/locks").mkdir(parents=True)
+            (root / "dependencies/constraints-research.txt").write_text("numpy==2.4.6\n")
+            (root / "dependencies/locks/research.txt").write_text(
+                "#    uv pip compile --python-version 3.11 x\nnumpy==2.4.6\nnumba==0.68.0\n")
+            (root / "dependencies/locks/research-vectorbt.txt").write_text(
+                "#    uv pip compile --python-version 3.12 x\nnumpy==2.5.3\n")
+            (root / "svc").mkdir()
+            (root / "svc/Dockerfile").write_text(
+                "FROM python:3.11-slim\nCOPY dependencies/locks/research.txt ./requirements.lock\n"
+                "COPY dependencies/constraints-research.txt /tmp/c.txt\n")
+
+            def fetch(url: str) -> dict:
+                return {"releases": {
+                    "2.4.6": [{"requires_python": ">=3.11"}],
+                    "2.5.3": [{"requires_python": ">=3.12"}],
+                    "2.5.5": [{"requires_python": ">=3.12",
+                               "upload_time_iso_8601": "2026-11-15T21:30:10Z"}]}}
+
+            r = inv.build_report(root, TODAY, fetch, "sha", 10)
+        files = {f["path"]: f for f in r["lock_files"]}
+        runner = files["dependencies/locks/research.txt"]
+        self.assertEqual(runner["runner_status"], "repo_image")
+        self.assertEqual(runner["runners"], [{"dockerfile": "svc/Dockerfile", "python": "3.11"}])
+        self.assertEqual(runner["python"], "3.11")
+        cand = files["dependencies/locks/research-vectorbt.txt"]
+        self.assertEqual((cand["runner_status"], cand["python"]), ("no_repo_image", "3.12"))
+        c = next(c for c in r["components"] if c["source_kind"] == "constraint")
+        self.assertEqual(c["latest_stable"], "2.5.5")  # upstream fact kept
+        self.assertEqual(c["latest_requires_python"], ">=3.12")
+        self.assertEqual(c["runner_python_check"], "latest_requires_newer_python")
+        self.assertEqual(c["latest_for_runner"], "2.4.6")
+        self.assertEqual(c["disposition"], "blocked_requires_python")
+        self.assertFalse(any(k.startswith("_") for k in c))
+
+    def test_runner_python_picks_newest_installable_release(self) -> None:
+        c = {"locked_version": "1.0.0", "python": "3.11", "latest_status": "ok",
+             "latest_stable": "3.0.0", "latest_requires_python": ">=3.12"}
+        inv.apply_runner_python(c, [("3.0.0", ">=3.12"), ("1.2.0", ">=3.10"), ("1.0.0", None)])
+        self.assertEqual(c["latest_for_runner"], "1.2.0")
+        self.assertEqual(inv.decide(c), "test_candidate")
+
     def test_source_failure_and_budget_are_explicit(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             make_repo(Path(d))

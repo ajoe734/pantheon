@@ -63,9 +63,48 @@ def parse_pins(path: Path) -> dict[str, str]:
     return pins
 
 
+HEADER_PY_RE = re.compile(r"--python-version\s+(\d+\.\d+)")
+COPY_DEP_RE = re.compile(r"^\s*COPY\s+(?:--\S+\s+)*(dependencies/\S+\.txt)\s", re.IGNORECASE)
+PY_BASE_RE = re.compile(r"(?:^|/)python:(\d+\.\d+)")
+
+
+def dockerfile_runners(root: Path) -> dict[str, list[dict]]:
+    """Map a dependency file to the repo Dockerfiles that install it and their base Python.
+
+    This is the checkout's runner declaration, not a deployed readback: a lock that no
+    Dockerfile copies has no runner here and its candidates are not runner candidates.
+    """
+    out: dict[str, list[dict]] = {}
+    for path in iter_files(root, "Dockerfile*"):
+        if not path.is_file():
+            continue
+        py, deps = None, []
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = FROM_RE.match(line)
+            if m and py is None:
+                b = PY_BASE_RE.search(m.group(1))
+                py = b.group(1) if b else None
+            c = COPY_DEP_RE.match(line + " ")
+            if c:
+                deps.append(c.group(1))
+        for dep in deps:
+            out.setdefault(dep, []).append(
+                {"dockerfile": str(path.relative_to(root)), "python": py})
+    return out
+
+
+def runner_python(record: dict) -> str | None:
+    """Python the components of a dependency file actually run on, else the compile target."""
+    pys = {r["python"] for r in record["runners"] if r["python"]}
+    if len(pys) == 1:
+        return pys.pop()
+    return None if pys else record.get("target_python")
+
+
 def scan_python(root: Path) -> tuple[list[dict], list[dict]]:
     """Return (lock_files, components). Components are per (lock, package)."""
     files, comps = [], []
+    runners = dockerfile_runners(root)
     rels = [p.relative_to(root) for p in
             [*(root / "dependencies").glob("constraints-*.txt"),
              *(root / "dependencies/locks").glob("*.txt")]]
@@ -74,12 +113,20 @@ def scan_python(root: Path) -> tuple[list[dict], list[dict]]:
         if not path.is_file():
             continue
         pins = parse_pins(path)
-        files.append({"path": str(rel), "sha256": sha256_file(path), "pins": len(pins)})
+        head = "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[:5])
+        tp = HEADER_PY_RE.search(head)
+        rec = {"path": str(rel), "sha256": sha256_file(path), "pins": len(pins),
+               "target_python": tp.group(1) if tp else None,
+               "runners": runners.get(str(rel), [])}
+        rec["runner_status"] = "repo_image" if rec["runners"] else "no_repo_image"
+        rec["python"] = runner_python(rec)
+        files.append(rec)
         kind = "constraint" if rel.name.startswith("constraints-") else "lock"
         for pkg, ver in sorted(pins.items()):
             comps.append(
                 {"ecosystem": "pypi", "name": pkg, "source": str(rel), "source_kind": kind,
-                 "locked_version": ver}
+                 "locked_version": ver, "python": rec["python"],
+                 "runner_status": rec["runner_status"]}
             )
     return files, comps
 
@@ -161,15 +208,68 @@ def latest_pypi(name: str, fetch: Fetcher) -> dict:
     if not stable:
         return {"latest_status": "no_stable_release"}
     key = lambda v: tuple(int(p) for p in v.split("."))  # noqa: E731
-    best = max(stable, key=key)
+    stable.sort(key=key, reverse=True)
+    best = stable[0]
     upload = min((f.get("upload_time_iso_8601", "") for f in releases[best]), default="")
-    return {"latest_status": "ok", "latest_stable": best, "released": upload[:10] or None}
+    rp = {v: next((f.get("requires_python") for f in releases[v] if f.get("requires_python")), None)
+          for v in stable}
+    return {"latest_status": "ok", "latest_stable": best, "released": upload[:10] or None,
+            "latest_requires_python": rp[best], "_stable_desc": [(v, rp[v]) for v in stable]}
+
+
+def _vtuple(v: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in re.findall(r"\d+", v))
+
+
+def python_allows(spec: str | None, py: str) -> bool | None:
+    """Evaluate a Requires-Python spec for an X.Y runner; None when not evaluable."""
+    if not spec:
+        return True
+    target = _vtuple(py)
+    for clause in (c.strip() for c in spec.split(",") if c.strip()):
+        m = re.fullmatch(r"(~=|==|!=|>=|<=|>|<)\s*([0-9][0-9.]*)(\.\*)?", clause)
+        if not m:
+            return None
+        op, ver, star = m.group(1), _vtuple(m.group(2)), bool(m.group(3))
+        width = len(ver) if star else max(len(ver), len(target))
+        t = (target + (0,) * width)[:width]
+        v = (ver + (0,) * width)[:width]
+        cmp = (t > v) - (t < v)
+        keep = max(len(ver) - 1, 1)
+        ok = {"==": cmp == 0, "!=": cmp != 0, ">=": cmp >= 0, "<=": cmp <= 0, ">": cmp > 0,
+              "<": cmp < 0, "~=": cmp >= 0 and target[:keep] == ver[:keep]}[op]
+        if not ok:
+            return False
+    return True
+
+
+def apply_runner_python(comp: dict, stable_desc: list[tuple[str, str | None]]) -> None:
+    """Keep latest_stable as the upstream fact; add the newest release this runner can install."""
+    py = comp.get("python")
+    if not py:
+        comp["runner_python_check"] = "no_runner_python"
+        return
+    verdict = python_allows(comp.get("latest_requires_python"), py)
+    if verdict is True:
+        comp["runner_python_check"] = "ok"
+        return
+    if verdict is None:
+        comp["runner_python_check"] = "unparsed_requires_python"
+        return
+    comp["runner_python_check"] = "latest_requires_newer_python"
+    comp["latest_for_runner"] = next(
+        (v for v, rp in stable_desc if python_allows(rp, py) is True), None)
 
 
 def decide(comp: dict) -> str:
     st = comp.get("latest_status")
     if st != "ok":
         return "unknown_source"
+    if comp.get("runner_python_check") == "latest_requires_newer_python":
+        best = comp.get("latest_for_runner")
+        if best is None or _vtuple(best) <= _vtuple(comp["locked_version"]):
+            return "blocked_requires_python"
+        comp = {**comp, "latest_stable": best}
     if comp["locked_version"] == comp["latest_stable"]:
         return "keep"
     cur, new = comp["locked_version"], comp["latest_stable"]
@@ -201,7 +301,10 @@ def build_report(root: Path, today: dt.date, fetch: Fetcher | None, head_sha: st
                 lookups[c["name"]] = (latest_pypi(c["name"], fetch)
                                       if len(lookups) < max_lookups
                                       else {"latest_status": "lookup_budget_exhausted"})
-            c.update(lookups[c["name"]])
+            found = lookups[c["name"]]
+            c.update({k: v for k, v in found.items() if not k.startswith("_")})
+            if found.get("latest_status") == "ok":
+                apply_runner_python(c, found["_stable_desc"])
     for c in comps:
         c["disposition"] = decide(c) if "latest_status" in c else "unknown_source"
         c["owner"] = owners_hint
