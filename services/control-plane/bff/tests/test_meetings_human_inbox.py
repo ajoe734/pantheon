@@ -99,6 +99,11 @@ def _auth_headers(tenant: str = "tenant-a") -> Dict[str, str]:
 
 @pytest.fixture
 def inbox_meetings_stack(monkeypatch: pytest.MonkeyPatch):
+    # Each application fixture starts with the empty process memory of a new
+    # BFF instance; tests must not inherit a previous caller's successful read.
+    monkeypatch.setattr(meetings_client, "_INBOX_MEETING_SNAPSHOTS", meetings_client.ReadSnapshots(
+        entries=64, bytes_limit=8 * 1024 * 1024, ttl=600.0, ttl_limit=600.0,
+    ))
     monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
     monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", SECRET)
     monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", "")

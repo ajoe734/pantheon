@@ -80,8 +80,9 @@ class ReadSnapshots:
     retained. In-flight slots are bounded as well as retained entries/bytes.
     Oversized or saturated reads compute normally without retention.
     """
-    def __init__(self, *, entries=128, bytes_limit=64 * 1024 * 1024, ttl=10.0, clock=None):
-        self.limit, self.bytes_limit, self.ttl = entries, bytes_limit, min(ttl, 30.0)
+    def __init__(self, *, entries=128, bytes_limit=64 * 1024 * 1024, ttl=10.0, clock=None,
+                 ttl_limit=30.0):
+        self.limit, self.bytes_limit, self.ttl = entries, bytes_limit, min(ttl, ttl_limit)
         self.clock = clock or (lambda: time.monotonic())
         self.lock = threading.Lock()
         self.entries = OrderedDict()
@@ -94,6 +95,44 @@ class ReadSnapshots:
         with self.lock:
             self.entries.clear()
             self.bytes = 0
+
+    def _prune(self, now):
+        # Caller holds the pool lock. Expiration never depends on access order.
+        for key, (expires, _, size) in list(self.entries.items()):
+            if now >= expires:
+                del self.entries[key]
+                self.bytes -= size
+
+    def lookup(self, key):
+        """Nonblocking last-good lookup; neither TTL nor FIFO order is extended."""
+        with self.lock:
+            self._prune(self.clock())
+            entry = self.entries.get(key)
+            return entry[1] if entry is not None else None
+
+    def remember(self, key, value):
+        """Retain an explicitly successful read without suppressing fresh reads.
+
+        This opt-in path uses oldest-write eviction. Existing single-flight
+        consumers keep their current TTL ceiling and LRU behavior in read().
+        """
+        now = self.clock()
+        try:
+            size = _snapshot_size((key, value))
+        except TypeError:
+            size = self.bytes_limit + 1
+        with self.lock:
+            self._prune(self.clock())
+            old = self.entries.pop(key, None)
+            if old is not None:
+                self.bytes -= old[2]
+            if size > self.bytes_limit or self.clock() >= now + self.ttl:
+                return
+            while self.entries and (len(self.entries) >= self.limit or self.bytes + size > self.bytes_limit):
+                _, (_, _, old_size) = self.entries.popitem(last=False)
+                self.bytes -= old_size
+            self.entries[key] = (now + self.ttl, value, size)
+            self.bytes += size
 
     def read(self, key, compute):
         now = self.clock()
