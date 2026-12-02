@@ -1,6 +1,7 @@
 """Unit, negative, fault-injection, and redaction tests for PERSONA-TOOL-P0-A probe."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import tempfile
@@ -281,6 +282,22 @@ class ProbeOpenClawP0ATest(unittest.TestCase):
             probe.assert_redacted({"note": "Authorization: Bearer abcdef1234567890"})
         # Allowlisted safe boolean presence key must pass
         probe.assert_redacted({"persona_tool_broker_token_present": True, "auth_mode": "strict"})
+
+    def test_summary_out_references_full_report_by_sha256_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "raw.json"
+            full_out = Path(tmp) / "full.json"
+            sum_out = Path(tmp) / "summary.json"
+            fixture.write_text(json.dumps(_sample_raw_payload()), encoding="utf-8")
+            rc = probe.main(["--fixture-json", str(fixture), "--json-out", str(full_out), "--summary-out", str(sum_out)])
+            self.assertEqual(rc, 0)
+            full_bytes = full_out.read_bytes()
+            summary = json.loads(sum_out.read_text(encoding="utf-8"))
+            self.assertEqual(summary["full_report_digest"]["sha256"], hashlib.sha256(full_bytes).hexdigest())
+            self.assertEqual(summary["full_report_digest"]["bytes"], len(full_bytes))
+            purposes = {row["purpose"] for row in summary["observation_groups"]}
+            self.assertTrue({"daily_cycle", "panel_interpretation", "consultation", "research_child"}.issubset(purposes))
+            self.assertLessEqual(len(sum_out.read_text(encoding="utf-8").splitlines()), 400)
 
 
 if __name__ == "__main__":
