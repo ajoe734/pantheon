@@ -447,6 +447,15 @@ def _run_trade_date(run_id: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _is_market_fetch_or_parse_failure(reason: Any) -> bool:
+    """True when a partial market manifest records a fetch or parse failure."""
+    text = str(reason or "").strip()
+    return (
+        text in {"fetch_failed", "parse_failed", "parse_zero"}
+        or text.startswith(("fetch_failed:", "parse_failed:"))
+    )
+
+
 def read_market_closures(state_dir: str | Path) -> list[dict[str, Any]]:
     """Recorded unscheduled market closures (``<raw_root>/state/market_closures.jsonl``)."""
     path = Path(state_dir) / MARKET_CLOSURES_FILE
@@ -1640,6 +1649,7 @@ class CollectorBundleAdapter:
                 if (self.source_type == "market" and self.dataset not in PRIORITY_LATEST_DATASETS
                         and self.dataset not in SURVIVORSHIP_EVIDENCE_DATASETS):
                     candidate = self._verified_metadata(transport, entry)
+                    metadata_bundle = candidate
                     if candidate.status == "complete":
                         kept_rows = []
                         for row in candidate.items:
@@ -1670,10 +1680,13 @@ class CollectorBundleAdapter:
                         acknowledged_only_keys.add(key)
                         window_stops[key] = 0
                         continue
-                if self.source_id in _PRICE_HISTORY_PEERS and self.source_type == "market":
+                partial_checked = False
+                if self.source_type == "market":
                     # Resolve a producer-partial bundle from verified metadata before any raw read.
-                    metadata_bundle = metadata_bundle or self._verified_metadata(transport, entry)
-                    if metadata_bundle.status == "partial":
+                    if metadata_bundle is None and entry.get("status") in (None, "partial"):
+                        metadata_bundle = self._verified_metadata(transport, entry)
+                    if metadata_bundle is not None and metadata_bundle.status == "partial":
+                        partial_checked = True
                         early = self._resolve_partial_bundle(transport, metadata_bundle, source_entries, deadline)
                         if early is not None:
                             verified.append(replace(metadata_bundle, items=(), resolution=early[0]))
@@ -1707,7 +1720,7 @@ class CollectorBundleAdapter:
                 raise
             verified.append(bundle)
             window_stops[bundle.cursor] = skip + remaining
-            if bundle.status in {"partial", "paused"}:
+            if bundle.status in {"partial", "paused"} and not partial_checked:
                 resolution = self._resolve_partial_bundle(transport, bundle, source_entries, deadline)
                 if resolution is not None:
                     # Acknowledged without delivering its rows (traversal only, like a rejected bundle).
@@ -1866,8 +1879,12 @@ class CollectorBundleAdapter:
         """Independent evidence that permits traversal of an incomplete bundle.
 
         Empty reasoned nonmarket failures need a verified later complete run.
-        Price-history partials need a later complete run for the same trade date
-        or an unscheduled closure confirmed by both venues. Other bundles wait.
+        Market empty fetch/parse-failure partials need a later verified complete
+        nonempty run of the same source (carrying rows for ``D`` when the partial
+        names ``close-D`` or ``backfill-D``); ``no_data_for_date`` partials use a
+        both-venue confirmed unscheduled closure (directly for price history, or
+        already recorded in ``market_closures.jsonl`` for Taiwan market sources).
+        Nonempty partials, paused holds, and the current incomplete boundary wait.
         """
         if (self.source_type == "social"
                 and self.source_id in {"collector-tw-threads", "collector-tw-ptt-stock"}
@@ -1905,25 +1922,122 @@ class CollectorBundleAdapter:
                 if later.status == "complete":
                     return f"superseded:{later.run_id}", None
             return None
-        if self.source_id not in _PRICE_HISTORY_PEERS:
+        if bundle.status != "partial":
             return None
         trade_day = _run_trade_date(bundle.run_id)
-        if trade_day is None:
-            return None
-        try:
-            for key, entry in source_entries:
+        reason = bundle.manifest.get("reason")
+        ordered_entries = sorted(source_entries, key=lambda pair: pair[0])
+
+        # Nonempty partials stay barriers, except the existing price-history
+        # same-trade-date late-data superseding rule (PR #7663).
+        if bundle.items:
+            if self.source_id not in _PRICE_HISTORY_PEERS or trade_day is None or reason != "late_data":
+                return None
+            for key, entry in ordered_entries:
                 if key <= bundle.cursor or _run_trade_date(str(entry.get("run_id") or "")) != trade_day:
                     continue
-                later = self._verify_ordered_bundle(
-                    transport, expected_source_id=self.source_id, entry=entry, item_window=(0, 0), deadline=deadline)
+                if entry.get("status", "complete") != "complete":
+                    continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
                 if (later.status == "complete" and later.items
                         and {str(r.get("trade_date") or "") for r in later.items} == {trade_day}):
                     return f"superseded:{later.run_id}", None
-            if bundle.items or bundle.manifest.get("reason") != "no_data_for_date":
-                return None
-            return self._confirm_market_closure(transport, bundle, trade_day, source_entries, deadline)
-        except (SourceEvidenceError, ValueError, OSError):
             return None
+
+        # Empty partial with a fetch or parse failure: traverse only after a
+        # later verified complete nonempty bundle of the same source (carrying
+        # rows for D when the partial names a trade date close-D or backfill-D).
+        if _is_market_fetch_or_parse_failure(reason):
+            for key, entry in ordered_entries:
+                if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                    continue
+                if trade_day is not None:
+                    entry_day = _run_trade_date(str(entry.get("run_id") or ""))
+                    if entry_day is not None and entry_day != trade_day:
+                        continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
+                if later.status != "complete" or not later.items:
+                    continue
+                if trade_day is not None:
+                    if trade_day in {str(r.get("trade_date") or "") for r in later.items}:
+                        return f"superseded:{later.run_id}", None
+                    continue
+                return f"recovered_empty_attempt:{later.run_id}", None
+            return None
+
+        if reason != "no_data_for_date" or trade_day is None:
+            return None
+        for key, entry in ordered_entries:
+            if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                continue
+            if _run_trade_date(str(entry.get("run_id") or "")) != trade_day:
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("collector partial recovery exceeded the operation deadline")
+            later = self._verified_metadata(transport, entry)
+            if (later.status == "complete" and later.items
+                    and trade_day in {str(r.get("trade_date") or "") for r in later.items}):
+                return f"superseded:{later.run_id}", None
+        if self.source_id in _PRICE_HISTORY_PEERS:
+            try:
+                closure = self._confirm_market_closure(transport, bundle, trade_day, source_entries, deadline)
+            except TimeoutError:
+                raise
+            except (SourceEvidenceError, ValueError, OSError):
+                closure = None
+            if closure is not None:
+                return closure
+        elif self.source_id.startswith("collector-tw-") and self._has_recorded_market_closure(trade_day):
+            has_same_day_data = False
+            for _, entry in ordered_entries:
+                if _run_trade_date(str(entry.get("run_id") or "")) == trade_day and entry.get("run_id") != bundle.run_id:
+                    other = self._verified_metadata(transport, entry)
+                    if other.status == "complete" or other.items:
+                        has_same_day_data = True
+                        break
+            if not has_same_day_data:
+                for key, entry in ordered_entries:
+                    if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                        continue
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                    later = self._verified_metadata(transport, entry)
+                    if later.status == "complete" and later.items:
+                        return f"market_closure:{trade_day}", None
+        for key, entry in ordered_entries:
+            if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                continue
+            if _run_trade_date(str(entry.get("run_id") or "")) is not None:
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("collector partial recovery exceeded the operation deadline")
+            later = self._verified_metadata(transport, entry)
+            if (later.status == "complete" and later.items
+                    and trade_day in {str(r.get("trade_date") or "") for r in later.items}):
+                return f"superseded:{later.run_id}", None
+        return None
+
+    def _has_recorded_market_closure(self, trade_day: str) -> bool:
+        """True when ``market_closures.jsonl`` records a both-venue closure for ``trade_day``."""
+        required_venues = set(_PRICE_HISTORY_PEERS)
+        for rec in read_market_closures(self._market_closures_path().parent):
+            if (
+                isinstance(rec, Mapping)
+                and rec.get("trade_date") == trade_day
+                and rec.get("kind") == "unscheduled_market_closure"
+                and rec.get("evidence") == "both_venues_no_data_for_date_on_scheduled_session"
+            ):
+                bundles = rec.get("bundles")
+                if isinstance(bundles, list) and all(
+                    any(isinstance(b, str) and b.startswith(f"{venue}:") for b in bundles)
+                    for venue in required_venues
+                ):
+                    return True
+        return False
 
     def _confirm_market_closure(
         self, transport: BundleTransport, bundle: VerifiedBundle, trade_day: str,
