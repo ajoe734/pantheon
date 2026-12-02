@@ -1,18 +1,19 @@
 {
   "schema_version": "pantheon.task-review-evidence.v1",
   "task_id": "TRADING-PULSE-BROWSER-QA-WITNESS-20261201",
-  "owner": "Codex2",
+  "owner": "Antigravity",
+  "previous_owner": "Codex2",
   "reviewer": "Claude2",
-  "recorded_at": "2026-12-01T14:19:36.339835+00:00",
+  "recorded_at": "2026-12-02T06:14:30+00:00",
   "problem_register": {
     "root_cause_class": "RC6",
     "work_package": "WP6.5",
     "path": "docs/operations/problem-register.md"
   },
-  "source_status": "blocked_build_input_inventory_outside_artifact_contract",
+  "source_status": "ready_for_independent_review",
   "hosted_acceptance": "pending both source changes merging and current Dev release workflow; coordinator records exact-pair result",
   "anchor_commit": "a23348dde",
-  "composes_with": "FE-TRADING-PULSE-BROWSER-QA-SOURCE-20261201 (execute-plans; Antigravity2 / Codex)",
+  "composes_with": "FE-TRADING-PULSE-BROWSER-QA-SOURCE-20261201 (merged execute-plans #1160), FE-TRADING-PULSE-LEDGER-SCOPE-20261202 (execute-plans RC6 WP6.5 follow-up), and build-input-inventory.json writer order (#8154 -> #8200 -> #8203)",
   "changes": [
     "Move the existing independent API probe ledger_currency/number parser into stdlib-only acceptance/trading_pulse_facts.py, outside the direct probe discovery directory; both existing entrypoints import it without PYTHONPATH.",
     "Witness resolves ledger currency from the same independent raw summary, keeps mixed/unlabelled currency null, stops unproven on raw claim conflict (raw_pnl_currency_ledger_mismatch). No Pulse response supplies expected facts.",
@@ -160,7 +161,10 @@
     "workflow_contract": ".github/workflows/nonprod-deploy.yml existing supplementary browser QA invokes .target/scripts/run_dev_trading_pulse_readonly_qa.py; dev-acceptance-stage discovers the existing trading-pulse-operator probe. No workflow modified.",
     "git_diff_check": "passed",
     "after_base_refresh": "Previous refresh of dev 4babb5333327140b65d42a0868c2d7fcc5467b6f passed 223 tests in 13.38s. After Human/Ops corrected the artifact contract, merged dev 2b8a2d249 as 28a128016 and repeated the full 223-test batch: terminal exit 0 in 10.08s. Subsequent changes update this evidence only.",
-    "latest_dispatch_recheck": "2026-12-01 owner redispatch: same 223-test focused command passed in 9.90s, terminal exit 0; provisioning terminal exit 0. Required Smoke acceptance remains red on the separate build-input reader inventory guard."
+    "latest_dispatch_recheck": "2026-12-02 Antigravity owner resume after #8154 integration and Human/Ops artifact-contract authorization: merged origin/dev e31c0446e (0fd1b6c46), refreshed only the two scripts/run_dev_trading_pulse_readonly_qa.py output-walk scope fingerprints in build-input-inventory.json (non_reader_audit 320 / 25cf066d2fd93f067f9fcb24e90a691a47ca1678a8b5f45f8f554b17d7598693). All 3 reader-guard tests passed in 70.24s (exit 0); 223 focused tests passed in 17.50s (exit 0); storage manifest 11 unit tests (5.609s) and live check (passed=true, 382 entries, 0 failures) exited 0; foreign-cwd entrypoint check without PYTHONPATH exited 0 (caller --help) and 77 (probe missing env).",
+    "reader_guard_command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+    "reader_guard_result": "3 passed in 70.24s; terminal exit 0",
+    "storage_manifest_check": "scripts.test_check_storage_manifest 11 passed in 5.609s + check_storage_manifest.py passed=true (382 entries, 0 failures); terminal exit 0"
   },
   "ci_return_repair": {
     "pr": "https://github.com/ajoe734/pantheon/pull/8200",
@@ -192,14 +196,14 @@
     {
       "class": "RC1 WP1.4 / build-input reader inventory",
       "owning_work_package": "DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117; pipeline coordinator f4c32790",
-      "finding": "PR #8200 Smoke reader guard fails against both its exact dev base and source head (287 errors each). Base non-reader digest is already outside the committed audit; the shared-facts import also changes both caller output-glob scope fingerprints.",
-      "disposition": "Recorded in RC6 WP6.5 register instance and owner blocker for Human/Ops contract extension or existing pipeline-owner inventory repair; exact inventory path is outside this task contract. No new task or dependency created."
+      "finding": "PR #8200 Smoke reader guard previously failed against dev base 2b8a2d249 and f615347ee (287 errors each) due to base inventory drift plus the two shared-facts-shifted caller output-glob scope fingerprints.",
+      "disposition": "Resolved in PR #8200 after Human/Ops added docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json to this task contract and predecessor #8154 integrated into dev: synced origin/dev e31c0446e (0 base guard errors) and refreshed only the two scoped run_dev_trading_pulse_readonly_qa.py output-walk entries (non_reader_audit count 320, sha256 25cf066d2fd93f067f9fcb24e90a691a47ca1678a8b5f45f8f554b17d7598693). No guard assertion weakened; inventory writer order #8154 -> #8200 -> #8203 preserved."
     }
   ],
   "review": {
     "status": "pending",
     "assigned_reviewer": "Claude2",
-    "family_independence": "Codex2 owner, Claude2 reviewer; no exception requested"
+    "family_independence": "Antigravity owner (reassigned from Codex2 after quota exhaustion), Claude2 reviewer; distinct model families, no exception requested"
   },
   "hosted_followup": [
     "After both tasks merge, use the existing current Dev release workflow on the exact admitted FE/BFF pair.",
@@ -255,5 +259,59 @@
     "owner_lookup": "Governed show: original inventory task DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 and guard task CI-READER-GUARD-ON-SCANNED-CHANGES-20261201 both archived done; original inventory owner Antigravity2, guard owner Claude2; WP1.4 pipeline coordinator f4c32790. Existing open tooling PR #8197 also refreshes the same inventory and must compose with any correction.",
     "required_correction": "Human/Ops must either add the exact guard_inventory path above to this task artifact contract (then reopen for source-owned review/refresh), or route current-dev inventory drift plus these two source-site fingerprints to the existing WP1.4 owner. No declared task dependency exists; do not block on either archived done task. After correction, refresh dev, rerun the guard and focused suite, and hand off PR #8200 for fresh exact-head Claude2 review.",
     "boundary": "No workflow, guard assertion, inventory, caller, command runtime, canonical JSON, secret or hosted service changed during this diagnosis. Not merged, deployed or accepted."
+  },
+  "inventory_refresh_resolution": {
+    "recorded_at": "2026-12-02T06:14:30+00:00",
+    "predecessor_pr": "https://github.com/ajoe734/pantheon/pull/8154",
+    "predecessor_task": "SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201",
+    "predecessor_merge_commit": "8288405957d04e5eb2f33ca31f0865e90186a787",
+    "synced_origin_dev": "e31c0446ee04c468dc4c0d65ca3dfd2a0b5e1636",
+    "dev_sync_merge_commit": "0fd1b6c46",
+    "authorized_inventory_path": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "base_replay_at_origin_dev": {
+      "error_count": 0,
+      "non_reader_audit": {
+        "count": 320,
+        "sha256": "17cd2fab8799563b5e1a1a19975ac9c4aac5ddb6a1bbc0d279eaf6f078323647"
+      }
+    },
+    "changed_sites_only": [
+      {
+        "file": "scripts/run_dev_trading_pulse_readonly_qa.py",
+        "kind": "walk",
+        "expression": "out_dir.glob('trading-pulse-*')",
+        "line": 343,
+        "before_scope_sha256": "95657c9a7f0e78bad760beec9c5d98a951ddad4c4cbd428366a905981aa7366c",
+        "after_scope_sha256": "015af3fccc991f0478c56d477f17f5c40df7677e427f1b4b371260afe2bff893",
+        "audit_reason": "Caller._collect scans only ephemeral QA out_dir output subdirectories; unchanged glob expression, module-binding signature shifted solely by acceptance.trading_pulse_facts import."
+      },
+      {
+        "file": "scripts/run_dev_trading_pulse_readonly_qa.py",
+        "kind": "walk",
+        "expression": "d.glob('*.png')",
+        "line": 351,
+        "before_scope_sha256": "95657c9a7f0e78bad760beec9c5d98a951ddad4c4cbd428366a905981aa7366c",
+        "after_scope_sha256": "015af3fccc991f0478c56d477f17f5c40df7677e427f1b4b371260afe2bff893",
+        "audit_reason": "Caller._collect scans only masked screenshot files in ephemeral QA out_dir; unchanged glob expression, module-binding signature shifted solely by acceptance.trading_pulse_facts import."
+      }
+    ],
+    "refreshed_non_reader_audit": {
+      "count": 320,
+      "sha256": "25cf066d2fd93f067f9fcb24e90a691a47ca1678a8b5f45f8f554b17d7598693",
+      "explicit_audited_count": 18,
+      "total_live_sites": 368
+    },
+    "inventory_writer_order": "#8154 -> #8200 -> #8203",
+    "boundary": "Guard policy, retained_build_inputs, assertions, workflows, and runtime policy unchanged. Source review only; not merged, deployed, or hosted-accepted."
+  },
+  "coordinator_dev_readback_20261202": {
+    "recorded_from": "canonical task next note (2026-12-02 UTC)",
+    "pr_8200_readback_head": "1a9b7ef",
+    "dev_bff_ref": "bc958f5c",
+    "source_rows": 3,
+    "exact_twd_groups": 2,
+    "merged_fe_pr": "execute-plans #1160 (assessWire had no findings for that readback)",
+    "followup_fe_task": "FE-TRADING-PULSE-LEDGER-SCOPE-20261202",
+    "followup_scope": "Existing frontend verifier rejecting real fill_rate_window timezone/basis and existing page formatter false unverified caption for all 3 authentic fill_cash_ledger_mark_to_market rows; linked in RC6 WP6.5 row of docs/operations/problem-register.md."
   }
 }
