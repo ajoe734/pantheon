@@ -1122,6 +1122,7 @@ def test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_met
         'docs/deployment/evidence/L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201/evidence.json')
     probe = json.loads(evidence.read_text())['hosted_acceptance']['read_only_python']
     ledger = ExtractionLedger(tmp_path / 'ledger.sqlite')
+    ledger.utc_day = lambda: '2026-11-30'  # same simulated day as the fixture rows below
     store = CompilerStore(tmp_path / 'compiler.sqlite')
     DistillationJobQueue(tmp_path / 'queue.sqlite')
     out = HypothesisCompiler(lambda *_: _proposal(), store, ledger).compile(_card())
@@ -1498,6 +1499,7 @@ def test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry
     )
     probe = json.loads(evidence.read_text())["hosted_acceptance"]["read_only_python"]
     ledger = ExtractionLedger(tmp_path / "ledger.sqlite")
+    ledger.utc_day = lambda: "2026-11-30"  # same simulated day as the fixture rows below
     store = CompilerStore(tmp_path / "compiler.sqlite")
     queue = DistillationJobQueue(tmp_path / "queue.sqlite")
     p = _proposal(dataset="tw_monthly_revenue", field="yoy")
