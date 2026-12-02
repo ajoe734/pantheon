@@ -1742,6 +1742,54 @@ class SourceIngestionRuntime:
             return None
         return record
 
+    RUN_WINNER_RECOVERY_PAGE = 500
+
+    def _recover_run_winner_bounded(self, connector_id: str, run_id: str) -> SourceRecord | None:
+        """Rank the latest completed run's records from one bounded connector-scoped page (newest first).
+
+        Used only when neither the in-process winner nor a persisted pointer exists.  Reads at most
+        ``RUN_WINNER_RECOVERY_PAGE`` rows of this connector (keyset index on Postgres); a Postgres owner
+        without a resolvable tenant is skipped rather than scanned.
+        """
+        from .pg_store import PostgresSourceEvidenceRepository, read_source_records_page
+        from .pipeline import _resolve_connector_tenant
+
+        repo = self.evidence_repository
+        try:
+            config = self.connector_store.get_config(connector_id)
+            tenant = _resolve_connector_tenant(config.connector if config is not None else None, self)
+            if not tenant:
+                tenant = str(os.getenv("SOURCE_INGEST_DEFAULT_TENANT_ID") or os.getenv("PANTHEON_TENANT_ID") or "").strip() or None
+            if isinstance(repo, PostgresSourceEvidenceRepository):
+                if not tenant:
+                    return None
+                page, _ = read_source_records_page(
+                    repo, tenant, connector_id=connector_id, limit=self.RUN_WINNER_RECOVERY_PAGE
+                )
+            elif tenant:
+                page, _ = read_source_records_page(
+                    repo, tenant, connector_id=connector_id, limit=self.RUN_WINNER_RECOVERY_PAGE
+                )
+            else:
+                # Local/in-memory owner: newest-first slice of this connector, capped (no store read).
+                page = [r for r in reversed(tuple(repo.list_source_records())) if r.connector_id == connector_id][
+                    : self.RUN_WINNER_RECOVERY_PAGE
+                ]
+        except Exception:
+            return None
+        active_symbols = _active_contract_symbols()
+        best: tuple[tuple[Any, ...], SourceRecord] | None = None
+        for record in page:
+            key = self._source_record_rank_key(record, run_id, active_symbols)
+            if best is None or key > best[0]:
+                best = (key, record)
+        if best is None:
+            return None
+        meta = best[1].metadata or {}
+        if str(meta.get("source_ingest_run_id") or meta.get("ingest_run_id") or "") != run_id:
+            return None
+        return best[1]
+
     def record_run_observed_state(
         self,
         connector_id: str,
@@ -1781,10 +1829,13 @@ class SourceIngestionRuntime:
                     # Restart / cold cache: the pointer persisted with the last run-derived snapshot is
                     # re-read by key (one lookup), only while it still names the latest completed run.
                     latest_record = self._persisted_run_winner(connector_id, str(latest_completed.ingest_run_id))
-                    # No pointer (legacy/imported instance): never scan the source-record population on the
-                    # ingest path. The next in-process completed run installs the winner; until then the rule
-                    # runs without the receipt-bound record, exactly as for a connector with no record.
+                    if latest_record is None:
+                        # No pointer (legacy/imported instance, or a command snapshot hid it): one bounded
+                        # connector-scoped newest-first page, never the whole source-record population.
+                        latest_record = self._recover_run_winner_bounded(connector_id, str(latest_completed.ingest_run_id))
                     if latest_record is not None:
+                        with self._registry_cache_lock:
+                            self._run_winner_records[connector_id] = (str(latest_completed.ingest_run_id), latest_record)
                         freshness_input = {"run_id": str(latest_completed.ingest_run_id), "source_id": latest_record.source_id}
             freshness = self._connector_freshness_summary_from_snapshot(
                 connector_id,

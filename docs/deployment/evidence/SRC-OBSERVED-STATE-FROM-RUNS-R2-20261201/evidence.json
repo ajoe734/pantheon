@@ -353,5 +353,12 @@
     "p2_ac2": "Hook uses the maintained facts receipts in their durable order instead of re-sorting with the single latest run. Regression: test_r7_run_hook_preserves_full_rule_receipt_tie_order (delayed same-second receipts, parity with full runtime rule).",
     "changed_assertions": [],
     "tests": "observed/import/contracts/commands/controller/latest-record/read-cost suites: 327+ passed; both R7 repros pass."
+  },
+  "r8_fix": {
+    "p1_ac2": "Hook-before-read recovery: when neither the in-process winner nor a persisted freshness_input pointer exists (legacy/imported instance after restart, or a command snapshot hid the pointer), record_run_observed_state calls _recover_run_winner_bounded: ONE connector-scoped newest-first page (read_source_records_page, RUN_WINNER_RECOVERY_PAGE=500 rows; Postgres keyset index source_evidence_source_connector_page_idx) ranked with the existing _source_record_rank_key against the latest completed run; the result is accepted only if its record carries that run id, then seeds the winner slot and the persisted pointer. No dependency on a prior health read; no _sync_and_list_source_records / full-population read on ingest (R7 scan test still passes).",
+    "tenant": "Tenant = connector/controller tenant, else SOURCE_INGEST_DEFAULT_TENANT_ID / PANTHEON_TENANT_ID. A Postgres owner with no resolvable tenant is skipped (rule runs without the record) rather than scanned. Local/in-memory owners slice the connector's newest 500 in memory (no store read).",
+    "tests": "test_r6_cold_cache_failed_run_recovers_receipt_bound_record reordered so expected = runtime._connector_freshness_summary(cid) is computed AFTER record_run_observed_state (legacy_import and command_snapshot both pass); test_r7_legacy_recovery_does_not_scan_all_source_records passes. Focused suites: observed_from_runs 38 passed; controller/import/contracts/commands/latest-record/chip-freshness 322 passed.",
+    "changed_assertion": "Only ordering of one existing assertion (expected computed after the hook) - strengthens, does not weaken.",
+    "residual": "AC3/AC4 bounds retained; no live Postgres pruning or hosted acceptance proved; recovery page is capped at 500 newest connector rows."
   }
 }

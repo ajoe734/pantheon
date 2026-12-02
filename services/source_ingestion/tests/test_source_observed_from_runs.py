@@ -682,8 +682,8 @@ def test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkey
             trigger_type='scheduled', trace_id='t', status='failed', started_at='2026-11-29T23:39:59Z', finished_at='2026-11-29T23:40:00Z'))
         runtime.store.upsert_receipt(replace(receipt, ingest_run_id='run-failed', status='failed',
             started_at='2026-11-29T23:39:59Z', finished_at='2026-11-29T23:40:00Z', typed_failure={'category': 'network', 'code': 'timeout'}))
-        expected = runtime._connector_freshness_summary(cid)
         assert runtime.record_run_observed_state(cid, run_status='failed')
+        expected = runtime._connector_freshness_summary(cid)  # hook-before-read: no prior health read seeds the winner
         observed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
         assert observed.freshness['status'] == expected['status'], (observed.freshness, expected)
         assert observed.freshness['stale'] == expected['stale']
