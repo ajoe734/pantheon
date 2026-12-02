@@ -651,8 +651,11 @@ def _scope_definitions(scope):
     for a class, ``self.attr = ...`` stores in its methods."""
     definitions = {}
 
-    def add(name, text, used):
-        definitions.setdefault(name, []).append((text, used))
+    def add(name, text, used, line=0, guards=()):
+        # Control dependencies: the headers of enclosing if/for/while/with/try statements.
+        text = "\n".join([*(g[0] for g in guards), text])
+        used = set(used).union(*(g[1] for g in guards)) if guards else used
+        definitions.setdefault(name, []).append((line, text, used))
 
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
         args = scope.args
@@ -662,9 +665,9 @@ def _scope_definitions(scope):
         pairs += [(a, None) for a in (args.vararg, args.kwarg) if a]
         for arg, default in pairs:
             parts = [n for n in (arg.annotation, default) if n is not None]
-            add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts))
+            add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts), scope.lineno)
 
-    def visit(node):
+    def visit(node, guards=()):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, _SCOPES):
                 if isinstance(scope, ast.ClassDef):
@@ -675,21 +678,23 @@ def _scope_definitions(scope):
                                 for t in ast.walk(top):
                                     if (isinstance(t, ast.Attribute) and isinstance(t.ctx, ast.Store)
                                             and isinstance(t.value, ast.Name) and t.value.id == "self"):
-                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)))
+                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), n.lineno)
                 continue
             if isinstance(child, ast.stmt):
                 if isinstance(child, (ast.Import, ast.ImportFrom)):
                     for alias in child.names:
                         add(alias.asname or alias.name.split(".")[0],
                             f"import {'.' * getattr(child, 'level', 0)}{getattr(child, 'module', None) or ''}"
-                            f":{alias.name} as {alias.asname}", set())
+                            f":{alias.name} as {alias.asname}", set(), child.lineno, guards)
                 else:
                     text, header = _header_dump(child), _header_nodes(child)
                     stored = {n.id for top in header for n in ast.walk(top)
                               if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
                     for name in stored:
-                        add(name, text, _uses(header))
-            visit(child)
+                        add(name, text, _uses(header), child.lineno, guards)
+                visit(child, guards + ((text, _uses(header)),) if not isinstance(child, (ast.Import, ast.ImportFrom)) else guards)
+            else:
+                visit(child, guards)
 
     visit(scope)
     return definitions
@@ -730,11 +735,11 @@ def _fingerprinter(tree, parents):
             for index in range(start, len(scopes)):
                 found = defs_of(scopes[index]).get(name)
                 if found:
-                    for text, used in found:
-                        texts.add(text)
+                    for line, text, used in found:
+                        texts.add((scopes[index].lineno if index < len(scopes) - 1 else 0, line, text))
                         queue.extend((n, index) for n in used)
                     break
-        payload = _header_dump(statement) + "\n--\n" + "\n".join(sorted(texts))
+        payload = _header_dump(statement) + "\n--\n" + "\n".join(t[2] for t in sorted(texts, key=lambda t: (t[0], t[1], t[2])))
         cache[statement] = sha256(payload.encode()).hexdigest()
         return cache[statement]
 
@@ -743,9 +748,15 @@ def _fingerprinter(tree, parents):
 
 def _line_fingerprint(text, lines):
     """Configuration/shell site: the line plus the assignments of the variables it expands."""
-    variables = set(re.findall(r"\$\{?(\w+)", text))
-    definitions = sorted(l.strip() for l in lines if not l.lstrip().startswith("#") and any(
-        re.match(rf"\s*(?:export\s+)?{re.escape(v)}\s*[=:]", l) for v in variables))
+    pending, seen, picked = set(re.findall(r"\$\{?(\w+)", text)), set(), {}
+    while pending:
+        v = pending.pop()
+        seen.add(v)
+        for number, l in enumerate(lines):
+            if not l.lstrip().startswith("#") and re.match(rf"\s*(?:export\s+)?{re.escape(v)}\s*[=:]", l):
+                picked[number] = l.strip()
+                pending |= set(re.findall(r"\$\{?(\w+)", l)) - seen
+    definitions = [picked[n] for n in sorted(picked)]  # source order is part of the fingerprint
     return sha256("\n".join([text.strip(), "--", *definitions]).encode()).hexdigest()
 
 
@@ -2183,3 +2194,18 @@ def test_reader_audit_adds_at_most_three_reads_on_non_build_input_only_candidate
         or f"/check-runs/{JOB_8197}/annotations" in p
     ]
     assert len(audit_paths) == 3
+
+
+def test_site_fingerprint_preserves_binding_order_and_control_dependencies():
+    def prints(path, source):
+        return {s["fingerprint"] for s in _reader_sites(path, source)}
+    swapped_a = "from pathlib import Path\ndef read():\n    root = Path('services')\n    root = Path('/data')\n    return list(root.glob('*.py'))\n"
+    swapped_b = "from pathlib import Path\ndef read():\n    root = Path('/data')\n    root = Path('services')\n    return list(root.glob('*.py'))\n"
+    assert prints("services/x/r.py", swapped_a) != prints("services/x/r.py", swapped_b)
+    guard_false = "from pathlib import Path\ndef read():\n    root = Path('/data')\n    if False:\n        root = Path('services')\n    return list(root.glob('*.py'))\n"
+    assert prints("services/x/r.py", guard_false) != prints("services/x/r.py", guard_false.replace("if False", "if True"))
+    shell_a = "BASE=/data\nDIR=$BASE\nfind $DIR -name '*.py'\n"
+    shell_b = shell_a.replace("/data", "services")
+    assert prints("scripts/x.sh", shell_a) != prints("scripts/x.sh", shell_b)
+    shell_c = "DIR=$BASE\nBASE=/data\nfind $DIR -name '*.py'\n"
+    assert prints("scripts/x.sh", shell_a) != prints("scripts/x.sh", shell_c)

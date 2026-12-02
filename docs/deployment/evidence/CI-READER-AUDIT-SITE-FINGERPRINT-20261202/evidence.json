@@ -120,11 +120,12 @@
   },
   "tests": {
     "before": "231 passed",
-    "after": "238 passed",
+    "after": "239 passed",
     "added": [
       "test_real_20261201_merges_no_longer_change_site_fingerprints[5 merges]",
       "test_site_fingerprint_binds_statement_and_names_it_uses_only",
-      "test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent"
+      "test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+      "test_site_fingerprint_preserves_binding_order_and_control_dependencies"
     ],
     "changed_assertions": [
       {
@@ -136,5 +137,11 @@
     "unchanged_and_passing": "every other existing guard case (new import/path/walk reader, retargeted walk root, future candidate under a scanned subtree, compact non_reader_audit new/removed/changed, selector reader-audit cases)",
     "deleted": []
   },
-  "follow_up_acceptance_7": "Pending: after merge, report over the first five merged pull requests touching files with audited sites how many changed the inventory and that none conflicted on it. Until then the chain is reported as merged, not accepted. Hosted verification is left to the operator acceptance task."
+  "follow_up_acceptance_7": "Pending: after merge, report over the first five merged pull requests touching files with audited sites how many changed the inventory and that none conflicted on it. Until then the chain is reported as merged, not accepted. Hosted verification is left to the operator acceptance task.",
+  "review_repair_r1_r2": {
+    "R1": "definitions now carry enclosing control-flow headers and are hashed in source order (outer scope first), so swapped root reassignments and if False/True guards change the fingerprint",
+    "R2": "shell fingerprint follows variable definitions transitively and keeps file order",
+    "inventory": "fingerprints regenerated for 18 retained + 296 non-reader rows (row counts unchanged)",
+    "regression": "test_site_fingerprint_preserves_binding_order_and_control_dependencies"
+  }
 }
