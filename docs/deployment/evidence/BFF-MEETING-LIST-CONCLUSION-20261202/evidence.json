@@ -1,0 +1,74 @@
+{
+  "task_id": "BFF-MEETING-LIST-CONCLUSION-20261202",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "date": "2026-12-02",
+  "repository": "ajoe734/pantheon",
+  "merge_target": "dev",
+  "scope": "Stored-synthesis conclusion and noted-topic BFF response shaping only",
+  "problem_class": {
+    "class": "RC6",
+    "work_package": "WP6.1",
+    "register_reference": "https://github.com/ajoe734/pantheon/pull/8212",
+    "register_state_at_inspection": "OPEN; diff contains the task's Meeting Center history-card row; no register edit in this task",
+    "frontend_consumer": "FE-MEETINGS-CENTER-CARD-READABLE-20261202"
+  },
+  "recorded_shape_provenance": "Fields transcribed from the supervisor task brief's recorded 2026-12-01 hosted observations on BFF 974ba2921; no VM, SSH, operator key or hosted read performed by this worker. Fixture mutations are labelled as derived cases, not hosted observations.",
+  "functional_results": {
+    "mtg-b6daec0bc86b1651": {
+      "outcome_preserved": "completed_no_proposal",
+      "conclusion": {"proposal_count": 0, "adopted_action_count": 0, "rejected_action_count": 1, "has_dissent_memo": true, "convened_by_kind": "operator"},
+      "conclusion_compact_json_bytes": 125,
+      "topic_summary": {"kind": "optimisation_review", "subject_persona_id": "persona-2448c7053e33ea48da47", "period": null, "lesson_count": 4, "has_note": true},
+      "topic_preserved": true
+    },
+    "mtg-c7bc36c4e4522551": {
+      "outcome_preserved": "REVIEW",
+      "conclusion": {"proposal_count": 0, "adopted_action_count": 0, "rejected_action_count": 1, "has_dissent_memo": true, "convened_by_kind": null},
+      "conclusion_compact_json_bytes": 119,
+      "convener_note": "The brief does not supply this row's convened_by; the fixture leaves it absent rather than inventing a hosted value. Known stored kinds are preserved by the projection."
+    },
+    "coverage": [
+      "Same conclusion in list items and data.items, detail and detail.data; input not mutated",
+      "Counts use stored synthesis arrays even when top-level arrays disagree; positive adoption and proposal counts covered by a labelled derived shape",
+      "Absent, null and non-object synthesis return null; empty object returns zeros; missing/non-list count fields return zero",
+      "Dissent requires a nonblank string memo id; object-valued or blank memo fields return false",
+      "Known pool and optimisation templates accept appended notes, including multiline text; plain templates have has_note false; unrelated or prefixed free text returns null",
+      "Conclusion contains only five fixed scalar fields; arbitrary convener kinds become null; no memo id, proposal id, action id, reason or private text copied into the conclusion",
+      "List projection and detail projection together make exactly their two existing owner GETs in the request-spy test"
+    ]
+  },
+  "existing_assertion_changes": [
+    "test_topic_templates_parse_structured retains both exact dictionary comparisons and adds has_note: false to each expected summary; all existing fields and free-text/null assertions remain enforced. No existing test weakened or deleted."
+  ],
+  "validation": [
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/meetings/test_client_conclusion.py", "exit_code": 0, "result": "23 passed in 3.71s"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings", "exit_code": 0, "result": "23 passed in 3.96s"}
+  ],
+  "runtime_budget": {
+    "cadence": "Only on existing meeting list/detail responses; no recurring job",
+    "additional_owner_requests_per_response": 0,
+    "additional_writers": 0,
+    "additional_jobs": 0,
+    "persistent_size_bytes": 0,
+    "persistent_object_count": 0,
+    "growth_per_day_bytes": 0,
+    "storage_cap_bytes": 0,
+    "cleanup": "No persistent output to clean; response objects released with the existing request",
+    "conclusion_field_count": 5,
+    "count_bound": "Exact len(list), at most sys.maxsize (9223372036854775807 on the tested 64-bit interpreter); no truncation of valid counts",
+    "convened_by_kind_bound": "persona | operator | agora_user | trader | null; longest string 10 ASCII characters",
+    "maximum_conclusion_compact_json_bytes": 182,
+    "maximum_conclusion_default_json_bytes": 191,
+    "size_measurement": "UTF-8 len(json.dumps(conclusion, separators=(',', ':')).encode()); maximum uses sys.maxsize for all three counts, false for the boolean and agora_user for the kind",
+    "hosted_scale_example": "For a 100-row page, <=39200 extra compact JSON bytes including the conclusion key and a separator in both existing list aliases; the recorded operator row adds 278 bytes across both aliases. Detail has the same two aliases. topic_summary adds a fixed has_note boolean; topic and existing summary fields retain their previous storage and response bounds.",
+    "computation": "Three list lengths plus fixed scalar checks per row; no traversal or copy of synthesis entries for the new conclusion; existing topic regex now matches a prefix",
+    "storage_manifest_registration": "Not applicable: no new writer"
+  },
+  "hosted_acceptance": {
+    "status": "pending_operator_acceptance_after_release",
+    "instructions": "Coordinator/operator uses the existing authenticated read-only GET /bff/management/meetings and meeting detail on a release containing this task; verify W49 counts and the noted topic_summary, record exact served manifest and identities. Do not report accepted from these local tests.",
+    "worker_performed_hosted_access": false
+  },
+  "residual_findings": []
+}
