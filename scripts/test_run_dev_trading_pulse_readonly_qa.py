@@ -472,6 +472,98 @@ def test_exact_scope_groups_and_stage_wide_eligible_denominator(tmp_path, field,
     assert [row["pnl"] for row in src["rows"]] == [1, 2, 3]
 
 
+def test_default_classifier_excludes_active_non_trading_binding_before_telemetry_read(tmp_path):
+    people = [
+        {"persona_id": "p1", "tenant_id": T, "name": "澄川"},
+        {"persona_id": "p2", "tenant_id": T, "name": "青禾"},
+        {"persona_id": "p3", "tenant_id": T, "name": "衡岳"},
+        {"persona_id": "agora-servant", "tenant_id": T, "name": "Agora Servant",
+         "metadata": {"persona_class": "agora_servant"}},
+        {"persona_id": "p-probe", "tenant_id": T, "name": "Release Probe",
+         "metadata": {"is_probe": True}},
+        {"persona_id": "px", "tenant_id": "other", "name": "Foreign"},
+    ]
+    bindings = [
+        {**BINDINGS[0], "persona_id": f"p{i}", "runtime_id": f"rt-{i}", "runtime_binding_id": f"rb-{i}"}
+        for i in (1, 2, 3)
+    ] + [
+        {"persona_id": "agora-servant", "runtime_id": "rt-persona-paper-servant",
+         "runtime_binding_id": "rb-servant", "status": "active", "deployment_mode": "paper",
+         "metadata": {"tenant_id": T, "book_kind": "trader_servant_paper_book", "paper_only": True}},
+        {"persona_id": "p-probe", "runtime_id": "rt-probe", "runtime_binding_id": "rb-probe",
+         "status": "active", "deployment_stage": "paper", "tenant_id": T, "strategy_id": "s1"},
+        {"persona_id": "px", "runtime_id": "rt-foreign", "runtime_binding_id": "rb-foreign",
+         "status": "active", "deployment_stage": "paper", "tenant_id": "other", "strategy_id": "s1"},
+    ]
+    raw = {f"rt-{i}": {**copy.deepcopy(LEDGER), "binding_id": f"rb-{i}", "pnl": float(i)} for i in (1, 2, 3)}
+
+    class RosterNet(Net):
+        def __call__(self, url, method, headers, body, timeout):
+            path = url.split("mvl-cap.tw", 1)[1]
+            if path == "/api/v1/personas":
+                self.calls.append((method, url))
+                return 200, {"data": people}
+            if path == "/api/v1/runtime-bindings":
+                self.calls.append((method, url))
+                return 200, {"data": bindings}
+            if path in ("/api/v1/telemetry/rt-persona-paper-servant/summary", "/api/v1/telemetry/rt-probe/summary"):
+                self.calls.append((method, url))
+                return 404, {"detail": "telemetry_unavailable"}
+            if path.startswith("/api/v1/telemetry/"):
+                self.calls.append((method, url))
+                assert method == "GET" and headers["Authorization"] == f"Bearer {TOKEN}"
+                return 200, {"data": raw[path.split("/")[-2]]}
+            return super().__call__(url, method, headers, body, timeout)
+
+    net, cli = RosterNet(), Cli()
+    # Use the real default _is_probe classifier (non_trading_identity_source then is_probe_or_test_persona).
+    ev = qa.Caller(make(tmp_path), ENV, http=net, cli_runner=cli).run()
+    assert ev["outcome"] == "pass", ev
+    assert ev["witness"]["persona_count"] == 3
+    assert ev["witness"]["runtime_count"] == 3
+    assert ev["witness"]["excluded_count"] == 2
+    assert not any("rt-persona-paper-servant" in url for _, url in net.calls)
+    assert not any("rt-probe" in url for _, url in net.calls)
+    assert not any("trading-pulse" in url for _, url in net.calls)
+    payload = json.loads(cli.calls[-1][1])
+    src = payload["sources"]
+    assert [(r["persona_id"], r["runtime_id"], r["binding_id"], r["underlying_symbol"], r["pnl_currency"], r["pnl"])
+            for r in src["rows"]] == [
+        ("p1", "rt-1", "rb-1", "2317.TWSE", "TWD", 1.0),
+        ("p2", "rt-2", "rb-2", "2317.TWSE", "TWD", 2.0),
+        ("p3", "rt-3", "rb-3", "2317.TWSE", "TWD", 3.0),
+    ]
+    assert all(r["fill_rate_state"] == "known" and r["filled_quantity"] == 0 and r["requested_quantity"] == 452
+               for r in src["rows"])
+    assert src["excluded"] == [
+        {"persona_id": "agora-servant", "persona_name": "Agora Servant", "runtime_id": "rt-persona-paper-servant"},
+        {"persona_id": "p-probe", "persona_name": "Release Probe", "runtime_id": "rt-probe"},
+    ]
+    assert src["pnl_groups"] == [{
+        "stage": "paper", "currency": "TWD", "period": START, "period_start_at": START,
+        "period_end_at": END, "as_of": END, "pnl_definition": "fill_cash_ledger_mark_to_market",
+        "value": 6.0, "covered_persona_count": 3, "eligible_persona_count": 3,
+    }]
+    assert payload["history"]["event_id"] == "ev1" and payload["history"]["reason_code"] == "insufficient_cash"
+    assert payload["history"]["submitted_to_broker"] is False
+
+
+@pytest.mark.parametrize("person,excluded", [
+    ({"persona_id": "nt-1", "name": "Servant", "metadata": {"persona_class": "agora_servant"}}, True),
+    ({"persona_id": "nt-2", "name": "Advisor", "metadata": {"persona_class": "agora_advisor"}}, True),
+    ({"persona_id": "nt-3", "name": "Risk Panel", "metadata": {"persona_class": "consult_panel"}}, True),
+    ({"persona_id": "nt-4", "name": "Private", "metadata": {"origin": "private_servant"}}, True),
+    ({"persona_id": "nt-5", "name": "User Private", "metadata": {"owner_scope": "user_private"}}, True),
+    ({"persona_id": "nt-6", "name": "Consult Policy", "consult_policy_id": "consult-panel.non-trading"}, True),
+    ({"persona_id": "nt-7", "name": "Agora No Exec",
+      "metadata": {"agora_user_id": "u-1", "execution_authority": "none"}}, True),
+    ({"persona_id": "pr-1", "name": "Probe", "data_scope": "test"}, True),
+    ({"persona_id": "p1", "tenant_id": T, "name": "澄川", "lifecycle_state": "paper_owner"}, False),
+])
+def test_default_classifier_matches_owner_non_trading_and_probe_rules(person, excluded):
+    assert qa._is_probe(person) is excluded
+
+
 def test_both_release_entrypoints_load_shared_facts_without_pythonpath(tmp_path):
     root = Path(__file__).resolve().parents[1]
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH" and not k.startswith("ACCEPTANCE_")}
@@ -480,6 +572,16 @@ def test_both_release_entrypoints_load_shared_facts_without_pythonpath(tmp_path)
     caller = subprocess.run([sys.executable, str(root / "scripts/run_dev_trading_pulse_readonly_qa.py"), "--help"],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
     assert caller.returncode == 0, caller.stderr
+    classifier = subprocess.run(
+        [sys.executable, "-c",
+         f"import importlib.util; s = importlib.util.spec_from_file_location('qa', {str(root / 'scripts/run_dev_trading_pulse_readonly_qa.py')!r}); "
+         "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+         "assert m._is_probe({'persona_id': 's', 'metadata': {'persona_class': 'agora_servant'}}) is True; "
+         "assert m._is_probe({'persona_id': 'p', 'data_scope': 'test'}) is True; "
+         "assert m._is_probe({'persona_id': 't', 'name': '澄川'}) is False"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert classifier.returncode == 0, classifier.stderr
     stage = subprocess.run([str(root / "acceptance/probes/trading-pulse-operator")],
                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
     assert stage.returncode == 77, stage.stderr
