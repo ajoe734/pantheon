@@ -2,13 +2,14 @@
   "schema_version": "pantheon.task-evidence.v1",
   "task_id": "PAPER-SUBMISSION-NO-TRADE-ORDER-STATUS-20261202",
   "prepared_on": "2026-12-02",
-  "owner": "Codex",
+  "owner": "Antigravity",
+  "previous_owner": "Codex",
   "reviewer": "Claude2",
   "register_class": "RC6",
   "work_package": "WP6.1/WP6.3 trade journey abnormal/no-trade reasons",
   "coordinator": "fb22ff9f",
   "runtime_domain": "77b586b6",
-  "base_dev_commit": "03152507ee1dc5082545de37e78b81cfd108f933",
+  "base_dev_commit": "b509b59f5d030f9ee6cbdf4563322965c42cc790",
   "source_status": "validated_locally_pending_ci_and_independent_review",
   "review_decision": "pending_assigned_reviewer",
   "delivery_claim": "Source implementation only; not merged, deployed or accepted at manifest preparation. Hosted acceptance stays waiting until a natural post-release event exists.",
@@ -111,6 +112,53 @@
       }
     ],
     "review": "Fresh head requires a new handoff and Claude2 exact-head approval; earlier review proof is not reused. New CI results remain required."
+  },
+  "ci_return_smoke_20261202": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8214",
+    "returned_head": "c271e48be8a6ffed48a4c9a8aef96d49a0235cfe",
+    "failed_check": "Smoke acceptance",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/46782650959/job/143126862746",
+    "terminal_result": "Source ingestion 4-shard run: 3510 collected; shards 0, 2, 3 exited 0; shard 1 exited 1 with 2 failed, 773 passed: test_hypothesis_compiler.py::test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_metric and test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry_and_metric. All other required checks (Commit trailers, Runtime mirror guard, Service suites, Test inventory guard, Test sweep) passed.",
+    "root_cause": "Stale base commit 03152507e pre-dated PR #8211 (CI-L2-HOSTED-PROBE-FIXTURE-CLOCK-20261202, commit 8ae0f93f6, merged to dev at b509b59f5 on 2026-12-02T01:05:20Z), which pinned ledger.utc_day in those two tests after the UTC day rollover to 2026-12-02.",
+    "repair": "Merged origin/dev (b509b59f5d030f9ee6cbdf4563322965c42cc790) into task/PAPER-SUBMISSION-NO-TRADE-ORDER-STATUS-20261202 at 9dd9e31e4. Production and task test diffs against origin/dev remain unchanged (+6 production lines in 3 noop_meta dicts, +262 test lines).",
+    "validation": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py",
+        "exit_code": 0,
+        "result": "Worktree-scoped .venv-pantheon provisioned and verified from foreign cwd without PYTHONPATH."
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_hypothesis_compiler.py -k \"test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_metric or test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry_and_metric\" --tb=short",
+        "exit_code": 0,
+        "result": "2 passed, 56 deselected in 3.22s."
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_hypothesis_compiler.py --tb=short",
+        "exit_code": 0,
+        "result": "58 passed, 2 existing warnings in 6.92s."
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --tb=short",
+        "exit_code": 0,
+        "result": "1 passed in 60.33s; build-input-inventory.json unchanged."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py --tb=short",
+        "exit_code": 0,
+        "result": "171 passed, 44 existing warnings, 50 subtests passed in 35.91s."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_submission_no_trade_projection.py services/trade_journey/test_canonical_paper_lifecycle_integration.py services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_materializer.py services/trade_journey/test_telemetry_bridge.py --tb=short",
+        "exit_code": 0,
+        "result": "204 passed, 1 existing warning in 37.36s; real PostgreSQL and BFF roundtrips executed."
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev && git diff --check origin/dev..HEAD",
+        "exit_code": 0,
+        "result": "production +6/-0, test +262/-0, docs/evidence +261/-0 before this manifest update; no whitespace errors."
+      }
+    ],
+    "review": "Fresh head after origin/dev sync requires a new owner handoff and Claude2 exact-head approval; hosted AC8 remains waiting."
   },
   "verification_iterations": [
     "Initial focused run exposed a test risk-gate fixture missing decision_id; fixture corrected.",
