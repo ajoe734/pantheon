@@ -166,3 +166,25 @@ def test_replacement_resume_is_visible_to_next_producer_read(pause_world, monkey
     assert resumed["status"] == "active"
     assert resumed["metadata"]["session_admission"]["pause_policy"] is None
     assert [b["binding_id"] for b in fetch() if b["status"] == "active"] == [child["binding_id"]]
+
+
+def test_operator_window_survives_resume_market_clocks_and_next_pause(pause_world):
+    w = pause_world
+    _execute(w, "PausePaperRuntime")
+    paused = w.client.get(w.binding.binding_id)
+    window = paused["metadata"]["operator_pause_window"]
+    assert window["paused_at"] == paused["metadata"]["session_admission"]["paused_at"]
+    assert window["paused_by"] == "pantheon-dev-operator-a"
+    assert window["resumed_at"] is None
+    _execute(w, "ResumePaperRuntime")
+    resumed = w.client.get(w.binding.binding_id)["metadata"]["operator_pause_window"]
+    assert resumed["paused_at"] == window["paused_at"]
+    assert resumed["resumed_at"] and resumed["resumed_by"] == "pantheon-dev-operator-a"
+    w.service.transition(w.binding.binding_id, "pending_pause", metadata_patch={
+        "session_admission": {"reason_code": "market_input_stale", "paused_at": "2026-12-02T05:30:00Z"}})
+    w.service.transition(w.binding.binding_id, "paused")
+    assert w.client.get(w.binding.binding_id)["metadata"]["operator_pause_window"] == resumed
+    _execute(w, "PausePaperRuntime")
+    second = w.client.get(w.binding.binding_id)["metadata"]["operator_pause_window"]
+    assert second["resumed_at"] is None and second["resumed_by"] is None
+    assert second["paused_at"] >= resumed["resumed_at"]
