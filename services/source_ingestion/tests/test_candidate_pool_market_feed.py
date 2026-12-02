@@ -46,6 +46,36 @@ def test_builds_a_market_the_screen_accepts(tmp_path):
     assert bar["traded_value"] == 100000 and bar["suspended"] is False and bar["available_time"]
 
 
+@pytest.mark.parametrize("reader_mode", ["run_files", "daily_bars"])
+def test_hosted_shape_lettered_universe_is_identical_in_paper_and_research(tmp_path, monkeypatch, reader_mode):
+    """Hosted boundary shape: 1,429 codes, including 144 lettered codes; no alias collides."""
+    import re
+    from services.research.template_demand_search import market_from_dataset
+    from services.research.tests.test_governed_market_dataset import store_from_records
+
+    symbols = [f"{1000 + i}.TW" for i in range(1285)] + [f"{10000 + i}B.TWO" for i in range(144)]
+    symbols[0], symbols[1] = "00631.TW", "00631L.TW"
+    # Keep the hosted total at 144 lettered codes, including the collision regression above.
+    symbols[-1] = "2887.TW"
+    days = ["2026-10-29", "2026-10-30"]
+    records = [{"instrument": s, "date": d, "open": 99.0, "high": 101.0, "low": 98.0,
+                "close": 100.0, "volume": 1000.0, "traded_value": 10_000_000.0,
+                "available_time": f"{d}T11:00:00Z"} for s in symbols for d in days]
+    dataset = {"records": records, "source_dataset_refs": ["fixture:hosted-boundary-shape"]}
+    research = market_from_dataset(dataset, root=tmp_path)
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", reader_mode)
+    if reader_mode == "daily_bars":
+        store_from_records(tmp_path, records)
+    else:
+        _write(tmp_path, [_row(r["instrument"], r["date"], r["close"], value=r["traded_value"])
+                          for r in records])
+    paper = feed.build_candidate_pool_market(tmp_path, INPUTS)
+    before = sum(bool(re.fullmatch(r"[0-9]{4,6}\.(TW|TWO)", s)) for s in symbols)
+    assert before == 1285 and len(paper["symbols"]) == 1429
+    assert set(_market(paper)[1]) == set(_market(research)[1]) == set(symbols)
+    assert "00631.TW" in paper["symbols"] and "00631L.TW" in paper["symbols"]
+
+
 def test_zero_volume_is_suspended_and_missing_volume_is_not_imputed(tmp_path):
     rows = [_row("2330.TW", "2026-10-30", 10, volume=0), _row("2317.TW", "2026-10-30", 10)]
     del rows[1]["metadata"]["normalized_row"]["volume"], rows[1]["metadata"]["normalized_row"]["value"]
