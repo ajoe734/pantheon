@@ -79,6 +79,54 @@ AFTERNOON_SCHEDULES = frozenset({"30 10 * * 1-5", "30 12 * * 1-5"})
 BROKER_RESUME_SCHEDULES = frozenset({"30 11,13 * * 1-5"})
 FINMIND_PROFILES = frozenset(c for c in PROFILE_HOSTS if c.startswith("tw-finmind-"))
 DEFAULT_RUN_MAX_RECORDS = 500
+# Dedicated broker pre-lease admission reserves profile + restore + orchestration + lease TTL headroom.
+DEDICATED_BROKER_LEASE_BUDGET_SECONDS = 3900
+# Post-lease dedicated broker step re-check preserves the 600s restore margin; per-request loop checks reserve + 600s.
+DEDICATED_BROKER_STEP_WINDOW_BUDGET_SECONDS = 600
+# Manual workflow_dispatch short broker leg reserves its 15-minute step (900s) plus 10-minute restore (600s).
+MANUAL_BROKER_WINDOW_BUDGET_SECONDS = 900 + 600
+
+
+def _current_utc_time(now: datetime | None = None) -> datetime:
+    if now is not None:
+        return now.astimezone(timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def _broker_collection_window_open(stamp: datetime, budget_seconds: float) -> bool:
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
+
+    return broker_collection_window_open(stamp, budget_seconds)
+
+
+def broker_window_open_for_schedule(
+    schedule: str,
+    *,
+    now: datetime | None = None,
+    phase: str = "step",
+) -> bool:
+    """Return whether the broker leg for ``schedule`` is eligible in the current collection window.
+
+    ``phase="lease"`` applies the full 3900s pre-lease admission budget for dedicated broker crons.
+    ``phase="step"`` applies the post-lease restore margin for dedicated broker crons and the 1500s
+    short-step+restore budget for manual workflow_dispatch (empty schedule). Non-broker schedules
+    never run the broker leg.
+    """
+    schedule = (schedule or "").strip()
+    if schedule in BROKER_RESUME_SCHEDULES:
+        budget = (
+            DEDICATED_BROKER_LEASE_BUDGET_SECONDS
+            if phase == "lease"
+            else DEDICATED_BROKER_STEP_WINDOW_BUDGET_SECONDS
+        )
+    elif schedule == "":
+        budget = MANUAL_BROKER_WINDOW_BUDGET_SECONDS
+    else:
+        return False
+    return _broker_collection_window_open(_current_utc_time(now), budget)
 
 
 def _profile_max_records(connector: str) -> int:
@@ -92,19 +140,27 @@ def _profile_max_records(connector: str) -> int:
     return int(profile.get("max_records", DEFAULT_RUN_MAX_RECORDS))
 
 
-def plan_run(schedule: str, finmind_token_present: bool) -> dict[str, object]:
+def plan_run(
+    schedule: str,
+    finmind_token_present: bool,
+    *,
+    now: datetime | None = None,
+) -> dict[str, object]:
     """Profiles, egress union and FinMind token flag of one run of the given cron schedule.
 
-    Morning crons skip the FinMind steps, afternoon crons run fundamentals only, a manual
-    dispatch (empty schedule) runs everything. FinMind profiles without the secret are skipped by their
-    steps (missing_credential) and so do not count.
+    Morning crons skip the FinMind steps, afternoon crons run fundamentals only, dedicated broker
+    crons run only the broker profile, and a manual dispatch (empty schedule) runs all eligible
+    profiles while suppressing the broker profile outside its allowed collection window. FinMind
+    profiles without the secret are skipped by their steps (missing_credential) and so do not count.
     """
     schedule = (schedule or "").strip()
+    broker_window_open = broker_window_open_for_schedule(schedule, now=now, phase="step")
     profiles = [
         c for c in PROFILE_HOSTS
         if not (schedule in BROKER_RESUME_SCHEDULES and c != "tw-finmind-broker-daily-report")
         and not (schedule in MORNING_SCHEDULES and c in FINMIND_PROFILES)
         and not (schedule in AFTERNOON_SCHEDULES and (c not in FINMIND_PROFILES or c == "tw-finmind-broker-daily-report"))
+        and not (c == "tw-finmind-broker-daily-report" and not broker_window_open)
         and not (c in FINMIND_PROFILES and not finmind_token_present)
     ]
     hosts: list[str] = []
@@ -119,6 +175,7 @@ def plan_run(schedule: str, finmind_token_present: bool) -> dict[str, object]:
         "profiles": profiles,
         "hosts": ",".join(hosts),
         "finmind": any(c in FINMIND_PROFILES for c in profiles),
+        "broker_window_open": broker_window_open,
         "max_records": max([DEFAULT_RUN_MAX_RECORDS] + [_profile_max_records(c) for c in profiles]),
     }
 
@@ -261,8 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--broker-prelease-python", action="store_true")
     parser.add_argument("--broker-lease-window", metavar="SCHEDULE", default=None)
-    parser.add_argument("--broker-step-window", action="store_true",
-                        help="check the dispatched short broker profile immediately before collection")
+    parser.add_argument("--broker-step-window", metavar="SCHEDULE", default=None)
     parser.add_argument("--plan", metavar="SCHEDULE", default=None, help="print the bounded runtime plan (GITHUB_OUTPUT lines) for this cron schedule and exit")
     parser.add_argument("--finmind-token-present", action="store_true")
     parser.add_argument("--outcomes-dir", type=Path, default=None)
@@ -273,28 +329,22 @@ def main(argv: list[str] | None = None) -> int:
         print(broker_prelease_python())
         return 0
     if args.broker_lease_window is not None:
-        # Dispatches must acquire the lease for official refresh even in broker quiet hours.
-        if args.broker_lease_window in BROKER_RESUME_SCHEDULES:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-            from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
-            # Includes profile, restore, SSH setup, heartbeat stop and release/TTL headroom.
-            budget = 3900
-            if not broker_collection_window_open(datetime.now(timezone.utc), budget):
+        schedule = args.broker_lease_window.strip()
+        if schedule in BROKER_RESUME_SCHEDULES:
+            if not broker_window_open_for_schedule(schedule, phase="lease"):
                 print("Broker collection lease not acquired: quiet or market window")
                 return 75
         return 0
-    if args.broker_step_window:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
-        # Short profile (900s including startup/collection) plus the existing 600s restore reserve.
-        if not broker_collection_window_open(datetime.now(timezone.utc), 900 + 600):
-            print("broker window closed: quiet or market window")
+    if args.broker_step_window is not None:
+        if not broker_window_open_for_schedule(args.broker_step_window, phase="step"):
+            print("FinMind broker refresh skipped: quiet or market window")
             return 75
         return 0
     if args.plan is not None:
         plan = plan_run(args.plan, args.finmind_token_present)
         print(f"hosts={plan['hosts']}")
         print(f"finmind={'true' if plan['finmind'] else 'false'}")
+        print(f"broker_window_open={'true' if plan['broker_window_open'] else 'false'}")
         print(f"max_records={plan['max_records']}")
         return 0
     if args.outcomes_dir is None:
