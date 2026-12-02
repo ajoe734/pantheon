@@ -496,7 +496,7 @@ def test_ineligible_with_valid_evidence_is_still_model_input():
 
 
 @pytest.mark.parametrize("eligible", [True, "false", 0, None, "absent"])
-def test_non_strict_false_eligibility_with_missing_evidence_degrades(tmp_path, eligible):
+def test_any_eligibility_with_missing_evidence_skips_only_that_row(tmp_path, eligible):
     bad = _skipped("p0")
     if eligible == "absent":
         del bad["eligible"]
@@ -504,8 +504,12 @@ def test_non_strict_false_eligibility_with_missing_evidence_degrades(tmp_path, e
         bad["eligible"] = eligible
     fetch, log = _fetch([bad, _item("p1")], [_rec("p1")])
     out = _run(tmp_path, fetch)
-    assert out["status"] == "degraded" and out["created"] == 0 and _proposals(log) == []
-    assert not [u for u, _ in log if "/structured" in u]
+    # EVALUATOR-LEDGER-RANKING-ADMISSION-20261201 AC2: a row without evidence refs no longer degrades the whole run;
+    # it yields no advice, a persisted reason, and the other rows still produce theirs.
+    assert out["status"] == "ok" and out["created"] == 1
+    assert out["skipped_rows"] == [{"persona_id": "p0", "reason": "no_evidence_refs"}]
+    saved = next(iter(pea.Store(tmp_path / "state.json").load()["results"].values()))
+    assert saved["skipped_rows"] == out["skipped_rows"] and all(r["persona_id"] == "p1" for r in saved["items"])
 
 
 def test_all_excluded_is_degraded_without_provider(tmp_path):
@@ -1040,3 +1044,108 @@ def test_real_postgres_ranking_to_each_owner_over_http(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# --- EVALUATOR-LEDGER-RANKING-ADMISSION-20261201 -------------------------------------------------------------
+# Hosted row shape (BFF-COCKPIT-TRADING-OVERVIEW-20261201 evidence): three ledger-ranked paper_owner trading
+# personas; the paper fleet reconciler pauses every binding with market_input_stale outside market hours, so the
+# BFF stage reads not_running while the rank and ledger evidence refs stay present.
+HOSTED = [("persona-hengyue", 1, 78.0), ("persona-chengchuan", 2, 61.0), ("persona-qinghe", 3, 52.0)]
+
+
+def _hosted(pid, rank, score, **over):
+    return {**_item(pid, score=score), "rank": rank, "stage": "not_running", "owner_lifecycle_state": "paper_owner",
+            "telemetry_resolution": "missing", "source_confidence": "formal", "deployment_stage": "none",
+            "binding_state": "paused", "pause_reason_code": "market_input_stale", "trading_scope_admitted": True,
+            "components": {"risk_score": 70, "execution_score": 75, "activity_score": 60}, **over}
+
+
+def test_hosted_three_paused_traders_persist_one_run_by_the_unchanged_table(tmp_path):
+    rows = [_hosted(*h) for h in HOSTED]
+    fetch, log = _fetch(rows, [])
+    out = _run(tmp_path, fetch)
+    assert out["status"] == "ok" and out["skipped_rows"] == []
+    saved = next(iter(pea.Store(tmp_path / "state.json").load()["results"].values()))
+    by = {}
+    for rec in saved["items"]:
+        by.setdefault(rec["persona_id"], set()).add(rec["action_id"])
+    # 78/risk 70 clears the strong rule; 61 matches no rule (no advice); 52 trips the weak-score rules only.
+    assert by == {"persona-hengyue": {"increase_research_budget", "grant_tool_access"},
+                  "persona-qinghe": {"reduce_capital_access", "require_retraining"}}
+    assert saved["mapping_version"] == pea.MAPPING_VERSION
+    assert saved["paper_persona_ids"] == sorted(p for p, _, _ in HOSTED)
+    assert set(saved["paper_population_basis"].values()) == {"market_input_pause"}
+
+
+def test_one_row_with_invalid_metrics_is_skipped_with_a_reason_and_the_others_still_advise(tmp_path):
+    rows = [_hosted(*h) for h in HOSTED]
+    rows[1] = {**rows[1], "components": {}}
+    fetch, _ = _fetch(rows, [])
+    out = _run(tmp_path, fetch)
+    assert out["status"] == "ok"
+    assert out["skipped_rows"] == [{"persona_id": "persona-chengchuan", "reason": "missing_or_invalid_ranking_metrics"}]
+    saved = next(iter(pea.Store(tmp_path / "state.json").load()["results"].values()))
+    assert saved["skipped_rows"] == out["skipped_rows"]
+    assert {r["persona_id"] for r in saved["items"]} == {"persona-hengyue", "persona-qinghe"}
+
+
+def test_missing_runtime_monitoring_is_admitted_only_for_a_ranked_eligible_ledger_row():
+    ok = _hosted("persona-hengyue", 1, 78.0)
+    unranked = {**_hosted("persona-x", 2, 50.0), "rank": None}
+    fetch, _ = _fetch([ok, unranked], [])
+    skipped = []
+    got, _ = pea.collect_evidence("http://bff", QUARTER, {}, fetch, skipped)
+    assert [i["persona_id"] for i in got] == ["persona-hengyue"]
+    assert skipped == [{"persona_id": "persona-x", "reason": "evidence_unavailable"}]
+
+
+def test_paper_population_keeps_paper_owner_traders_and_excludes_retired_probe_and_non_trading():
+    traders = [_hosted(*h) for h in HOSTED]
+    retired = {**_hosted("persona-old", 9, 10.0), "stage": "retired", "owner_lifecycle_state": "retired"}
+    probe = {**_hosted("persona-release-probe", 8, 10.0), "name": "release acceptance probe"}
+    non_trading = {**_hosted("persona-agora", 7, 10.0), "trading_scope_admitted": False,
+                   "exclusion_codes": ["outside_trading_scope"]}
+    retired_binding = {**_hosted("persona-rb", 6, 10.0), "binding_state": "retired"}
+    consultable = {**_hosted("persona-c", 5, 10.0), "owner_lifecycle_state": "consultable"}
+    assert [r["persona_id"] for r in traders if pea.is_paper_population(r)] == [p for p, _, _ in HOSTED]
+    for row in (retired, probe, non_trading, retired_binding, consultable):
+        assert not pea.is_paper_population(row), row["persona_id"]
+    operator = {**traders[0], "pause_reason_code": "operator_requested_pause"}
+    assert pea.paper_population_basis(operator) == "operator_pause"  # counted, and stated explicitly per row
+    assert pea.paper_population_basis({**traders[0], "stage": "paper_running"}) == "binding_running"
+
+
+def _closed_quarter_rows(**over):
+    rows = []
+    for pid, rank, _ in HOSTED:
+        row = _hosted(pid, rank, 95.0 - rank, **over)
+        full = _promotion_item(pid, score=95 - rank, rank=rank)
+        rows.append({**full, **{k: row[k] for k in ("stage", "owner_lifecycle_state", "telemetry_resolution",
+                                                    "binding_state", "pause_reason_code", "trading_scope_admitted")}})
+    return rows
+
+
+def test_closed_quarter_with_all_three_bindings_market_input_paused_nominates_unique_rank_one():
+    rows = _closed_quarter_rows()
+    assert {r["stage"] for r in rows} == {"not_running"}
+    candidate, summary = pea.nomination_rule(rows, QUARTER, min_days=30, min_orders=20)
+    assert summary.get("reason") != "no_paper_personas"
+    assert candidate is not None and candidate["persona_id"] == "persona-hengyue"
+    assert summary["persona_id"] == "persona-hengyue" and summary["rank"] == 1
+
+
+def test_closed_quarter_sample_threshold_is_unchanged_for_paused_paper_traders():
+    candidate, summary = pea.nomination_rule(_closed_quarter_rows(), QUARTER, min_days=31, min_orders=20)
+    assert candidate is None and summary["reason"] == "insufficient_quarter_sample"
+    nobody = [{**r, "owner_lifecycle_state": "consultable"} for r in _closed_quarter_rows()]
+    assert pea.nomination_rule(nobody, QUARTER, min_days=30, min_orders=20)[1]["reason"] == "no_paper_personas"
+
+
+def test_state_file_budget_with_three_hosted_traders_is_bounded_by_existing_retention(tmp_path):
+    """AC6: no new writer; the existing single state file stays bounded by MAX_SNAPSHOTS_KEPT per quarter."""
+    fetch, _ = _fetch([_hosted(*h) for h in HOSTED], [])
+    assert _run(tmp_path, fetch)["status"] == "ok"
+    one_snapshot = (tmp_path / "state.json").stat().st_size
+    print("STATE_BYTES_ONE_SNAPSHOT", one_snapshot)
+    assert one_snapshot < 8192
+    assert one_snapshot * pea.MAX_SNAPSHOTS_KEPT < 256 * 1024  # worst case: every retained snapshot is distinct
