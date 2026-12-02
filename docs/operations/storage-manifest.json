@@ -4816,7 +4816,7 @@
     "file": "services/telemetry/heartbeat_retention.py"
    },
    "bound_status": "bounded",
-   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~3.89 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
+   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~4.81 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
    "cleanup": "updated in place via ON CONFLICT (rule_name, group_key) DO UPDATE so superseded anchors never accumulate; automatically cleared and rebuilt in bounded 5000-row ingested_seq chunks by sync_protected_telemetry_anchors if missing, truncated, or stale",
    "growth_driver": "bounded incremental 14-day retention anchor cache maintained by sync_protected_telemetry_anchors in services/telemetry/heartbeat_retention.py (one row per active anchor key; overwrites in place when newer rows arrive)",
    "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
@@ -5728,7 +5728,7 @@
     "file": "services/telemetry/heartbeat_retention.py"
    },
    "bound_status": "bounded",
-   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~3.89 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
+   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~4.81 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
    "cleanup": "updated in place via ON CONFLICT (rule_name, group_key) DO UPDATE so superseded anchors never accumulate; automatically cleared and rebuilt in bounded 5000-row ingested_seq chunks by sync_protected_telemetry_anchors if missing, truncated, or stale",
    "growth_driver": "owner-store incremental 14-day retention anchor cache maintained by sync_protected_telemetry_anchors in services/telemetry/heartbeat_retention.py (one row per active anchor key; overwrites in place when newer rows arrive)",
    "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
