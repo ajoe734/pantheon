@@ -3000,6 +3000,13 @@
       "rationale": "Composed HTTP read fanout over local real-shape owner and provisioning fixtures; no main globals."
     },
     {
+      "file": "tests/test_cockpit_hosted_scale_routes.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201: hosted-scale control-room fixture, compact cockpit human_inbox embed, cached data-sources summary, deterministic owner/projection counts, and payload parity without main imports."
+    },
+    {
       "file": "tests/test_cockpit_idle_and_routes_cpu.py",
       "layer": "router",
       "imports_main": false,
