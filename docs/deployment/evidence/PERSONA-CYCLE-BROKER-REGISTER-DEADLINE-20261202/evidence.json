@@ -1,7 +1,7 @@
 {
   "task_id": "PERSONA-CYCLE-BROKER-REGISTER-DEADLINE-20261202",
   "problem_class": "RC2 WP2.3 a persona's day; persona-loop domain",
-  "source_status": "implemented; independent review pending",
+  "source_status": "local validation passed; ready for independent exact-head review",
   "registration_timeout_seconds": 90,
   "covered_adapter_bounds_seconds": {
     "main._gateway_state_agent_runner": 60,
@@ -14,7 +14,33 @@
     "Registration duration is measured in a finally block for success and failure, independently for initial and revision turns.",
     "Registration failures retain tool_broker_unavailable:broker_unreachable:TimeoutError; no retry or model turn is bought after a failed registration."
   ],
-  "local_validation": [],
+  "local_validation": [
+    {
+      "command": "timeout 180 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3 -m pytest integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py -q --disable-warnings --maxfail=2",
+      "exit_status": 0,
+      "result": "167 passed, 1 warning in 124.96s"
+    },
+    {
+      "command": "timeout 180 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3 -m pytest services/openclaw-gateway-adapter/test_persona_tool_broker.py -q --disable-warnings --maxfail=2",
+      "exit_status": 0,
+      "result": "43 passed, 4 skipped, 1 warning in 7.10s"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_status": 0,
+      "result": "382 entries; passed true; failures []"
+    },
+    {
+      "command": "python3 /tmp/test_persona_register_probe.py (local harness executes the committed probe_python in subprocesses against synthetic owner-envelope JSON)",
+      "exit_status": 0,
+      "result": "5 checks passed: three valid persona packets accepted; missing persona, missing elapsed, broker timeout and nonterminal packet each fail closed. This is local synthetic validation, not hosted proof."
+    },
+    {
+      "command": "git diff --check",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
   "runtime_budget": {
     "new_recurring_jobs": 0,
     "new_emitters": 0,
@@ -41,5 +67,13 @@
       "finding": "Every registration still spawns a Node CLI to read the entire agent registry (several hundred MB); already identified in task brief, outside timeout scope.",
       "disposition": "Handoff to persona-loop coordinator for RC3 register ownership; this change only covers existing registration bounds."
     }
-  ]
+  ],
+  "test_scenarios": {
+    "slow_registration_success": "Injected POST simulates 20 seconds (> old 15, < new 90), forwards to actual local adapter fixture; cycle proceeds and persisted packet reports 20000 ms.",
+    "registration_timeout": "Injected POST exceeds 90-second contract and raises TimeoutError at deadline; persisted packet reports 90000 ms and existing failure reason, no turn/proposals/retry.",
+    "real_transport_timeout": "Real local HTTP POST with response headers withheld is stopped by a scaled 0.05-second registration deadline and returns broker_unreachable:TimeoutError.",
+    "read_budget": "Registration stays 90 seconds while record reads retain both default 15 seconds and injected 2-second override.",
+    "revision": "Direct revision success/failure preserve separate 24000 ms timing without overwriting initial timing; ordinary full revision-cycle test persists both integer fields."
+  },
+  "base_refresh": "Rebased onto dev including #8260 problem-register row; refresh changed only docs/operations/problem-register.md, none of the tested product/test files."
 }
