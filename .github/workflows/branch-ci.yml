@@ -8,6 +8,15 @@ name: Branch CI Gate
 # The jobs "Commit trailers", "Runtime mirror guard", "Smoke acceptance" and
 # "Service suites" are the four required status checks on the dev branch
 # protection; master protection still requires only the first three.
+#
+# A pull request that changes only markdown no check reads (see
+# scripts/ci_docs_only_change.py, CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201) runs
+# "Commit trailers", "Runtime mirror guard" and, inside "Smoke acceptance",
+# only the dependency install and the build-input reader guard
+# (CI-READER-GUARD-ON-SCANNED-CHANGES-20261201 keeps that guard on every pull
+# request). Every other test job and Smoke step is skipped, and "Service
+# suites" passes with skipped legs. Pushes, including every dev merge, always
+# run everything.
 
 on:
   push:
@@ -199,9 +208,37 @@ jobs:
             echo "execute-plans is a separate repository; remove the embedded frontend mirror" >&2
             exit 1
           fi
+  # Not a required check. Its output is empty on pushes (job skipped) and when
+  # it fails, and every test job below then runs.
+  docs-only:
+    name: Classify docs-only change
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2  # the merge commit and both parents
+      - name: Classify the pull request diff
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  # Not required on dev branch protection; still runs unconditionally on every
+  # dev push (visible on the dev commit and gating dev-pair deploy), non-dev
+  # non-docs-only PRs, hotfix/publish/master pushes, and workflow_dispatch.
   packaging:
     name: Python packaging provision
     runs-on: ubuntu-24.04
+    needs:
+      - docs-only
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'dev') && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -269,7 +306,23 @@ jobs:
         with:
           python-version: "3.12"
 
+      # CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201: Smoke always starts, so the reader
+      # guard below runs on every pull request. On a docs-only answer every step
+      # except the dependency install and the reader guard is skipped; the steps
+      # gated on steps.boundary see its skipped, empty outputs and skip too. A
+      # failed or empty answer runs everything.
+      - name: Classify docs-only change
+        id: docs_only
+        continue-on-error: true
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
       - name: Provision real worker sandbox
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
         run: bash scripts/ci/provision_worker_sandbox.sh
 
@@ -279,24 +332,30 @@ jobs:
           python3 -m pip install -r requirements.txt
 
       - name: BFF test architecture gate
+        if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py
 
       - name: BFF tenant fallback audit gate
+        if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m pytest -q services/control-plane/bff/tests/test_tenant_fallback_audit.py
 
       - name: Verify workflow contract
+        if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision
 
-      # CI-READER-GUARD-ON-SCANNED-CHANGES-20261201: the build-input reader guard
-      # scans every non-test source file COPY . puts in the image, so any diff can
-      # change its result. No path or boundary condition: it runs on every pull
-      # request and fails it. On a push it reports but does not fail the run,
-      # because the dev pair selector reads the dev push Branch CI run conclusion.
+      # CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202 (operator decision 2026-12-02):
+      # the build-input reader guard runs unconditionally on every pull request
+      # and every dev push with no path or classification condition. It is
+      # advisory on every event (continue-on-error: true) so it writes its error
+      # annotation and step summary when the audit does not match without failing
+      # the job or workflow run. The dev pair selector reads this job's check-run
+      # annotations for the exact candidate head and fails open (does not skip)
+      # whenever the audit is not known to have matched.
       - name: Build-input reader inventory guard
-        continue-on-error: ${{ github.event_name == 'push' }}
+        continue-on-error: true
         env:
           EVENT: ${{ github.event_name }}
         run: |
@@ -316,6 +375,7 @@ jobs:
       # RC3 WP3.2: a persistent writer in code with no entry in docs/operations/storage-manifest.json
       # (or a manifest entry the code no longer has) fails the pull request.
       - name: Storage manifest check
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
         run: |
           python3 -m unittest scripts.test_check_storage_manifest
@@ -325,18 +385,21 @@ jobs:
       # in other services. Fresh data dir avoids incompatible shared state; the
       # directory runs alone so no repo-wide conftest masks failures.
       - name: Install source ingestion dependencies
+        if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m pip install -r services/source_ingestion/requirements.txt
 
       # Design SD_MARKET_DATA_ONE_WRITE_PER_DAY sections 6 and 6A: fails a PR that grows a store
       # past its table row on hosted-shaped data (22,500 symbols, 500 days, 500-record batches).
       - name: Market data budget check
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
         run: |
           python3 -m pytest -q scripts/test_check_market_data_budget.py
           python3 scripts/check_market_data_budget.py --output /tmp/market-data-budget-report.json
 
       - name: Run source ingestion tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 25
         env:
           SOURCE_INGEST_TEST_POSTGRES_DSN: postgresql://pantheon:pantheon@localhost:5432/source_ingest_test
@@ -350,6 +413,7 @@ jobs:
       # mark source, state volumes) that went stale for days because no
       # workflow ran them. PostgreSQL backs the rendered BFF readiness test.
       - name: Run compose contract tests
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 10
         env:
           DATABASE_URL: postgresql://pantheon:pantheon@localhost:5432/source_ingest_test
@@ -362,27 +426,13 @@ jobs:
             services/trade_journey/test_lifecycle_projector_compose.py \
             tests/integration/test_product_functional_compose_contract.py
 
-      # Unconditional (no path filter): the lean runtime suite and the canonical
-      # paper lifecycle integration had no workflow, so stale-contract reds went
-      # unnoticed. The runner has no writable /data; tests isolate their own outbox.
-      - name: Run lean runtime and paper lifecycle tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q \
-            services/execution/lean_runtime \
-            services/trade_journey/test_canonical_paper_lifecycle_integration.py
-
-      # Unconditional: the reconciliation-drift suite had no workflow, so a red
-      # consumer test merged unnoticed. Whole directory, no known-failures list.
-      - name: Run reconciliation drift tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/reconciliation-drift
-
-      # Unconditional: these service suites were green locally but no workflow
-      # ran them. Each directory runs alone so one service's conftest cannot
-      # mask another's failures. No known-failures list, deselect or skip.
+      # Unconditional (except docs-only PRs): install service test dependencies
+      # before running the lean runtime, reconciliation-drift, and 18 standalone
+      # service suites. Each directory still runs in its own isolated pytest
+      # process (no shared conftest or cache) across 3 parallel slots with
+      # isolated TMPDIRs.
       - name: Install service test dependencies
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
         run: |
           python3 -m pip install -r services/broker/requirements.txt
@@ -394,99 +444,70 @@ jobs:
           python3 -m pip install -r services/optimizer-svc/requirements.txt
           python3 -m pip install -r services/research-worker-gateway/requirements.txt
 
-      - name: Run broker service tests
-        timeout-minutes: 10
+      - name: Run lean runtime, reconciliation drift, and service tests (parallel per service)
+        if: steps.docs_only.outputs.docs_only != 'true'
+        timeout-minutes: 15
         run: |
-          python3 -m pytest -q services/broker
-
-      - name: Run channels service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/channels
-
-      - name: Run data-plane service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/data-plane
-
-      - name: Run evaluation service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/evaluation
-
-      - name: Run feedback service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/feedback
-
-      - name: Run foundation service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/foundation
-
-      - name: Run frontend service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/frontend
-
-      - name: Run incident service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/incident
-
-      - name: Run knowledge service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/knowledge
-
-      - name: Run learning service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/learning
-
-      - name: Run lineage-read service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/lineage-read
-
-      - name: Run loop-control service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/loop-control
-
-      - name: Run memory service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/memory
-
-      - name: Run monitor-agent service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/monitor-agent
-
-      - name: Run optimizer-svc service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/optimizer-svc
-
-      - name: Run rankings service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/rankings
-
-      - name: Run research-worker-gateway service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/research-worker-gateway
-
-      - name: Run runtime_manager service tests
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/runtime_manager
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/smoke-svc-logs" "$RUNNER_TEMP/smoke-svc-tmp"
+          run_suite() {
+            local name="$1"; shift
+            mkdir -p "$RUNNER_TEMP/smoke-svc-tmp/$name"
+            TMPDIR="$RUNNER_TEMP/smoke-svc-tmp/$name" "$@" >"$RUNNER_TEMP/smoke-svc-logs/$name.log" 2>&1
+          }
+          # Slot 1: lean_runtime + canonical paper lifecycle (~116s)
+          (
+            set +e
+            s_rc=0
+            run_suite lean_runtime python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime services/trade_journey/test_canonical_paper_lifecycle_integration.py || s_rc=1
+            exit "$s_rc"
+          ) & p_s1=$!
+          # Slot 2: reconciliation-drift + heavier standalone service dirs (~98s)
+          (
+            set +e
+            s_rc=0
+            run_suite reconciliation-drift python3 -m pytest -q -p no:cacheprovider services/reconciliation-drift || s_rc=1
+            run_suite memory python3 -m pytest -q -p no:cacheprovider services/memory || s_rc=1
+            run_suite knowledge python3 -m pytest -q -p no:cacheprovider services/knowledge || s_rc=1
+            run_suite foundation python3 -m pytest -q -p no:cacheprovider services/foundation || s_rc=1
+            run_suite broker python3 -m pytest -q -p no:cacheprovider services/broker || s_rc=1
+            run_suite evaluation python3 -m pytest -q -p no:cacheprovider services/evaluation || s_rc=1
+            exit "$s_rc"
+          ) & p_s2=$!
+          # Slot 3: remaining 13 standalone service dirs (~60s)
+          (
+            set +e
+            s_rc=0
+            run_suite optimizer-svc python3 -m pytest -q -p no:cacheprovider services/optimizer-svc || s_rc=1
+            run_suite incident python3 -m pytest -q -p no:cacheprovider services/incident || s_rc=1
+            run_suite research-worker-gateway python3 -m pytest -q -p no:cacheprovider services/research-worker-gateway || s_rc=1
+            run_suite learning python3 -m pytest -q -p no:cacheprovider services/learning || s_rc=1
+            run_suite channels python3 -m pytest -q -p no:cacheprovider services/channels || s_rc=1
+            run_suite data-plane python3 -m pytest -q -p no:cacheprovider services/data-plane || s_rc=1
+            run_suite feedback python3 -m pytest -q -p no:cacheprovider services/feedback || s_rc=1
+            run_suite frontend python3 -m pytest -q -p no:cacheprovider services/frontend || s_rc=1
+            run_suite lineage-read python3 -m pytest -q -p no:cacheprovider services/lineage-read || s_rc=1
+            run_suite loop-control python3 -m pytest -q -p no:cacheprovider services/loop-control || s_rc=1
+            run_suite monitor-agent python3 -m pytest -q -p no:cacheprovider services/monitor-agent || s_rc=1
+            run_suite rankings python3 -m pytest -q -p no:cacheprovider services/rankings || s_rc=1
+            run_suite runtime_manager python3 -m pytest -q -p no:cacheprovider services/runtime_manager || s_rc=1
+            exit "$s_rc"
+          ) & p_s3=$!
+          rc=0
+          for pid in "$p_s1" "$p_s2" "$p_s3"; do
+            wait "$pid" || rc=1
+          done
+          for suite in lean_runtime reconciliation-drift broker channels data-plane evaluation feedback foundation frontend incident knowledge learning lineage-read loop-control memory monitor-agent optimizer-svc rankings research-worker-gateway runtime_manager; do
+            echo "::group::smoke/$suite"
+            cat "$RUNNER_TEMP/smoke-svc-logs/$suite.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
 
       # Run the existing real boundary cases even for a workflow-only change.
       # unittest normally treats skipped tests as success; these are required.
       - name: Verify real worker sandbox boundaries
+        if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 3
         env:
           PANTHEON_SANDBOX_BINARY: /usr/bin/bwrap
@@ -518,6 +539,7 @@ jobs:
           PY
 
       - name: Classify changed components
+        if: steps.docs_only.outputs.docs_only != 'true'
         id: boundary
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -542,14 +564,20 @@ jobs:
       - name: Run tooling smoke gate
         if: steps.boundary.outputs.development_tooling_touched == 'true'
         run: |
-          PYTHONPATH=.orchestrator python3 -m unittest \
+          set -euo pipefail
+          # Keep fixture TMPDIR inside the bwrap-writable /tmp boundary rather than
+          # $RUNNER_TEMP (/home/runner/work/_temp is read-only inside worker sandboxes).
+          tooling_tmp="$(mktemp -d /tmp/pantheon-tooling-smoke.XXXXXX)"
+          trap 'rm -rf "$tooling_tmp"' EXIT
+          mkdir -p "$RUNNER_TEMP/tooling-smoke-logs" "$tooling_tmp/unittest" "$tooling_tmp/pytest"
+          TMPDIR="$tooling_tmp/unittest" PYTHONPATH=.orchestrator python3 -m unittest \
             test_pi_worker test_adapter_delivery_policy \
             test_supervisor test_runtime_state test_approval_queue \
             rewrite.test_task_contract \
             test_supervisor_recovery_process_e2e test_supervisor_watchdog \
             scripts.test_ai_status scripts.test_status_command_runtime_pin \
-            scripts.test_check_config_drift scripts.test_component_boundary
-          PYTHONPATH=.orchestrator python3 -m pytest -q \
+            scripts.test_check_config_drift scripts.test_component_boundary >"$RUNNER_TEMP/tooling-smoke-logs/unittest.log" 2>&1 & p_ut=$!
+          TMPDIR="$tooling_tmp/pytest" PYTHONPATH=.orchestrator python3 -m pytest -q -p no:cacheprovider \
             .orchestrator/development_bridge/tests/test_dev_bridge_inbox_cli.py \
             .orchestrator/development_bridge/tests/test_dev_bridge_reliability.py \
             .orchestrator/test_worker_runner_heartbeat.py \
@@ -559,7 +587,17 @@ jobs:
             scripts/test_bootstrap_orchestrator_runtime.py \
             scripts/test_sync_dev_root.py \
             scripts/test_human_ops_status.py \
-            scripts/test_verify_task_state_store.py
+            scripts/test_verify_task_state_store.py >"$RUNNER_TEMP/tooling-smoke-logs/pytest.log" 2>&1 & p_pt=$!
+          rc=0
+          wait "$p_ut" || rc=1
+          wait "$p_pt" || rc=1
+          echo "::group::tooling-smoke/unittest"
+          cat "$RUNNER_TEMP/tooling-smoke-logs/unittest.log"
+          echo "::endgroup::"
+          echo "::group::tooling-smoke/pytest"
+          cat "$RUNNER_TEMP/tooling-smoke-logs/pytest.log"
+          echo "::endgroup::"
+          exit "$rc"
 
       - name: Run tooling integration-authority gate
         if: steps.boundary.outputs.development_tooling_touched == 'true'
@@ -612,7 +650,7 @@ jobs:
             scripts/test_backfill_hosted_chain_persona_scope.py
 
       - name: Run product or mixed smoke gate
-        if: steps.boundary.outputs.product_touched == 'true' || (steps.boundary.outputs.development_tooling_touched != 'true' && steps.boundary.outputs.product_touched != 'true')
+        if: steps.docs_only.outputs.docs_only != 'true' && (steps.boundary.outputs.product_touched == 'true' || (steps.boundary.outputs.development_tooling_touched != 'true' && steps.boundary.outputs.product_touched != 'true'))
         run: |
           if [[ -x scripts/run-acceptance.sh ]]; then
             ./scripts/run-acceptance.sh smoke
@@ -638,6 +676,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -667,49 +707,67 @@ jobs:
           python3 -m pip install -r services/deployment/requirements.txt
           python3 -m pip install -r services/consultation/requirements.txt
 
-      - name: Create consultation database
+      - name: Create isolated test databases
         run: |
           psql -h 127.0.0.1 -U postgres -c 'CREATE DATABASE consultation_test'
-          # The consultation e2e tests import the BFF, whose read-only rankings
-          # reader (RANKING_STORE_DSN or DATABASE_URL) never bootstraps its table.
-          # Let the rankings owner store create it, as the rankings service does.
-          DATABASE_URL=postgresql://postgres@127.0.0.1:5432/consultation_test \
-            python3 -c "from services.foundation.postgres_json_store import PostgresJsonOwnerStore as S; import os; S(dsn=os.environ['DATABASE_URL'], table='rankings.rankings', owner_service='rankings-svc')"
+          psql -h 127.0.0.1 -U postgres -c 'CREATE DATABASE trade_journey_test'
+          psql -h 127.0.0.1 -U postgres -c 'CREATE DATABASE trade_journey_rankings_test'
+          # The consultation and trade_journey e2e/readiness tests import the BFF,
+          # whose read-only rankings reader (RANKING_STORE_DSN or DATABASE_URL)
+          # never bootstraps its table. Let the rankings owner store create it on
+          # each dedicated rankings database, as the rankings service does.
+          for db in consultation_test trade_journey_rankings_test; do
+            DATABASE_URL="postgresql://postgres@127.0.0.1:5432/${db}" \
+              python3 -c "from services.foundation.postgres_json_store import PostgresJsonOwnerStore as S; import os; S(dsn=os.environ['DATABASE_URL'], table='rankings.rankings', owner_service='rankings-svc')"
+          done
 
-      - name: Run deployment service tests
+      - name: Run postgres service tests (parallel per isolated database)
         if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        env:
-          GOV_APPROVAL_TEST_DSN: postgresql://postgres@127.0.0.1:5432/gov_approval_test
+        timeout-minutes: 15
         run: |
-          python3 -m pytest -q services/deployment
-
-      - name: Run consultation service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        env:
-          DATABASE_URL: postgresql://postgres@127.0.0.1:5432/consultation_test
-        run: |
-          python3 -m pytest -q services/consultation
-
-      - name: Run governance service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        env:
-          GOV_APPROVAL_TEST_DSN: postgresql://postgres@127.0.0.1:5432/gov_approval_test
-        run: |
-          python3 -m pytest -q services/governance
-
-      - name: Run trade_journey service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        env:
-          TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/gov_approval_test
-          # The compose readiness test imports the BFF, whose rankings reader
-          # needs DATABASE_URL; consultation_test has the rankings table bootstrapped.
-          DATABASE_URL: postgresql://postgres@127.0.0.1:5432/consultation_test
-        run: |
-          python3 -m pytest -q services/trade_journey
+          set -euo pipefail
+          # Same 4 independent service suites, each bound to its own isolated
+          # Postgres database(s) and TMPDIR. deployment and governance share
+          # gov_approval_test (governance asserts dbname=='gov_approval_test'),
+          # so they run sequentially in one slot while consultation and
+          # trade_journey run concurrently on dedicated databases.
+          mkdir -p "$RUNNER_TEMP/pg-logs" \
+            "$RUNNER_TEMP/pg-tmp/consultation" \
+            "$RUNNER_TEMP/pg-tmp/deployment" \
+            "$RUNNER_TEMP/pg-tmp/governance" \
+            "$RUNNER_TEMP/pg-tmp/trade_journey"
+          (
+            TMPDIR="$RUNNER_TEMP/pg-tmp/consultation" \
+            DATABASE_URL=postgresql://postgres@127.0.0.1:5432/consultation_test \
+              python3 -m pytest -q -p no:cacheprovider services/consultation >"$RUNNER_TEMP/pg-logs/consultation.log" 2>&1
+          ) & p_cons=$!
+          (
+            set +e
+            s_rc=0
+            TMPDIR="$RUNNER_TEMP/pg-tmp/deployment" \
+            GOV_APPROVAL_TEST_DSN=postgresql://postgres@127.0.0.1:5432/gov_approval_test \
+              python3 -m pytest -q -p no:cacheprovider services/deployment >"$RUNNER_TEMP/pg-logs/deployment.log" 2>&1 || s_rc=1
+            TMPDIR="$RUNNER_TEMP/pg-tmp/governance" \
+            GOV_APPROVAL_TEST_DSN=postgresql://postgres@127.0.0.1:5432/gov_approval_test \
+              python3 -m pytest -q -p no:cacheprovider services/governance >"$RUNNER_TEMP/pg-logs/governance.log" 2>&1 || s_rc=1
+            exit "$s_rc"
+          ) & p_gov=$!
+          (
+            TMPDIR="$RUNNER_TEMP/pg-tmp/trade_journey" \
+            TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_test \
+            DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_rankings_test \
+              python3 -m pytest -q -p no:cacheprovider services/trade_journey >"$RUNNER_TEMP/pg-logs/trade_journey.log" 2>&1
+          ) & p_tj=$!
+          rc=0
+          for pid in "$p_cons" "$p_gov" "$p_tj"; do
+            wait "$pid" || rc=1
+          done
+          for suite in deployment consultation governance trade_journey; do
+            echo "::group::services/$suite"
+            cat "$RUNNER_TEMP/pg-logs/$suite.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
 
   service-suites-heavy:
     name: Service suites (heavy installs)
@@ -718,6 +776,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -740,43 +800,61 @@ jobs:
           # search tests import qdrant_client; take the pin from its own lock.
           python3 -m pip install "$(grep -E '^qdrant-client==' services/search/requirements.lock)"
 
-      - name: Run training-session service tests
+      - name: Run heavy service tests (parallel per service)
         if: ${{ !cancelled() }}
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
-          python3 -m pytest -q services/training-session
-
-      - name: Run search service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/search
-
-      - name: Run incidents service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/incidents
-
-      - name: Run postmortems service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/postmortems
-
-      - name: Run control_plane service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/control_plane \
-            services/control-plane/bff/pm12/test_holdings_serving_binding.py \
-            services/control-plane/bff/test_persona_provisioning_route_security.py
-
-      - name: Run promotion service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/promotion
+          set -euo pipefail
+          # Same 6 independent service suites, each in its own isolated pytest
+          # process with dedicated TMPDIR and data directory env vars (no shared
+          # conftest, cache, or default /tmp/pantheon/incidents/incidents.json).
+          # incidents and postmortems share the default incident store path in
+          # production, so they also run sequentially in slot 3.
+          mkdir -p "$RUNNER_TEMP/heavy-logs"
+          for s in training-session search incidents postmortems control_plane promotion; do
+            mkdir -p "$RUNNER_TEMP/heavy-data/$s/tmp" "$RUNNER_TEMP/heavy-data/$s/data"
+          done
+          (
+            TMPDIR="$RUNNER_TEMP/heavy-data/training-session/tmp" \
+            TRAINING_SESSION_DATA_DIR="$RUNNER_TEMP/heavy-data/training-session/data" \
+              python3 -m pytest -q -p no:cacheprovider services/training-session >"$RUNNER_TEMP/heavy-logs/training-session.log" 2>&1
+          ) & p_ts=$!
+          (
+            TMPDIR="$RUNNER_TEMP/heavy-data/search/tmp" \
+            SEARCH_DATA_DIR="$RUNNER_TEMP/heavy-data/search/data" \
+              python3 -m pytest -q -p no:cacheprovider services/search >"$RUNNER_TEMP/heavy-logs/search.log" 2>&1
+          ) & p_search=$!
+          (
+            set +e
+            s_rc=0
+            TMPDIR="$RUNNER_TEMP/heavy-data/incidents/tmp" \
+            INCIDENTS_DATA_DIR="$RUNNER_TEMP/heavy-data/incidents/data" \
+              python3 -m pytest -q -p no:cacheprovider services/incidents >"$RUNNER_TEMP/heavy-logs/incidents.log" 2>&1 || s_rc=1
+            TMPDIR="$RUNNER_TEMP/heavy-data/postmortems/tmp" \
+            POSTMORTEMS_DATA_DIR="$RUNNER_TEMP/heavy-data/postmortems/data" \
+            INCIDENTS_DATA_DIR="$RUNNER_TEMP/heavy-data/postmortems/data" \
+              python3 -m pytest -q -p no:cacheprovider services/postmortems >"$RUNNER_TEMP/heavy-logs/postmortems.log" 2>&1 || s_rc=1
+            TMPDIR="$RUNNER_TEMP/heavy-data/promotion/tmp" \
+            PROMOTION_DATA_DIR="$RUNNER_TEMP/heavy-data/promotion/data" \
+              python3 -m pytest -q -p no:cacheprovider services/promotion >"$RUNNER_TEMP/heavy-logs/promotion.log" 2>&1 || s_rc=1
+            exit "$s_rc"
+          ) & p_ipp=$!
+          (
+            TMPDIR="$RUNNER_TEMP/heavy-data/control_plane/tmp" \
+              python3 -m pytest -q -p no:cacheprovider services/control_plane \
+                services/control-plane/bff/pm12/test_holdings_serving_binding.py \
+                services/control-plane/bff/test_persona_provisioning_route_security.py >"$RUNNER_TEMP/heavy-logs/control_plane.log" 2>&1
+          ) & p_cp=$!
+          rc=0
+          for pid in "$p_ts" "$p_search" "$p_ipp" "$p_cp"; do
+            wait "$pid" || rc=1
+          done
+          for suite in training-session search incidents postmortems control_plane promotion; do
+            echo "::group::services/$suite"
+            cat "$RUNNER_TEMP/heavy-logs/$suite.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
 
   service-suites-runtime:
     name: Service suites (runtime)
@@ -785,6 +863,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -801,36 +881,66 @@ jobs:
           python3 -m pip install -r services/capital/requirements.txt
           python3 -m pip install -r services/telemetry/requirements.txt
 
-      - name: Run openclaw-gateway-adapter service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/openclaw-gateway-adapter
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Run pantheon-persona-tools plugin tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 5
-        working-directory: integrations/openclaw/plugins/pantheon-persona-tools
-        run: |
-          npm ci
-          npm test
-
-      - name: Run telemetry service tests
+      - name: Run runtime service tests (parallel per service)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
+        env:
+          # CI-RUNTIME-SUITE-HANG-DIAGNOSIS-20261202: passing suites take at
+          # most about 3 minutes in total. Each suite gets its own bound below
+          # the step limit, so a hang ends that suite instead of the step, and
+          # the step still prints every log and names the suite that hung.
+          SUITE_LIMIT_SECONDS: "480"
+          # pytest dumps every thread's stack when one test runs this long.
+          TEST_STACK_DUMP_SECONDS: "180"
         run: |
-          python3 -m pytest -q services/telemetry
-
-      - name: Run capital service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        run: |
-          python3 -m pytest -q services/capital
-
+          set -uo pipefail
+          # Same 4 independent suites, each in its own isolated process with
+          # dedicated TMPDIR/data dirs across the 4-vCPU runner (no shared
+          # conftest or pytest cache).
+          logs="$RUNNER_TEMP/runtime-logs"
+          data="$RUNNER_TEMP/runtime-data"
+          mkdir -p "$logs"
+          for s in telemetry openclaw-gateway-adapter capital pantheon-persona-tools; do
+            mkdir -p "$data/$s/tmp" "$data/$s/data"
+          done
+          # suite NAME SIGNAL CMD...: run CMD bounded by SUITE_LIMIT_SECONDS and
+          # record "exit-code seconds". SIGABRT makes Python's faulthandler print
+          # every thread's stack before the process ends.
+          suite() {
+            local name=$1 signal=$2 start=$SECONDS rc=0
+            shift 2
+            TMPDIR="$data/$name/tmp" timeout -s "$signal" -k 30 "$SUITE_LIMIT_SECONDS" "$@" \
+              >"$logs/$name.log" 2>&1 || rc=$?
+            echo "$rc $((SECONDS - start))" >"$logs/$name.result"
+          }
+          # One literal pytest command per suite: scripts/ci_test_inventory.py
+          # reads these lines to know which test files this job covers.
+          dump="faulthandler_timeout=$TEST_STACK_DUMP_SECONDS"
+          suite telemetry ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/telemetry &
+          suite openclaw-gateway-adapter ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/openclaw-gateway-adapter &
+          CAPITAL_DATA_DIR="$data/capital/data" \
+          PANTHEON_GOVERNANCE_DATA_DIR="$data/capital/data" \
+            suite capital ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/capital &
+          (cd integrations/openclaw/plugins/pantheon-persona-tools &&
+            suite pantheon-persona-tools TERM sh -c 'npm ci && npm test') &
+          wait
+          rc=0
+          for name in openclaw-gateway-adapter pantheon-persona-tools telemetry capital; do
+            read -r code seconds <"$logs/$name.result" || { code=missing; seconds=unknown; }
+            echo "::group::$name (exit $code, ${seconds}s)"
+            cat "$logs/$name.log"
+            echo "::endgroup::"
+            case "$code" in
+              0) ;;
+              124|137) rc=1; echo "::error title=Runtime suite hung::$name ran past ${SUITE_LIMIT_SECONDS}s; the end of its log shows every thread's stack" ;;
+              *) rc=1; echo "::error title=Runtime suite failed::$name exited $code after ${seconds}s" ;;
+            esac
+          done
+          exit "$rc"
   service-suites-misc:
     name: Service suites (misc)
     runs-on: ubuntu-24.04
@@ -838,6 +948,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -854,39 +966,51 @@ jobs:
           python3 -m pip install -r services/policy-learning/requirements.txt
           python3 -m pip install -r services/evolution/requirements.txt
 
-      - name: Run evolution service tests
+      - name: Run misc service tests (parallel per service)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: |
-          python3 -m pytest -q services/evolution
-
-      - name: Run execution service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/execution
-
-      - name: Run registry service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/registry
-
-      - name: Run policy-learning service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          python3 -m pytest -q services/policy-learning
-
-      - name: Run persona service tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        env:
+          set -euo pipefail
+          # Same 5 independent service suites, each in its own isolated pytest
+          # process with dedicated TMPDIR and data dirs (so persona and
+          # evolution never share /tmp/pantheon/evolution or /tmp/pantheon/incident).
           # persona's rendered-compose test reads the profile-gated persona
           # service from docker-compose.yml (profiles: core, root).
-          COMPOSE_PROFILES: core
-        run: |
-          python3 -m pytest -q services/persona
+          mkdir -p "$RUNNER_TEMP/misc-logs"
+          for s in persona execution registry evolution policy-learning; do
+            mkdir -p "$RUNNER_TEMP/misc-data/$s/tmp" "$RUNNER_TEMP/misc-data/$s/evo" "$RUNNER_TEMP/misc-data/$s/inc" "$RUNNER_TEMP/misc-data/$s/data"
+          done
+          TMPDIR="$RUNNER_TEMP/misc-data/persona/tmp" \
+          EVOLUTION_DATA_DIR="$RUNNER_TEMP/misc-data/persona/evo" \
+          INCIDENT_DATA_DIR="$RUNNER_TEMP/misc-data/persona/inc" \
+          COMPOSE_PROFILES=core python3 -m pytest -q -p no:cacheprovider services/persona >"$RUNNER_TEMP/misc-logs/persona.log" 2>&1 & p_persona=$!
+          TMPDIR="$RUNNER_TEMP/misc-data/execution/tmp" \
+            python3 -m pytest -q -p no:cacheprovider services/execution >"$RUNNER_TEMP/misc-logs/execution.log" 2>&1 & p_execution=$!
+          TMPDIR="$RUNNER_TEMP/misc-data/registry/tmp" \
+          WANDB_LOCAL_STORE_DIR="$RUNNER_TEMP/misc-data/registry/data" \
+            python3 -m pytest -q -p no:cacheprovider services/registry >"$RUNNER_TEMP/misc-logs/registry.log" 2>&1 & p_registry=$!
+          (
+            set +e
+            s_rc=0
+            TMPDIR="$RUNNER_TEMP/misc-data/evolution/tmp" \
+            EVOLUTION_DATA_DIR="$RUNNER_TEMP/misc-data/evolution/evo" \
+            INCIDENT_DATA_DIR="$RUNNER_TEMP/misc-data/evolution/inc" \
+              python3 -m pytest -q -p no:cacheprovider services/evolution >"$RUNNER_TEMP/misc-logs/evolution.log" 2>&1 || s_rc=1
+            TMPDIR="$RUNNER_TEMP/misc-data/policy-learning/tmp" \
+            POLICY_LEARNING_DATA_DIR="$RUNNER_TEMP/misc-data/policy-learning/data" \
+              python3 -m pytest -q -p no:cacheprovider services/policy-learning >"$RUNNER_TEMP/misc-logs/policy-learning.log" 2>&1 || s_rc=1
+            exit "$s_rc"
+          ) & p_ep=$!
+          rc=0
+          for pid in "$p_persona" "$p_execution" "$p_registry" "$p_ep"; do
+            wait "$pid" || rc=1
+          done
+          for suite in evolution execution registry policy-learning persona; do
+            echo "::group::services/$suite"
+            cat "$RUNNER_TEMP/misc-logs/$suite.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
 
   # Every tracked test file runs in a required job unless it is listed in
   # docs/operations/ci-test-inventory.json with a reason and an owner.
@@ -897,6 +1021,9 @@ jobs:
     name: Test inventory guard
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    needs:
+      - docs-only
+    if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -917,10 +1044,12 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [0, 1]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -938,7 +1067,7 @@ jobs:
       - name: Run sweep shard
         timeout-minutes: 25
         run: |
-          python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 12 --jobs 3 --timeout 300
+          python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 2 --jobs 4 --batch-size 10 --timeout 300
 
   # Aggregator: keeps the required check name "Service suites" stable for
   # branch protection and .orchestrator/config.json required_status_checks.
@@ -954,19 +1083,30 @@ jobs:
       - service-suites-misc
       - test-inventory-guard
       - test-sweep
+      - docs-only
     steps:
+      # A leg may be skipped only when the docs-only classifier said so.
       - name: Require every leg to succeed
         env:
-          LEG_RESULTS: ${{ join(needs.*.result, ' ') }}
+          LEG_RESULTS: >-
+            ${{ needs.service-suites-postgres.result }} ${{ needs.service-suites-heavy.result }}
+            ${{ needs.service-suites-runtime.result }} ${{ needs.service-suites-misc.result }}
+            ${{ needs.test-inventory-guard.result }} ${{ needs.test-sweep.result }}
+          DOCS_ONLY: ${{ needs.docs-only.outputs.docs_only }}
         run: |
-          echo "leg results: $LEG_RESULTS"
+          echo "leg results: $LEG_RESULTS (docs_only=${DOCS_ONLY:-false})"
           for r in $LEG_RESULTS; do
-            [[ "$r" == "success" ]] || { echo "a Service suites leg did not succeed"; exit 1; }
+            [[ "$r" == "success" ]] && continue
+            [[ "$DOCS_ONLY" == "true" && "$r" == "skipped" ]] && continue
+            echo "a Service suites leg did not succeed"; exit 1
           done
 
   # Own job (and venv) so the research dependency set (QuantLib, mlflow,
   # vectorbt, each pinned by its own requirements file) never shares an
   # interpreter with another suite. No known-failures list, deselect or skip.
+  # Not required on dev branch protection; runs unconditionally on every dev
+  # push (visible on the dev commit and gating dev-pair deploy), non-dev PRs,
+  # hotfix/publish/master pushes, and workflow_dispatch.
   research-suite:
     name: Research suite
     runs-on: ubuntu-24.04
@@ -974,6 +1114,8 @@ jobs:
     needs:
       - trailers
       - generated-files
+      - docs-only
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'dev') && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:

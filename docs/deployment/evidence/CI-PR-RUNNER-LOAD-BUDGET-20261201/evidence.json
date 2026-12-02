@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "task_id": "CI-PR-RUNNER-LOAD-BUDGET-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "delivery_state": "merged_pending_hosted_acceptance",
+  "anchor_inventory_commit": "1839e56b74bedea37bc1e6a0c99fcf113c2b99e4",
+  "inventory_path": "docs/deployment/evidence/CI-PR-RUNNER-LOAD-BUDGET-20261201/ci-job-inventory.json",
+  "coordinator_decision": "Option 3: optimize scripts/ci_test_inventory.py while preserving AC2 halving against actual started-on-runner PR minutes and AC3 unchanged required check names and test selection.",
+  "changes_summary": {
+    "stage_0_ci_yml": "Removed dev from on.pull_request.branches; retained schedule (17 3 * * * on dev), workflow_dispatch (promote PRs and hosted probes), and non-dev pull_request branches (backend-dev-publish-20260429, master, main).",
+    "branch_ci_yml": [
+      "Restricted non-required jobs packaging (Python packaging provision) and research-suite (Research suite) with !cancelled() && (github.event_name != 'pull_request' || github.base_ref != 'dev') && ... && needs.docs-only.outputs.docs_only != 'true' so both skip dev PRs (and docs-only non-dev PRs) while still running unconditionally on every dev push (cancel-in-progress: false), non-docs-only master PRs, hotfix/publish/master pushes, and workflow_dispatch. Preserved landed PR #8197 docs-only classifier, unconditional Build-input reader inventory guard, and same-workflow Service suites aggregation for docs-only and product cases.",
+      "Consolidated test-sweep from 12 shards (--jobs 3, 1 pytest process per file) to 2 shards (--of 2 --jobs 4 --batch-size 10 --timeout 300) running the exact same subtraction-selected test files.",
+      "Parallelized independent service-directory pytest processes with per-suite isolated TMPDIR, data-dir env vars, and dedicated Postgres databases across service-suites-{postgres,heavy,runtime,misc} and smoke standalone service suites / tooling smoke gate with unchanged check names and test selection. Specifically fixed the PR #8198 CI-red collision in service-suites-heavy where services/incidents and services/postmortems shared default /tmp/pantheon/incidents/incidents.json by running incidents -> postmortems -> promotion sequentially in slot 3 and isolating INCIDENTS_DATA_DIR/POSTMORTEMS_DATA_DIR per suite (and likewise isolating persona vs evolution data dirs in service-suites-misc and dedicated DBs in service-suites-postgres). Also fixed CI_RUNNER_LOAD_SMOKE_EROFS_8198 in Run tooling smoke gate (run 46693667205 / job 142844434009) by moving the parallel unittest and pytest fixture TMPDIRs from $RUNNER_TEMP (/home/runner/work/_temp, read-only inside bwrap worker sandboxes) into mktemp -d /tmp/pantheon-tooling-smoke.XXXXXX with EXIT cleanup while keeping grouped logs under $RUNNER_TEMP/tooling-smoke-logs.",
+      "Unchanged: required dev checks (Commit trailers, Runtime mirror guard, Smoke acceptance, Service suites), dev push trigger, concurrency cancel policy, nonprod-deploy.yml, nightly-publish-cut.yml, all deploy scripts, and GitHub-hosted ubuntu-24.04 runners."
+    ],
+    "ci_test_inventory_py": "Added deterministic same-directory batching (plan_batches, run_batch, --batch-size default 10), explicit solo isolation for 6 stateful/timing-sensitive BFF files (ISOLATED_STATE_FILES, including test_cockpit_idle_and_routes_cpu.py identified from hosted shard 0 run 46662610013) and 13 slow files (HEAVY_SOLO_FILES), junitxml per-file accounting, and automatic per-file run_one fallback on any batch failure, collection error, or timeout.",
+    "guard_tests_and_docs": "Added AC5 workflow-trigger, batching-parity, shared-store/DB isolation, and tooling-smoke bwrap TMPDIR boundary guard tests in scripts/test_ci_stage0.py and scripts/test_branch_ci_gate_selection.py; updated scripts/test_ci_docs_only_change.py (authorized via CI_8198_EXISTING_DOCS_ONLY_TEST_SCOPE) to add minimal event_name/base_ref/allow_or context support strictly for OPTIONAL_DEV_PR_SKIPPED_JOBS (packaging, research-suite) while preserving the exact original assertions for all required gates; documented PR vs dev-push vs nightly triggers and guard pointers in docs/conventions/GIT_WORKFLOW.md § 7.3 and § 8; verified docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json on actual origin/dev 1b7ec969174c6e645fae2c7dace5437522015735 (after PR #8175, #8177, #8179, #8197, #8202, #8204, #8205, #8207) for this PR's 14 scripts/ci_test_inventory.py non-reader sites so Build-input reader inventory guard passes on every PR.",
+    "test_worker_workspace_py": "Authorized via CI_8198_ONE_EXISTING_OFFLINE_FIXTURE_ARTIFACT / CI_8198_RESUME_SCOPED_OFFLINE_FIXTURE for the role-preserving offline fixture repair of PR #8198 Test sweep (shard 1) job 143044478415. Added RecoveryCurrentbaseDeliveryTests._cycle_base_snapshots() returning the existing cycle-pinned snapshot schema pointing at local fixture repo self.repo.resolve() and self.current_dev_sha, and passed worker_base_snapshots=self._cycle_base_snapshots() to prepare_worker_workspace() in test_prepare_worker_workspace_adopts_versioned_branch and test_prepare_worker_workspace_recreates_branch_when_registered_directory_vanished. Production .orchestrator/rewrite/worker_workspace.py, all worktree/lease assertions, workflow policy, and acceptance criteria remain unchanged."
+  },
+  "ac2_pr_runner_minute_budget": {
+    "baseline_window_utc": "2026-11-24T12:00:00Z..2026-12-01T12:00:00Z",
+    "pr_head_pushes_7d": 1036,
+    "baseline_started_on_runner_min_7d": 85762.65,
+    "baseline_min_per_push": 82.78,
+    "halving_target_min_7d": 42881.33,
+    "halving_target_min_per_push": 41.39,
+    "projected_started_on_runner_min_7d": 37409.80,
+    "projected_min_per_push": 36.11,
+    "projected_reduction_min_7d": 48352.85,
+    "projected_reduction_pct": 56.38,
+    "measured_only_without_smoke_and_postgres_parallel_min_7d": 40928.56,
+    "measured_only_without_smoke_and_postgres_parallel_min_per_push": 39.51,
+    "measured_only_without_smoke_and_postgres_parallel_reduction_pct": 52.28,
+    "baseline_started_pr_jobs_7d": 36954,
+    "projected_started_pr_jobs_7d": 8147,
+    "started_pr_jobs_reduction_pct": 77.95,
+    "methodology": "Per-job baseline from ci-job-inventory.json (7-day Actions API started-on-runner minutes excluding runner_id=0 queued-until-cancelled jobs). Heavy (133s/212s), runtime (167s/226s), misc (296s/550s), and test-sweep (21.36m/33.15m: shard 0 14.28m + shard 1 7.08m) use actual measured hosted GitHub Actions run 46662610013 vs baseline run 46622255434 (conservative because shard 0's single 10-file fallback batch is now proactively isolated). Service suites (postgres) (240s/393s) and Smoke acceptance (1580s/1758s) use run 46622255434 step timings with isolated-DB and 3-slot standalone-suite parallelization; even without crediting those two jobs, hosted-measured savings alone reach 52.28%.",
+    "per_job_7d_pr_minutes": [
+      {"workflow": "stage-0-ci.yml", "job_id": "discover", "baseline_min": 519.57, "projected_min": 0.0, "delta_min": -519.57, "baseline_per_push": 0.502, "projected_per_push": 0.0},
+      {"workflow": "stage-0-ci.yml", "job_id": "baseline", "baseline_min": 6410.92, "projected_min": 0.0, "delta_min": -6410.92, "baseline_per_push": 6.188, "projected_per_push": 0.0},
+      {"workflow": "stage-0-ci.yml", "job_id": "import-smoke-plan", "baseline_min": 295.90, "projected_min": 0.0, "delta_min": -295.90, "baseline_per_push": 0.286, "projected_per_push": 0.0},
+      {"workflow": "stage-0-ci.yml", "job_id": "image-import-smoke", "baseline_min": 18155.28, "projected_min": 0.0, "delta_min": -18155.28, "baseline_per_push": 17.524, "projected_per_push": 0.0},
+      {"workflow": "branch-ci.yml", "job_id": "trailers", "baseline_min": 358.33, "projected_min": 358.33, "delta_min": 0.0, "baseline_per_push": 0.346, "projected_per_push": 0.346},
+      {"workflow": "branch-ci.yml", "job_id": "generated-files", "baseline_min": 333.50, "projected_min": 333.50, "delta_min": 0.0, "baseline_per_push": 0.322, "projected_per_push": 0.322},
+      {"workflow": "branch-ci.yml", "job_id": "packaging", "baseline_min": 477.95, "projected_min": 0.0, "delta_min": -477.95, "baseline_per_push": 0.461, "projected_per_push": 0.0},
+      {"workflow": "branch-ci.yml", "job_id": "smoke", "baseline_min": 16755.37, "projected_min": 15058.86, "delta_min": -1696.51, "baseline_per_push": 16.173, "projected_per_push": 14.536},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-postgres", "baseline_min": 4680.68, "projected_min": 2858.43, "delta_min": -1822.25, "baseline_per_push": 4.518, "projected_per_push": 2.759},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-heavy", "baseline_min": 2699.12, "projected_min": 1693.32, "delta_min": -1005.80, "baseline_per_push": 2.605, "projected_per_push": 1.634},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-runtime", "baseline_min": 2745.00, "projected_min": 2028.38, "delta_min": -716.62, "baseline_per_push": 2.650, "projected_per_push": 1.958},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites-misc", "baseline_min": 4779.45, "projected_min": 2572.21, "delta_min": -2207.24, "baseline_per_push": 4.613, "projected_per_push": 2.483},
+      {"workflow": "branch-ci.yml", "job_id": "test-inventory-guard", "baseline_min": 300.73, "projected_min": 300.73, "delta_min": 0.0, "baseline_per_push": 0.290, "projected_per_push": 0.290},
+      {"workflow": "branch-ci.yml", "job_id": "test-sweep", "baseline_min": 18851.02, "projected_min": 12146.54, "delta_min": -6704.48, "baseline_per_push": 18.196, "projected_per_push": 11.724},
+      {"workflow": "branch-ci.yml", "job_id": "service-suites", "baseline_min": 59.50, "projected_min": 59.50, "delta_min": 0.0, "baseline_per_push": 0.057, "projected_per_push": 0.057},
+      {"workflow": "branch-ci.yml", "job_id": "research-suite", "baseline_min": 8340.33, "projected_min": 0.0, "delta_min": -8340.33, "baseline_per_push": 8.051, "projected_per_push": 0.0}
+    ]
+  },
+  "measured_sweep_improvement_and_parity": {
+    "github_run_46622255434_baseline": {
+      "shards": 12,
+      "files_parsed": 851,
+      "sum_runner_min": 33.15,
+      "setup_and_install_min": 7.22,
+      "run_sweep_shard_min": 25.93,
+      "sum_process_secs": 4323.5,
+      "pre_pytest_startup_secs": 820.6
+    },
+    "local_shard0_of_12_apples_to_apples": {
+      "files": 73,
+      "unbatched_jobs3_batch1": {"wall_secs": 161, "sum_process_secs": 476.8, "passed_files": 73, "failed_files": 0, "tests_passed": 1049, "tests_skipped": 37, "tests_total": 1086},
+      "batched_jobs4_batch10": {"wall_secs": 113, "batches": 26, "passed_files": 73, "failed_files": 0, "fallbacks": 0, "tests_passed": 1049, "tests_skipped": 37, "tests_total": 1086},
+      "wall_reduction_pct": 29.81,
+      "exact_test_count_parity": true
+    },
+    "full_853_file_isolation_discovery": {
+      "total_sweep_files": 853,
+      "total_tests_executed": 13977,
+      "batches_passed_first_try": "150/156 (16-file probe across shards 0/2 and 1/2)",
+      "isolated_state_files_identified_and_verified_solo": [
+        {"file": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py", "solo_result": "19 passed in 13.32s"},
+        {"file": "services/control-plane/bff/tests/test_bff_management_cockpit.py", "solo_result": "33 passed in 18.34s"},
+        {"file": "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py", "solo_result": "cold-fanout cache test identified from hosted run 46662610013 shard 0 fallback and moved to ISOLATED_STATE_FILES + HEAVY_SOLO_FILES"},
+        {"file": "services/control-plane/bff/tests/test_management_nl_assistant_provider.py", "solo_result": "82 passed in 19.36s"},
+        {"file": "services/control-plane/bff/tests/test_persona_main_residue.py", "solo_result": "10 passed in 27.69s"},
+        {"file": "services/control-plane/bff/tests/test_list_scope_classification.py", "solo_result": "5 passed in 1.21s"}
+      ],
+      "bff_agora_sqlite_collision_8154_note": "Separate pre-existing fixture-isolation instance, not modified here."
+    },
+    "hosted_pr_run_46662610013_measurements_and_ci_red_repair": {
+      "run_id": 46662610013,
+      "measured_jobs_vs_46622255434": {
+        "service_suites_heavy_s": {"before": 212, "after": 133, "ci_red_root_cause": "services/incidents and services/postmortems both defaulted to /tmp/pantheon/incidents/incidents.json; fixed by running incidents -> postmortems -> promotion sequentially in slot 3 with distinct INCIDENTS_DATA_DIR/POSTMORTEMS_DATA_DIR/TMPDIR"},
+        "service_suites_runtime_s": {"before": 226, "after": 167, "conclusion": "success"},
+        "service_suites_misc_s": {"before": 550, "after": 296, "conclusion": "success"},
+        "test_sweep_min": {"before_12_shards": 33.15, "after_shard0": 14.28, "after_shard1": 7.08, "after_total": 21.36, "shard0_fallbacks": 1, "shard1_fallbacks": 0, "conclusion": "success"}
+      },
+      "local_repair_verification": {
+        "heavy_isolated_slot_run": "incidents 137 passed (36.8s), postmortems 67 passed (15.3s), promotion 9 passed (1.8s), control_plane 36 passed (22.1s)",
+        "smoke_erofs_8198_repair": {
+          "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46693667205/job/142844434009",
+          "root_cause": "Run tooling smoke gate set TMPDIR=$RUNNER_TEMP/tooling-smoke-tmp/{unittest,pytest} (/home/runner/work/_temp), which is read-only inside bwrap worker sandboxes (bind_worker_sandbox mounts / read-only and /tmp,/var/tmp writable), causing RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart fake_worker to fail with Errno 30 writing fake_worker_evidence.json.",
+          "fix": "Allocate per-suite temp dirs under mktemp -d /tmp/pantheon-tooling-smoke.XXXXXX with EXIT trap cleanup while keeping parallel unittest/pytest suites and ::group::tooling-smoke/{unittest,pytest} logs under $RUNNER_TEMP/tooling-smoke-logs.",
+          "local_verification": {
+            "real_worker_unittest": "RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart passed with real /usr/bin/bwrap under TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/unittest (1 test in 5.42s, OK)",
+            "worker_heartbeat_pytest": ".orchestrator/test_worker_runner_heartbeat.py passed under TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/pytest (85 passed, 3 subtests passed in 66.78s)",
+            "build_input_reader_guard_refresh": "Synced to actual origin/dev 1b7ec969174c6e645fae2c7dace5437522015735 (including PR #8175, #8177, #8179, #8197, #8202, #8204, #8205, #8207) and verified docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json for this PR's own 14 scripts/ci_test_inventory.py non-reader ISOLATED_STATE_FILES/HEAVY_SOLO_FILES path_reference entries (non_reader_audit count 306 -> 320, not_release_input_reader 114 -> 128, sha256 9fc64cbf542575256834cc7d0350d6dc34c32ab5acf4a66f0773cad82fe1774f)."
+          }
+        },
+        "shard1_46758442697_ci_red_diagnosis": {
+          "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46758442697/job/143044478415",
+          "summary": "423 of 424 test files passed in Test sweep (shard 1); Test sweep (shard 0) and all other completed Service suites legs (postgres, heavy, runtime, misc, test-inventory-guard) passed. Sole failure was .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_prepare_worker_workspace_recreates_branch_when_registered_directory_vanished (AssertionError: base_fetch_failed:git fetch timed out after 30s + teardown OSError: Directory not empty on .git/refs/tags).",
+          "root_cause": "Test fixture defect in .orchestrator/rewrite/test_worker_workspace.py:770/1353-1420. RecoveryCurrentbaseDeliveryTests.setUp() configures origin=https://github.com/ajoe734/pantheon.git, and both test_prepare_worker_workspace_adopts_versioned_branch and test_prepare_worker_workspace_recreates_branch_when_registered_directory_vanished called prepare_worker_workspace without passing a cycle-pinned worker_base_snapshots dict, triggering a live unmocked HTTPS git fetch against GitHub under worker_workspace.py:544-548 (30s timeout). With GIT_ALLOW_PROTOCOL=file both tests reproduced base_fetch_failed:fatal: transport 'https' not allowed (2 failed, 68 passed, 15 subtests passed in 12.74s).",
+          "disposition": "Human/Ops added .orchestrator/rewrite/test_worker_workspace.py via artifact-contract (CI_8198_ONE_EXISTING_OFFLINE_FIXTURE_ARTIFACT) and reopened from anchor 40da856f1adbe16c8185d0b9ea9dccda1b58384a (CI_8198_RESUME_SCOPED_OFFLINE_FIXTURE). Reused the existing cycle-pinned snapshot (worker_base_snapshots pointing to self.repo.resolve() and self.current_dev_sha) in both recovery tests while keeping all assertions and production worker_workspace.py unchanged. Re-ran the full file offline under GIT_ALLOW_PROTOCOL=file: 70 passed, 15 subtests passed in 12.23s."
+        }
+      }
+    },
+    "service_suites_misc_parallel_local_check": {
+      "exit_code": 0,
+      "parallel_wall_secs": 347,
+      "sum_serial_secs": 991.5,
+      "wall_reduction_pct": 65.0,
+      "suites": {
+        "evolution": "619 passed, 3 skipped (106.62s)",
+        "execution": "1040 passed, 13 skipped (258.57s)",
+        "registry": "654 passed, 62 skipped (239.67s)",
+        "policy-learning": "145 passed, 5 skipped (42.90s)",
+        "persona": "702 passed, 1 skipped (343.73s)"
+      }
+    }
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters_or_persistent_writers": 0,
+    "new_runtime_files_or_caches": 0,
+    "nightly_schedule_cadence": "unchanged (17 3 * * * in .github/workflows/stage-0-ci.yml)",
+    "added_runner_minutes_per_day": 0.0
+  },
+  "verification": {
+    "changed_existing_assertions": [
+      {
+        "file": "scripts/test_ci_docs_only_change.py",
+        "test": "test_test_jobs_skip_only_on_a_docs_only_answer[packaging], test_test_jobs_skip_only_on_a_docs_only_answer[research-suite] (and evaluate helper)",
+        "before": "evaluate(expr, results, docs_only) rejected '||' and did not model github.event_name or github.base_ref, asserting that every job in TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES runs on any non-docs-only answer regardless of event or base branch.",
+        "after": "Preserved strict default evaluate() (allow_or=False, rejecting '||' and any 'github.*' token) and the exact original assertions for all 6 required Service suites legs (service-suites-postgres, service-suites-heavy, service-suites-runtime, service-suites-misc, test-inventory-guard, test-sweep). Added optional event_name/base_ref/allow_or context parameters used only for OPTIONAL_DEV_PR_SKIPPED_JOBS = {'packaging', 'research-suite'} to assert: neither job is a dependency of any Branch CI job; product and docs-only dev PRs skip both jobs; non-docs-only master PRs, dev pushes, and workflow_dispatch still run both jobs across classifier states (success/skipped/failure); docs-only master PRs still skip both jobs; and failed required gates (trailers, generated-files) still skip research-suite.",
+        "justification": "Authorized by CI_8198_EXISTING_DOCS_ONLY_TEST_SCOPE after PR #8197 landed scripts/test_ci_docs_only_change.py. Moving the two non-required jobs off dev PRs while retaining dev push, non-docs-only master PR, and workflow_dispatch coverage is required to meet AC2 halving (56.38% projected / 52.28% hosted-measured-only vs 46.10% without them) with AC3 required checks unchanged. No existing test was deleted or weakened."
+      }
+    ],
+    "commands": [
+      "/usr/bin/python3 -m unittest scripts/test_ci_stage0.py",
+      ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_stage0 scripts.test_ci_worker_sandbox_provision",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py scripts/test_ci_test_inventory.py scripts/test_dev_green_commit_deploy_trigger.py",
+      ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py run-shard --shard 0 --of 12 --jobs 4 --batch-size 10 --timeout 300",
+      "TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/unittest PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m unittest -v test_supervisor.RealProcessReviewHandoffRecoveryFlowTests.test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart",
+      "TMPDIR=/tmp/pantheon-tooling-smoke.XXXXXX/pytest PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider .orchestrator/test_worker_runner_heartbeat.py",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+      "GIT_ALLOW_PROTOCOL=file .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py"
+    ]
+  },
+  "hosted_acceptance_ac8": {
+    "status": "pending_post_merge_first_weekday",
+    "owner": "deploy_pipeline_coordinator_f4c32790",
+    "baseline_root_46602999841_waits_min": {"cut": 28, "deploy": 33, "admit": 33, "verdict": 32},
+    "target": "PR runner minutes per head push of stage-0-ci.yml + branch-ci.yml <= 41.39 min (half of 82.78 min baseline) and next Root job runner waits reported against 28/33/33/32 min."
+  },
+  "residual_findings": [
+    {
+      "id": "RES-STAGE0-NIGHTLY-PREEXISTING-RED",
+      "description": "All 7 nightly scheduled stage-0-ci.yml runs (17 3 * * * on dev) failed on 5 pre-existing red targets (Verify changed services for persona/governance-api/bff/cron and Docker build dry run for research-base), masking Import smoke outcomes at the workflow-run level.",
+      "scope_disposition": "Recorded as residual finding for problem-register triage; outside CI-PR-RUNNER-LOAD-BUDGET-20261201 scope."
+    },
+    {
+      "id": "RES-CLEANUP-MARKET-RUN-FILES-PYARROW-READERS",
+      "description": "scripts/test_cleanup_market_run_files.py::test_every_run_file_reader_in_the_code_is_listed fails solo when pyarrow is installed (unlisted tw_price_daily readers: services/execution/lean_runtime/instrument_candidates.py, services/source_ingestion/daily_bars_completion.py, services/source_ingestion/survivorship_attestation.py). Currently skipped in CI test-sweep because pyarrow is not installed in that job.",
+      "scope_disposition": "Recorded as residual finding for market-data / source-ingestion domain triage; outside CI-PR-RUNNER-LOAD-BUDGET-20261201 scope."
+    },
+    {
+      "id": "RES-WORKER-WORKSPACE-TEST-LIVE-GITHUB-FETCH",
+      "description": ".orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_prepare_worker_workspace_adopts_versioned_branch and test_prepare_worker_workspace_recreates_branch_when_registered_directory_vanished called prepare_worker_workspace against a temp repo whose origin is https://github.com/ajoe734/pantheon.git (line 770) without passing a cycle-pinned worker_base_snapshots dict, performing an unmocked live network git fetch of Pantheon + tags under a 30s timeout (worker_workspace.py:544-548). Timed out on PR #8198 run 46758442697 job 143044478415 (Test sweep shard 1, 423/424 passed) with base_fetch_failed:git fetch timed out after 30s and teardown OSError on .git/refs/tags.",
+      "scope_disposition": "Resolved in CI-PR-RUNNER-LOAD-BUDGET-20261201 after Human/Ops authorized .orchestrator/rewrite/test_worker_workspace.py via artifact-contract (CI_8198_ONE_EXISTING_OFFLINE_FIXTURE_ARTIFACT / CI_8198_RESUME_SCOPED_OFFLINE_FIXTURE); verified offline under GIT_ALLOW_PROTOCOL=file (70 passed, 15 subtests passed in 12.23s)."
+    }
+  ]
+}

@@ -778,7 +778,11 @@ _CATALOG_ENTRIES: list[BffActionCatalogEntry] = [
         cooldown_seconds=30,
         idempotency_required=True,
         required_roles=["operator", "approver"],
-        description="Resume a paused paper runtime; resumes order execution.",
+        description=(
+            "Resume a paused paper runtime; resumes order execution. Requires approval, except that a paper "
+            "resume of an operator pause (session_admission reason_code operator_requested_pause) needs "
+            "confirm token and audit memo only, by operator decision 2026-12-02."
+        ),
     ),
     BffActionCatalogEntry(
         action_id="RebalanceProposal",

@@ -1,0 +1,303 @@
+{
+  "task": "ALPHA-TEMPLATE-LIST-SUMMARY-READ-20261201",
+  "class": "RC2",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "source_baseline": "2b8a2d249f10ccd176b664873ee0696d4c558986",
+  "delivery_state": "source prepared for exact-head review; not merged, deployed or accepted",
+  "problem": {
+    "owning_register_instance": "ALPHA-TEMPLATE-READ-FAST-20261126 (#7903), problem-register.md RC2 row; not edited by this task",
+    "source": ".orchestrator/assistant-dev-packets/sources/alpha-template-list-summary-read-20261201/EXECUTION_TASKS.md (coordinator conversation 2dc972b7)",
+    "hosted_reference": "Root 38 / 46645600037 / backend bc958f5c5: templates_read_failed; coordinator measured 5.09 MB, 182 templates / 171 evaluated; lazy evaluator import 1.0-1.2 s after main import. These are coordinator observations, not new hosted proof."
+  },
+  "solution": {
+    "list_routes": [
+      "/api/research/alpha-templates/evaluations",
+      "/api/research-orchestrator/alpha-templates/evaluations"
+    ],
+    "list_contract": "Same envelope, row identity, status, evaluation_ref and duplicate_of. evaluation contains every scalar and bounded horizon aggregate; evaluation_detail=summary and evaluation_detail_path point to the canonical URL-escaped template detail route. Unevaluated rows keep evaluation=null.",
+    "imports": "main imports the lightweight list helper and summarizer at module load. alpha_templates.__init__ no longer imports evaluator/schedule eagerly; public evaluation/scheduler names resolve lazily via __getattr__. Listing does not load evaluator, numpy or pandas. Startup daemon/ensure behavior is unchanged; numerical import is eliminated from both list request and readiness, rather than moved onto blocking startup.",
+    "detail": "Both existing per-template routes are unchanged, including full evaluation and research_run. Tests compare the complete evaluation, including 120-symbol/intraday details and injected future fields, with the original stored fixture.",
+    "bff": "project_template_evaluation additionally preserves summary/detail-path markers when supplied. _read_templates and the 3.0 s owner timeout are unchanged; old owners with full rows remain readable."
+  },
+  "dropped_fields": [
+    {
+      "path": "evaluation.per_symbol",
+      "reason": "One metrics object per symbol; dominant hosted payload; detail-only."
+    },
+    {
+      "path": "evaluation.per_symbol_ic",
+      "reason": "One horizon IC mapping per symbol; duplicates detail already in per_symbol."
+    },
+    {
+      "path": "evaluation.intraday.per_symbol_ic (and any per_symbol)",
+      "reason": "Intraday symbol breakdown has the same growth; bounded intraday aggregates/scalars remain."
+    },
+    {
+      "path": "symbols lists / arbitrary new map or list fields, including evaluation_context.symbols, evaluation_context.symbol_selection.symbols and source_snapshot.symbols",
+      "reason": "No current list reader needs symbol membership. Structured fields are opt-in, including at nested context/selection/snapshot boundaries; injected future_symbol_statistics is detail-only."
+    },
+    {
+      "path": "unknown entries inside horizon/decay maps",
+      "reason": "Only known daily/intraday horizon/decay keys with scalar values are list aggregates; nested symbol maps cannot re-enter under a retained aggregate key."
+    }
+  ],
+  "retained_fields": {
+    "scalars": "All existing and future scalar/null evaluation fields, including template_id/name/family/scope/status, duplicate_of, evaluation_ref, ic_1d/ic_5d/ic_20d, hit_rate, turnover, autocorrelation_1d, valid_observations, min_ic_observations and max_active_correlation.",
+    "bounded_aggregates": [
+      "horizons",
+      "pooled_ic",
+      "mean_symbol_ic",
+      "observations_by_horizon",
+      "insufficient_by_horizon",
+      "hit_rate_by_horizon",
+      "turnover_by_horizon",
+      "decay",
+      "ic_decay"
+    ],
+    "context": "All scalar context fields: governed_snapshot_id, window_start/end, symbol_count, history_depth, skipped_cross_sectional_count and bar-quality counts; scalar symbol_selection rule/count/limit/bounded plus horizons_without_enough_observations.",
+    "other": "active_correlations is per active template, independent of symbol count, and is retained. Intraday scalars, bounded horizon metrics and scalar source_snapshot identity remain."
+  },
+  "consumer_search": [
+    {
+      "command": "rg -n 'evaluation\\[|evaluation\\.get|\\.evaluation|pooled_ic|mean_symbol_ic|evaluation_context|per_symbol' services/control-plane/bff/console_gap/alpha_factory.py services/control-plane/bff/research/discovery_projection.py acceptance/discovery_pipeline_day.py",
+      "result": "BFF project_template_evaluation copied the entire evaluation; board counts use evaluation presence/status/evaluation_ref, no per-symbol reader. acceptance/discovery_pipeline_day.py:_governed_snapshots reads only evaluation_context.governed_snapshot_id and window_end; stage_templates_evaluated also consumes board registered/evaluated counts."
+    },
+    {
+      "repository": "ajoe734/execute-plans",
+      "branch": "dev",
+      "commit": "78b7d39fb0b73a824d0f1e4d852b2c8fb085b990",
+      "command": "rg -n 'per_symbol|evaluation_context|pooled_ic|mean_symbol_ic|alpha-templates/evaluations|evaluation_ref' src; sed -n '202,225p' src/lib/bff-v1/discovery.ts",
+      "result": "src/lib/bff-v1/discovery.ts:217 reads evaluation_ref; normalizeTemplateEvaluations reads template_id,name,family,status,evaluation_ref,duplicate_of,template_attribution and iterates every evaluation entry to retain numeric scalars. No per_symbol/per_symbol_ic/pooled_ic/mean_symbol_ic or direct orchestrator-list reads. Other matches: DiscoveryPanels.test.tsx:126 evaluation_ref fixture; agora/types.ts:1051 unrelated paper/research evaluation_context type."
+    }
+  ],
+  "previous_release_compatibility": {
+    "old_bff_new_owner": "Executed the unchanged BFF router/projection from baseline 2b8a2d249 with new summary rows: HTTP 200, 182 registered / 171 evaluated, both governed_market_dataset and templates_evaluated passed. Old BFF ignores new marker fields; all consumed identities/scalars/context remain.",
+    "new_bff_old_owner": "test_alpha_factory_summary_and_previous_release_full_rows[False] uses 182/171 legacy full rows; HTTP 200, same counts, both discovery stages pass. No summary marker is required or invented for a full row.",
+    "reproduce_script": "import importlib.util\nimport os\nfrom pathlib import Path\nimport runpy\nimport sys\n\nbaseline, task_root = sys.argv[1:]\nsys.path.insert(0, baseline)\nos.chdir(baseline)\nimport pytest\nspec = importlib.util.spec_from_file_location(\"summary_read\", Path(task_root) / \"services/research/alpha_templates/__init__.py\")\nsummary_read = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(summary_read)\nrows = runpy.run_path(str(Path(task_root) / \"acceptance/test_discovery_pipeline_day.py\"))[\"hosted_shape_template_rows\"]()\nfor row in rows:\n    row[\"evaluation\"] = summary_read.summarize_alpha_template_evaluation(row[\"evaluation\"])\n    row[\"evaluation_detail\"] = \"summary\"\n    row[\"evaluation_detail_path\"] = \"/api/research/alpha-templates/evaluations/\" + row[\"template_id\"]\nold = runpy.run_path(str(Path(baseline) / \"services/control-plane/bff/tests/test_bff_alpha_factory_contract.py\"))\nfrom acceptance import discovery_pipeline_day as probe\nfrom datetime import datetime, timezone\nwith pytest.MonkeyPatch.context() as mp:\n    bff = old[\"_make_bff_client\"](mp, http_get=old[\"_owner_router\"]([], templates=rows))\n    response = bff.get(\"/bff/alpha-factory?page_size=1\", headers=old[\"_auth_headers\"]())\n    assert response.status_code == 200\n    board = response.json()\n    assert board[\"data\"][\"counts\"][\"templates_registered\"][\"value\"] == 182\n    assert board[\"data\"][\"counts\"][\"templates_evaluated\"][\"value\"] == 171\n    assert len(board[\"data\"][\"templates\"]) == 182\n    for check in (probe.stage_governed_market_dataset, probe.stage_templates_evaluated):\n        assert check(board, datetime(2026, 11, 28, 12, tzinfo=timezone.utc))[\"status\"] == \"passed\"\nprint(\"old BFF + new orchestrator summary: HTTP 200, 182/171 counts, both discovery stages passed\")\n"
+  },
+  "measurement": {
+    "method": "10 fresh interpreter processes per version; each imports main, injects predecoded owner registry views shaped like 182 real library templates, times first actual HTTP TestClient route plus 10 warm calls including response serialization. _read_templates fetches those actual response bytes from a loopback HTTP server via urllib+json.load and includes BFF projection (10 calls per process). Board bytes use the real BFF router at page_size=1 with other owner collections empty. Percentiles are median and nearest-rank p95. Before/after batches executed sequentially.",
+    "limitations": "This isolates list imports, response serialization, fetch, parse and projection; it does not measure Postgres/network-to-hosted read costs (registry views injected). Local numerical import is faster than hosted. Hosted proof remains mandatory. TestClient construction and fixture setup are outside route latency; main import measured separately. Payload fixture is synthetic, not hosted business data.",
+    "fixture": {
+      "templates": 182,
+      "evaluated": 171,
+      "symbols_per_evaluation": 65,
+      "evaluation_json_bytes": 31494,
+      "reason": "Actual daily evaluator field shapes with numeric metrics and context; 65 symbols ensure each evaluated JSON is >=31 KB, conservatively above the hosted reference. No padding blobs; 11 cross-sectional templates remain unevaluated.",
+      "factory": "acceptance/test_discovery_pipeline_day.py::hosted_shape_template_rows"
+    },
+    "environment": {
+      "python": "3.12.3",
+      "fastapi": "0.165.0",
+      "starlette": "1.10.0",
+      "pydantic": "2.14.4",
+      "numpy": "2.5.5",
+      "pandas": "3.1.2"
+    },
+    "before": {
+      "summary": {
+        "first_call": {
+          "n": 10,
+          "p50_s": 0.4166860264958814,
+          "p95_s": 0.5104531809920445,
+          "max_s": 0.5104531809920445
+        },
+        "warm_calls": {
+          "n": 100,
+          "p50_s": 0.03918651299318299,
+          "p95_s": 0.04742939700372517,
+          "max_s": 0.06884840608108789
+        },
+        "bff_fetch_parse_projection": {
+          "n": 100,
+          "p50_s": 0.0951571044861339,
+          "p95_s": 0.17921019007917494,
+          "max_s": 0.20812625798862427
+        },
+        "main_import": {
+          "n": 10,
+          "p50_s": 0.8648576564737596,
+          "p95_s": 0.9768214749637991,
+          "max_s": 0.9768214749637991
+        },
+        "list_bytes": 5433945,
+        "board_bytes_page_size_1": 5436205,
+        "evaluated_bytes_each": 31494
+      },
+      "raw_samples_reference": {
+        "commit": "ee7dcde85d87aab815710856679ba57dc5aff76a",
+        "path": "docs/deployment/evidence/ALPHA-TEMPLATE-LIST-SUMMARY-READ-20261201/evidence.json",
+        "json_pointer": "/measurement/before/samples",
+        "file_sha256": "a3fd18fbd7cf3f78a6397eba91d80a021f3060e31e839db22bb457b626a732a1",
+        "retrieve": "git show ee7dcde85d87aab815710856679ba57dc5aff76a:docs/deployment/evidence/ALPHA-TEMPLATE-LIST-SUMMARY-READ-20261201/evidence.json"
+      }
+    },
+    "after": {
+      "summary": {
+        "first_call": {
+          "n": 10,
+          "p50_s": 0.03026321344077587,
+          "p95_s": 0.03863866801839322,
+          "max_s": 0.03863866801839322
+        },
+        "warm_calls": {
+          "n": 100,
+          "p50_s": 0.014900884008966386,
+          "p95_s": 0.06199319695588201,
+          "max_s": 0.07214706600643694
+        },
+        "bff_fetch_parse_projection": {
+          "n": 100,
+          "p50_s": 0.005223574524279684,
+          "p95_s": 0.026093369000591338,
+          "max_s": 0.03943226800765842
+        },
+        "main_import": {
+          "n": 10,
+          "p50_s": 0.8889171605114825,
+          "p95_s": 0.9280015979893506,
+          "max_s": 0.9280015979893506
+        },
+        "list_bytes": 359612,
+        "board_bytes_page_size_1": 361872,
+        "evaluated_bytes_each": 31494
+      },
+      "raw_samples_reference": {
+        "commit": "ee7dcde85d87aab815710856679ba57dc5aff76a",
+        "path": "docs/deployment/evidence/ALPHA-TEMPLATE-LIST-SUMMARY-READ-20261201/evidence.json",
+        "json_pointer": "/measurement/after/samples",
+        "file_sha256": "a3fd18fbd7cf3f78a6397eba91d80a021f3060e31e839db22bb457b626a732a1",
+        "retrieve": "git show ee7dcde85d87aab815710856679ba57dc5aff76a:docs/deployment/evidence/ALPHA-TEMPLATE-LIST-SUMMARY-READ-20261201/evidence.json"
+      }
+    },
+    "reproduce": {
+      "setup": "Use a venv with the recorded versions plus pytest,httpx,jsonschema,pydantic-settings,PyJWT,pyyaml,prometheus-client,psycopg[binary],cryptography,asyncpg. Extract source_baseline services,acceptance,docs/contracts,config,schemas into /tmp/alpha-summary-baseline with git archive. No startup hooks or background workers are run.",
+      "single_process_script": "\"\"\"Manual bounded benchmark. Run in a fresh interpreter with BASELINE ROOT FIXTURE args.\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nimport runpy\nimport statistics\nimport sys\nimport threading\nimport time\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nfrom types import SimpleNamespace\nimport urllib.request\n\nroot, fixture = sys.argv[1:]\nsys.path.insert(0, root)\nos.chdir(root)\nfrom fastapi.testclient import TestClient\nt = time.perf_counter()\nfrom services.research import main\nimport_s = time.perf_counter() - t\nnumerical_loaded = \"services.research.alpha_templates.evaluator\" in sys.modules\nrows = runpy.run_path(fixture)[\"hosted_shape_template_rows\"]()\nentries = [SimpleNamespace(entry=SimpleNamespace(registry_id=r[\"registry_id\"], metadata={\n    \"alpha_template\": {k: r[k] for k in (\"template_id\", \"name\", \"family\", \"scope\", \"status\", \"evaluation_ref\", \"duplicate_of\")},\n    \"alpha_template_evaluation\": r[\"evaluation\"],\n})) for r in rows]\nservice = SimpleNamespace(store=SimpleNamespace(list_by_artifact_type=lambda _: [v.entry for v in entries]),\n                          _to_view=lambda e: SimpleNamespace(entry=e))\nmain.RegistryService = lambda _: service\nmain.get_registry_store = lambda: service.store\nmain.schedule_builtin_alpha_templates_ensure = lambda _: {\"status\": \"ok\", \"template_count\": 182}\nclient = TestClient(main.app)\ntimes = []\nfor _ in range(11):\n    t = time.perf_counter()\n    response = client.get(\"/api/research/alpha-templates/evaluations\")\n    times.append(time.perf_counter() - t)\n    assert response.status_code == 200\nraw = response.content\npayload = json.loads(raw)\nassert payload[\"count\"] == 182\n\nclass Handler(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.send_header(\"Content-Length\", str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n    def log_message(self, *args):\n        pass\n\nserver = HTTPServer((\"127.0.0.1\", 0), Handler)\nthread = threading.Thread(target=server.serve_forever, daemon=True)\nthread.start()\nfrom services.control_plane.bff.console_gap.alpha_factory import _read_templates\n\ndef fetch(url, **kwargs):\n    with urllib.request.urlopen(url, timeout=3) as r:\n        return r.status, json.load(r)\n\nfetch_times = []\ntry:\n    for _ in range(10):\n        t = time.perf_counter()\n        projected, surface = _read_templates(fetch, \"http://127.0.0.1:\" + str(server.server_port), None, \"tenant-dev\")\n        fetch_times.append(time.perf_counter() - t)\n        assert len(projected) == 182 and surface[\"status\"] == \"ok\"\nfinally:\n    server.shutdown()\n    server.server_close()\n    thread.join(timeout=5)\n\nimport pytest\nbff_tests = runpy.run_path(str(Path(root) / \"services/control-plane/bff/tests/test_bff_alpha_factory_contract.py\"))\nwith pytest.MonkeyPatch.context() as mp:\n    bff = bff_tests[\"_make_bff_client\"](mp, http_get=bff_tests[\"_owner_router\"]([], templates=payload[\"items\"]))\n    board = bff.get(\"/bff/alpha-factory?page_size=1\", headers=bff_tests[\"_auth_headers\"]())\n    assert board.status_code == 200\nprint(json.dumps({\"main_import_s\": import_s, \"evaluator_loaded_before_first_call\": numerical_loaded,\n                  \"first_call_s\": times[0], \"warm_calls_s\": times[1:], \"list_bytes\": len(raw),\n                  \"bff_fetch_parse_projection_s\": fetch_times, \"board_bytes_page_size_1\": len(board.content),\n                  \"evaluated_bytes_each\": len(json.dumps(next(r[\"evaluation\"] for r in rows if r[\"evaluation\"]), separators=(\",\", \":\")))}))\n",
+      "bounded_batch_script": "import json\nimport math\nimport os\nfrom pathlib import Path\nimport statistics\nimport subprocess\nimport sys\n\nlabel, root, fixture, count = sys.argv[1:]\nsamples = []\nfor i in range(int(count)):\n    result = subprocess.run([sys.executable, \"/tmp/alpha-summary-measure.py\", root, fixture],\n                            env={**os.environ, \"REGISTRY_STORE_BACKEND\": \"memory\"},\n                            capture_output=True, text=True, timeout=60)\n    if result.returncode:\n        print(result.stdout, result.stderr, flush=True)\n        raise SystemExit(result.returncode)\n    samples.append(json.loads(result.stdout.splitlines()[-1]))\n    print(label, i + 1, \"first_s\", round(samples[-1][\"first_call_s\"], 6), flush=True)\ndef stats(values):\n    return {\"n\": len(values), \"p50_s\": statistics.median(values),\n            \"p95_s\": sorted(values)[math.ceil(len(values) * .95) - 1], \"max_s\": max(values)}\nsummary = {\"first_call\": stats([s[\"first_call_s\"] for s in samples]),\n           \"warm_calls\": stats([t for s in samples for t in s[\"warm_calls_s\"]]),\n           \"bff_fetch_parse_projection\": stats([t for s in samples for t in s[\"bff_fetch_parse_projection_s\"]]),\n           \"main_import\": stats([s[\"main_import_s\"] for s in samples]),\n           **{k: samples[0][k] for k in (\"list_bytes\", \"board_bytes_page_size_1\", \"evaluated_bytes_each\")}}\npath = Path(\"/tmp/alpha-summary-\" + label + \".json\")\npath.write_text(json.dumps({\"summary\": summary, \"samples\": samples}, indent=2) + \"\\n\")\nprint(json.dumps(summary), flush=True)\n",
+      "commands": [
+        "REGISTRY_STORE_BACKEND=memory python /tmp/alpha-summary-benchmark-batch.py before /tmp/alpha-summary-baseline \"$TASK_ROOT/acceptance/test_discovery_pipeline_day.py\" 10",
+        "REGISTRY_STORE_BACKEND=memory python /tmp/alpha-summary-benchmark-batch.py after \"$TASK_ROOT\" \"$TASK_ROOT/acceptance/test_discovery_pipeline_day.py\" 10"
+      ]
+    },
+    "bff_owner_timeout_s": 3.0,
+    "reduction_percent": {
+      "list_bytes": 93.382,
+      "board_bytes_page_size_1": 93.343
+    },
+    "interpretation": "List/board shrink 93.382%/93.343%. First-call p50/p95 0.417/0.510 s -> 0.030/0.039 s. Warm p50 improves 0.039 -> 0.015 s, while warm p95 rises 0.047 -> 0.062 s (cause unmeasured; allocation/GC is a possible contributor); all warm calls remain below 0.073 s. BFF loopback fetch+parse+projection p50/p95 0.095/0.179 -> 0.005/0.026 s. Main import p50 0.865 -> 0.889 s, no numerical import on startup; no meaningful startup readiness shift in this local fixture."
+  },
+  "tests": {
+    "focused_command": "REGISTRY_STORE_BACKEND=memory /tmp/alpha-summary-venv/bin/python -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py services/research/tests/test_alpha_template_schedule.py --disable-warnings --maxfail=1",
+    "focused_result": "159 passed, 27 warnings in 244.57s; exit 0",
+    "final_guard_command": "timeout 90s env REGISTRY_STORE_BACKEND=memory /tmp/alpha-summary-venv/bin/python -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py -k 'list_is_summary or list_read_import or summary_and_previous_release_full_rows or hosted_shape_summary' --disable-warnings --maxfail=1",
+    "final_guard_result": "6 passed, 141 deselected, 15 warnings in 3.35s; exit 0 (after strengthening exact scalar/aggregate checks)",
+    "coverage": [
+      "Both list aliases return summary and stable size from 5 to 120 symbols; both detail aliases return full evaluation, including future fields/intraday detail.",
+      "All scalar metrics, bounded aggregate metrics and governed context retained; draft rows and status filter preserved.",
+      "Fresh-process lightweight read import does not import evaluator/numpy/pandas.",
+      "Real BFF board handles full/summary owner rows and both target discovery stages pass.",
+      "Existing scheduler/list tests, including large-registry type-filter-only reads, pass."
+    ],
+    "git_diff_check": "passed"
+  },
+  "runtime_budget": {
+    "new_writer_table_file_job_cache": false,
+    "new_cadence": "none",
+    "growth_per_day": 0,
+    "hosted_size_count_cap_cleanup": "No new persistent runtime objects. Same 182-row read; smaller response-only allocations released per request. Existing store, scheduler cadence and retention unchanged. Manual benchmark uses only task-owned /tmp/alpha-summary-* scratch files, never installed as a job; remove those exact artifacts after handoff/reproduction."
+  },
+  "hosted_proof": {
+    "status": "pending_after_supervisor_merge_and_deploy",
+    "requirements": [
+      "Record exact hosted manifest FE/BFF/backend identities and healthy expected services for the release.",
+      "Coordinate with release owner so the following read-only command is the FIRST list read after orchestrator restart (verify access log ordering); then it performs five later reads. Each must return 200, count=182, builtin_library.status=ok, summary markers, <1 s including parse.",
+      "Quote the same release probe:discovery-pipeline results for governed_market_dataset and templates_evaluated; neither may be unreadable:...templates_read_failed."
+    ],
+    "read_probe_python": "import json\nimport os\nimport time\nimport urllib.request\n\nbase = os.environ[\"PANTHEON_RESEARCH_ORCHESTRATOR_API_URL\"].rstrip(\"/\")\nurl = base + \"/api/research/alpha-templates/evaluations\"\nfor index in range(6):\n    started = time.perf_counter()\n    with urllib.request.urlopen(url, timeout=3) as response:\n        status = response.status\n        raw = response.read()\n    body = json.loads(raw)\n    elapsed = time.perf_counter() - started\n    library = body.get(\"builtin_library\", {})\n    print(json.dumps({\"read\": index, \"status\": status, \"bytes\": len(raw),\n                      \"seconds_fetch_and_parse\": elapsed, \"count\": body.get(\"count\"),\n                      \"builtin_library_status\": library.get(\"status\")}), flush=True)\n    assert status == 200 and body.get(\"count\") == 182 and library.get(\"status\") == \"ok\"\n    assert all(row.get(\"evaluation_detail\") == \"summary\" for row in body[\"items\"])\n    assert elapsed < 1.0\n",
+    "read_probe_command_on_dev_host": "python3 -c 'import json; print(json.load(open(\"docs/deployment/evidence/ALPHA-TEMPLATE-LIST-SUMMARY-READ-20261201/evidence.json\"))[\"hosted_proof\"][\"read_probe_python\"])' | docker exec -i pantheon-operator-bff-1 python -",
+    "existing_executable_functional_probe": "acceptance/probes/discovery-pipeline (existing release read-only acceptance probe)",
+    "closure": "Canonical hosted milestone is pending. After genuine hosted proof, record milestone hosted done with immutable release/run evidence references. Source PR/review/merge is not hosted acceptance; do not move task to done before hosted proof."
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 / ALPHA-TEMPLATE-READ-FAST-20261126",
+      "finding": "Type-filtered registry read still loads full persisted evaluation metadata before list projection; no database JSON projection/schema change in this task. Hosted <1 s first-read proof must include that remaining cost.",
+      "disposition": "Release/research coordinator retains the open hosted-proof obligation; measure with the bundled read-only command and same-release discovery probe."
+    },
+    {
+      "class": "RC2 / ALPHA-TEMPLATE-READ-FAST-20261126",
+      "finding": "Existing evaluator.py also defines its internal list_alpha_template_views helper. Package read helper preserves exactly the same indexed type-filtered semantics without importing that numerical module.",
+      "disposition": "No evaluator math/internal call sites changed; existing schedule/type-filtered tests cover composition. Future reader maintenance should keep both type-filtered."
+    },
+    {
+      "class": "WP1.4 / DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117",
+      "finding": "PR #8204 Smoke acceptance is blocked by inherited build-input reader inventory drift. Task-owned production sources have identical empty reader-site sets against dev; product tests pass. Both owning source tasks are archived done (inventory owner Codex; guard owner Claude2), so a coordinator must attach this residual to the existing WP1.4 chain.",
+      "disposition": "Resolved by owning-chain PR #8197 at e5cdd342124bcc2928c28eba8b0b8d94007c5204; task branch merged that audited dev base and all three unchanged reader guard cases passed. Original failure diagnosis is retained below; this product task does not change the inventory or guard."
+    }
+  ],
+  "revision_validation": {
+    "scope": "Reviewer-requested evidence compaction only; production and test code unchanged. Current dev merged before renewed review.",
+    "raw_sample_integrity": "Both versions: n, median, nearest-rank p95 and maximum recomputed from all raw samples and exactly match retained summaries. Original 864-line evidence remains retrievable at the immutable commit and SHA-256 above.",
+    "focused_command": "timeout 360s env REGISTRY_STORE_BACKEND=memory .venv-pantheon/bin/python -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py --disable-warnings --maxfail=1",
+    "focused_result": "147 passed, 27 warnings in 55.69s; exit 0 (checkout-scoped provisioned Python; after merging dev f4171d032).",
+    "diff_budget_command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+    "diff_budget_result": "Passed after compaction: evidence file under 400 added lines; production +85/-23, tests +187/-0. Final-head command repeated before handoff.",
+    "retained_evidence_integrity": "Deep equality against original manifest after removing only samples and added reference/validation keys; all acceptance/search/compatibility/measurement/hosted/residual content unchanged. Embedded probe, compatibility and benchmark scripts compile."
+  },
+  "reader_base_resume": {
+    "dispatch": "owned_in_progress_dispatch after LANDED_READER_BASE_8197_8204",
+    "previous_source_head": "22d1897c40796281d33017247b31c8474eb77428",
+    "audited_dev_base": "e5cdd342124bcc2928c28eba8b0b8d94007c5204",
+    "merge_commit_tested": "23eba9b3cceb59435c3d7cacc744db1b62cb6c29",
+    "refresh": "Normal non-force merge of clean fetched origin/dev. No conflicts; production and tests unchanged from prior source head. Existing #8197 audited build-input inventory and scripts/test_auto_deploy_dev_pair.py are byte-identical to origin/dev.",
+    "reader_delta": "Replayed _reader_sites/_reader_site_key comparison of all three task-changed production Python files against audited_dev_base: each has zero base and task sites, identical keys. Exit 0 using /tmp/alpha-summary-venv/bin/python. Initial system-python invocation lacked pytest; rerun in the provisioned venv succeeded.",
+    "guard_command": "timeout 120s /tmp/alpha-summary-venv/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request --tb=short",
+    "guard_result": "exit 0: 3 passed in 38.06s; terminal output collected.",
+    "focused_command": "timeout 360s env REGISTRY_STORE_BACKEND=memory /tmp/alpha-summary-venv/bin/python -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py --disable-warnings --maxfail=1",
+    "focused_result": "exit 0: 147 passed, 27 warnings in 49.68s; terminal output collected.",
+    "diff_budget_command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+    "diff_budget_result": "exit 0; production +85/-23, tests +187/-0; evidence remains below the 400-line per-file limit. git diff --check also passed.",
+    "delivery": "Renewed exact-head Claude2 review required on existing PR #8204. Preserve the original measurement, consumer audit, compatibility evidence, CI diagnosis and read-only hosted probe. Hosted milestone remains pending; no merged, deployed or accepted claim.",
+    "remaining_residual": "RC2 registry metadata materialization cost still requires the declared hosted first-read proof and same-release discovery stages. The prior WP1.4 inventory blocker is resolved by #8197."
+  },
+  "ci_return_diagnosis": {
+    "dispatch": "owned_in_progress_dispatch; source-owned ci-red return of PR #8204",
+    "failed_head": "4b610c9629fe848737e4769f8b01ae1e6a9ede3b",
+    "failed_check": "Smoke acceptance / Build-input reader inventory guard",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46710287781/job/142903365453",
+    "ci_merge_base": "f4171d032a3b0e71ab471711f6cf8313e861798e",
+    "observed_failure": "2 failed, 1 passed in 23.47s. The inventory and replay tests report reviewed non-reader set changed and 287 diagnostics. The guard placement test passes. Product smoke was not reached.",
+    "local_guard_command": "timeout 90s .venv-pantheon/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request --tb=short",
+    "local_guard_result": "exit 1: 2 failed, 1 passed in 35.55s; same 287 diagnostics.",
+    "task_reader_comparison": {
+      "method": "Run guard _reader_sites and compare _reader_site_key sets on git show origin/dev:<path> and task worktree contents for every task-changed non-test Python file. Candidate evidence/test files are excluded by the guard source filter.",
+      "results": [
+        {
+          "path": "services/control-plane/bff/research/discovery_projection.py",
+          "base_sites": 0,
+          "task_sites": 0,
+          "same_keys": true
+        },
+        {
+          "path": "services/research/alpha_templates/__init__.py",
+          "base_sites": 0,
+          "task_sites": 0,
+          "same_keys": true
+        },
+        {
+          "path": "services/research/main.py",
+          "base_sites": 0,
+          "task_sites": 0,
+          "same_keys": true
+        }
+      ]
+    },
+    "inherited_scope_drift": "Comparing the last guard inventory refresh commit d2226694a with this task head shows scope fingerprint changes outside this task: deploy/collector/collector_stack/bundle.py, deploy/collector/collector_stack/pollers.py and services/control-plane/bff/personas/service.py. Task files add/remove no reader sites. This is an inherited inventory mismatch, not a reason to change the summary route or weaken the guard.",
+    "independent_base_replay": "Not claimed: git worktree add --detach /tmp/alpha-summary-reader-baseline-f4171d032 f4171d032 exited 128 because the shared common git worktree directory is read-only. Direct task-vs-base AST comparison above completed with exit 0.",
+    "focused_command": "timeout 360s env REGISTRY_STORE_BACKEND=memory .venv-pantheon/bin/python -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py --disable-warnings --maxfail=1",
+    "focused_result": "exit 0: 147 passed, 27 warnings in 56.83s.",
+    "required_resolution": "Pipeline coordinator f4c32790 / inventory owner Codex and guard owner Claude2 must reconcile the inherited reader inventory in its owning WP1.4 chain, preserving retained-reader coverage. Then refresh this branch from dev, rerun checks and hand off the new head to Claude2. No stale approval carries forward.",
+    "delivery": "PR remains open; this diagnostic evidence changes the source head and requires a new exact-head handoff after the blocker is resolved. No merged, deployed or accepted claim."
+  }
+}
