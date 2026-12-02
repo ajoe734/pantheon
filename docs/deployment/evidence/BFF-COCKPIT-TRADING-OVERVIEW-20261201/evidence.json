@@ -3,11 +3,12 @@
   "owner": "Antigravity2",
   "reviewer": "Claude2",
   "delivery_state": "branch_ready_for_review",
-  "base_dev_sha": "3c769d958",
+  "base_dev_sha": "8ea0b0620",
   "prerequisites_verified_in_head": [
     {"task_id": "BFF-PM12-HOLDING-MARK-STATE-20261201", "commit": "32db7f497"},
     {"task_id": "BFF-RISK-RUNTIME-CAPABILITY-20261201", "commit": "efd3bd5ee"},
-    {"task_id": "PAPER-PAUSE-SURVIVES-REPLACE-20261201", "commit": "2de60b769"}
+    {"task_id": "PAPER-PAUSE-SURVIVES-REPLACE-20261201", "commit": "2de60b769"},
+    {"task_id": "TRADING-PULSE-BROWSER-QA-WITNESS-20261201", "commit": "8ea0b0620"}
   ],
   "changed_files": [
     "services/control-plane/bff/management_read_models/trading_performance.py",
@@ -21,6 +22,7 @@
     "services/control-plane/bff/tests/test_bff_pm12_persona_league.py",
     "services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
     "services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py",
+    "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
     "docs/deployment/evidence/BFF-COCKPIT-TRADING-OVERVIEW-20261201/evidence.json"
   ],
   "bulky_output_digest_references": {
@@ -243,26 +245,36 @@
     {"batch": "Batch E (cockpit, ranking evidence surfaces, PG snapshot owner, readonly QA)", "exit_code": 0, "result": "69 passed, 8 skipped"},
     {"batch": "Post-reopen dev sync (2b8a2d249): overview + diff_budget (10 passed), strategy operational status (39 passed), arch + holding mark + fanout CPU (60 passed), pulse + league + cockpit + quarterly latency (210 passed), portfolio/ranking/operator-home contracts (93 passed), storage-manifest check (passed, 0 failures), diff_budget.py --base origin/dev (exit 0)", "exit_code": 0, "result": "412 passed + storage manifest & diff_budget exit 0"},
     {"batch": "Post-ci-red repair & origin/dev sync (3c769d958): isolated 10-file post-merge batch (test_bff_b3_persona_fleet 15, test_holdings_serving_binding 4, test_persona_provisioning_route_security 21, test_cockpit_trading_overview 7, test_bff_pm12_persona_league 56, test_bff_b3_trading_pulse 85, test_bff_pm12_portfolio_book_contract 84, test_bff_management_cockpit 33, test_cockpit_fanout_cpu 10, test_quarterly_ranking_read_latency 36 -> 351 passed), services/control_plane + holdings_serving_binding + provisioning_route_security (36 passed), 62 CI-required affected BFF/acceptance files sweep, check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "351 post-merge + 36 heavy-installs control-plane passed; all source CI failures fixed"},
-    {"batch": "COCKPIT_8203_BINDING_FIXTURES (removed admit_legacy_fixture_trading_personas from production, amended only the 2 legacy B3 paper-rank fixtures with real tenant/persona binding + paper ledger, added real-route incomplete/unlinked binding fail-closed test): overview+b3_persona_fleet (22 passed), league+pulse+cockpit+cpu+quarterly_latency (231 passed), portfolio_book+perf_ranking+arch+holdings_serving_binding+provisioning_route_security+services/control_plane (166 passed), concurrent_league+request_scoped_reads (14 passed, 1 skipped), freshness+alerts+incidents+mgmt_router+read_budget+capital_router+readonly_qa (121 passed), rebalance+alerts_rail+operator_home+linked_filter+ranking_surfaces (47 passed, 1 skipped), check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "601 passed, 2 skipped, 0 failed"}
+    {"batch": "COCKPIT_8203_BINDING_FIXTURES (removed admit_legacy_fixture_trading_personas from production, amended only the 2 legacy B3 paper-rank fixtures with real tenant/persona binding + paper ledger, added real-route incomplete/unlinked binding fail-closed test): overview+b3_persona_fleet (22 passed), league+pulse+cockpit+cpu+quarterly_latency (231 passed), portfolio_book+perf_ranking+arch+holdings_serving_binding+provisioning_route_security+services/control_plane (166 passed), concurrent_league+request_scoped_reads (14 passed, 1 skipped), freshness+alerts+incidents+mgmt_router+read_budget+capital_router+readonly_qa (121 passed), rebalance+alerts_rail+operator_home+linked_filter+ranking_surfaces (47 passed, 1 skipped), check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "601 passed, 2 skipped, 0 failed"},
+    {"batch": "COCKPIT_8203_ORDERED_RESUME (synced origin/dev 8ea0b0620 after #8197/#8175/#8198/#8154/#8200, updated only the verified retained_reader fingerprint for services/control-plane/bff/personas/service.py lines 7721->7727 & 15026->15243 scope_sha256 45457536...->fbfcb692... in build-input-inventory.json while preserving non_reader_audit count=320 sha256=25cf066d2fd93f067f9fcb24e90a691a47ca1678a8b5f45f8f554b17d7598693): 3 reader guards (test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201, test_reader_guard_runs_unconditionally_on_every_pull_request -> 3 passed), remaining 229 deploy_pair tests (229 passed), core cockpit/ranking/pulse/portfolio_book/CPU/latency/B3 fleet (337 passed), secondary contracts/arch/holdings/security/routers/QA (284 passed, 1 skipped), concurrent_league+request_scoped_reads (14 passed, 1 skipped), services/control_plane (11 passed), ranking_snapshot_owner_postgres (1 passed, 8 skipped), storage_manifest+ci_test_inventory+ci_gate+docs_only (97 passed), check_storage_manifest (passed, 0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "976 passed, 10 skipped, 0 failed"}
   ],
   "build_input_inventory_coordination": {
-    "status": "awaiting_shared_dev_inventory_refresh_and_human_ops_entry",
-    "checked_origin_dev_sha": "c6586308b4d327844c849f3d6f84dda16e8610ae",
-    "guard_test": "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory (still failing on stale shared docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json)",
+    "status": "updated_in_branch_and_verified",
+    "checked_origin_dev_sha": "8ea0b06206e15587d92f1eac09f709f8b2298086",
+    "guard_tests": [
+      "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+      "scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request"
+    ],
+    "guard_result": "3 passed in 37.00s (exit 0)",
+    "total_live_sites": 368,
+    "non_reader_audit_preserved": {
+      "count": 320,
+      "sha256": "25cf066d2fd93f067f9fcb24e90a691a47ca1678a8b5f45f8f554b17d7598693"
+    },
     "changed_production_files_reader_sites": {
       "services/control-plane/bff/management_read_models/trading_performance.py": [],
       "services/control-plane/bff/management_read_models/service.py": [],
       "services/control-plane/bff/pm12/service.py": [],
       "services/control-plane/bff/personas/service.py": [
-        {"file": "services/control-plane/bff/personas/service.py", "line": 7727, "kind": "path_reference", "expression": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md", "scope_sha256": "fbfcb6926e15458fae1ad97d4b31626cd4b5c54922352f65827f1eb58a5e9eda", "disposition": "retained_reader"},
-        {"file": "services/control-plane/bff/personas/service.py", "line": 15243, "kind": "path_reference", "expression": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md", "scope_sha256": "fbfcb6926e15458fae1ad97d4b31626cd4b5c54922352f65827f1eb58a5e9eda", "disposition": "retained_reader"}
+        {"file": "services/control-plane/bff/personas/service.py", "line": 7727, "previous_line": 7721, "kind": "path_reference", "expression": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md", "previous_scope_sha256": "45457536e145a6350f4b163afc3710978259a48aab6d213d116f2680628cd1df", "scope_sha256": "fbfcb6926e15458fae1ad97d4b31626cd4b5c54922352f65827f1eb58a5e9eda", "disposition": "retained_reader"},
+        {"file": "services/control-plane/bff/personas/service.py", "line": 15243, "previous_line": 15026, "kind": "path_reference", "expression": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md", "previous_scope_sha256": "45457536e145a6350f4b163afc3710978259a48aab6d213d116f2680628cd1df", "scope_sha256": "fbfcb6926e15458fae1ad97d4b31626cd4b5c54922352f65827f1eb58a5e9eda", "disposition": "retained_reader"}
       ]
     }
   },
   "residual_findings_outside_scope": [
     "Pre-existing failures in services/control-plane/bff/tests/test_persona_evaluator_mounted_ranking.py (3 failures reproduced on unmodified base dev c639c6f76: outcome['created']==0 with routing_failures=6 and unchanged ranking_snapshot_id after in-place store mutation); evaluator code not touched per task rules.",
     "Pre-existing stale fixture assertions in test_pathreon_market_persona_fleet_contract.py (superseded by fa673ded7), test_ppl_alloc_012_ranking_projection.py (pre-v2 fixtures without quarter_equity_observations/order_execution_observations), test_bff_management_delta_routes.py (legacy pm12-default-v1), and test_execute_plans_final_live_wiring_contract.py (empty /bff/artifacts and /bff/alerts); no unrelated fixtures weakened or deleted.",
-    "Cross-test process state leak in test_pm12_request_scoped_reads.py: running test_bff_b3_trading_pulse.py immediately after test_pm12_request_scoped_reads.py in the same pytest process causes tenant_scope_unverified failures, whereas test_bff_b3_trading_pulse.py passes 85/85 in isolation and alongside other suites.",
-    "Blocking external CI defect in Smoke acceptance (CI run 46704700729 job 142886352430): PR #8199 (CI-READER-GUARD-ON-SCANNED-CHANGES-20261201) made test_repository_readers_are_covered_by_build_input_inventory blocking on every PR to dev while docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json is already stale on unmodified origin/dev (non_reader_audit 2c621b60 vs live, count 303->305) AND hashes the full module AST of services/control-plane/bff/personas/service.py for _PM12_QUARTERLY_FORMULA_DOC_REF (lines 7727/15243, disposition retained_reader unchanged). build-input-inventory.json and scripts/test_auto_deploy_dev_pair.py are outside this task's artifacts contract; requires CI/pipeline domain refresh on dev or Human/Ops artifact-contract expansion."
+    "Cross-test process state leak in test_pm12_request_scoped_reads.py: running test_bff_b3_trading_pulse.py immediately after test_pm12_request_scoped_reads.py in the same pytest process causes tenant_scope_unverified failures, whereas test_bff_b3_trading_pulse.py passes 85/85 in isolation and alongside other suites."
   ]
 }
