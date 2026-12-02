@@ -22,6 +22,8 @@ on:
       - ".github/workflows/dependency-alert-reachability.yml"
   schedule:
     - cron: "17 4 * * *"
+    # Weekly OSS inventory: Tuesday 01:00 UTC = 09:00 Asia/Taipei
+    - cron: "0 1 * * 2"
   workflow_dispatch:
 
 permissions:
@@ -48,7 +50,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api -H "Accept: application/vnd.github+json" \
+          # --paginate --slurp yields an array of page arrays; a failed page
+          # fails this step (visible), an empty list stays a valid empty result.
+          gh api --paginate --slurp -H "Accept: application/vnd.github+json" \
             "/repos/${{ github.repository }}/dependabot/alerts?state=open&per_page=100" \
             > "$RUNNER_TEMP/dependabot-alerts.json"
 
@@ -68,5 +72,38 @@ jobs:
         with:
           name: dependabot-reachability-${{ github.run_id }}
           path: ${{ runner.temp }}/dependabot-reachability.json
+          if-no-files-found: error
+          retention-days: 30
+
+  weekly-oss-inventory:
+    # Separate from the daily security gate: failure here never changes it.
+    name: Weekly OSS inventory
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 1 * * 2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Build bounded weekly inventory
+        run: |
+          python scripts/security/oss_weekly_inventory.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --head-sha "$GITHUB_SHA" \
+            --online \
+            --json-output "$RUNNER_TEMP/oss-weekly-inventory.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(stat -c %s "$RUNNER_TEMP/oss-weekly-inventory.json")" -le 10485760
+
+      - name: Upload weekly inventory (same-week reruns supersede)
+        uses: actions/upload-artifact@v4
+        with:
+          name: oss-weekly-inventory-${{ github.run_id }}
+          path: ${{ runner.temp }}/oss-weekly-inventory.json
           if-no-files-found: error
           retention-days: 30
