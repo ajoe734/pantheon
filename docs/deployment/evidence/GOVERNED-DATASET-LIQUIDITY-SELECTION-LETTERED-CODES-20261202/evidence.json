@@ -3,7 +3,7 @@
   "owner": "Codex2",
   "reviewer": "Claude2",
   "register_class": "RC2 discovery",
-  "status": "source_validated_and_published; review_admission_blocked_by_missing_artifact_contract; hosted_acceptance_pending",
+  "status": "source_validated; artifact_contract_hold_resolved; independent_exact_head_review_pending; hosted_acceptance_pending",
   "recorded_at": "2026-12-02T09:05:24.641141+00:00",
   "source_base": "41a8cfb0e730ca8c4314888b09a90d5f3f074233",
   "behavior": {
@@ -15,6 +15,13 @@
     "scope_extension": "The listed controller passes its binding through services/research/strategy_spec/conversion.py. That required pass-through and the existing compiled-card integration assertion in tests/test_hypothesis_card_gate_candidate.py are included to prove metadata survives compilation and checksum generation."
   },
   "validation": [
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py::test_every_boundary_consumer_uses_one_liquidity_selection services/research/tests/test_governed_market_dataset.py::test_shared_liquidity_selection_ties_and_small_boundary services/research/tests/test_hypothesis_card_gate_candidate.py services/research/tests/test_candidate_pool_parity.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/registry/test_candidate_pool.py",
+      "exit_code": 0,
+      "passed": 82,
+      "seconds": 111.46,
+      "context": "Owner resumption after Human/Ops registered the two omitted artifacts. Current dev c3a35d5754d01a8daecf9d5450a272d60af79765 imported without product-source conflicts; focused tests rerun in the verified checkout-scoped interpreter. Incoming Research lock changes are preserved from dev, not reinstalled or requalified by this batch."
+    },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/research/tests/test_alpha_template_schedule.py services/registry/test_candidate_pool.py services/research/alpha_replication/test_card_production_wiring.py services/source_ingestion/tests/test_distillation_controller.py",
       "exit_code": 0,
@@ -271,6 +278,9 @@
     }
   ],
   "review_admission": {
+    "status": "prior_artifact_contract_hold_resolved; ready_for_fresh_exact_head_handoff",
+    "resolution": "Governed show from the supervisor-provided command runtime confirms Human/Ops registered both exact paths on 2026-12-02 at 09:14Z and reopened the existing task to Codex2 with Claude2 unchanged. This records resolution of the historical contract rejection below, not independent review approval. PR #8255 remains the source delivery; hosted AC5 stays external_wait. Refresh the delivery binding at the pushed current head.",
+    "integration_note": "PR #8208 remains OPEN at 8bc87ee3a27be092921a302387d13816ef232f76 when inspected. Its distillation_controller.py changes are separately sequenced behind the Member Book functional milestone; the independent reviewer/integrator must inspect the shared-file composition when that delivery lands. No code from that open PR was imported here.",
     "pr": "https://github.com/ajoe734/pantheon/pull/8255",
     "rejected_head": "ea7e23ba0f90f59e222d2f823557969308ad31a9",
     "reason": "changed file services/research/strategy_spec/conversion.py is outside the task artifact contract for repository pantheon",
