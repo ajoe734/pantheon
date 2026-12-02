@@ -1,0 +1,446 @@
+{
+  "schema_version": "pantheon.persona-tool.p0-a-evidence.v1",
+  "task_id": "PERSONA-TOOL-P0-A-20261201",
+  "title": "Measure deployed OpenClaw versions, runner behavior and effective tools",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
+  "base_dev_sha": "2086a3aa77df61487312e58b8e58d262f0284c0a",
+  "delivery_states": {
+    "merged": false,
+    "deployed": {
+      "this_pr_changes_deployed": false,
+      "managed_dev_runtime_observed": true,
+      "managed_dev_backend_sha": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "managed_dev_frontend_sha": "78b7d39fb0b73a824d0f1e4d852b2c8fb085b990",
+      "managed_dev_deploy_run_id": "46783411267",
+      "managed_dev_acceptance_latest_state": "pending (generatedAt 2026-12-02T02:59:42Z; Root 46783411267 post-deploy acceptance job in progress at probe time)"
+    },
+    "accepted": false,
+    "note": "Delivery states merged, deployed, and accepted are reported separately. This PR adds read-only probe tooling, unit/fault-injection tests, and live managed-dev observation evidence only; it has not been merged or independently accepted yet."
+  },
+  "preimplementation_checks": {
+    "problem_register_checked": "docs/operations/problem-register.md",
+    "active_taskstore_checked": "Confirmed PERSONA-TOOL-AUTONOMY-DESIGN-20261201=done, PERSONA-TOOL-OSS-A-20261201=in_progress (Claude2/Codex; non-overlapping), P0-B..P3-C=todo.",
+    "open_prs_checked": "Confirmed open PR #8220 (PERSONA-TOOL-DEV-SPEC-20261202) touches docs/04/pantheon_persona_tool_autonomy_2026-12-01/ and docs/deployment/evidence/PERSONA-TOOL-DEV-SPEC-20261202/; zero file overlap with P0-A.",
+    "prior_evidence_reused": [
+      "docs/deployment/evidence/OPENCLAW-CLI-TOOLSEARCH-ONLY-20261009/evidence.json",
+      "docs/deployment/evidence/OPENCLAW-PERSONA-TOOL-BROKER-R2-20261114/evidence.json",
+      "docs/deployment/evidence/OPENCLAW-PERSONA-TOOLS-PLUGIN-ROLLBACK-SAFE-20261117/evidence.json"
+    ]
+  },
+  "deployed_environment_verification": {
+    "target_environment": "managed-dev (pantheon-dev-deploy, 35.194.154.62, project pantheon-dev-20260902)",
+    "observed_at": "2026-12-02T03:09:18.299599+00:00",
+    "evidence_artifacts": {
+      "probe_script": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/probe_openclaw_p0_a.py",
+      "probe_tests": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/test_probe_openclaw_p0_a.py",
+      "live_probe_output": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/live_probe_output.json",
+      "fault_injection_output": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/fault_injection_output.json",
+      "report_readme": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/README.md"
+    },
+    "release_manifests": {
+      "bff_version_endpoint": {
+        "url": "https://api.dev.mvl-cap.tw/bff/version",
+        "source_commit_sha": "03152507ee1dc5082545de37e78b81cfd108f933",
+        "image_digest": "sha256:878f05e0d2d7f301115c514319e8bd65caade7ab1d4dd7352b2fe5c26a770c59",
+        "build_time": "2026-12-02T01:13:45Z",
+        "auth_mode": "strict"
+      },
+      "fe_deployment_manifest": {
+        "url": "https://app.dev.mvl-cap.tw/deployment.json",
+        "release_name": "20261202T024744Z-78b7d39fb0b7-gate-46791599606-46794819859-1-2592819",
+        "deployment_state": "accepted",
+        "controller_run_id": "46783411267",
+        "backend_commit": "03152507ee1dc5082545de37e78b81cfd108f933",
+        "frontend_commit": "78b7d39fb0b73a824d0f1e4d852b2c8fb085b990",
+        "accepted_at": "2026-12-02T02:51:42Z"
+      },
+      "compose_files": [
+        "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/managed-deploy-worktrees/dev-root/dev-root/docker-compose.yml",
+        "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/release-artifacts/baseline-46783411267-1-dbdbc2f691f42519b52c9708cea9ed8f8444c2e20bcea2180d7cb3382d5f5a00/candidate-images.override.json"
+      ],
+      "acceptance_latest": {
+        "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/managed-deploy-worktrees/dev-root/acceptance/latest.json",
+        "acceptance": "pending",
+        "evidence_run_id": "46783411267",
+        "generated_at": "2026-12-02T02:59:42Z"
+      }
+    },
+    "containers_and_images": {
+      "openclaw_gateway": {
+        "container_name": "pantheon-openclaw-gateway-1",
+        "container_id": "13656179aa60",
+        "status": "running",
+        "health": "healthy",
+        "restart_count": 0,
+        "config_image": "pantheon-openclaw-gateway:2026.7.1",
+        "image_id": "sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+        "image_repo_digests": [
+          "pantheon-openclaw-gateway@sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c"
+        ],
+        "build_provenance": "Locally built on managed dev during Root 46783411267 at 2026-12-02T01:15:36Z from integrations/openclaw/gateway/Dockerfile (no external registry digest for derived image; inherited OCI base labels confirm ghcr.io/openclaw/openclaw:2026.7.1 commit 2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4, base node:24-bookworm-slim@sha256:242549cd46785b480c832479a730f4f2a20865d61ea2e404fdb2a5c3d3b73ecf).",
+        "versions": {
+          "openclaw": "OpenClaw 2026.7.1",
+          "node": "v24.16.0",
+          "claude_cli": "2.1.216 (Claude Code)",
+          "gemini_cli": "0.51.0"
+        },
+        "plugin_pantheon_persona_tools": {
+          "dir": "/app/dist/extensions/pantheon-persona-tools",
+          "package_version": "1.0.0",
+          "origin": "bundled",
+          "status": "loaded",
+          "enabled": true,
+          "hook_count": 1,
+          "tool_names": [
+            "persona_memory_recall",
+            "persona_mental_model_read",
+            "persona_proposal_submit"
+          ],
+          "manifest_sha256": "88ae35b0df31cce10ff0312c4660a8585905c59207c78049307f2340ae2e1c38",
+          "dist_src_index_sha256": "b86aed5c209ed0b5d957e68dd1cf42f58fb2443a694b61db258a6a8d721b5e55"
+        },
+        "config_preserved_unchanged": true
+      },
+      "openclaw_gateway_adapter": {
+        "container_name": "pantheon-openclaw-gateway-adapter-1",
+        "container_id": "fb1d9b78a9d4",
+        "status": "running",
+        "health": "healthy",
+        "restart_count": 0,
+        "config_image": "pantheon-openclaw-gateway-adapter",
+        "image_id": "sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935",
+        "image_repo_digests": [
+          "pantheon-openclaw-gateway-adapter@sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935"
+        ],
+        "image_labels": {},
+        "build_provenance": "Locally built on managed dev during Root 46783411267 at 2026-12-02T01:19:41Z from services/openclaw-gateway-adapter/Dockerfile (no OCI revision label on adapter image; see residual_findings).",
+        "versions": {
+          "python": "Python 3.12.16",
+          "openclaw_cli": "OpenClaw 2026.7.1",
+          "openclaw_isolated_node": "v24.16.0",
+          "system_node": "v20.19.2",
+          "codex_cli": "codex-cli 0.136.0",
+          "claude_cli": "2.1.161 (Claude Code)"
+        },
+        "broker_runtime": {
+          "enabled": true,
+          "persona_tool_broker_token_present": true,
+          "state_path": "/root/.openclaw/persona-tool-broker.sqlite3",
+          "db_size_bytes": 200704,
+          "runs_total": 32,
+          "runs_by_purpose": {
+            "daily_cycle": {"count": 25, "min_ts": "2026-11-18T10:01:41.332927Z", "max_ts": "2026-12-01T10:08:30.472831Z"},
+            "panel_interpretation": {"count": 7, "min_ts": "2026-11-23T10:07:22.781896Z", "max_ts": "2026-11-24T10:17:36.804825Z"}
+          }
+        },
+        "execution_safety_flags": {
+          "OPENCLAW_PAPER_ADAPTER_ENABLED": "false",
+          "OPENCLAW_LIVE_ADAPTER_ENABLED": "false",
+          "OPENCLAW_CANARY_ADAPTER_ENABLED": "false",
+          "OPENCLAW_PRODUCTION_BROKER_ENABLED": "false",
+          "OPENCLAW_CAPITAL_BINDING_ENABLED": "false",
+          "all_fail_closed": true
+        }
+      },
+      "repo_pin_alignment": {
+        "compose_tag_matches": true,
+        "upstream_tag_matches": true,
+        "upstream_commit_matches": true,
+        "gateway_and_adapter_openclaw_cli_match": true
+      }
+    }
+  },
+  "per_purpose_effective_surface_matrix": {
+    "daily_cycle": {
+      "status": "verified",
+      "active_enrolled_agents": [
+        "persona-2448c7053e33ea48da47",
+        "persona-ee7112a829d38b9135ac",
+        "persona-6507750312870d03a241",
+        "persona-risk-officer"
+      ],
+      "observed_runners": [
+        "openclaw-embedded:anthropic/claude-opus-4-8",
+        "openclaw-embedded:openai-api/gpt-6.2-sol",
+        "openclaw-embedded:openai-api-2/gpt-6.2-sol"
+      ],
+      "historical_retired_runner_observed": "cli-backend:claude-cli/claude-sonnet-4-6 (legacy sessions showed only [persona_proposal_submit]; excluded from current shared model chain because CLI backends lack host identity for brokered persona tools)",
+      "effective_session_tool_ids": [
+        "read",
+        "persona_memory_recall",
+        "persona_mental_model_read",
+        "persona_proposal_submit"
+      ],
+      "source_and_version": "gateway:systemPromptReport + pantheon-persona-tools@1.0.0 (dist_src_index_sha256 b86aed5c...)",
+      "sandbox": {"mode": "off", "sandboxed": false},
+      "restrictions": {
+        "deny": ["exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search"],
+        "exec": {"security": "deny", "ask": "always"},
+        "broker_limits_default": {"persona_memory_recall": 12, "persona_mental_model_read": 4, "persona_proposal_submit": 20},
+        "trading_order_capital_binding_callable": false
+      },
+      "broker_observed_calls": {
+        "persona_memory_recall": {"ok": 24, "unavailable_memory_http_403_pre_20261126": 2},
+        "persona_mental_model_read": {"ok": 4, "unavailable_memory_http_403_20261120": 1},
+        "persona_proposal_submit": {"recorded": 36}
+      }
+    },
+    "panel_interpretation": {
+      "status": "verified",
+      "agent_binding": "Reuses persona's own persona-* agent on gateway; PersonaToolBroker enforces purpose='panel_interpretation' -> PANEL_ALLOWED_TOOLS=['persona_memory_recall'] and consultation_session committee-only bank scope.",
+      "observed_runner": "openclaw-embedded:anthropic/claude-opus-4-8",
+      "gateway_surface_shared_with_daily": ["read", "persona_memory_recall", "persona_mental_model_read", "persona_proposal_submit"],
+      "broker_effective_callable_tools": ["persona_memory_recall"],
+      "broker_refused_tools": ["persona_mental_model_read", "persona_proposal_submit"],
+      "sandbox": {"mode": "off", "sandboxed": false},
+      "broker_observed_calls": {
+        "persona_memory_recall": {
+          "count": 15,
+          "outcome": "unavailable",
+          "reason": "memory_http_403",
+          "window": "2026-11-23T10:07:28Z..2026-11-24T10:17:42Z",
+          "note": "All 7 historical panel_interpretation runs predated the 2026-11-26 daily_cycle memory auth recovery; no post-2026-11-25 panel_interpretation broker call observed yet (recorded in residual_findings)."
+        }
+      }
+    },
+    "consultation": {
+      "status": "verified",
+      "provisioned_agents_count": 6,
+      "sample_agents": [
+        "consult-d42a611f5ba2-persona-2448c7053e33ea48da47",
+        "consult-ba21939dd412-persona-6507750312870d03a241",
+        "consult-c738426b191e-persona-ee7112a829d38b9135ac",
+        "consult-9903f889006b-persona-risk-officer"
+      ],
+      "observed_runner": "openclaw-embedded:anthropic/claude-opus-4-8",
+      "effective_session_tool_ids": [],
+      "verified_empty_proven": true,
+      "config_admission": {
+        "tools_allow": [],
+        "tools_deny": ["*"],
+        "tools_exec": {"security": "deny", "ask": "always"},
+        "skills": [],
+        "memorySearch": {"enabled": false, "sources": []},
+        "contextInjection": "never"
+      },
+      "sandbox": {"mode": "off", "sandboxed": false}
+    },
+    "research_child": {
+      "status": "unavailable",
+      "agent_id": "pending-p0-c",
+      "effective_session_tool_ids": [],
+      "reason": "Zero research/child/subagent entries exist in managed dev agents.list; pending P0-C provisioning."
+    }
+  },
+  "native_discovery_and_delegation_assessment": {
+    "upstream_2026_7_1_confirmed_in_live_image": {
+      "embedded_tool_search_modes": ["code", "tools", "directory"],
+      "embedded_tool_search_tool_ids": ["tool_search_code", "tool_search", "tool_describe", "tool_call"],
+      "subagent_tools_in_gateway_dist": ["agents_list", "sessions_spawn", "sessions_yield", "subagents"],
+      "subagent_tools_observed_in_live_main_session": ["agents_list", "sessions_spawn", "sessions_yield", "subagents"],
+      "codex_dynamic_tool_namespace": "openclaw",
+      "codex_always_direct_dynamic_tools": ["agents_list", "sessions_spawn", "sessions_yield"]
+    },
+    "current_managed_dev_state": {
+      "gateway_tools_toolSearch": null,
+      "gateway_mcp_configured": false,
+      "persona_subagents_config": null,
+      "claude_cli_override_from_20261009": "Still present in agents.defaults.cliBackends['claude-cli'] (--tools ToolSearch --allowedTools mcp__openclaw__*), but applies only to claude-cli backend, NOT active embedded runners."
+    },
+    "runner_compatibility_matrix": [
+      {
+        "runner": "openclaw-embedded (anthropic/claude-opus-4-8, openai-api/gpt-6.2-sol, openai-api-2/gpt-6.2-sol)",
+        "native_tool_search": "unavailable (supported by deployed OpenClaw 2026.7.1 embedded runtime; currently unconfigured on dev; testable P0-C target)",
+        "native_subagent_spawn_yield": "unavailable (proven registered in live gateway main session; blocked for personas by current 4-tool allowlist and unprovisioned research_child; testable P0-C target)",
+        "completion_announce": "unknown (not yet exercised live; verify in P0-C)",
+        "dod_verdict": "SUPPORTED_PATH_CONFIRMED_FOR_P0_C"
+      },
+      {
+        "runner": "cli-backend:claude-cli",
+        "native_tool_search": "not_supported for ordinary Persona tool flow (excluded from shared model chain by scripts/openclaw-configure-shared-model-pool.sh because CLI backends lack host identity for brokered persona tools)",
+        "native_subagent_spawn_yield": "not_supported",
+        "completion_announce": "not_supported",
+        "dod_verdict": "UNSUPPORTED_KEEP_EXCLUDED"
+      },
+      {
+        "runner": "codex-plugin:openai/*",
+        "native_tool_search": "unknown (uses separate Codex native dynamic tool namespace 'openclaw', not embedded tools.toolSearch; zero active persona Codex sessions observed on dev)",
+        "native_subagent_spawn_yield": "unknown (requires separate live verification before enabling)",
+        "completion_announce": "unknown",
+        "dod_verdict": "UNVERIFIED_KEEP_CLOSED_UNTIL_TESTED"
+      }
+    ],
+    "dod_at_least_one_ordinary_persona_runner_has_testable_path": true
+  },
+  "traceability": {
+    "requirements_covered": ["REQ-001", "REQ-014", "REQ-016"],
+    "test_cases_covered": ["V01", "V02", "V04", "T01"],
+    "architecture_guardrails": {
+      "no_new_dispatcher_scheduler_catalog_queue": true,
+      "no_trading_order_capital_runtimebinding_exposed": true,
+      "consultation_deny_all_verified": true,
+      "original_runtime_config_preserved": true
+    }
+  },
+  "legacy_inventory_and_cleanup": {
+    "search_scope": [
+      "git grep -l -E 'openclaw.*(smoke|probe|diagnostic|version|effective_tools)' scripts/ services/openclaw-gateway-adapter/ integrations/openclaw/ acceptance/ .github/workflows/",
+      "ls scripts/*openclaw*",
+      "integrations/openclaw/{smoke_test.md,evidence_pack.md,governance.md,integration.md}"
+    ],
+    "deleted_files": [],
+    "deletion_justification": "No legacy OpenClaw diagnostic or smoke script is superseded by P0-A. Every existing script owns a distinct non-overlapping responsibility (upstream pin smoke, local Docker cron smoke, assistant live turn smoke, credential keepalive probe, or broker-tool denial smoke) with active documentation/test/deploy consumers. Therefore all existing scripts are retained with named consumers and clear boundaries; zero parallel duplicate probes were created.",
+    "reuse_refactor_replace_delete_matrix": [
+      {
+        "path": "scripts/openclaw-smoke-test.sh",
+        "responsibility": "Upstream OpenClaw git tag + GHCR digest + StrategySpec/WorkflowHandoff fixture normalization smoke (BP5-OSS-001).",
+        "consumers": ["integrations/openclaw/smoke_test.md", "integrations/openclaw/evidence_pack.md"],
+        "disposition": "reuse_retain",
+        "owner": "OpenClaw integration"
+      },
+      {
+        "path": "scripts/openclaw-gateway-adapter-smoke.sh",
+        "responsibility": "Local Docker OpenClaw cron gateway live smoke wrapper invoking services/control-plane/cron/smoke_test.py (BP5-OSS-002).",
+        "consumers": ["integrations/openclaw/smoke_test.md", "integrations/openclaw/governance.md", "integrations/openclaw/integration.md", "services/control-plane/cron/README.md"],
+        "disposition": "reuse_retain",
+        "owner": "OpenClaw integration"
+      },
+      {
+        "path": "scripts/run_openclaw_broker_tool_denial_smoke.py",
+        "responsibility": "In-process adapter FastAPI smoke verifying always_blocked broker/paper/live/canary/capital/lean tools and workflows return 403 before upstream dispatch (MGMT-SAFE-003).",
+        "consumers": ["scripts/test_run_openclaw_broker_tool_denial_smoke.py", "docs/operations/ci-test-inventory.json (pre-existing exemption on safe-control-workflow-dispatches; all 14 denial rows pass)"],
+        "disposition": "reuse_retain_preexisting_defect_logged",
+        "owner": "domain:delivery-scripts / OpenClaw adapter"
+      },
+      {
+        "path": "scripts/openclaw-assistant-openclaw-live-smoke.sh",
+        "responsibility": "Post-deploy Management AI live turn smoke against adapter readiness and invoke endpoints.",
+        "consumers": ["scripts/test_openclaw_assistant_openclaw_live_smoke.py", "scripts/deploy_nonprod_vm.sh"],
+        "disposition": "reuse_retain",
+        "owner": "Management AI / OpenClaw adapter"
+      },
+      {
+        "path": "scripts/openclaw-assistant-provider-smoke.sh",
+        "responsibility": "Adapter assistant Codex/Claude provider readiness & invoke smoke.",
+        "consumers": ["operator manual diagnostics"],
+        "disposition": "reuse_retain",
+        "owner": "Management AI / OpenClaw adapter"
+      },
+      {
+        "path": "scripts/openclaw_credential_probe.sh",
+        "responsibility": "Container-local adapter readiness credential probe (OPGAP-GATE-HARDENING-20260901).",
+        "consumers": ["dev VM cron/manual credential checks"],
+        "disposition": "reuse_retain",
+        "owner": "OpenClaw integration"
+      },
+      {
+        "path": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/probe_openclaw_p0_a.py",
+        "responsibility": "New on-demand read-only P0-A probe measuring managed dev manifests, derived image IDs, OpenClaw/CLI/Node/plugin versions, per-purpose effective tools, and native Tool Search/subagent availability with fault injection and secret redaction.",
+        "consumers": ["PERSONA-TOOL-P0-A-20261201", "PERSONA-TOOL-P0-B-20261201", "PERSONA-TOOL-P0-C-20261201", "PERSONA-TOOL-OSS-A-20261201"],
+        "disposition": "new_task_evidence_probe",
+        "owner": "PERSONA-TOOL-P0-A-20261201"
+      }
+    ]
+  },
+  "runtime_budget": {
+    "recurring_jobs_added": 0,
+    "persistent_writers_added": 0,
+    "cadence": "On-demand manual/CI read-only CLI invocation only; zero timers, cron jobs, daemons, or background emitters.",
+    "hosted_size_and_count": "Zero hosted files, tables, queues, caches, or container mutations created on managed dev.",
+    "growth_per_day": "0 bytes/day on hosted.",
+    "cap_and_cleanup": "Committed evidence files under docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/ are static repo artifacts (<100 KiB total); no runtime cleanup job required.",
+    "storage_manifest_registration_required": false
+  },
+  "rollback_and_readback": {
+    "managed_dev_mutations": 0,
+    "config_preservation_verified": "openclaw.json size and mtime checked before and after gateway probe (config_unchanged=true); gateway container 13656179aa60 and adapter container fb1d9b78a9d4 remained healthy with restart_count=0.",
+    "rollback_procedure": "Revert PR commit on dev; no deployed service, image, config volume, or database schema is modified by this PR."
+  },
+  "verification": {
+    "commands": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py --quiet",
+        "exit_code": 0,
+        "result": "Checkout-scoped .venv-pantheon provisioned cleanly."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/test_probe_openclaw_p0_a.py",
+        "exit_code": 0,
+        "result": "4 passed in 0.63s (schema contract, 4-purpose classification, legacy drift detection, V04 fault injection -> unknown, secret redaction guard)."
+      },
+      {
+        "command": "python3 docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/probe_openclaw_p0_a.py --json-out docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/live_probe_output.json",
+        "exit_code": 0,
+        "result": "probe_status=ok; 23 normalized observations captured from managed dev (35.194.154.62); all 5 pin/safety/non-mutation checks true; assert_redacted passed."
+      },
+      {
+        "command": "python3 docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/probe_openclaw_p0_a.py --inject-fault gateway_probe --json-out docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/fault_injection_output.json",
+        "exit_code": 1,
+        "result": "Negative/V04 proof passed: interrupted gateway probe exited 1, probe_status=degraded_probe_failed, and all 4 purposes reported status=unknown, tool_id=unknown, spawn_result=probe_failed (never verified or empty-as-verified)."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_agent_sync.py services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+        "exit_code": 0,
+        "result": "66 passed, 4 skipped (opt-in Hindsight container tests), 1 existing StarletteDeprecationWarning in 6.93s."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/run_openclaw_broker_tool_denial_smoke.py",
+        "exit_code": 1,
+        "result": "17/19 passed: all 8 blocked broker/order/capital tools and all 6 blocked workflows denied with 403 BRIDGE_TOOL_DENIED/BRIDGE_WORKFLOW_DENIED; 2 pre-existing failures (safe-control-workflow-dispatches, audit-denials-without-upstream-dispatch) already tracked in docs/operations/ci-test-inventory.json:322 under domain:delivery-scripts since 2026-05-15."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "exit_code": 0,
+        "result": "test inventory ok (new test_probe_openclaw_p0_a.py automatically covered by default CI sweep)."
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P0A-001",
+      "summary": "7 legacy persona-* agents in managed dev openclaw.json still carry the older 2-tool allowlist ['read', 'persona_proposal_submit'] and older fallback chain ['anthropic/claude-sonnet-4-6', 'openai/gpt-5.5'], which fail assert_persona_agent_tool_profile in PersonaToolBroker.",
+      "affected_agents": [
+        "persona-3a386f372d410c0a6e77",
+        "persona-d58dcaab5fc367455985",
+        "persona-a3cbf64485cc74200158",
+        "persona-a1ef29db0d7c1f482324",
+        "persona-d64835a203ce276b8fbb",
+        "persona-5d2fd2c7d3a8b111a0aa",
+        "persona-5f5ebb0c72c8a76c5340"
+      ],
+      "owner_routing": "Persona agent sync / P0-B or P0-C profile migration; do not mutate live config inside P0-A."
+    },
+    {
+      "id": "RES-P0A-002",
+      "summary": "All 15 historical panel_interpretation calls to persona_memory_recall in managed dev persona-tool-broker.sqlite3 (7 runs between 2026-11-23 and 2026-11-24) recorded outcome=unavailable, reason=memory_http_403, and no post-2026-11-25 panel_interpretation broker run has been observed since daily_cycle recall recovered on 2026-11-26.",
+      "owner_routing": "Persona / Consultation / Memory auth owner; verify a fresh post-fix panel_interpretation recall in P0-B/P0-C hosted acceptance."
+    },
+    {
+      "id": "RES-P0A-003",
+      "summary": "services/openclaw-gateway-adapter/Dockerfile emits no OCI image labels (image_labels={}), unlike operator-bff (org.opencontainers.image.revision) and openclaw-gateway (inherited upstream 2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4), so adapter commit provenance relies on deploy override/build timestamps.",
+      "owner_routing": "Release / OpenClaw adapter packaging owner (RC1/OSS-A)."
+    },
+    {
+      "id": "RES-P0A-004",
+      "summary": "Upstream OpenClaw 2026.7.1 gateway does not expose /api/capabilities, so openclaw-gateway-adapter reports UPSTREAM_CAPABILITIES_NOT_EXPOSED and operator tool_workflow_bridge.list_effective_tools degrades to static allowlist. P0-B must never reuse operator bridge degraded allowlist as the Persona capability catalog.",
+      "owner_routing": "PERSONA-TOOL-P0-B-20261201 (already required by design spec 02_SD_PERSONA_TOOL_AUTONOMY.md)."
+    },
+    {
+      "id": "RES-P0A-005",
+      "summary": "Pre-existing scripts/run_openclaw_broker_tool_denial_smoke.py fails 2/19 rows (safe-control-workflow-dispatches and audit-denials-without-upstream-dispatch) on unmodified dev while all 14 blocked broker/order/capital tool and workflow denial assertions pass; already exempted in docs/operations/ci-test-inventory.json:322.",
+      "owner_routing": "domain:delivery-scripts / OpenClaw adapter owner (pre-existing defect outside P0-A read-only measurement scope)."
+    },
+    {
+      "id": "RES-P0A-006",
+      "summary": "Codex plugin harness (openai/*) uses a separate native Codex dynamic tool bridge (namespace 'openclaw', ALWAYS_DIRECT_DYNAMIC_TOOL_NAMES=[agents_list, sessions_spawn, sessions_yield]) rather than embedded tools.toolSearch, and zero active persona Codex sessions were observed on managed dev.",
+      "owner_routing": "PERSONA-TOOL-P0-C-20261201 (keep Codex harness closed until separately verified; enable embedded anthropic/openai-api path first)."
+    }
+  ],
+  "review": {
+    "status": "pending_independent_review",
+    "reviewer": "Codex",
+    "cross_family_independent": true
+  }
+}

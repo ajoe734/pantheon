@@ -1,0 +1,355 @@
+{
+  "adapter_runtime_summary": {
+    "allowlisted_flags": {
+      "OPENCLAW_ALLOWED_TOOLS_LIST": [
+        "assistant.command",
+        "assistant.provider.reauth",
+        "assistant.provider.register",
+        "assistant.openclaw.ask",
+        "assistant.control_mode.status",
+        "assistant.transcript.resync"
+      ],
+      "OPENCLAW_ALLOWED_WORKFLOWS_LIST": [],
+      "OPENCLAW_CANARY_ADAPTER_ENABLED": "false",
+      "OPENCLAW_CAPITAL_BINDING_ENABLED": "false",
+      "OPENCLAW_GATEWAY_URL": "http://openclaw-gateway:18789",
+      "OPENCLAW_LIVE_ADAPTER_ENABLED": "false",
+      "OPENCLAW_PAPER_ADAPTER_ENABLED": "false",
+      "OPENCLAW_PRODUCTION_BROKER_ENABLED": "false",
+      "PERSONA_TOOL_BROKER_ENABLED": "true",
+      "PERSONA_TOOL_BROKER_STATE_PATH": "/root/.openclaw/persona-tool-broker.sqlite3",
+      "persona_tool_broker_token_present": true
+    },
+    "broker_sqlite_summary": {
+      "calls_by_purpose_tool_outcome": [
+        {
+          "count": 24,
+          "max_at": "2026-12-01T10:08:43.880214Z",
+          "min_at": "2026-11-26T10:04:40.244548Z",
+          "outcome": "ok",
+          "purpose": "daily_cycle",
+          "reason": "",
+          "tool": "persona_memory_recall"
+        },
+        {
+          "count": 2,
+          "max_at": "2026-11-25T10:05:54.270710Z",
+          "min_at": "2026-11-25T10:04:04.407515Z",
+          "outcome": "unavailable",
+          "purpose": "daily_cycle",
+          "reason": "memory_http_403",
+          "tool": "persona_memory_recall"
+        },
+        {
+          "count": 4,
+          "max_at": "2026-12-01T10:08:45.797616Z",
+          "min_at": "2026-11-30T10:07:36.765753Z",
+          "outcome": "ok",
+          "purpose": "daily_cycle",
+          "reason": "",
+          "tool": "persona_mental_model_read"
+        },
+        {
+          "count": 1,
+          "max_at": "2026-11-20T10:01:10.424008Z",
+          "min_at": "2026-11-20T10:01:10.424008Z",
+          "outcome": "unavailable",
+          "purpose": "daily_cycle",
+          "reason": "memory_http_403",
+          "tool": "persona_mental_model_read"
+        },
+        {
+          "count": 36,
+          "max_at": "2026-12-01T10:09:51.976312Z",
+          "min_at": "2026-11-20T10:01:22.260093Z",
+          "outcome": "recorded",
+          "purpose": "daily_cycle",
+          "reason": "",
+          "tool": "persona_proposal_submit"
+        },
+        {
+          "count": 15,
+          "max_at": "2026-11-24T10:17:42.153490Z",
+          "min_at": "2026-11-23T10:07:28.140033Z",
+          "outcome": "unavailable",
+          "purpose": "panel_interpretation",
+          "reason": "memory_http_403",
+          "tool": "persona_memory_recall"
+        }
+      ],
+      "db_exists": true,
+      "db_path": "/root/.openclaw/persona-tool-broker.sqlite3",
+      "db_size_bytes": 200704,
+      "recent_runs_redacted": [
+        {
+          "persona_id": "persona-ee7112a829d38b9135ac",
+          "purpose": "daily_cycle",
+          "registered_at": "2026-12-01T10:08:30.472831Z",
+          "run_ref": "ptr-0af6a49ed7bd4373b6571bb4080c15b6"
+        },
+        {
+          "persona_id": "persona-6507750312870d03a241",
+          "purpose": "daily_cycle",
+          "registered_at": "2026-12-01T10:04:36.831206Z",
+          "run_ref": "ptr-9853c3b4dbee4b03ac6aa0fb90c51574"
+        },
+        {
+          "persona_id": "persona-2448c7053e33ea48da47",
+          "purpose": "daily_cycle",
+          "registered_at": "2026-12-01T10:01:36.896011Z",
+          "run_ref": "ptr-3f84bc05655a4b20bfaa2a2884612722"
+        },
+        {
+          "persona_id": "persona-ee7112a829d38b9135ac",
+          "purpose": "daily_cycle",
+          "registered_at": "2026-11-30T10:10:59.403137Z",
+          "run_ref": "ptr-84b193d4065b4d528d9079a31d7e6b35"
+        },
+        {
+          "persona_id": "persona-6507750312870d03a241",
+          "purpose": "daily_cycle",
+          "registered_at": "2026-11-30T10:07:24.565100Z",
+          "run_ref": "ptr-fbbf1bafc58041449ad7dbf44797611b"
+        },
+        {
+          "persona_id": "persona-2448c7053e33ea48da47",
+          "purpose": "daily_cycle",
+          "registered_at": "2026-11-30T10:04:16.340930Z",
+          "run_ref": "ptr-5893d671b0204ff486bcc80a0dd89437"
+        }
+      ],
+      "runs_by_purpose": [
+        {
+          "count": 25,
+          "max_ts": "2026-12-01T10:08:30.472831Z",
+          "min_ts": "2026-11-18T10:01:41.332927Z",
+          "purpose": "daily_cycle"
+        },
+        {
+          "count": 7,
+          "max_ts": "2026-11-24T10:17:36.804825Z",
+          "min_ts": "2026-11-23T10:07:22.781896Z",
+          "purpose": "panel_interpretation"
+        }
+      ]
+    },
+    "upstream_capabilities_status": "not_exposed"
+  },
+  "environment": "managed-dev (35.194.154.62)",
+  "inject_fault": "gateway_probe",
+  "legacy_drifted_persona_agents": [],
+  "observations": [
+    {
+      "adapter_image_id": "sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935",
+      "agent_id": "unknown",
+      "announce_result": "unknown",
+      "deployment_id": "46783411267",
+      "details": {
+        "probe_error": "injected_fault:gateway_probe"
+      },
+      "effective_profile_revision": "unknown",
+      "environment": "managed-dev (35.194.154.62)",
+      "evidence_ref": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/live_probe_output.json",
+      "gateway_digest": "pantheon-openclaw-gateway@sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "gateway_image_id": "sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "observed_at": "2026-12-02T03:09:46.748651+00:00",
+      "openclaw_cli_version": "OpenClaw 2026.7.1",
+      "pantheon_sha": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "purpose": "daily_cycle",
+      "runner": "unknown",
+      "sandbox_state": "unknown",
+      "schema_digest": "unknown",
+      "spawn_result": "probe_failed",
+      "status": "unknown",
+      "tool_id": "unknown",
+      "tool_source": "unknown",
+      "upstream_commit": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
+      "upstream_tag": "2026.7.1"
+    },
+    {
+      "adapter_image_id": "sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935",
+      "agent_id": "unknown",
+      "announce_result": "unknown",
+      "deployment_id": "46783411267",
+      "details": {
+        "probe_error": "injected_fault:gateway_probe"
+      },
+      "effective_profile_revision": "unknown",
+      "environment": "managed-dev (35.194.154.62)",
+      "evidence_ref": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/live_probe_output.json",
+      "gateway_digest": "pantheon-openclaw-gateway@sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "gateway_image_id": "sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "observed_at": "2026-12-02T03:09:46.748651+00:00",
+      "openclaw_cli_version": "OpenClaw 2026.7.1",
+      "pantheon_sha": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "purpose": "panel_interpretation",
+      "runner": "unknown",
+      "sandbox_state": "unknown",
+      "schema_digest": "unknown",
+      "spawn_result": "probe_failed",
+      "status": "unknown",
+      "tool_id": "unknown",
+      "tool_source": "unknown",
+      "upstream_commit": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
+      "upstream_tag": "2026.7.1"
+    },
+    {
+      "adapter_image_id": "sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935",
+      "agent_id": "unknown",
+      "announce_result": "unknown",
+      "deployment_id": "46783411267",
+      "details": {
+        "probe_error": "injected_fault:gateway_probe"
+      },
+      "effective_profile_revision": "unknown",
+      "environment": "managed-dev (35.194.154.62)",
+      "evidence_ref": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/live_probe_output.json",
+      "gateway_digest": "pantheon-openclaw-gateway@sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "gateway_image_id": "sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "observed_at": "2026-12-02T03:09:46.748651+00:00",
+      "openclaw_cli_version": "OpenClaw 2026.7.1",
+      "pantheon_sha": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "purpose": "consultation",
+      "runner": "unknown",
+      "sandbox_state": "unknown",
+      "schema_digest": "unknown",
+      "spawn_result": "probe_failed",
+      "status": "unknown",
+      "tool_id": "unknown",
+      "tool_source": "unknown",
+      "upstream_commit": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
+      "upstream_tag": "2026.7.1"
+    },
+    {
+      "adapter_image_id": "sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935",
+      "agent_id": "unknown",
+      "announce_result": "unknown",
+      "deployment_id": "46783411267",
+      "details": {
+        "probe_error": "injected_fault:gateway_probe"
+      },
+      "effective_profile_revision": "unknown",
+      "environment": "managed-dev (35.194.154.62)",
+      "evidence_ref": "docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/live_probe_output.json",
+      "gateway_digest": "pantheon-openclaw-gateway@sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "gateway_image_id": "sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "observed_at": "2026-12-02T03:09:46.748651+00:00",
+      "openclaw_cli_version": "OpenClaw 2026.7.1",
+      "pantheon_sha": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "purpose": "research_child",
+      "runner": "unknown",
+      "sandbox_state": "unknown",
+      "schema_digest": "unknown",
+      "spawn_result": "probe_failed",
+      "status": "unknown",
+      "tool_id": "unknown",
+      "tool_source": "unknown",
+      "upstream_commit": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
+      "upstream_tag": "2026.7.1"
+    }
+  ],
+  "observed_at": "2026-12-02T03:09:46.748651+00:00",
+  "pin_comparison": {
+    "checks": {
+      "execution_gates_fail_closed": true,
+      "gateway_adapter_openclaw_version_match": null,
+      "gateway_config_preserved_unchanged": null,
+      "gateway_matches_upstream_commit": null,
+      "gateway_matches_upstream_tag": null
+    },
+    "deployed": {
+      "adapter_claude_cli_version": "2.1.161 (Claude Code)",
+      "adapter_codex_cli_version": "codex-cli 0.136.0",
+      "adapter_image_created": "2026-12-02T01:19:41.17589338Z",
+      "adapter_image_id": "sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935",
+      "adapter_image_labels": {},
+      "adapter_openclaw_cli_version": "OpenClaw 2026.7.1",
+      "adapter_openclaw_node_version": "v24.16.0",
+      "adapter_python_version": "Python 3.12.16",
+      "adapter_system_node_version": "v20.19.2",
+      "deployment_id": "46783411267",
+      "gateway_claude_cli_version": "unknown",
+      "gateway_config_image": "pantheon-openclaw-gateway:2026.7.1",
+      "gateway_gemini_cli_version": "unknown",
+      "gateway_image_created": "2026-12-02T01:15:36.074035361Z",
+      "gateway_image_id": "sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "gateway_node_version": "unknown",
+      "gateway_openclaw_version": "unknown",
+      "gateway_upstream_commit_label": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
+      "gateway_upstream_version_label": "2026.7.1",
+      "pantheon_sha": "03152507ee1dc5082545de37e78b81cfd108f933"
+    },
+    "repo_pins": {
+      "adapter_claude_cli_npm": "2.1.161",
+      "adapter_codex_cli_npm": "0.136.0",
+      "compose_gateway_image": "pantheon-openclaw-gateway:2026.7.1",
+      "gateway_claude_cli_npm": "2.1.216",
+      "gateway_gemini_cli_npm": "0.51.0",
+      "upstream_base_image": "ghcr.io/openclaw/openclaw:2026.7.1",
+      "upstream_commit": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
+      "upstream_tag": "v2026.7.1"
+    }
+  },
+  "plugin_identity": {
+    "status": "probe_failed"
+  },
+  "probe_degraded_reasons": [
+    "gateway_probe:injected_fault:gateway_probe"
+  ],
+  "probe_status": "degraded_probe_failed",
+  "release_manifests": {
+    "acceptance_latest": {
+      "acceptance": "pending",
+      "deployment": {
+        "backendSha": "03152507ee1dc5082545de37e78b81cfd108f933",
+        "frontendSha": "78b7d39fb0b73a824d0f1e4d852b2c8fb085b990"
+      },
+      "evidenceRun": {
+        "runAttempt": "1",
+        "runId": "46783411267",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/46783411267"
+      },
+      "failed_ids": [],
+      "generatedAt": "2026-12-02T02:59:42Z",
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/managed-deploy-worktrees/dev-root/acceptance/latest.json",
+      "schemaVersion": "pantheon.dev-acceptance-verdict.v1"
+    },
+    "bff_version": {
+      "build_time": "2026-12-02T01:13:45Z",
+      "commit": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "config_posture": {
+        "assistant_kernel_enabled": true,
+        "auth_mode": "strict",
+        "auth_stub": false,
+        "dev_login_enabled": true,
+        "mfa_required": false,
+        "trade_journey_projection_schema": "trade_journey_projection",
+        "trade_journey_reader_backend": "postgres"
+      },
+      "environment": "dev",
+      "image_digest": "sha256:878f05e0d2d7f301115c514319e8bd65caade7ab1d4dd7352b2fe5c26a770c59",
+      "service": "operator-bff",
+      "source_commit_known": true,
+      "source_commit_sha": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "version": "0.2.0"
+    },
+    "compose_override_summary": {
+      "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/release-artifacts/baseline-46783411267-1-dbdbc2f691f42519b52c9708cea9ed8f8444c2e20bcea2180d7cb3382d5f5a00/candidate-images.override.json": {
+        "operator-bff": {
+          "image": "sha256:878f05e0d2d7f301115c514319e8bd65caade7ab1d4dd7352b2fe5c26a770c59",
+          "pull_policy": "never"
+        }
+      }
+    },
+    "fe_deployment_summary": {
+      "acceptedAt": "2026-12-02T02:51:42Z",
+      "backendCommit": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "controllerRunId": "46783411267",
+      "deploymentState": "accepted",
+      "frontendCommit": "78b7d39fb0b73a824d0f1e4d852b2c8fb085b990",
+      "releaseName": "20261202T024744Z-78b7d39fb0b7-gate-46791599606-46794819859-1-2592819"
+    }
+  },
+  "schema_version": "pantheon.persona-tool.p0-a-probe.v1",
+  "task_id": "PERSONA-TOOL-P0-A-20261201"
+}
