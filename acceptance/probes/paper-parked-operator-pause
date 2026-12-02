@@ -50,7 +50,8 @@ def check(bindings, store_for, *, now):
             continue
         window = (destination.get("metadata") or {}).get("operator_pause_window")
         operator_window = (window and window.get("reason_code") == "operator_requested_pause" and
-                           parse_ts(window["paused_at"]) >= now - timedelta(days=PENDING_DISCOVERY_DAYS))
+                           (not window.get("resumed_at") or
+                            parse_ts(window["resumed_at"]) >= now - timedelta(days=PENDING_DISCOVERY_DAYS)))
         paused_successor = retired and destination.get("status") == "paused"
         if not operator_window and not paused_successor:
             continue
@@ -71,6 +72,11 @@ def check(bindings, store_for, *, now):
             rows.append({"binding_id": bid, "decision_id": did, "target_day": pending["plan"]["target_day"],
                          "successor_status": destination.get("status"), "operator_window_covers_target": covered,
                          "reason": (settled or {}).get("reason")})
+            held_expiry = (settled or {}).get("reason") == "held_past_discovery_window"
+            if held_expiry and (not retired or not settled.get("expired_at") or
+                    not PaperSignalProducer._hold_deadline_reached(binding, pending, parse_ts(settled["expired_at"]))
+                    or marker is not None or settled.get("fill") is not None):
+                failures.append("invalid_hold_expiry:" + did)
             if pre and paused_successor and settled and settled.get("reason") == "superseded_by_publication":
                 failures.append("pre_retirement_superseded:" + did)
             if destination.get("status") == "paused":
@@ -80,6 +86,8 @@ def check(bindings, store_for, *, now):
                     failures.append("paused_enqueued:" + did)
                 if settled and not marker and settled.get("reason") != "held_past_discovery_window":
                     failures.append("settled_while_paused:" + did)
+                if not settled and PaperSignalProducer._hold_deadline_reached(binding, pending, now):
+                    failures.append("held_past_limit_without_outcome:" + did)
                 continue
             if not pre:
                 if not settled:
@@ -97,11 +105,16 @@ def check(bindings, store_for, *, now):
             if covered:
                 journey = store.get_decision_record(did + "#journey") or {}
                 detail = journey.get("metadata") or {}
+                terminal_event = store.get_decision_record(did + "#lifecycle-sent:expired_no_price") or {}
                 if (settled.get("status") != "expired_no_price" or settled.get("reason") != "operator_paused"
                         or settled.get("fill") is not None or marker is not None
                         or settled.get("target_day") != pending["plan"]["target_day"]
                         or detail.get("target_day") != pending["plan"]["target_day"]):
                     failures.append("operator_expiry:" + did)
+                if not terminal_event:
+                    waiting.append("expiry_event_pending:" + did)
+                elif terminal_event.get("reason_code") != "operator_paused" or terminal_event.get("target_day") != pending["plan"]["target_day"]:
+                    failures.append("operator_expiry_event:" + did)
             elif settled.get("reason") in {"operator_paused", "superseded_by_publication"}:
                 failures.append("eligible_open_expired:" + did)
             elif settled.get("status") == "settled":

@@ -1,0 +1,126 @@
+{
+  "task_id": "PAPER-PARKED-OPERATOR-PAUSE-R2-20261202",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC2 binding replacement / Persona detail page actions; persona-loop owner 77b586b6",
+  "review": {
+    "status": "pending independent exact-head review",
+    "manifest_frozen_by": "canonical handoff"
+  },
+  "delivery": {
+    "source_base": "61046bd01bead95fa84aff1bfc37f2f676f61e84",
+    "anchor_commits": [
+      "b0f091481",
+      "78ed2e75f"
+    ],
+    "merge_commit": null,
+    "hosted_acceptance": "pending separate operator acceptance task"
+  },
+  "behavior": [
+    "Hydrate paused paper successors only through explicit forward lineage of a recently retired paper binding. Cache detail reads per tick and validate runtime, pool, tenant, persona and paper mode with the shared successor rule.",
+    "Unreadable successor detail omits the retired origin rather than triggering fallback supersession; strict acceptance discovery fails closed.",
+    "Paused destinations hold all pending decisions without settlement, grade, enqueue or current strategy production. successor_paused is a settlement wait, not degraded health.",
+    "operator_pause_window is independent of session_admission. Operator pause sets paused_at/paused_by and resets resumed_at/resumed_by; resume preserves the start and adds its end. Forward replacement copies the object atomically, including an already closed window.",
+    "After resume, target open in [operator paused_at, resumed_at) expires operator_paused with no fill or enqueue marker. Market admission clocks never suppress a target open.",
+    "A target before retirement follows the ordered shared successor release path; target at or after retirement remains superseded_by_publication. An operator-held original binding uses the same release timestamp and decision_origin preservation as retired release.",
+    "Named held_past_discovery_window close occurs at the earliest of 29 days after frozen decision_time, 44 calendar days after index decision_day, or 44 days after retired_at. These precede the existing 30-day TTL / 45-day discovery limits by a tick safety margin.",
+    "The existing release marker now preserves released_at/decision_origin for read-only proof; expiry event receipts preserve accepted reason_code and target_day. Pending-event receipts remain compatible with historical compact payloads."
+  ],
+  "acceptance_mapping": {
+    "1,2,8": "test_discovery_hydrates_paused_successor_once_and_validates_shared_lineage; test_both_retirement_probes_preserve_pending_paused_successor; test_retired_waiting_open_then_real_weekday_close_pause_then_recovery",
+    "3,4,5,9": "Parameterized recorded hosted 2317.TW portfolio decision replays: operator 00:30Z versus actual hosted 03:06:23.284798Z; replacement at 10:00Z; resume D+1 02:00Z; both with and without replacement. SignalConsumer real 86400-second staleness guard is exercised.",
+    "6": "test_operator_window_survives_resume_market_clocks_and_next_pause; test_forward_replace_preserves_independent_operator_window; actual fleet desired-state -> hydrated paused child -> operator resume -> active producer discovery",
+    "7": "test_paused_successor_closes_before_record_retention_not_silently_at_day_45; shared deadline checked by the read-only probe",
+    "10": "runtime_budget below; existing storage manifest registration; static writer inventory check passes",
+    "11": "Executable acceptance/probes/paper-parked-operator-pause; acceptance owner header; GET only; no queue read; 45 index days and 2000 record limit; absent sample/configuration is exit 77. Tests cover true hold, resumed outcomes, tampered supersession, record bound and no-sample skip.",
+    "12": "Pending hosted acceptance; no hosted evidence claimed",
+    "13": "No test deleted or weakened; assertion changes justified below"
+  },
+  "changed_assertions": [
+    "test_r2_incompatible_or_absent_successor_and_post_cutover_keep_supersession retains every case. Only the paused-successor case now asserts no outcome/no queue/no degradation during hold, then exactly one settlement after resume. Other mismatch and retirement-boundary assertions remain.",
+    "BFF replacement/resume integration uses the real cutover timestamp instead of a historical clock before retirement, preserves the original sponsor persona in the replacement request, and additionally proves the real fleet returns the paused child and its independent window. Previously the helper silently replaced persona-6507750312870d03a241 with persona-alpha, which correctly fails shared-persona validation.",
+    "Acceptance-stage inventory adds the new executable probe and checks its exit-77 skip alongside existing probes. No functional gate was added before the dev switch."
+  ],
+  "runtime_budget": {
+    "cadence": "Existing PAPER_PRODUCER_INTERVAL_SECONDS=60; no new job, emitter, file, table, queue, cache or key family.",
+    "reads_at_hosted_scale": "At most the reachable paused successors of the three trading personas today: one cached runtime-manager detail GET each per tick, at most 4320 extra GETs per 24-hour pause. Retired/index reads retain the existing 45-day discovery window. Probe alone can request all paused paper bindings.",
+    "operator_window": {
+      "measured_bytes": 206,
+      "planning_bytes": 300,
+      "count": "one object per binding; overwritten by next operator pause, copied at forward cutover",
+      "growth_per_day": "0 append growth on a stable binding. Three daily replacements during or following a pause copy at most about 900 B/day at the 300 B planning size into already retained binding records.",
+      "cap": "one object per existing binding, no new history array; no aggregate binding-file cap is claimed",
+      "cleanup": "overwrite on next pause; existing binding-store lifetime remains unchanged and is RC3 unreviewed debt"
+    },
+    "measurements_bytes": {
+      "pending_unchanged": 17378,
+      "retired_settlement": 18263,
+      "operator_expiry": 18389,
+      "release_marker": 458,
+      "expiry_event_marker": 114,
+      "queued_signal": 21436
+    },
+    "writes_at_hosted_scale": "Three personas, one daily decision each: <=3 terminal settlements and <=3 release markers or <=3 expiry-event receipts per trading day; same first-write keys and existing lifecycle. No repeat writes extend TTL.",
+    "growth_per_day": "Release markers <=1374 B/day total at observed shape (about 1104 B/day above the earlier 90 B markers); operator-expiry context about 378 B/day above retired settlement; expiry receipts <=342 B/day total. At current scale <=90 decisions in 30 days. Queue signals are transient and drain through existing acknowledgement/fences.",
+    "cap_cleanup": "SET NX decision records retain the existing 30-day TTL. No new aggregate queue or Redis byte cap. Named holds close before retention/discovery ends, assuming the existing tick continues running. Existing atomic binding-file replacement/temp cleanup is unchanged.",
+    "storage_manifest_registration": [
+      "docs/operations/storage-manifest.json entry name=/data/runtime/runtime_bindings.json (existing writer; RC3 unreviewed)",
+      "docs/operations/storage-manifest.json task=PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130 (existing settlement, enqueue and lifecycle writers)",
+      "docs/operations/storage-manifest.json task=TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127 (existing journey and accepted event markers)"
+    ]
+  },
+  "validation": [
+    {
+      "command": "timeout 180 /tmp/paper-pause-r2-venv/bin/python -m pytest services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_parked_operator_pause.py services/execution/lean_runtime/test_intraday_settlement.py services/control-plane/bff/tests/test_runtime_pause_operator_expiry.py services/runtime_manager/test_runtime_binding.py scripts/test_dev_acceptance_stage.py -q --disable-warnings --maxfail=3",
+      "status": "passed",
+      "exit_code": 0,
+      "passed": 345,
+      "subtests_passed": 15
+    },
+    {
+      "command": "timeout 180 /tmp/paper-pause-r2-venv/bin/python -m pytest services/runtime-manager/test_runtime_manager.py services/runtime-manager/test_runtime_truth_reconciler.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/control-plane/bff/tests/test_runtime_resume_operator_pause.py services/control-plane/bff/tests/test_persona_detail_paper_pause.py services/execution/lean_runtime/test_intraday_paper_grading.py services/execution/lean_runtime/test_daily_settlement_integration.py services/execution/lean_runtime/test_signal_consumer.py -q --disable-warnings --maxfail=3",
+      "exit_code": 0,
+      "passed": 337,
+      "subtests_passed": 16
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-pause-storage-check.json",
+      "exit_code": 0,
+      "passed": true,
+      "failures": []
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "probe.main() with no SIGNAL_STORE_URL/PANTHEON_RUNTIME_MANAGER_URL",
+      "exit_code": 77,
+      "result": "missing read-only probe configuration; expected skip"
+    }
+  ],
+  "validation_notes": [
+    "Tests use a task-isolated venv because system python has no pytest. The expanded reconciler batch initially found missing asyncpg; installed asyncpg/psycopg in that venv and reran the full batch to its passing terminal result.",
+    "A focused regression caught compact historical park telemetry lacking metadata; kept pending receipts unchanged and added reason/day only to expiry receipts. The existing real-ingest/idempotency assertion remains unchanged and passes."
+  ],
+  "hosted_handoff": {
+    "probe": "acceptance/probes/paper-parked-operator-pause",
+    "rule": "Run read-only after a release serves these exact source changes. Exit 77 while no qualifying decision exists; never call a skip a hosted pass.",
+    "operator_acceptance": "Separate operator acceptance task owns deployment and hosted proof. No VM/SSH access, operator-key reads, token mint, or hosted pause/resume occurred.",
+    "trading_personas": "Never pause/resume 青禾, 衡岳 or 澄川 for proof without explicit operator approval in the conversation. The release-probe persona persona-d64835a203ce276b8fbb is the allowed test persona."
+  },
+  "residual_findings": [
+    {
+      "class": "RC3 / WP3.1 remaining writers",
+      "owner": "storage / existing manifest owner",
+      "finding": "The existing runtime_bindings.json writer has no verified aggregate cap or retired-binding cleanup. Copying an operator window adds about 206 measured bytes per retained replacement binding; overwriting a live window does not clean older retired bindings.",
+      "disposition": "Existing registered RC3 debt; no new writer, no broader retention change in this scope. Coordinator must retain this incremental budget with the existing class."
+    },
+    {
+      "class": "RC2 paper pause lifecycle / RC3 decision retention",
+      "owner": "persona-loop coordinator",
+      "finding": "An unreplaced paused binding remains excluded from normal producer discovery, as the task budget permits only paused successors reachable from recent retirees. A standalone pause exceeding the existing 30-day Redis TTL can therefore lose old pending records. Acceptance 7 bounds retired forward predecessors only; this does not introduce a broader standalone pause scanner.",
+      "disposition": "Residual for coordinator class attachment; no such hosted instance asserted. The with/without-replacement D+1 outcomes are both covered."
+    }
+  ]
+}

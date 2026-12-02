@@ -117,7 +117,7 @@ def test_market_pause_holds_without_expiring_any_target(paused_at):
 
 def test_paused_successor_closes_before_record_retention_not_silently_at_day_45():
     producer, stores, old, destination, pending = world()
-    assert sum(producer.tick([old, destination], "2026-12-30T01:00:00Z").values()) == 0
+    assert sum(producer.tick([old, destination], "2026-12-30T07:01:00Z").values()) == 0
     settled = stores[old["binding_id"]].get_decision_record(pending["decision_id"] + "#intraday-settlement")
     assert settled["reason"] == "held_past_discovery_window" and settled["fill"] is None
     assert all(s.queue_depth() == 0 for s in stores.values())
@@ -230,3 +230,23 @@ def test_probe_no_sample_skips_and_record_bound_fails_closed():
             return {"decision_id": "indexed-decision"}
     with pytest.raises(ValueError, match="bound exceeded"):
         list(probe.indexed(TooMany(), "rb", parse_ts(NOW)))
+
+
+def test_retired_waiting_open_then_real_weekday_close_pause_then_recovery():
+    producer, stores, old, destination, pending = world(reason="market_input_stale")
+    official_reader = producer._daily_bar_reader
+    producer._daily_bar_reader = lambda *_: []
+    destination["status"] = "active"
+    # D's open precedes D's publication, but its timely reconciled row cannot
+    # yet be read. At the next weekday close the successor becomes market-paused.
+    assert sum(producer.tick([old, destination], "2026-12-02T10:10:00Z").values()) == 0
+    destination["status"] = "paused"
+    destination["metadata"]["session_admission"].update(paused_at="2026-12-03T05:30:00Z")
+    producer._daily_bar_reader = official_reader
+    assert sum(producer.tick([old, destination], "2026-12-03T05:30:00Z").values()) == 0
+    assert stores[old["binding_id"]].get_decision_record(pending["decision_id"] + "#intraday-settlement") is None
+    destination["status"] = "active"
+    destination["metadata"]["session_admission"].update(reason_code=None, resumed_at="2026-12-03T06:45:00Z")
+    assert sum(producer.tick([old, destination], "2026-12-03T06:45:00Z").values()) == 1
+    settled = stores[old["binding_id"]].get_decision_record(pending["decision_id"] + "#intraday-settlement")
+    assert settled["status"] == "settled" and settled["fill"]["price"] == 220

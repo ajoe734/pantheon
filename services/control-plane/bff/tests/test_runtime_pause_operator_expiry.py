@@ -140,7 +140,8 @@ def test_replacement_resume_is_visible_to_next_producer_read(pause_world, monkey
     w = pause_world
     _execute(w, "PausePaperRuntime")
     result = w.service.replace(w.helpers._valid_replace_request(
-        w.binding.binding_id, runtime_id=w.binding.runtime_id, metadata={
+        w.binding.binding_id, runtime_id=w.binding.runtime_id,
+        sponsor_persona_id=w.binding.metadata["persona_id"], metadata={
             "tenant_id": "tenant-dev", "symbol": "2330.TW",
             "market_data_policy": {"owner": "source-ingest", "contract": "latest_stored_normalized"},
             "object_store": {"openclaw/registry/strategy-alpha/1.0.0/metadata.json": {
@@ -159,8 +160,11 @@ def test_replacement_resume_is_visible_to_next_producer_read(pause_world, monkey
 
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
     fetch = lambda: fetch_eligible_paper_bindings("http://runtime-manager", raise_on_error=True,
-                                                now_iso="2026-12-01T06:45:00Z")
+                                                now_iso=result["old_binding"]["retired_at"])
     assert not [b for b in fetch() if b["status"] == "active"]
+    held = [b for b in fetch() if b["status"] == "paused"]
+    assert [b["binding_id"] for b in held] == [child["binding_id"]]
+    assert held[0]["metadata"]["operator_pause_window"]["paused_at"]
     _execute(w, "ResumePaperRuntime")
     resumed = w.client.get(child["binding_id"])
     assert resumed["status"] == "active"

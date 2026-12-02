@@ -2696,7 +2696,11 @@ class PaperSignalProducer:
                     )
             if payload is None or not emitter.emit_payload(payload):
                 raise ValueError("telemetry did not accept " + state)
-            store.put_decision_record(marker, {"event_id": payload["event_id"]})
+            receipt = {"event_id": payload["event_id"]}
+            if settled is not None:
+                receipt.update(reason_code=(payload.get("metadata") or {}).get("reason_code"),
+                               target_day=(payload.get("metadata") or {}).get("target_day"))
+            store.put_decision_record(marker, receipt)
         except Exception as exc:
             self._set_binding_failure(binding_id, f"decision_lifecycle_unavailable: {exc}")
 
@@ -3293,11 +3297,22 @@ class PaperSignalProducer:
             binding = successor
         return binding if binding.get("status") in {"active", "paused"} else None
 
+    @staticmethod
+    def _hold_deadline_reached(source, pending, now):
+        if source.get("status") != "retired":
+            return False
+        plan = pending["plan"]
+        # The index uses the source bar day; records use the later decision
+        # clock. Either bound can win after late data or a long market holiday.
+        return (now >= parse_ts(plan["decision_time"]) + timedelta(days=29)
+                or (now.astimezone(TAIPEI_TZ).date() - date.fromisoformat(plan["decision_day"])).days >= PENDING_DISCOVERY_DAYS - 1
+                or now >= parse_ts(source["retired_at"]) + timedelta(days=PENDING_DISCOVERY_DAYS - 1))
+
     def _hold_paused(self, source, destination, now, store, decision_ids=None):
         """Hold without settlement writes, except the explicit bounded-retention close.
 
         Close one day before either discovery or the existing 30-day record TTL
-        ends. This uses the frozen decision day, never the first observation clock.
+        ends. This uses frozen decision/index clocks, never the first observation.
         """
         for did in (decision_ids if decision_ids is not None else self._pending_ids(source, now, store)):
             pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
@@ -3305,12 +3320,7 @@ class PaperSignalProducer:
                 continue
             self.settlement_waits.append({"binding_id": source["binding_id"], "decision_id": did,
                 "target_open": pending["plan"]["execution_target_bar_start"], "reason": "successor_paused"})
-            if source.get("status") != "retired":
-                continue
-            record_day = date.fromisoformat(pending["plan"]["decision_day"])
-            near_retention = (now.astimezone(TAIPEI_TZ).date() - record_day).days >= 29
-            near_discovery = now >= parse_ts(source["retired_at"]) + timedelta(days=PENDING_DISCOVERY_DAYS - 1)
-            if not (near_retention or near_discovery):
+            if not self._hold_deadline_reached(source, pending, now):
                 continue
             settled = store.put_decision_record(did + SETTLEMENT_RECORD_SUFFIX, {
                 **pending, "status": STATUS_EXPIRED, "fill": None,
