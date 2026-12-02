@@ -3876,6 +3876,8 @@ class PaperExecutionAlgorithm:
                     noop_meta = {
                         **base_metadata,
                         "no_trade_at_submission": True,
+                        "order_status": "not_submitted",
+                        "decision_status": "no_order",
                         "reason": "position_already_closed",
                         "reason_code": "position_already_closed",
                         "binding_limit": "position_already_closed",
@@ -3966,6 +3968,8 @@ class PaperExecutionAlgorithm:
                 noop_meta = {
                     **base_metadata,
                     "no_trade_at_submission": True,
+                    "order_status": "not_submitted",
+                    "decision_status": "no_order",
                     "reason": "position_already_closed",
                     "reason_code": "position_already_closed",
                     "binding_limit": "position_already_closed",
@@ -4108,6 +4112,8 @@ class PaperExecutionAlgorithm:
                 noop_meta = {
                     **base_metadata,
                     "no_trade_at_submission": True,
+                    "order_status": "not_submitted",
+                    "decision_status": "no_order",
                     "reason": nt_reason,
                     "reason_code": nt_reason,
                     "binding_limit": nt_reason,
