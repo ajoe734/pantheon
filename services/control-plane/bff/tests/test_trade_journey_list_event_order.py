@@ -161,16 +161,14 @@ def test_hosted_scale_plans_use_event_indexes(recorded_reader):
         }
         cur.execute(f"""INSERT INTO {reader.schema}.journeys
             (tenant_id, environment, journey_id, status, first_occurred_at, last_occurred_at,
-             first_ingested_seq, last_ingested_seq, stage_coverage, current_identity_summary,
-             evidence_summary, diagnostic_summary)
+             first_ingested_seq, last_ingested_seq, stage_coverage, current_identity_summary)
             SELECT 'tenant-dev', 'paper', 'capacity-' || status || '-' || n, status,
                 '2026-10-01'::timestamptz + n * interval '1 second',
                 '2026-10-01'::timestamptz + n * interval '1 second', 1, 1,
-                %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb
+                %s::jsonb, %s::jsonb
             FROM unnest(%s::text[], %s::int[]) AS populations(status, count)
             CROSS JOIN LATERAL generate_series(1, count) n""",
             (Jsonb(ROWS[4]["stage_coverage"]), Jsonb(identity),
-             Jsonb(ROWS[4]["evidence_summary"]), Jsonb(ROWS[4]["diagnostic_summary"]),
              list(populations), list(populations.values())))
         cur.execute(f"ANALYZE {reader.schema}.journeys")
         cur.execute(f"SELECT COUNT(*) FROM {reader.schema}.journeys WHERE tenant_id='tenant-dev' AND environment='paper'")

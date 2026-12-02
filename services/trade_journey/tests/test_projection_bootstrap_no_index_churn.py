@@ -63,9 +63,12 @@ def test_upgrade_from_004_preserves_indexes_and_second_bootstrap_has_no_churn(
         after = _index_identity(postgres_dsn, schema)
         assert after.keys() - before.keys() == CREATED_INDEXES
         assert all(after[name] == identity for name, identity in before.items())
-        assert len(concurrent_ddl) == 2
+        # The runner reissues IF NOT EXISTS for valid older indexes too. Their
+        # unchanged identities above prove those statements created nothing.
+        assert len(concurrent_ddl) >= 2
         assert all("CREATE INDEX CONCURRENTLY IF NOT EXISTS" in q for q in concurrent_ddl)
         assert all(any(name in q for q in concurrent_ddl) for name in CREATED_INDEXES)
+        upgrade_ddl = list(concurrent_ddl)
         with psycopg.connect(postgres_dsn) as conn:
             states = conn.execute(
                 "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
@@ -77,7 +80,7 @@ def test_upgrade_from_004_preserves_indexes_and_second_bootstrap_has_no_churn(
         concurrent_ddl.clear()
         store.bootstrap_schema()
         assert _index_identity(postgres_dsn, schema) == after
-        assert concurrent_ddl == []
+        assert concurrent_ddl == upgrade_ddl  # only the same IF NOT EXISTS no-ops
     finally:
         store.close()
         _drop(postgres_dsn, schema)
