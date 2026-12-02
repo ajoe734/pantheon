@@ -3105,6 +3105,20 @@ class PaperExecutionInputHardeningTest(unittest.TestCase):
 
 
 class PaperAccountCarryTest(unittest.TestCase):
+    def test_account_byte_cap_refuses_before_replacing_existing_book(self):
+        bindings = self.bindings()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'book.json'
+            algo = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history={
+                'complete': True, 'initial_cash': 100000,
+                'events': [self.fill('original', 'old', 1, 6, 100, 1)]}))
+            before = path.read_bytes()
+            algo._performance_window_state = {'oversize': 'x' * (8 * 1024 * 1024)}
+            self.assertFalse(algo._persist_state())
+            self.assertIn('paper_account_ledger_byte_limit', algo._state_error)
+            self.assertEqual(path.read_bytes(), before)
+
     def test_production_boot_reads_once_and_failure_preserves_account_bytes(self):
         from io import BytesIO
         from types import SimpleNamespace

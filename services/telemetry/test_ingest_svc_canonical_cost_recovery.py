@@ -89,6 +89,14 @@ class CompletePaperAccountHistoryTest(unittest.TestCase):
         self.assertFalse(result['complete'])
         source.paper_account_snapshot.assert_not_called()
 
+    def test_account_wide_page_limit_and_retention_exception_are_explicit(self):
+        result = self.reader([self.fills()[0]] * 5000).complete_paper_account_history(self.bindings[-1], self.bindings)
+        self.assertEqual(result, {'complete': False, 'reason': 'paper_account_history_page_limit'})
+        for binding in self.bindings:
+            binding['tenant_id'] = 'tenant-capacity'
+        result = self.reader(error=AssertionError('must not read')).complete_paper_account_history(self.bindings[-1], self.bindings)
+        self.assertEqual(result, {'complete': False, 'reason': 'paper_account_history_retention_not_guaranteed'})
+
 
 class CanonicalCostRecoveryTest(unittest.TestCase):
     def _setup(self, tmp):
