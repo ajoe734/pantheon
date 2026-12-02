@@ -1156,11 +1156,13 @@ class JsonlIngestScheduleStore:
         return (at, seq)
 
     def _receipt_fact_key(self, receipt: IngestReceipt, seq: int) -> tuple[Any, ...]:
+        # Mirrors runtime._ordered_run_receipts: ties resolve by durable run position, with
+        # receipt-only rows (no run) before run-backed rows, then by run id.
         ts = receipt.finished_at or receipt.started_at
         run_entry = self._conn_runs.get(receipt.connector_id, {}).get(receipt.ingest_run_id)
         if run_entry is not None:
-            return (ts, 0, run_entry[0], receipt.ingest_run_id)
-        return (ts, 1, seq, receipt.ingest_run_id)
+            return (ts, run_entry[0], receipt.ingest_run_id)
+        return (ts, -1, receipt.ingest_run_id)
 
     @staticmethod
     def _receipt_qualifies(slot: str, receipt: IngestReceipt) -> bool:
@@ -1173,22 +1175,40 @@ class JsonlIngestScheduleStore:
     def _facts_for(self, connector_id: str) -> dict[str, Any]:
         return self._conn_facts.setdefault(connector_id, {"dirty": False})
 
+    # Each slot keeps a short ascending candidate list (bounded by _FACT_DEPTH) so a normal
+    # demotion -- a completed receipt replaced by a failed one after a watermark failure --
+    # falls back to the previous winner without rebuilding from the whole connector history.
+    _FACT_DEPTH = 4
+
     def _note_receipt_fact_unlocked(self, receipt: IngestReceipt, seq: int) -> None:
         facts = self._facts_for(receipt.connector_id)
         if facts["dirty"]:
             return
         key = self._receipt_fact_key(receipt, seq)
         for slot in self._FACT_SLOTS:
-            holder = facts.get(slot)
-            qualifies = self._receipt_qualifies(slot, receipt)
-            if holder is not None and holder[1].ingest_run_id == receipt.ingest_run_id:
-                if qualifies and key >= holder[0]:
-                    facts[slot] = (key, receipt)
-                else:
+            entry = facts.setdefault(slot, {"items": [], "truncated": False})
+            items = entry["items"]
+            existing = next((i for i, h in enumerate(items) if h[1].ingest_run_id == receipt.ingest_run_id), None)
+            if existing is not None:
+                old_key = items[existing][0]
+                del items[existing]
+                if not self._receipt_qualifies(slot, receipt):
+                    if not items and entry["truncated"]:
+                        facts["dirty"] = True
+                        return
+                    continue
+                if key < old_key and entry["truncated"]:
                     facts["dirty"] = True
                     return
-            elif qualifies and (holder is None or key > holder[0]):
-                facts[slot] = (key, receipt)
+            elif not self._receipt_qualifies(slot, receipt):
+                continue
+            elif entry["truncated"] and items and key < items[0][0]:
+                continue
+            items.append((key, receipt))
+            items.sort(key=lambda h: h[0])
+            if len(items) > self._FACT_DEPTH:
+                del items[0]
+                entry["truncated"] = True
 
     def _note_run_fact_unlocked(self, run: IngestRun, seq: int) -> None:
         facts = self._facts_for(run.connector_id)
@@ -1196,9 +1216,8 @@ class JsonlIngestScheduleStore:
             return
         # A run arriving after its receipt re-keys that receipt (run-backed rows sort earlier).
         for slot in self._FACT_SLOTS:
-            holder = facts.get(slot)
-            if holder is not None and holder[1].ingest_run_id == run.ingest_run_id:
-                if self._receipt_fact_key(holder[1], 0) != holder[0]:
+            for held_key, held in facts.get(slot, {"items": []})["items"]:
+                if held.ingest_run_id == run.ingest_run_id and self._receipt_fact_key(held, 0) != held_key:
                     facts["dirty"] = True
                     return
         key = self._run_fact_key(run, seq)
@@ -1438,8 +1457,9 @@ class JsonlIngestScheduleStore:
                 facts = self._rebuild_facts_unlocked(connector_id)
             picked = {}
             for slot in self._FACT_SLOTS:
-                holder = facts.get(slot)
-                if holder is not None:
+                items = facts.get(slot, {"items": []})["items"]
+                if items:
+                    holder = items[-1]
                     picked[holder[1].ingest_run_id] = holder
             receipts = tuple(r for _, r in sorted(picked.values(), key=lambda h: h[0]))
             run_holder = facts.get("latest_run")

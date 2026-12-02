@@ -524,3 +524,63 @@ def test_latest_freshness_facts_do_not_walk_history(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "_runs", Boom(store._runs))
     monkeypatch.setattr(store, "_receipts", Boom(store._receipts))
     assert store.read_connector_latest_freshness_facts(cid)["receipts"]
+
+from dataclasses import replace as _r3_replace  # noqa: F401
+from services.source_ingestion.connectors.base import IngestRun
+from services.source_ingestion.runtime import _ordered_run_receipts
+from services.source_ingestion.scheduler import IngestReceipt, JsonlIngestScheduleStore
+
+
+# R3 review regressions: failed-outcome bounded work and runtime tie-rule parity.
+@pytest.mark.parametrize('history', [100, 200])
+def test_watermark_failure_does_not_rebuild_entire_connector_history(tmp_path, monkeypatch, history):
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    stamp = '2026-11-20T00:00:00Z'
+    for i in range(history):
+        rid = f'history-{i}'
+        runtime.store.upsert_run(IngestRun(ingest_run_id=rid, connector_id=connector.connector_id,
+            source_type=connector.source_type, trigger_type='scheduled', trace_id='review',
+            status='completed', started_at=stamp, finished_at=stamp))
+        runtime.store.upsert_receipt(IngestReceipt(ingest_run_id=rid, connector_id=connector.connector_id,
+            status='completed', trigger_type='scheduled', trace_id='review', started_at=stamp,
+            finished_at=stamp, raw_count=1, normalized_count=1, rejected_count=0, watermark=None,
+            source_timestamp=stamp, source_timestamp_status='valid'))
+    calls = []
+    original = runtime.store._rebuild_facts_unlocked
+
+    def rebuild(cid):
+        calls.append((len(runtime.store._conn_runs.get(cid, {})),
+                      len(runtime.store._conn_receipts.get(cid, {}))))
+        return original(cid)
+
+    monkeypatch.setattr(runtime.store, '_rebuild_facts_unlocked', rebuild)
+    monkeypatch.setattr(runtime.store, 'update_watermark',
+                        lambda *a, **k: (_ for _ in ()).throw(OSError('fixture watermark failure')))
+    with pytest.raises(OSError, match='fixture watermark failure'):
+        runtime.pipeline.run_job(
+            connector=connector, trace_id='review', trigger_type='scheduled',
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id='review'))
+    assert calls == [], f'failed-run observed write scanned connector run/receipt histories: {calls}'
+
+
+def test_maintained_success_matches_existing_runtime_tie_rule(tmp_path):
+    store = JsonlIngestScheduleStore(tmp_path / 'schedule.jsonl')
+    stamp = '2026-12-01T00:00:00Z'
+    run = IngestRun(ingest_run_id='run-backed', connector_id='cid', source_type='market',
+                    trigger_type='scheduled', trace_id='review', status='completed',
+                    started_at=stamp, finished_at=stamp)
+    store.upsert_run(run)
+    def receipt(rid, source_stamp):
+        return IngestReceipt(ingest_run_id=rid, connector_id='cid', status='completed',
+            trigger_type='scheduled', trace_id='review', started_at=stamp, finished_at=stamp,
+            raw_count=1, normalized_count=1, rejected_count=0, watermark=None,
+            source_timestamp=source_stamp, source_timestamp_status='valid')
+    store.upsert_receipt(receipt('run-backed', '2026-12-01T00:00:00Z'))
+    store.upsert_receipt(receipt('legacy-receipt-only', '2026-11-20T00:00:00Z'))
+    full = store.read_freshness_snapshot()
+    existing = _ordered_run_receipts(full['receipts'], full['runs'])[-1]
+    facts = store.read_connector_latest_freshness_facts('cid')
+    observed = _ordered_run_receipts(facts['receipts'], facts['runs'])[-1]
+    assert observed.ingest_run_id == existing.ingest_run_id, (
+        f'existing={existing.ingest_run_id}/{existing.source_timestamp}; '
+        f'run-derived={observed.ingest_run_id}/{observed.source_timestamp}')
