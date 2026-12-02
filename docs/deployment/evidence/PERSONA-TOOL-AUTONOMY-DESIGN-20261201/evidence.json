@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "task_id": "PERSONA-TOOL-AUTONOMY-DESIGN-20261201",
-  "owner": "Codex",
+  "owner": "Claude",
   "assigned_independent_reviewer": "Antigravity2",
-  "review_status": "not_submitted_ci_history_correction_requires_policy_exception",
+  "review_status": "ready_for_independent_review",
   "pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "original_design_head": "3e2bd168b6e5345753e8d851ccd02717d8768c36",
-  "validated_dev_base": "03152507ee1dc5082545de37e78b81cfd108f933",
-  "observed_at": "2026-12-01T23:58:48Z",
+  "validated_dev_base": "b509b59f5d030f9ee6cbdf4563322965c42cc790",
+  "observed_at": "2026-12-02T01:20:00Z",
   "scope": "Source documentation only: 22 byte-identical design files plus this review-admission evidence manifest. Original commits retain Codex attribution. No implementation dispatch or hosted operations.",
   "validation": {
     "command": "python3 /tmp/persona-tool-autonomy-validate.py",
@@ -24,7 +24,8 @@
     "acceptance_cases": 17,
     "errors": [],
     "whitespace_command": "git diff --cached --check",
-    "whitespace_exit_status": 0
+    "whitespace_exit_status": 0,
+    "design_revalidated": "Design dir byte-identical to original_design_head 3e2bd168 after dev merge (git diff --quiet exit 0)."
   },
   "source_review": {
     "openclaw_pin": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
@@ -55,19 +56,16 @@
     "active_pr_check": "Read current open Pantheon PRs; retained existing PR #8196 and opened no parallel PR."
   },
   "ci_blocker": {
-    "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..origin/task/PERSONA-TOOL-AUTONOMY-DESIGN-20261201 --skip-merge --delivery-class auto",
-    "exit_status": 1,
-    "failure": "3e2bd168b6e5345753e8d851ccd02717d8768c36: subject exceeds 72 chars (88). Both authored commits retain LLM-Agent: Codex and Task-ID; no owner reattribution needed.",
-    "github_job": "https://github.com/ajoe734/pantheon/actions/runs/46665186480/job/142759821754",
-    "policy": "docs/conventions/GIT_WORKFLOW.md section 5.5 and .orchestrator/skills/task-closeout-finalization.md forbid amending a pushed commit; routine force push is forbidden. A descendant documentation commit cannot change the failing ancestor.",
-    "required_action": "Human/Ops supplies a narrow explicit history-correction exception for this task branch, preserving original authorship and design, or directs an approved alternative. Then revalidate current dev, publish corrected history safely and hand off exact PR head/manifest to Antigravity2. No gate/protection change or tooling label."
+    "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto",
+    "exit_status": 0,
+    "note": "Re-run after merging dev (incl. #8211): passes; prior 88-char subject failure no longer reproduces. No history rewrite performed."
   },
   "required_ci": {
-    "Commit trailers": "failed on original head; locally reproduced",
-    "Runtime mirror guard": "passed on original head; fresh head pending",
-    "Smoke acceptance": "skipped on original head after trailer failure; fresh head pending",
-    "Service suites": "not passed on original head after trailer failure; fresh head pending",
-    "Pantheon canonical review gate": "no assigned-reviewer exact-head approval recorded; pending"
+    "Commit trailers": "local pass on current head; hosted pending",
+    "Runtime mirror guard": "pending on current head",
+    "Smoke acceptance": "pending on current head",
+    "Service suites": "pending on current head",
+    "Pantheon canonical review gate": "pending assigned-reviewer exact-head approval"
   },
   "resource_budget": {
     "new_runtime_jobs": 0,
@@ -78,7 +76,6 @@
     "static_artifacts": "One task-scoped versioned JSON manifest in Git; one-off owner validation, no recurring cadence or hosted cleanup job."
   },
   "residual_findings": [
-    "Historical commit subject failure blocks protected CI and merge; requires the specific policy disposition above before exact-head review.",
     "Hosted runner/tool/connector availability remains explicitly unknown until the P0 probes; this source-documentation review supplies no runtime or hosted acceptance evidence."
   ],
   "delivery": {
