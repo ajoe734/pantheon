@@ -968,10 +968,16 @@ class PersonaCycleController:
             for key in ("tenant_id", "snapshot_id", "profile_revision")
             if isinstance(binding.get(key), str) and binding[key].strip()
         }
-        if reg_kwargs and _supports_register_run_binding(broker):
-            run = broker.register_run(persona_id, "daily_cycle", session_user, **reg_kwargs)
-        else:
-            run = broker.register_run(persona_id, "daily_cycle", session_user)
+        register_started = time.monotonic()
+        try:
+            if reg_kwargs and _supports_register_run_binding(broker):
+                run = broker.register_run(persona_id, "daily_cycle", session_user, **reg_kwargs)
+            else:
+                run = broker.register_run(persona_id, "daily_cycle", session_user)
+        finally:
+            if cycle is not None:
+                cycle["revision_broker_register_elapsed_ms" if revision else "broker_register_elapsed_ms"] = int(
+                    (time.monotonic() - register_started) * 1000)
         # Transport options belong to the production daily caller. Injected
         # runners retain their established (persona, prompt, session_user) contract;
         # lesson/draft callers continue to use the unmodified runner as well.
