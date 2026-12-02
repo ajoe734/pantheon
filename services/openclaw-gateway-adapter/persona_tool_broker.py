@@ -95,6 +95,9 @@ _FORBIDDEN_CAPABILITY_MARKERS = (
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
+# Pantheon-owned static governance descriptors only (effect class, data scope, human summary).
+# Runtime identity fields (server_id, version, schema_digest, runtime schema) MUST come from
+# live Gateway runtime registration evidence and default to "unknown" when unavailable.
 _BUILTIN_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
     "read": {
         "applicable_questions": "Read files inside this persona's isolated OpenClaw workspace (SOUL.md, read-only memory cache).",
@@ -102,15 +105,7 @@ _BUILTIN_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
         "output_type": "string",
         "data_scope": "persona_workspace_readonly",
         "side_effects": "read_only",
-        "version": "gateway-builtin",
-        "server_id": "openclaw-gateway-builtin",
-        "schema_ref": "schema:openclaw-gateway-builtin:read:v1",
-        "schema_digest": "builtin:read:v1",
-        "schema_summary": {
-            "type": "object",
-            "required": ["path"],
-            "properties": {"path": {"type": "string"}},
-        },
+        "schema_ref": "schema:openclaw-gateway-core:read",
     },
     PERSONA_MEMORY_RECALL_TOOL: {
         "applicable_questions": "Recall this persona's own retained memory bank or shared tenant facts bank with canonical citations.",
@@ -118,21 +113,7 @@ _BUILTIN_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
         "output_type": "object{bank:string,count:int,hits:array,withheld:int}",
         "data_scope": "persona_own_and_tenant_facts",
         "side_effects": "read_only",
-        "version": "1.0.0",
-        "server_id": "pantheon-persona-tools",
-        "schema_ref": "schema:pantheon-persona-tools:persona_memory_recall:v1",
-        "schema_digest": "plugin:pantheon-persona-tools:persona_memory_recall:v1",
-        "schema_summary": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["query"],
-            "properties": {
-                "query": {"type": "string", "minLength": 1, "maxLength": 1000},
-                "bank": {"type": "string", "enum": ["own", "facts"]},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 10},
-                "tags": {"type": "array", "maxItems": 10},
-            },
-        },
+        "schema_ref": "schema:pantheon-persona-tools:persona_memory_recall",
     },
     PERSONA_MENTAL_MODEL_READ_TOOL: {
         "applicable_questions": "Read this persona's derived standing-question answers and canonical citations.",
@@ -140,15 +121,7 @@ _BUILTIN_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
         "output_type": "object{derived:bool,count:int,answers:array}",
         "data_scope": "persona_own_mental_model",
         "side_effects": "read_only",
-        "version": "1.0.0",
-        "server_id": "pantheon-persona-tools",
-        "schema_ref": "schema:pantheon-persona-tools:persona_mental_model_read:v1",
-        "schema_digest": "plugin:pantheon-persona-tools:persona_mental_model_read:v1",
-        "schema_summary": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {},
-        },
+        "schema_ref": "schema:pantheon-persona-tools:persona_mental_model_read",
     },
     PERSONA_CAPABILITY_SNAPSHOT_TOOL: {
         "applicable_questions": "Inspect this session's bound capability snapshot: effective tools, disclosable requestable capabilities, and unknown/degraded status.",
@@ -156,20 +129,7 @@ _BUILTIN_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
         "output_type": "object{schema_version:string,snapshot_id:string|null,effective:array,requestable:array,unknown_or_degraded:array}",
         "data_scope": "session_bound_capability_projection",
         "side_effects": "read_only",
-        "version": "1.0.0",
-        "server_id": "pantheon-persona-tools",
-        "schema_ref": "schema:pantheon-persona-tools:persona_capability_snapshot:v1",
-        "schema_digest": "plugin:pantheon-persona-tools:persona_capability_snapshot:v1",
-        "schema_summary": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "query": {"type": "string", "maxLength": 200},
-                "cursor": {"type": "string", "maxLength": 512},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                "include_schema_ref": {"type": "string", "maxLength": 200},
-            },
-        },
+        "schema_ref": "schema:pantheon-persona-tools:persona_capability_snapshot",
     },
     PERSONA_PROPOSAL_TOOL: {
         "applicable_questions": "Record one daily-cycle proposal for owner review; never applies actions or places orders.",
@@ -177,23 +137,7 @@ _BUILTIN_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
         "output_type": "object{recorded:bool,applied:false,proposal_index:int}",
         "data_scope": "persona_daily_cycle_proposals",
         "side_effects": "records_proposal_never_applied",
-        "version": "1.0.0",
-        "server_id": "pantheon-persona-tools",
-        "schema_ref": "schema:pantheon-persona-tools:persona_proposal_submit:v1",
-        "schema_digest": "plugin:pantheon-persona-tools:persona_proposal_submit:v1",
-        "schema_summary": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["kind", "reason", "evidence_refs"],
-            "properties": {
-                "kind": {"type": "string"},
-                "reason": {"type": "string", "minLength": 1, "maxLength": 4000},
-                "evidence_refs": {"type": "array", "maxItems": 100},
-                "parameters": {"type": "object"},
-                "case_file_item_ids": {"type": "array", "maxItems": 100},
-                "none_applicable_reason": {"type": "string", "maxLength": 2000},
-            },
-        },
+        "schema_ref": "schema:pantheon-persona-tools:persona_proposal_submit",
     },
 }
 
@@ -204,6 +148,12 @@ _PANEL_ACTOR_ROLES = ("consultation_session",)
 # scale, removed on use, on expiry (TTL) or by the cap (oldest first).
 AUTHORIZATION_TTL_SECONDS = 600.0
 MAX_AUTHORIZATIONS = 2000
+
+# Registered runs and per-run tool call records: ~3-10 runs/day at hosted scale, <=44 calls/run.
+# Expired runs (and their calls) are deleted on registration, session lookup, and run-record readback;
+# hard row caps evict oldest rows first so the broker SQLite store stays strictly bounded.
+MAX_RUNS = 500
+MAX_CALLS = 10000
 
 
 def _env_int(name: str, default: int) -> int:
@@ -255,6 +205,8 @@ class BrokerConfig:
     registry_ttl_seconds: float = 10.0
     state_path: str = ""
     limits: Mapping[str, int] = None  # type: ignore[assignment]
+    max_runs: int = MAX_RUNS
+    max_calls: int = MAX_CALLS
 
     @classmethod
     def from_env(cls) -> "BrokerConfig":
@@ -390,8 +342,10 @@ def _utc_now() -> str:
 class _Store:
     """Run registrations and per-run call records; sqlite-backed when a path is configured."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, max_runs: int = MAX_RUNS, max_calls: int = MAX_CALLS) -> None:
         self._lock = threading.RLock()
+        self._max_runs = max(1, int(max_runs))
+        self._max_calls = max(1, int(max_calls))
         if path:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self._db = sqlite3.connect(path or ":memory:", check_same_thread=False)
@@ -426,6 +380,44 @@ class _Store:
                 if col not in run_cols:
                     self._db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
+    def _delete_runs_locked(self, run_refs: List[str]) -> None:
+        if not run_refs:
+            return
+        placeholders = ",".join("?" for _ in run_refs)
+        self._db.execute(f"DELETE FROM calls WHERE run_ref IN ({placeholders})", run_refs)
+        self._db.execute(f"DELETE FROM runs WHERE run_ref IN ({placeholders})", run_refs)
+
+    def _enforce_calls_cap_locked(self) -> None:
+        self._db.execute(
+            "DELETE FROM calls WHERE id IN (SELECT id FROM calls ORDER BY id ASC "
+            "LIMIT max(0, (SELECT count(*) FROM calls) - ?))",
+            (self._max_calls,),
+        )
+
+    def _prune_locked(self, now: float) -> int:
+        expired_refs = [
+            r["run_ref"]
+            for r in self._db.execute("SELECT run_ref FROM runs WHERE expires_at<=?", (now,)).fetchall()
+        ]
+        self._delete_runs_locked(expired_refs)
+        over_refs = [
+            r["run_ref"]
+            for r in self._db.execute(
+                "SELECT run_ref FROM runs ORDER BY expires_at ASC, registered_at ASC, rowid ASC "
+                "LIMIT max(0, (SELECT count(*) FROM runs) - ?)",
+                (self._max_runs,),
+            ).fetchall()
+        ]
+        self._delete_runs_locked(over_refs)
+        self._db.execute("DELETE FROM calls WHERE run_ref NOT IN (SELECT run_ref FROM runs)")
+        self._enforce_calls_cap_locked()
+        return len(expired_refs) + len(over_refs)
+
+    def prune_expired(self, now: float) -> int:
+        """Delete expired runs/calls and evict oldest rows over MAX_RUNS / MAX_CALLS."""
+        with self._lock, self._db:
+            return self._prune_locked(now)
+
     def register(
         self,
         run_ref: str,
@@ -440,6 +432,7 @@ class _Store:
         profile_revision: str = "",
     ) -> None:
         with self._lock, self._db:
+            self._prune_locked(now)
             live = self._db.execute(
                 "SELECT 1 FROM runs WHERE session_user=? AND expires_at>?", (session_user, now)
             ).fetchone()
@@ -451,9 +444,11 @@ class _Store:
                 (run_ref, persona_id, purpose, session_user, _utc_now(), expires_at,
                  tenant_id, snapshot_id, profile_revision),
             )
+            self._prune_locked(now)
 
     def find_for_session(self, persona_id: str, session_key: str, now: float) -> Optional[Dict[str, Any]]:
-        with self._lock:
+        with self._lock, self._db:
+            self._prune_locked(now)
             rows = self._db.execute(
                 "SELECT * FROM runs WHERE persona_id=? AND expires_at>?", (persona_id, now)
             ).fetchall()
@@ -541,9 +536,12 @@ class _Store:
                 (run_ref, run_id, tool, persona_id, digest, json.dumps(canonical_ids), outcome, reason,
                  json.dumps(proposal, ensure_ascii=False, sort_keys=True) if proposal is not None else None, _utc_now(), bank),
             )
+            self._enforce_calls_cap_locked()
 
-    def run_record(self, run_ref: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
+    def run_record(self, run_ref: str, *, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        with self._lock, self._db:
+            if now is not None:
+                self._prune_locked(now)
             run = self._db.execute("SELECT * FROM runs WHERE run_ref=?", (run_ref,)).fetchone()
             if run is None:
                 return None
@@ -604,7 +602,7 @@ class PersonaToolBroker:
         self._capability_get = capability_get
         self._gateway_catalog_get = gateway_catalog_get
         self._clock = clock
-        self._store = _Store(config.state_path)
+        self._store = _Store(config.state_path, max_runs=config.max_runs, max_calls=config.max_calls)
         self._registry_cache: Dict[str, Any] = {}
         self._registry_lock = threading.Lock()
         self.telemetry: List[Dict[str, Any]] = []
@@ -720,7 +718,7 @@ class PersonaToolBroker:
         return out
 
     def run_record(self, run_ref: str) -> Optional[Dict[str, Any]]:
-        return self._store.run_record(run_ref)
+        return self._store.run_record(run_ref, now=self._clock())
 
     # -- internal HTTP surface: authorize (no side effect) and call --
     def handle(self, *, authorization: Optional[str], body: Any, authorize_only: bool = False) -> BrokerResponse:
@@ -911,11 +909,10 @@ class PersonaToolBroker:
         description = _sanitize_data_text(
             gw.get("description") or meta.get("applicable_questions") or f"Capability {tool_name}"
         )
-        version = _sanitize_data_text(gw.get("version") or meta.get("version") or "unknown", max_chars=80) or "unknown"
-        server_id = _sanitize_data_text(gw.get("server_id") or meta.get("server_id") or "unknown", max_chars=120) or "unknown"
-        schema_digest = _sanitize_data_text(
-            gw.get("schema_digest") or meta.get("schema_digest") or "unknown", max_chars=128
-        ) or "unknown"
+        # Runtime identity fields MUST come strictly from live Gateway runtime evidence, never local constants.
+        version = _sanitize_data_text(gw.get("version") or "unknown", max_chars=80) or "unknown"
+        server_id = _sanitize_data_text(gw.get("server_id") or "unknown", max_chars=120) or "unknown"
+        schema_digest = _sanitize_data_text(gw.get("schema_digest") or "unknown", max_chars=128) or "unknown"
         schema_ref = _sanitize_data_text(
             gw.get("schema_ref") or meta.get("schema_ref") or f"schema:{server_id}:{tool_name}", max_chars=200
         )
@@ -941,8 +938,9 @@ class PersonaToolBroker:
         }
         if reason:
             entry["reason"] = reason
-        schema_summary = meta.get("schema_summary") or (gw.get("schema") if isinstance(gw.get("schema"), Mapping) else None)
-        return entry, dict(schema_summary) if isinstance(schema_summary, Mapping) else None
+        raw_schema = gw.get("schema") or gw.get("parameters") or gw.get("inputSchema")
+        schema_summary = dict(raw_schema) if isinstance(raw_schema, Mapping) else None
+        return entry, schema_summary
 
     def _capability_snapshot(
         self,
@@ -1200,6 +1198,7 @@ class PersonaToolBroker:
                 gw_digest = str(gw_entry.get("schema_digest") or "").strip()
                 pin_server = str(pin.get("server_id") or "").strip()
                 gw_server = str(gw_entry.get("server_id") or "").strip()
+                gw_version = str(gw_entry.get("version") or "").strip()
                 if pin_digest and gw_digest != pin_digest:
                     entry, summary = self._build_tool_entry(
                         tool_name,
@@ -1229,6 +1228,25 @@ class PersonaToolBroker:
                     unknown_items.append(entry)
                     _index_schema(entry, summary)
                     degraded_reasons.append(f"server_identity_mismatch:{tool_name}")
+                    continue
+                if (
+                    gw_server.lower() in {"", "unknown"}
+                    or gw_digest.lower() in {"", "unknown"}
+                    or gw_version.lower() in {"", "unknown"}
+                ):
+                    entry, summary = self._build_tool_entry(
+                        tool_name,
+                        category="unknown_or_degraded",
+                        invocable=False,
+                        discoverable=True,
+                        availability_status="unknown",
+                        reason="runtime_identity_unverified",
+                        gateway_entry=gw_entry,
+                        run_ref=str(run["run_ref"]),
+                    )
+                    unknown_items.append(entry)
+                    _index_schema(entry, summary)
+                    degraded_reasons.append(f"runtime_identity_unverified:{tool_name}")
                     continue
                 entry, summary = self._build_tool_entry(
                     tool_name,
@@ -1613,6 +1631,7 @@ def http_capability_get(config: BrokerConfig, *, timeout_seconds: float = 8.0) -
 __all__ = [
     "BrokerConfig", "BrokerResponse", "BrokerRefusal", "MemoryCallError",
     "CapabilityCallError", "GatewayCatalogError", "PersonaToolBroker",
+    "MAX_RUNS", "MAX_CALLS", "MAX_AUTHORIZATIONS", "AUTHORIZATION_TTL_SECONDS",
     "PURPOSES", "PURPOSE_DAILY_CYCLE", "PURPOSE_PANEL_INTERPRETATION", "PERSONA_AGENT_TOOL_PROFILE",
     "PERSONA_CAPABILITY_SNAPSHOT_TOOL", "CAPABILITY_SNAPSHOT_SCHEMA_VERSION",
     "RECALL_REQUIRED_BEFORE_PROPOSAL", "RECALL_REQUIRED_MESSAGE",

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -2018,19 +2019,234 @@ def _persona_agent_registry_lookup(agent_id: str) -> Optional[Dict[str, Any]]:
     return next((a for a in agents if isinstance(a, dict) and str(a.get("id") or "") == agent_id), None)
 
 
-def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
-    """Read live Gateway tool catalog for one persona agent via authenticated config.get RPC.
+def _gateway_str_list(raw: Any) -> List[str]:
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if isinstance(item, (str, int, float)) and str(item).strip()]
 
-    Never falls back to the operator ToolWorkflowBridge degraded allowlist or local cache.
+
+def _gateway_pattern_matches(name: str, patterns: List[str]) -> bool:
+    needle = name.strip().lower()
+    if not needle:
+        return False
+    for raw_pattern in patterns:
+        pat = raw_pattern.strip().lower()
+        if not pat:
+            continue
+        if pat == "*" or pat == needle or fnmatch.fnmatchcase(needle, pat):
+            return True
+    return False
+
+
+def _gateway_plugin_enabled(plugins_cfg: Dict[str, Any], plugin_id: str) -> bool:
+    if plugins_cfg.get("enabled") is False:
+        return False
+    deny = _gateway_str_list(plugins_cfg.get("deny"))
+    if _gateway_pattern_matches(plugin_id, deny):
+        return False
+    allow = _gateway_str_list(plugins_cfg.get("allow"))
+    if allow and not _gateway_pattern_matches(plugin_id, allow):
+        return False
+    entries = plugins_cfg.get("entries")
+    if isinstance(entries, dict):
+        plugin_entry = entries.get(plugin_id)
+        if isinstance(plugin_entry, dict) and plugin_entry.get("enabled") is False:
+            return False
+    return True
+
+
+def _gateway_policy_layers(config: Dict[str, Any], agent_entry: Dict[str, Any], runner: str) -> List[Dict[str, Any]]:
+    layers: List[Dict[str, Any]] = []
+    agents_cfg = config.get("agents") if isinstance(config.get("agents"), dict) else {}
+    defaults_cfg = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
+    provider = runner.split("/", 1)[0].strip().lower() if "/" in runner else ""
+    runner_lower = runner.strip().lower()
+
+    def _add_tool_layer(raw_layer: Any) -> None:
+        if not isinstance(raw_layer, dict):
+            return
+        layers.append(raw_layer)
+        by_provider = raw_layer.get("byProvider")
+        if isinstance(by_provider, dict):
+            for key, sub in by_provider.items():
+                if not isinstance(sub, dict):
+                    continue
+                k_norm = str(key or "").strip().lower()
+                if k_norm and (k_norm == runner_lower or (provider and k_norm == provider)):
+                    layers.append(sub)
+
+    global_tools = config.get("tools")
+    defaults_tools = defaults_cfg.get("tools")
+    agent_tools = agent_entry.get("tools")
+    _add_tool_layer(global_tools)
+    _add_tool_layer(defaults_tools)
+    _add_tool_layer(agent_tools)
+
+    sandbox_cfg = agent_entry.get("sandbox") if isinstance(agent_entry.get("sandbox"), dict) else (
+        defaults_cfg.get("sandbox") if isinstance(defaults_cfg.get("sandbox"), dict) else {}
+    )
+    sandbox_mode = str(sandbox_cfg.get("mode") or "off").strip().lower()
+    if sandbox_mode not in {"", "off", "none", "false"}:
+        for base in (global_tools, defaults_tools, agent_tools):
+            if isinstance(base, dict):
+                sb = base.get("sandbox")
+                if isinstance(sb, dict) and isinstance(sb.get("tools"), dict):
+                    layers.append(sb["tools"])
+    return layers
+
+
+def _gateway_tool_policy_allows(
+    tool_name: str, *, config: Dict[str, Any], agent_entry: Dict[str, Any], runner: str
+) -> bool:
+    layers = _gateway_policy_layers(config, agent_entry, runner)
+    # Deny wins across every policy layer (global, defaults, agent, byProvider, sandbox).
+    for layer in layers:
+        if _gateway_pattern_matches(tool_name, _gateway_str_list(layer.get("deny"))):
+            return False
+    # Every layer declaring an explicit allow list must permit the tool.
+    for layer in layers:
+        if isinstance(layer.get("allow"), list):
+            allowed = _gateway_str_list(layer.get("allow")) + _gateway_str_list(layer.get("alsoAllow"))
+            if not _gateway_pattern_matches(tool_name, allowed):
+                return False
+    return True
+
+
+def _extract_runtime_tool_records(
+    payload: Any, *, gateway_version: str = ""
+) -> Optional[List[Dict[str, Any]]]:
+    """Parse genuine runtime tool registrations from Gateway tools.effective / tools.catalog RPC.
+
+    Never invents server_id, version, or schema_digest from adapter-local constants;
+    any omitted runtime field stays "unknown".
+    """
+    if not isinstance(payload, dict):
+        return None
+    status = str(payload.get("status") or "").strip().lower()
+    if status and status != "ok":
+        return None
+    has_groups = isinstance(payload.get("groups"), list)
+    has_tools = isinstance(payload.get("tools"), list)
+    if not has_groups and not has_tools:
+        return None
+
+    by_name: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+
+    def _ingest(item: Any, group_meta: Dict[str, Any]) -> None:
+        if not isinstance(item, dict):
+            return
+        if item.get("enabled") is False:
+            return
+        name = str(item.get("name") or item.get("id") or "").strip()
+        if not name:
+            return
+        source = str(item.get("source") or group_meta.get("source") or "").strip()
+        plugin_id = str(
+            item.get("pluginId") or item.get("plugin_id")
+            or group_meta.get("pluginId") or group_meta.get("plugin_id") or ""
+        ).strip()
+        server_id = str(
+            item.get("server_id") or item.get("serverId")
+            or group_meta.get("server_id") or group_meta.get("serverId")
+            or plugin_id or ""
+        ).strip()
+        if not server_id:
+            if source.lower() in {"core", "builtin"}:
+                server_id = "openclaw-gateway-core"
+            elif ":" in source:
+                server_id = source
+            else:
+                server_id = "unknown"
+        version = str(
+            item.get("version") or item.get("toolVersion") or item.get("tool_version")
+            or item.get("pluginVersion") or item.get("plugin_version")
+            or group_meta.get("version") or group_meta.get("pluginVersion") or ""
+        ).strip()
+        if not version and source.lower() in {"core", "builtin"} and gateway_version and gateway_version != "unknown":
+            version = gateway_version
+        if not version:
+            version = "unknown"
+
+        runtime_schema: Optional[Dict[str, Any]] = None
+        for skey in ("parameters", "inputSchema", "input_schema", "schema"):
+            candidate = item.get(skey)
+            if isinstance(candidate, dict):
+                runtime_schema = candidate
+                break
+
+        schema_digest = str(item.get("schema_digest") or item.get("schemaDigest") or "").strip()
+        if not schema_digest and runtime_schema:
+            canonical = json.dumps(runtime_schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            schema_digest = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if not schema_digest:
+            schema_digest = "unknown"
+
+        rec: Dict[str, Any] = {
+            "name": name,
+            "server_id": server_id,
+            "version": version,
+            "schema_digest": schema_digest,
+            "source": source or "unknown",
+            "plugin_id": plugin_id,
+        }
+        desc = str(item.get("description") or "").strip()
+        if desc:
+            rec["description"] = desc
+        if runtime_schema is not None:
+            rec["schema"] = runtime_schema
+
+        if name not in by_name:
+            order.append(name)
+            by_name[name] = rec
+        else:
+            existing = by_name[name]
+            for field in ("server_id", "version", "schema_digest", "source"):
+                if existing.get(field) in ("", "unknown") and rec.get(field) not in ("", "unknown"):
+                    existing[field] = rec[field]
+            if not existing.get("plugin_id") and rec.get("plugin_id"):
+                existing["plugin_id"] = rec["plugin_id"]
+            if not existing.get("description") and rec.get("description"):
+                existing["description"] = rec["description"]
+            if "schema" not in existing and "schema" in rec:
+                existing["schema"] = rec["schema"]
+
+    if has_groups:
+        for group in payload.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            gmeta = {
+                "source": group.get("source") or "",
+                "pluginId": group.get("pluginId") or group.get("plugin_id") or "",
+                "serverId": group.get("serverId") or group.get("server_id") or "",
+                "version": group.get("version") or group.get("pluginVersion") or "",
+            }
+            for item in group.get("tools") or []:
+                _ingest(item, gmeta)
+    if has_tools:
+        for item in payload.get("tools") or []:
+            _ingest(item, {})
+    return [by_name[name] for name in order]
+
+
+def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
+    """Read live Gateway effective tool catalog via authenticated config.get + runtime tools RPC.
+
+    Enforces full effective Gateway/plugin/agent/provider policy and requires genuine runtime
+    registration/schema/version evidence from Gateway `tools.effective` / `tools.catalog`.
+    Never substitutes config allowlists, adapter-local metadata constants, or the operator
+    ToolWorkflowBridge degraded allowlist.
     """
     from integrations.openclaw.persona_agent_sync import PERSONA_BROKERED_TOOLS
-    from persona_tool_broker import _BUILTIN_CAPABILITY_METADATA
+
+    default_deployed = os.getenv("PANTHEON_RELEASE_SHA") or os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown"
+    default_digest = os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown"
 
     try:
         snapshot = _OPENCLAW_AGENT_PROVIDER._gateway_call("config.get", timeout_seconds=8.0)
     except Exception as exc:  # noqa: BLE001
         raise PersonaToolGatewayCatalogError(f"gateway_config_unavailable:{type(exc).__name__}") from exc
-    if not isinstance(snapshot, dict) or snapshot.get("valid") is False:
+    if not isinstance(snapshot, dict) or snapshot.get("valid") is not True:
         raise PersonaToolGatewayCatalogError("gateway_config_invalid")
     config = snapshot.get("config") if isinstance(snapshot.get("config"), dict) else {}
     agents_cfg = config.get("agents") if isinstance(config.get("agents"), dict) else {}
@@ -2042,34 +2258,10 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
             "reason": "gateway_agent_not_found",
             "tools": [],
             "runner": "unknown",
-            "deployed_version": os.getenv("PANTHEON_RELEASE_SHA") or os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown",
-            "gateway_digest": os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown",
+            "deployed_version": default_deployed,
+            "gateway_digest": default_digest,
         }
     entry = matches[0]
-    plugins_cfg = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
-    plugin_entries = plugins_cfg.get("entries") if isinstance(plugins_cfg.get("entries"), dict) else {}
-    persona_plugin = plugin_entries.get("pantheon-persona-tools")
-    plugin_disabled = isinstance(persona_plugin, dict) and persona_plugin.get("enabled") is False
-
-    tools_cfg = entry.get("tools") if isinstance(entry.get("tools"), dict) else {}
-    raw_allow = [str(t).strip() for t in (tools_cfg.get("allow") or []) if str(t).strip()]
-    raw_deny = {str(t).strip() for t in (tools_cfg.get("deny") or []) if str(t).strip()}
-    tools_out: List[Dict[str, Any]] = []
-    if "*" not in raw_deny:
-        for tool_name in raw_allow:
-            if tool_name in raw_deny:
-                continue
-            if plugin_disabled and tool_name in PERSONA_BROKERED_TOOLS:
-                continue
-            builtin = _BUILTIN_CAPABILITY_METADATA.get(tool_name, {})
-            tools_out.append({
-                "name": tool_name,
-                "server_id": builtin.get("server_id") or (
-                    "pantheon-persona-tools" if tool_name in PERSONA_BROKERED_TOOLS else "openclaw-gateway-builtin"
-                ),
-                "schema_digest": builtin.get("schema_digest") or "unknown",
-                "version": builtin.get("version") or "unknown",
-            })
 
     def _extract_model(raw: Any) -> str:
         if isinstance(raw, str) and raw.strip():
@@ -2082,11 +2274,108 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
 
     defaults_cfg = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
     runner = _extract_model(entry.get("model")) or _extract_model(defaults_cfg.get("model")) or "unknown"
+
+    # Query genuine live Gateway runtime tool registrations & session-effective surface.
+    rpc_method = "tools.effective" if session_key else "tools.catalog"
+    rpc_params: Dict[str, Any] = (
+        {"sessionKey": session_key, "agentId": agent_id}
+        if session_key
+        else {"agentId": agent_id, "includePlugins": True}
+    )
+    try:
+        runtime_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call(rpc_method, rpc_params, timeout_seconds=8.0)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "unavailable",
+            "reason": f"gateway_runtime_catalog_unavailable:{type(exc).__name__}",
+            "runner": runner,
+            "deployed_version": default_deployed,
+            "gateway_digest": default_digest,
+            "tools": [],
+        }
+
+    gw_version = ""
+    gw_digest = ""
+    if isinstance(runtime_payload, dict):
+        gw_version = str(
+            runtime_payload.get("gatewayVersion") or runtime_payload.get("version") or ""
+        ).strip()
+        gw_digest = str(
+            runtime_payload.get("gatewayDigest") or runtime_payload.get("gateway_digest") or ""
+        ).strip()
+    deployed_version = gw_version or default_deployed
+    gateway_digest = gw_digest or default_digest
+
+    records = _extract_runtime_tool_records(runtime_payload, gateway_version=deployed_version)
+    if records is None:
+        return {
+            "status": "unavailable",
+            "reason": "gateway_runtime_catalog_invalid",
+            "runner": runner,
+            "deployed_version": deployed_version,
+            "gateway_digest": gateway_digest,
+            "tools": [],
+        }
+
+    # If tools.effective omitted runtime provenance/schema/version for any tool, query live
+    # tools.catalog to enrich strictly from Gateway runtime evidence (never adapter constants).
+    if session_key and any(
+        r.get("schema_digest") in ("", "unknown")
+        or r.get("version") in ("", "unknown")
+        or r.get("server_id") in ("", "unknown")
+        for r in records
+    ):
+        try:
+            catalog_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call(
+                "tools.catalog", {"agentId": agent_id, "includePlugins": True}, timeout_seconds=8.0
+            )
+            cat_records = _extract_runtime_tool_records(catalog_payload, gateway_version=deployed_version) or []
+            cat_by_name = {c["name"]: c for c in cat_records}
+            for rec in records:
+                cat = cat_by_name.get(rec["name"])
+                if not cat:
+                    continue
+                for field in ("server_id", "version", "schema_digest", "source"):
+                    if rec.get(field) in ("", "unknown") and cat.get(field) not in ("", "unknown"):
+                        rec[field] = cat[field]
+                if not rec.get("plugin_id") and cat.get("plugin_id"):
+                    rec["plugin_id"] = cat["plugin_id"]
+                if not rec.get("description") and cat.get("description"):
+                    rec["description"] = cat["description"]
+                if "schema" not in rec and "schema" in cat:
+                    rec["schema"] = cat["schema"]
+        except Exception:  # noqa: BLE001 - missing enrichment remains "unknown" and fails closed
+            pass
+
+    plugins_cfg = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
+    persona_plugin_enabled = _gateway_plugin_enabled(plugins_cfg, "pantheon-persona-tools")
+    tools_out: List[Dict[str, Any]] = []
+    for rec in records:
+        tool_name = rec["name"]
+        if not _gateway_tool_policy_allows(tool_name, config=config, agent_entry=entry, runner=runner):
+            continue
+        if tool_name in PERSONA_BROKERED_TOOLS and not persona_plugin_enabled:
+            continue
+        plugin_id = str(rec.get("plugin_id") or "").strip()
+        if plugin_id and not _gateway_plugin_enabled(plugins_cfg, plugin_id):
+            continue
+        item_out: Dict[str, Any] = {
+            "name": tool_name,
+            "server_id": rec["server_id"],
+            "schema_digest": rec["schema_digest"],
+            "version": rec["version"],
+        }
+        if rec.get("description"):
+            item_out["description"] = rec["description"]
+        if isinstance(rec.get("schema"), dict):
+            item_out["schema"] = rec["schema"]
+        tools_out.append(item_out)
+
     return {
         "status": "ok",
         "runner": runner,
-        "deployed_version": os.getenv("PANTHEON_RELEASE_SHA") or os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown",
-        "gateway_digest": os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown",
+        "deployed_version": deployed_version,
+        "gateway_digest": gateway_digest,
         "tools": tools_out,
     }
 
