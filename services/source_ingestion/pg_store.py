@@ -1884,9 +1884,15 @@ def read_source_records_for_tenant(
         while cache.high_bound is not None:
             if not cache.baseline_complete:
                 projection = resumable_read(
-                    f"SELECT append_id, change_xid::text AS change_xid FROM {table} "
-                    f"WHERE {stored_scope} AND append_id > %s ORDER BY append_id LIMIT %s",
-                    (tenant, cache.baseline_after, page_size),
+                    # Bound physical work even across a long run of other
+                    # record types/tenants. Filtering before LIMIT could scan
+                    # the entire remaining heap just to prove end-of-baseline.
+                    f"WITH batch AS MATERIALIZED (SELECT append_id, record_type, evidence_tenant_id, change_xid "
+                    f"FROM {table} WHERE append_id > %s ORDER BY append_id LIMIT %s) "
+                    "SELECT append_id, change_xid::text AS change_xid, "
+                    "(record_type = 'source_record' AND evidence_tenant_id = %s) AS in_scope "
+                    "FROM batch ORDER BY append_id",
+                    (cache.baseline_after, page_size, tenant),
                 )
             else:
                 # The fixed high came from an earlier snapshot xmin. Recheck it
@@ -1906,7 +1912,13 @@ def read_source_records_for_tenant(
             if projection is None:
                 break
             for row in projection:
-                append_id, revision = values(row, "append_id", "change_xid")
+                if not cache.baseline_complete:
+                    append_id, revision, in_scope = values(row, "append_id", "change_xid", "in_scope")
+                    cache.baseline_after = int(append_id)
+                    if not in_scope:
+                        continue
+                else:
+                    append_id, revision = values(row, "append_id", "change_xid")
                 append_id = int(append_id)
                 if append_id not in cache.revisions:
                     if len(cache.revisions) >= cache.max_entries:

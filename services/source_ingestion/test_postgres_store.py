@@ -616,6 +616,7 @@ def admission_pg_fake(monkeypatch):
     state.fingerprints = {}
     state.next_xid = 10
     state.fail_page_after = None
+    state.fail_change_after = None
 
     class QueryCanceled(Exception):
         sqlstate = "57014"
@@ -665,21 +666,25 @@ def admission_pg_fake(monkeypatch):
                 names = ("append_id",)
             else:
                 assert "payload" not in sql and "md5" not in sql and "->" not in sql
-                assert params[0] == "tenant-a" and "evidence_tenant_id = %s" in sql
-                if "AND append_id > %s" in sql:
-                    after, page_size = params[-2:]
+                assert "evidence_tenant_id = %s" in sql
+                if sql.startswith("WITH batch"):
+                    after, page_size, tenant = params
+                    assert tenant == "tenant-a"
                     if after == state.fail_page_after:
                         state.fail_page_after = None
                         raise QueryCanceled("middle page")
                     ids = [i for i in sorted(state.rows) if i > after][:page_size]
                 else:
+                    if len(params) == 6 and params[4] == state.fail_change_after:
+                        state.fail_change_after = None
+                        raise QueryCanceled("middle delta page")
                     low, high = map(int, params[1:3])
                     after = (int(params[3]), params[4]) if len(params) == 6 else (-1, -1)
                     ids = [i for i in sorted(state.rows, key=lambda i: (int(state.revisions[i]), i))
                            if low <= int(state.revisions[i]) < high
                            and (int(state.revisions[i]), i) > after][:params[-1]]
-                rows = [(i, state.revisions[i]) for i in ids]
-                names = ("append_id", "change_xid")
+                rows = [(i, state.revisions[i], True) for i in ids] if sql.startswith("WITH batch") else [(i, state.revisions[i]) for i in ids]
+                names = ("append_id", "change_xid", "in_scope") if sql.startswith("WITH batch") else ("append_id", "change_xid")
             return _FakeCursor([dict(zip(names, row)) for row in rows] if state.dict_rows else rows)
 
     def connect(dsn, **kwargs):
@@ -1058,8 +1063,8 @@ def test_change_reader_cancellation_keeps_middle_page_progress(admission_pg_fake
     cache.confirm_admitted()
     pg.statements.clear()
     assert read() == []
-    pages = [params for sql, params in pg.statements if "AND append_id > %s" in sql]
-    assert pages[0][-2] == 10000
+    pages = [params for sql, params in pg.statements if sql.startswith("WITH batch")]
+    assert pages[0][0] == 10000
     assert summary["source_eligibility_complete"] and len(cache.eligible) == 20001
 
 
@@ -1119,6 +1124,14 @@ def test_change_reader_lower_xid_commits_after_higher_read(bounded_distillation_
                 assert read() == []
             assert int(cache.low_bound) <= low
             a.commit()
+        # Unrelated cluster transactions can also pin xmin. Wait for the
+        # boundary to become eligible before asserting that A is discovered.
+        import time
+        deadline = time.monotonic() + 10
+        with psycopg.connect(dsn, autocommit=True) as observer:
+            while int(observer.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text").fetchone()[0]) <= low:
+                assert time.monotonic() < deadline, "unrelated transaction still pins xmin"
+                time.sleep(0.02)
         assert read() == (["lower"] if not update else ["lower", f"higher-{update}"])
         assert read() == []
 
@@ -1174,6 +1187,10 @@ def test_change_marker_all_owner_writes_and_warm_bootstrap(monkeypatch):
                         if text.startswith(("INSERT INTO", "UPDATE ", "DELETE FROM")):
                             writers.append(node.name)
         assert set(writers) == {"_upsert"}
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            before = conn.execute(f"SELECT change_xid::text FROM {table} ORDER BY append_id").fetchall()
+            conn.execute(f"VACUUM (FREEZE, PARALLEL 0) {table}")
+            assert conn.execute(f"SELECT change_xid::text FROM {table} ORDER BY append_id").fetchall() == before
         repo.close()
         statements.clear()
         repo = PostgresSourceEvidenceRepository(dsn, table=table, startup_replay=False)
@@ -1273,3 +1290,28 @@ def test_change_reader_hosted_mix_and_jsonl_parity(bounded_distillation_pg, tmp_
         cache.confirm_admitted()
         measurements.append(dict(tick=tick,old_seconds=legacy_seconds,new_seconds=new_seconds,selected=len(actual),summary=summary))
     print('CHANGE_SHAPE='+json.dumps(measurements),flush=True)
+
+
+
+def test_change_reader_canceled_delta_resumes_and_preserves_admission_order(admission_pg_fake, tmp_path):
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+    pg, cache, summary = admission_pg_fake, SourceAdmissionCache(), {}
+    pg.rows = {i: {**pg.rows[1], "source_id": f"s-{i}"} for i in range(1, 20002)}
+    def read():
+        return read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100,
+            admission_cache=cache, summary=summary, already_admitted=lambda s: s.title == "Paper",
+        )
+    assert read() == []
+    for payload in pg.rows.values():
+        payload["title"] = "revised"
+    pg.fail_change_after = 10000
+    assert [s.source_id for s in read()] == [f"s-{i}" for i in range(1,101)]
+    assert summary["source_read_partial"] and cache.change_after[1] == 10000
+    low = cache.low_bound
+    cache.confirm_admitted()
+    pg.statements.clear()
+    assert [s.source_id for s in read()] == [f"s-{i}" for i in range(101,201)]
+    cursors = [params for sql,params in pg.statements if "(change_xid, append_id) >" in sql]
+    assert cursors[0][4] == 10000
+    assert int(cache.low_bound) > int(low) and not summary["source_read_partial"]
