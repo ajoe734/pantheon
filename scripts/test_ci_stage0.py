@@ -585,6 +585,251 @@ class Stage0WorkflowTriggerContractTests(unittest.TestCase):
         }
         self.assertTrue(required_check_names.issubset(set(names_by_id.values())))
 
+    def test_nightly_status_job_has_least_privilege_permissions_and_schedule_dev_guard(self) -> None:
+        text = self.STAGE0_WORKFLOW.read_text(encoding="utf-8")
+        doc = _parse_workflow_yaml_stdlib(text)
+        jobs = doc.get("jobs") or {}
+        self.assertIn("nightly-status", jobs)
+        nightly = jobs["nightly-status"]
+        cond = str(nightly.get("if") or "")
+        self.assertIn("always()", cond)
+        self.assertIn("github.event_name == 'schedule'", cond)
+        self.assertIn("github.ref == 'refs/heads/dev'", cond)
+        self.assertEqual(nightly.get("runs-on"), "ubuntu-latest")
+
+        # Verify `issues: write` appears only once in the entire workflow and only under nightly-status.
+        issues_write_lines = [ln.strip() for ln in text.splitlines() if ln.strip() == "issues: write"]
+        self.assertEqual(issues_write_lines, ["issues: write"])
+        nightly_block = text.split("\n  nightly-status:\n", 1)[1]
+        self.assertIn("issues: write", nightly_block)
+        self.assertNotIn("issues: write", text.split("\n  nightly-status:\n", 1)[0])
+
+    def test_research_base_build_context_matches_compose_root_and_other_builds_unchanged(self) -> None:
+        config = ci_stage0.load_config()
+        by_id = {target["id"]: target for target in config["targets"]}
+        self.assertEqual(by_id["research-base"]["build"]["context"], ".")
+        self.assertEqual(by_id["research-base"]["build"]["dockerfile"], "services/research/Dockerfile")
+        for target_id in ("persona", "bff", "cron", "governance-api"):
+            setup = by_id[target_id]["verify"]["setup"]
+            self.assertTrue(any("dependencies/locks/" in cmd for cmd in setup), target_id)
+            self.assertTrue(
+                any("dependencies/locks/root-tests.txt" in cmd for cmd in setup),
+                target_id,
+            )
+
+
+class NightlyStage0IssueReportingTests(unittest.TestCase):
+    REAL_RUN_URL = "https://github.com/ajoe734/pantheon/actions/runs/46747642442"
+    REAL_HEAD_SHA = "e5cdd342124bcc2928c28eba8b0b8d94007c5204"
+    REAL_FAILED_NEEDS = {
+        "discover": {"result": "success"},
+        "baseline": {"result": "success"},
+        "changed-verify": {"result": "failure"},
+        "changed-build-dry-run": {"result": "failure"},
+        "import-smoke-plan": {"result": "success"},
+        "image-import-smoke": {"result": "success"},
+    }
+    REAL_PASSING_NEEDS = {
+        "discover": {"result": "success"},
+        "baseline": {"result": "success"},
+        "changed-verify": {"result": "success"},
+        "changed-build-dry-run": {"result": "success"},
+        "import-smoke-plan": {"result": "success"},
+        "image-import-smoke": {"result": "success"},
+    }
+    REAL_FAILED_JOBS = [
+        {"name": "Discover changed stage-0 targets", "conclusion": "success"},
+        {"name": "Run baseline stage-0 gate", "conclusion": "success"},
+        {"name": "Verify changed services (persona)", "conclusion": "failure"},
+        {"name": "Docker build dry run (research-base)", "conclusion": "failure"},
+        {"name": "Verify changed services (cron)", "conclusion": "failure"},
+        {"name": "Verify changed services (bff)", "conclusion": "failure"},
+        {"name": "Verify changed services (governance-api)", "conclusion": "failure"},
+        {"name": "Import smoke services-research-Dockerfile", "conclusion": "success"},
+        {"name": "Report nightly stage-0 status", "conclusion": None},
+    ]
+
+    def test_fail_with_no_open_issue_opens_one_labelled_issue(self) -> None:
+        decision = ci_stage0.decide_nightly_issue_action(
+            event_name="schedule",
+            ref="refs/heads/dev",
+            needs_results=self.REAL_FAILED_NEEDS,
+            open_issues=[],
+            run_url=self.REAL_RUN_URL,
+            head_sha=self.REAL_HEAD_SHA,
+            run_jobs=self.REAL_FAILED_JOBS,
+        )
+        self.assertEqual(decision["action"], "open")
+        self.assertEqual(decision["labels"], ["ci:nightly-stage0"])
+        self.assertEqual(decision["conclusion"], "failure")
+        self.assertEqual(
+            decision["failing_jobs"],
+            [
+                "Verify changed services (persona)",
+                "Docker build dry run (research-base)",
+                "Verify changed services (cron)",
+                "Verify changed services (bff)",
+                "Verify changed services (governance-api)",
+            ],
+        )
+        self.assertIn(self.REAL_RUN_URL, decision["body"])
+        self.assertIn("Verify changed services (persona)", decision["body"])
+        self.assertIn("Docker build dry run (research-base)", decision["body"])
+
+    def test_cancelled_scheduled_run_with_no_open_issue_opens_issue(self) -> None:
+        decision = ci_stage0.decide_nightly_issue_action(
+            event_name="schedule",
+            ref="refs/heads/dev",
+            needs_results={
+                "discover": {"result": "success"},
+                "baseline": {"result": "cancelled"},
+                "changed-verify": {"result": "skipped"},
+                "changed-build-dry-run": {"result": "skipped"},
+                "import-smoke-plan": {"result": "success"},
+                "image-import-smoke": {"result": "cancelled"},
+            },
+            open_issues=[],
+            run_url=self.REAL_RUN_URL,
+            head_sha=self.REAL_HEAD_SHA,
+            run_jobs=[
+                {"name": "Run baseline stage-0 gate", "conclusion": "cancelled"},
+                {"name": "Import smoke services-research-Dockerfile", "conclusion": "cancelled"},
+            ],
+        )
+        self.assertEqual(decision["action"], "open")
+        self.assertEqual(decision["conclusion"], "cancelled")
+        self.assertEqual(
+            decision["failing_jobs"],
+            ["Run baseline stage-0 gate", "Import smoke services-research-Dockerfile"],
+        )
+
+    def test_fail_with_open_issue_comments_on_existing_issue(self) -> None:
+        decision = ci_stage0.decide_nightly_issue_action(
+            event_name="schedule",
+            ref="refs/heads/dev",
+            needs_results=self.REAL_FAILED_NEEDS,
+            open_issues=[
+                {"number": 9001, "state": "open", "title": "Nightly Stage 0 CI on dev is failing"},
+            ],
+            run_url=self.REAL_RUN_URL,
+            head_sha=self.REAL_HEAD_SHA,
+            run_jobs=self.REAL_FAILED_JOBS,
+        )
+        self.assertEqual(decision["action"], "comment")
+        self.assertEqual(decision["issue_number"], 9001)
+        self.assertIn(self.REAL_RUN_URL, decision["body"])
+        self.assertIn("Verify changed services (bff)", decision["body"])
+
+    def test_pass_with_open_issue_closes_existing_issue(self) -> None:
+        passing_url = "https://github.com/ajoe734/pantheon/actions/runs/46999999999"
+        decision = ci_stage0.decide_nightly_issue_action(
+            event_name="schedule",
+            ref="refs/heads/dev",
+            needs_results=self.REAL_PASSING_NEEDS,
+            open_issues=[
+                {"number": 9001, "state": "open", "title": "Nightly Stage 0 CI on dev is failing"},
+            ],
+            run_url=passing_url,
+            head_sha="b18db15c80000000000000000000000000000000",
+            run_jobs=[
+                {"name": "Discover changed stage-0 targets", "conclusion": "success"},
+                {"name": "Run baseline stage-0 gate", "conclusion": "success"},
+            ],
+        )
+        self.assertEqual(decision["action"], "close")
+        self.assertEqual(decision["issue_number"], 9001)
+        self.assertEqual(decision["issue_numbers"], [9001])
+        self.assertEqual(decision["conclusion"], "success")
+        self.assertIn(passing_url, decision["body"])
+
+    def test_pass_with_no_open_issue_is_noop(self) -> None:
+        decision = ci_stage0.decide_nightly_issue_action(
+            event_name="schedule",
+            ref="refs/heads/dev",
+            needs_results=self.REAL_PASSING_NEEDS,
+            open_issues=[],
+            run_url=self.REAL_RUN_URL,
+            head_sha=self.REAL_HEAD_SHA,
+        )
+        self.assertEqual(decision["action"], "noop")
+        self.assertEqual(decision["reason"], "scheduled_run_passed_no_open_issue")
+
+    def test_non_scheduled_events_and_non_dev_refs_never_touch_issues(self) -> None:
+        for event_name, ref in (
+            ("pull_request", "refs/pull/8198/merge"),
+            ("workflow_dispatch", "refs/heads/dev"),
+            ("workflow_dispatch", "refs/heads/task/CI-STAGE0-NIGHTLY-GREEN-VISIBLE-20261202"),
+            ("push", "refs/heads/dev"),
+            ("schedule", "refs/heads/master"),
+        ):
+            with self.subTest(event_name=event_name, ref=ref):
+                decision = ci_stage0.decide_nightly_issue_action(
+                    event_name=event_name,
+                    ref=ref,
+                    needs_results=self.REAL_FAILED_NEEDS,
+                    open_issues=[{"number": 9001, "state": "open"}],
+                    run_url=self.REAL_RUN_URL,
+                    head_sha=self.REAL_HEAD_SHA,
+                    run_jobs=self.REAL_FAILED_JOBS,
+                )
+                self.assertEqual(decision["action"], "noop")
+                self.assertEqual(decision["reason"], "non_scheduled_or_non_dev")
+
+    def test_cli_non_scheduled_event_makes_zero_github_api_calls(self) -> None:
+        args = SimpleNamespace(
+            event_name="workflow_dispatch",
+            ref="refs/heads/dev",
+            repository="ajoe734/pantheon",
+            run_id="46747642442",
+            head_sha=self.REAL_HEAD_SHA,
+            server_url="https://github.com",
+            api_url="https://api.github.com",
+            run_url="",
+            needs_json=json.dumps(self.REAL_FAILED_NEEDS),
+            label="ci:nightly-stage0",
+            token="fake-token",
+            dry_run=False,
+        )
+        with mock.patch("ci_stage0._github_api_request") as api_req:
+            rc = ci_stage0.cmd_report_nightly_status(args)
+        self.assertEqual(rc, 0)
+        api_req.assert_not_called()
+
+    def test_cli_scheduled_fail_and_recover_use_mocked_api_only(self) -> None:
+        args = SimpleNamespace(
+            event_name="schedule",
+            ref="refs/heads/dev",
+            repository="ajoe734/pantheon",
+            run_id="46747642442",
+            head_sha=self.REAL_HEAD_SHA,
+            server_url="https://github.com",
+            api_url="https://api.github.com",
+            run_url="",
+            needs_json=json.dumps(self.REAL_FAILED_NEEDS),
+            label="ci:nightly-stage0",
+            token="fake-token",
+            dry_run=False,
+        )
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_api(method: str, url: str, token: str, payload=None):
+            calls.append((method, url, payload))
+            if method == "GET" and "/actions/runs/" in url:
+                return {"jobs": self.REAL_FAILED_JOBS}
+            if method == "GET" and "/issues?" in url:
+                return []
+            if method == "POST" and url.endswith("/issues"):
+                return {"number": 9123, "html_url": "https://github.com/ajoe734/pantheon/issues/9123"}
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        with mock.patch("ci_stage0._github_api_request", side_effect=fake_api):
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+
+        post_calls = [c for c in calls if c[0] == "POST"]
+        self.assertEqual(len(post_calls), 1)
+        self.assertEqual(post_calls[0][2]["labels"], ["ci:nightly-stage0"])
+        self.assertIn("Verify changed services (persona)", post_calls[0][2]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()
