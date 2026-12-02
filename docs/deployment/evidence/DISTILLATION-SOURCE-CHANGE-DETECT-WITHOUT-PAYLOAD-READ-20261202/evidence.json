@@ -1,0 +1,51 @@
+{
+  "task_id": "DISTILLATION-SOURCE-CHANGE-DETECT-WITHOUT-PAYLOAD-READ-20261202",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "stage": "design_feasibility_in_progress",
+  "delivery_state": "not_merged",
+  "scope": "Design feasibility evidence only; no product reader, schema, writer, job, cadence, hosted service, or problem-register change.",
+  "source": ".orchestrator/assistant-dev-packets/sources/distillation-source-change-detect-without-payload-read-20261202/EXECUTION_TASKS.md (canonical coordination root)",
+  "acceptance_hold": {
+    "criterion": "AC4 requires changed-row-proportional listing if a full listing reaches 1 second within a year. The source owner cb4f6795 must agree to any schema/writer change before merge.",
+    "supplied_hosted_measurement": {
+      "date": "2026-12-02",
+      "rows": 58422,
+      "seconds": 0.119,
+      "source_rows_per_day": 4900,
+      "all_record_types_per_day": 16000,
+      "measurement_provenance": "Dispatch source packet; not independently remeasured on hosted by this worker."
+    },
+    "linear_forecast": {
+      "formula": "listing_seconds(d) = 0.119 * (58422 + 4900*d) / 58422",
+      "one_second_rows": 490941.17647058825,
+      "one_second_days": 88.26921968787515,
+      "first_whole_day_on_or_above_one_second": "2027-03-01",
+      "interpretation": "Capacity estimate, not a measured future date. Even the supplied best full-listing measurement triggers AC4. Pagination can bound individual statements but leaves the total listing proportional to history."
+    },
+    "needed_contract": [
+      "cb4f6795 agreement to an indexed source-owned revision/change contract within the existing owner table, or an explicitly approved alternative that satisfies AC4.",
+      "Commit-safe discovery of old-append-id revisions: a bare sequence or timestamp high-water mark can skip a late-committing writer.",
+      "Deletion and eligibility-count semantics without a new table, queue, job, or cadence.",
+      "Migration/backfill, source-writer concurrency budget, rollback, and ownership of every write path."
+    ],
+    "agreement_evidence": null,
+    "implementation_decision": "Do not change the source owner schema/writer or deliver the full-history xmin scan as an AC4-compliant repair while the contract is unresolved."
+  },
+  "postgres16_xmin": {
+    "reference": "https://www.postgresql.org/docs/16/routine-vacuuming.html#VACUUM-FOR-WRAPAROUND",
+    "semantics": "PG16 freeze sets a flag and preserves the original public xmin. Pre-9.4 upgraded tuples may expose FrozenTransactionId=2. Equality-only comparison causes zero freeze refetches on native PG16; a transition to a different token would cause one refetch. An UPDATE creates a new tuple xmin. XIDs are 32-bit and are not globally unique forever; any future xmin memo also needs a lifetime/reset policy for wraparound.",
+    "system_columns_reference": "https://www.postgresql.org/docs/16/ddl-system-columns.html"
+  },
+  "validation": {
+    "isolated_pg16_budget": "1x and 2x finished; 10x still running. No test batch is reported passed until its terminal exit status is collected.",
+    "product_tests": "Not run: no product change.",
+    "hosted_24h": "Not started: no implementation, review, merge, or worker switch."
+  },
+  "residual_findings": [
+    {
+      "path": "services/search/pg_store.py::source_watermarks",
+      "disposition": "Known payload-wide read already recorded in the RC2 discovery register class; unchanged here. Coordinator must retain its separate ownership."
+    }
+  ]
+}
