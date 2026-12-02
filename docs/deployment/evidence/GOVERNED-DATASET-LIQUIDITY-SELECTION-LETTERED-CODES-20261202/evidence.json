@@ -1,11 +1,20 @@
 {
   "task_id": "GOVERNED-DATASET-LIQUIDITY-SELECTION-LETTERED-CODES-20261202",
-  "owner": "Codex2",
-  "reviewer": "Claude2",
+  "generation": 2,
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "prior_generation_1": {
+    "owner": "Codex2",
+    "reviewer": "Claude2",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8255",
+    "head_sha": "92f799b08a0bcd57c76c55293f3d0a6e2049b7f5",
+    "merge_commit_sha": "84b92d6550cd9f18ea9fa1130bdc2b5ee7a0dffa",
+    "source_base": "41a8cfb0e730ca8c4314888b09a90d5f3f074233"
+  },
   "register_class": "RC2 discovery",
-  "status": "source_validated; artifact_contract_hold_resolved; independent_exact_head_review_pending; hosted_acceptance_pending",
-  "recorded_at": "2026-12-02T09:05:24.641141+00:00",
-  "source_base": "41a8cfb0e730ca8c4314888b09a90d5f3f074233",
+  "status": "generation_2_source_validated; dev_research_integration_order_fixed; independent_exact_head_review_pending; hosted_acceptance_pending",
+  "recorded_at": "2026-12-02T12:34:03+00:00",
+  "source_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
   "behavior": {
     "selection": "governed_market_dataset.select_market_symbols: boundary.liquidity descending, symbol ascending on ties; default n=60. dataset_for / resolve_governed_dataset default, scheduled evaluation, companions and distillation binding share this function.",
     "explicit_symbols": "Explicit dataset lists retain their previous matching, bounds and companion behavior. Their selection metadata says explicit_symbols.",
@@ -202,6 +211,70 @@
     {
       "command": "git diff --check",
       "exit_code": 0
+    },
+    {
+      "generation": 2,
+      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "exit_code": 0,
+      "passed": 6,
+      "seconds": 180.17,
+      "context": "Post-fix focused card admission production integration suite on dev 69c00cf5eae7564b4875210ba7c7ae0daf7e10a2 verifying liquidity-ordered symbols ['2330.TW', '0050.TW'], real admission, survivorship_limited refusal, final health readback, route policy refusal, attested pass path, unmatched draft, grant refusal, and missing credential handling."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/research/tests/test_hypothesis_card_gate_candidate.py services/research/alpha_replication/test_card_production_wiring.py",
+      "exit_code": 0,
+      "passed": 56,
+      "seconds": 88.14,
+      "context": "Post-fix existing governed-selection, explicit-list, compiled-card binding, and old/new whole-market card wiring tests."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_controller.py",
+      "exit_code": 0,
+      "passed": 54,
+      "seconds": 26.35,
+      "context": "Post-fix distillation controller binding tests confirming shared governed liquidity selection."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "exit_code": 0,
+      "passed": 6,
+      "seconds": 198.04,
+      "context": "Post-merge focused card admission production integration suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827 (merge commit 611198f6bccbe85001137872c601fd878d5b60b1)."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/research/tests/test_hypothesis_card_gate_candidate.py services/research/alpha_replication/test_card_production_wiring.py",
+      "exit_code": 0,
+      "passed": 56,
+      "seconds": 103.67,
+      "context": "Post-merge governed selection, compiled-card binding, and whole-market card wiring suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_controller.py",
+      "exit_code": 0,
+      "passed": 54,
+      "seconds": 41.2,
+      "context": "Post-merge distillation controller binding suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_candidate_pool.py services/source_ingestion/tests/test_candidate_pool_market_feed.py",
+      "exit_code": 0,
+      "passed": 62,
+      "seconds": 20.71,
+      "context": "Post-merge candidate pool grammar and paper market feed tests on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "exit_code": 0,
+      "passed": 1,
+      "seconds": 6.67,
+      "context": "Isolated post-merge verification of the out-of-scope registry CPU-ratio test that flaked at 66.9% in PR #8266 CI run 46878746623 / job 143452130675."
     }
   ],
   "test_coverage": {
@@ -275,6 +348,10 @@
     {
       "finding": "Registry whole-table retention remains uncapped in the existing storage manifest.",
       "disposition": "Existing RC3 WP3.1; no new writer and no retention-policy change in this task."
+    },
+    {
+      "finding": "PR #8266 Branch CI Gate Service suites (misc) (run 46878746623 / job 143452130675 on prior approved head bab192e9b48956778760e9ea1ede3bb7b7e6b683) failed only on out-of-scope services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families with AssertionError: Expected >= 70% CPU reduction for default first page, got 66.9% (legacy=413.35ms, bounded=136.64ms) (725 passed, 21 skipped). That test asserts a 3-iteration time.process_time() ratio on a shared CI runner and is disjoint from PR #8266's diff (test_card_admission_production_integration.py:342 and evidence.json); it passed locally in 6.67s on the merged head.",
+      "disposition": "Out-of-scope residual finding surfaced in handoff for coordinator attachment to the existing CI required-check timing/CPU-ratio flake class (docs/operations/problem-register.md, same class as CI-PERSONA-LIST-CPU-RATIO-20261128 / TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC); neither services/registry/test_strategy_summary_page_bounded.py nor docs/operations/problem-register.md is modified by this task."
     }
   ],
   "review_admission": {
@@ -292,5 +369,87 @@
     "required_actor": "Human/Ops",
     "authority": "scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; only todo/blocked rows may be revised.",
     "recovery": "Use the existing artifact-contract add command for both files while blocked, then reopen the existing task for Codex2 and re-handoff this PR at its current exact head to Claude2. No replacement task, forged actor, guard patch or fabricated approval."
+  },
+  "dev_research_integration_followup": {
+    "incident_id": "GOVERNED_8255_DEV_RESEARCH_INTEGRATION_ORDER_20261202",
+    "reopened_at": "2026-12-02T11:59:39Z",
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "dev_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+    "ci_red_reopen_refresh": {
+      "reopened_at": "2026-12-02T12:20:41Z",
+      "prior_approved_head": "bab192e9b48956778760e9ea1ede3bb7b7e6b683",
+      "prior_dev_base": "69c00cf5eae7564b4875210ba7c7ae0daf7e10a2",
+      "ci_run_id": 46878746623,
+      "failing_job_id": 143452130675,
+      "failing_job_name": "Service suites (misc)",
+      "failing_job_url": "https://github.com/ajoe734/pantheon/actions/runs/46878746623/job/143452130675",
+      "failing_test": "services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "failure_message": "AssertionError: Expected >= 70% CPU reduction for default first page, got 66.9% (legacy=413.35ms, bounded=136.64ms)",
+      "service_suites_misc_summary": "725 passed, 21 skipped, 1 failed",
+      "unrelated_to_pr_diff": true,
+      "local_repro_passed": true,
+      "local_repro_seconds": 6.67,
+      "refresh_merge_commit": "611198f6bccbe85001137872c601fd878d5b60b1",
+      "refreshed_dev_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+      "note": "Refreshed branch onto current origin/dev (26a2ba2f6126064272bc1f33b293d083ff33f827) with no force-push and re-validated scoped integration, governed selection, distillation, candidate pool, and market feed suites plus the out-of-scope registry timing test. Recorded the CI timing flake as a residual finding in both this manifest and the handoff."
+    },
+    "readback_ref": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/dev-research-8255-card-symbol-order-20261202.mna72uur/readback.json",
+    "readback_sha256": "c25b42b75048010872dd7297aaeb2180337c3f7a4dd035cc01c6e36efa894560",
+    "repeated_dev_failures": [
+      {
+        "run_id": 46864380236,
+        "job_id": 143405805853,
+        "dev_sha": "84b92d6550cd9f18ea9fa1130bdc2b5ee7a0dffa",
+        "log_sha256": "e0b068876a78ea1843390feafd30a5fd010c4edf856d9142cfbf123e53940589",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/46864380236/job/143405805853",
+        "failure": "services/research/tests/test_card_admission_production_integration.py:342 AssertionError: assert ['2330.TW', '0050.TW'] == ['0050.TW', '2330.TW'] in test_paper_record_to_gated_admission_on_the_governed_market_end_to_end"
+      },
+      {
+        "run_id": 46868588887,
+        "job_id": 143424556799,
+        "dev_sha": "cd44cd5a1f3b17584f82145e2de076ab26edb95b",
+        "log_sha256": "af4d00d7551518dadaa48b975328e5b27eca050e18a37ce05577d1e3849fd6a8",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/46868588887/job/143424556799",
+        "failure": "services/research/tests/test_card_admission_production_integration.py:342 AssertionError: assert ['2330.TW', '0050.TW'] == ['0050.TW', '2330.TW'] in test_paper_record_to_gated_admission_on_the_governed_market_end_to_end"
+      }
+    ],
+    "fixture_liquidity_verification": {
+      "fixture": "services/research/tests/fixtures/template_demand_tw_bars.json",
+      "lookback_days_count": 20,
+      "lookback_window": [
+        "2026-09-30",
+        "2026-10-30"
+      ],
+      "boundary_symbols_code_order": [
+        "0050.TW",
+        "2330.TW"
+      ],
+      "median_traded_value_twd": {
+        "2330.TW": 66295414790.0,
+        "0050.TW": 11704509936.400002
+      },
+      "select_market_symbols": [
+        "2330.TW",
+        "0050.TW"
+      ],
+      "rule": "most_liquid_by_median_traded_value_of_newest_days"
+    },
+    "change": {
+      "file": "services/research/tests/test_card_admission_production_integration.py",
+      "line": 342,
+      "previous_blob": "12d3904d27872f58e0a1e45270f3d106727332e6",
+      "summary": "Updated only the stale code-order assertion ['0050.TW', '2330.TW'] and its inline explanatory comment to liquidity order ['2330.TW', '0050.TW'] matching the approved #8255 default governed liquidity ranking. Preserved full ordered-list assertion strength, explicit-list behavior, and all assertions for real admission, survivorship_limited refusal, and final health readback."
+    },
+    "baseline_reproduction": {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "exit_code": 1,
+      "failed": 1,
+      "passed": 5,
+      "seconds": 195.76,
+      "failing_test": "services/research/tests/test_card_admission_production_integration.py::test_paper_record_to_gated_admission_on_the_governed_market_end_to_end",
+      "assertion_error": "AssertionError: assert ['2330.TW', '0050.TW'] == ['0050.TW', '2330.TW'] at line 342"
+    },
+    "scope_check": "grep across services/research/, services/source_ingestion/, and services/registry/ confirmed line 342 of test_card_admission_production_integration.py was the only remaining stale ['0050.TW', '2330.TW'] expectation. Already-merged #8255 product scope, original read-only hosted acceptance (completion_tracks.hosted external_wait), market-data boundary, and original replay-task source order remain unchanged."
   }
 }
