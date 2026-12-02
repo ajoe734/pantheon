@@ -962,6 +962,12 @@ def test_last_good_window_and_empty_timeout_metadata(parallel_owners_stack, monk
     if expired:
         assert surface["staleness"]["last_known_at"] is None
         assert len(pool.entries) == 0
+    else:
+        clock[0] += 2  # A cache hit at age 599 cannot extend the window.
+        later = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+        _assert_owner_items(later, review=False, action=False)
+        assert _meeting_surface(later)["staleness"]["last_known_at"] is None
+        assert len(pool.entries) == 0
 
 
 @pytest.mark.parametrize("changed", ["tenant", "actor", "roles", "credential"])
@@ -1038,6 +1044,12 @@ def test_last_good_snapshot_fifo_cap_bytes_and_existing_ttl(parallel_owners_stac
     assert pool.bytes <= pool.bytes_limit
     assert meetings_client.ReadSnapshots(ttl=600).ttl == 30
     assert meetings_client.ReadSnapshots().ttl == 10
+    clock = [1500.0]
+    slow_copy = meetings_client.ReadSnapshots(ttl=600, ttl_limit=600, clock=lambda: clock[0])
+    slow_copy.remember(oldest, one_meeting, started_at=1000.0)
+    assert slow_copy.lookup(oldest) is not None
+    clock[0] = 1601.0
+    assert slow_copy.lookup(oldest) is None  # Copy time cannot extend snapshot age.
 
 
 def test_pending_contributor_uses_cache_without_waiting_for_late_result(parallel_owners_stack, monkeypatch):

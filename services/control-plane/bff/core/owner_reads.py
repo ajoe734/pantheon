@@ -116,13 +116,14 @@ class ReadSnapshots:
             if old is not None:
                 self.bytes -= old[2]
 
-    def remember(self, key, value):
+    def remember(self, key, value, *, started_at=None):
         """Retain an explicitly successful read without suppressing fresh reads.
 
         This opt-in path uses oldest-write eviction. Existing single-flight
         consumers keep their current TTL ceiling and LRU behavior in read().
+        started_at can include projection/copy time in the retention window.
         """
-        now = self.clock()
+        now = self.clock() if started_at is None else started_at
         try:
             size = _snapshot_size((key, value))
         except TypeError:

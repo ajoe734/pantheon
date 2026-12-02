@@ -69,10 +69,11 @@ def _inbox_tenant(tenant_id: Optional[str]) -> str:
 def _inbox_owner_last_good(owner, tenant_id, identity, items, surface):
     key = _inbox_snapshot_key(owner, tenant_id, identity)
     if surface["status"] == "ok":
+        snapshot_started = _INBOX_MEETING_SNAPSHOTS.clock()
         last_known_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         _INBOX_MEETING_SNAPSHOTS.remember(key, {
             "items": deepcopy(items), "last_known_at": last_known_at,
-        })
+        }, started_at=snapshot_started)
         surface["snapshot_at"] = last_known_at
     elif surface["status"] == "denied":
         _INBOX_MEETING_SNAPSHOTS.discard(key)
