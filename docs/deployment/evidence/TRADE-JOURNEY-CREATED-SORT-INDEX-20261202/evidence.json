@@ -1120,7 +1120,9 @@
       "Extended index identity test with both 005 definitions; retained checks on all old indexes.",
       "Concurrent-wait validity helper additionally requires both 005 indexes; original 004 cases unchanged.",
       "New upgrade test observes IF NOT EXISTS SQL on valid older indexes as expected no-ops. All preexisting index OIDs/relfilenodes remain unchanged, exactly two new index identities appear, and a second bootstrap preserves the complete identity map. Initial new-test assumption that runner skips IF NOT EXISTS statements was corrected to match the unchanged runner."
-    ]
+    ],
+    "result": "87 distinct PostgreSQL regression cases passed across completed file-isolated batches: BFF 11, projection store 46, concurrent wait 26, bootstrap/no-churn 4. Reader inventory guard, storage manifest check and read-only probe also passed.",
+    "migration_sha256": "70b74b303588bcef7c321c511e23221eecb1b99a92dbe5044926df98ec2ded21"
   },
   "runtime_budget": {
     "task": "TRADE-JOURNEY-CREATED-SORT-INDEX-20261202",
@@ -1132,7 +1134,67 @@
     "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
     "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
   },
-  "validation": [],
+  "validation": [
+    {
+      "command": "TRADE_JOURNEY_PLAN_EVIDENCE=/tmp/tj-created-plans.json timeout 120 /tmp/tj-created-sort-venv/bin/python -m pytest -q -x services/control-plane/bff/tests/test_trade_journey_list_event_order.py",
+      "exit_status": 0,
+      "result": "11 passed, 2 jsonschema deprecation warnings in 50.51s"
+    },
+    {
+      "command": "timeout 120 /tmp/tj-created-sort-venv/bin/python -m pytest -q -ra services/trade_journey/test_projection_store.py",
+      "exit_status": 0,
+      "result": "46 passed in 17.81s; includes 004/005 index identity and definition checks"
+    },
+    {
+      "command": "timeout 600 /tmp/tj-created-sort-venv/bin/python -m pytest -q -ra services/trade_journey/tests/test_projection_concurrent_index_wait.py",
+      "exit_status": 0,
+      "result": "26 passed in 317.34s; original bounds and all assertions retained"
+    },
+    {
+      "command": "timeout 180 /tmp/tj-created-sort-venv/bin/python -m pytest -q services/trade_journey/tests/test_projection_bootstrap_no_index_churn.py services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_005_build_and_repair_wait_out_old_transaction",
+      "exit_status": 0,
+      "result": "6 passed in 38.51s"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/tj-created-storage-check.json",
+      "exit_status": 0,
+      "result": {
+        "bound_status": {
+          "bounded": 36,
+          "unbounded": 19,
+          "unreviewed": 331
+        },
+        "discovered": {
+          "compose_path": 83,
+          "jsonl": 89,
+          "schema_table": 64,
+          "sqlite": 14,
+          "sqlite_connect": 15,
+          "table": 125
+        },
+        "entries": 386,
+        "failures": [],
+        "passed": true,
+        "schema_version": "storage_manifest_check.v1",
+        "waivers": 4
+      }
+    },
+    {
+      "command": "timeout 90 /tmp/tj-created-sort-venv/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "exit_status": 0,
+      "result": "1 passed in 76.32s; no inventory changes required"
+    },
+    {
+      "command": "PYTHONPATH=\"$PWD\" timeout 120 /tmp/tj-created-sort-venv/bin/python /tmp/tj-created-probe-check.py",
+      "exit_status": 0,
+      "result": "Read-only probe passed against the same 158131-row capacity setup; all four required plans pass, 27 valid projection indexes, no invalid/_ccnew indexes"
+    },
+    {
+      "command": "git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id TRADE-JOURNEY-CREATED-SORT-INDEX-20261202",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
   "residual_findings": [
     {
       "id": "legacy-created-column-index",
@@ -1176,6 +1238,12 @@
       "search_method": "rg on journeys/created_at/ORDER BY throughout services, scripts and acceptance; AST inspection of non-test SQL strings containing journeys; repository SQL/shell search. Runtime projection reader/writer, capacity, migration/reclassification, repair and hosted probe query paths inspected.",
       "hosted_observation_source": "Task brief only: 29 MB, idx_scan=2, last scan 2026-12-01 06:26Z; not independently rechecked by this worker.",
       "disposition": "Retain as required. Coordinator must attach the residual to RC6/WP6.3; any removal requires a separate read-usage and generic-prefix planner audit after rollout."
+    },
+    {
+      "id": "concurrent-regression-resource-headroom",
+      "class": "RC6 / WP6.3; existing PROJECTION-CONCURRENT-INDEX-WAIT-R2-20261201 validation",
+      "finding": "The unchanged 8-second two-index regression has only about 1.5 seconds left after its 6.5-second snapshot blocker. It failed once on the second 004 index while independent local capacity/upgrade batches ran; the same deadline case passed in the isolated concurrent suite. No runtime defect inferred from this transient local failure.",
+      "disposition": "Keep the original bound/assertions. Coordinator/reviewer should retain this test-resource sensitivity in the existing concurrent-index work package; use isolated PostgreSQL batches for reproduction. No out-of-scope runtime or test-budget change made."
     }
   ],
   "build_input_inventory": {
@@ -1193,6 +1261,36 @@
       "no invalid or _ccnew indexes in projection schema",
       "EXPLAIN ANALYZE for created desc/asc, completed desc and unreconciled desc uses expected new index with no Sort or journeys Seq Scan"
     ],
-    "read_only": "Connection enforces default_transaction_read_only=on, autocommit, and a 15s per-statement timeout. Probe only reads catalogs and runs EXPLAIN ANALYZE SELECT; output goes to stdout."
+    "read_only": "Connection enforces default_transaction_read_only=on, autocommit, and a 15s per-statement timeout. Probe only reads catalogs and runs EXPLAIN ANALYZE SELECT; output goes to stdout.",
+    "local_probe_validation": "passed; four plans checked against the same PostgreSQL regression setup; this is functional proof only"
+  },
+  "source_base": "c7c9df1229839dad9694552d40681d3b249a7c7f",
+  "verification_history": [
+    {
+      "batch": "initial combined 87-test run",
+      "exit_status": 1,
+      "result": "83 passed, 4 failed in 390.48s; not counted as passed",
+      "failures": [
+        "New capacity test initially referenced uncaptured evidence_summary/diagnostic_summary keys; removed those references and retained schema defaults, as the existing fixture did. Final BFF file passed.",
+        "Local venv lacked asyncpg required by the unchanged receipt-prune async test; installed the declared BFF dependency. Final complete projection-store file passed.",
+        "Existing 004 test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds reached its 8s bound on the second index while other capacity batches ran. No bound/assertion changed; full isolated concurrent-suite result recorded separately.",
+        "New upgrade spy initially assumed valid index CREATE IF NOT EXISTS statements were omitted. Corrected the new assertion to accept no-op statements and rely on complete before/after OID+relfilenode identity maps; final upgrade file passed."
+      ]
+    }
+  ],
+  "verification_environment": {
+    "python": "3.12",
+    "database": "disposable postgres:16-alpine Docker containers removed by fixture teardown",
+    "packages": [
+      "pytest",
+      "psycopg[binary]>=3.1,<4",
+      "fastapi",
+      "httpx",
+      "jsonschema",
+      "cryptography",
+      "python-multipart",
+      "PyYAML",
+      "asyncpg>=0.29,<1"
+    ]
   }
 }
