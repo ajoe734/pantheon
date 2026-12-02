@@ -226,5 +226,118 @@
         "deployments_url": "https://api.github.com/repos/ajoe734/execute-plans/deployments"
       }
     }
+  },
+  "schema_version": "pantheon.task-evidence.v1",
+  "recorded_at": "2026-12-02T16:37:57.825374+00:00",
+  "scope": {
+    "class": "RC1 / WP1.2 deployment pipeline transient GitHub API responses",
+    "owner": "Codex",
+    "reviewer": "Claude",
+    "base_sha": "9932edbc6d89d8f90e169c0fb1df8c7eafce7807",
+    "incident_root": "46909052285",
+    "implementation_anchor": "d7574d219",
+    "hosted_verification": "Not run; no VM, SSH, operator keys, gate cancellation or dispatch used. Operator acceptance task owns hosted proof."
+  },
+  "changes": [
+    "Both URL fetch and GitHub API use one TRANSIENT_TRANSPORT_ERRORS tuple: HTTPException, ConnectionError, TimeoutError, URLError. HTTPException covers IncompleteRead, BadStatusLine and RemoteDisconnected; ConnectionError preserves the fetch helper superset and covers ConnectionResetError.",
+    "GET keeps four attempts with 0.5, 1, 2 second backoff. Exhaustion includes method, path and exception class in ControllerError. POST transport failures remain single-attempt; existing explicit rate-limit wait behaviour is unchanged.",
+    "Run discovery fixes created>=UTC-now-minus-120-seconds before its baseline read and reuses the filter for each poll. Keeps branch=dev, event=workflow_dispatch and per_page=100 so simultaneous exact-title matches retain existing refusal. Existing baseline IDs are excluded as before. Logs the bounded query to the existing release-controller.log.",
+    "Workflow names, ref, dispatch inputs, validation, discovery/execution timeout logic and dev deployment policy are unchanged."
+  ],
+  "verification": {
+    "environment": "/tmp/dev-release-ctrl-incomplete-read-venv; pytest installed after system Python reported No module named pytest (not counted as test execution)",
+    "pre_fix": {
+      "production_head": "9932edbc6d89d8f90e169c0fb1df8c7eafce7807",
+      "command": "/tmp/dev-release-ctrl-incomplete-read-venv/bin/python -m pytest -q scripts/test_cross_repo_release_controller.py -k 'response_read_transient_get_recovers or response_read_incomplete_exhaustion'",
+      "exit_code": 1,
+      "result": "4 failed, 110 deselected in 1.06s",
+      "failures": [
+        "GET first-read IncompleteRead escaped before retry",
+        "GET first-read BadStatusLine escaped before retry",
+        "GET persistent IncompleteRead escaped instead of ControllerError after four attempts",
+        "POST IncompleteRead escaped instead of ControllerError (still one attempt)"
+      ],
+      "log_sha256": "9d94d02538fbb6053d7ebf8482ffbb580de699ac63cec9382f98eac7f7481fe7"
+    },
+    "post_fix": {
+      "command": "/tmp/dev-release-ctrl-incomplete-read-venv/bin/python -m pytest -q scripts/test_cross_repo_release_controller.py",
+      "exit_code": 0,
+      "result": "118 passed in 3.99s",
+      "log_sha256": "ba99511b79841cf1a5c70e8fc60440172fb099aa8cee698c7607e1abf7572fc8"
+    },
+    "coverage": [
+      "Real incident run 46925169194 captured read-only, full response stored in fixture.run; fake transport raises from response.read, not urlopen. Context closes between retries.",
+      "Same-minute other-title and duplicate-title variants derive from the captured row, with unchanged created_at and exact real head/path/repository/event. Baseline includes a preexisting expected-title row to prove its ID is excluded.",
+      "Assert identical bounded query on baseline and poll, two-minute lower bound, dev ref and unchanged input payload; assert duplicate-title refusal occurs before any run detail read.",
+      "Fetch helper response-read IncompleteRead and BadStatusLine share retry coverage. Existing validation, lifecycle, rate-limit and timeout regressions remain green."
+    ],
+    "existing_assertion_changes": "No existing test deleted, weakened or changed. Only FakeClient.list_runs signature accepts the new optional created keyword so all existing behaviour assertions run unchanged.",
+    "diff_check": {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  },
+  "listing_measurement": {
+    "observed_at_utc": "2026-12-02T16:37:57.826027+00:00",
+    "method": "Read-only gh api; bytes are UTF-8 JSON response saved by gh including its terminal newline, not HTTP framing/compressed wire size. No pagination flag.",
+    "measurements": [
+      {
+        "label": "before",
+        "command": "gh api 'repos/ajoe734/execute-plans/actions/workflows/pantheon-integration-gate.yml/runs?branch=dev&event=workflow_dispatch&per_page=100'",
+        "exit_code": 0,
+        "response_bytes": 1234057,
+        "workflow_runs": 100,
+        "total_count": 397,
+        "sha256": "9c1a22eabdb189eff4b8c1b870e49ee9d259f2191fdb9e1d951d4ef400061fd9"
+      },
+      {
+        "label": "measured",
+        "command": "gh api 'repos/ajoe734/execute-plans/actions/workflows/pantheon-integration-gate.yml/runs?branch=dev&event=workflow_dispatch&per_page=100&created=%3E%3D2026-12-02T14%3A57%3A29Z'",
+        "exit_code": 0,
+        "response_bytes": 12362,
+        "workflow_runs": 1,
+        "total_count": 1,
+        "sha256": "37f0094e42be332b1058b9cdaa1d62b493e7ad191c0adc761da23b33c5d6e73f"
+      },
+      {
+        "label": "after",
+        "command": "gh api 'repos/ajoe734/execute-plans/actions/workflows/pantheon-integration-gate.yml/runs?branch=dev&event=workflow_dispatch&per_page=100&created=%3E%3D2026-12-02T16%3A22%3A09Z'",
+        "exit_code": 0,
+        "response_bytes": 36,
+        "workflow_runs": 0,
+        "total_count": 0,
+        "sha256": "a2790a384d7d281e7395679000c35d27768d89dbd7052f725b8f4688beb59915"
+      }
+    ],
+    "comparison": "Unfiltered listing: 1,234,057 bytes / 100 rows. Lower bound two minutes before latest listed run 46909107087 (14:59:29Z): 12,362 bytes / 1 row, 99.00% fewer bytes. Incident-time lower bound: 36 bytes / 0 rows at this read. Values are observations, not a fixed response-size guarantee.",
+    "limitation": "Run detail for 46925169194 exists, but the workflow listing read returned latest run 46909107087 and did not contain 46925169194. Cause not diagnosed in this scope; no claim of hosted discovery success. Real-row matching and ambiguity handling are proven by fake transport tests."
+  },
+  "runtime_budget": {
+    "new_file_table_queue_cache_recurring_job": false,
+    "new_runtime_writer": false,
+    "query_cadence": "Existing baseline per dispatch, then one listing per discovery poll (default 10 seconds) until selected. No listing after selection. Default gate 10800s, deploy 5400s unchanged.",
+    "payload_bound": "Existing maximum 100 full rows per response retained, now restricted to created lower bound fixed before dispatch. No cross-poll accumulation beyond existing baseline ID set and selected run.",
+    "existing_log_delta": "One bounded-query stderr line per listing, under 256 UTF-8 bytes for the two configured workflow names; at most 1622 lines (two baselines plus nominal 1080 gate / 540 deploy discovery polls) or 415232 bytes per release at defaults. No new log destination. Existing Root workflow deadline also bounds execution.",
+    "growth_per_day": "No recurring growth; additional existing artifact bytes <= release count/day * 415232 at default poll/timeouts. Ordinary successful discovery adds two lines per dispatched workflow.",
+    "cap_cleanup": "Existing release-controller.log inside pantheon-cross-repo-release artifact uses retention-days 30; existing runner scratch cleanup and artifact expiry unchanged. No new writer to register; checked-in task evidence is a single immutable task artifact."
+  },
+  "residual_findings": [
+    {
+      "finding": "Orphaned gate run 46925169194 from failed Root 46909052285; no cancel or rerun performed.",
+      "disposition": "Already recorded in register per task brief; RC1 deployment pipeline owner retains disposition."
+    },
+    {
+      "finding": "Read-only run detail succeeds but listing measurement omits incident run; latest listed run predates it.",
+      "disposition": "Handed to Claude / RC1 deployment pipeline coordinator for classification if still reproducible; no change to register or API indexing work in this task."
+    },
+    {
+      "finding": "Listing still has existing 100-row page ceiling; over 100 new same-workflow runs within the discovery window can hide rows.",
+      "disposition": "Existing limit retained for scope and multiple-match behaviour; RC1 coordinator to own any high-concurrency follow-up."
+    }
+  ],
+  "acceptance": {
+    "functional": "Tests passed; source submitted for independent exact-head Claude review.",
+    "hosted": "Pending operator acceptance after merge: first Root completes Admit and switch exact FE/BFF release without traceback and release-controller.log shows created=%3E%3D filter. Retry recovery is test-proven because truncation cannot be forced on hosted.",
+    "delivery_state": "Not merged at evidence creation; report merged only once canonical integration lands; do not claim deployed or accepted."
   }
 }
