@@ -20673,6 +20673,25 @@ class TaskBriefLifecycleAndRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Human/Ops"):
                 ai_status.command_set_brief(state, ["BRIEF-SET-001", "Unauthorized edit"])
 
+        # Reassignment via assign cannot replace brief through TASK_BRIEF.
+        with self.assertRaisesRegex(SystemExit, "set-brief"):
+            self._run_cli(
+                ["assign", "BRIEF-SET-001", "Claude2", "Codex2"],
+                env_overrides={"TASK_BRIEF": "Sneaky brief edit via assign"},
+            )
+        still_same = json.loads(self._run_cli(["show", "BRIEF-SET-001"]))
+        self.assertEqual(still_same["task"]["brief"], replacement_brief)
+
+        # Terminal tasks refuse set-brief.
+        with mock.patch.dict(os.environ, self._base_env(actor="Human/Ops", human_ops=True)):
+            state = ai_status.load_state()
+            task = ai_status.get_task(state, "BRIEF-SET-001")
+            assert task is not None
+            task["status"] = "done"
+            task["terminal_outcome"] = "completed"
+            with self.assertRaisesRegex(SystemExit, "terminal/archived"):
+                ai_status.command_set_brief(state, ["BRIEF-SET-001", "Post-done edit"])
+
     def test_brief_size_cap_16kb_refuses_oversized_text(self) -> None:
         self._seed_authoritative_board()
         exact_16kb = "a" * (16 * 1024)

@@ -22876,6 +22876,17 @@ class TaskBriefDispatchPersistenceTests(unittest.TestCase):
                     "- Next: PR #9999 ready for independent review", review_brief_md
                 )
 
+                # Finalize dispatch also preserves creation brief without transcribing dynamic approval.
+                task["status"] = "review_approved"
+                task["next"] = "dynamic approval text"
+                commit_state("Codex2")
+                finalize_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001", finalization_context=True
+                )
+                self.assertIn("## Brief", finalize_brief_md)
+                self.assertIn(creation_brief, finalize_brief_md)
+                self.assertNotIn("dynamic approval text", finalize_brief_md)
+
 
 if __name__ == "__main__":
     unittest.main()
