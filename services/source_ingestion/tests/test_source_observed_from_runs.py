@@ -883,3 +883,85 @@ def test_r10_cold_recovery_inspects_only_the_runs_rows(tmp_path, monkeypatch):
     monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
     test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
     assert inspected == ['chip-friday'], inspected  # only the run's rows, not the 1000 unrelated ones
+
+
+# ---- R11: lazy-Postgres keyed run recovery (needs SOURCE_INGEST_TEST_POSTGRES_DSN) ----
+import os as _r11_os
+import uuid as _r11_uuid
+
+_R11_DSN = _r11_os.environ.get("SOURCE_INGEST_TEST_POSTGRES_DSN", "")
+_r11_pg = pytest.mark.skipif(not _R11_DSN, reason="SOURCE_INGEST_TEST_POSTGRES_DSN not set")
+
+
+def _r11_row(source_id="best", run="accepted"):
+    base = _make_record(source_id, "tw-taifex-tx-daily", run_id=run, dataset="taifex_tx_daily", trade_date="2026-11-27")
+    return _r3_replace(base, metadata={**base.metadata, "tenant_id": "pantheon-dev", "source_dedupe_key": source_id})
+
+
+@pytest.fixture
+def r11_pg():
+    import psycopg
+    from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
+
+    schema = "r11_" + _r11_uuid.uuid4().hex[:10]
+    repo = PostgresSourceEvidenceRepository(_R11_DSN, table=f"{schema}.source_evidence", startup_replay=False)
+    yield repo
+    with psycopg.connect(_R11_DSN, autocommit=True) as conn:
+        conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+def _r11_runtime(repo):
+    runtime = rt.SourceIngestionRuntime.__new__(rt.SourceIngestionRuntime)
+    runtime.evidence_repository = repo
+    runtime._source_ids_by_run = {}
+    runtime._install_run_index()
+    return runtime
+
+
+@_r11_pg
+def test_r11_pg_keyed_run_read_is_repeatable_and_ignores_lazy_dedupe_index(r11_pg):
+    from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
+
+    r11_pg.add_source_record(_r11_row())
+    cold = PostgresSourceEvidenceRepository(_R11_DSN, table=r11_pg.table.replace('"', ""), bootstrap=False, startup_replay=False)
+    runtime = _r11_runtime(cold)
+
+    def read():
+        return [r.source_id for r in runtime._read_run_source_records(
+            cold, "pantheon-dev", connector_id="tw-taifex-tx-daily", run_id="accepted")]
+
+    assert read() == ["best"] and read() == ["best"]
+    # a lazy dedupe hit returns the persisted owner without making it resident; the read must still find it
+    dup = _r3_replace(_r11_row(), source_id="dup", metadata={**_r11_row().metadata, "source_ingest_run_id": "failed"})
+    cold.add_source_record(dup)
+    assert not cold._source_records_by_tenant
+    assert read() == ["best"]
+
+
+@_r11_pg
+def test_r11_pg_run_read_is_index_bounded_by_unrelated_history(r11_pg):
+    import psycopg
+    from services.source_ingestion.pg_store import _SOURCE_CONNECTOR_EXPR, _SOURCE_RUN_ID_EXPR
+
+    r11_pg.add_source_record(_r11_row())
+    query = (
+        f"SELECT append_id, payload FROM {r11_pg.table} WHERE record_type = 'source_record' AND evidence_tenant_id = %s "
+        f"AND {_SOURCE_CONNECTOR_EXPR} = %s AND {_SOURCE_RUN_ID_EXPR} = %s ORDER BY append_id DESC LIMIT %s"
+    )
+    removed = []
+    with psycopg.connect(_R11_DSN, autocommit=True) as conn:
+        for count in (1000, 10000):
+            conn.execute(f"DELETE FROM {r11_pg.table} WHERE record_id LIKE 'unrelated-%'")
+            conn.execute(
+                f"INSERT INTO {r11_pg.table} (record_id, record_type, payload) SELECT 'unrelated-'||g, 'source_record', "
+                "jsonb_build_object('connector_id', 'tw-taifex-tx-daily', 'metadata', "
+                "jsonb_build_object('tenant_id', 'pantheon-dev', 'source_ingest_run_id', 'other-'||g)) "
+                "FROM generate_series(1, %s) g", (count,))
+            conn.execute(f"ANALYZE {r11_pg.table}")
+            plan = conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + query,
+                                ("pantheon-dev", "tw-taifex-tx-daily", "accepted", 500)).fetchone()[0][0]["Plan"]
+
+            def walk(p):
+                return p.get("Rows Removed by Filter", 0) + sum(walk(c) for c in p.get("Plans", []))
+            removed.append(walk(plan))
+    assert max(removed) <= 500, removed

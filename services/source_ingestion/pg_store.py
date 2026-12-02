@@ -128,6 +128,10 @@ _OBJECT_ID_EXPR = (
     "END)"
 )
 _SOURCE_CONNECTOR_EXPR = "payload->>'connector_id'"
+# Run id exactly as the runtime reads it (``source_ingest_run_id`` first, else ``ingest_run_id``).
+_SOURCE_RUN_ID_EXPR = (
+    "COALESCE(NULLIF(payload->'metadata'->>'source_ingest_run_id', ''), payload->'metadata'->>'ingest_run_id')"
+)
 _DEDUPE_FIELDS_BY_RECORD_TYPE: Dict[str, str] = {
     "source_record": "source_dedupe_key",
     "evidence_item": "evidence_dedupe_key",
@@ -158,6 +162,13 @@ _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
         # one connector is an index range, never a scan of the tenant table.
         "source_evidence_source_connector_page_idx",
         f"(evidence_tenant_id, ({_SOURCE_CONNECTOR_EXPR}), append_id DESC) "
+        "WHERE record_type = 'source_record'",
+    ),
+    (
+        # One run's rows for one tenant/connector (SRC-OBSERVED-STATE-FROM-RUNS-R2-20261201): keyed recovery of
+        # the latest completed run's winner costs that run's rows, not the connector's stored history.
+        "source_evidence_source_run_idx",
+        f"(evidence_tenant_id, ({_SOURCE_CONNECTOR_EXPR}), ({_SOURCE_RUN_ID_EXPR}), append_id DESC) "
         "WHERE record_type = 'source_record'",
     ),
 )

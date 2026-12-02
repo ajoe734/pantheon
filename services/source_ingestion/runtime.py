@@ -1759,19 +1759,20 @@ class SourceIngestionRuntime:
             self._source_ids_by_run.setdefault((record.tenant_id, record.connector_id, run_id), {})[record.source_id] = None
 
     def _install_run_index(self) -> None:
-        """Keep ``_source_ids_by_run`` current for every row written through the repository.
+        """Keep ``_source_ids_by_run`` current for fully resident (in-memory/JSONL) owners only.
 
-        In-memory/JSONL owners are already fully resident, so the index is built once from the loaded map
-        (no cost beyond the existing replay); a Postgres owner is lazy and starts empty (no startup read).
+        A Postgres owner is lazy: dedupe can return a persisted owner without making it resident, so an
+        ID index there is never complete and is never authoritative; it reads the keyed SQL path instead.
         """
         repo = self.evidence_repository
         if getattr(repo, "_run_index_installed", False) or not hasattr(repo, "_source_records_by_tenant"):
             return
         from .pg_store import PostgresSourceEvidenceRepository
 
-        if not isinstance(repo, PostgresSourceEvidenceRepository):
-            for record in tuple(repo._source_records_by_tenant.values()):
-                self._index_source_run(record)
+        if isinstance(repo, PostgresSourceEvidenceRepository):
+            return
+        for record in tuple(repo._source_records_by_tenant.values()):
+            self._index_source_run(record)
         original = repo.add_source_record
 
         def add_source_record(source: SourceRecord) -> SourceRecord:
@@ -1785,31 +1786,32 @@ class SourceIngestionRuntime:
     def _read_run_source_records(
         self, repository: Any, tenant_id: str | None, *, connector_id: str, run_id: str
     ) -> Iterator[SourceRecord]:
-        """Every row one ingest run produced for one connector (receipt-bound), with no row cutoff.
+        """Every row one ingest run produced for one connector, with no row cutoff.
 
-        Keyed read of the maintained run index: cost is that run's own rows, independent of how many other
-        runs/connectors are stored.  Only a Postgres owner whose index has nothing for the run (first run
-        after an upgrade, before any pointer exists) falls back to run-id-filtered keyset pages.
+        Resident owners: keyed read of the maintained (complete) run index.  Postgres: keyset pages over
+        ``source_evidence_source_run_idx`` (tenant, connector, run id), so cost is that run's own rows
+        regardless of stored history.  Records are validated for tenant, connector and run id.
         """
-        from .pg_store import PostgresSourceEvidenceRepository, _SOURCE_CONNECTOR_EXPR
+        from .pg_store import PostgresSourceEvidenceRepository, _SOURCE_CONNECTOR_EXPR, _SOURCE_RUN_ID_EXPR
 
-        mapping = getattr(repository, "_source_records_by_tenant", None)
-        ids = self._source_ids_by_run.get((tenant_id, connector_id, run_id))
-        if ids and mapping is not None:
-            for source_id in tuple(ids):
+        if not isinstance(repository, PostgresSourceEvidenceRepository):
+            mapping = getattr(repository, "_source_records_by_tenant", None)
+            if mapping is None:
+                return
+            for source_id in tuple(self._source_ids_by_run.get((tenant_id, connector_id, run_id), ())):
                 record = mapping.get((tenant_id, source_id))
                 if record is not None and record.connector_id == connector_id and self._record_run_id(record) == run_id:
                     yield record
             return
-        if not isinstance(repository, PostgresSourceEvidenceRepository) or not tenant_id:
+        if not tenant_id:
             return
         where = (
             f"record_type = 'source_record' AND evidence_tenant_id = %s AND {_SOURCE_CONNECTOR_EXPR} = %s"
-            " AND (payload->'metadata'->>'source_ingest_run_id' = %s OR payload->'metadata'->>'ingest_run_id' = %s)"
+            f" AND {_SOURCE_RUN_ID_EXPR} = %s"
         )
         cursor: int | None = None
         while True:
-            params: list[Any] = [tenant_id, connector_id, run_id, run_id]
+            params: list[Any] = [tenant_id, connector_id, run_id]
             clause = where
             if cursor is not None:
                 clause += " AND append_id < %s"
@@ -1828,8 +1830,11 @@ class SourceIngestionRuntime:
                 if isinstance(payload, str):
                     payload = json.loads(payload)
                 record = SourceRecord.from_dict(payload)
-                if record.tenant_id == tenant_id and record.connector_id == connector_id:
-                    self._index_source_run(record)
+                if (
+                    record.tenant_id == tenant_id
+                    and record.connector_id == connector_id
+                    and self._record_run_id(record) == run_id
+                ):
                     yield record
                 cursor = int(append_id)
             if len(rows) < self.RUN_WINNER_RECOVERY_PAGE:
