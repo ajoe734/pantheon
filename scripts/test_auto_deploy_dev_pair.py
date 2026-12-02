@@ -678,13 +678,18 @@ def _arm_guards(node, parents):
     return tuple(reversed(chain))
 
 
+def _pos(node):
+    """Source order of a node: line and column, so statements sharing a line keep their order."""
+    return (node.lineno, node.col_offset)
+
+
 def _scope_definitions(scope, parents):
     """name -> [(definition text, names it uses)] for every binding made directly in this scope:
     parameters, assignment/for/with/walrus targets, imports (the alias binding the name only) and,
     for a class, ``self.attr = ...`` stores in its methods."""
     definitions = {}
 
-    def add(name, text, used, line=0, guards=()):
+    def add(name, text, used, line=(0, 0), guards=()):
         # Control dependencies: the headers of enclosing if/for/while/with/try statements.
         text = "\n".join([*(g[0] for g in guards), text])
         used = set(used).union(*(g[1] for g in guards)) if guards else used
@@ -698,7 +703,7 @@ def _scope_definitions(scope, parents):
         pairs += [(a, None) for a in (args.vararg, args.kwarg) if a]
         for arg, default in pairs:
             parts = [n for n in (arg.annotation, default) if n is not None]
-            add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts), scope.lineno)
+            add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts), _pos(scope))
 
     def visit(node):
         for child in ast.iter_child_nodes(node):
@@ -712,19 +717,19 @@ def _scope_definitions(scope, parents):
                                 for t in ast.walk(top):
                                     if (isinstance(t, ast.Attribute) and isinstance(t.ctx, ast.Store)
                                             and isinstance(t.value, ast.Name) and t.value.id == "self"):
-                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), n.lineno)
+                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), _pos(n))
                 continue
             if isinstance(child, ast.stmt):
                 if isinstance(child, (ast.Import, ast.ImportFrom)):
                     for alias in child.names:
                         add(alias.asname or alias.name.split(".")[0],
                             f"import {'.' * getattr(child, 'level', 0)}{getattr(child, 'module', None) or ''}"
-                            f":{alias.name} as {alias.asname}", set(), child.lineno, guards)
+                            f":{alias.name} as {alias.asname}", set(), _pos(child), guards)
                 else:
                     text, header = _header_dump(child), _header_nodes(child)
                     stored = {name for top in header for name in _stores(top)}
                     for name in stored:
-                        add(name, text, _uses(header), child.lineno, guards)
+                        add(name, text, _uses(header), _pos(child), guards)
                 visit(child)
             else:
                 visit(child)
@@ -770,7 +775,7 @@ def _fingerprinter(tree, parents):
                 if found:
                     for line, text, used in found:
                         # Same-scope definitions are tagged with their position relative to the reader.
-                        place = ("before " if (line, 0) < (statement.lineno, 0) else "after ") if index == 0 and line else ""
+                        place = ("before " if line < _pos(statement) else "after ") if index == 0 and line != (0, 0) else ""
                         texts.add((scopes[index].lineno if index < len(scopes) - 1 else 0, line, place + text))
                         queue.extend((n, index) for n in used)
                     break
@@ -2262,3 +2267,17 @@ def test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope():
     # R3: a comprehension target does not shadow the module binding.
     module = head + "root = Path('/data')\ndef read():\n    unused = [root for root in []]\n    return list(root.glob('*.py'))\n"
     assert prints(module) != prints(module.replace("/data", "/app/services"))
+
+
+def test_site_fingerprint_keeps_statement_order_on_one_line():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    external = head + "def f():\n    root = Path('/data')\n    files = list(root.glob('*.py')); root = Path('/app/services')\n    return files\n"
+    retarget = head + "def f():\n    root = Path('/data')\n    root = Path('/app/services'); files = list(root.glob('*.py'))\n    return files\n"
+    assert prints(external) != prints(retarget)
+    ab = head + "def f():\n    root = Path('/a'); root = Path('/b'); return list(root.glob('*.py'))\n"
+    ba = head + "def f():\n    root = Path('/b'); root = Path('/a'); return list(root.glob('*.py'))\n"
+    assert prints(ab) != prints(ba)
+    # absolute source locations are not part of the fingerprint
+    assert prints(ab) == prints(head + "\n\n" + ab[len(head):])

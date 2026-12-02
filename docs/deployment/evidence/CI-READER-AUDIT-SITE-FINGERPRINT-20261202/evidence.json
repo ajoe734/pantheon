@@ -120,13 +120,14 @@
   },
   "tests": {
     "before": "231 passed",
-    "after": "240 passed",
+    "after": "241 passed",
     "added": [
       "test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope (review R1 reader position vs definitions, R2 branch arm identity, R3 comprehension lexical scope)",
       "test_real_20261201_merges_no_longer_change_site_fingerprints[5 merges]",
       "test_site_fingerprint_binds_statement_and_names_it_uses_only",
       "test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
-      "test_site_fingerprint_preserves_binding_order_and_control_dependencies"
+      "test_site_fingerprint_preserves_binding_order_and_control_dependencies",
+      "test_site_fingerprint_keeps_statement_order_on_one_line (review R1 round 2: same-line retarget and reordered same-line bindings)"
     ],
     "changed_assertions": [
       {
@@ -144,5 +145,10 @@
     "R2": "shell fingerprint follows variable definitions transitively and keeps file order",
     "inventory": "fingerprints regenerated for 18 retained + 305 non-reader rows (row counts unchanged)",
     "regression": "test_site_fingerprint_preserves_binding_order_and_control_dependencies"
+  },
+  "review_repair_r1_same_line": {
+    "fix": "definition ordering and before/after tagging now use (lineno, col_offset) via _pos(), so semicolon-separated statements on one line keep order; absolute positions are used only for ordering, never hashed into the key (test asserts a shifted file keeps the same fingerprint)",
+    "inventory": "unchanged: no audited site in the repository has same-line ordering ambiguity, inventory test passes without regeneration",
+    "residual_not_fixed": "class-level self.root = root closure does not resolve root defined locally in __init__ (class collector queues names in class scope, losing the method scope), so changing that local Path target leaves the self.root.glob fingerprint unchanged. Outside the declared same-function/module closure; routed to the problem-register owner class for a follow-up task, not silently dropped."
   }
 }
