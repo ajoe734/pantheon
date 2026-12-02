@@ -43,7 +43,7 @@ def digest(value: Any) -> str:
 def canonical_symbol(symbol: str) -> str:
     if not isinstance(symbol, str):
         raise fr.FactorRuleValidationError("screen symbol must be a string")
-    match = re.fullmatch(r"([0-9]{4,6})\.(TW|TWSE|TWO|TPEX)", symbol.upper())
+    match = re.fullmatch(r"([0-9]{4,6}[A-Z]?)\.(TW|TWSE|TWO|TPEX)", symbol.upper())
     if not match:
         raise fr.FactorRuleValidationError(f"screen requires a Taiwan equity symbol: {symbol!r}")
     return match[1] + (".TW" if match[2] in {"TW", "TWSE"} else ".TWO")

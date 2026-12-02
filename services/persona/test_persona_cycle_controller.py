@@ -229,14 +229,22 @@ def system(tmp_path, monkeypatch, memory_service):
                         reg["calls"].append({"tool": "persona_proposal_submit", "outcome": "recorded", "canonical_ids": []})
                         reg["proposals"].append(proposal)
                 # The text reply is deliberately not the proposal channel any more.
-                result = {"output": [{"content": [{"type": "output_text", "text": "Cycle done."}]}]}
+                result = {"id": f"gw-run-{state['turns']}", "status": "completed",
+                          "output": [{"content": [{"type": "output_text", "text": "Cycle done."}]}]}
             else:
                 raise AssertionError(self.path)
+            stalled = self.path == "/v1/responses" and bool(state.get("before_response"))
+            if stalled:
+                state["before_response"]()
             raw = json.dumps(result).encode()
             self.send_response(status)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except BrokenPipeError:
+                if not stalled:
+                    raise
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever)
@@ -300,6 +308,168 @@ def system(tmp_path, monkeypatch, memory_service):
 def run(number, status="ok"):
     return {"runId": f"run-{number}", "runAtMs": 1794477600000 + number * 86400000,
             "jobId": "job-1", "status": status}
+
+
+@pytest.fixture
+def meeting_turn_system(system, tmp_path, monkeypatch):
+    # Reuse the existing Research/CAS HTTP contract fixture; import after module
+    # loading because that fixture itself reuses this file's normal cron system.
+    from services.persona.test_meeting_action_execution import action_system
+    yield from action_system.__wrapped__(system, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("none", None),
+    ("deadline", "agent_turn_timeout"),
+    ("late_reply", "agent_turn_timeout"),
+    ("aborted", "agent_turn_timeout"),
+    ("cancelled", "turn_aborted"),
+    ("incomplete", "turn_incomplete"),
+    ("transport", "turn_transport_unavailable"),
+    ("run", "tool_record_unavailable:tool_record_ambiguous"),
+    ("persona", "tool_record_unavailable:tool_record_ambiguous"),
+    ("run_ref", "tool_record_unavailable:tool_record_ambiguous"),
+    ("citation", "case_file_citation_invalid"),
+])
+def test_normal_daily_multi_action_turn_completion_and_safe_failure(meeting_turn_system, monkeypatch, fault, reason):
+    from integrations.openclaw import persona_ooda_runtime as runtime
+    from services.persona.persona_cycle_controller import DAILY_CYCLE_TURN_SECONDS, cycle_health
+    from services.persona.test_meeting_action_execution import ticket, propose
+    controller, gateway, owner, cap, research = meeting_turn_system
+    persona = owner.list_json()[0]
+    second = ticket(2)
+    research["tickets"][second["ticket_id"]] = second
+    tids = list(research["tickets"])
+    proposals = []
+    for tid in tids:
+        propose(gateway, tid)
+        proposals.extend(copy.deepcopy(gateway["answer"]["proposals"]))
+    proposals.append(copy.deepcopy(OUTPUT["proposals"][0]))
+    if fault == "citation":
+        proposals[1]["case_file_item_ids"] = ["facts:foreign-ticket"]
+    gateway["answer"] = {"proposals": proposals}
+    clock = [0.0]
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    original = runtime._default_post
+    budgets = []
+
+    def post(url, body, headers, timeout):
+        budgets.append(timeout)
+        raw = original(url, body, headers, timeout)  # HTTP records all proposals before outcome
+        clock[0] += 165 if fault != "late_reply" else timeout + 1
+        if fault == "deadline":
+            raise TimeoutError("SECRET provider token")
+        if fault == "transport":
+            raise OSError("SECRET provider URL")
+        data = json.loads(raw)
+        if fault in {"aborted", "cancelled", "incomplete"}:
+            data["status"] = fault
+            data["error"] = None
+        if fault == "run":
+            data["id"] = "another-host-run"
+        return json.dumps(data).encode()
+
+    monkeypatch.setattr(runtime, "_whole_turn_post", post)
+    if fault in {"persona", "run_ref"}:
+        key = "persona_id" if fault == "persona" else "run_ref"
+        gateway["record_override"] = lambda rec: {**rec, key: "foreign"}
+    # Actual normal entry: registrar -> terminal cron -> consume -> turn -> broker -> owners -> packet.
+    controller.reconcile_once()
+    gateway["runs"]["job-1"] = [run(1)]
+    report = controller.reconcile_once()
+    packet, = read_packets(controller.path).values()
+    cycle = packet["persona_cycle"]
+    assert budgets == [DAILY_CYCLE_TURN_SECONDS] == [180.0]
+    record, = gateway["broker_runs"].values()
+    assert len(record["proposals"]) == 3  # authenticated proposals are not owner execution
+    assert cycle["failure_reason"] == reason
+    assert "SECRET" not in json.dumps(packet)
+    assert not packet["act"]["live_capital_side_effects"]
+    if reason is None:
+        assert packet["status"] == "closed" and cycle["turn"]["elapsed_ms"] == 165000
+        assert len(research["notes"]) == len(research["commands"]) == 2
+    else:
+        assert not research["notes"] and not research["commands"]
+        assert not cycle.get("meeting_action_attempts") and not cycle.get("decisions")
+        assert all(t["revision"] == 0 and t["action_state"] == "open" for t in research["tickets"].values())
+        assert cycle_health(packet)["failure_reason"] == reason
+        assert report["failures"][0]["reason"] == reason
+    controller.reconcile_once()  # ambiguous/failed run is terminal; no second paid turn
+    assert len(budgets) == 1
+    # Next ordinary day's run uses unchanged original tickets; no broker-log replay.
+    gateway["record_override"] = None
+    monkeypatch.setattr(runtime, "_whole_turn_post", original)
+    gateway["answer"] = {"proposals": proposals if reason else OUTPUT["proposals"]}
+    if fault == "citation":
+        proposals[1]["case_file_item_ids"] = [f"facts:meeting_action_ticket:{tids[1]}"]
+    later = controller.consume_run(persona, "job-1", run(2))
+    assert later["persona_cycle"]["failure_reason"] is None
+    assert len(research["notes"]) == len(research["commands"]) == 2
+    controller.consume_run(persona, "job-1", run(2))
+    assert gateway["turns"] == 2
+    assert len(research["notes"]) == len(research["commands"]) == 2
+
+
+@pytest.mark.parametrize("internal_type_error", [False, True])
+def test_injected_daily_runner_keeps_contract_and_is_never_retried(system, internal_type_error):
+    controller, gateway, owner, pool = system
+    original = controller.turn_runner
+    calls = []
+
+    def injected(pid, prompt, session_user=None):
+        calls.append((pid, session_user))
+        if internal_type_error:
+            raise TypeError("internal runner defect")
+        return original(pid, prompt, session_user=session_user)
+
+    controller.turn_runner = injected
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    assert len(calls) == 1 and calls[0][1].startswith("daily-cycle-")
+    reason = packet["persona_cycle"]["failure_reason"]
+    assert reason == ("agent_turn_or_schema_unavailable:TypeError" if internal_type_error else None)
+    assert gateway["turns"] == (0 if internal_type_error else 1)
+
+
+def test_actual_http_deadline_after_broker_proposals_never_writes_or_retries(meeting_turn_system, monkeypatch):
+    from services.persona import persona_cycle_controller as module
+    from services.persona.test_meeting_action_execution import ticket, propose
+    controller, gateway, owner, cap, research = meeting_turn_system
+    persona = owner.list_json()[0]
+    second = ticket(2)
+    research["tickets"][second["ticket_id"]] = second
+    proposals = []
+    for tid in research["tickets"]:
+        propose(gateway, tid)
+        proposals.extend(copy.deepcopy(gateway["answer"]["proposals"]))
+    gateway["answer"] = {"proposals": proposals + OUTPUT["proposals"]}
+    recorded, release = threading.Event(), threading.Event()
+
+    def stall():
+        recorded.set()  # all three tool proposals have been recorded before waiting for the final reply
+        assert release.wait(5)
+
+    gateway["before_response"] = stall
+    monkeypatch.setattr(module, "DAILY_CYCLE_TURN_SECONDS", 0.1)
+    try:
+        packet = controller.consume_run(persona, "job-1", run(1))
+        assert recorded.is_set()
+        assert len(next(iter(gateway["broker_runs"].values()))["proposals"]) == 3
+        assert packet["persona_cycle"]["failure_reason"] == "agent_turn_timeout"
+        assert not packet["persona_cycle"].get("meeting_action_attempts")
+        assert not research["notes"] and not research["commands"]
+        assert controller.consume_run(persona, "job-1", run(1)) == packet
+        assert gateway["turns"] == 1
+    finally:
+        release.set()
+        gateway["before_response"] = None
+    assert all(t["revision"] == 0 and t["action_state"] == "open" for t in research["tickets"].values())
+    monkeypatch.setattr(module, "DAILY_CYCLE_TURN_SECONDS", 180.0)
+    later = controller.consume_run(persona, "job-1", run(2))
+    assert later["persona_cycle"]["failure_reason"] is None
+    assert len(research["notes"]) == len(research["commands"]) == 2
+    controller.consume_run(persona, "job-1", run(2))
+    assert gateway["turns"] == 2
+    assert len(research["notes"]) == len(research["commands"]) == 2
 
 
 def _stateful(gateway, at, status="ok"):
@@ -924,6 +1094,75 @@ def test_the_run_is_registered_as_a_daily_cycle_before_dispatch_and_text_proposa
     assert "decisions" not in text_only["persona_cycle"] and state["turns"] == 2
 
 
+@pytest.mark.parametrize("elapsed", [20.0, 91.0])
+def test_slow_broker_registration_records_elapsed_and_keeps_timeout_reason(system, monkeypatch, elapsed):
+    from integrations.openclaw import persona_ooda_runtime as runtime
+    controller, state, owner, _ = system
+    original = controller._broker()
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    budgets = []
+
+    def post(url, body, headers, timeout):
+        budgets.append(timeout)
+        clock[0] += min(elapsed, timeout)
+        if elapsed > timeout:
+            raise TimeoutError("SECRET registration detail")
+        payload = json.loads(body)
+        registered = original.register_run(**payload)
+        return json.dumps({"run": registered}).encode()
+
+    controller.tool_broker = runtime.AdapterToolBrokerClient(
+        controller.owners.env["PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL"], "fixture-adapter-token", post=post)
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert budgets == [runtime.BROKER_REGISTER_TIMEOUT_SECONDS]
+    assert cycle["broker_register_elapsed_ms"] == int(min(elapsed, budgets[0]) * 1000)
+    assert "revision_broker_register_elapsed_ms" not in cycle
+    if elapsed < budgets[0]:
+        assert cycle["failure_reason"] is None
+        assert cycle["turn"]["status"] == "completed" and state["turns"] == 1
+    else:
+        assert cycle["failure_reason"] == "tool_broker_unavailable:broker_unreachable:TimeoutError"
+        assert state["turns"] == 0 and state["broker_runs"] == {}
+        assert "turn" not in cycle and cycle["tool_use"] == {}
+        assert not cycle.get("decisions")
+    assert "SECRET" not in json.dumps(packet)
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
+    assert controller.consume_run(persona, "job-1", run(1)) == packet
+    assert len(budgets) == 1  # no registration retry for an already-consumed run
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_revision_broker_registration_keeps_separate_elapsed_even_on_failure(system, monkeypatch, fails):
+    from integrations.openclaw.persona_ooda_runtime import ToolBrokerUnavailable
+    controller, state, owner, _ = system
+    broker = controller._broker()
+    original = broker.register_run
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def register(*args, **kwargs):
+        clock[0] += 24
+        if fails:
+            raise ToolBrokerUnavailable("broker_unreachable:TimeoutError")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "register_run", register)
+    cycle = {"broker_register_elapsed_ms": 20000}
+    if fails:
+        with pytest.raises(ToolBrokerUnavailable, match="^broker_unreachable:TimeoutError$"):
+            controller._brokered_turn(owner.list_json()[0], "revision", cycle=cycle, revision=True)
+        assert state["turns"] == 0
+    else:
+        controller._brokered_turn(owner.list_json()[0], 'revision {"harness_version": 1}',
+                                 cycle=cycle, revision=True)
+        assert state["turns"] == 1
+    assert cycle["broker_register_elapsed_ms"] == 20000
+    assert cycle["revision_broker_register_elapsed_ms"] == 24000
+
+
 def test_blocked_tools_and_auth_failure_are_named_with_the_backend_used(system):
     controller, state, owner, _ = system
     from types import SimpleNamespace as NS
@@ -1031,6 +1270,9 @@ def test_proposal_case_content_is_shown_before_finalising_and_citations_bind_to_
     cycle = packet["persona_cycle"]
     assert cycle["failure_reason"] is None and packet["status"] == "closed"
     assert len(prompts) == 2 and "REMOVAL-ONLY" in prompts[1]
+    for key in ("broker_register_elapsed_ms", "revision_broker_register_elapsed_ms"):
+        assert type(cycle[key]) is int and cycle[key] >= 0
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
     decision = cycle["decisions"][0]
     attached = cycle["case_files"][decision["case_file_id"]]
     assert attached["subject"]["decision_type"] == "member_removal"
@@ -1294,7 +1536,7 @@ def brokered(system, memory_service, monkeypatch, tmp_path):
     def agent_turn(user, script):
         """The gateway session for this OpenResponses `user`: the agent's tool calls go through the plugin."""
         session = f"agent:persona-cycle-test:openresponses-user:{user}"
-        steps = [{"agentId": "persona-cycle-test", "sessionKey": session, "runId": "gw-run-1", "tool": tool,
+        steps = [{"agentId": "persona-cycle-test", "sessionKey": session, "runId": f"gw-run-{state['turns'] + 1}", "tool": tool,
                   "params": params} for tool, params in script]
         payload = {"config": {"brokerUrl": f"http://127.0.0.1:{port}/internal/persona-tools/v1", "brokerToken": "it-broker-secret"},
                    "pluginPath": str(plugin_path), "steps": steps}
@@ -1869,3 +2111,646 @@ def test_observe_gives_the_cycle_at_most_the_last_twenty_pool_observation_rows(s
                                   "gross_limit": 2.0, "drawdown": 0.0, "drawdown_limit": 0.1} for d in days]
     bundle = controller.owners.observe(persona)
     assert [r["date"] for r in bundle["observations"]] == days[-20:]
+
+
+@pytest.mark.parametrize("payload", ["mandate", "case_file"])
+def test_utf8_budget_refuses_the_complete_prompt_before_broker_or_model(system, monkeypatch, payload):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    extra = "界" * 23000
+    if payload == "mandate":
+        persona["mandate"] = extra
+    else:
+        original = controller.owners.case_file
+        def case_file(*args):
+            result = original(*args)
+            result["uncut_case_file"] = extra
+            return result
+        monkeypatch.setattr(controller.owners, "case_file", case_file)
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == "turn_input_budget_exceeded"
+    assert cycle["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert state["turns"] == 0 and state["broker_runs"] == {}
+    if payload == "case_file":
+        assert next(iter(cycle["case_files"].values()))["uncut_case_file"] == extra
+    else:
+        assert persona["mandate"] == extra
+    expected = sorted(({"key": key, "bytes": len(json.dumps(value, ensure_ascii=False).encode())}
+                       for key, value in cycle["observe_bundle"].items()), key=lambda x: (-x["bytes"], x["key"]))[:5]
+    assert cycle["largest_observe_keys"] == expected
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["failure_reason"] == cycle["failure_reason"]
+
+
+@pytest.mark.parametrize("mode", ["client", "gateway", "raised", "other"])
+def test_timeout_packet_keeps_elapsed_and_input_size_and_other_errors_keep_their_reason(system, monkeypatch, mode):
+    from integrations.openclaw.persona_ooda_runtime import run_persona_ooda_turn
+    controller, state, owner, _ = system
+    def runner(pid, prompt, **kwargs):
+        if mode == "raised":
+            raise TimeoutError("private exception detail")
+        def post(*args):
+            if mode == "client":
+                raise TimeoutError("private exception detail")
+            if mode == "other":
+                raise OSError("connection refused")
+            return b'{"status":"failed","error":{"message":"This operation was aborted"}}'
+        return run_persona_ooda_turn(pid, prompt, post=post)
+    controller.turn_runner = runner
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == ("agent_turn_or_schema_unavailable:ValueError" if mode == "other"
+                                       else "agent_turn_timeout")
+    assert cycle["turn_input_bytes"] >= cycle["turn_input_chars"] > 0
+    assert isinstance(cycle["turn_elapsed_ms"], int) and cycle["turn_elapsed_ms"] >= 0
+    if mode != "raised":
+        assert cycle["turn"]["status"] == "error"
+        assert cycle["turn"]["elapsed_ms"] >= 0
+    assert "private exception detail" not in json.dumps(packet)
+    assert not cycle.get("decisions")
+
+
+def test_packet_and_model_use_identical_telemetry_projection(system, monkeypatch):
+    controller, state, owner, _ = system
+    original = controller.owners.observe
+    def observe(*args, **kwargs):
+        bundle = original(*args, **kwargs)
+        bundle["telemetry"][0]["_internal_cache"] = "large internal blob"
+        bundle["telemetry"][0]["positions"] = [{"instrument_id": "2330.TW", "quantity": 100,
+            "last_known_mark_lineage": {"blob": "x" * 8578}}]
+        return bundle
+    monkeypatch.setattr(controller.owners, "observe", observe)
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", run(1))
+    prompt = state["prompts"][persona["persona_id"]]
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    cycle = packet["persona_cycle"]
+    assert cycle["observe_bundle"]["telemetry"] == prompt_observe["telemetry"]
+    assert cycle["turn_input_bytes"] == len(prompt.encode())
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["observe_bundle"] == cycle["observe_bundle"]
+
+
+def test_brokered_turn_checks_utf8_bytes_at_the_boundary_before_registration():
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    calls = []
+    controller = object.__new__(PersonaCycleController)
+    controller.tool_broker = SimpleNamespace(register_run=lambda *args: calls.append(args) or {"run_ref": "r"})
+    def runner(*args, **kwargs):
+        calls.append("model")
+        raise RuntimeError("boundary reached model")
+    controller.turn_runner = runner
+    persona = {"persona_id": "p"}
+    exact = "界" * (TURN_INPUT_BYTES_BUDGET // 3) + "x" * (TURN_INPUT_BYTES_BUDGET % 3)
+    with pytest.raises(regime_consumer.ToolRecordError, match="^turn_input_budget_exceeded$"):
+        controller._brokered_turn(persona, exact + "x")
+    assert calls == []
+    with pytest.raises(RuntimeError, match="boundary reached model"):
+        controller._brokered_turn(persona, exact)
+    assert len(calls) == 2 and calls[-1] == "model"
+
+
+def _returned_meeting_actions_fixture(persona_id, *, count=4, reason="修" * 2000, prior_count=8,
+                                      excerpt_source="前次待修正分析" * 300):
+    excerpt = excerpt_source.encode("utf-8")[:800].decode("utf-8", errors="ignore")
+    runnable = []
+    for n in range(1, count + 1):
+        tid = f"rt-action-{n:032d}"
+        prior_refs = [
+            {
+                "kind": "research_note",
+                "artifact_id": f"prior-note-{n}-{i}",
+                "checksum": f"{n:02x}{i:02x}" * 16,
+                "excerpt": excerpt,
+            }
+            for i in range(prior_count)
+        ]
+        runnable.append({
+            "ticket_id": tid,
+            "action_id": tid,
+            "revision": 2,
+            "state": "returned",
+            "review_status": "returned",
+            "accepted": False,
+            "owner": persona_id,
+            "assignee": persona_id,
+            "assignee_kind": "persona",
+            "accountable_persona_id": persona_id,
+            "reviewer_id": "consultation-svc",
+            "meeting_id": "meeting-origin",
+            "meeting_type": "MT-1",
+            "subject_ref": f"pool:{persona_id}",
+            "deliverable": "Compare staying flat with the current momentum allocation",
+            "acceptance_criterion": "Cite the observed evidence and state the limitation",
+            "due_at": "2026-11-24T00:00:00Z",
+            "next_review": None,
+            "evidence_refs": [],
+            "human_input": False,
+            "review_decision": {
+                "decision": "return",
+                "reason": reason,
+                "review_source": "mtg-independent-review",
+                "reviewed_by": "consultation-svc",
+                "reviewed_at": "2026-11-25T00:00:00Z",
+                "submission_revision": 1,
+            },
+            "prior_submission": {
+                "status": "returned_prior_work",
+                "revision": 1,
+                "evidence_refs": prior_refs,
+            },
+        })
+    return {
+        "status": "observed",
+        "runnable": runnable,
+        "verified_results": [],
+        "cursors": {"runnable": None, "verified_results": None},
+        "page_size": 4,
+        "pending_pages": {"runnable": False, "verified_results": False},
+        "unavailable": [],
+    }, excerpt
+
+
+def test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history(system, monkeypatch):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    full_reason = "修" * 2000
+    actions, full_excerpt = _returned_meeting_actions_fixture(pid, count=4, reason=full_reason, prior_count=8)
+    monkeypatch.setattr(controller.owners, "observe_meeting_actions", lambda p, c: copy.deepcopy(actions))
+    first_tid = actions["runnable"][0]["ticket_id"]
+    state["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review all four returned jobs",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{first_tid}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    assert state["turns"] == 1
+    prompt = state["prompts"][pid]
+    prompt_bytes = len(prompt.encode("utf-8"))
+    assert cycle["turn_input_bytes"] == prompt_bytes <= TURN_INPUT_BYTES_BUDGET
+
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    prompt_runnable = prompt_observe["meeting_actions"]["runnable"]
+    assert len(prompt_runnable) == 4
+    seen_notes = []
+    for orig, sent in zip(actions["runnable"], prompt_runnable):
+        for key in ("ticket_id", "revision", "state", "deliverable", "acceptance_criterion", "reviewer_id"):
+            assert sent[key] == orig[key]
+        assert sent["review_decision"] == orig["review_decision"]
+        assert sent["review_decision"]["reason"] == full_reason
+        assert sent["prior_submission"]["revision"] == 1
+        assert len(sent["prior_submission"]["evidence_refs"]) == 8
+        for orig_ref, sent_ref in zip(orig["prior_submission"]["evidence_refs"],
+                                      sent["prior_submission"]["evidence_refs"]):
+            assert sent_ref["kind"] == orig_ref["kind"]
+            assert sent_ref["artifact_id"] == orig_ref["artifact_id"]
+            assert sent_ref["checksum"] == orig_ref["checksum"]
+            assert sent_ref["excerpt_truncated"] is True
+            assert sent_ref["excerpt_original_bytes"] == len(full_excerpt.encode("utf-8"))
+            assert sent_ref["excerpt_kept_bytes"] == len(sent_ref["excerpt"].encode("utf-8")) > 0
+            assert full_excerpt.startswith(sent_ref["excerpt"])
+            seen_notes.append((sent_ref["artifact_id"], sent_ref["checksum"]))
+    assert len(seen_notes) == 32
+
+    case_tickets = [i for i in prompt_case["groups"]["facts"]["items"] if i["kind"] == "meeting_action_ticket"]
+    assert len(case_tickets) == 4
+    for orig, item in zip(actions["runnable"], case_tickets):
+        tid = orig["ticket_id"]
+        assert item["item_id"] == f"facts:meeting_action_ticket:{tid}"
+        sf = item["subject_fields"]
+        assert sf["ticket_id"] == tid and sf["revision"] == 2
+        assert sf["acceptance_criterion"] == orig["acceptance_criterion"]
+        assert sf["review_decision"] == {"observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].review_decision"}
+        assert sf["prior_submission"] == {"observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].prior_submission"}
+
+    # Persisted packet keeps full untruncated owner evidence and full case file semantics.
+    persisted_runnable = cycle["observe_bundle"]["meeting_actions"]["runnable"]
+    assert all(
+        ref["excerpt"] == full_excerpt and "excerpt_truncated" not in ref
+        for row in persisted_runnable for ref in row["prior_submission"]["evidence_refs"]
+    )
+    persisted_case = next(iter(cycle["case_files"].values()))
+    persisted_tickets = [i for i in persisted_case["groups"]["facts"]["items"] if i["kind"] == "meeting_action_ticket"]
+    assert all(
+        item["subject_fields"]["review_decision"] == orig["review_decision"]
+        and item["subject_fields"]["prior_submission"] == orig["prior_submission"]
+        for orig, item in zip(actions["runnable"], persisted_tickets)
+    )
+
+
+def test_small_returned_prompt_preserves_full_original_case_and_prompt_byte_exact(system, monkeypatch):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    actions, full_excerpt = _returned_meeting_actions_fixture(pid, count=1, reason="修" * 200, prior_count=2)
+    monkeypatch.setattr(controller.owners, "observe_meeting_actions", lambda p, c: copy.deepcopy(actions))
+    orig_row = actions["runnable"][0]
+    tid = orig_row["ticket_id"]
+    state["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review returned work",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{tid}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    prompt = state["prompts"][pid]
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    persisted_case = next(iter(cycle["case_files"].values()))
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    assert prompt_case == persisted_case
+    assert prompt == regime_consumer._render_case_file_prompt(persona, prompt_observe, persisted_case)
+    assert (regime_consumer.build_case_file_prompt(persona, cycle["observe_bundle"], persisted_case)
+            == regime_consumer._render_case_file_prompt(persona, cycle["observe_bundle"], persisted_case))
+    refs = prompt_observe["meeting_actions"]["runnable"][0]["prior_submission"]["evidence_refs"]
+    assert all(r["excerpt"] == full_excerpt and "excerpt_truncated" not in r for r in refs)
+    ticket_item = next(i for i in prompt_case["groups"]["facts"]["items"] if i["kind"] == "meeting_action_ticket")
+    assert ticket_item["subject_fields"]["review_decision"] == orig_row["review_decision"]
+    assert ticket_item["subject_fields"]["prior_submission"] == orig_row["prior_submission"]
+
+
+def test_over_budget_returned_prompt_deduplicates_before_truncating_prior_excerpts(system, monkeypatch):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    # 3 tickets with full reasons + 4 prior notes: raw prompt exceeds 65536, deduplication alone fits <= 65536.
+    actions, full_excerpt = _returned_meeting_actions_fixture(pid, count=3, reason="修" * 2000, prior_count=4)
+    monkeypatch.setattr(controller.owners, "observe_meeting_actions", lambda p, c: copy.deepcopy(actions))
+    first_tid = actions["runnable"][0]["ticket_id"]
+    state["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review returned work",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{first_tid}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    persisted_case = next(iter(cycle["case_files"].values()))
+    raw_prompt = regime_consumer._render_case_file_prompt(persona, cycle["observe_bundle"], persisted_case)
+    assert len(raw_prompt.encode("utf-8")) > TURN_INPUT_BYTES_BUDGET
+    prompt = state["prompts"][pid]
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    for row in prompt_observe["meeting_actions"]["runnable"]:
+        for ref in row["prior_submission"]["evidence_refs"]:
+            assert ref["excerpt"] == full_excerpt and "excerpt_truncated" not in ref
+    case_tickets = [i for i in prompt_case["groups"]["facts"]["items"] if i["kind"] == "meeting_action_ticket"]
+    for orig, item in zip(actions["runnable"], case_tickets):
+        tid = orig["ticket_id"]
+        assert item["subject_fields"]["review_decision"] == {
+            "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].review_decision"
+        }
+        assert item["subject_fields"]["prior_submission"] == {
+            "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].prior_submission"
+        }
+
+
+def test_returned_work_with_oversize_immutable_inputs_still_fails_budget_before_broker(system, monkeypatch):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    actions, _ = _returned_meeting_actions_fixture(pid, count=4, reason="修" * 2000, prior_count=8)
+    monkeypatch.setattr(controller.owners, "observe_meeting_actions", lambda p, c: copy.deepcopy(actions))
+    persona["mandate"] = "原" * 8000  # 24,000 UTF-8 bytes of immutable mandate pushes even zero-preview prompt > 65536
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] == "turn_input_budget_exceeded"
+    assert cycle["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert state["turns"] == 0 and state["broker_runs"] == {}
+    assert persona["mandate"] == "原" * 8000
+
+
+def test_small_revision_prompt_preserves_full_original_case_and_proposal_cases_byte_exact():
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    pid = "persona-cycle-test"
+    actions, full_excerpt = _returned_meeting_actions_fixture(pid, count=1, reason="修" * 200, prior_count=2)
+    orig_row = actions["runnable"][0]
+    observe = {"persona_id": pid, "meeting_actions": actions, "telemetry": []}
+    base_case = {"case_file_id": "cf-1", "digest": "d1", "budgets": {},
+                 "groups": {"facts": {"status": "ok", "items": []}}}
+    cycle_case = regime_consumer._action_case_file(base_case, observe)
+    proposal_case = regime_consumer._action_case_file(base_case, observe)
+    draft = regime_consumer.CaseFileTurnOutput(proposals=[
+        regime_consumer.CaseFileProposal(
+            kind="no_action", reason="Inspect returned work", evidence_refs=[],
+            case_file_item_ids=[f"facts:meeting_action_ticket:{orig_row['ticket_id']}"],
+        )
+    ])
+    persona = {"persona_id": pid, "mandate": "m"}
+    revision_prompt = regime_consumer.build_proposal_case_prompt(persona, observe, cycle_case, draft, {0: proposal_case})
+    expected_original = (
+        regime_consumer._render_case_file_prompt(persona, observe, cycle_case)
+        + regime_consumer._revision_prompt_suffix(draft, {"0": dict(proposal_case)})
+    )
+    assert len(expected_original.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    assert revision_prompt == expected_original
+    prompt_observe = json.loads(revision_prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    refs = prompt_observe["meeting_actions"]["runnable"][0]["prior_submission"]["evidence_refs"]
+    assert all(r["excerpt"] == full_excerpt and "excerpt_truncated" not in r for r in refs)
+    proposal_cases_json = json.loads(revision_prompt.split("ProposalCaseFiles: ", 1)[1])
+    item = proposal_cases_json["0"]["groups"]["facts"]["items"][0]
+    assert item["subject_fields"]["review_decision"] == orig_row["review_decision"]
+    assert item["subject_fields"]["prior_submission"] == orig_row["prior_submission"]
+
+
+def test_revision_prompt_deduplicates_proposal_case_files_and_fits_budget():
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    pid = "persona-cycle-test"
+    actions, _ = _returned_meeting_actions_fixture(pid, count=4, reason="修" * 2000, prior_count=8)
+    observe = {"persona_id": pid, "meeting_actions": actions, "telemetry": []}
+    base_case = {"case_file_id": "cf-1", "digest": "d1", "budgets": {},
+                 "groups": {"facts": {"status": "ok", "items": []}}}
+    cycle_case = regime_consumer._action_case_file(base_case, observe)
+    proposal_case = regime_consumer._action_case_file(base_case, observe)
+    draft = regime_consumer.CaseFileTurnOutput(proposals=[
+        regime_consumer.CaseFileProposal(
+            kind="no_action", reason="Inspect returned work", evidence_refs=[],
+            case_file_item_ids=[f"facts:meeting_action_ticket:{actions['runnable'][0]['ticket_id']}"],
+        )
+    ])
+    revision_prompt = regime_consumer.build_proposal_case_prompt(
+        {"persona_id": pid, "mandate": "m"}, observe, cycle_case, draft, {0: proposal_case})
+    assert len(revision_prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    proposal_cases_json = json.loads(revision_prompt.split("ProposalCaseFiles: ", 1)[1])
+    for item in proposal_cases_json["0"]["groups"]["facts"]["items"]:
+        tid = item["subject_fields"]["ticket_id"]
+        assert item["subject_fields"]["review_decision"] == {
+            "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].review_decision"
+        }
+        assert item["subject_fields"]["prior_submission"] == {
+            "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].prior_submission"
+        }
+
+
+def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_real_client_and_broker(
+    system, tmp_path, monkeypatch
+):
+    """P0-B: actual daily caller wires owner-authenticated tenant & original snapshot_id/profile_revision."""
+    from fastapi.testclient import TestClient
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_AGENT_TOOL_PROFILE,
+        PERSONA_TOOL_PROFILE_REVISION,
+        persona_agent_runtime_policy,
+    )
+    from integrations.openclaw.persona_ooda_runtime import AdapterToolBrokerClient
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+        create_app as create_persona_app,
+    )
+
+    controller, state, owner, _ = system
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_snapshots.json")
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-daily-v1",
+            persona_id="persona-cycle-test",
+            capabilities=["research_note"],
+            effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-01T00:00:00Z",
+            metadata={
+                "tenant_id": TENANT_A,
+                "canonical_write_authority": "persona_service",
+                "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
+            },
+        )
+    )
+    controller.owners._action_capability_owner = cap_owner
+
+    # Wire real Persona write_owner HTTP app + real PersonaToolBroker + real AdapterToolBrokerClient.
+    monkeypatch.setenv("PERSONA_SERVICE_TOKEN", "daily-persona-svc-token")
+    persona_app = create_persona_app(owner=owner, capability_owner=cap_owner)
+    persona_client = TestClient(persona_app)
+    owner_reads = []
+
+    def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None):
+        params = {"run_purpose": run_purpose}
+        if snapshot_id:
+            params["snapshot_id"] = snapshot_id
+        owner_reads.append((persona_id, tenant_id, run_purpose, snapshot_id))
+        resp = persona_client.get(
+            f"/api/personas/{persona_id}/action-capability",
+            params=params,
+            headers={"Authorization": "Bearer daily-persona-svc-token", "X-Tenant-Id": tenant_id},
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    def gateway_catalog_get(agent_id: str, *, session_key: str = ""):
+        return {
+            "status": "ok",
+            "runner": "anthropic/claude-sonnet-4-6",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:gw-daily-test",
+            "tools": [
+                {
+                    "name": t,
+                    "server_id": "openclaw-gateway-core" if t == "read" else "pantheon-persona-tools",
+                    "version": "2026.7.1" if t == "read" else "0.2.0",
+                    "schema_digest": f"sha256:{t}",
+                }
+                for t in PERSONA_AGENT_TOOL_PROFILE["allow"]
+            ],
+        }
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "openclaw-gateway-adapter"))
+    from persona_tool_broker import BrokerConfig, PersonaToolBroker
+
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="daily-broker-tok",
+            registry_ttl_seconds=0.0,
+            state_path=str(tmp_path / "daily_broker.sqlite3"),
+        ),
+        agent_lookup=lambda aid: (
+            {"id": aid, "tools": persona_agent_runtime_policy()["tools"]}
+            if aid == "persona-cycle-test"
+            else None
+        ),
+        memory_get=lambda *a, **kw: {"hits": []},
+        capability_get=capability_get,
+        gateway_catalog_get=gateway_catalog_get,
+    )
+
+    registered_payloads = []
+
+    def real_client_post(url: str, body: bytes, headers: dict, timeout: float) -> bytes:
+        payload = json.loads(body.decode("utf-8"))
+        registered_payloads.append(payload)
+        reg = broker.register_run(
+            payload["persona_id"],
+            payload["purpose"],
+            payload["session_user"],
+            tenant_id=payload.get("tenant_id"),
+            snapshot_id=payload.get("snapshot_id"),
+            profile_revision=payload.get("profile_revision"),
+        )
+        return json.dumps({"status": "ok", "run": reg}).encode("utf-8")
+
+    client = AdapterToolBrokerClient("http://adapter.local", "fixture-adapter-token", post=real_client_post)
+    client.run_record = broker.run_record  # type: ignore[method-assign]
+    controller.tool_broker = client
+
+    captured_snapshot = {}
+
+    def runner(persona_id: str, prompt: str, *, session_user: str):
+        # Advance the owner to snap-daily-v2 AFTER run registration to prove the session stays bound to snap-daily-v1.
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                actor_id="operator",
+                snapshot_id="snap-daily-v2",
+                persona_id="persona-cycle-test",
+                capabilities=["research_note"],
+                effective_tools=["read"],
+                effective_workflows=["persona_daily_cycle"],
+                generated_at="2026-12-02T00:00:00Z",
+                metadata={
+                    "tenant_id": TENANT_A,
+                    "canonical_write_authority": "persona_service",
+                    "profile_revision": "persona-tool-profile-v3",
+                },
+            )
+        )
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        auth_headers = "Bearer daily-broker-tok"
+        # Authorize and call persona_capability_snapshot through the broker.
+        auth = broker.handle(
+            authorization=auth_headers,
+            body={
+                "tool": "persona_capability_snapshot",
+                "agent_id": persona_id,
+                "run_id": "gw-daily-1",
+                "session_key": session_key,
+                "tool_call_id": "tc-snap-1",
+                "params": {},
+            },
+            authorize_only=True,
+        )
+        assert auth.status_code == 200
+        snap_resp = broker.handle(
+            authorization=auth_headers,
+            body={
+                "tool": "persona_capability_snapshot",
+                "agent_id": persona_id,
+                "run_id": "gw-daily-1",
+                "session_key": session_key,
+                "tool_call_id": "tc-snap-1",
+                "params": {},
+            },
+        )
+        assert snap_resp.status_code == 200
+        captured_snapshot["result"] = snap_resp.body["result"]
+        # Record a valid proposal so _brokered_turn completes cleanly.
+        for tc_id, tool_name, params in (
+            ("tc-mem-1", "persona_memory_recall", {"query": "daily", "bank": "own"}),
+            (
+                "tc-prop-1",
+                "persona_proposal_submit",
+                {
+                    "kind": "no_action",
+                    "reason": "Hold",
+                    "evidence_refs": [],
+                    "none_applicable_reason": "Nothing to change.",
+                },
+            ),
+        ):
+            a = broker.handle(
+                authorization=auth_headers,
+                body={
+                    "tool": tool_name,
+                    "agent_id": persona_id,
+                    "run_id": "gw-daily-1",
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+                authorize_only=True,
+            )
+            assert a.status_code == 200
+            c = broker.handle(
+                authorization=auth_headers,
+                body={
+                    "tool": tool_name,
+                    "agent_id": persona_id,
+                    "run_id": "gw-daily-1",
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+            assert c.status_code == 200
+        return SimpleNamespace(
+            status="completed",
+            persona_id=persona_id,
+            decision="done",
+            response_id="gw-daily-1",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = runner
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+    _, output, _ = controller._brokered_turn(persona, "daily prompt")
+    assert len(output.proposals) == 1
+    assert registered_payloads == [
+        {
+            "persona_id": "persona-cycle-test",
+            "purpose": "daily_cycle",
+            "session_user": registered_payloads[0]["session_user"],
+            "tenant_id": TENANT_A,
+            "snapshot_id": "snap-daily-v1",
+            "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
+        }
+    ]
+    assert owner_reads == [("persona-cycle-test", TENANT_A, "daily_cycle", "snap-daily-v1")]
+    res = captured_snapshot["result"]
+    assert res["catalog_status"] == "verified", res
+    assert res["snapshot_id"] == "snap-daily-v1"
+    assert res["tenant_id"] == TENANT_A
+    assert res["profile_revision"] == PERSONA_TOOL_PROFILE_REVISION
+    assert res["degraded_reasons"] == []
+    assert {e["capability_id"] for e in res["effective"]} == set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+
+
+def test_daily_run_capability_binding_fails_closed_on_mismatched_tenant_or_cross_tenant_snapshot(
+    system, tmp_path
+):
+    """Forged/mismatched tenant or cross-tenant snapshot never binds; missing owner evidence stays unknown."""
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+    )
+
+    controller, _, owner, _ = system
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_neg.json")
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-other-tenant",
+            persona_id="persona-cycle-test",
+            capabilities=["research_note"],
+            effective_tools=["read"],
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-01T00:00:00Z",
+            metadata={
+                "tenant_id": "tenant-b",
+                "canonical_write_authority": "persona_service",
+                "profile_revision": "rev-other",
+            },
+        )
+    )
+    controller.owners._action_capability_owner = cap_owner
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+
+    # 1. Cross-tenant snapshot is rejected while owner-authenticated tenant remains bound.
+    assert controller.owners.run_capability_binding(persona) == {"tenant_id": TENANT_A}
+
+    # 2. Forged/mismatched caller tenant_id fails closed completely (returns empty binding).
+    forged = {**persona, "tenant_id": "tenant-forged"}
+    assert controller.owners.run_capability_binding(forged) == {}
+
+    # 3. Missing/unknown persona fails closed completely.
+    assert controller.owners.run_capability_binding({"persona_id": "ghost", "tenant_id": TENANT_A}) == {}

@@ -42,6 +42,10 @@ from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_dev_paired_readonly_qa as base  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from acceptance.trading_pulse_facts import (  # noqa: E402
+    fill_rate_facts, ledger_currency, pnl_definition, pnl_groups, source_stale,
+)
 
 Unproven = base.Unproven
 
@@ -96,8 +100,9 @@ def _is_probe(persona: Mapping[str, Any]) -> bool:
     root = str(Path(__file__).resolve().parents[1])
     if root not in sys.path:
         sys.path.insert(0, root)
+    from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source  # noqa: PLC0415
     from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona  # noqa: PLC0415
-    return bool(is_probe_or_test_persona(persona))
+    return bool(non_trading_identity_source(persona) or is_probe_or_test_persona(persona))
 
 
 Probe = Callable[[Mapping[str, Any]], bool]
@@ -259,20 +264,21 @@ class Caller:
             meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
             symbol, missing = self._strategy_symbol(bff, b, meta, spec_cache)
             fills = raw.get("ledger_fill_count", raw.get("total_trades"))
-            details = raw.get("fill_rate_details") if isinstance(raw.get("fill_rate_details"), dict) else {}
             period = _pnl_period(raw)
+            currency, conflict = ledger_currency(raw, bid)
+            if conflict:
+                raise Unproven("raw_pnl_currency_ledger_mismatch", "raw PnL currency contradicts independent ledger facts")
             row = {
                 "persona_id": pid, "persona_name": str(person.get("name") or ""), "runtime_id": runtime,
                 "binding_id": bid, "underlying_symbol": str(symbol or ""), "stage": stage,
                 "ledger_fill_count": _number(fills), "pnl": _number(raw.get("pnl")),
-                "pnl_currency": raw.get("pnl_currency") if isinstance(raw.get("pnl_currency"), str) else None,
+                "pnl_currency": currency,
                 "pnl_period": period,
-                "filled_quantity": _number(details.get("numerator")),
-                "requested_quantity": _number(details.get("denominator")),
+                "pnl_period_start_at": raw.get("pnl_period_start_at"),
+                "pnl_period_end_at": raw.get("pnl_at"), "pnl_definition": pnl_definition(raw),
+                "source_status": "stale" if source_stale(raw) else "available",
+                **fill_rate_facts(raw, symbol),
             }
-            unit = raw.get("quantity_unit") or details.get("quantity_unit")
-            if unit:
-                row["quantity_unit"] = unit
             if not row["persona_name"]:
                 raise Unproven("identity_missing", f"persona name is missing for operator row {runtime}")
             if not row["underlying_symbol"]:
@@ -284,18 +290,7 @@ class Caller:
         people_after, bindings_after = self._roster(bff)
         if people_after != people or bindings_after != bindings:
             raise Unproven("roster_changed_during_read", "registry roster changed while the witness was read")
-        groups: dict[tuple, dict] = {}
-        for r in rows:
-            if r["pnl_currency"] and r["pnl_period"]:
-                g = groups.setdefault((r["stage"], r["pnl_currency"], r["pnl_period"]),
-                                      {"covered": set(), "eligible": set(), "value": 0.0})
-                g["eligible"].add(r["persona_id"])
-                if r["pnl"] is not None:
-                    g["covered"].add(r["persona_id"])
-                    g["value"] += r["pnl"]
-        pnl_groups = [{"stage": k[0], "currency": k[1], "period": k[2], "value": g["value"],
-                       "covered_persona_count": len(g["covered"]), "eligible_persona_count": len(g["eligible"])}
-                      for k, g in sorted(groups.items()) if g["covered"]]
+        groups = pnl_groups([{**r, "raw": ledger[r["runtime_id"]]} for r in rows])
         return {
             "tenant_id": tenant, "captured_at": self.now().isoformat(),
             "provenance": [
@@ -303,7 +298,7 @@ class Caller:
                 {"source": "ledger:/api/v1/telemetry/{runtime}/summary", "sha256": _digest(ledger)},
                 {"source": "strategy:/api/v1/knowledge/strategy-specs/{strategy_id}", "sha256": _digest(spec_cache)},
             ],
-            "rows": rows, "excluded": excluded, "pnl_groups": pnl_groups,
+            "rows": rows, "excluded": excluded, "pnl_groups": groups,
         }
 
     def build_history(self, bff: str, sources: dict) -> dict:

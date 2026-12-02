@@ -303,6 +303,35 @@ def _make_bff_client(
     return TestClient(app)
 
 
+@pytest.mark.parametrize("summary", [False, True])
+def test_alpha_factory_summary_and_previous_release_full_rows(monkeypatch, summary):
+    from acceptance.test_discovery_pipeline_day import NOW, hosted_shape_template_rows
+    from acceptance import discovery_pipeline_day as probe
+    from services.research.alpha_templates import summarize_alpha_template_evaluation
+
+    rows = hosted_shape_template_rows()
+    if summary:
+        for row in rows:
+            row["evaluation"] = summarize_alpha_template_evaluation(row["evaluation"])
+            row["evaluation_detail"] = "summary"
+            row["evaluation_detail_path"] = "/api/research/alpha-templates/evaluations/" + row["template_id"]
+    client = _make_bff_client(monkeypatch, http_get=_owner_router([], templates=rows))
+    response = client.get("/bff/alpha-factory?page_size=1", headers=_auth_headers())
+    assert response.status_code == 200
+    board = response.json()
+    assert board["meta"]["surfaces"]["alpha_factory_templates"]["status"] == "ok"
+    assert board["data"]["counts"]["templates_registered"]["value"] == 182
+    assert board["data"]["counts"]["templates_evaluated"]["value"] == 171
+    evaluated = [r for r in board["data"]["templates"] if r["evaluation"]]
+    assert len(evaluated) == 171
+    assert ("per_symbol" not in evaluated[0]["evaluation"]) == summary
+    if summary:
+        assert evaluated[0]["evaluation_detail"] == "summary"
+        assert evaluated[0]["evaluation_detail_path"]
+    for check in (probe.stage_governed_market_dataset, probe.stage_templates_evaluated):
+        assert check(board, NOW)["status"] == "passed"
+
+
 def test_alpha_factory_builds_cards_from_owner_route_with_hosted_shapes(monkeypatch) -> None:
     calls: List[str] = []
     monkeypatch.setenv("PANTHEON_SOURCE_INGEST_API_URL", "http://source-ingest.local")

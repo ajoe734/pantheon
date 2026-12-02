@@ -335,15 +335,19 @@ def build_dataset_resolver(env: Mapping[str, str],
             raise governed.GovernedMarketDatasetError(
                 "dataset_id_not_governed_market", f"{dataset_id!r} is neither a gmd- snapshot nor {LOGICAL_DATASET_IDS}")
         symbols = binding.get("symbols")
+        whole_market = _whole_market_binding(binding)
         dataset = governed.resolve_governed_dataset(
-            symbols=list(symbols) if symbols else None, snapshot_id=pinned, strategy_id=dataset_id,
+            symbols=None if whole_market else (list(symbols) if symbols else None),
+            snapshot_id=pinned, strategy_id=dataset_id,
             now=now, env=env)
         snapshot = dataset["dataset_id"]
         resolved = {**dataset, "dataset_id": dataset_id, "snapshot_id": snapshot,
                     "source_dataset_refs": [f"daily_bars:{snapshot}"]}
-        if _whole_market_binding(binding):
+        if whole_market:
             from services.research.template_demand_search import market_from_dataset
 
+            if symbols and set(symbols) != {r["instrument"] for r in resolved["records"]}:
+                resolved["replaced_binding_symbols"] = list(symbols)
             resolved["candidate_pool_market"] = market_from_dataset(resolved, root=governed.store_root(env))
         return resolved
 

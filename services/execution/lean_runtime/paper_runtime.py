@@ -3876,6 +3876,8 @@ class PaperExecutionAlgorithm:
                     noop_meta = {
                         **base_metadata,
                         "no_trade_at_submission": True,
+                        "order_status": "not_submitted",
+                        "decision_status": "no_order",
                         "reason": "position_already_closed",
                         "reason_code": "position_already_closed",
                         "binding_limit": "position_already_closed",
@@ -3966,6 +3968,8 @@ class PaperExecutionAlgorithm:
                 noop_meta = {
                     **base_metadata,
                     "no_trade_at_submission": True,
+                    "order_status": "not_submitted",
+                    "decision_status": "no_order",
                     "reason": "position_already_closed",
                     "reason_code": "position_already_closed",
                     "binding_limit": "position_already_closed",
@@ -4108,6 +4112,8 @@ class PaperExecutionAlgorithm:
                 noop_meta = {
                     **base_metadata,
                     "no_trade_at_submission": True,
+                    "order_status": "not_submitted",
+                    "decision_status": "no_order",
                     "reason": nt_reason,
                     "reason_code": nt_reason,
                     "binding_limit": nt_reason,
@@ -7742,6 +7748,7 @@ class PaperRuntimeService:
             import hashlib
             from services.execution.lean_runtime.member_virtual_book import (
                 governed_admission_replay_source,
+                governed_official_open_source,
             )
 
             tenant_for_books = os.getenv("PANTHEON_TENANT_ID", "default")
@@ -7766,7 +7773,16 @@ class PaperRuntimeService:
                 entry_reader=_registry_entry,
                 tenant_id=(tenant_for_books.strip() or "default"),
             )
+            # Null opens of recorded marks are completed from the official daily bar of the same
+            # session (tw-official lineage only) on every observe and once at start-up, so rows
+            # written before this release are completed on the first pass after deploy
+            # (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201).
+            member_book_options["official_open_source"] = governed_official_open_source()
         self._member_virtual_books = MemberVirtualBooks(member_book_path, **member_book_options)
+        try:
+            self._member_virtual_books.complete_official_opens()
+        except Exception as exc:  # noqa: BLE001 - completion never blocks the runtime; retried on observe
+            log.warning("member book official open completion deferred: %s", type(exc).__name__)
         self._lifecycle_outbox = LifecycleTelemetryOutbox(resolved_lifecycle_path)
         try:
             self._lifecycle_chains = self._lifecycle_outbox.chains()

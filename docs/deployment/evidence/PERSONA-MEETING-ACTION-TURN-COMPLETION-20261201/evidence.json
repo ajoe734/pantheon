@@ -1,0 +1,179 @@
+{
+  "task_id": "PERSONA-MEETING-ACTION-TURN-COMPLETION-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC2 WP2.3 meeting-action execution/followthrough",
+  "source_summary": "Daily-only 180-second absolute HTTP deadline, explicit terminal success and safe failure classification; no replay of aborted broker proposals.",
+  "authority": {
+    "broker_proposals_are_execution": false,
+    "terminal_recovery_from_broker_record": false,
+    "research_cas_and_citations_preserved": true
+  },
+  "incident": {
+    "packet_id": "ooda-persona-774b342caefe38054b1f35e0c702c2c9acec7f1c8cbd7853681f7d297883c62c",
+    "proposals_recorded": 3,
+    "owner_attempts": 0,
+    "original_tickets_unchanged": true,
+    "proof": "original-ticket-state.json"
+  },
+  "hosted_evidence": {
+    "kind": "read_only_configuration_and_original_incident",
+    "runtime": "hosted-readonly-runtime.json",
+    "caller": "hosted-caller-readonly.json",
+    "next_genuine_run": "pending existing coordinator observation; not triggered by this task",
+    "acceptance_owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+    "deployed_claim": false,
+    "accepted_claim": false,
+    "broker_config": "hosted-broker-config-readonly.json"
+  },
+  "validation": [
+    {
+      "command": "RESEARCH_MEETING_TEST_DSN=<isolated test PostgreSQL> timeout 420 /tmp/claude2-review-venv/bin/python -m pytest -q -ra --disable-warnings integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py services/persona/test_pool_autonomy_cycle.py services/persona/test_lesson_cycle.py services/persona/test_risk_policy_draft.py services/consultation/tests/test_persona_meeting_action_loop.py services/research/tests/test_meeting_action_tickets.py",
+      "exit_code": 0,
+      "result": "451 passed, 4 skipped, 1209 warnings in 240.23s; all 6 real PostgreSQL Consultation lifecycle cases passed (direct/start/human plus legacy recovery).",
+      "log": "composition-combined.log",
+      "limitation": "Four existing real-registry regime cases skipped at controller test line 1562 because numpy is not installed; not counted passed."
+    },
+    {
+      "command": "timeout 300 /tmp/claude2-review-venv/bin/python -m pytest -q services/openclaw-gateway-adapter/tests",
+      "exit_code": 0,
+      "result": "341 passed, 3 warnings in 35.18s",
+      "log": "composition-adapter.log"
+    },
+    {
+      "command": "timeout 120 /tmp/claude2-review-venv/bin/python -m pytest -q services/persona/test_cron_ooda_closure.py services/persona/test_harness_cycle.py",
+      "exit_code": 0,
+      "result": "22 passed, 1 warning in 17.17s",
+      "log": "composition-closure-harness.log"
+    },
+    {
+      "command": "PYTHONPATH=/usr/lib/python3/dist-packages timeout 120 /tmp/claude2-review-venv/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+      "exit_code": 0,
+      "result": "3 passed in 37.24s",
+      "log": "composition-inventory.log"
+    },
+    {
+      "command": "timeout 90 /tmp/claude2-review-venv/bin/python -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py",
+      "exit_code": 0,
+      "result": "38 passed in 5.42s; non-daily clock regression corrected before final combined batch",
+      "log": "composition-runtime.log"
+    }
+  ],
+  "coverage": [
+    "normal registrar/cron/consume/HTTP/broker/Research-CAS/packet entry",
+    "two runnable original tickets and three independently validated proposals",
+    "deterministic 165-second completion under supported 180-second bound",
+    "actual HTTP timeout after proposals recorded: zero owner attempts/writes, originals open rev0",
+    "real HTTP and certificate-verified HTTPS slow headers/success bodies/error bodies",
+    "abort/cancel/incomplete/failed/late response and credential redaction",
+    "wrong persona/run/run_ref/citations fail closed",
+    "same-run replay does not buy model work; later normal run creates no duplicate note/action",
+    "existing execution read-only probe verify through existing owner regression test"
+  ],
+  "runtime_budget": {
+    "new_periodic_traffic": 0,
+    "new_jobs_services_tables_queues_stores": 0,
+    "daily_personas": 3,
+    "effective_schedule": "0 10 * * 1-5",
+    "poll_sleep_seconds": 120,
+    "whole_turn_seconds": 180,
+    "primary_three_persona_turn_seconds": 540,
+    "with_existing_optional_revision_seconds": 1080,
+    "broker_waits_three_primary_seconds": 90,
+    "broker_waits_with_revisions_seconds": 180,
+    "occupancy": "one existing synchronous reconciliation worker and cycle lock; other existing cycle stages have their own budgets",
+    "storage_manifest_entry": "/data/bff/ooda_packets.json",
+    "retention_days": 30,
+    "record_cap": 1000,
+    "hosted_retained_snapshots": 35,
+    "hosted_file_bytes": 3527686,
+    "hosted_index_bytes": 2958,
+    "measured_daily_compact_bytes": 370857,
+    "cleanup": "existing write-time and startup compaction; dedupe by packet_id and retain replay watermarks; unchanged identity count",
+    "effective_broker_run_ttl_seconds": 3600,
+    "prompt_utf8_byte_ceiling": 65536,
+    "prerequisite_projection_replay_daily_bytes": 226933,
+    "sizing_note": "370857 bytes/day is the original 12/01 hosted baseline; accepted #8183 projection replay is 226933 bytes/day. Neither is a post-deploy measurement. Existing writer cap/cleanup and this task occupancy remain unchanged.",
+    "test_database": "Single disposable postgres:16-alpine, task-only local port and tmpfs 256MiB; stopped and removed after terminal test collection. No hosted data or recurring work."
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 WP2.3",
+      "owner": "existing hosted acceptance coordinator",
+      "finding": "Original December 1 tickets intentionally untouched. Next genuine daily result, owner write and UI proof remain pending deployment.",
+      "disposition": "Retain in PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112; use existing meeting-action-followthrough/execution probes; no forced replay."
+    },
+    {
+      "class": "RC3 packet writer sizing",
+      "owner": "existing persona packet/storage owner",
+      "finding": "Historical manifest ~10 KB estimate is stale: Dec 1 packets ~122 KB compact each. Count/age retention is not a byte cap.",
+      "disposition": "Coordinator attach measured sizes to existing RC3 writer class; no new writer or retention change."
+    },
+    {
+      "class": "RC2/RC1 controller liveness",
+      "owner": "existing Persona controller/loop liveness owner",
+      "finding": "Heartbeat follows entire reconcile_once with 300s lease; three old 120s turns already exceeded it. New turn budget can make gap longer.",
+      "disposition": "Coordinator retain existing multi-stage heartbeat renewal obligation; no scheduler/renewal thread added here."
+    },
+    {
+      "class": "synchronous DNS transport limitation",
+      "owner": "existing gateway transport owner",
+      "finding": "Absolute socket deadlines reject late results but do not interrupt an OS DNS resolver stall.",
+      "disposition": "Record practical bound; verified target is hosted internal gateway, no detached resolver worker."
+    }
+  ],
+  "exploratory_checks": [
+    {
+      "result": "Initial pre-correction suite: 3 failed, 222 passed, 1 error; corrected stub kwargs, missing-call classification and installed TypeScript dev dependencies with npm ci --include=dev. Final suite passes."
+    },
+    {
+      "result": "An earlier exploratory 180s batch timed out while transport import/stubs were being corrected; not counted passed."
+    },
+    {
+      "result": "A repeat read-only cron/config snapshot hit its 20s collection bound; not counted passed. The earlier complete read-only snapshot and separate successful installed-caller read are the cited evidence."
+    }
+  ],
+  "read_only_acceptance_probes": [
+    "acceptance/probes/meeting-action-followthrough",
+    "docs/deployment/evidence/PERSONA-MEETING-ACTION-EXECUTION-20261123/probe.py"
+  ],
+  "validated_base_sha": "88edc824d72ccf1c18e96b0204b7f34d90b7c2c4",
+  "source_sha256": {
+    "integrations/openclaw/deadline_transport.py": "76f42791b77532e5f3b3f150f8f70794bad9fb36f74c978a8edc55b4891c7856",
+    "integrations/openclaw/persona_ooda_runtime.py": "7d949d1ee0f2420226bd847b968976b4b25ea110968aa03369b9e3e43b75ebf2",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "ecbeb41bc2e5e3c1f138452d32d1909d8e3e826eaa389df7773c5d6388fa2f50",
+    "services/persona/persona_cycle_controller.py": "b436b87f5454784a153a6f43aaa7a9966dcd5780c0ee5fdb66ee074a36e44b6e",
+    "services/persona/test_persona_cycle_controller.py": "b988dfa3194079e9112a51557660f68cdba28cefdd96f31ff8466e26e0715740",
+    "services/openclaw-gateway-adapter/assistant_openclaw_provider.py": "ebb861c47e49d4b06374f29a1d77a95f7cd29568f90bb4585aa8cdeb03e1217f"
+  },
+  "source_composition": {
+    "pr": 8183,
+    "approved_head": "12b41b1946797b88d1385bb62730f110eb3a1370",
+    "merge_commit": "75812f2d4e4e80c0d1b8279edddb62bf9e28e4cc",
+    "canonical_functional_milestone": "done (verified governed show; 2026-12-01T21:33:23Z)",
+    "composition_anchor": "63d210939",
+    "validated_source_commit": "257a524907b988fc7414fdac4aa771e2db8da2d0",
+    "preserved": "Unchanged in-budget canonical prompt bytes, positions/risk arrays, 65536-byte initial/revision ceiling, input/time reporting, original injected runner contracts and one is_turn_timeout/agent_turn_timeout classifier.",
+    "source_ready_for_independent_review": true,
+    "hosted_acceptance": "pending original natural daily run; separate from source approval/merge"
+  },
+  "previous_validation": {
+    "ref": "8c88cd2aa858b56d51ccdaf4f037c967326c6df6:docs/deployment/evidence/PERSONA-MEETING-ACTION-TURN-COMPLETION-20261201/evidence.json",
+    "note": "Earlier 230/36 tests and precomposition checks are historical; final combined-source checks below supersede them."
+  },
+  "exploratory_validation": "composition-exploratory.json (failed first combined batch and missing-yaml collection; neither counted passed)",
+  "validation_log_sha256": {
+    "composition-combined.log": "30fe29a30047f25d1ce99d01d3d1425bb5cab4a9e9a4ff949bdc6738cbb139c4",
+    "composition-adapter.log": "21186511929471d45f54c0fce814fb2b5780768e53d9d93b84d9ee7e858e03fa",
+    "composition-closure-harness.log": "d979a36b390f3098626e5e64a892c8a528c0f086653d941bc58acd34afad4f15",
+    "composition-inventory.log": "585d962d0f58631d754f67901f2e14ae2a29fce24ee96c94dc8ab43cac5bcfb2",
+    "composition-runtime.log": "a6d6093e5338e12ffb37994ec0f05339b3f6ac65344f5e783d0140e1676f3348"
+  },
+  "post_validation_base_refresh": {
+    "previous_base": "75812f2d4e4e80c0d1b8279edddb62bf9e28e4cc",
+    "current_base": "88edc824d72ccf1c18e96b0204b7f34d90b7c2c4",
+    "upstream_delta": "PR #8178 changes only docs/operations/problem-register.md; all six tested source/test SHA256 and final logs rechecked unchanged.",
+    "reason": "Handoff correctly rejected 9b482ca43 because dev advanced; merge current base before new exact-head admission.",
+    "verification": "Source/log hash checks, JSON, scoped diff, whitespace and diff-budget; no runtime change requiring a test repeat."
+  }
+}

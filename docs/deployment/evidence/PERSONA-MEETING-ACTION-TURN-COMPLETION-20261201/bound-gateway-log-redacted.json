@@ -1,0 +1,28 @@
+{
+  "scope": "existing bound gateway run; whitelist only; no raw message text",
+  "events": [
+    {
+      "at": "2026-12-01T10:06:38.958",
+      "labels": [
+        "timeout",
+        "timeoutMs"
+      ],
+      "budgets": [
+        [
+          "timeoutMs=",
+          "2000"
+        ]
+      ]
+    },
+    {
+      "at": "2026-12-01T10:06:39.006",
+      "labels": [
+        "aborted",
+        "embedded run",
+        "error",
+        "Error"
+      ],
+      "budgets": []
+    }
+  ]
+}

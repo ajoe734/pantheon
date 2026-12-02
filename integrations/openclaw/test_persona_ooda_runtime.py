@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 from typing import Dict
 
 import persona_ooda_runtime as rt
@@ -62,6 +63,116 @@ def test_transport_failure_is_captured():
     assert turn.status == "error" and "connection refused" in (turn.error or "")
 
 
+def test_daily_whole_turn_budget_allows_slow_completion_and_discards_late_reply(monkeypatch):
+    from types import SimpleNamespace
+    clock = [0.0]
+    seen = []
+    monkeypatch.setattr(rt, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def post(url, body, headers, timeout):
+        seen.append(timeout)
+        clock[0] += 165
+        return json.dumps({"id": "resp-1", "status": "completed", "output": [
+            {"content": [{"type": "output_text", "text": "Two proposals submitted"}]}]}).encode()
+
+    turn = rt.run_persona_ooda_turn("p", "prompt", post=post, timeout_seconds=180, whole_turn_timeout=True)
+    assert turn.status == "completed" and turn.elapsed_ms == 165000 and turn.response_id == "resp-1"
+    late = rt.run_persona_ooda_turn("p", "prompt", post=post, timeout_seconds=160, whole_turn_timeout=True)
+    assert late.status == "error" and late.failure_reason == "agent_turn_timeout" and not late.decision
+    rt.run_persona_ooda_turn("p", "prompt", post=post)
+    assert seen == [180, 160, 120.0]  # other callers retain their existing socket timeout behavior
+
+
+@pytest.mark.parametrize("payload,reason", [
+    ({"status": "aborted"}, "agent_turn_timeout"),
+    ({"status": "cancelled"}, "turn_aborted"),
+    ({"status": "failed", "error": {"message": "Bearer PRIVATE"}}, "turn_failed"),
+    ({"status": "incomplete"}, "turn_incomplete"),
+    ({"status": "in_progress"}, "turn_incomplete"),
+    ({}, "turn_incomplete"),
+    ({"status": "completed", "incomplete_details": {"reason": "max_output_tokens"}}, "turn_incomplete"),
+    ({"status": "completed", "model": "openclaw/another-persona"}, "turn_identity_mismatch"),
+    ([], "turn_response_invalid"),
+])
+def test_daily_terminal_status_must_be_success_even_with_partial_text(payload, reason):
+    if isinstance(payload, dict):
+        payload["output"] = [{"content": [{"type": "output_text", "text": "PRIVATE partial proposal"}]}]
+    turn = rt.run_persona_ooda_turn("p", "prompt", whole_turn_timeout=True,
+                                   post=lambda *args: json.dumps(payload).encode())
+    assert turn.status == "error" and turn.failure_reason == reason and not turn.decision
+    assert "PRIVATE" not in json.dumps(turn.to_dict())
+
+
+@pytest.mark.parametrize("error,reason", [
+    (TimeoutError("SECRET token in URL"), "agent_turn_timeout"),
+    (__import__("urllib.error").error.URLError(TimeoutError("SECRET")), "agent_turn_timeout"),
+    (OSError("SECRET bearer"), "turn_transport_unavailable"),
+])
+def test_daily_failure_classification_redacts_exception_text(error, reason):
+    def post(*args):
+        raise error
+    turn = rt.run_persona_ooda_turn("p", "prompt", whole_turn_timeout=True, post=post)
+    assert turn.failure_reason == turn.error == reason
+    assert "SECRET" not in json.dumps(turn.to_dict())
+
+
+@pytest.mark.parametrize("secure", [False, True])
+@pytest.mark.parametrize("phase", ["headers", "body", "error_body"])
+def test_whole_turn_deadline_closes_actual_slow_drip_http(phase, secure, tmp_path, monkeypatch):
+    import threading
+    import ssl
+    import subprocess
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    disconnected = threading.Event()
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            try:
+                if phase == "headers":
+                    self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                else:
+                    self.send_response(504 if phase == "error_body" else 200)
+                    self.send_header("Content-Length", "100000")
+                    self.end_headers()
+                for _ in range(200):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    if disconnected.wait(0.01):
+                        break
+            except OSError:
+                disconnected.set()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if secure:
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", str(key), "-out", str(cert)],
+                       check=True, capture_output=True, timeout=15)
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(cert, key)
+        server.socket = server_context.wrap_socket(server.socket, server_side=True)
+        trusted = ssl.create_default_context(cafile=str(cert))
+        from integrations.openclaw import deadline_transport
+        monkeypatch.setattr(deadline_transport.ssl, "_create_default_https_context", lambda *args, **kwargs: trusted)
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        turn = rt.run_persona_ooda_turn("p", "prompt", timeout_seconds=0.1, whole_turn_timeout=True,
+                                       gateway_url=f"{'https' if secure else 'http'}://127.0.0.1:{server.server_port}")
+        assert turn.status == "error" and turn.failure_reason == "agent_turn_timeout"
+        assert disconnected.wait(3), "deadline must close the request, aborting gateway work"
+    finally:
+        disconnected.set()
+        server.shutdown()
+        worker.join(5)
+        server.server_close()
+        assert not worker.is_alive()
+
+
 def test_brokered_prompt_names_the_tools_and_has_no_json_reply_contract():
     p = rt.build_brokered_cycle_prompt({"persona_id": "persona-crypto", "mandate": "m"}, {"pool": {}})
     for tool in ("persona_memory_recall", "persona_mental_model_read", "persona_proposal_submit"):
@@ -108,6 +219,104 @@ def test_broker_client_registers_and_reads_the_run_record_with_the_service_token
                       {"persona_id": "persona-crypto", "purpose": "daily_cycle", "session_user": "u-1"}, "svc")]
     with __import__("pytest").raises(rt.ToolBrokerUnavailable):
         rt.AdapterToolBrokerClient("http://adapter:1", "", post=post).register_run("p", "daily_cycle", "u")
+
+
+@pytest.mark.parametrize("read_timeout", [15.0, 2.0])
+def test_broker_registration_deadline_does_not_extend_record_reads(monkeypatch, read_timeout):
+    from io import BytesIO
+    calls = []
+
+    def register(req, *, timeout, deadline):
+        assert timeout == rt.BROKER_REGISTER_TIMEOUT_SECONDS
+        calls.append((req.method, deadline - rt.time.monotonic()))
+        return BytesIO(b'{"run":{"run_ref":"ptr-1"}}')
+
+    def read(req, timeout):
+        calls.append((req.method, timeout))
+        return BytesIO(b'{"record":{"run_ref":"ptr-1"}}')
+
+    monkeypatch.setattr(rt, "_urlopen_with_deadline", register)
+    monkeypatch.setattr(rt.urllib.request, "urlopen", read)
+    client = rt.AdapterToolBrokerClient("http://adapter:1", "svc", timeout_seconds=read_timeout)
+    assert rt.BROKER_REGISTER_TIMEOUT_SECONDS >= 90
+    assert client.register_run("p", "daily_cycle", "u") == {"run_ref": "ptr-1"}
+    assert client.run_record("ptr-1") == {"run_ref": "ptr-1"}
+    assert calls[0][0] == "POST"
+    assert calls[0][1] == pytest.approx(rt.BROKER_REGISTER_TIMEOUT_SECONDS, abs=0.01)
+    assert calls[1] == ("GET", read_timeout)
+
+
+def test_broker_registration_actual_http_deadline(monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            release.wait(2)
+            self.close_connection = True
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    monkeypatch.setattr(rt, "BROKER_REGISTER_TIMEOUT_SECONDS", 0.05)
+    try:
+        client = rt.AdapterToolBrokerClient(f"http://127.0.0.1:{server.server_port}", "svc")
+        with pytest.raises(rt.ToolBrokerUnavailable, match="^broker_unreachable:TimeoutError$"):
+            client.register_run("p", "daily_cycle", "u")
+    finally:
+        release.set()
+        server.shutdown()
+        worker.join(5)
+        server.server_close()
+        assert not worker.is_alive()
+
+
+def test_broker_client_register_run_wires_optional_capability_binding_and_preserves_legacy_3_fields():
+    calls = []
+
+    def post(url, body, headers, timeout):
+        payload = json.loads(body)
+        calls.append(payload)
+        return json.dumps({"status": "ok", "run": {"run_ref": f"ptr-{len(calls)}"}}).encode()
+
+    client = rt.AdapterToolBrokerClient("http://adapter:1/", "svc", post=post)
+    # Full trusted binding serialized onto the single registration path.
+    assert client.register_run(
+        "persona-crypto",
+        "daily_cycle",
+        "u-bound",
+        tenant_id="tenant-a",
+        snapshot_id="snap-v1",
+        profile_revision="persona-tool-profile-v2",
+    ) == {"run_ref": "ptr-1"}
+    assert calls[-1] == {
+        "persona_id": "persona-crypto",
+        "purpose": "daily_cycle",
+        "session_user": "u-bound",
+        "tenant_id": "tenant-a",
+        "snapshot_id": "snap-v1",
+        "profile_revision": "persona-tool-profile-v2",
+    }
+    # Blank/None optional fields are omitted (never send empty strings; exact legacy 3-field payload).
+    assert client.register_run(
+        "persona-crypto",
+        "daily_cycle",
+        "u-legacy",
+        tenant_id="   ",
+        snapshot_id=None,
+        profile_revision="",
+    ) == {"run_ref": "ptr-2"}
+    assert calls[-1] == {
+        "persona_id": "persona-crypto",
+        "purpose": "daily_cycle",
+        "session_user": "u-legacy",
+    }
 
 
 def test_blocked_tools_report_and_backend_actually_used_are_named():
@@ -185,3 +394,155 @@ def test_context_overflow_is_a_named_turn_error():
 
     turn = rt.run_persona_ooda_turn("p", "x", token="t", post=refused)
     assert turn.status == "error" and turn.error == rt.TURN_CONTEXT_OVERFLOW
+
+
+# --- PERSONA-CYCLE-TURN-INPUT-BYTE-BUDGET-20261201 --------------------------
+def _daily_runtime(days):
+    from datetime import date, timedelta
+    rows = []
+    for i in range(days):
+        stamp = (date(2026, 1, 1) + timedelta(days=i)).isoformat() + "T10:00:00Z"
+        rows.append({"as_of": stamp, "equity": 1_000_000, "drawdown": -0.01,
+                     "limits": {"gross": 2, "net": 1, "breaches": ["gross", "net"]},
+                     "breaches": ["gross", "net"],
+                     "evidence": "r" * 1710})
+    assert 1800 < len(json.dumps(rows[0])) < 2000
+    return {"runtime_id": "runtime-hosted-shape", "_marks_by_symbol": {"2330": "i" * 10212},
+            "positions": [{"instrument_id": instrument, "quantity": 100, "average_price": 900,
+                           "last_known_mark_price": 920, "last_known_mark_as_of": "2026-12-01T07:00:00Z",
+                           "realized_pnl": 100, "unrealized_pnl": 2000,
+                           "last_known_mark_lineage": {"source_ref": f"marks://{instrument}/2026-12-01", "data": "m" * 8578}}
+                          for instrument in ("2330.TW", "2317.TW", "2454.TW")],
+            "last_lifecycle_identity": {"event_id": "e", "metadata": {"data": "x" * 8428}},
+            "pool_risk_snapshots": rows,
+            "pool_observations": [{"as_of": r["as_of"], "equity": r["equity"]} for r in rows],
+            "instrument_counterfactuals": [{"as_of": r["as_of"], "pnl": 2, "data": "c" * 350} for r in rows],
+            "future_daily_series": [{"as_of": r["as_of"], "value": 5} for r in rows]}
+
+
+def test_ninety_day_prompt_plateaus_and_retains_decision_values():
+    from services.persona.persona_cycle_controller import build_case_file_prompt
+    runtime = _daily_runtime(90)
+    original = json.dumps(runtime, ensure_ascii=False)
+    projected = rt.bound_observe({"telemetry": [runtime]})
+    summary = projected["telemetry"][0]
+    assert not any(k.startswith("_") for k in summary)
+    assert len(summary["positions"]) == len(runtime["positions"]) == 3
+    assert "positions_elided" not in summary
+    for position, original_position in zip(summary["positions"], runtime["positions"]):
+        assert {k: v for k, v in position.items() if k != "last_known_mark_lineage"} == {
+            k: v for k, v in original_position.items() if k != "last_known_mark_lineage"}
+        assert position["last_known_mark_lineage"] == {
+            "source_ref": original_position["last_known_mark_lineage"]["source_ref"],
+            "sha256": rt._digest(original_position["last_known_mark_lineage"])}
+    assert summary["pool_risk_snapshots"][-1] == runtime["pool_risk_snapshots"][-1]
+    for key in ("pool_risk_snapshots", "pool_observations", "instrument_counterfactuals", "future_daily_series"):
+        assert len(summary[key]) == rt.DAILY_SERIES_KEPT <= 5
+        elided = summary[key + "_elided"]
+        assert elided["length"] == 90
+        assert elided["first_as_of"] == runtime[key][0]["as_of"]
+        assert elided["last_as_of"] == runtime[key][-1]["as_of"]
+        assert elided["source_ref"] == "telemetry://runtime-summaries/runtime-hosted-shape"
+    assert json.dumps(runtime, ensure_ascii=False) == original
+    assert rt.bound_observe(projected) == projected
+    sizes = [len(build_case_file_prompt({"persona_id": "p", "mandate": "完整 mandate"},
+                                       {"telemetry": [_daily_runtime(n)]}, {"groups": {}}).encode("utf-8"))
+             for n in (rt.DAILY_SERIES_KEPT + 1, 10, 90)]
+    assert max(sizes) < rt.TURN_INPUT_BYTES_BUDGET == 65536
+    # Counts gain at most one digit; no daily payload accumulates after the kept window.
+    assert max(sizes) - min(sizes) <= 4
+
+
+def test_daily_tail_cut_is_only_for_top_level_series_and_never_positions():
+    runtime = _daily_runtime(10)
+    # Even dated positions are current holdings, not daily history.
+    for position in runtime["positions"]:
+        position["as_of"] = "2026-12-01T10:00:00Z"
+    dated_rows = [{"as_of": f"2026-11-{day:02d}", "value": day} for day in (1, 2, 3)]
+    runtime["pool_risk_snapshots"][-1]["evidence_rows"] = dated_rows
+    runtime["limits"] = {"breaches": ["gross", "net"], "observations": dated_rows}
+    runtime["labels"] = ["first", "second", "third"]
+    runtime["large_list"] = list(range(rt.PACKET_LIST_BOUND + 1))
+    runtime["limits"]["large_list"] = runtime["large_list"]
+    summary = rt.bound_observe({"telemetry": [runtime]})["telemetry"][0]
+    assert [p["instrument_id"] for p in summary["positions"]] == ["2330.TW", "2317.TW", "2454.TW"]
+    assert all(p["as_of"] == "2026-12-01T10:00:00Z" for p in summary["positions"])
+    assert "positions_elided" not in summary
+    assert summary["pool_risk_snapshots"][-1] == runtime["pool_risk_snapshots"][-1]
+    assert summary["limits"]["breaches"] == ["gross", "net"]
+    assert summary["limits"]["observations"] == dated_rows
+    assert summary["labels"] == runtime["labels"]
+    for container in (summary, summary["limits"]):
+        assert "large_list" not in container
+        assert container["large_list_elided"]["length"] == rt.PACKET_LIST_BOUND + 1
+    assert rt.bound_observe({"telemetry": [summary]})["telemetry"][0] == summary
+
+
+def test_december_first_hosted_shape_projects_below_twenty_thousand_bytes():
+    # Synthetic structural fixture, not a copied hosted packet or hosted acceptance.
+    runtime = _daily_runtime(10)
+    runtime["_fixture_padding"] = ""
+    observe = {"telemetry": [runtime]}
+    runtime["_fixture_padding"] = "p" * (76570 - len(json.dumps(observe["telemetry"]).encode()))
+    assert len(json.dumps(observe["telemetry"]).encode()) == 76570
+    projected = rt.bound_observe(observe)
+    assert len(json.dumps(projected["telemetry"]).encode()) < 20000
+    assert rt.bound_observe(projected) == projected
+
+
+def test_recursive_references_internal_fields_and_original_quarter_rules():
+    observe = _hosted_observe()
+    runtime = observe["telemetry"][0]
+    runtime["nested"] = {"_private": "hidden", "lineage": {"a": "blob"},
+                         "mark_refs": ["large-mark"], "custom_lineage": {"b": "blob"}, "scalar": 27}
+    runtime["last_lifecycle_identity"] = {"metadata": {"large": "blob"}, "event_id": "event"}
+    observe["other"] = {"_public_contract": "unchanged", "items": list(range(65))}
+    projected = rt.bound_observe(observe)
+    summary = projected["telemetry"][0]
+    assert "_private" not in summary["nested"]
+    for key in ("lineage", "mark_refs", "custom_lineage"):
+        assert summary["nested"][key] == {"source_ref": "telemetry://runtime-summaries/rt-3b65a843",
+                                           "sha256": rt._digest(runtime["nested"][key])}
+    assert summary["nested"]["scalar"] == 27
+    assert summary["last_lifecycle_identity"]["event_id"] == "event"
+    assert set(summary["last_lifecycle_identity"]["metadata"]) == {"source_ref", "sha256"}
+    assert len(summary["quarter_equity_observations_elided"]["last_valued"]) == rt.VALUED_POINTS_KEPT
+    assert projected["other"]["items_elided"]["length"] == 65
+    assert projected["other"]["_public_contract"] == "unchanged"
+    assert rt.bound_observe(projected) == projected
+
+
+def test_client_deadline_and_gateway_abort_are_named_without_raw_errors(monkeypatch):
+    import io
+    import urllib.error
+    from types import SimpleNamespace
+    failures = [TimeoutError("secret timeout detail"), urllib.error.URLError(TimeoutError()),
+                urllib.error.HTTPError("http://gateway", 500, "failed", {}, io.BytesIO(
+                    b'{"error":{"message":"This operation was aborted"}}')),
+                {"status": "failed", "error": {"message": "This operation was aborted"}},
+                {"result": {"meta": {"rawError": "This operation was aborted"}}},
+                {"status": "aborted", "output": [{"content": [{"type": "output_text", "text": "partial"}]}]}]
+    for failure in failures:
+        ticks = iter([1.0, 1.125])
+        monkeypatch.setattr(rt, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+        def post(*args):
+            if isinstance(failure, Exception):
+                raise failure
+            return json.dumps(failure).encode()
+        turn = rt.run_persona_ooda_turn("p", "prompt", post=post)
+        assert turn.status == "error" and turn.error == "agent_turn_timeout"
+        assert turn.elapsed_ms == 125
+        assert "secret" not in json.dumps(turn.to_dict())
+    assert not rt.is_turn_timeout({"output": [{"text": "An earlier trade was aborted"}]})
+
+
+def test_gateway_timeout_status_and_plain_abort_reply_are_named():
+    import urllib.error
+    for failure in (urllib.error.HTTPError("http://gateway", 504, "timeout", {}, None),
+                    {"output": [{"content": [{"type": "output_text", "text": "This operation was aborted"}]}]}):
+        def post(*args):
+            if isinstance(failure, Exception):
+                raise failure
+            return json.dumps(failure).encode()
+        turn = rt.run_persona_ooda_turn("p", "prompt", post=post)
+        assert turn.status == "error" and turn.error == "agent_turn_timeout"

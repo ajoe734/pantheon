@@ -61,22 +61,21 @@ def test_finmind_refresh_skipped_before_broker_publication_crons():
     fm = next(s for s in steps if s.get("id") == "finmind_refresh")
     cond = str(fm.get("if") or "")
 
-    def runs(schedule):
-        # Evaluate the simple `!=` / `&&` condition for a given schedule value.
-        expr = cond.replace("${{", "").replace("}}", "").strip()
-        parts = [p.strip() for p in expr.split("&&")]
-        for part in parts:
-            m = re.fullmatch(r"github\.event\.schedule != '([^']+)'", part)
-            assert m, f"unexpected condition term: {part}"
-            if schedule == m.group(1):
-                return False
-        return True
+    def runs(schedule, broker_window_open="true"):
+        expr = cond.removeprefix("${{").removesuffix("}}").strip()
+        expr = expr.replace("steps.broker_preflight.outputs.complete", "'false'")
+        expr = expr.replace("steps.plan.outputs.broker_window_open", repr(broker_window_open))
+        expr = expr.replace("github.event.schedule", repr(schedule))
+        expr = expr.replace("github.event_name", repr("workflow_dispatch" if schedule in (None, "") else "schedule"))
+        return eval(expr.replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
 
-    assert not runs("0 7 * * 1-5")
-    assert not runs("0 8 * * 1-5")
-    assert runs("30 10 * * 1-5")
-    assert runs("30 12 * * 1-5")
-    assert runs(None)  # workflow_dispatch
+    for schedule in ("0 7 * * 1-5", "0 8 * * 1-5", "30 10 * * 1-5", "30 12 * * 1-5"):
+        assert not runs(schedule, "true")
+        assert not runs(schedule, "false")
+    assert runs("30 11,13 * * 1-5", "true")
+    assert not runs("30 11,13 * * 1-5", "false")
+    assert runs("", "true")  # workflow_dispatch keeps the original short profile when window allows
+    assert not runs("", "false")  # suppressed in quiet/market windows without blocking normal refresh
 
 
 def test_workflow_strict_absence_of_hardcoded_ips_and_fallbacks():
@@ -3201,12 +3200,13 @@ def test_finmind_prepare_and_missing_secret_paths_exist():
     guard = script.index(
         '=~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation)$ && -z "${FINMIND_API_TOKEN:-}"'
     )
-    resolve = script.index("  resolve_bounded_source_refresh_active_symbols\n  if [[ \"${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}\" == \"tw-finmind-broker-daily-report\"")
+    resolve = script.index("  resolve_bounded_source_refresh_active_symbols\n  local broker_whole_market=false")
     assert guard < resolve
     assert '"skipped" "missing_credential"' in script[guard:guard + 600]
-    # SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127: the whole-market run comes before the per-symbol preflight.
-    assert resolve < script.index("    run_finmind_broker_whole_market || true\n", resolve) < script.index(
-        'preflight_output="$(check_taiwan_refresh_preflight', resolve)
+    # The default collector bypasses active-symbol freshness, then enters the bounded runtime before I/O.
+    hook = script.index("    run_finmind_broker_whole_market || true\n", resolve)
+    assert resolve < script.index('preflight_output="$(check_taiwan_refresh_preflight', resolve) < hook
+    assert script.index('manage_source_ingest_refresh_runtime "${steady_env}" "bounded"', resolve) < hook
 
 
 # --- COLLECTOR-STEADY-PULL-RESTORE-20261112: restore keeps the steady Collector pull ---
@@ -4091,3 +4091,296 @@ def test_chip_session_scheduler_proof_and_run_summary(tmp_path, monkeypatch, cap
     if expected_status == "not_yet_published":
         assert "::notice::Taiwan refresh" in summary
         assert "**Result: all statuses passing**" in summary
+
+
+# SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201: collection progress is not fresh and has a deadline.
+@pytest.mark.parametrize("hours,status,expected_ok", [
+    (1, "partial", True), (1, "provider_refused", True), (-1, "partial", False),
+    (-1, "provider_refused", False), (1, "failed", False),
+])
+def test_broker_progress_summary_fails_only_when_overdue(tmp_path, hours, status, expected_ok):
+    from scripts import tw_refresh_outcome_summary as summary
+    wm = {"collection_mode": "per_symbol", "status": status, "trade_date": "2026-11-30",
+          "symbols_done": 700, "symbols_total": 2000, "requests_made": 300,
+          "completion_due_at": (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()}
+    (tmp_path / "finmind-broker-refresh-outcome.json").write_text(json.dumps({
+        "status": "collecting", "reason": "window_exhausted", "broker_whole_market": wm}))
+    (tmp_path / "steady-restore-check.json").write_text(json.dumps({"status": "healthy"}))
+    rows, failures = summary.evaluate({"finmind_refresh": "success", "steady_check": "success"}, tmp_path)
+    assert (not failures) is expected_ok
+    row = next(r for r in rows if r["name"] == "tw_broker_top whole market")
+    assert "progress=700/2000" in row["reason"] and "due=" in row["reason"]
+    assert row["status"] == status
+
+
+def test_broker_only_resume_schedules_match_workflow_and_preserve_other_profile_budgets():
+    from scripts.tw_refresh_outcome_summary import BROKER_RESUME_SCHEDULES, plan_run
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+    steps = workflow["jobs"]["refresh"]["steps"]
+    schedules = {s["cron"] for s in (workflow.get("on") or workflow[True])["schedule"]}
+    allowed_now = datetime(2026, 12, 1, 11, 30, tzinfo=timezone.utc)
+    for cron in BROKER_RESUME_SCHEDULES:
+        assert cron in schedules
+        plan = plan_run(cron, True, now=allowed_now)
+        assert plan["profiles"] == ["tw-finmind-broker-daily-report"]
+        assert plan["broker_window_open"] is True
+        assert plan["max_records"] == 500
+        for step in steps:
+            if step.get("id") in {"refresh", "taifex_refresh", "chip_refresh", "finmind_fundamentals_refresh"}:
+                assert f"github.event.schedule != '{cron}'" in step["if"]
+    fm = next(s for s in steps if s.get("id") == "finmind_refresh")
+    assert "48 || 15" in fm["timeout-minutes"]
+    assert "2820 || 900" in fm["env"]["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"]
+    assert "2400 || 480" in fm["env"]["BROKER_WHOLE_MARKET_MAX_WALL_SECONDS"]
+    assert "steps.plan.outputs.broker_window_open == 'true'" in fm["if"]
+    assert "--broker-step-window" in fm["run"]
+    assert len(BROKER_RESUME_SCHEDULES) == 1
+    assert schedules == {"0 7 * * 1-5", "0 8 * * 1-5", "30 10 * * 1-5", "30 12 * * 1-5", "30 11,13 * * 1-5"}
+    for cron in ("30 10 * * 1-5", "30 12 * * 1-5"):
+        assert "tw-finmind-broker-daily-report" not in plan_run(cron, True, now=allowed_now)["profiles"]
+    assert "github.event.schedule == '30 11,13 * * 1-5'" in fm["if"]
+    acquire = next(s for s in steps if s.get("id") == "lease")
+    assert acquire["run"].index("--broker-lease-window") < acquire["run"].index("--ttl-seconds")
+    assert workflow["jobs"]["refresh"]["timeout-minutes"] == 150
+
+
+def test_delayed_broker_run_refuses_lease_before_quiet_window(monkeypatch, capsys):
+    from scripts import tw_refresh_outcome_summary as summary
+    class Delayed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(summary, "datetime", Delayed)
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 75
+    assert "not acquired" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stamp,allowed", [("2026-12-01T22:19:59+00:00", True),
+                                           ("2026-12-01T22:20:00+00:00", False)])
+def test_dedicated_broker_lease_admission_reserves_3900_seconds(monkeypatch, stamp, allowed):
+    from scripts import tw_refresh_outcome_summary as summary
+    class Delayed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+    monkeypatch.setattr(summary, "datetime", Delayed)
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == (0 if allowed else 75)
+
+
+def test_completed_broker_preflight_skips_lease_and_runtime(tmp_path):
+    import subprocess
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+    steps = workflow["jobs"]["refresh"]["steps"]
+    preflight = next(s for s in steps if s.get("id") == "broker_preflight")
+    assert steps.index(preflight) < next(i for i,s in enumerate(steps) if s.get("id") == "lease")
+    for step_id in ("lease", "finmind_refresh"):
+        assert "steps.broker_preflight.outputs.complete != 'true'" in next(s for s in steps if s.get("id") == step_id)["if"]
+    # Execute the actual workflow step, replacing only the remote transport. Both success and
+    # unknown/old-image/SSH-error outcomes must map to the right lease admission decision.
+    for rc, expected in ((0, "true"), (1, "false"), (124, "false")):
+        output, summary = tmp_path / f"out-{rc}", tmp_path / f"summary-{rc}"
+        shell = preflight["run"].replace("timeout 90 scripts/dev_vm_ssh.sh exec", "remote_probe")
+        shell = f"remote_probe() {{ cat >/dev/null; return {rc}; }}\n" + shell
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", shell], cwd=ROOT,
+            env={**os.environ, "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)},
+            capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        assert output.read_text().strip() == f"complete={expected}"
+
+
+# SOURCE-BROKER-REFRESH-DISPATCH-WINDOW-20261202: run 46770364252 regression (07:30/08:30 Taipei workflow_dispatch).
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "2026-12-01T23:30:35+00:00",  # Taipei Wed 07:30:35 (exact official run 46770364252 pre-lease timestamp)
+        "2026-12-02T00:30:00+00:00",  # Taipei Wed 08:30:00 (pre-open backup window)
+    ],
+)
+def test_workflow_dispatch_at_taipei_0730_and_0830_admits_normal_lease_and_suppresses_broker(
+    monkeypatch, capsys, stamp
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+
+    monkeypatch.setattr(summary, "datetime", Fixed)
+
+    # Empty schedule (workflow_dispatch) must NOT be blocked at pre-lease; normal refresh stays eligible.
+    assert summary.main(["--broker-lease-window", ""]) == 0
+    # Dedicated broker cron at the same protected time still refuses lease acquisition before acquire.
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 75
+    assert "Broker collection lease not acquired" in capsys.readouterr().out
+
+    # Planner suppresses the broker leg while preserving ordinary market, TAIFEX, chip, and fundamentals.
+    plan = summary.plan_run("", True)
+    assert plan["broker_window_open"] is False
+    assert "tw-finmind-broker-daily-report" not in plan["profiles"]
+    assert "storage.googleapis.com" not in str(plan["hosts"]).split(",")
+    for required in (
+        "tw-twse-tpex-official-market",
+        "tw-taifex-futures-options-chip",
+        "tw-official-twse-margin-balances",
+        "tw-official-tpex-margin-balances",
+        "tw-official-tpex-institutional-flow",
+        "tw-taifex-institutional-positions",
+        "tw-taifex-put-call",
+        "tw-taifex-tx-daily",
+    ):
+        assert required in plan["profiles"]
+    assert int(plan["max_records"]) >= 3000
+
+    # Broker phase boundary rejects execution in the protected window.
+    assert summary.main(["--broker-step-window", ""]) == 75
+
+
+@pytest.mark.parametrize(
+    ("stamp", "schedule", "expected_lease_rc", "expected_broker_open"),
+    [
+        # Dedicated broker crons at permitted windows (11:30Z, 13:30Z, 22:19:59Z) keep full 3900s admission.
+        ("2026-12-01T11:30:00+00:00", "30 11,13 * * 1-5", 0, True),
+        ("2026-12-01T13:30:00+00:00", "30 11,13 * * 1-5", 0, True),
+        ("2026-12-01T22:19:59+00:00", "30 11,13 * * 1-5", 0, True),
+        # Dedicated broker cron too late / protected refuses lease before acquire (exit 75).
+        ("2026-12-01T22:20:00+00:00", "30 11,13 * * 1-5", 75, True),  # 22:20Z fails 3900s lease, still >600s before 23:25Z
+        ("2026-12-01T23:15:00+00:00", "30 11,13 * * 1-5", 75, False),
+        ("2026-12-02T01:00:00+00:00", "30 11,13 * * 1-5", 75, False),
+        # Manual workflow_dispatch allows bounded short broker leg when 1500s (900s step + 600s restore) fits.
+        ("2026-12-01T11:30:00+00:00", "", 0, True),
+        ("2026-12-01T22:59:59+00:00", "", 0, True),
+        ("2026-12-01T23:00:00+00:00", "", 0, False),  # 23:00Z + 1500s crosses 23:25Z quiet window
+        ("2026-12-02T05:29:59+00:00", "", 0, False),  # weekday market window
+        ("2026-12-02T05:30:00+00:00", "", 0, True),   # weekday after close
+        # Non-broker close and fundamentals crons remain unaffected at all times.
+        ("2026-12-01T23:30:35+00:00", "0 7 * * 1-5", 0, False),
+        ("2026-12-01T23:30:35+00:00", "0 8 * * 1-5", 0, False),
+        ("2026-12-01T23:30:35+00:00", "30 10 * * 1-5", 0, False),
+        ("2026-12-01T23:30:35+00:00", "30 12 * * 1-5", 0, False),
+    ],
+)
+def test_broker_lease_and_step_window_boundaries_across_schedules(
+    monkeypatch, stamp, schedule, expected_lease_rc, expected_broker_open
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+
+    monkeypatch.setattr(summary, "datetime", Fixed)
+    assert summary.main(["--broker-lease-window", schedule]) == expected_lease_rc
+    assert summary.main(["--broker-step-window", schedule]) == (0 if expected_broker_open else 75)
+    plan = summary.plan_run(schedule, True)
+    assert plan["broker_window_open"] is expected_broker_open
+    assert ("tw-finmind-broker-daily-report" in plan["profiles"]) is expected_broker_open
+    if schedule in {"0 7 * * 1-5", "0 8 * * 1-5"}:
+        assert plan["finmind"] is False
+        assert int(plan["max_records"]) >= 3000
+    elif schedule in {"30 10 * * 1-5", "30 12 * * 1-5"}:
+        assert plan["finmind"] is True
+        assert int(plan["max_records"]) == 500
+
+
+@pytest.mark.parametrize(
+    "env_value",
+    [
+        "2026-12-01T11:30:00Z",      # stale/allowed timestamp must not bypass protected actual time
+        "2026-12-01T13:30:00+00:00", # second dedicated cron timestamp must not bypass protected actual time
+        "2026-12-01T11:30:00",       # naive timestamp must not raise or alter admission
+        "not-a-timestamp",           # malformed value must not raise or alter admission
+    ],
+)
+def test_production_broker_window_ignores_pantheon_refresh_now_env(monkeypatch, env_value):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    class FixedProtected(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, 23, 30, 35, tzinfo=timezone.utc)  # Taipei 07:30:35
+
+    monkeypatch.setattr(summary, "datetime", FixedProtected)
+    monkeypatch.setenv("PANTHEON_REFRESH_NOW", env_value)
+
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 75
+    assert summary.main(["--broker-lease-window", ""]) == 0
+    assert summary.main(["--broker-step-window", "30 11,13 * * 1-5"]) == 75
+    assert summary.main(["--broker-step-window", ""]) == 75
+    plan = summary.plan_run("", True)
+    assert plan["broker_window_open"] is False
+    assert "tw-finmind-broker-daily-report" not in plan["profiles"]
+
+    class FixedAllowed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, 11, 30, 0, tzinfo=timezone.utc)  # Taipei 19:30:00
+
+    monkeypatch.setattr(summary, "datetime", FixedAllowed)
+    monkeypatch.setenv("PANTHEON_REFRESH_NOW", "2026-12-01T23:30:35Z" if "11:30" in env_value else env_value)
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 0
+    assert summary.main(["--broker-step-window", ""]) == 0
+    assert summary.plan_run("", True)["broker_window_open"] is True
+
+
+# TW-REFRESH-DISPATCH-BROKER-WINDOW-SKIPS-BROKER-ONLY-20261202: exact timer slots (23:30Z, 00:25Z, 10:50Z)
+# and job-summary reason surfacing for closed broker windows.
+@pytest.mark.parametrize(
+    ("stamp", "broker_open"),
+    [
+        ("2026-12-01T23:30:00+00:00", False),
+        ("2026-12-02T00:25:00+00:00", False),
+        ("2026-12-02T10:50:00+00:00", True),
+    ],
+)
+def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch, capsys, stamp, broker_open):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+
+    monkeypatch.setattr(summary, "datetime", Clock)
+    assert summary.main(["--broker-lease-window", ""]) == 0
+    step_rc = summary.main(["--broker-step-window", ""])
+    assert step_rc == (0 if broker_open else 75)
+    out = capsys.readouterr().out
+    if not broker_open:
+        assert "broker window closed: quiet or market window" in out
+    plan = summary.plan_run("", True)
+    assert plan["broker_window_open"] is broker_open
+    assert ("tw-finmind-broker-daily-report" in plan["profiles"]) is broker_open
+    assert "tw-twse-tpex-official-market" in plan["profiles"]
+    assert "tw-taifex-futures-options-chip" in plan["profiles"]
+
+
+def test_summary_step_reason_surfaces_closed_broker_window_and_passes(tmp_path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    (tmp_path / "tw-refresh-outcome.json").write_text(
+        json.dumps({"status": "completed", "reason": "refreshed", "steady_restore_check": {"status": "healthy", "reason": ""}}),
+        encoding="utf-8",
+    )
+    summary_file = tmp_path / "summary.md"
+    rc = summary.main(
+        [
+            "--outcomes-dir",
+            str(tmp_path),
+            "--summary-file",
+            str(summary_file),
+            "--step",
+            "refresh=success",
+            "--step",
+            "finmind_refresh=skipped",
+            "--step-reason",
+            f"finmind_refresh={summary.BROKER_WINDOW_CLOSED_REASON}",
+            "--step",
+            "steady_check=success",
+        ]
+    )
+    assert rc == 0
+    table = summary_file.read_text(encoding="utf-8")
+    assert "| Execute bounded FinMind broker branch refresh | step | skipped | broker window closed: quiet or market window | yes |" in table
+    assert "**Result: all statuses passing**" in table
