@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager, nullcontext
@@ -256,19 +257,98 @@ def with_source_ingest_run(record: SourceRecord, ingest_run_id: str) -> SourceRe
     )
 
 
+# SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201: "full" restores the whole-file quick_check at open
+# (the behaviour before this task); "deferred" (default) checks the header and schema at open and runs the
+# whole-file check on a background thread after construction.
+DISTILLATION_QUEUE_OPEN_CHECK_ENV = "SOURCE_INGEST_DISTILLATION_QUEUE_OPEN_CHECK"
+_QUEUE_INTEGRITY_FAILED = "distillation queue integrity check failed; offline recovery required"
+
+
+def _log_queue_integrity(payload: dict[str, Any]) -> None:
+    import sys
+
+    try:
+        print(json.dumps({"event": "source_ingest_distillation_queue_integrity", **payload}, sort_keys=True),
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 class IngestDistillationJobQueue(DistillationJobQueue):
     """Reuse one thread-local connection per ingest batch, keeping every durable transaction.
 
     The queue's schema, FULL synchronous setting, identity checks, per-record
     commit/rollback and cross-process consumer API are inherited unchanged.
+
+    Open cost does not grow with the queue file: ``PRAGMA quick_check`` reads every page (about 532 MB on hosted
+    on 2026-11-30), so the open reads only the header and the schema (an unreadable or non-SQLite file still fails
+    construction) and the whole-file check runs on one daemon thread that the runtime starts after its warm-up.  A failed background check is
+    logged and fences the queue: every later connection raises the same ``offline recovery required`` error, so
+    admission reports ``admission_failed`` and controller catch-up remains the recovery path.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, open_check: str | None = None, **kwargs: Any) -> None:
+        import os
+        import threading
+
         self._ingest_connection: ContextVar[Any] = ContextVar("ingest_distillation_connection", default=None)
+        mode = (open_check or os.getenv(DISTILLATION_QUEUE_OPEN_CHECK_ENV, "deferred")).strip().lower()
+        self.open_check = mode if mode in ("full", "deferred") else "deferred"
+        self.integrity_state = "pending" if self.open_check == "deferred" else "ok"
+        self.integrity_error: str | None = None
+        self.integrity_check_s: float | None = None
+        self._integrity_thread: threading.Thread | None = None
+        self._integrity_start_lock = threading.Lock()
         super().__init__(*args, **kwargs)
+
+    def _open_integrity_check(self, connection: Any) -> None:
+        if self.open_check == "full":
+            super()._open_integrity_check(connection)
+            return
+        # Bounded: page 1 header plus the schema table.  "file is not a database" still raises here.
+        connection.execute("PRAGMA schema_version").fetchone()
+        connection.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+
+    def _background_integrity_check(self) -> None:
+        import time as _time
+
+        started = _time.monotonic()
+        try:
+            with DistillationJobQueue._connect(self) as connection:
+                DistillationJobQueue._open_integrity_check(self, connection)
+        except Exception as exc:  # noqa: BLE001 - recorded and fenced, never raised on the thread
+            self.integrity_error = f"{type(exc).__name__}: {exc}"[:300]
+            self.integrity_state = "failed"
+        else:
+            self.integrity_state = "ok"
+        self.integrity_check_s = round(_time.monotonic() - started, 3)
+        _log_queue_integrity({"state": self.integrity_state, "elapsed_s": self.integrity_check_s,
+                              "error": self.integrity_error, "path": str(self.path)})
+
+    def start_integrity_check(self) -> None:
+        """Start the whole-file check on one daemon thread (once).  The runtime calls this after its warm-up so the
+        page reads (minutes on a cold page cache: 111 s for 578 MB on the bench VM) never compete with start-up."""
+        import threading
+
+        with self._integrity_start_lock:
+            if self.open_check != "deferred" or self._integrity_thread is not None:
+                return
+            self._integrity_thread = threading.Thread(
+                target=self._background_integrity_check, name="distillation-queue-quick-check", daemon=True,
+            )
+            self._integrity_thread.start()
+
+    def wait_integrity_check(self, timeout: float | None = None) -> str:
+        self.start_integrity_check()
+        thread = self._integrity_thread
+        if thread is not None:
+            thread.join(timeout)
+        return self.integrity_state
 
     @contextmanager
     def _connect(self):
+        if self.integrity_state == "failed":
+            raise sqlite3.DatabaseError(_QUEUE_INTEGRITY_FAILED)
         active = self._ingest_connection.get()
         if active is not None:
             yield active
