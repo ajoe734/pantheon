@@ -4,9 +4,9 @@
   "reviewer": "Claude",
   "register_class": "RC2",
   "coordination_owner": "persona-loop owner 77b586b6",
-  "implementation_stage": "source_reader_inventory_revalidation",
+  "implementation_stage": "source_reader_inventory_ready_for_independent_review",
   "delivery": {
-    "source": "Existing PR #8274 includes account ledger and summary recovery plus the two integration fixtures authorized by Human/Ops on 2026-12-02. Independent Claude exact-head review and canonical integration remain required.",
+    "source": "Existing PR #8274 includes the account feature, authorized integration fixtures and one authorized runtime member-book inventory fingerprint refresh. Current dev b8f53982b80051c5f07f34007f3f0a76335b608a is included. Fresh independent Claude exact-head review and canonical integration remain required.",
     "anchor": "4e1077f0d",
     "merged": false,
     "hosted": "not deployed; no hosted acceptance performed",
@@ -21,7 +21,8 @@
       "849ae0fe5",
       "33d3a7d1d",
       "a94e33ad9670e6bf9f83407cf9bbd4fe2f43bd4d",
-      "978814a36"
+      "978814a36",
+      "a39f8a946"
     ]
   },
   "implemented": [
@@ -146,6 +147,26 @@
       "command": "timeout 300s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/execution",
       "exit_code": 0,
       "result": "1074 passed, 13 skipped, 103 warnings, 124 subtests passed in 229.58s. Complete execution suite includes runtime account carry, producer settlement, member-book and retired outbox regressions. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+    },
+    {
+      "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+      "exit_code": 0,
+      "result": "3 passed in 39.70s. Includes the complete live repository reader scan with zero guard errors; all three original Smoke regressions now pass. Terminal output and exit status collected."
+    },
+    {
+      "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "result": "379 passed, 2 skipped, 1 warning, 76 subtests passed in 40.32s. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+    },
+    {
+      "command": "timeout 300s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/execution",
+      "exit_code": 0,
+      "result": "1074 passed, 13 skipped, 103 warnings, 124 subtests passed in 236.06s. Includes complete runtime, producer settlement and member virtual-book scope. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-8274-storage-resume.json; python3 -m json.tool <task evidence>; git diff --check; /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help; decoded inventory comparison against a91cdef08",
+      "exit_code": 0,
+      "result": "Storage manifest passed=true, failures=[]; JSON/whitespace/probe CLI valid; every unrelated inventory field and row preserved. No hosted acceptance claim."
     }
   ],
   "runtime_budget": {
@@ -199,8 +220,8 @@
     }
   ],
   "review": {
-    "status": "source_revalidation_in_progress",
-    "reason": "Same PR #8274; current dev b8f53982b80051c5f07f34007f3f0a76335b608a merged without conflict. Fresh exact-head Claude review and normal canonical integration are required. Hosted completion remains pending; no hosted repair, deployment or capital operation performed."
+    "status": "source_ready_for_fresh_exact_head_review",
+    "reason": "Original three reader regressions and full scan pass, as do all prior execution/reconciler/Telemetry/acceptance-stage scopes. The inventory changes only the single authorized fingerprint; all other rows and fields are identical to a91cdef08. No scanner, test or workflow policy changes. Publish on the same PR #8274 with auto-merge disabled and hand off to Claude. No merged, deployed or accepted claim; original hosted track remains pending."
   },
   "ci_reader_inventory_handback": {
     "head": "11f585899a45ec38dfecac840353451afe1bc627",
@@ -215,7 +236,7 @@
     "audit": "books_dir is the parent of resolved_lifecycle_path, derived from an explicit lifecycle outbox path, the configured performance ledger path, or /data/runtime/lifecycle-outbox. The glob reads legacy runtime member-book files rather than repository test/evidence inputs. This task changes the branch guard to preserve persona books when the reconciler supplies a binding-scoped lifecycle path; the scanner correctly binds that guard into the fingerprint. No need to suppress scanning or alter product behavior.",
     "in_memory_proposal_guard_errors": [],
     "inventory_file_modified": true,
-    "required_followup": "Run the complete reader scan, three original regressions and prior test scope; publish the new exact head on PR #8274 and hand off to Claude. Preserve all pending original hosted witnesses.",
+    "required_followup": "Fresh independent Claude review on the new exact head and normal canonical integration after required checks. Original three-account/BFF/next-natural-replacement hosted acceptance remains pending.",
     "current_base": "b8f53982b80051c5f07f34007f3f0a76335b608a",
     "live_path_verification": {
       "method": "Read-only SSH docker inspect of the current dev paper-fleet-reconciler, selecting only PANTHEON_PERFORMANCE_STATE_ROOT and mount metadata; exit 0.",
@@ -227,7 +248,30 @@
       },
       "conclusion": "Reconciler supplies binding-scoped lifecycle outbox paths under this mounted root. books_dir is that parent, and the glob reads legacy runtime member books outside the repository build context. Existing audited_non_reader disposition retained.",
       "no_hosted_write": true
-    }
+    },
+    "inventory_preservation": "Decoded and byte diff comparison against a91cdef08: exactly one fingerprint replacement in non_reader_sites; restoring that fingerprint makes the entire inventory identical. Existing audited_non_reader disposition retained.",
+    "revalidation": [
+      {
+        "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+        "exit_code": 0,
+        "result": "3 passed in 39.70s. Includes the complete live repository reader scan with zero guard errors; all three original Smoke regressions now pass. Terminal output and exit status collected."
+      },
+      {
+        "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py scripts/test_dev_acceptance_stage.py",
+        "exit_code": 0,
+        "result": "379 passed, 2 skipped, 1 warning, 76 subtests passed in 40.32s. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+      },
+      {
+        "command": "timeout 300s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/execution",
+        "exit_code": 0,
+        "result": "1074 passed, 13 skipped, 103 warnings, 124 subtests passed in 236.06s. Includes complete runtime, producer settlement and member virtual-book scope. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-8274-storage-resume.json; python3 -m json.tool <task evidence>; git diff --check; /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help; decoded inventory comparison against a91cdef08",
+        "exit_code": 0,
+        "result": "Storage manifest passed=true, failures=[]; JSON/whitespace/probe CLI valid; every unrelated inventory field and row preserved. No hosted acceptance claim."
+      }
+    ]
   },
   "bff_read_path": {
     "trading_pulse": [
