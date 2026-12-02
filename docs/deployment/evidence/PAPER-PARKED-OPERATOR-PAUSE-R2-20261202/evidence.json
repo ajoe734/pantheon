@@ -10,11 +10,12 @@
   "delivery": {
     "source_base": "61046bd01bead95fa84aff1bfc37f2f676f61e84",
     "anchor_commits": [
-      "b0f091481",
-      "78ed2e75f"
+      "b8abd463a4709288b04c3c244959318b3a4d6cce",
+      "dbe3117e16dac918d68e0b1ab874577cb9e75b17"
     ],
     "merge_commit": null,
-    "hosted_acceptance": "pending separate operator acceptance task"
+    "hosted_acceptance": "pending separate operator acceptance task",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8288"
   },
   "behavior": [
     "Hydrate paused paper successors only through explicit forward lineage of a recently retired paper binding. Cache detail reads per tick and validate runtime, pool, tenant, persona and paper mode with the shared successor rule.",
