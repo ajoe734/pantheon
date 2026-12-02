@@ -11,22 +11,50 @@
     "status": "pending",
     "authority": "Canonical exact-head handoff and assigned Codex2 review; this owner manifest is not approval."
   },
-  "base_commit": "c3a35d5753d2224d862a84015f4e015403284b59",
+  "base_commit": "fee3fd7a667abbb15044597e56dd7b9e1c0ac5eb",
   "initial_base_commit": "19c8b81bbeef5ef789c521728298d44bd51c6f3e",
   "anchor_commits": [
     "ff8be2824",
     "f0989e9f2",
-    "63efabbb2"
+    "63efabbb2",
+    "e003128ef",
+    "f7a093702",
+    "8692bb203",
+    "b2fdc4882"
   ],
   "problem_summary": {
     "hosted_observation_date": "2026-12-02",
     "symptom": "TELEMETRY-EVENTS-RETENTION-14D-20261125 (#7855) was deployed on hosted dev but its 14-day phase never deleted a row: every 14-day batch called resolve_protected_telemetry_anchor_event_ids inside the 15s statement timeout (scanning all 1.21M non-dedicated rows with ~2.5 KB TOASTed JSONB payloads and running eight DISTINCT ON sorts + UNION), cancelling every pass (19/19 failed passes; cancelled even at 240s read-only). Candidate selection (WHERE <prunable_predicate> ORDER BY ingested_seq LIMIT 5000) also timed out at 240s because TOASTed payloads were repeatedly detoasted across exempt rows from ingested_seq = 0.",
-    "solution": "Replaced full-table per-batch keep-set recomputation with an incremental anchor table (public.telemetry_retention_14d_anchors) synced once per pass in bounded 5,000-row ingested_seq chunks via idx_telemetry_events_ingested_seq and merged in place with ON CONFLICT (rule_name, group_key) DO UPDATE, guarded by single-row state (public.telemetry_retention_14d_state) with cold-start/stale/missing-anchor safe rebuild and MVCC concurrent-xid tail safety. Replaced unbounded candidate SELECT with a bounded 5,000-row ingested_seq window scan tracked by prune_cursor_seq and prune_first_young_seq so leading exempt rows are never rescanned and every per-batch statement touches <= batch_size rows via index/PK scans. Added independent per-phase error isolation and stats in RetentionRunResult and HeartbeatRetentionJob.stats() without altering existing stats keys, keep-set rules, prunable predicate, statement timeout (15s), or scheduler cadence."
+    "solution": "Replaced full-table per-batch keep-set recomputation with an incremental anchor table (public.telemetry_retention_14d_anchors) synced once per pass in bounded 5,000-row ingested_seq chunks via idx_telemetry_events_ingested_seq and merged in place with ON CONFLICT (rule_name, group_key) DO UPDATE, guarded by single-row state (public.telemetry_retention_14d_state) with transaction-safe SHARE table-lock fence checkpointing (replacing any age heuristic), incremental row-count + 128-bit XOR integrity digest verification in bounded slices (detecting missing, truncated, dropped, partially deleted, corrupted, or source-missing anchors and rebuilding before pruning), and a single shared max_batches deletion budget across recheck (4b) and normal windows (4c). Replaced unbounded candidate SELECT with a bounded 5,000-row ingested_seq window scan tracked by prune_cursor_seq and prune_first_young_seq so leading exempt rows are never rescanned and every per-batch statement touches <= batch_size rows via index/PK scans. Added independent per-phase error isolation and stats in RetentionRunResult and HeartbeatRetentionJob.stats() without altering existing stats keys, keep-set rules, prunable predicate, statement timeout (15s), or scheduler cadence."
+  },
+  "review_reopen_fixes": {
+    "reopened_head": "f7a093702d1873fb283f4afe4aed061e745d9ada",
+    "pr": 8258,
+    "findings_addressed": [
+      {
+        "severity": "P1",
+        "finding": "Age heuristic (ingested_at < clock_timestamp() - interval '60 seconds') allowed anchor_checkpoint_seq to advance past a lower-sequence uncommitted writer held open >60s, causing a unique pnl_snapshot to be skipped and deleted.",
+        "fix": "Removed the 60s age heuristic completely. Added _probe_settled_telemetry_bounds using a brief SHARE lock on public.telemetry_events (bounded by lock_timeout=200ms) plus a pg_locks check on the ingested_seq sequence and O(1) MIN/MAX index lookup. When a concurrent writer holds a write lock (SQLSTATE 55P03) or sequence lock or caller is in a non-READ-COMMITTED outer transaction, anchor_checkpoint_seq never advances; resolve_protected_telemetry_anchor_event_ids folds the visible tail over stored anchors in memory without advancing persisted checkpoint, and Phase 4 pruning caps effective_prune_safe_seq at min(safe_seq, anchor_checkpoint_seq).",
+        "regression_test": "services/telemetry/test_heartbeat_retention.py::test_14d_anchor_checkpoint_is_transaction_safe_under_late_commit"
+      },
+      {
+        "severity": "P1",
+        "finding": "_verify_stored_anchors_exist checked only surviving rows in telemetry_retention_14d_anchors, so TRUNCATE or partial deletion of anchor rows returned empty/incomplete keep sets and allowed the next pass to delete protected anchors.",
+        "fix": "Added anchor_row_count, anchor_digest_lo, and anchor_digest_hi (128-bit XOR digest over all canonical anchor columns) to the single-row public.telemetry_retention_14d_state table, updated atomically per chunk inside _ANCHOR_CHUNK_UPSERT_SQL (via prev_min/prev_max + ins_min/ins_max RETURNING deltas) and verified in bounded slices by _verify_stored_anchors_integrity alongside source-row existence. Also wipes orphan anchors when state is reset/truncated and treats NULL legacy integrity columns as requiring a bounded rebuild before any pruning.",
+        "regression_test": "services/telemetry/test_heartbeat_retention.py::test_14d_anchor_integrity_detects_truncated_missing_and_partially_lost_anchors"
+      },
+      {
+        "severity": "P2",
+        "finding": "Recheck deletion (4b) ran outside the normal window max_batches budget, allowing batch_size=2, max_batches=1, cursor=5, pending=[e2] to delete 3 rows in 2 batches (and default 20x5000 to reach 21x5000).",
+        "fix": "Introduced a single shared phase_14d_batches_used counter across recheck deletion (4b, tracking recheck_batches_executed) and normal windowed prune (4c, tracking prune_windows_scanned), capping combined work to max_batches and combined deletions to max_batches * batch_size (default 20 * 5000 = 100,000).",
+        "regression_test": "services/telemetry/test_heartbeat_retention.py::test_14d_recheck_and_window_deletion_share_single_max_batches_budget"
+      }
+    ]
   },
   "acceptance_mapping": {
     "AC_1_keep_set_unchanged": {
       "status": "verified",
-      "proof": "services/telemetry/test_heartbeat_retention.py::test_14d_keep_set_matches_reference_query_on_hosted_row_shapes_and_rebuilds_safely seeds rows shaped like all 15 hosted event types across multiple bindings (including duplicate vs distinct pnl_snapshot observations, out-of-order metric_as_of_key, missing trace_id lifecycle events, member_virtual_books arrays, tenant-capacity exclusions, and dedicated types) and asserts exact set equality between resolve_protected_telemetry_anchor_event_ids (both read-write multi-chunk and read-only transaction fallback) and the exact pre-change reference SQL. Also verifies partial-rebuild safety (0 deletions while anchor_ready=FALSE), external anchor-deletion safe rebuild, superseded-anchor PK recheck, and extended projection-invariance parity in test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_anchors_and_projection_invariance."
+      "proof": "services/telemetry/test_heartbeat_retention.py::test_14d_keep_set_matches_reference_query_on_hosted_row_shapes_and_rebuilds_safely seeds rows shaped like all 15 hosted event types across multiple bindings and asserts exact set equality between resolve_protected_telemetry_anchor_event_ids (both read-write multi-chunk and read-only transaction fallback) and the exact pre-change reference SQL. test_14d_anchor_checkpoint_is_transaction_safe_under_late_commit proves transaction-safe checkpointing under uncommitted lower-sequence writes (>60s old ingested_at) in both pre-synced and cold-start modes. test_14d_anchor_integrity_detects_truncated_missing_and_partially_lost_anchors proves multi-chunk incremental digest stability (rebuilt=False on clean re-sync) plus automatic rebuild-before-prune recovery after TRUNCATE, partial row DELETE, in-place UPDATE corruption, and DROP TABLE without manually resetting checkpoint. Extended projection-invariance parity also passes in test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_anchors_and_projection_invariance."
     },
     "AC_2_bounded_per_batch_statements": {
       "status": "verified",
@@ -38,7 +66,7 @@
     },
     "AC_4_hosted_scale_15s_timings": {
       "status": "verified_local_hosted_shape_benchmark",
-      "note": "Evidence measurement only (not a test threshold). Measured on a real Docker postgres:16-alpine container configured with hosted settings (work_mem=4MB, shared_buffers=128MB, max_parallel_workers_per_gather=2), all 10 production indexes from scripts/db_migrate.sh, 1,289,819 rows (1,214,578 non-dedicated across 172 binding keys matching hosted event-type counts, 4.25 GB total including 3.58 GB TOAST with ~2,426 B incompressible JSONB payloads), and 15,000 ms statement timeout.",
+      "note": "Evidence measurement only (not a test threshold). Measured on a real Docker postgres:16-alpine container configured with hosted settings (work_mem=4MB, shared_buffers=128MB, max_parallel_workers_per_gather=2), all 10 production indexes from scripts/db_migrate.sh, 1,289,819 rows (1,214,578 non-dedicated across 172 binding keys matching hosted event-type counts, 4.25 GB total including 3.58 GB TOAST with ~2,426 B incompressible JSONB payloads), and 15,000 ms statement timeout. The subsequent review-fix commit (8692bb203) adds only one <1ms O(1) SHARE fence probe per pass and in-slice md5/bit_xor over <=5,000 short anchor rows (~5ms), with zero additional scans of public.telemetry_events.",
       "pg_settings": {
         "work_mem": "4MB",
         "shared_buffers": "128MB",
@@ -91,18 +119,21 @@
     },
     "AC_5_separate_14d_phase_stats": {
       "status": "verified",
-      "proof": "RetentionRunResult.phases and HeartbeatRetentionJob.stats()['phases'] independently report heartbeat, infrastructure_health, state_snapshot, and telemetry_events_14d (runs_succeeded, runs_failed, total_rows_deleted, last_status, last_run_at, last_success_at, last_rows_deleted, last_batches_executed, last_duration_ms, last_error, plus anchor_sync_complete / anchor_checkpoint_seq / prune_cursor_seq for telemetry_events_14d). All 22 existing top-level stats fields keep their exact names and meaning. Verified by test_heartbeat_retention_job_reports_14d_phase_failure_independently."
+      "proof": "RetentionRunResult.phases and HeartbeatRetentionJob.stats()['phases'] independently report heartbeat, infrastructure_health, state_snapshot, and telemetry_events_14d (runs_succeeded, runs_failed, total_rows_deleted, last_status, last_run_at, last_success_at, last_rows_deleted, last_batches_executed, last_duration_ms, last_error, plus anchor_sync_complete / anchor_checkpoint_seq / recheck_batches_executed / prune_cursor_seq for telemetry_events_14d). All 22 existing top-level stats fields keep their exact names and meaning. Verified by test_heartbeat_retention_job_reports_14d_phase_failure_independently."
     },
     "AC_6_backlog_drain_within_existing_bounds": {
       "status": "verified",
       "per_pass_bounds": {
         "batch_size": 5000,
         "max_batches_per_run": 20,
+        "combined_recheck_and_window_max_batches": 20,
+        "combined_max_rows_deleted_per_pass": 100000,
         "anchor_sync_chunk_size": 5000,
         "interval_seconds": 300,
         "statement_timeout_ms": 15000,
         "new_scheduler_or_second_job": false
       },
+      "proof": "Recheck deletion (4b) and windowed prune (4c) share one phase_14d_batches_used < max_batches budget so combined work never exceeds max_batches batches or max_batches * batch_size rows (default 20 x 5,000 = 100,000). Verified by test_14d_recheck_and_window_deletion_share_single_max_batches_budget.",
       "hosted_backlog_drain_estimate": {
         "hosted_total_rows": 1290000,
         "hosted_non_dedicated_older_than_14d": 1213577,
@@ -114,7 +145,7 @@
         "stage_2_windowed_prune_sweep_passes": 13,
         "stage_2_rows_scanned_per_pass": 100000,
         "stage_2_hours": 1.08,
-        "stage_2_note": "20 windows x 5,000 rows = 100,000 rows scanned/pass; ceil(1,290,000 / 100,000) = 13 passes (~65 min). Exempt stretches advance prune_cursor_seq without rescanning.",
+        "stage_2_note": "<= 20 combined recheck+window batches x 5,000 rows = 100,000 rows/pass; ceil(1,290,000 / 100,000) = 13 passes (~65 min). Exempt stretches advance prune_cursor_seq without rescanning.",
         "total_passes_combined": 25,
         "total_passes_conservative_non_overlapping": 26,
         "total_hours_at_300s_interval": 2.08,
@@ -124,7 +155,7 @@
     },
     "AC_7_reclaim_and_rebuild_shared_code_path": {
       "status": "verified",
-      "proof": "scripts/telemetry_heartbeat_reclaim.py (inspect_reclaim_plan line 625 and run_reclaim_on_connection apply path line 866) and rebuild_runtime_summaries_from_db (line 3401) both call resolve_protected_telemetry_anchor_event_ids / run_heartbeat_retention_on_connection from services/telemetry/heartbeat_retention.py, using the exact same sync_protected_telemetry_anchors / public.telemetry_retention_14d_anchors code path. Verified by all 4 tests in scripts/test_telemetry_heartbeat_reclaim.py and all 17 tests in services/telemetry/test_heartbeat_retention.py."
+      "proof": "scripts/telemetry_heartbeat_reclaim.py (inspect_reclaim_plan line 625 and run_reclaim_on_connection apply path line 866) and rebuild_runtime_summaries_from_db both call resolve_protected_telemetry_anchor_event_ids / run_heartbeat_retention_on_connection from services/telemetry/heartbeat_retention.py, using the exact same sync_protected_telemetry_anchors / public.telemetry_retention_14d_anchors code path. Verified by all 4 tests in scripts/test_telemetry_heartbeat_reclaim.py and all 20 tests in services/telemetry/test_heartbeat_retention.py."
     },
     "AC_8_runtime_budget": {
       "status": "verified",
@@ -147,7 +178,7 @@
           "cadence": "Updated once per HeartbeatRetentionJob pass (every 300s) for rows with ingested_seq > anchor_checkpoint_seq (<= 20 chunks x 5,000 rows/pass during cold start; 0-1 rows/pass steady state)",
           "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
           "cap": "At most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules (<= 172 rows each for 5 per-binding rules, <= 860 rows each for 2 per-(binding, snapshot_type) rules, and 1 row per distinct permanently-retained pnl_snapshot observation)",
-          "cleanup": "Superseded anchors overwrite their (rule_name, group_key) row in place via ON CONFLICT DO UPDATE; automatically cleared and rebuilt in bounded 5,000-row chunks if missing, truncated, or stale."
+          "cleanup": "Superseded anchors overwrite their (rule_name, group_key) row in place via ON CONFLICT DO UPDATE; automatically cleared and rebuilt in bounded 5,000-row chunks if missing, truncated, dropped, partially deleted, corrupted, or stale."
         },
         {
           "name": "public.telemetry_retention_14d_state",
@@ -160,10 +191,10 @@
             "schema_table:public.telemetry_retention_14d_state"
           ],
           "hosted_scale_rows": "1 row (enforced by CHECK (state_id = 'default'))",
-          "hosted_scale_bytes": "32,768 bytes (32 KB: 1 heap page + 1 PK index page) measured on 1.29M-row fixture",
+          "hosted_scale_bytes": "32,768 bytes (32 KB: 1 heap page + 1 PK index page; adding 3 BIGINT integrity columns adds 24 bytes within the same single heap page)",
           "cadence": "Updated in place during HeartbeatRetentionJob 14-day phase (every 300s)",
           "growth_per_day": "0 rows/day, 0 bytes/day steady state",
-          "cap": "Strictly 1 row via CHECK (state_id = 'default'); pending_recheck_event_ids drained each pass",
+          "cap": "Strictly 1 row via CHECK (state_id = 'default'); pending_recheck_event_ids drained each pass within shared max_batches budget",
           "cleanup": "Single row updated in place; pending_recheck_event_ids drained every pass and reset on anchor rebuild."
         }
       ]
@@ -178,7 +209,7 @@
     },
     "AC_11_no_weakened_tests": {
       "status": "verified",
-      "proof": "Zero existing tests were deleted or weakened. test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_anchors_and_projection_invariance and test_reclaim_reports_and_applies_14d_telemetry_events_retention were strictly extended with additional assertions, and 4 new Postgres integration tests were added."
+      "proof": "Zero existing tests were deleted or weakened. test_telemetry_events_14d_pruning_preserves_watermarks_incident_references_anchors_and_projection_invariance and test_reclaim_reports_and_applies_14d_telemetry_events_retention were strictly extended with additional assertions, and 7 new Postgres integration tests were added (4 original AC tests + 3 review-reopen regression tests)."
     }
   },
   "validation": [
@@ -189,17 +220,22 @@
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py services/telemetry/test_heartbeat_retention.py scripts/test_telemetry_heartbeat_reclaim.py",
-      "result": "32 passed in 35.58s (on merged origin/dev c3a35d575)",
+      "result": "35 passed in 38.52s (on merged origin/dev fee3fd7a6, commit b2fdc4882)",
       "exit_code": 0
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py scripts/test_db_migrate.py -k 'not postgres'",
-      "result": "39 passed (19 + 5 + 15)",
+      "result": "39 passed in 13.43s (19 + 5 + 15)",
       "exit_code": 0
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py -k heartbeat_retention && .venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_lifecycle_projector_idle_cost.py && .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py -k 'not postgres and not live'",
       "result": "68 passed (1 + 17 + 50, 15 subtests passed)",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev",
+      "result": "production +2155/-374 net +1781; test +1458/-0 net +1458; docs/evidence updated",
       "exit_code": 0
     },
     {
