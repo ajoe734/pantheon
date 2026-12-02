@@ -1,10 +1,21 @@
 {
   "task_id": "BFF-MEETING-LIST-CONCLUSION-20261202",
-  "owner": "Codex",
+  "owner": "Antigravity",
+  "initial_author": "Codex",
   "reviewer": "Claude",
   "date": "2026-12-02",
   "repository": "ajoe734/pantheon",
   "merge_target": "dev",
+  "ci_red_repair": {
+    "prior_head": "4d9009b6c691a0b8d370e586ba2c696da1673424",
+    "failed_check": "Smoke acceptance (run 46779823006 / job 143120217549, shard 1)",
+    "failing_tests": [
+      "services/source_ingestion/tests/test_hypothesis_compiler.py::test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_metric",
+      "services/source_ingestion/tests/test_hypothesis_compiler.py::test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry_and_metric"
+    ],
+    "root_cause": "Branch base 03152507e predated origin/dev b509b59f5d030f9ee6cbdf4563322965c42cc790 (PR #8211, CI-L2-HOSTED-PROBE-FIXTURE-CLOCK-20261202), which pinned ExtractionLedger.utc_day to 2026-11-30 in those two fixture tests after UTC date rollover to 2026-12-02.",
+    "resolution": "Merged origin/dev b509b59f5d030f9ee6cbdf4563322965c42cc790 into task/BFF-MEETING-LIST-CONCLUSION-20261202 without modifying any task-owned product logic or tests; re-verified BFF meetings and hypothesis compiler suites locally."
+  },
   "scope": "Stored-synthesis conclusion and noted-topic BFF response shaping only",
   "problem_class": {
     "class": "RC6",
@@ -84,6 +95,16 @@
       "command": "python3 -m json.tool docs/deployment/evidence/BFF-MEETING-LIST-CONCLUSION-20261202/evidence.json",
       "exit_code": 0,
       "result": "valid JSON"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings (post origin/dev b509b59f5 merge)",
+      "exit_code": 0,
+      "result": "23 passed in 3.92s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py (post origin/dev b509b59f5 merge)",
+      "exit_code": 0,
+      "result": "58 passed, 2 warnings in 6.93s (including both formerly failing hosted-probe fixture tests)"
     }
   ],
   "runtime_budget": {
