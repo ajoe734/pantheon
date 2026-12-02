@@ -255,8 +255,8 @@ jobs:
           PY
 
       - name: Execute bounded FinMind broker branch refresh
-        # Dedicated collection windows; manual dispatch retains the original short profile.
-        if: ${{ steps.broker_preflight.outputs.complete != 'true' && (github.event.schedule == '30 11,13 * * 1-5' || github.event_name == 'workflow_dispatch') }}
+        # Dedicated collection windows; manual dispatch retains the original short profile when its window is open.
+        if: ${{ steps.broker_preflight.outputs.complete != 'true' && steps.plan.outputs.broker_window_open == 'true' && (github.event.schedule == '30 11,13 * * 1-5' || github.event_name == 'workflow_dispatch') }}
         id: finmind_refresh
         continue-on-error: true
         timeout-minutes: ${{ github.event.schedule == '30 11,13 * * 1-5' && 48 || 15 }}
@@ -279,11 +279,23 @@ jobs:
           FINMIND_API_TOKEN: ${{ secrets.FINMIND_API_TOKEN }}
           REFRESH_OUTPUT_PATH: ${{ runner.temp }}/finmind-broker-refresh-outcome.json
           FORCE_REFRESH: ${{ inputs.force || false }}
+          SCHEDULE: ${{ github.event.schedule }}
           PANTHEON_RUN_HOSTS: ${{ steps.plan.outputs.hosts }}
           PANTHEON_RUN_FINMIND: ${{ steps.plan.outputs.finmind }}
           PANTHEON_RUN_MAX_RECORDS: ${{ steps.plan.outputs.max_records }}
         run: |
           refresh_rc=0
+          window_rc=0
+          python3 scripts/tw_refresh_outcome_summary.py --broker-step-window "${SCHEDULE:-}" || window_rc=$?
+          if [[ "${window_rc}" -eq 75 ]]; then
+            printf '%s\n' '{"connector_id":"tw-finmind-broker-daily-report","dataset":"tw_broker_top","log":"","reason":"broker window closed: quiet or market window","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
+            echo "FinMind broker refresh skipped: broker window closed: quiet or market window"
+            exit 0
+          elif [[ "${window_rc}" -ne 0 ]]; then
+            printf '%s\n' "{\"connector_id\":\"tw-finmind-broker-daily-report\",\"dataset\":\"tw_broker_top\",\"log\":\"\",\"reason\":\"broker_window_check_exit_${window_rc}\",\"status\":\"failed\"}" > "${REFRESH_OUTPUT_PATH}"
+            echo "FinMind broker refresh failed: broker_window_check_exit_${window_rc}" >&2
+            exit "${window_rc}"
+          fi
           if [[ -z "${FINMIND_API_TOKEN}" ]]; then
             printf '%s\n' '{"connector_id":"tw-finmind-broker-daily-report","dataset":"tw_broker_top","log":"","reason":"missing_credential","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
             echo "FinMind broker refresh skipped: missing_credential"
@@ -662,9 +674,17 @@ jobs:
           CHIP_REFRESH_OUTCOME: ${{ steps.chip_refresh.outcome }}
           FUNDAMENTALS_REFRESH_OUTCOME: ${{ steps.finmind_fundamentals_refresh.outcome }}
           STEADY_CHECK_OUTCOME: ${{ steps.steady_check.outcome }}
+          BROKER_WINDOW_OPEN: ${{ steps.plan.outputs.broker_window_open }}
+          BROKER_PREFLIGHT_COMPLETE: ${{ steps.broker_preflight.outputs.complete }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
+          extra_args=()
+          if [[ "${FINMIND_REFRESH_OUTCOME:-}" == "skipped" && "${BROKER_PREFLIGHT_COMPLETE:-}" != "true" && "${BROKER_WINDOW_OPEN:-}" == "false" && ( -z "${SCHEDULE:-}" || "${SCHEDULE:-}" == "30 11,13 * * 1-5" ) ]]; then
+            extra_args+=(--step-reason "finmind_refresh=broker window closed: quiet or market window")
+          fi
           python3 scripts/tw_refresh_outcome_summary.py \
             --outcomes-dir "${OUTCOMES_DIR}" --summary-file "${GITHUB_STEP_SUMMARY}" \
+            ${extra_args[@]+"${extra_args[@]}"} \
             --step "taifex_refresh=${TAIFEX_REFRESH_OUTCOME}" \
             --step "finmind_refresh=${FINMIND_REFRESH_OUTCOME}" \
             --step "refresh=${REFRESH_OUTCOME}" \

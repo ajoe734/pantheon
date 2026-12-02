@@ -79,6 +79,55 @@ AFTERNOON_SCHEDULES = frozenset({"30 10 * * 1-5", "30 12 * * 1-5"})
 BROKER_RESUME_SCHEDULES = frozenset({"30 11,13 * * 1-5"})
 FINMIND_PROFILES = frozenset(c for c in PROFILE_HOSTS if c.startswith("tw-finmind-"))
 DEFAULT_RUN_MAX_RECORDS = 500
+# Dedicated broker pre-lease admission reserves profile + restore + orchestration + lease TTL headroom.
+DEDICATED_BROKER_LEASE_BUDGET_SECONDS = 3900
+# Post-lease dedicated broker step re-check preserves the 600s restore margin; per-request loop checks reserve + 600s.
+DEDICATED_BROKER_STEP_WINDOW_BUDGET_SECONDS = 600
+# Manual workflow_dispatch short broker leg reserves its 15-minute step (900s) plus 10-minute restore (600s).
+MANUAL_BROKER_WINDOW_BUDGET_SECONDS = 900 + 600
+BROKER_WINDOW_CLOSED_REASON = "broker window closed: quiet or market window"
+
+
+def _current_utc_time(now: datetime | None = None) -> datetime:
+    if now is not None:
+        return now.astimezone(timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def _broker_collection_window_open(stamp: datetime, budget_seconds: float) -> bool:
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
+
+    return broker_collection_window_open(stamp, budget_seconds)
+
+
+def broker_window_open_for_schedule(
+    schedule: str,
+    *,
+    now: datetime | None = None,
+    phase: str = "step",
+) -> bool:
+    """Return whether the broker leg for ``schedule`` is eligible in the current collection window.
+
+    ``phase="lease"`` applies the full 3900s pre-lease admission budget for dedicated broker crons.
+    ``phase="step"`` applies the post-lease restore margin for dedicated broker crons and the 1500s
+    short-step+restore budget for manual workflow_dispatch (empty schedule). Non-broker schedules
+    never run the broker leg.
+    """
+    schedule = (schedule or "").strip()
+    if schedule in BROKER_RESUME_SCHEDULES:
+        budget = (
+            DEDICATED_BROKER_LEASE_BUDGET_SECONDS
+            if phase == "lease"
+            else DEDICATED_BROKER_STEP_WINDOW_BUDGET_SECONDS
+        )
+    elif schedule == "":
+        budget = MANUAL_BROKER_WINDOW_BUDGET_SECONDS
+    else:
+        return False
+    return _broker_collection_window_open(_current_utc_time(now), budget)
 
 
 def _profile_max_records(connector: str) -> int:
@@ -92,19 +141,27 @@ def _profile_max_records(connector: str) -> int:
     return int(profile.get("max_records", DEFAULT_RUN_MAX_RECORDS))
 
 
-def plan_run(schedule: str, finmind_token_present: bool) -> dict[str, object]:
+def plan_run(
+    schedule: str,
+    finmind_token_present: bool,
+    *,
+    now: datetime | None = None,
+) -> dict[str, object]:
     """Profiles, egress union and FinMind token flag of one run of the given cron schedule.
 
-    Morning crons skip the FinMind steps, afternoon crons run fundamentals only, a manual
-    dispatch (empty schedule) runs everything. FinMind profiles without the secret are skipped by their
-    steps (missing_credential) and so do not count.
+    Morning crons skip the FinMind steps, afternoon crons run fundamentals only, dedicated broker
+    crons run only the broker profile, and a manual dispatch (empty schedule) runs all eligible
+    profiles while suppressing the broker profile outside its allowed collection window. FinMind
+    profiles without the secret are skipped by their steps (missing_credential) and so do not count.
     """
     schedule = (schedule or "").strip()
+    broker_window_open = broker_window_open_for_schedule(schedule, now=now, phase="step")
     profiles = [
         c for c in PROFILE_HOSTS
         if not (schedule in BROKER_RESUME_SCHEDULES and c != "tw-finmind-broker-daily-report")
         and not (schedule in MORNING_SCHEDULES and c in FINMIND_PROFILES)
         and not (schedule in AFTERNOON_SCHEDULES and (c not in FINMIND_PROFILES or c == "tw-finmind-broker-daily-report"))
+        and not (c == "tw-finmind-broker-daily-report" and not broker_window_open)
         and not (c in FINMIND_PROFILES and not finmind_token_present)
     ]
     hosts: list[str] = []
@@ -119,6 +176,7 @@ def plan_run(schedule: str, finmind_token_present: bool) -> dict[str, object]:
         "profiles": profiles,
         "hosts": ",".join(hosts),
         "finmind": any(c in FINMIND_PROFILES for c in profiles),
+        "broker_window_open": broker_window_open,
         "max_records": max([DEFAULT_RUN_MAX_RECORDS] + [_profile_max_records(c) for c in profiles]),
     }
 
@@ -162,10 +220,16 @@ def _whole_market_row(wm: dict) -> tuple[str, str, bool]:
     return status, "; ".join(parts), ok
 
 
-def evaluate(step_outcomes: dict[str, str], outcomes_dir: Path) -> tuple[list[dict[str, str]], list[str]]:
+def evaluate(
+    step_outcomes: dict[str, str],
+    outcomes_dir: Path,
+    *,
+    step_reasons: dict[str, str] | None = None,
+) -> tuple[list[dict[str, str]], list[str]]:
     """Return (rows, failures). Each row: kind, name, status, reason, ok."""
     rows: list[dict[str, str]] = []
     failures: list[str] = []
+    reasons = step_reasons or {}
 
     def add(kind: str, name: str, status: str, reason: str, ok: bool) -> None:
         rows.append({"kind": kind, "name": name, "status": status, "reason": reason, "ok": "yes" if ok else "no"})
@@ -177,7 +241,8 @@ def evaluate(step_outcomes: dict[str, str], outcomes_dir: Path) -> tuple[list[di
         if step_id not in step_outcomes:
             continue
         ok = outcome in OK_STEP_OUTCOMES
-        add("step", label, outcome or "unknown", "" if ok else "step outcome is not success/skipped", ok)
+        step_reason = reasons.get(step_id, "") if ok else "step outcome is not success/skipped"
+        add("step", label, outcome or "unknown", step_reason, ok)
         if outcome == "skipped":
             continue  # step did not run: its outcome files are not expected or read
         for connector, filename in files:
@@ -201,7 +266,8 @@ def evaluate(step_outcomes: dict[str, str], outcomes_dir: Path) -> tuple[list[di
     steady_outcome = (step_outcomes.get("steady_check") or "").strip().lower()
     if "steady_check" in step_outcomes:
         ok = steady_outcome in OK_STEP_OUTCOMES
-        add("step", "Verify and restore steady source-ingest posture", steady_outcome or "unknown", "" if ok else "step outcome is not success/skipped", ok)
+        steady_reason = reasons.get("steady_check", "") if ok else "step outcome is not success/skipped"
+        add("step", "Verify and restore steady source-ingest posture", steady_outcome or "unknown", steady_reason, ok)
     steady = None
     for filename, key in (("tw-refresh-outcome.json", "steady_restore_check"), ("steady-restore-check.json", None)):
         data = _read_json(outcomes_dir / filename)
@@ -261,29 +327,34 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--broker-prelease-python", action="store_true")
     parser.add_argument("--broker-lease-window", metavar="SCHEDULE", default=None)
+    parser.add_argument("--broker-step-window", metavar="SCHEDULE", default=None)
     parser.add_argument("--plan", metavar="SCHEDULE", default=None, help="print the bounded runtime plan (GITHUB_OUTPUT lines) for this cron schedule and exit")
     parser.add_argument("--finmind-token-present", action="store_true")
     parser.add_argument("--outcomes-dir", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None, help="job summary file (GITHUB_STEP_SUMMARY)")
     parser.add_argument("--step", action="append", default=[], metavar="ID=OUTCOME")
+    parser.add_argument("--step-reason", action="append", default=[], metavar="ID=REASON")
     args = parser.parse_args(argv)
     if args.broker_prelease_python:
         print(broker_prelease_python())
         return 0
     if args.broker_lease_window is not None:
-        if args.broker_lease_window in BROKER_RESUME_SCHEDULES | {""}:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-            from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
-            # Includes profile, restore, SSH setup, heartbeat stop and release/TTL headroom.
-            budget = 3900 if args.broker_lease_window in BROKER_RESUME_SCHEDULES else 155 * 60
-            if not broker_collection_window_open(datetime.now(timezone.utc), budget):
+        schedule = args.broker_lease_window.strip()
+        if schedule in BROKER_RESUME_SCHEDULES:
+            if not broker_window_open_for_schedule(schedule, phase="lease"):
                 print("Broker collection lease not acquired: quiet or market window")
                 return 75
+        return 0
+    if args.broker_step_window is not None:
+        if not broker_window_open_for_schedule(args.broker_step_window, phase="step"):
+            print(f"FinMind broker refresh skipped: {BROKER_WINDOW_CLOSED_REASON}")
+            return 75
         return 0
     if args.plan is not None:
         plan = plan_run(args.plan, args.finmind_token_present)
         print(f"hosts={plan['hosts']}")
         print(f"finmind={'true' if plan['finmind'] else 'false'}")
+        print(f"broker_window_open={'true' if plan['broker_window_open'] else 'false'}")
         print(f"max_records={plan['max_records']}")
         return 0
     if args.outcomes_dir is None:
@@ -292,7 +363,12 @@ def main(argv: list[str] | None = None) -> int:
     for item in args.step:
         key, _, value = item.partition("=")
         step_outcomes[key] = value
-    rows, failures = evaluate(step_outcomes, args.outcomes_dir)
+    step_reasons: dict[str, str] = {}
+    for item in args.step_reason:
+        key, _, value = item.partition("=")
+        if key:
+            step_reasons[key] = value
+    rows, failures = evaluate(step_outcomes, args.outcomes_dir, step_reasons=step_reasons)
     text = render(rows, failures)
     if args.summary_file:
         with args.summary_file.open("a", encoding="utf-8") as fh:

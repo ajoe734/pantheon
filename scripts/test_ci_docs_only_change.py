@@ -176,6 +176,18 @@ def test_reviewed_data_only_mention_applies_to_its_file_pair_only(repo):
         "docs_only"] is False
 
 
+def test_the_classifier_and_its_tests_do_not_count_as_readers(repo):
+    """Both name the register as an example; neither opens repository files."""
+    root, classify = repo
+    for rel in ("scripts/ci_docs_only_change.py", "scripts/test_ci_docs_only_change.py"):
+        write(root, rel, (ROOT / rel).read_text(encoding="utf-8"))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "classifier")
+    assert "docs/operations/problem-register.md" in (root / "scripts/ci_docs_only_change.py").read_text()
+    result = classify(lambda r: write(r, "docs/operations/problem-register.md", "| j | k | l |\n"))
+    assert result["docs_only"] is True, result
+
+
 def test_more_than_the_file_limit_is_not_docs_only(repo):
     _, classify = repo
     result = classify(lambda r: [write(r, f"docs/bulk/{i}.md") for i in range(docs.MAX_FILES + 1)])
