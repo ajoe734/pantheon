@@ -1,0 +1,140 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202",
+  "register_class": "RC6",
+  "work_package": "WP6.1 to WP6.5 Management cockpit",
+  "residual_owner_domain": "market-data owner cb4f6795 (operator decision 2026-12-02, register PR #8283)",
+  "owner": "Antigravity2",
+  "reviewer": "Codex2",
+  "delivery_state": "in_review",
+  "generated_at": "2026-12-02T23:46:00Z",
+  "vm_or_ssh_accessed": false,
+  "hosted_verification_status": "pending_deploy_and_read_only_probe",
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "storage_manifest_change_required": false,
+    "summary": "No new writer, recurring job, or cache added; reuses existing bounded _DATA_SOURCES_SUMMARY_CACHE (16 entries / 2 MiB / 30 s TTL) and adds one integer field (excluded_test_items) to its cached snapshot."
+  },
+  "acceptance_coverage": {
+    "ac1_marker_only_summary_exclusion": {
+      "routes": [
+        "GET /bff/management/data-sources/summary",
+        "GET /bff/management/data-sources?view=summary"
+      ],
+      "predicate": "Stored connector metadata marks is_real == false (or string 'false') OR a non-empty fixture value (None, False, empty/whitespace string, and empty containers are not excluded). Never matches on provider name or connector ID.",
+      "summary_field": "data.summary.excluded_test_items",
+      "excluded_from": [
+        "data.items",
+        "data.summary.total_items",
+        "data.summary.returned_items",
+        "data.summary.degraded_items",
+        "page_info.total",
+        "page_info.returned"
+      ],
+      "implementation_file": "services/control-plane/bff/console_gap/datasources.py",
+      "symbols": [
+        "is_test_connector_metadata",
+        "_is_excluded_test_connector",
+        "_iter_connector_metadata_maps",
+        "_has_embedded_connector_metadata",
+        "_build_data_sources_summary_response"
+      ]
+    },
+    "ac2_full_routes_and_cache_unchanged": {
+      "unchanged_routes": [
+        "GET /bff/management/data-sources",
+        "GET /bff/management/data-sources/catalog",
+        "GET /bff/management/data-sources/{source_instance_id}",
+        "GET /bff/management/data-sources/{source_instance_id}/runs",
+        "GET /bff/management/data-sources/{source_instance_id}/receipts"
+      ],
+      "source_ingest_writes": 0,
+      "summary_cache_preserved": {
+        "symbol": "_DATA_SOURCES_SUMMARY_CACHE",
+        "ttl_seconds": 30.0,
+        "invalidated_on_write_commands": true,
+        "unavailable_cached": false
+      }
+    },
+    "ac3_zero_extra_per_source_network_reads": {
+      "mechanism": "When v2 list_sources instances omit connector_metadata/desired, _read_one reads desired from the exact same client.get_source(inst_id) response already fetched for observed (and skips get_source when both observed and desired/connector_metadata are embedded or when inst already carries an exclusion marker).",
+      "verified_calls_on_4_sources": {
+        "list_sources": 1,
+        "get_source": 4,
+        "list_connector_definitions": 0
+      },
+      "hosted_scale_suite_status": "passed (48 passed across test_cockpit_hosted_scale_routes.py, test_cockpit_trading_overview.py, test_bff_management_cockpit.py)"
+    },
+    "ac4_fail_before_pass_after_and_inventory": {
+      "test_file": "services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
+      "inventory_file": "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+      "inventory_disposition": "DECOUPLED (layer=router, imports_main=false)",
+      "origin_dev_base_sha_tested": "637b62163d68475fbfadde59ca77a0f48f82f8ec",
+      "before_fix_result": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
+        "exit_code": 1,
+        "summary": "6 failed, 3 warnings in 2.14s (all 6 initial test cases failed on unmodified origin/dev because summary included the marked test connectors and omitted excluded_test_items)"
+      },
+      "after_fix_results": [
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
+          "exit_code": 0,
+          "summary": "8 passed, 3 warnings in 4.14s"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/test_management_data_sources_v2.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+          "exit_code": 0,
+          "summary": "146 passed, 3 warnings in 89.51s"
+        },
+        {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_management_cockpit.py",
+          "exit_code": 0,
+          "summary": "48 passed, 11 warnings in 123.27s"
+        }
+      ]
+    },
+    "ac5_executable_read_only_probe": {
+      "probe_path": "docs/deployment/evidence/BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202/probe_summary_exclusion.py",
+      "executable": true,
+      "read_only": true,
+      "stdlib_only": true,
+      "token_source": "Environment variable (--token-env or PANTHEON_OPERATOR_TOKEN / PANTHEON_BFF_OPERATOR_TOKEN / PANTHEON_BFF_TOKEN / BFF_OPERATOR_TOKEN / OPERATOR_TOKEN / COCKPIT_AUTHORIZATION and *_FILE variants); never printed.",
+      "checks": [
+        "GET /bff/management/data-sources (all pages) includes marked connectors",
+        "GET /bff/management/data-sources/summary and ?view=summary (all pages) exclude all marked connectors",
+        "summary.total_items + summary.excluded_test_items == full_list_total",
+        "summary.excluded_test_items == count(marked connectors in full list)",
+        "No unmarked connector is dropped from summary",
+        "Non-zero exit code on any violation"
+      ],
+      "hosted_invocation_example": "PANTHEON_OPERATOR_TOKEN=... python3 docs/deployment/evidence/BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202/probe_summary_exclusion.py --base-url <DEV_BFF_URL> --expect-excluded-ids conn-dev-product-20260913T040439Z-7935481ca72f49629606e01098c3a54e,dev-paper-us-equity-simulation,hosted-all12-h12-01a11-20261023-9aeb-conn,hosted-all12-h12-01a11-20261026-d834-conn,hosted-all12-h12-claude-20261027-4923-conn"
+    },
+    "ac6_hosted_proof_pending": {
+      "status": "pending_first_root_serving_change",
+      "executors": [
+        "market-data owner cb4f6795",
+        "cockpit coordinator fce0cde2"
+      ],
+      "expected_hosted_outcome": "Data-source card total equals full registry count minus the five marked test connectors (39 - 5 = 34 when registry holds 39) and none of the five IDs appears in /bff/management/data-sources/summary while all five remain in /bff/management/data-sources."
+    },
+    "ac7_runtime_budget": "no new writer",
+    "ac8_problem_register": {
+      "file": "docs/operations/problem-register.md",
+      "section": "RC6 -> WP6.1 to WP6.5 Management cockpit",
+      "updated": true
+    }
+  },
+  "contract_doc_updated": "services/control-plane/bff/BFF_API_CONTRACT.md",
+  "scoped_artifacts": [
+    "services/control-plane/bff/console_gap/datasources.py",
+    "services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
+    "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+    "services/control-plane/bff/BFF_API_CONTRACT.md",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202/evidence.json",
+    "docs/deployment/evidence/BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202/probe_summary_exclusion.py"
+  ],
+  "residual_findings": []
+}

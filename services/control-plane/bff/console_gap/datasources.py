@@ -78,6 +78,85 @@ def clear_data_sources_summary_cache() -> None:
     _DATA_SOURCES_SUMMARY_CACHE.clear()
 
 
+def _is_explicit_false_is_real(value: Any) -> bool:
+    if value is False:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() == "false"
+    return False
+
+
+def _has_non_empty_fixture(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return bool(value)
+
+
+def _iter_connector_metadata_maps(*containers: Optional[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """Collect stored connector metadata mappings from v2/legacy source containers."""
+    maps: List[Mapping[str, Any]] = []
+
+    def _collect(container: Optional[Mapping[str, Any]], *, recurse_nested: bool = True) -> None:
+        if not isinstance(container, Mapping):
+            return
+        cc = container.get("connector_config")
+        if isinstance(cc, Mapping):
+            pub = cc.get("public")
+            if isinstance(pub, Mapping):
+                cm = pub.get("connector_metadata")
+                if isinstance(cm, Mapping):
+                    maps.append(cm)
+            cm_direct = cc.get("connector_metadata")
+            if isinstance(cm_direct, Mapping):
+                maps.append(cm_direct)
+        cm_top = container.get("connector_metadata")
+        if isinstance(cm_top, Mapping):
+            maps.append(cm_top)
+        meta = container.get("metadata")
+        if isinstance(meta, Mapping):
+            maps.append(meta)
+        if recurse_nested:
+            for nested_key in ("desired", "instance"):
+                nested = container.get(nested_key)
+                if isinstance(nested, Mapping):
+                    _collect(nested, recurse_nested=False)
+
+    for container in containers:
+        _collect(container, recurse_nested=True)
+    return maps
+
+
+def _has_embedded_connector_metadata(inst: Mapping[str, Any]) -> bool:
+    """Return True when a v2 list row already carries connector metadata fields."""
+    if isinstance(inst.get("connector_metadata"), Mapping):
+        return True
+    cc = inst.get("connector_config")
+    if isinstance(cc, Mapping):
+        if isinstance(cc.get("connector_metadata"), Mapping):
+            return True
+        pub = cc.get("public")
+        if isinstance(pub, Mapping) and isinstance(pub.get("connector_metadata"), Mapping):
+            return True
+    return False
+
+
+def is_test_connector_metadata(metadata: Optional[Mapping[str, Any]]) -> bool:
+    """Return True iff connector metadata marks `is_real` false or a non-empty `fixture` value.
+
+    Reads only these stored metadata markers; never matches on provider name or connector ID.
+    """
+    if not isinstance(metadata, Mapping):
+        return False
+    return _is_explicit_false_is_real(metadata.get("is_real")) or _has_non_empty_fixture(metadata.get("fixture"))
+
+
+def _is_excluded_test_connector(*containers: Optional[Mapping[str, Any]]) -> bool:
+    """Return True if any stored connector metadata block marks this connector as a test/fixture source."""
+    return any(is_test_connector_metadata(meta) for meta in _iter_connector_metadata_maps(*containers))
+
+
 def _extract_freshness_label(raw: Any) -> Optional[str]:
     if raw is None:
         return None
@@ -398,31 +477,64 @@ def create_datasources_router(
             if len(v2_sources) == 0:
                 return ("empty_v2", {})
 
-            def _read_one(inst: Dict[str, Any]) -> Dict[str, Any]:
+            def _read_one(inst: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if _is_excluded_test_connector(inst):
+                    return None
                 inst_id = str(inst.get("data_source_id") or inst.get("source_instance_id") or "")
                 embedded_obs = inst.get("observed")
-                if isinstance(embedded_obs, Mapping):
+                embedded_desired = inst.get("desired")
+                if isinstance(embedded_obs, Mapping) and (
+                    isinstance(embedded_desired, Mapping)
+                    or _has_embedded_connector_metadata(inst)
+                ):
                     observed: Mapping[str, Any] = embedded_obs
+                    desired: Mapping[str, Any] = embedded_desired if isinstance(embedded_desired, Mapping) else {}
+                    source_detail: Mapping[str, Any] = inst
                 else:
                     try:
                         detail_resp = client.get_source(inst_id)
-                        observed = detail_resp.get("observed") or {}
+                        observed = (
+                            embedded_obs
+                            if isinstance(embedded_obs, Mapping)
+                            else (detail_resp.get("observed") or {})
+                        )
+                        desired = (
+                            embedded_desired
+                            if isinstance(embedded_desired, Mapping)
+                            else (detail_resp.get("desired") or {})
+                        )
+                        source_detail = (
+                            detail_resp.get("source")
+                            if isinstance(detail_resp.get("source"), Mapping)
+                            else inst
+                        )
                     except Exception:
-                        observed = {
-                            "effective_lifecycle": inst.get("lifecycle_state", "configured_disabled"),
-                            "health_state": inst.get("status") or "healthy",
-                        }
+                        observed = (
+                            embedded_obs
+                            if isinstance(embedded_obs, Mapping)
+                            else {
+                                "effective_lifecycle": inst.get("lifecycle_state", "configured_disabled"),
+                                "health_state": inst.get("status") or "healthy",
+                            }
+                        )
+                        desired = embedded_desired if isinstance(embedded_desired, Mapping) else {}
+                        source_detail = inst
+                if _is_excluded_test_connector(inst, desired, source_detail):
+                    return None
                 return _project_v2_source_summary_item(inst, observed)
 
             if len(v2_sources) > 1:
                 with ThreadPoolExecutor(max_workers=min(6, len(v2_sources))) as pool:
-                    summary_items = list(pool.map(_read_one, v2_sources))
+                    projected_items = list(pool.map(_read_one, v2_sources))
             else:
-                summary_items = [_read_one(inst) for inst in v2_sources]
+                projected_items = [_read_one(inst) for inst in v2_sources]
+            summary_items = [item for item in projected_items if item is not None]
+            excluded_test_items = len(v2_sources) - len(summary_items)
             return (
                 "ok",
                 {
                     "items": summary_items,
+                    "excluded_test_items": excluded_test_items,
                     "status": "ok",
                     "source": "service_client",
                     "reason": None,
@@ -450,22 +562,25 @@ def create_datasources_router(
             registry: Dict[str, Any], *, v2_store_empty: bool
         ) -> Tuple[str, Dict[str, Any]]:
             src = str(registry.get("source") or "missing")
-            raw_items = list(registry.get("connectors") or [])
-            summary_items = [
-                _project_legacy_source_summary_item(row)
-                for row in raw_items
-                if isinstance(row, Mapping)
-            ]
+            raw_items = [row for row in (registry.get("connectors") or []) if isinstance(row, Mapping)]
+            summary_items: List[Dict[str, Any]] = []
+            excluded_test_items = 0
+            for row in raw_items:
+                if _is_excluded_test_connector(row):
+                    excluded_test_items += 1
+                    continue
+                summary_items.append(_project_legacy_source_summary_item(row))
             is_empty_v2_legacy = (
                 v2_store_empty
                 and src not in ("missing", "unavailable")
-                and len(summary_items) > 0
+                and len(raw_items) > 0
             )
             if src in ("missing", "unavailable"):
                 return (
                     "unavailable",
                     {
                         "items": [],
+                        "excluded_test_items": 0,
                         "status": "unavailable",
                         "source": src,
                         "reason": registry.get("reason") or "management data sources are currently unavailable.",
@@ -477,13 +592,14 @@ def create_datasources_router(
                 effective_source = "legacy_projection"
                 reason = str(registry.get("reason") or EMPTY_V2_STORE_FALLBACK_REASON)
             else:
-                surface_state = "ok" if summary_items else "degraded"
+                surface_state = "ok" if (summary_items or excluded_test_items > 0) else "degraded"
                 effective_source = src
                 reason = str(registry.get("reason")) if registry.get("reason") else None
             return (
                 "ok",
                 {
                     "items": summary_items,
+                    "excluded_test_items": excluded_test_items,
                     "status": surface_state,
                     "source": effective_source,
                     "reason": reason,
@@ -513,6 +629,7 @@ def create_datasources_router(
                 )
 
         all_items: List[Dict[str, Any]] = list(cached_body.get("items") or [])
+        excluded_test_items = int(cached_body.get("excluded_test_items") or 0)
         surface_state = str(cached_body.get("status") or "unavailable")
         effective_source = str(cached_body.get("source") or "missing")
         reason = cached_body.get("reason")
@@ -562,6 +679,7 @@ def create_datasources_router(
             "total_items": len(all_items),
             "returned_items": len(page_items),
             "degraded_items": degraded_count,
+            "excluded_test_items": excluded_test_items,
             "observed_at": latest_observed,
             "status": surface_state,
             "source": effective_source,
