@@ -81,6 +81,11 @@
       "command": "python3 -m json.tool <task evidence>; git diff --check; <worker-test-python>/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help",
       "exit_code": 0,
       "result": "Evidence JSON, whitespace and executable read-only probe CLI verified; not hosted acceptance."
+    },
+    {
+      "command": "timeout 60s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest services/telemetry/test_ingest_svc_canonical_cost_recovery.py",
+      "exit_code": 0,
+      "result": "30 passed, 20 subtests passed in 3.11s after refusing boolean starting cash and derivative instrument IDs even when kind is contradictory. Terminal output collected."
     }
   ],
   "runtime_budget": {

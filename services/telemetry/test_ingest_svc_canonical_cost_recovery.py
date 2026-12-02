@@ -59,7 +59,9 @@ class CompletePaperAccountHistoryTest(unittest.TestCase):
             bad = copy.deepcopy(fills)
             bad[0][key] = value
             cases.append(self.reader(bad))
-        for metadata in ({'ledger_fill_count': 2}, {'kind': 'stock_future'}, {'ledger_committed': False}):
+        for metadata in ({'ledger_fill_count': 2}, {'kind': 'stock_future'}, {'ledger_committed': False},
+                         {'kind': 'cash_share', 'instrument_id': 'ssf:2330:202612'},
+                         {'ledger_initial_cash': True}):
             bad = copy.deepcopy(fills)
             bad[0]['metadata'].update(metadata)
             cases.append(self.reader(bad))

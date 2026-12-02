@@ -1246,6 +1246,8 @@ class CanonicalFillHistoryReader:
                     return incomplete('paper_account_history_duplicate_event_id')
                 seen.add(eid)
                 if meta.get('ledger_initial_cash') is not None:
+                    if isinstance(meta['ledger_initial_cash'], bool):
+                        return incomplete('paper_account_recorded_starting_cash_invalid')
                     cash_values.add(float(meta['ledger_initial_cash']))
                 kind = event.get('event_type')
                 if kind == 'paper_fill_simulated':
@@ -1260,6 +1262,8 @@ class CanonicalFillHistoryReader:
                     metrics = event.get('metrics') or {}
                     if meta.get('paper_account') not in (None, identity):
                         return incomplete('paper_account_history_identity_mismatch')
+                    if isinstance(metrics.get('initial_cash'), bool):
+                        return incomplete('paper_account_recorded_starting_cash_invalid')
                     cash_values.add(float(metrics['initial_cash']))
                     count = metrics.get('fill_count')
                     if isinstance(count, bool) or not isinstance(count, int) or count < 0:

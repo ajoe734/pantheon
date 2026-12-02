@@ -5983,7 +5983,9 @@ class PaperExecutionAlgorithm:
                 raise ValueError("paper_account_fill_account_mismatch")
             # Futures need settlement/margin events too: refusing them is safer
             # than inventing a cash-share book from a derivative fill.
-            if metadata.get("kind") == "stock_future":
+            if (metadata.get("kind") in {"stock_future", "future", "futures"}
+                    or str(metadata.get('instrument_id', '')).startswith('ssf:')
+                    or str(metadata.get('symbol', '')).startswith('ssf:')):
                 raise ValueError("paper_account_futures_recovery_requires_settlement_history")
             symbol = metadata.get("symbol")
             if not isinstance(symbol, str) or not symbol.strip():
