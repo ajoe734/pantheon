@@ -30,7 +30,8 @@
     ],
     "anchors": [
       "a0797cac3: runtime status metadata",
-      "2eeb18a11: publisher/telemetry differential and PostgreSQL/BFF tests"
+      "2eeb18a11: publisher/telemetry differential and PostgreSQL/BFF tests",
+      "62217388f: deterministic datetime dependency for retained OrderEvent default factory"
     ]
   },
   "acceptance_coverage": {
@@ -40,7 +41,7 @@
     "4": "reader_impact_inventory below covers all literal status readers and paper_order_simulated consumers found by scoped rg searches. Intended no-trade classification effects are explicitly distinguished from unaffected execution/settlement behavior.",
     "5": "Seven cases feed canonical telemetry actually emitted from SubmitTaiwanBrokerOrder -> _publish -> PaperRuntimeService handler -> RuntimeTelemetryEmitter/outbox to RelationalLifecycleProjector + real disposable PostgreSQL. TradeJourneyProjectionStore and actual BFF HTTP list/detail/timeline return no_order/no_trade with original reason, skipped order_submission, no succeeded stage derived from the no-trade event. Restarted replay is deduplicated. Tests deliberately project the submission event itself, not upstream successful signal/decision stages.",
     "6": "Real already_at_target sizing preserves target_notional=10000, existing_same_direction_exposure=10125, existing_same_direction_weight=0.100938, also_zero_caps=[max_single_name_weight], requested_quantity=45 in list/detail/timeline.",
-    "7": "Required runtime and projector suites passed. No pre-existing assertion changed. New tests assert no elapsed wall-clock bounds; timings are measurements only.",
+    "7": "Required runtime and projector suites passed. No pre-existing assertion changed. The task fixture additionally asserts every produced OrderEvent.created_at equals the fixed NOW, covering both original default_factory and current module clock calls for AC3 differential equality. New tests assert no elapsed wall-clock bounds; timings are measurements only.",
     "8": "Waiting for coordinator read-only hosted verification after a release containing this fix. None observed in prior 45 days per task brief, not remeasured by worker. Executable SELECT/GET-only probe embedded below exits 77 while no natural post-release event exists; no synthetic hosted writes authorized.",
     "9": "No new writer/table/column/job/runtime file; two short strings per affected event, a few events/day across the three hosted personas, under 1 KB/day incremental payload. Existing storage/retention owners apply; details below."
   },
@@ -76,9 +77,45 @@
       "result": "No whitespace errors."
     }
   ],
+  "ci_return_20261202": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8214",
+    "returned_head": "18b9d770664f681fb9b7bf55b138739adf03d0a2",
+    "failed_check": "Service suites (misc)",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/46778890650/job/143116043839",
+    "terminal_result": "1 failed, 1051 passed, 14 skipped, 111 subtests passed. The sole failure was the existing PaperRuntimeServiceTest.test_dedicated_heartbeat_continues_while_replay_is_blocked at replay_started.wait(timeout=1). No new no-trade assertion failed in that job.",
+    "local_diagnostic_command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py::PaperRuntimeServiceTest::test_dedicated_heartbeat_continues_while_replay_is_blocked services/execution/lean_runtime/test_paper_submission_no_trade_status.py --tb=short",
+    "local_diagnostic_exit_code": 1,
+    "local_diagnostic_result": "13 passed, 1 failed. The heartbeat test passed; test_other_publish_paths_match_before_fix[filtered] failed on a created_at second boundary, revealing an independent flaw in this task's differential fixture.",
+    "repair": "OrderEvent.created_at retains the original _iso_now function as its dataclass default_factory. Replacing the runtime module's _iso_now name did not freeze that retained function. Freeze runtime.datetime instead, so the retained factory and all runtime clock calls return NOW, and assert exact created_at on every produced event. Keep full event/telemetry comparisons without dropping timestamp fields or adding sleeps.",
+    "production_delta": "Still exactly six added metadata lines in the same three dictionaries. No heartbeat code, old test or CI workflow changed.",
+    "validation": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
+        "exit_code": 0,
+        "result": "Existing worktree-scoped interpreter verified from foreign cwd without PYTHONPATH."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution --tb=short",
+        "exit_code": 0,
+        "result": "1053 passed, 13 skipped, 103 existing warnings, 117 subtests passed in 243.03s. Includes the full required test_paper_runtime.py, all 13 task differential cases and the previously failing heartbeat test."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_submission_no_trade_projection.py services/trade_journey/test_canonical_paper_lifecycle_integration.py services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_materializer.py services/trade_journey/test_telemetry_bridge.py --tb=short",
+        "exit_code": 0,
+        "result": "204 passed, 1 existing warning in 32.21s. Real PostgreSQL and BFF roundtrips ran for all seven submission cases; none skipped."
+      },
+      {
+        "command": "git diff --check; python3 -m json.tool docs/deployment/evidence/PAPER-SUBMISSION-NO-TRADE-ORDER-STATUS-20261202/evidence.json",
+        "exit_code": 0,
+        "result": "No whitespace errors; evidence manifest parses as JSON."
+      }
+    ],
+    "review": "Fresh head requires a new handoff and Claude2 exact-head approval; earlier review proof is not reused. New CI results remain required."
+  },
   "verification_iterations": [
     "Initial focused run exposed a test risk-gate fixture missing decision_id; fixture corrected.",
-    "Initial PostgreSQL run incorrectly expected an inferred risk stage when projecting only the order event; removed that new assertion. Source telemetry still explicitly asserts risk_status=skipped and order stage assertions retained. No existing assertion or production code was changed for these test corrections."
+    "Initial PostgreSQL run incorrectly expected an inferred risk stage when projecting only the order event; removed that new assertion. Source telemetry still explicitly asserts risk_status=skipped and order stage assertions retained. No existing assertion or production code was changed for these test corrections.",
+    "CI source-owned return: diagnosed existing heartbeat replay-start timing failure; local rerun exposed the task fixture's retained dataclass clock, repaired in 62217388f. See ci_return_20261202 for both failures rather than treating either diagnostic run as passed."
   ],
   "reader_inventory_guard": {
     "recomputed": true,
@@ -204,6 +241,10 @@
     "probe_validation": "Syntax compiled locally; SELECT-only transaction, bounded statement and HTTP timeouts, GET-only BFF. Not executed on hosted by worker. Exit 77 is waiting, never passed; assertion/HTTP/query failure is failure. Capture terminal output and release identities in coordinator hosted evidence."
   },
   "residual_findings": [
+    {
+      "finding": "PR #8214 Service suites (misc) failed the pre-existing heartbeat/replay test on its 1-second replay-start deadline; the local targeted diagnostic passed that test. The existing test also uses time.sleep(1.2), a 3-second replay release timeout, and lacks a finally release/stop on an early assertion failure. This task's six metadata additions do not touch those paths.",
+      "disposition": "Report to coordinator fb22ff9f and runtime domain 77b586b6; attach to RC1 required-check failures under CI load with remediation coordinator f4c32790 before closing the chain. No separate symptom task opened and no undeclared test_paper_runtime.py or workflow changes made. Fresh-head misc CI must still pass; local success does not establish that the timing defect is repaired."
+    },
     {
       "finding": "Retired parked-decision readback in paper_signal_producer.py treats a paper_order_simulated as execution proof only with resized_quantity=0 and resized_at_submission=True, not these no_trade_at_submission outcomes.",
       "disposition": "Pre-existing and unchanged by status keys. Coordinator runtime domain 77b586b6 should attach this instance to existing PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130 / RC6 owning chain rather than open a duplicate symptom task."
