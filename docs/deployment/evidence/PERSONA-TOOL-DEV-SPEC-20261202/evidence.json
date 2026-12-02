@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "task_id": "PERSONA-TOOL-DEV-SPEC-20261202",
+  "scope": "Design and execution-task specifications only.",
+  "source_baseline": "b509b59f5d030f9ee6cbdf4563322965c42cc790",
+  "prerequisite_design": {
+    "pr": 8196,
+    "commit": "97e94d72f956b58c63af93dacf51ef8866782549"
+  },
+  "execution_packages": {
+    "TOOL-DEV-A": {
+      "depends_on": [
+        "P1-B"
+      ],
+      "acceptance": [
+        "TDA-01",
+        "TDA-02",
+        "TDA-03",
+        "TDA-04",
+        "TDA-05"
+      ]
+    },
+    "TOOL-DEV-B": {
+      "depends_on": [
+        "TOOL-DEV-A",
+        "P2-C"
+      ],
+      "acceptance": [
+        "TDB-01",
+        "TDB-02",
+        "TDB-03",
+        "TDB-04",
+        "TDB-05"
+      ]
+    }
+  },
+  "validation": {
+    "documents": {
+      "docs/04/pantheon_persona_tool_autonomy_2026-12-01/README.md": {
+        "sha256": "d90ac177861c21888631ff6d6d0772984483e84acbf17f51526b5ef3f9674bcb",
+        "links": 14,
+        "tables": 2
+      },
+      "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/TOOL_DEVELOPMENT_INTAKE.md": {
+        "sha256": "7735632146d209236abae7dea8db2ad923da32f5ee9bd4caf74de10dff52d871",
+        "links": 8,
+        "tables": 2
+      },
+      "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/TOOL_DELIVERY_AND_RESEARCH_ACCEPTANCE.md": {
+        "sha256": "f0e1303972244e025c018fc4db77b76f7ca361841f3d234b21d65a3a18a2fb51",
+        "links": 13,
+        "tables": 2
+      }
+    },
+    "methods": [
+      "Parse CommonMark with table support; check table column counts and heading structure.",
+      "Resolve every relative link from the new files. Fetch each pinned GitHub source blob and verify line bounds.",
+      "Verify unique acceptance IDs, stated dependencies and presence of cleanup, recovery and revocation cases.",
+      "Read the cited official SDK, Inspector, Conformance, FastMCP and OpenHands reference URLs.",
+      "Local design review checked exact-packet replay after a crash and data publication time boundaries."
+    ],
+    "local_links_checked": 4,
+    "distinct_pinned_source_files_checked": 16,
+    "distinct_pinned_line_ranges_checked": 10
+  },
+  "acceptance_scope": "Document validation. TDA/TDB scenarios are requirements for future implementation PRs. No runtime, hosted scenario, grant or worker dispatch is asserted."
+}
