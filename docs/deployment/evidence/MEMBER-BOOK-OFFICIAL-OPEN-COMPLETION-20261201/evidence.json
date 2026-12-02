@@ -203,5 +203,12 @@
     "scope": "8192 ordered scope resume",
     "detail": "Merged origin/dev d73d68a45 (includes #8203). Only build-input-inventory.json non_reader_audit sha256 updated to 363b50d2a8d62e71cc34d027eea76ced318f0c4d3524d12bb85c78ddc968d738 (count 320 unchanged) for the paper_runtime *.member-books.json scope; product source and official-bar predicates unchanged.",
     "verification": "scripts/test_auto_deploy_dev_pair.py 231 passed; test_member_virtual_book/test_dev_acceptance_stage/test_paper_runtime pass; two paper_fleet_reconciler tests fail identically on origin/dev only for missing optional deps (flask/asyncpg) in the local venv."
+  },
+  "review_response_6": {
+    "rejected_head": "de5864ed27efcbcc7cf7e199c9edcd0973a3fd24",
+    "finding": "P2 AC8 false pass: latest_official_bar was max(reader.trade_dates()), which includes collector-only manifest dates.",
+    "fix": "governed_official_open_source derives latest_official_bar from the newest stored date (bounded lookback of 8) that has a tw-official row for the symbol; each date is read at most once per call, so the read budget is unchanged.",
+    "regression": "test_governed_official_open_watermark_ignores_collector_only_dates: official 2026-11-27 plus collector-only 2026-11-30 gives latest_official_bar=2026-11-27 (probe stays skipped, exit 77); no official rows gives None.",
+    "verification": "test_member_virtual_book, test_paper_runtime, paper_fleet_reconciler, test_dev_acceptance_stage: 371 passed, 2 skipped, 69 subtests."
   }
 }
