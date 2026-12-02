@@ -1,5 +1,6 @@
 """Submission no-trade publishers and unchanged neighbouring event paths."""
 from copy import deepcopy
+from datetime import datetime
 import inspect
 import textwrap
 from uuid import UUID
@@ -17,6 +18,13 @@ NO_TRADE_CASES = (
     "target_notional", "existing_holdings_target_notional", "zero_permitted",
 )
 UNCHANGED_CASES = ("fill", "rejection", "resized", "signal_noop", "filtered", "parked")
+
+
+class _FixedDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        instant = cls.fromisoformat(NOW.replace("Z", "+00:00"))
+        return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
 
 
 def _before_status_fix():
@@ -42,7 +50,9 @@ def produce_case(case, tmp_path, monkeypatch, *, before=False):
     tmp_path.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("PANTHEON_PERFORMANCE_STATE_PATH", str(tmp_path / "ledger.json"))
     monkeypatch.setenv("PANTHEON_LIFECYCLE_OUTBOX_PATH", str(tmp_path / "outbox.json"))
-    monkeypatch.setattr(runtime, "_iso_now", lambda: NOW)
+    # OrderEvent's default_factory retains the original _iso_now function;
+    # freeze its datetime dependency too so both runs use the same timestamp.
+    monkeypatch.setattr(runtime, "datetime", _FixedDatetime)
     monkeypatch.setattr(runtime.uuid, "uuid4", lambda: UUID("50000000-0000-4000-8000-000000000001"))
     owner = fixtures.TestPaperSizingBoundRiskPolicySubmissionRecheck()
     emitted, events = [], []
@@ -127,6 +137,7 @@ def produce_case(case, tmp_path, monkeypatch, *, before=False):
                    action="SELL" if side == "sell" else "BUY")
     finally:
         owner.doCleanups()
+    assert events and all(event.created_at == NOW for event in events)
     return events, emitted, algo, service
 
 
