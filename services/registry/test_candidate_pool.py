@@ -295,3 +295,149 @@ def test_screen_symbol_rejects_other_shapes(raw):
 
     with pytest.raises(fr.FactorRuleValidationError):
         canonical_symbol(raw)
+
+
+# --- one shared multi-day replay equals the unindexed per-day evaluation ---------------------
+
+from services.registry.candidate_pool import (  # noqa: E402
+    ScreenReplay, reference_screened_views, replay_screened_views,
+)
+
+TWSE_DAILY = Path(__file__).parents[1] / "research/tests/fixtures/persona_cycle_twse_daily_recorded.json"
+
+
+def recorded_year_market(*, days=None, symbols=("2330", "2883", "0050")):
+    """Recorded TWSE MI_INDEX bars (487 sessions) as the governed candidate_pool_market.v1."""
+    payload = json.loads(TWSE_DAILY.read_text())
+    rows = payload["days"][:days] if days else payload["days"]
+    number = lambda text: float(text.replace(",", ""))
+    market_symbols = {}
+    for day in rows:
+        for symbol in symbols:
+            raw = day["rows"].get(symbol)
+            if raw is None or "--" in raw[:4]:
+                continue
+            o, h, l, c, v = (number(x) for x in raw)
+            market_symbols.setdefault(symbol + ".TW", {"dataset": "tw_price_daily", "bars": []})["bars"].append({
+                "event_time": day["date"] + "T13:30:00+08:00", "available_time": day["date"] + "T18:00:00+08:00",
+                "open": o, "high": h, "low": l, "close": c, "volume": v, "traded_value": c * v, "suspended": False})
+    sessions = [d["date"] for d in rows]
+    return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
+            "source_refs": ["recorded:twse:mi_index"], "trading_sessions": sessions,
+            "calendar_coverage_through": sessions[-1], "symbols": market_symbols,
+            "includes_delisted": True, "includes_suspended": True}
+
+
+def assert_replay_matches_per_day(artifact, market, days):
+    """Every replay day equals the unindexed per-day evaluation given the same holdings."""
+    positions = {s: {"current_direction": "FLAT", "holding_bars": 0} for s in market["symbols"]}
+    seen = {"days": 0, "held": 0}
+
+    def roll(_day):
+        for position in positions.values():
+            if position["current_direction"] != "FLAT":
+                position["holding_bars"] += 1
+
+    def check(day, views):
+        expected = reference_screened_views(artifact, market, day, positions=copy.deepcopy(positions))
+        assert views == expected, day
+        assert {s: v["candidate_pool_digest"] for s, v in views.items()} == \
+               {s: v["candidate_pool_digest"] for s, v in expected.items()}
+        seen["days"] += 1
+        for symbol, view in views.items():
+            positions[symbol] = {"current_direction": view.get("target_direction", positions[symbol]["current_direction"]),
+                                 "holding_bars": view.get("holding_bars", positions[symbol]["holding_bars"])}
+        seen["held"] += any(p["current_direction"] != "FLAT" for p in positions.values())
+
+    replay_screened_views(artifact, market, days, positions, before_day=roll, after_day=check)
+    return seen
+
+
+def replay_cases():
+    base = recorded_market()
+    days = base["trading_sessions"]
+    artifact = screen_artifact()
+
+    def mutated(fn):
+        market = copy.deepcopy(base)
+        fn(market)
+        return market
+
+    def late_revision(market):
+        bars = market["symbols"]["2330.TW"]["bars"]
+        bars.append({**bars[10], "available_time": "2026-09-16T09:00:00+08:00", "close": bars[10]["close"] * 1.01})
+
+    def late_availability(market):
+        market["symbols"]["2317.TW"]["bars"][12]["available_time"] = "2026-09-24T09:00:00+08:00"
+
+    def suspended(market):
+        market["symbols"]["2330.TW"]["bars"][20]["suspended"] = True
+
+    def starts_mid_window(market):
+        del market["symbols"]["2317.TW"]["bars"][:15]
+
+    cadence = copy.deepcopy(artifact)
+    cadence["strategy_logic"]["screen"]["steps"][0]["refresh"] = "monthly"
+    cadence["strategy_logic"]["screen"]["steps"][1]["refresh"] = "weekly"
+    return [("plain", artifact, base), ("late_revision", artifact, mutated(late_revision)),
+            ("late_availability", artifact, mutated(late_availability)),
+            ("suspended", artifact, mutated(suspended)), ("starts_mid_window", artifact, mutated(starts_mid_window)),
+            ("weekly_monthly", cadence, base), ("weekly_monthly_revision", cadence, mutated(late_revision))], days
+
+
+@pytest.mark.parametrize("index", range(7))
+def test_replay_equals_per_day_evaluation_on_recorded_bars(index):
+    cases, days = replay_cases()
+    name, artifact, market = cases[index]
+    seen = assert_replay_matches_per_day(artifact, market, days)
+    assert seen["days"] == len(days)
+    if name == "plain":
+        assert seen["held"], "the replay must exercise held positions, not only flat"
+
+
+def test_replay_matches_per_day_over_a_recorded_year_with_the_template_screen_shape():
+    market = recorded_year_market(days=140)
+    artifact = screen_artifact()
+    artifact["parameters"].update(pool_history=60, pool_window=20, pool_liquidity=10_000_000, pool_count=2)
+    artifact["parameters"]["entry_z"] = 0.0
+    artifact["strategy_logic"]["screen"]["steps"][0]["expression"] = {"op": "gt", "args": [
+        {"op": "delta", "args": [{"ref": "price"}, {"const_param": "pool_window"}]}, {"const_param": "entry_z"}]}
+    seen = assert_replay_matches_per_day(artifact, market, market["trading_sessions"][50:])
+    assert seen["days"] == 90
+
+
+def test_single_day_entry_points_return_what_the_replay_returns_for_that_day():
+    artifact, market = screen_artifact(), recorded_market()
+    day = market["trading_sessions"][30]
+    positions = {"2317.TW": {"current_direction": "LONG", "holding_bars": 2}}
+    replay = ScreenReplay(artifact, market)
+    assert replay.views(day, positions=positions) == evaluate_screened_views(artifact, market, day, positions=positions)
+    one = replay.view("2317.TW", day, current_direction="LONG", holding_bars=2)
+    assert one == evaluate_screened_views(artifact, market, day, positions=positions)["2317.TW"]
+
+
+def test_replay_parses_each_bar_once_so_parse_calls_do_not_grow_with_days_times_bars(monkeypatch):
+    artifact = screen_artifact()
+    artifact["parameters"].update(pool_history=60, pool_window=20, pool_liquidity=10_000_000, pool_count=2)
+    calls = {"n": 0}
+    original = fr._parse_timestamp_utc
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    def count(days):
+        market = recorded_year_market(days=days)
+        calls["n"] = 0
+        monkeypatch.setattr(fr, "_parse_timestamp_utc", counted)
+        positions = {s: {"current_direction": "FLAT", "holding_bars": 0} for s in market["symbols"]}
+        replay_screened_views(artifact, market, market["trading_sessions"], positions)
+        monkeypatch.setattr(fr, "_parse_timestamp_utc", original)
+        return calls["n"], sum(len(p["bars"]) for p in market["symbols"].values())
+
+    short, short_bars = count(240)
+    long, long_bars = count(480)
+    assert 1.9 * short_bars <= long_bars <= 2.1 * short_bars
+    assert long <= 2.2 * short, (short, long)
+    # A per-day reparse would cost days x bars (~10^5); one parse per bar and decision day is a few per bar.
+    assert long < 12 * long_bars, (long, long_bars)
