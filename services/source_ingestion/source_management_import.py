@@ -588,6 +588,32 @@ def _resolve_credential_state(
     return CredentialState.CREDENTIAL_UNAVAILABLE
 
 
+def _refresh_existing_credential_presence(management_store: Any, observed: Any, projected: CredentialState) -> bool:
+    """Correct credential presence on an already-observed row; presence booleans only.
+
+    Only flips between ``credential_unavailable`` and ``ready``. A run-proven ``ready`` is never
+    downgraded by an absent token, and ``invalid``/``not_required`` are left alone. Desired state and
+    every unrelated observed field are preserved; the record is rewritten in place (same revision).
+    """
+    from dataclasses import replace
+
+    flip = {CredentialState.CREDENTIAL_UNAVAILABLE, CredentialState.READY}
+    current = CredentialState(getattr(observed.credential_state, "value", observed.credential_state))
+    if projected == current or current not in flip or projected not in flip:
+        return False
+    from .source_management_commands import RUN_DERIVED_REASON
+
+    if current == CredentialState.READY and RUN_DERIVED_REASON in tuple(observed.reasons):
+        return False
+    usage = dict(observed.usage or {})
+    if isinstance(usage.get("credential"), Mapping):
+        usage["credential"] = {
+            **usage["credential"], "present": projected == CredentialState.READY,
+        }
+    management_store.save_run_observed_snapshot(replace(observed, credential_state=projected, usage=usage))
+    return True
+
+
 def _read_configured_connectors(
     connector_store: Any,
 ) -> tuple[dict[str, tuple[SourceConnector, dict[str, Any], str | None]], dict[str, dict[str, Any]]]:
@@ -1131,6 +1157,17 @@ def import_configured_connectors(
                         freshness_summary=connector_freshness,
                     )
                     management_store.save_observed_snapshot(observed)
+            else:
+                _refresh_existing_credential_presence(
+                    management_store,
+                    existing_observed,
+                    _resolve_credential_state(
+                        defn,
+                        secret_ref_id=secret_ref_id,
+                        public_config=clean_fetch,
+                        had_inline_secret=had_inline_secret,
+                    ),
+                )
             per_connector_summary.append(
                 {
                     "connector_id": connector_id,

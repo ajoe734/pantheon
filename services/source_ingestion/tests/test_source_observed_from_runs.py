@@ -358,3 +358,37 @@ def test_jsonl_reload_compacts_duplicate_revisions(tmp_path):
         store._append_line(store._observed_path, "source_observed_snapshot", "src-x::1", obs.to_dict())
     reopened = _jsonl_store(tmp_path, cap=5)
     assert len(reopened._observed_path.read_text().splitlines()) == 1
+
+
+def _guard_global_reads(runtime, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("run-derived write must not read fleet freshness or scan all source records")
+
+    monkeypatch.setattr(runtime, "_grouped_freshness_snapshot", boom)
+    monkeypatch.setattr(runtime, "_sync_and_list_source_records", boom)
+    monkeypatch.setattr(runtime, "_latest_source_record_by_connector", boom)
+
+
+def test_chip_run_write_uses_connector_scoped_record_without_global_scan(tmp_path, monkeypatch):
+    """Chip/TW connectors take the latest-record input from one connector page, never the fleet scans."""
+    import services.source_ingestion.runtime as module
+    from services.source_ingestion.api_models import RunScheduledRequest
+
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[connector.connector_id]))
+    chip_id = next(iter(CHIP_PUBLICATION_SCHEDULES))
+    monkeypatch.setitem(module.CHIP_PUBLICATION_SCHEDULES, connector.connector_id, CHIP_PUBLICATION_SCHEDULES[chip_id])
+    pages: list[str] = []
+    import services.source_ingestion.pg_store as pg
+
+    real = pg.read_source_records_page
+
+    def spy(repo, tenant_id, **kw):
+        pages.append(kw["connector_id"])
+        assert kw["limit"] <= runtime.RUN_OBSERVED_RECORD_PAGE
+        return real(repo, tenant_id, **kw)
+
+    monkeypatch.setattr(pg, "read_source_records_page", spy)
+    _guard_global_reads(runtime, monkeypatch)
+    assert runtime.record_run_observed_state(connector.connector_id, run_status="completed") is True
+    assert pages == [connector.connector_id]

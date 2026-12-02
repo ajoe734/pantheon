@@ -300,5 +300,10 @@
     "ac5_credential_state": "unchanged: booleans only, no secret values read",
     "tests": "source_ingestion focused suite 497 passed (3 cwd-dependent schema tests pass from repo root); tests/test_source_observed_from_runs.py 27 passed incl. cold-start suite",
     "not_measured": "hosted-shape wall-clock cost not re-measured in this environment; shown structurally via the global-map-guard test"
+  },
+  "r2_review_resume_2": {
+    "p1_ac3_chip_tw_scan": "record_run_observed_state now takes the chip/TW latest-record from runtime._connector_scoped_latest_record: one read_source_records_page (connector page index, limit RUN_OBSERVED_RECORD_PAGE=200) ranked with the shared _source_record_rank_key; it never calls _grouped_freshness_snapshot, _sync_and_list_source_records or _latest_source_record_by_connector. Cost per chip run: 1 connector-scoped receipt/run read + 1 page of <=200 rows + 1 observed write; independent of fleet size. A connector with no bound tenant reads no record (no unscoped scan fallback). Test: test_chip_run_write_uses_connector_scoped_record_without_global_scan (guards all three global reads, asserts exactly one page read for the connector). TW market uses the identical branch/helper.",
+    "p2_ac5_existing_row_credential": "_refresh_existing_credential_presence: for already-observed instances, credential_state flips only between credential_unavailable and ready from presence booleans; a run-proven (source:run_derived) ready is never downgraded, invalid/not_required untouched; desired state and all other observed fields preserved, rewritten in place at the same revision via save_run_observed_snapshot. Tests: test_reimport_with_token_present_corrects_existing_credential_unavailable (hosted-39 fixture, 22 collector rows), test_reimport_with_token_absent_does_not_downgrade_ready_row_without_proof_loss.",
+    "tests": "see tests_r2b below"
   }
 }

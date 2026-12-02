@@ -1680,6 +1680,38 @@ class SourceIngestionRuntime:
             _precomputed_latest_run=latest_run,
         )
 
+    RUN_OBSERVED_RECORD_PAGE = 200
+
+    def _connector_scoped_latest_record(
+        self, connector_id: str, *, config: Any, receipts: Sequence[IngestReceipt], runs: Sequence[Any]
+    ) -> SourceRecord | None:
+        """Newest-ranked source record of one connector from one bounded connector-scoped page.
+
+        Never calls the fleet freshness snapshot or the full source-record scan: the accepted run id
+        comes from the caller's connector-scoped receipts and the records from one page of at most
+        ``RUN_OBSERVED_RECORD_PAGE`` rows served by the connector page index.  A connector without a
+        bound tenant has no scoped read and returns None (the freshness rule then reads no record).
+        """
+        from .pg_store import read_source_records_page
+        from .pipeline import _resolve_connector_tenant
+
+        latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
+        target_run = str(latest_completed.ingest_run_id) if latest_completed is not None else ""
+        connector = config.connector if config is not None else None
+        tenant = _resolve_connector_tenant(connector, runtime=self)
+        if not tenant:
+            return None
+        records, _ = read_source_records_page(
+            self.evidence_repository, tenant, connector_id=connector_id, limit=self.RUN_OBSERVED_RECORD_PAGE
+        )
+        active_symbols = _active_contract_symbols()
+        best: tuple[tuple[Any, ...], SourceRecord] | None = None
+        for record in records:
+            key = self._source_record_rank_key(record, target_run, active_symbols)
+            if best is None or key > best[0]:
+                best = (key, record)
+        return best[1] if best else None
+
     def record_run_observed_state(self, connector_id: str, *, run_status: str) -> bool:
         """Update the registered instance's observed state after one completed ingest run.
 
@@ -1698,11 +1730,9 @@ class SourceIngestionRuntime:
             config = self.connector_store.get_config(connector_id)
             latest_record = None
             if connector_id == "tw-twse-tpex-official-market" or connector_id in CHIP_PUBLICATION_SCHEDULES:
-                latest_record = self._latest_source_record_by_connector(
-                    receipts_by_connector={connector_id: receipts},
-                    runs_by_connector={connector_id: tuple(runs)},
-                    connector_ids=(connector_id,),
-                ).get(connector_id)
+                latest_record = self._connector_scoped_latest_record(
+                    connector_id, config=config, receipts=receipts, runs=runs
+                )
             freshness = self._connector_freshness_summary_from_snapshot(
                 connector_id,
                 connector_metadata=(config.connector.metadata if config is not None else {}),
@@ -2480,6 +2510,52 @@ class SourceIngestionRuntime:
 
         return tuple(repo._source_records.values())
 
+    @staticmethod
+    def _source_record_rank_key(
+        record: SourceRecord, target_run_id: str, active_symbols: Iterable[str]
+    ) -> tuple[Any, ...]:
+        cid = record.connector_id
+        # Historical sweeps grow this population on every tick. Ranking only
+        # reads scalar metadata; avoid allocating serialized record and
+        # metadata mappings for every stored row in each readback.
+        rec_meta = record.metadata or {}
+        norm_row = rec_meta.get("normalized_row") if isinstance(rec_meta.get("normalized_row"), dict) else {}
+        rec_run_id = str(rec_meta.get("source_ingest_run_id") or rec_meta.get("ingest_run_id") or "")
+        is_accepted_run = 1 if (target_run_id and rec_run_id == target_run_id) else 0
+
+        dataset = str(rec_meta.get("dataset") or norm_row.get("dataset") or "")
+        is_price = 1 if dataset == "tw_price_daily" or dataset.endswith("_price_daily") else 0
+
+        symbol = str(rec_meta.get("symbol") or norm_row.get("symbol") or "").strip().upper()
+        is_active_symbol = 1 if (active_symbols and symbol in active_symbols) else 0
+
+        rec_avail = str(
+            rec_meta.get("available_time")
+            or rec_meta.get("date")
+            or norm_row.get("available_time")
+            or norm_row.get("date")
+            or ""
+        )
+        rec_created = (
+            record.created_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            if isinstance(record.created_at, datetime) else str(record.created_at or "")
+        )
+        source_id = str(record.source_id or "")
+
+        if cid in COLLECTOR_PRICE_HISTORY_SOURCE_IDS:
+            # The collector backfills oldest-first after a same-day close is admitted, so the
+            # latest completed run can be an older session; newest admitted session wins.
+            # Rank by the validated trade date / event time, never available_time: the collector
+            # sets available_time to fetched_at, so a later backfill fetch would otherwise displace
+            # a newer close.
+            rec_session = str(
+                rec_meta.get("trade_date") or norm_row.get("trade_date") or str(rec_meta.get("event_time") or "")[:10]
+            )[:10]
+            rec_key = (is_price, rec_session, is_accepted_run, is_active_symbol, rec_avail, rec_created, source_id)
+        else:
+            rec_key = (is_accepted_run, is_price, is_active_symbol, rec_avail, rec_created, source_id)
+        return rec_key
+
     def _latest_source_record_by_connector(
         self,
         receipts_by_connector: Mapping[str, Sequence[IngestReceipt]] | None = None,
@@ -2535,46 +2611,7 @@ class SourceIngestionRuntime:
         latest: dict[str, tuple[tuple[Any, ...], SourceRecord]] = {}
         for record in records:
             cid = record.connector_id
-            # Historical sweeps grow this population on every tick. Ranking only
-            # reads scalar metadata; avoid allocating serialized record and
-            # metadata mappings for every stored row in each readback.
-            rec_meta = record.metadata or {}
-            norm_row = rec_meta.get("normalized_row") if isinstance(rec_meta.get("normalized_row"), dict) else {}
-            rec_run_id = str(rec_meta.get("source_ingest_run_id") or rec_meta.get("ingest_run_id") or "")
-            target_run_id = latest_run_by_connector.get(cid, "")
-            is_accepted_run = 1 if (target_run_id and rec_run_id == target_run_id) else 0
-
-            dataset = str(rec_meta.get("dataset") or norm_row.get("dataset") or "")
-            is_price = 1 if dataset == "tw_price_daily" or dataset.endswith("_price_daily") else 0
-
-            symbol = str(rec_meta.get("symbol") or norm_row.get("symbol") or "").strip().upper()
-            is_active_symbol = 1 if (active_symbols and symbol in active_symbols) else 0
-
-            rec_avail = str(
-                rec_meta.get("available_time")
-                or rec_meta.get("date")
-                or norm_row.get("available_time")
-                or norm_row.get("date")
-                or ""
-            )
-            rec_created = (
-                record.created_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-                if isinstance(record.created_at, datetime) else str(record.created_at or "")
-            )
-            source_id = str(record.source_id or "")
-
-            if cid in COLLECTOR_PRICE_HISTORY_SOURCE_IDS:
-                # The collector backfills oldest-first after a same-day close is admitted, so the
-                # latest completed run can be an older session; newest admitted session wins.
-                # Rank by the validated trade date / event time, never available_time: the collector
-                # sets available_time to fetched_at, so a later backfill fetch would otherwise displace
-                # a newer close.
-                rec_session = str(
-                    rec_meta.get("trade_date") or norm_row.get("trade_date") or str(rec_meta.get("event_time") or "")[:10]
-                )[:10]
-                rec_key = (is_price, rec_session, is_accepted_run, is_active_symbol, rec_avail, rec_created, source_id)
-            else:
-                rec_key = (is_accepted_run, is_price, is_active_symbol, rec_avail, rec_created, source_id)
+            rec_key = self._source_record_rank_key(record, latest_run_by_connector.get(cid, ""), active_symbols)
             if cid not in latest or rec_key > latest[cid][0]:
                 latest[cid] = (rec_key, record)
 
