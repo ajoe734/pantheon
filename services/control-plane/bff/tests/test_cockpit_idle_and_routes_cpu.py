@@ -720,7 +720,13 @@ def test_hosted_acceptance_probe_records_surfaces_and_fails_on_read_timeout(monk
         assert rc_ok == 0
         assert out_ok["bounds_pass"] is True
         assert out_ok["any_cockpit_read_timeout"] is False
-        assert out_ok["routes"] == list(DEFAULT_HOSTED_CONTROL_ROOM_ROUTES)
+        assert out_ok["routes"] == [
+            "cockpit", "portfolio-book", "quarterly-ranking",
+            "quarterly-ranking/formula", "data-sources/summary?page_size=200", "shell-summary",
+        ]
+        assert set(state["seen_paths"]) == {
+            "/bff/management/" + route for route in DEFAULT_HOSTED_CONTROL_ROOM_ROUTES
+        }
         assert len(out_ok["rounds"]) == 2
         for rnd in out_ok["rounds"]:
             assert set(rnd["body_bytes"].keys()) == set(DEFAULT_HOSTED_CONTROL_ROOM_ROUTES)

@@ -6309,7 +6309,12 @@ class ManagementService:
                             runtime_health=results["runtime_health"],
                             trading_pulse=results["trading_pulse"], snapshot_at=snap,
                         ))
-                return self.compose_management_cockpit_sections(sections, snapshot_at=snap)
+                if len(sections) < 8:
+                    # A queued section may have noticed expiry before the
+                    # coordinator's wait did. Preserve the same partial timeout
+                    # response rather than labelling it a completed cockpit.
+                    raise TimeoutError("cockpit sections did not complete within the read budget")
+                return self.compose_management_cockpit_sections(dict(sections), snapshot_at=snap)
             finally:
                 for future in pending:
                     future.cancel()
