@@ -25,16 +25,17 @@
   },
   "implementation": {
     "replay": "services/registry/candidate_pool.py ScreenReplay + replay_screened_views; evaluate_screened_views/evaluate_screened_view are one-day ScreenReplay calls; reference_screened_views keeps the unindexed per-day path as the equality oracle",
-    "index": "_BarIndex parses event_time/available_time once per bar per replay; a symbol with unique event times and non-decreasing visibility times answers each cutoff by bisect over the pre-sorted keys, any other symbol (late revision, out-of-order availability) keeps the exact keep-latest logic over pre-parsed timestamps; first malformed-row error is stored and raised on every query exactly as before",
+    "index": "_BarIndex parses event_time/available_time once per bar per replay. A symbol with unique event times and non-decreasing visibility times answers each cutoff by bisect over pre-sorted keys. Any other symbol (late revision, delayed availability) is answered by a forward _Cursor per slot (boundary, each stage, member view) over rows pre-sorted by visibility time: bisect gives the visible count and only newly visible rows are applied (keep-latest-version per event time, incremental price arrays and bad-row counters), a backwards cutoff rebuilds. First malformed-row error is stored and raised on every query exactly as before",
     "stage_reuse": "boundary results per cutoff day and stage results per (step, anchor) are shared across days of one replay; deep-copied on read as before",
-    "fast_env": "plain daily-bar payloads with a clean visible prefix build the point-in-time input environment from pre-validated float tuples (factor_rule.FloatSeries) cut to factor_rule.trailing_bars_required(expression) bars; payloads with extra features, malformed or sparse values, lagged or non-price inputs take the unchanged general path so errors read identically",
+    "fast_env": "daily-bar payloads, including revised/late bars, build the point-in-time input environment from the index state (factor_rule.FloatSeries cut to trailing_bars_required). Payload features that no declared input, built-in price field or vwap source can read are inert and keep the fast path; payloads whose features overlap those keys, malformed or sparse values, lagged or non-price inputs take the unchanged general path",
     "factor_rule_changes": [
       "FloatSeries marker skips re-casting known floats",
       "trailing_bars_required(): upper bound on trailing bars deciding an expression's last value (all operators are bounded windows; unknown -> None -> full history)",
       "evaluate_factor_rule_view replays only the final bar of the state machine when current_direction and holding_bars are supplied (they overwrite the state at that bar), plus a private _resolved_env hook"
     ],
     "callers": "vectorbt _screened_artifact_view_sequence and portfolio_envelope.screened_member_history both call replay_screened_views",
-    "memory": "index and stage results live on the ScreenReplay object and are freed when replay_screened_views returns; no process cache, file, queue, writer or job"
+    "memory": "index and stage results live on the ScreenReplay object and are freed when replay_screened_views returns; no process cache, file, queue, writer or job",
+    "timestamp_memo": "factor_rule.timestamp_memo/_timestamp_utc: while a ScreenReplay evaluates a day, string timestamps in _filter_point_in_time_series and _latest_visible_versions are parsed once per replay (memo owned by the ScreenReplay, released with it)"
   },
   "equality": {
     "recorded_top60_60x485": {
@@ -42,7 +43,8 @@
       "days": 485,
       "mismatches": 0,
       "reference_cpu_seconds": 1309.8,
-      "reference_note": "user CPU summed over 12 contended shards (wall 129.8 s); the coordinator's single-process figure is about 815 s"
+      "reference_note": "user CPU summed over 12 contended shards (wall 129.8 s); the coordinator's single-process figure is about 815 s",
+      "after_review_fix": "re-run: 485 days, 12 shards of reference_screened_views, 0 mismatches"
     },
     "recorded_fixture_cases": "services/registry/test_candidate_pool.py: plain, late revision of a visible bar, bar available after its decision day, suspended day, symbol starting mid-window, weekly+monthly refresh (and with revision): per-day views and candidate_pool digests equal at every day; recorded year (140 sessions of persona_cycle_twse_daily_recorded.json) with a windowed screen",
     "screened_member_history": "services/research/tests/test_portfolio_envelope_parity.py: equal to the pre-replay algorithm at five decision times including intraday finals"
@@ -105,7 +107,55 @@
           "increment_bytes": 338329600
         }
       ],
-      "rss_method": "/proc/self/statm sampled every 20 ms during the call minus RSS after data load and gc"
+      "rss_method": "/proc/self/statm sampled every 20 ms during the call minus RSS after data load and gc",
+      "runs_after_review_fix": [
+        {
+          "symbols": 60,
+          "days": 487,
+          "seconds": 29.53,
+          "increment_bytes": 340389888,
+          "note": "load average 12"
+        },
+        {
+          "symbols": 60,
+          "days": 487,
+          "seconds": 13.06,
+          "increment_bytes": 338046976
+        },
+        {
+          "symbols": 60,
+          "days": 487,
+          "seconds": 12.74,
+          "increment_bytes": 337641472
+        }
+      ]
+    },
+    "review_fix": {
+      "revision_240_480_parse_calls": [
+        2032,
+        4192
+      ],
+      "revision_240_480_seconds": [
+        0.13,
+        0.29
+      ],
+      "before": "1157003/4266445 calls, 3.413/12.665 s",
+      "replay_60x485_seconds_quiet_host": [
+        6.11,
+        6.25,
+        6.24
+      ],
+      "replay_60x240_seconds_quiet_host": [
+        2.75,
+        2.75,
+        2.75
+      ],
+      "per_symbol_day_ms": {
+        "240": 0.191,
+        "485": 0.213,
+        "ratio": 1.12
+      },
+      "note": "runs at load average >8 were 3.5-5.6 s at 240 and 29.5 s full evaluation; excluded as host contention"
     }
   },
   "guards": {
@@ -116,8 +166,8 @@
     },
     "EVALUATION_MEMORY_INCREMENT_BYTES": {
       "before": 257949696,
-      "after": 339738624,
-      "derivation": "largest measured increment 338,949,000 B (323.2 MiB), rounded up to 324 MiB"
+      "after": 341835776,
+      "derivation": "largest measured increment 340,389,888 B (324.6 MiB, one run under load) rounded up to 326 MiB; quiet runs 322.0-322.4 MiB"
     },
     "ordering_unchanged": "both guards still refuse before compile_template and before a family trial; the boundary is never truncated",
     "hosted_60x500_admitted_by_symbol_day_guard": true,
@@ -132,12 +182,16 @@
       "suggested_fix": "carry virtual holdings across bars in _portfolio_target_sequence instead of rebuilding history per bar (needs the portfolio envelope's netting contract; separate task)"
     },
     "remaining_in_replay": "no super-linear step: per symbol-day cost ratio 1.13 from 240 to 485 days. cProfile of 60x485 shows per-member-day constant work: fr.validate_factor_rule_logic 35% cumulative (6.56 of 18.6 s), parse_factor_expression about 17%, bisect_right 2.6%; the remaining O(n) pieces are C-speed tuple slices",
-    "fast_path_fallbacks": "payloads carrying extra features (for example sector flows or industry grouping), revised or out-of-order bars, or sparse fields still pay per-day O(history) point-in-time work on the unchanged general path, over pre-parsed timestamps; not exercised by the default screen"
+    "fast_path_fallbacks": "only payloads whose features overlap a key an input can read, sparse/malformed price fields or lagged/non-price inputs still pay per-day O(history) point-in-time work on the unchanged general path; its timestamp parses are memoised per replay (parse count linear) but per-day dict lookups remain O(history). Not exercised by the default screen. Measured (3-symbol recorded year, one 2330.TW late revision): parse calls 2032 at 240 days, 4192 at 480 (2.06x); delayed availability 2030/4190; feature-bearing but unread features 2030/4190; time 0.13/0.29 s (was 3.4/12.7 s with the late revision)"
   },
   "validation": {
     "commands": [
       "pytest services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_sector_features.py services/registry/test_portfolio_envelope.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py",
       "pytest services/research/vectorbt/test_adapter.py services/research/tests/test_template_demand_search.py"
+    ],
+    "review_fix_commands": [
+      "pytest services/registry/test_candidate_pool.py (57 passed)",
+      "pytest factor_rule, portfolio_envelope, sector_features, candidate_pool_parity, portfolio_envelope_parity, template_demand_search, vectorbt test_adapter (193 passed + 17 subtests, then template_demand_search 64 passed after guard change)"
     ]
   },
   "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py); they read the uncommitted export"
