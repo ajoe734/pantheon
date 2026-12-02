@@ -75,6 +75,16 @@ _LIFECYCLE_IDENTITY_EVENT_TYPES = frozenset(
     }
 )
 _DEFAULT_RECENT_LIFECYCLE_EVENT_LIMIT = 512
+# Account facts only. Quotes, health, lifecycle identity and binding-scoped
+# policy/metrics must still be replaced by the successor's own observations.
+_PAPER_ACCOUNT_BOOK_KEYS = (
+    "executed_trade_count", "total_trades", "ledger_fill_count", "initial_cash",
+    "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of", "last_fill",
+    "_positions_by_symbol", "_cost_by_symbol", "_cost_applied_fill_count",
+    "_currency_by_symbol", "_broker_by_symbol", "_instrument_by_key", "_decision_by_key",
+    "_paper_account", "_paper_account_lineage", "_paper_account_replayed_event_ids",
+    "_paper_account_recovery_error",
+)
 _LIFECYCLE_IDENTITY_FIELDS = (
     "event_id",
     "event_type",
@@ -528,6 +538,11 @@ def _rebuild_positions(
     """
     ledger_fill_count = current.get("ledger_fill_count")
     executed_fills = int(current.get("executed_trade_count") or 0)
+    if current.get("_paper_account_recovery_error"):
+        current.update(positions=[], position_count=None, positions_status="unavailable",
+                       positions_unavailable_reason=current["_paper_account_recovery_error"])
+        current.pop("positions_by_underlying", None)
+        return
     if (
         isinstance(ledger_fill_count, int)
         and not isinstance(ledger_fill_count, bool)
@@ -1053,6 +1068,9 @@ class RuntimeSummaryProjectionStore:
         self._full_persist_count = 0
         self._delta_persist_count = 0
         self._delta_fd: Optional[int] = None
+        self._paper_account_binding_store: Any = None
+        self._paper_account_history_reader: Any = None
+        self._paper_account_attempts: dict[str, str] = {}
         self._load()
         if self._path is not None:
             _OPEN_SUMMARY_STORES.add(self)
@@ -1071,6 +1089,89 @@ class RuntimeSummaryProjectionStore:
             }
 
     _VALID_STAGES = frozenset({"paper", "canary", "live", "frozen"})
+
+    def set_paper_account_history_source(self, binding_store: Any, reader: Any) -> None:
+        """Use the existing bounded durable reader once per binding per process.
+
+        Reads occur on the first accepted event after boot/rollover, never on a
+        BFF GET. A refused snapshot remains refused until restart. No new writer,
+        polling job, retained-only fallback or runtime-manager authority is added.
+        """
+        self._paper_account_binding_store = binding_store
+        self._paper_account_history_reader = reader
+
+    def _recover_paper_account_book(
+        self, summary_key: str, current: dict[str, Any], event: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        if (self._paper_account_history_reader is None
+                or event.get("deployment_stage") != "paper" or not event.get("tenant_id")):
+            return None
+        bid = str(event.get("binding_id") or event.get("runtime_binding_id") or "")
+        if not bid or self._paper_account_attempts.get(summary_key) == bid:
+            return None
+        self._paper_account_attempts[summary_key] = bid
+        from services.execution.lean_runtime.paper_runtime import (
+            PaperExecutionAlgorithm, paper_account_identity, verified_paper_account_lineage,
+        )
+        account_candidate = bool(current.get("_paper_account") or (event.get("metadata") or {}).get("paper_account"))
+        try:
+            binding = self._paper_account_binding_store.get_binding(bid)
+            binding = binding if isinstance(binding, dict) else vars(binding)
+            identity = paper_account_identity(binding)
+            if (any(event.get(k) != identity[k] for k in ("tenant_id", "runtime_id", "capital_pool_id"))
+                    or (event.get("execution_mode") not in (None, "paper"))):
+                return None
+            catalog = self._paper_account_binding_store.list_by_pool(identity["capital_pool_id"])
+            lineage = verified_paper_account_lineage(binding, catalog)
+            ids = [item["binding_id"] for item in lineage]
+            old_bid = current.get("binding_id")
+            if (len(ids) < 2 or (old_bid and old_bid not in ids)
+                    or (current and any(current.get(k) != identity[k]
+                                        for k in ("tenant_id", "runtime_id", "capital_pool_id")))
+                    or (current and current.get("deployment_stage") != "paper")
+                    or (current.get("execution_mode") not in (None, "paper"))):
+                return None
+            account_candidate = True
+            history = self._paper_account_history_reader.complete_paper_account_history(binding, catalog)
+            if history.get("complete") is not True:
+                raise ValueError(history.get("reason") or "paper_account_fill_history_incomplete")
+            if history.get("paper_account") != identity or history.get("binding_lineage") != ids:
+                raise ValueError("paper_account_history_lineage_mismatch")
+            rows = history.get("events")
+            if not isinstance(rows, list) or len(rows) >= 5000:
+                raise ValueError("paper_account_history_page_limit")
+            replay = PaperExecutionAlgorithm._replay_account_fills(identity, ids, rows, history.get("initial_cash"))
+            if len(rows) < max(int(current.get("executed_trade_count") or 0),
+                               int(current.get("ledger_fill_count") or 0)):
+                raise ValueError("paper_account_projection_history_behind")
+            # Reuse the normal fill fold with account-global ordinals. Original
+            # legacy counters restart at 1 for each binding; their distinct IDs
+            # have already been validated by the complete-account reader.
+            folded = RuntimeSummaryProjectionStore()
+            ordered = sorted(rows, key=lambda e: (_parse_rfc3339(e["created_at"]), e["event_id"]))
+            book: dict[str, Any] = {}
+            for ordinal, row in enumerate(ordered, 1):
+                normalized = _clone_json_value(row)
+                normalized.update(binding_id=bid, runtime_binding_id=bid)
+                normalized["metadata"]["ledger_fill_count"] = ordinal
+                book = folded.project_event(normalized) or {}
+            book.update(
+                initial_cash=replay._initial_cash, ledger_cash=replay._cash,
+                ledger_cash_fill_count=len(rows), ledger_fill_count=len(rows),
+                executed_trade_count=len(rows), total_trades=len(rows),
+                _paper_account=identity, _paper_account_lineage=ids,
+                _paper_account_replayed_event_ids=[row["event_id"] for row in ordered],
+            )
+            if ordered:
+                book["ledger_cash_as_of"] = ordered[-1]["created_at"]
+            candidate = {k: book[k] for k in _PAPER_ACCOUNT_BOOK_KEYS if k in book}
+            if len(json.dumps(candidate, allow_nan=False).encode("utf-8")) > 8 * 1024 * 1024:
+                raise ValueError("paper_account_projection_byte_limit")
+            return candidate
+        except Exception as exc:
+            # Keep the failure named and never publish the partially folded book.
+            reason = str(exc) if str(exc).startswith("paper_account_") else "paper_account_history_owner_unavailable"
+            return {"_paper_account_recovery_error": reason} if account_candidate else None
 
     @staticmethod
     def _fill_decision_identity(
@@ -1159,6 +1260,7 @@ class RuntimeSummaryProjectionStore:
             existing_binding = str(
                 current.get("binding_id") or current.get("runtime_binding_id") or ""
             ).strip()
+            recovered_book = self._recover_paper_account_book(summary_key, current, event)
             if existing_binding and not binding_id:
                 return self._reject_binding_reclaim(
                     summary_key,
@@ -1177,7 +1279,10 @@ class RuntimeSummaryProjectionStore:
                     candidate_event_at=event_boundary_at,
                     candidate_effective_at=binding_effective_at,
                 )
-                if not accepted:
+                verified_forward = (recovered_book is not None
+                                    and "_paper_account" in recovered_book
+                                    and existing_binding in recovered_book["_paper_account_lineage"][:-1])
+                if not accepted and not verified_forward:
                     return self._reject_binding_reclaim(
                         summary_key,
                         current,
@@ -1224,6 +1329,8 @@ class RuntimeSummaryProjectionStore:
                 ]
                 for key in keys_to_clear:
                     current.pop(key, None)
+                for key in _PAPER_ACCOUNT_BOOK_KEYS:
+                    current.pop(key, None)
 
                 self._set_binding_boundary(
                     current,
@@ -1255,6 +1362,12 @@ class RuntimeSummaryProjectionStore:
                     reset=False,
                 )
 
+            if recovered_book is not None:
+                if "_paper_account" in recovered_book:
+                    for key in (*_PAPER_ACCOUNT_BOOK_KEYS, "_cost_withheld", "_cost_pending_fills",
+                                "positions_status", "positions_unavailable_reason"):
+                        current.pop(key, None)
+                current.update(recovered_book)
             current.update(
                 {
                     "id": runtime_id,
@@ -1526,7 +1639,15 @@ class RuntimeSummaryProjectionStore:
                     pending_decisions[decided_instrument] = decided_identity
                     current["_pending_decision_by_instrument"] = pending_decisions
 
-            if event_type == "paper_fill_simulated":
+            replayed_fill = event.get("event_id") in current.get("_paper_account_replayed_event_ids", [])
+            if event_type == "paper_fill_simulated" and current.get("_paper_account") and not replayed_fill:
+                if metadata.get("paper_account") != current["_paper_account"]:
+                    current["_paper_account_recovery_error"] = "paper_account_fill_account_mismatch"
+                count = metadata.get("ledger_fill_count")
+                if isinstance(count, int) and not isinstance(count, bool):
+                    current["ledger_fill_count"] = max(int(current.get("ledger_fill_count") or 0), count)
+            if (event_type == "paper_fill_simulated" and not replayed_fill
+                    and not current.get("_paper_account_recovery_error")):
                 symbol = metadata.get("symbol") or metrics.get("symbol")
                 fill_qty = metrics.get("fill_quantity")
                 fill_price = metrics.get("fill_price")
@@ -2046,7 +2167,7 @@ class RuntimeSummaryProjectionStore:
                             current["_valuation_attempt_at"] = event_boundary_at.isoformat().replace("+00:00", "Z")
                     rebuild_positions_needed = True
 
-            if rebuild_positions_needed or (
+            if recovered_book is not None or current.get("_paper_account_recovery_error") or rebuild_positions_needed or (
                 isinstance(current.get("_positions_by_symbol"), dict)
                 and current.get("_positions_by_symbol")
             ):
