@@ -195,5 +195,10 @@
     "finding": "P2 AC8 false pass at 38feacbace46ecd3f46ccd978bc8fa7c17608483: the probe judged only fills, which omit observation index 0, and the snapshot exposed no unresolved-observation coverage.",
     "fix": "_official_open_summary adds official_open.unresolved and official_open.observations; check_book fails unresolved null opens older than latest_official_bar and books without the coverage fields.",
     "regression": "The reviewer's repro through the real MemberVirtualBooks.snapshot (build 2026-11-26; 2330.TW 2026-11-27 open null without reason, 2026-11-30 open 2225; latest 2026-12-02) now fails with open_not_completed:...:2330.TW:2026-11-27:reason=unresolved_null_open; the same book with the 11-27 open completed (2190.0) or named not_traded passes."
+  },
+  "review_response_5": {
+    "scope": "8192 ordered scope resume",
+    "detail": "Merged origin/dev d73d68a45 (includes #8203). Only build-input-inventory.json non_reader_audit sha256 updated to 363b50d2a8d62e71cc34d027eea76ced318f0c4d3524d12bb85c78ddc968d738 (count 320 unchanged) for the paper_runtime *.member-books.json scope; product source and official-bar predicates unchanged.",
+    "verification": "scripts/test_auto_deploy_dev_pair.py 231 passed; test_member_virtual_book/test_dev_acceptance_stage/test_paper_runtime pass; two paper_fleet_reconciler tests fail identically on origin/dev only for missing optional deps (flask/asyncpg) in the local venv."
   }
 }
