@@ -888,35 +888,59 @@ jobs:
       - name: Run runtime service tests (parallel per service)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
+        env:
+          # CI-RUNTIME-SUITE-HANG-DIAGNOSIS-20261202: passing suites take at
+          # most about 3 minutes in total. Each suite gets its own bound below
+          # the step limit, so a hang ends that suite instead of the step, and
+          # the step still prints every log and names the suite that hung.
+          SUITE_LIMIT_SECONDS: "480"
+          # pytest dumps every thread's stack when one test runs this long.
+          TEST_STACK_DUMP_SECONDS: "180"
         run: |
-          set -euo pipefail
+          set -uo pipefail
           # Same 4 independent suites, each in its own isolated process with
           # dedicated TMPDIR/data dirs across the 4-vCPU runner (no shared
           # conftest or pytest cache).
-          mkdir -p "$RUNNER_TEMP/runtime-logs"
+          logs="$RUNNER_TEMP/runtime-logs"
+          data="$RUNNER_TEMP/runtime-data"
+          mkdir -p "$logs"
           for s in telemetry openclaw-gateway-adapter capital pantheon-persona-tools; do
-            mkdir -p "$RUNNER_TEMP/runtime-data/$s/tmp" "$RUNNER_TEMP/runtime-data/$s/data"
+            mkdir -p "$data/$s/tmp" "$data/$s/data"
           done
-          TMPDIR="$RUNNER_TEMP/runtime-data/telemetry/tmp" \
-            python3 -m pytest -q -p no:cacheprovider services/telemetry >"$RUNNER_TEMP/runtime-logs/telemetry.log" 2>&1 & p_tel=$!
-          TMPDIR="$RUNNER_TEMP/runtime-data/openclaw-gateway-adapter/tmp" \
-            python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter >"$RUNNER_TEMP/runtime-logs/openclaw-gateway-adapter.log" 2>&1 & p_gw=$!
-          TMPDIR="$RUNNER_TEMP/runtime-data/capital/tmp" \
-          CAPITAL_DATA_DIR="$RUNNER_TEMP/runtime-data/capital/data" \
-          PANTHEON_GOVERNANCE_DATA_DIR="$RUNNER_TEMP/runtime-data/capital/data" \
-            python3 -m pytest -q -p no:cacheprovider services/capital >"$RUNNER_TEMP/runtime-logs/capital.log" 2>&1 & p_cap=$!
-          (TMPDIR="$RUNNER_TEMP/runtime-data/pantheon-persona-tools/tmp" && export TMPDIR && cd integrations/openclaw/plugins/pantheon-persona-tools && npm ci && npm test) >"$RUNNER_TEMP/runtime-logs/pantheon-persona-tools.log" 2>&1 & p_npm=$!
+          # suite NAME SIGNAL CMD...: run CMD bounded by SUITE_LIMIT_SECONDS and
+          # record "exit-code seconds". SIGABRT makes Python's faulthandler print
+          # every thread's stack before the process ends.
+          suite() {
+            local name=$1 signal=$2 start=$SECONDS rc=0
+            shift 2
+            TMPDIR="$data/$name/tmp" timeout -s "$signal" -k 30 "$SUITE_LIMIT_SECONDS" "$@" \
+              >"$logs/$name.log" 2>&1 || rc=$?
+            echo "$rc $((SECONDS - start))" >"$logs/$name.result"
+          }
+          # One literal pytest command per suite: scripts/ci_test_inventory.py
+          # reads these lines to know which test files this job covers.
+          dump="faulthandler_timeout=$TEST_STACK_DUMP_SECONDS"
+          suite telemetry ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/telemetry &
+          suite openclaw-gateway-adapter ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/openclaw-gateway-adapter &
+          CAPITAL_DATA_DIR="$data/capital/data" \
+          PANTHEON_GOVERNANCE_DATA_DIR="$data/capital/data" \
+            suite capital ABRT python3 -X faulthandler -m pytest -q -p no:cacheprovider -o "$dump" services/capital &
+          (cd integrations/openclaw/plugins/pantheon-persona-tools &&
+            suite pantheon-persona-tools TERM sh -c 'npm ci && npm test') &
+          wait
           rc=0
-          for pid in "$p_tel" "$p_gw" "$p_cap" "$p_npm"; do
-            wait "$pid" || rc=1
-          done
-          for suite in openclaw-gateway-adapter pantheon-persona-tools telemetry capital; do
-            echo "::group::$suite"
-            cat "$RUNNER_TEMP/runtime-logs/$suite.log"
+          for name in openclaw-gateway-adapter pantheon-persona-tools telemetry capital; do
+            read -r code seconds <"$logs/$name.result" || { code=missing; seconds=unknown; }
+            echo "::group::$name (exit $code, ${seconds}s)"
+            cat "$logs/$name.log"
             echo "::endgroup::"
+            case "$code" in
+              0) ;;
+              124|137) rc=1; echo "::error title=Runtime suite hung::$name ran past ${SUITE_LIMIT_SECONDS}s; the end of its log shows every thread's stack" ;;
+              *) rc=1; echo "::error title=Runtime suite failed::$name exited $code after ${seconds}s" ;;
+            esac
           done
           exit "$rc"
-
   service-suites-misc:
     name: Service suites (misc)
     runs-on: ubuntu-24.04
