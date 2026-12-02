@@ -1120,6 +1120,35 @@ def test_governed_official_open_source_reads_only_tw_official_rows(monkeypatch):
     assert reads == [("2330.TW", "2026-11-27"), ("2330.TW", "2026-11-30"), ("2330.TW", "2026-12-01"), "shutdown"]
 
 
+def test_governed_official_open_watermark_ignores_collector_only_dates(monkeypatch):
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.research import governed_market_dataset as gmd
+
+    stored = {
+        "2026-11-27": [{"symbol": "2330.TW", "trade_date": "2026-11-27", "open": 2190.0,
+                        "source_id": "tw-official:twse_daily_quotes:TWSE:2330:h1", "trading_status": "traded"}],
+        "2026-11-30": [{"symbol": "2330.TW", "trade_date": "2026-11-30", "open": None,
+                        "source_id": "collector:2330:h2", "trading_status": "traded"}],
+    }
+    reads = []
+
+    class Reader:
+        def trade_dates(self):
+            return sorted(stored)
+
+        def read_range(self, symbol, start, end, *, any_form=False, columns=None):
+            reads.append(start)
+            return stored[start]
+
+    monkeypatch.setattr(gmd, "_reader", lambda root: Reader())
+    result = mvb.governed_official_open_source(root="/unused")("2330.TW", ["2026-11-27", "2026-11-30"])
+    assert result["latest_official_bar"] == "2026-11-27"
+    assert set(result["sessions"]) == {"2026-11-27"}
+    assert sorted(reads) == ["2026-11-27", "2026-11-30"]  # each date read once
+    stored.pop("2026-11-27")
+    assert mvb.governed_official_open_source(root="/unused")("2330.TW", [])["latest_official_bar"] is None
+
+
 def test_two_members_with_the_same_symbol_and_session_are_each_compared_and_completed(tmp_path):
     """Source reads are shared per pass; the recorded-open comparison is per book (review P2)."""
     source = _OfficialOpens()

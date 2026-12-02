@@ -465,6 +465,7 @@ def _default_trading_day(day):
 # ``no_open_price`` with its named reason.  The book-level ``official_open`` record names the source of every
 # completion and the reason of every session without an official open.
 OFFICIAL_OPEN_LINEAGE_PREFIX = "tw-official:"
+_OFFICIAL_WATERMARK_LOOKBACK = 8
 NO_OFFICIAL_OPEN = "no_official_open"
 _TAIPEI_OFFSET_HOURS = 8
 _OFFICIAL_OPEN_KEYS = ("completed", "no_official_open", "open_mismatch")
@@ -484,7 +485,7 @@ def governed_official_open_source(*, root=None, env=None):
 
     This is the store the member book admission fill already reads on hosted (MEMBER-BOOK-FILL-HOSTED-
     READER-20261127).  ``source(symbol, sessions)`` returns ``{"latest_official_bar": <newest stored trade
-    date or None>, "sessions": {session: result}}`` where ``result`` is ``{"open": float, "source_ref":
+    date with a tw-official row, or None>, "sessions": {session: result}}`` where ``result`` is ``{"open": float, "source_ref":
     "daily_bars:<date>:<source_id>"}`` or ``{"no_official_open": reason, "source_ref": ...}``.  A session that
     is not stored yet, or that has only rows of another lineage, is left out (retried later).  One bounded
     read per requested session; any store fault raises and the caller leaves the rows unchanged.
@@ -496,14 +497,21 @@ def governed_official_open_source(*, root=None, env=None):
         try:
             stored = set(reader.trade_dates())
             out = {}
+            checked = {}
+
+            def official_rows(day):
+                if day not in checked:
+                    rows = reader.read_range(
+                        symbol, day, day, any_form=True,
+                        columns=["symbol", "trade_date", "open", "source_id", "trading_status"])
+                    checked[day] = [r for r in rows if str(r.get("trade_date"))[:10] == day
+                                    and str(r.get("source_id") or "").startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)]
+                return checked[day]
+
             for day in sorted(set(sessions)):
                 if day not in stored:
                     continue
-                rows = reader.read_range(
-                    symbol, day, day, any_form=True,
-                    columns=["symbol", "trade_date", "open", "source_id", "trading_status"])
-                official = [r for r in rows if str(r.get("trade_date"))[:10] == day
-                            and str(r.get("source_id") or "").startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)]
+                official = official_rows(day)
                 if not official:
                     continue
                 row = official[0]
@@ -514,7 +522,14 @@ def governed_official_open_source(*, root=None, env=None):
                     out[day] = {"no_official_open": "official_open_missing", "source_ref": ref}
                 else:
                     out[day] = {"open": float(row["open"]), "source_ref": ref}
-            return {"latest_official_bar": max(stored) if stored else None, "sessions": out}
+            # the watermark is the newest stored date with a verified tw-official row, never a raw manifest
+            # date (collector-only days do not count); the walk back is bounded
+            latest = None
+            for day in sorted(stored, reverse=True)[:_OFFICIAL_WATERMARK_LOOKBACK]:
+                if official_rows(day):
+                    latest = day
+                    break
+            return {"latest_official_bar": latest, "sessions": out}
         finally:
             pool = getattr(reader, "_pool", None)
             if pool is not None:
