@@ -134,6 +134,7 @@ from .source_management_store import (
     SourceManagementContractError,
 )
 from .source_management_commands import (
+    PENDING_NEXT_COMPLETED_RUN,
     SourceCommandEngine,
     CommandPreconditionError,
     AdapterNotSupportedError,
@@ -1064,10 +1065,6 @@ class SourceIngestionRuntime:
         self._evidence_pg_last_append_id: int = 0
         self._evidence_pg_last_count: int = 0
         self._run_winner_records: dict[str, tuple[str, SourceRecord]] = {}
-        # (tenant, connector_id, run id) -> source_ids: maintained keyed index of each run's rows, so winner
-        # recovery reads one run by key and never walks the source-record population.
-        self._source_ids_by_run: dict[tuple[str | None, str, str], dict[str, None]] = {}
-        self._install_run_index()
         self._latest_record_cache_key: Any | None = None
         self._latest_record_cache_records: tuple[SourceRecord, ...] = ()
         self._latest_record_cache_value: dict[str, SourceRecord] = {}
@@ -1746,126 +1743,6 @@ class SourceIngestionRuntime:
             return None
         return record
 
-    RUN_WINNER_RECOVERY_PAGE = 500  # Postgres legacy fallback page size (keyset paging, not a cutoff)
-
-    @staticmethod
-    def _record_run_id(record: SourceRecord) -> str:
-        meta = record.metadata or {}
-        return str(meta.get("source_ingest_run_id") or meta.get("ingest_run_id") or "")
-
-    def _index_source_run(self, record: SourceRecord) -> None:
-        run_id = self._record_run_id(record)
-        if run_id:
-            self._source_ids_by_run.setdefault((record.tenant_id, record.connector_id, run_id), {})[record.source_id] = None
-
-    def _install_run_index(self) -> None:
-        """Keep ``_source_ids_by_run`` current for fully resident (in-memory/JSONL) owners only.
-
-        A Postgres owner is lazy: dedupe can return a persisted owner without making it resident, so an
-        ID index there is never complete and is never authoritative; it reads the keyed SQL path instead.
-        """
-        repo = self.evidence_repository
-        if getattr(repo, "_run_index_installed", False) or not hasattr(repo, "_source_records_by_tenant"):
-            return
-        from .pg_store import PostgresSourceEvidenceRepository
-
-        if isinstance(repo, PostgresSourceEvidenceRepository):
-            return
-        for record in tuple(repo._source_records_by_tenant.values()):
-            self._index_source_run(record)
-        original = repo.add_source_record
-
-        def add_source_record(source: SourceRecord) -> SourceRecord:
-            stored = original(source)
-            self._index_source_run(stored)
-            return stored
-
-        repo.add_source_record = add_source_record  # type: ignore[method-assign]
-        repo._run_index_installed = True
-
-    def _read_run_source_records(
-        self, repository: Any, tenant_id: str | None, *, connector_id: str, run_id: str
-    ) -> Iterator[SourceRecord]:
-        """Every row one ingest run produced for one connector, with no row cutoff.
-
-        Resident owners: keyed read of the maintained (complete) run index.  Postgres: keyset pages over
-        ``source_evidence_source_run_idx`` (tenant, connector, run id), so cost is that run's own rows
-        regardless of stored history.  Records are validated for tenant, connector and run id.
-        """
-        from .pg_store import PostgresSourceEvidenceRepository, _SOURCE_CONNECTOR_EXPR, _SOURCE_RUN_ID_EXPR
-
-        if not isinstance(repository, PostgresSourceEvidenceRepository):
-            mapping = getattr(repository, "_source_records_by_tenant", None)
-            if mapping is None:
-                return
-            for source_id in tuple(self._source_ids_by_run.get((tenant_id, connector_id, run_id), ())):
-                record = mapping.get((tenant_id, source_id))
-                if record is not None and record.connector_id == connector_id and self._record_run_id(record) == run_id:
-                    yield record
-            return
-        if not tenant_id:
-            return
-        where = (
-            f"record_type = 'source_record' AND evidence_tenant_id = %s AND {_SOURCE_CONNECTOR_EXPR} = %s"
-            f" AND {_SOURCE_RUN_ID_EXPR} = %s"
-        )
-        cursor: int | None = None
-        while True:
-            params: list[Any] = [tenant_id, connector_id, run_id]
-            clause = where
-            if cursor is not None:
-                clause += " AND append_id < %s"
-                params.append(cursor)
-            params.append(int(self.RUN_WINNER_RECOVERY_PAGE))
-            with repository._get_connection() as conn:
-                rows = conn.execute(
-                    f"SELECT append_id, payload FROM {repository.table} WHERE {clause} ORDER BY append_id DESC LIMIT %s",
-                    tuple(params),
-                ).fetchall()
-            if not rows:
-                return
-            for row in rows:
-                append_id = row[0] if isinstance(row, (tuple, list)) else row.get("append_id")
-                payload = row[1] if isinstance(row, (tuple, list)) else row.get("payload")
-                if isinstance(payload, str):
-                    payload = json.loads(payload)
-                record = SourceRecord.from_dict(payload)
-                if (
-                    record.tenant_id == tenant_id
-                    and record.connector_id == connector_id
-                    and self._record_run_id(record) == run_id
-                ):
-                    yield record
-                cursor = int(append_id)
-            if len(rows) < self.RUN_WINNER_RECOVERY_PAGE:
-                return
-
-    def _recover_run_winner_bounded(self, connector_id: str, run_id: str) -> SourceRecord | None:
-        """Exact winner of the latest completed run: the existing rank over that run's own rows.
-
-        Used only when neither the in-process winner nor a persisted pointer exists.  Rows come from the
-        keyed run index (no newest-N cutoff, no population walk); a Postgres owner without a resolvable
-        tenant is skipped rather than scanned.
-        """
-        from .pipeline import _resolve_connector_tenant
-
-        try:
-            config = self.connector_store.get_config(connector_id)
-            tenant = _resolve_connector_tenant(config.connector if config is not None else None, self)
-            if not tenant:
-                tenant = str(os.getenv("SOURCE_INGEST_DEFAULT_TENANT_ID") or os.getenv("PANTHEON_TENANT_ID") or "").strip() or None
-            active_symbols = _active_contract_symbols()
-            best: tuple[tuple[Any, ...], SourceRecord] | None = None
-            for record in self._read_run_source_records(
-                self.evidence_repository, tenant, connector_id=connector_id, run_id=run_id
-            ):
-                key = self._source_record_rank_key(record, run_id, active_symbols)
-                if best is None or key > best[0]:
-                    best = (key, record)
-        except Exception:
-            return None
-        return best[1] if best is not None else None
-
     def record_run_observed_state(
         self,
         connector_id: str,
@@ -1894,6 +1771,7 @@ class SourceIngestionRuntime:
             config = self.connector_store.get_config(connector_id)
             latest_record = None
             freshness_input: dict[str, str] | None = None
+            pending_reason: str | None = None
             if connector_id == "tw-twse-tpex-official-market" or connector_id in CHIP_PUBLICATION_SCHEDULES:
                 with self._registry_cache_lock:
                     winner = self._run_winner_records.get(connector_id)
@@ -1906,9 +1784,10 @@ class SourceIngestionRuntime:
                     # re-read by key (one lookup), only while it still names the latest completed run.
                     latest_record = self._persisted_run_winner(connector_id, str(latest_completed.ingest_run_id))
                     if latest_record is None:
-                        # No pointer (legacy/imported instance, or a command snapshot hid it): one bounded
-                        # connector-scoped newest-first page, never the whole source-record population.
-                        latest_record = self._recover_run_winner_bounded(connector_id, str(latest_completed.ingest_run_id))
+                        # No in-process winner and no persisted pointer (legacy/imported instance, or a command
+                        # snapshot hid it): read nothing from the evidence table. The next completed run writes
+                        # the pointer; until then the state reads pending_next_completed_run.
+                        pending_reason = PENDING_NEXT_COMPLETED_RUN
                     if latest_record is not None:
                         with self._registry_cache_lock:
                             self._run_winner_records[connector_id] = (str(latest_completed.ingest_run_id), latest_record)
@@ -1931,6 +1810,7 @@ class SourceIngestionRuntime:
                 freshness=freshness,
                 run_status=run_status,
                 freshness_input=freshness_input,
+                pending_reason=pending_reason,
             ) is not None
         except Exception:
             logging.getLogger(__name__).warning(
@@ -2648,7 +2528,6 @@ class SourceIngestionRuntime:
                                 if isinstance(payload, dict):
                                     rec = SourceRecord.from_dict(payload)
                                     repo._source_records[rec.source_id] = rec
-                                    self._index_source_run(rec)
                                     if hasattr(repo, "_source_records_by_tenant"):
                                         repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
                             self._evidence_pg_last_append_id = max_append_id
@@ -2666,7 +2545,6 @@ class SourceIngestionRuntime:
                             if isinstance(payload, dict):
                                 rec = SourceRecord.from_dict(payload)
                                 repo._source_records[rec.source_id] = rec
-                                self._index_source_run(rec)
                                 if hasattr(repo, "_source_records_by_tenant"):
                                     repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
                         self._evidence_pg_last_append_id = max_append_id
@@ -2684,7 +2562,6 @@ class SourceIngestionRuntime:
                             if isinstance(payload, dict):
                                 rec = SourceRecord.from_dict(payload)
                                 repo._source_records[rec.source_id] = rec
-                                self._index_source_run(rec)
                                 if hasattr(repo, "_source_records_by_tenant"):
                                     repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
                         self._evidence_pg_last_append_id = max_append_id

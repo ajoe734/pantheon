@@ -1598,6 +1598,8 @@ class SourceCommandEngine:
 
 
 RUN_DERIVED_REASON = "source:run_derived"
+# Legacy instance with no in-process winner and no persisted pointer: reads nothing, waits for its next run.
+PENDING_NEXT_COMPLETED_RUN = "pending_next_completed_run"
 _RUN_FAILURE_HEALTH_STATUSES = frozenset({"stale", "provider_publication_late"})
 
 
@@ -1610,6 +1612,7 @@ def build_run_derived_observed_state(
     run_status: str,
     observed_at: str | None = None,
     freshness_input: Mapping[str, Any] | None = None,
+    pending_reason: str | None = None,
 ) -> SourceObservedState:
     """Project one completed ingest run onto the instance's observed state.
 
@@ -1646,6 +1649,14 @@ def build_run_derived_observed_state(
         recon = ReconciliationStatus.CONVERGED
         if fresh_status == "not_yet_published":
             reasons.append("not_yet_published")
+
+    if pending_reason:
+        reasons.append(str(pending_reason))
+        if completed:
+            # No receipt-bound record to rank (no evidence-table read is made to find one): the existing
+            # ``unknown`` health value with the reason code, until the next completed run writes its pointer.
+            health = HealthState.UNKNOWN
+            recon = ReconciliationStatus.RECONCILING
 
     prior_cred = CredentialState(
         prior.credential_state.value if prior is not None and hasattr(prior.credential_state, "value")
@@ -1740,6 +1751,7 @@ def record_run_observed_state(
     run_status: str,
     observed_at: str | None = None,
     freshness_input: Mapping[str, Any] | None = None,
+    pending_reason: str | None = None,
 ) -> SourceObservedState | None:
     """One bounded write: look up the instance by connector id, rewrite its run-derived record.
 
@@ -1760,6 +1772,7 @@ def record_run_observed_state(
         run_status=run_status,
         observed_at=observed_at,
         freshness_input=freshness_input,
+        pending_reason=pending_reason,
     )
     store.save_run_observed_snapshot(observed)
     return observed

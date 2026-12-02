@@ -639,7 +639,7 @@ def test_failed_run_freshness_matches_full_rule_with_empty_winner_cache(tmp_path
 
 
 @pytest.mark.parametrize('previous_state', ['legacy_import', 'command_snapshot'])
-def test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, previous_state):
+def test_r6_cold_cache_failed_run_without_pointer_reads_pending(tmp_path, monkeypatch, previous_state):
     from dataclasses import replace
     from services.source_ingestion import runtime as rt
     from services.source_ingestion.connectors import TaifexDerivativesChipAdapter
@@ -683,10 +683,18 @@ def test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkey
         runtime.store.upsert_receipt(replace(receipt, ingest_run_id='run-failed', status='failed',
             started_at='2026-11-29T23:39:59Z', finished_at='2026-11-29T23:40:00Z', typed_failure={'category': 'network', 'code': 'timeout'}))
         assert runtime.record_run_observed_state(cid, run_status='failed')
-        expected = runtime._connector_freshness_summary(cid)  # hook-before-read: no prior health read seeds the winner
+        # R2 no-startup-index: no evidence-table recovery any more. A legacy/hidden pointer reads the named
+        # pending reason (the failed outcome itself stays degraded) until the next completed run writes it.
         observed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
-        assert observed.freshness['status'] == expected['status'], (observed.freshness, expected)
-        assert observed.freshness['stale'] == expected['stale']
+        if previous_state == 'legacy_import':
+            assert 'pending_next_completed_run' in observed.reasons, observed.reasons
+            assert observed.health_state.value == 'degraded'
+        else:
+            # A command snapshot only hides the pointer from the newest snapshot; the bounded keyed
+            # snapshot read still finds it, so the record is re-read by key (one lookup) and ranked.
+            expected = runtime._connector_freshness_summary(cid)
+            assert 'pending_next_completed_run' not in observed.reasons
+            assert observed.freshness['status'] == expected['status']
     finally:
         runtime.snapshot_universe.stop_background_sweeps()
 
@@ -754,7 +762,7 @@ def test_r7_legacy_recovery_does_not_scan_all_source_records(tmp_path, monkeypat
 
     monkeypatch.setattr(rt.SourceIngestionRuntime, 'record_run_observed_state', observe)
     monkeypatch.setattr(rt.SourceIngestionRuntime, '_sync_and_list_source_records', sync)
-    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
+    test_r6_cold_cache_failed_run_without_pointer_reads_pending(tmp_path, monkeypatch, 'legacy_import')
     assert scans == [], f'run hook read the complete source-record population: {scans}'
 
 
@@ -801,167 +809,142 @@ def test_r7_run_hook_preserves_full_rule_receipt_tie_order(tmp_path, monkeypatch
         runtime.snapshot_universe.stop_background_sweeps()
 
 
-# R9: receipt-bound bounded recovery (run-id filtered; no full-population listing)
+# R2 no-startup-index: legacy connector (no winner, no pointer) reads nothing and reports pending.
 from services.source_ingestion import runtime as rt  # noqa: E402
 from services.source_ingestion.tests.test_runtime_latest_source_record import _make_record  # noqa: E402
 
 
-def test_r9_cold_recovery_survives_501_unaccepted_failed_run_rows(tmp_path, monkeypatch):
-    original = rt.SourceIngestionRuntime._recover_run_winner_bounded
+def _arm_zero_evidence_reads(runtime, monkeypatch):
+    """Count every evidence-repository read the run hook could make (any store type)."""
+    reads: list[str] = []
+    repo = runtime.evidence_repository
+    for name in ("get_source_record", "list_source_records", "read_source_records_page", "_get_connection",
+                 "list_source_records_page", "iter_source_records"):
+        if hasattr(repo, name):
+            original = getattr(repo, name)
 
-    def recover(self, cid, rid):
-        # A failed post-processing run may already have persisted its record batch.
-        for i in range(501):
-            self.evidence_repository.add_source_record(_make_record(
-                f'failed-row-{i}', cid, dataset='taifex_tx_daily', run_id='run-failed',
-                trade_date='2026-11-27', available_time='2026-11-27T16:30:00Z',
-                created_at='2026-11-29T23:40:00Z'))
-        return original(self, cid, rid)
+            def spy(*a, _n=name, _o=original, **k):
+                reads.append(_n)
+                return _o(*a, **k)
 
-    monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
-    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
-
-
-def test_r9_local_cold_recovery_does_not_list_whole_evidence_population(tmp_path, monkeypatch):
-    original = rt.SourceIngestionRuntime._recover_run_winner_bounded
-    scanned = []
-
-    def recover(self, cid, rid):
-        original_list = self.evidence_repository.list_source_records
-        def list_all(*a, **kw):
-            rows = original_list(*a, **kw)
-            scanned.append(len(rows))
-            return rows
-        monkeypatch.setattr(self.evidence_repository, 'list_source_records', list_all)
-        try:
-            return original(self, cid, rid)
-        finally:
-            monkeypatch.setattr(self.evidence_repository, 'list_source_records', original_list)
-
-    monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
-    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
-    assert scanned == [], f'run hook lists all evidence before slicing: {scanned}'
+            monkeypatch.setattr(repo, name, spy)
+    return reads
 
 
-# R10: exact winner for an arbitrarily large mixed-session run; inspected rows = that run's rows only
-def test_r10_cold_recovery_keeps_winner_of_large_mixed_session_run(tmp_path, monkeypatch):
-    original = rt.SourceIngestionRuntime._recover_run_winner_bounded
+def _legacy_chip_runtime(tmp_path, monkeypatch, previous_state):
+    """Chip connector with a completed receipt/run + stored rows, imported legacy (no pointer)."""
+    from dataclasses import replace
+    from services.source_ingestion.connectors import TaifexDerivativesChipAdapter
+    from services.source_ingestion.tests.test_chip_readback_published_session_freshness import freshness
 
-    def recover(self, cid, rid):
-        for i in range(501):
-            self.evidence_repository.add_source_record(_make_record(
-                f'older-accepted-{i}', cid, dataset='taifex_tx_daily', run_id=rid,
-                trade_date='2026-11-26', available_time='2026-11-26T16:30:00Z',
-                created_at='2026-11-29T23:39:01Z'))
-        return original(self, cid, rid)
+    now = datetime.fromisoformat('2026-11-29T23:40:00+00:00')
+    monkeypatch.setenv('SOURCE_INGEST_DATA_DIR', str(tmp_path))
+    runtime = rt.SourceIngestionRuntime(data_dir=tmp_path)
+    cid = 'tw-taifex-tx-daily'
+    conn = replace(TaifexDerivativesChipAdapter().connector(), connector_id=cid)
+    runtime.manager.register_connector(conn)
+    runtime.connector_store.upsert_config(conn, {'mode': 'static_records', 'records': []})
+    runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+    _, receipt = freshness(cid, now, '2026-11-27')
+    runtime.store.upsert_run(IngestRun(ingest_run_id='run-chip', connector_id=cid, source_type=conn.source_type,
+        trigger_type='scheduled', trace_id='t', status='completed', started_at='2026-11-29T23:39:00Z', finished_at='2026-11-29T23:39:01Z'))
+    runtime.store.upsert_receipt(replace(receipt, started_at='2026-11-29T23:39:00Z', finished_at='2026-11-29T23:39:01Z'))
+    row = _make_record('chip-friday', cid, dataset='taifex_tx_daily', run_id='run-chip', trade_date='2026-11-27',
+                       available_time='2026-11-27T16:30:00Z', created_at=now.isoformat())
+    runtime.evidence_repository.add_source_record(row)
 
-    monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
-    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
 
-
-def test_r10_cold_recovery_inspects_only_the_runs_rows(tmp_path, monkeypatch):
-    original = rt.SourceIngestionRuntime._recover_run_winner_bounded
-    inspected = []
-
-    def recover(self, cid, rid):
-        for i in range(1000):
-            self.evidence_repository.add_source_record(_make_record(
-                f'unrelated-{i}', 'unrelated-connector', dataset='taifex_tx_daily', run_id='unrelated-run',
-                trade_date='2026-11-27', available_time='2026-11-27T16:30:00Z', created_at='2026-11-29T23:39:01Z'))
-        orig_rank = self._source_record_rank_key
-
-        def rank(record, *a, **kw):
-            inspected.append(record.source_id)
-            return orig_rank(record, *a, **kw)
-
-        monkeypatch.setattr(self, '_source_record_rank_key', rank)
-        try:
-            return original(self, cid, rid)
-        finally:
-            monkeypatch.setattr(self, '_source_record_rank_key', orig_rank)
-
-    monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
-    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
-    assert inspected == ['chip-friday'], inspected  # only the run's rows, not the 1000 unrelated ones
+    monkeypatch.setattr(rt, 'datetime', Clock)
+    import_configured_connectors(management_store=runtime.source_management_store, connector_store=runtime.connector_store,
+        schedule_config_store=runtime.schedule_config_store, runtime=runtime, exclude_test_fixtures=False)
+    instance = runtime.source_management_store.get_instance_by_connector_id(cid)
+    if previous_state == 'command_snapshot':
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id='run-chip', records=[row])
+        prior = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        runtime.source_management_store.save_observed_snapshot(replace(prior,
+            observed_revision=prior.observed_revision + 1, reasons=('source:command',), usage={}))
+    runtime._run_winner_records.clear()  # process restart
+    return runtime, cid, instance, row
 
 
-# ---- R11: lazy-Postgres keyed run recovery (needs SOURCE_INGEST_TEST_POSTGRES_DSN) ----
-import os as _r11_os
-import uuid as _r11_uuid
+def test_legacy_connector_without_pointer_reads_pending_with_zero_evidence_reads(tmp_path, monkeypatch):
+    runtime, cid, instance, row = _legacy_chip_runtime(tmp_path, monkeypatch, 'legacy_import')
+    try:
+        reads = _arm_zero_evidence_reads(runtime, monkeypatch)
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id='run-chip')
+        observed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert reads == [], f'legacy path read the evidence table: {reads}'
+        assert 'pending_next_completed_run' in observed.reasons
+        assert observed.health_state.value == 'unknown'
+        assert 'freshness_input' not in (observed.usage or {})
+        # Failed run keeps its real outcome and still reads nothing.
+        assert runtime.record_run_observed_state(cid, run_status='failed')
+        failed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert reads == []
+        assert failed.health_state.value == 'degraded'
+        assert any(r.startswith('run_failed:') for r in failed.reasons)
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
 
-_R11_DSN = _r11_os.environ.get("SOURCE_INGEST_TEST_POSTGRES_DSN", "")
-_r11_pg = pytest.mark.skipif(not _R11_DSN, reason="SOURCE_INGEST_TEST_POSTGRES_DSN not set")
+
+def test_pending_legacy_connector_turns_run_derived_on_its_next_completed_run(tmp_path, monkeypatch):
+    runtime, cid, instance, row = _legacy_chip_runtime(tmp_path, monkeypatch, 'legacy_import')
+    try:
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id='run-chip')
+        pending = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert 'pending_next_completed_run' in pending.reasons
+        reads = _arm_zero_evidence_reads(runtime, monkeypatch)
+        # Next completed run: its own rows (passed in, not read) write the pointer.
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id='run-chip', records=[row])
+        observed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert reads == []
+        assert 'pending_next_completed_run' not in observed.reasons
+        assert observed.health_state.value == 'healthy'
+        assert observed.usage['freshness_input'] == {'run_id': 'run-chip', 'source_id': 'chip-friday'}
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
 
 
-def _r11_row(source_id="best", run="accepted"):
-    base = _make_record(source_id, "tw-taifex-tx-daily", run_id=run, dataset="taifex_tx_daily", trade_date="2026-11-27")
-    return _r3_replace(base, metadata={**base.metadata, "tenant_id": "pantheon-dev", "source_dedupe_key": source_id})
-
-
-@pytest.fixture
-def r11_pg():
-    import psycopg
+def test_pending_read_cost_does_not_grow_with_stored_history_in_postgres_shaped_store(tmp_path, monkeypatch):
+    """Postgres owner: any connection use on the legacy path is a failure, however many rows are stored."""
     from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
 
-    schema = "r11_" + _r11_uuid.uuid4().hex[:10]
-    repo = PostgresSourceEvidenceRepository(_R11_DSN, table=f"{schema}.source_evidence", startup_replay=False)
-    yield repo
-    with psycopg.connect(_R11_DSN, autocommit=True) as conn:
-        conn.execute(f"DROP SCHEMA {schema} CASCADE")
+    runtime, cid, instance, row = _legacy_chip_runtime(tmp_path, monkeypatch, 'legacy_import')
+    try:
+        for i in range(2000):
+            runtime.evidence_repository.add_source_record(_make_record(
+                f'history-{i}', cid, dataset='taifex_tx_daily', run_id=f'old-{i}', trade_date='2026-11-20',
+                available_time='2026-11-20T16:30:00Z', created_at='2026-11-20T23:00:00Z'))
+        pg = PostgresSourceEvidenceRepository.__new__(PostgresSourceEvidenceRepository)
+        calls: list[str] = []
+
+        def boom(*a, **k):
+            calls.append('connection')
+            raise AssertionError('evidence table touched on the legacy observed-state path')
+
+        monkeypatch.setattr(PostgresSourceEvidenceRepository, '_get_connection', boom)
+        for name in ('get_source_record', 'list_source_records'):
+            monkeypatch.setattr(PostgresSourceEvidenceRepository, name, lambda *a, _n=name, **k: calls.append(_n), raising=False)
+        runtime.evidence_repository = pg
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id='run-chip')
+        assert calls == []
+        observed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert 'pending_next_completed_run' in observed.reasons
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
 
 
-def _r11_runtime(repo):
-    runtime = rt.SourceIngestionRuntime.__new__(rt.SourceIngestionRuntime)
-    runtime.evidence_repository = repo
-    runtime._source_ids_by_run = {}
-    runtime._install_run_index()
-    return runtime
+def test_no_run_index_or_recovery_helpers_remain():
+    for name in ('_recover_run_winner_bounded', '_read_run_source_records', '_install_run_index', '_index_source_run'):
+        assert not hasattr(rt.SourceIngestionRuntime, name), name
 
 
-@_r11_pg
-def test_r11_pg_keyed_run_read_is_repeatable_and_ignores_lazy_dedupe_index(r11_pg):
-    from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
+def test_pg_store_declares_no_run_index():
+    from services.source_ingestion import pg_store
 
-    r11_pg.add_source_record(_r11_row())
-    cold = PostgresSourceEvidenceRepository(_R11_DSN, table=r11_pg.table.replace('"', ""), bootstrap=False, startup_replay=False)
-    runtime = _r11_runtime(cold)
-
-    def read():
-        return [r.source_id for r in runtime._read_run_source_records(
-            cold, "pantheon-dev", connector_id="tw-taifex-tx-daily", run_id="accepted")]
-
-    assert read() == ["best"] and read() == ["best"]
-    # a lazy dedupe hit returns the persisted owner without making it resident; the read must still find it
-    dup = _r3_replace(_r11_row(), source_id="dup", metadata={**_r11_row().metadata, "source_ingest_run_id": "failed"})
-    cold.add_source_record(dup)
-    assert not cold._source_records_by_tenant
-    assert read() == ["best"]
-
-
-@_r11_pg
-def test_r11_pg_run_read_is_index_bounded_by_unrelated_history(r11_pg):
-    import psycopg
-    from services.source_ingestion.pg_store import _SOURCE_CONNECTOR_EXPR, _SOURCE_RUN_ID_EXPR
-
-    r11_pg.add_source_record(_r11_row())
-    query = (
-        f"SELECT append_id, payload FROM {r11_pg.table} WHERE record_type = 'source_record' AND evidence_tenant_id = %s "
-        f"AND {_SOURCE_CONNECTOR_EXPR} = %s AND {_SOURCE_RUN_ID_EXPR} = %s ORDER BY append_id DESC LIMIT %s"
-    )
-    removed = []
-    with psycopg.connect(_R11_DSN, autocommit=True) as conn:
-        for count in (1000, 10000):
-            conn.execute(f"DELETE FROM {r11_pg.table} WHERE record_id LIKE 'unrelated-%'")
-            conn.execute(
-                f"INSERT INTO {r11_pg.table} (record_id, record_type, payload) SELECT 'unrelated-'||g, 'source_record', "
-                "jsonb_build_object('connector_id', 'tw-taifex-tx-daily', 'metadata', "
-                "jsonb_build_object('tenant_id', 'pantheon-dev', 'source_ingest_run_id', 'other-'||g)) "
-                "FROM generate_series(1, %s) g", (count,))
-            conn.execute(f"ANALYZE {r11_pg.table}")
-            plan = conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + query,
-                                ("pantheon-dev", "tw-taifex-tx-daily", "accepted", 500)).fetchone()[0][0]["Plan"]
-
-            def walk(p):
-                return p.get("Rows Removed by Filter", 0) + sum(walk(c) for c in p.get("Plans", []))
-            removed.append(walk(plan))
-    assert max(removed) <= 500, removed
+    assert not hasattr(pg_store, '_SOURCE_RUN_ID_EXPR')
+    assert 'source_evidence_source_run_idx' not in {n for n, _ in pg_store._CONCURRENT_LOOKUP_INDEX_SPECS}
