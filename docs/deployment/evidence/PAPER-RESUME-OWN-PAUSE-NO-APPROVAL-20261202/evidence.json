@@ -1,12 +1,13 @@
 {
   "task_id": "PAPER-RESUME-OWN-PAUSE-NO-APPROVAL-20261202",
   "kind": "functional",
-  "change": "require_final_command_preconditions exempts ResumePaperRuntime from approval evidence only when the resolved binding is paper, status paused, session_admission.reason_code operator_requested_pause (_is_operator_paused_paper_resume). Catalog requires_approval unchanged.",
+  "change": "require_final_command_preconditions exempts ResumePaperRuntime from approval evidence only when the resolved binding is paper, status paused, session_admission.reason_code operator_requested_pause (_is_operator_paused_paper_resume). Catalog requires_approval unchanged. Reopen fix: _resolve_current_runtime_binding picks the single non-retired/failed binding (fail closed on ambiguity for the exemption) in both the exemption and _enforce_ops_console_preconditions, so [retired, paused] replacement shape resolves to the forward binding.",
   "tests": {
     "test_runtime_resume_operator_pause.py": "12 passed (hosted shape rt-49c1c3d1 / rb-23c9d71a...; other reasons, active, live stage, missing session_admission, missing binding still 409 APPROVAL_EVIDENCE_MISSING; no token 428; viewer 403; requires_approval set pinned)",
     "test_runtime_pause_operator_expiry.py": "7 passed unchanged (market_input_* resume still 409 MARKET_ADMISSION_PAUSE)",
     "test_management_domain_actions.py": "22 passed unchanged",
-    "test_tenant_fallback_audit.py": "140 passed, 1 skipped unchanged"
+    "test_tenant_fallback_audit.py": "140 passed, 1 skipped unchanged",
+    "test_runtime_resume_operator_pause_mounted.py": "6 passed: mounted POST /bff/v1/commands with real /bff/confirm-tokens token, 66-char memo, no approval; plain and [retired, paused] replacement shapes -> binding active, tracked receipt authoritative_readback active, GET /bff/personas/{id} paperRuntime active; no token 428; risk_breach pause 409; empty memo 400; non-paper 422 stage_mismatch"
   },
   "changed_assertions": "none; no existing test weakened or deleted",
   "runtime_budget": "no new job, writer or recurring read; one binding read on ResumePaperRuntime only",

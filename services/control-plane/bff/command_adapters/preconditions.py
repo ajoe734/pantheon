@@ -1294,6 +1294,40 @@ def _require_human_gate_security_preconditions(
     return evidence
 
 
+_NON_CURRENT_BINDING_STATUSES = {"retired", "failed"}
+
+
+def _resolve_current_runtime_binding(read_store: Any, runtime_id: str, *, fail_closed: bool = False) -> Any:
+    """Resolve the single current (non retired/failed) binding for a runtime.
+
+    Retired predecessors can precede forward replacements in insertion order, so
+    the first-match lookup is wrong for replaced runtimes. Falls back to the
+    first-match lookup when no list read exists or no current binding is found
+    (unless fail_closed). More than one current binding is ambiguous: returns
+    None when fail_closed, else falls back to first-match (the runtime adapter
+    itself refuses ambiguity)."""
+    candidates = None
+    lister = getattr(read_store, "list_runtime_bindings", None)
+    if callable(lister):
+        try:
+            candidates = [
+                b for b in (lister() or [])
+                if isinstance(b, dict)
+                and str(b.get("runtime_id") or b.get("runtimeId") or "").strip() == runtime_id
+                and str(b.get("status") or "").strip().lower() not in _NON_CURRENT_BINDING_STATUSES
+            ]
+        except Exception:
+            candidates = None
+    if candidates is not None:
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1 and fail_closed:
+            return None
+    if fail_closed and candidates is not None and not candidates:
+        return None
+    return read_store.get_runtime_binding_by_runtime_id(runtime_id)
+
+
 def _is_operator_paused_paper_resume(cmd: OperatorCommand, read_store: Optional[Any]) -> bool:
     """Operator decision 2026-12-02: a paper ResumePaperRuntime of a binding the
     operator paused (session_admission.reason_code == operator_requested_pause,
@@ -1312,7 +1346,7 @@ def _is_operator_paused_paper_resume(cmd: OperatorCommand, read_store: Optional[
     if not runtime_id:
         return False
     try:
-        binding = read_store.get_runtime_binding_by_runtime_id(runtime_id)
+        binding = _resolve_current_runtime_binding(read_store, runtime_id, fail_closed=True)
     except Exception:
         return False
     if not isinstance(binding, dict):
@@ -1765,7 +1799,7 @@ def _enforce_ops_console_preconditions(
             or ""
         ).strip()
     if runtime_id and _read_store:
-        binding = _read_store.get_runtime_binding_by_runtime_id(runtime_id)
+        binding = _resolve_current_runtime_binding(_read_store, runtime_id)
         if not binding:
             raise _err(
                 404,
