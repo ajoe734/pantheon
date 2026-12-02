@@ -7013,10 +7013,32 @@
     "growth_per_day": "About 134 B total per captured trading day until cap, then 0 net dated-entry growth; close snapshots replace with 0 history growth. <=18 extra empty partial bundles/venue/day (753/787 B measured offline = 13554/14166 B/day), plus existing index updates; successful bundle volume unchanged.",
     "cap": "CLOSE_LEDGER_LIMIT = 400 per venue; snapshots retain only latest evaluated trade date. Existing daily 90-day bundle pruner: <=2970 close runs/venue, <=1620 added late runs; no aggregate byte/index cap (existing RC3 residual).",
     "cleanup": "Ledger prunes oldest sorted ISO dates on every successful write; atomic JSON replacement cleans temp file in finally. Existing bundle pruner removes old runs; snapshots overwrite in place.",
-    "bound_proof": {
-      "file": "deploy/collector/collector_stack/runner.py",
-      "contains": "CLOSE_LEDGER_LIMIT = 400"
-    }
+  "bound_proof": {
+   "file": "deploy/collector/collector_stack/runner.py",
+   "contains": "CLOSE_LEDGER_LIMIT = 400"
   }
+ },
+ {
+  "name": "BFF data-sources summary cache (process memory)",
+  "kind": "in_process_cache",
+  "owner": "control-plane BFF read path",
+  "task": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201",
+  "register_class": "RC3",
+  "bound_status": "bounded",
+  "cadence": "On-demand GET /bff/management/data-sources/summary and GET /bff/management/data-sources?view=summary reads only; no timer, recurring job, emitter, workflow input, or persistent writer.",
+  "count_at_hosted_scale": "1 entry per active caller/tenant/source-ingest URL combination (39 compact 6-field source summaries per entry).",
+  "size": "Measured 23,411 B accounted Python graph size (6,389 B serialized JSON response) per entry for 39 hosted-shape sources, well under the 2 MiB byte cap.",
+  "growth_driver": "Caller identity hash, tenant, and source-ingest base URL; bounded independently of request count.",
+  "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed 16 entries and 2 MiB.",
+  "cap": "16 entries / 2 MiB byte cap via ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0) with single-flight coalescing; TTL 30 s from computation start; unavailable results never retained; invalidated on successful source write commands.",
+  "cleanup": "Expired entries are unusable immediately after 30 s and pruned on the next access; LRU overflow eviction by entries and bytes; write commands call clear_data_sources_summary_cache(); process restart releases all memory. No disk/table/queue/image/temp-directory state.",
+  "readers": [
+   "services/control-plane/bff/console_gap/datasources.py"
+  ],
+  "bound_proof": {
+   "file": "services/control-plane/bff/console_gap/datasources.py",
+   "contains": "_DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0)"
+  }
+ }
  ]
 }

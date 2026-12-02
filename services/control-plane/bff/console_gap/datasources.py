@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import inspect
 import os
 import re
 import uuid
@@ -392,7 +393,7 @@ def create_datasources_router(
             try:
                 sources_resp = client.list_sources(source_kind=source_kind, lifecycle_state=lifecycle_state)
                 v2_sources = list(sources_resp.get("sources") or [])
-            except SourceManagementClientError:
+            except Exception:
                 return None
             if len(v2_sources) == 0:
                 return ("empty_v2", {})
@@ -438,7 +439,10 @@ def create_datasources_router(
                 if store is None:
                     registry: Dict[str, Any] = {"source": "missing", "connectors": []}
                 else:
-                    registry = store.get_source_connector_registry()
+                    try:
+                        registry = store.get_source_connector_registry()
+                    except Exception:
+                        registry = {"source": "unavailable", "connectors": []}
                 return _project_registry_summary(registry, v2_store_empty=v2_store_empty)
             return ("unavailable", {"_needs_async_registry": True, "v2_store_empty": v2_store_empty})
 
@@ -491,7 +495,13 @@ def create_datasources_router(
             _DATA_SOURCES_SUMMARY_CACHE.read, cache_key, _load_summary_sync
         )
         if status_tag == "unavailable" and cached_body.get("_needs_async_registry"):
-            registry = await read_source_connector_registry(store)
+            try:
+                reg_res = read_source_connector_registry(store)
+                registry = await reg_res if inspect.isawaitable(reg_res) else reg_res
+            except Exception:
+                registry = {"source": "unavailable", "connectors": []}
+            if not isinstance(registry, Mapping):
+                registry = {"source": "unavailable", "connectors": []}
             status_tag, cached_body = _project_registry_summary(
                 registry, v2_store_empty=bool(cached_body.get("v2_store_empty"))
             )
