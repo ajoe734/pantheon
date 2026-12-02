@@ -61,6 +61,7 @@ EXCHANGE_SURVIVORSHIP_SOURCE_IDS = frozenset(
     {
         "collector-tw-trading-holidays",
         "collector-tw-trading-suspension",
+        "collector-tw-corporate-actions",
     }
 )
 DISABLED_BY_BUILD_TOKENS = frozenset({"yahoo", "cnyes", "anue"})
@@ -556,9 +557,9 @@ def _ensure_survivorship_spiders_registered() -> None:
     def _build_collector(self: Any, policy: SourceFetchPolicy) -> Any:
         sid = policy.source_id
         if sid in EXCHANGE_SURVIVORSHIP_SOURCE_IDS:
-            from .spiders import TwTradingHolidayScheduleSpider, TwTradingSuspensionSpider
+            from .spiders import TwTradingHolidayScheduleSpider, TwTradingSuspensionSpider, TwCorporateActionSpider
 
-            cls = (
+            cls = TwCorporateActionSpider if sid == TwCorporateActionSpider.source_id else (
                 TwTradingHolidayScheduleSpider
                 if sid == TwTradingHolidayScheduleSpider.source_id
                 else TwTradingSuspensionSpider

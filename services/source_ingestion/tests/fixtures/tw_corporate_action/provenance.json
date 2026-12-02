@@ -1,0 +1,151 @@
+[
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/split/TWTCAU?response=json&startDate=20241111&endDate=20261202",
+    "status": 200,
+    "headers": {
+      "Server": "HiNetCDN",
+      "Date": "Wed, 02 Dec 2026 23:30:49 GMT",
+      "Content-Type": "application/json;charset=UTF-8",
+      "Transfer-Encoding": "chunked",
+      "Connection": "close",
+      "Vary": "Accept-Encoding",
+      "X-Application-Context": "application:production",
+      "vary": "Accept-Encoding",
+      "Content-Security-Policy": "frame-ancestors 'self' *.twse.com.tw *.tdcc.com.tw http://digitalprocesssyst-epassbook.cdn.hinet.net digitalprocesssys-epassbook.cdn.hinet.net;",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+      "Permissions-Policy": "camera=(),microphone=(),geolocation=(),sync-xhr=*,gyroscope=()",
+      "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+      "Access-Control-Allow-Origin": "*",
+      "X-Cache": "MISS, MISS, MISS",
+      "x-request-id": "f9d2afaf468b88f9bee88bc8347a2b29"
+    },
+    "path": "twse-etf.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/split/TWTC9U?response=json&startDate=20241111&endDate=20261202",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:32:07.428155+00:00",
+    "sha256": "e15019146eb8a6b03b71acab5221382138fef25143b5ca9f902ee5d62111c3ed",
+    "path": "twse-etf-ann.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/change/TWTB8U?response=json&startDate=20241111&endDate=20261202",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:32:12.494420+00:00",
+    "sha256": "6dbce226a4111a0895af1945b20672dd922aa7cdf0ab1a35099d3b2676e42650",
+    "path": "twse-par-ref.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU?response=json&startDate=20241111&endDate=20261202",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:33:28.545957+00:00",
+    "sha256": "62f039e47c001fa5a32adb14a58c45fce1b78f678aab0e56fa9b635a76007bbc",
+    "path": "twse-reduction-ref.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49U?response=json&startDate=20260902&endDate=20260902",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:35:29.718398+00:00",
+    "sha256": "0a38e02f2c0a4fd5e2f2f3f5a6de1b0325f7f1ba5e4f4950c9d549af2a030219",
+    "path": "twse-dividend.json"
+  },
+  {
+    "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/etfSplitRslt?startDate=2024/11/11&endDate=2026/12/02&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:32:23.127952+00:00",
+    "sha256": "47195375ba320d2460c2f5a0cdf9d58ca23680bce28dedd1b709bbd0d34bf0b4",
+    "path": "tpex-etf-ref.json"
+  },
+  {
+    "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/etfRvsRslt?startDate=2024/11/11&endDate=2026/12/02&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:35:45.577876+00:00",
+    "sha256": "c18385524fc48cd8765578742f50c007d77630aafa53bba80e45b1976141d8ca",
+    "path": "tpex-rev-ref.json"
+  },
+  {
+    "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/pvChgRslt?startDate=2024/11/11&endDate=2026/12/02&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:35:34.818311+00:00",
+    "sha256": "c57891870ac73f68df017b3d7c2c5bee00ca0f0186c464ab54fb9bb932b49701",
+    "path": "tpex-par-ref.json"
+  },
+  {
+    "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/revivt?startDate=2024/11/11&endDate=2026/12/02&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:35:40.542009+00:00",
+    "sha256": "e25a9610f539ba42ba96496a78d1392bd0c6c16b46c9209b9996e7b46295e391",
+    "path": "tpex-reduction-ref.json"
+  },
+  {
+    "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ?startDate=2026/09/02&endDate=2026/09/02&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:40:25.348170+00:00",
+    "sha256": "2773111cf03c7b52d6fa1141bef339866f90e8a4ed648ff9842ff919720635b2",
+    "path": "tpex-dividend.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/reducation/TWTAVUDetail?STK_NO=3041&FILE_DATE=20241030&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:35:24.530070+00:00",
+    "sha256": "6e88b485539ce97173c3129d15d08975a4289221b64c586cd2db2ec0e782f8fd",
+    "path": "twse-reduction-detail-json.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=6669&T1=20260902&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:37:26.830150+00:00",
+    "sha256": "143d4098839ac3f0144a2f58e9f085e64c2ba38d1e7a42f552a1f09867d0921c",
+    "path": "twse-6669-detail.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/change/TWTB7U?response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:37:42.018028+00:00",
+    "sha256": "6b1a2ed56dd7006aa93aec3551820093df64b9576a00970c53d1dbdd63c35b21",
+    "path": "twse-par-preview.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/change/TWTB7UDetail?STK_NO=6949&FILE_DATE=20260826&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:40:30.411589+00:00",
+    "sha256": "633b67730b048e4fefee1c99c1804275c5dd3df29aed083714adf61b069adcd9",
+    "path": "twse-par-current-detail.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/change/TWTB7UDetail?STK_NO=4763&FILE_DATE=20250619&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:36:06.305397+00:00",
+    "sha256": "6010cbf4a4017df6d94ea7056ff90952ee682eee30e5b9fc54a3a8f48890a92e",
+    "path": "twse-par-ann-detail.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20250617&fund=0050&seq=1&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:36:27.606758+00:00",
+    "sha256": "f4de1fb6598ec234b38e34dcbd45d2ec753c93aafaee68e8c8dccb2525216521",
+    "path": "twse-0050-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20260330&fund=00631L&seq=1&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:36:32.696372+00:00",
+    "sha256": "e68df0c10f8b4cbb26e80918324ecac9b9ecb27d6dd2c5f6a2324e6d00d5a439",
+    "path": "twse-00631L-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcementList?type=other&max=10&offset=180",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:37:53.781616+00:00",
+    "sha256": "1d0c64c186aca4173e0f2fe4d73b4c2c5fc14ab65a939650613da3f5e418ea38",
+    "path": "twse-etf-list-target.html"
+  },
+  {
+    "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/etfSplit?response=json",
+    "status": 200,
+    "fetched_at": "2026-12-02T23:37:47.053478+00:00",
+    "sha256": "1e0c55cc6d2c6393f6abe283f4ac367bbb75d8f39f3c68690e57bfd39b60c00b",
+    "path": "tpex-etf-preview.json"
+  }
+]
