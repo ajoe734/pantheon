@@ -8540,3 +8540,52 @@ def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_p
         assert len(MemberVirtualBooks(tmp_path / "books.json").books[key]["observations"]) == 2
     finally:
         fixture.doCleanups()
+
+
+def test_runtime_completes_recorded_null_opens_from_the_official_bar_on_its_first_pass(tmp_path, monkeypatch):
+    """MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201: rows written before the release (open null) are
+    completed when the runtime starts; only the persona-scoped member-books/ store is written."""
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.paper_fleet_reconciler.paper_fleet_reconciler import _binding_state_filename
+
+    monkeypatch.setenv("PANTHEON_TENANT_ID", "tenant-dev")
+    monkeypatch.delenv("PANTHEON_LIFECYCLE_OUTBOX_PATH", raising=False)
+    monkeypatch.setenv("PANTHEON_PERFORMANCE_STATE_PATH", str(tmp_path / _binding_state_filename("rb-1")))
+    official = {"2026-11-27": 95.0, "2026-11-30": 95.35}
+    calls = []
+
+    def fake_source(**_kwargs):
+        def source(symbol, sessions):
+            calls.append((symbol, list(sessions)))
+            return {"latest_official_bar": "2026-11-30", "sessions": {
+                d: {"open": official[d], "source_ref": f"daily_bars:{d}:tw-official:q:TWSE:0050:h"}
+                for d in sessions if d in official}}
+        return source
+
+    def build():
+        return PaperRuntimeService(
+            store=InMemoryPendingSignalStore([]), identity=PaperRuntimeServiceTest._identity(None),
+            runtime_manager_client=_FakeRuntimeManagerClient([]), telemetry_emitter=_FakeTelemetryEmitter(),
+            poll_interval_seconds=3600)
+
+    monkeypatch.setattr(mvb, "governed_official_open_source", lambda **kw: (lambda symbol, sessions: {}))
+    first = build()
+    books = first._member_virtual_books
+    assert books.path.parent.name == "member-books"
+    member = {"artifact_id": "a", "version": "1", "checksum": "sha256:m", "virtual_only": True,
+              "view": {"direction": "LONG", "strength": 1}}
+    for day, close in (("2026-11-27", 96.0), ("2026-11-30", 97.0)):
+        books.observe(binding_id="rb-1", envelope_checksum="env", symbol="0050.TW",
+                      event_time=f"{day}T05:30:00Z", price=close, open_price=None,
+                      source_ref="collector-close", members={"m": member}, bar_frequency="1d")
+    assert [r["open"] for b in books.books.values() for r in b["observations"]] == [None, None]
+
+    monkeypatch.setattr(mvb, "governed_official_open_source", fake_source)
+    second = build()  # the deploy: a new runtime process reads the same persona store
+    [book] = second._member_virtual_books.books.values()
+    assert [r["open"] for r in book["observations"]] == [95.0, 95.35]
+    assert calls == [("0050.TW", ["2026-11-27", "2026-11-30"])]
+    [summary] = second._member_virtual_books.snapshot()
+    assert (summary["fills"][0]["filled"], summary["fills"][0]["price"]) == (True, 95.35)
+    assert sorted(p.name for p in tmp_path.rglob("*.json")) == sorted(
+        p.name for p in (books.path,))  # no new file: the store is the only one written

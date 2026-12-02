@@ -6999,6 +6999,29 @@
    }
   },
   {
+   "task": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201",
+   "register_class": "RC2",
+   "owner": "paper execution / persona-loop",
+   "writers": [
+    "existing persona-scoped MemberVirtualBooks JSON atomic replacement (member-books/<scope>.json): null open -> official open and the book-level official_open record"
+   ],
+   "cadence": "Existing MemberVirtualBooks.observe on each pool member mark, plus one complete_official_opens() pass at paper runtime start-up. No new job, loop, file or key family.",
+   "count_at_hosted_scale": "Three trading members plus deploy probe members; at most one completed row per member per trading day. One-off first pass after deploy: about 30 existing null-open rows.",
+   "size": "Measured with the real store over 11 sessions and the hosted source_ref shape: 175 B for a book's first completion, then 104 B per completed member-session; a second pass adds 0 B. 0 rows and 0 files added.",
+   "growth_per_day": "About 312 B/day for the three hosted trading members (+104 B per marking probe member); about 3.2 KB once for the first pass; about 26 KB per member per year.",
+   "cap": "None. One official_open entry per completed, no-official-open or mismatched session, bounded only by the book's observation count, which itself has no retention or count cap (RC3 residual recorded in the R2 member-book budget, not introduced here). Not claimed bounded.",
+   "cleanup": "None new. Existing atomic replacement and temp cleanup; the record lives and is removed with its book.",
+   "readers": [
+    "services/execution/lean_runtime/member_virtual_book.py",
+    "services/execution/lean_runtime/paper_runtime.py",
+    "services/control-plane/bff/ports/persona_pool.py"
+   ],
+   "bound_proof": {
+    "file": "services/execution/lean_runtime/member_virtual_book.py",
+    "contains": "_OFFICIAL_OPEN_KEYS = (\"completed\", \"no_official_open\", \"open_mismatch\")"
+   }
+  },
+  {
    "name": "Collector host request gates",
    "task": "COLLECTOR-TW-CLOSE-VENUE-GATE-AND-LATE-RETRY-20261201",
    "register_class": "RC2 / RC3",
