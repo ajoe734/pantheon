@@ -18,9 +18,11 @@ parent is the pull request head, and every file the merge adds to the base is:
   (the strategy-spec distiller reads every note there) and not inside a
   ``fixtures``, ``tests`` or ``testdata`` directory;
 - named by no tracked non-markdown file, by repository path or by file name.
-  Two places only record paths and are not searched:
-  ``docs/deployment/evidence/`` (delivery records) and
-  ``docs/02-architecture/component-boundary.yaml`` (ownership patterns).
+  These only record paths and are not searched:
+  ``docs/deployment/evidence/`` (delivery records),
+  ``docs/02-architecture/component-boundary.yaml`` (ownership patterns), and
+  this classifier and its tests, which name paths as examples and build
+  throwaway repositories instead of opening repository files.
   DATA_ONLY_MENTIONS lists reviewed mentions that are data, not reads.
 
 A changed file named by a test, a script, a workflow or a JSON or YAML file
@@ -43,6 +45,10 @@ IGNORED_MENTION_PATHSPECS = (
     ":(exclude)*.md",
     ":(exclude)docs/deployment/evidence/**",
     ":(exclude)docs/02-architecture/component-boundary.yaml",
+    # Searching these found the register named in the classifier's own
+    # examples, so every register pull request ran the whole suite.
+    ":(exclude)scripts/ci_docs_only_change.py",
+    ":(exclude)scripts/test_ci_docs_only_change.py",
 )
 # (changed markdown path, mentioning file) -> why the mention is not a read.
 DATA_ONLY_MENTIONS = {

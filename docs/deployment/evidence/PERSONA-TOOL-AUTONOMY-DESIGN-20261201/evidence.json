@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "task_id": "PERSONA-TOOL-AUTONOMY-DESIGN-20261201",
+  "owner": "Claude",
+  "assigned_independent_reviewer": "Antigravity2",
+  "review_status": "ready_for_independent_review",
+  "pr": "https://github.com/ajoe734/pantheon/pull/8196",
+  "original_design_head": "3e2bd168b6e5345753e8d851ccd02717d8768c36",
+  "validated_dev_base": "d0718c824276108f90643b8d0add349b6a109549",
+  "observed_at": "2026-12-02T01:20:00Z",
+  "scope": "Source documentation only: 22 byte-identical design files plus this review-admission evidence manifest. Original commits retain Codex attribution. No implementation dispatch or hosted operations.",
+  "validation": {
+    "command": "python3 /tmp/persona-tool-autonomy-validate.py",
+    "method": "markdown-it CommonMark/table parsing; resolve relative paths and heading fragments; git show for every fixed Pantheon source path and line range; compare all design bytes to original_design_head; parse task-table predecessors and DFS; cross-check REQ test IDs against acceptance-table rows.",
+    "exit_status": 0,
+    "design_documents": 22,
+    "authored_design_byte_identical": true,
+    "design_digest_sha256": "0d488ccbb87c6b4c3fc68108b27ce46e34192aeaf0c93d592eefda91db2b083c",
+    "relative_links_checked": 57,
+    "pinned_pantheon_source_links_checked": 54,
+    "task_graph_nodes": 13,
+    "task_graph_acyclic": true,
+    "requirements": 16,
+    "acceptance_cases": 17,
+    "errors": [],
+    "whitespace_command": "git diff --cached --check",
+    "whitespace_exit_status": 0,
+    "design_revalidated": "Design dir byte-identical to original_design_head 3e2bd168 after dev merge (git diff --quiet exit 0)."
+  },
+  "source_review": {
+    "openclaw_pin": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
+    "retrieval": "gh api repos/openclaw/openclaw/contents/<path>?ref=<openclaw_pin>; base64-decode content; inspect source and line ranges",
+    "retrieval_exit_status": 0,
+    "upstream_files": {
+      "docs/tools/tool-search.md": "fa8a7f8580fe3743bfc6082ad3ab0fef848a326539131b4804e577daa05f4137",
+      "docs/concepts/session-tool.md": "90ae81980dd92f60ecf71516676662214a4d0445ae7ab9067238f142580d97f3",
+      "docs/tools/subagents.md": "937ff806dc0dc5f5de5e80b03835131d66c37762cd2be215b17d622720183379",
+      "docs/cli/mcp.md": "107694075dab51896c8cf3bc8d645026a90d7bc164a5df75f93a08bdf66e464b",
+      "src/agents/openclaw-tools.ts": "771e9faa4843ed4cc9afcec9cd244c65b833c1ae714a822ab15343a32ff4e548"
+    },
+    "findings": "Pinned Tool Search has policy-filtered code/tools/directory modes and a separate Codex harness surface. sessions_spawn is nonblocking, sessions_yield ends a turn, and completion announce preserves requester routing. Embedded spawn registration is conditional. Runtime availability remains a P0 probe obligation.",
+    "mcp_references": "Official 2025-11-25 tools and security pages resolve; annotations remain untrusted and token passthrough/SSRF controls are retained. Security URL redirects to the official versioned security tutorial.",
+    "local_owner_checks": "Persona profile/validator and broker still permit read plus three brokered tools; persistent capability snapshot owner exists; formal consultation admission requires deny-all and rejects function_calls; research authority remains separate from exploratory evidence."
+  },
+  "design_contract_review": [
+    "P0-A through P3-C order and extra P1-B dependency for P3-C agree across execution table, task packets and traceability. OSS inventory may start alongside P0-A; execution tasks are not dispatched here.",
+    "Owner/RACI, legacy consumer inventory, migration-before-delete, historical artifact retention and rollback duties are explicit; no runtime paths are deleted by this design PR.",
+    "Formal consultation remains deny-all; pre-meeting interpretation and ordinary daily research use separate purposes. Tenant/session/profile binding and revocation apply at final tool owners.",
+    "Exploratory evidence cannot impersonate an approved immutable StrategySpec or formal Experiment. Research tools cannot submit paper/live orders or mutate Registry approval, RuntimeBinding or capital.",
+    "Release identity/health and functional acceptance remain separate; dev functional failures mark deployed, not accepted, without a new blocking deploy gate.",
+    "Runtime writer budgets and cleanup are obligations of later implementation PRs. OSS weekly Tuesday 01:00 UTC report is proposed only, with 10 MiB/run and 30-day Actions retention; no schedule is installed here."
+  ],
+  "coordination": {
+    "problem_register": "Read current RC1/RC2/RC3/RC6 entries, including existing persona hook, Consultation, storage budgets and tools/capability visibility instances. No new class or task created.",
+    "related_task": "BFF-RISK-RUNTIME-CAPABILITY-20261201 resolves from the canonical archive; related Persona autonomy hosted acceptance remains its existing Human/Ops chain. P0-P3 labels are planned work packages, not canonical task claims.",
+    "active_pr_check": "Read current open Pantheon PRs; retained existing PR #8196 and opened no parallel PR."
+  },
+  "ci_blocker": {
+    "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto",
+    "exit_status": 0,
+    "note": "Re-run after merging dev (incl. #8211): passes; prior 88-char subject failure no longer reproduces. No history rewrite performed."
+  },
+  "required_ci": {
+    "Commit trailers": "local pass on current head; hosted pending",
+    "Runtime mirror guard": "pending on current head",
+    "Smoke acceptance": "pending on current head",
+    "Service suites": "pending on current head",
+    "Pantheon canonical review gate": "pending assigned-reviewer exact-head approval"
+  },
+  "resource_budget": {
+    "new_runtime_jobs": 0,
+    "new_runtime_writers": 0,
+    "new_permissions": 0,
+    "deployments": 0,
+    "hosted_daily_growth_bytes": 0,
+    "static_artifacts": "One task-scoped versioned JSON manifest in Git; one-off owner validation, no recurring cadence or hosted cleanup job."
+  },
+  "residual_findings": [
+    "Hosted runner/tool/connector availability remains explicitly unknown until the P0 probes; this source-documentation review supplies no runtime or hosted acceptance evidence."
+  ],
+  "delivery": {
+    "independent_review_head": null,
+    "merge_sha": null,
+    "hosted_acceptance": "not_applicable_source_documentation_only"
+  }
+}
