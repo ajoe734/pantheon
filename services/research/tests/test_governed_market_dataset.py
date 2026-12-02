@@ -42,7 +42,7 @@ def row(symbol: str, day: str, close: float, *, traded_value: float | None = 9_0
 
 
 def build_store(root: Path, days: int = 30, *, symbols=("2330.TW", "2317.TW"), skip: dict | None = None,
-                thin: tuple = (), short: tuple = (), low_tv: tuple = ()) -> list[str]:
+                thin: tuple = (), short: tuple = (), low_tv: tuple = (), traded_values: dict | None = None) -> list[str]:
     store = DailyBarsStore(root)
     ds = trading_days(days)
     for i, d in enumerate(ds):
@@ -52,10 +52,127 @@ def build_store(root: Path, days: int = 30, *, symbols=("2330.TW", "2317.TW"), s
                 continue
             if s in short and i < days - 4:
                 continue
-            tv = 100.0 if s in low_tv else 9_000_000.0
+            tv = (traded_values or {}).get(s, 100.0 if s in low_tv else 9_000_000.0)
             rows.append(row(s, d, 100.0 + i, traded_value=tv))
         store.write_day(d, rows, ingest_run_id=f"r-{d}")
     return ds
+
+
+def test_every_boundary_consumer_uses_one_liquidity_selection(tmp_path):
+    from services.research.alpha_templates.schedule import select_symbols
+    from services.research.alpha_replication.card_production_wiring import build_dataset_resolver
+    from services.source_ingestion import distillation_controller as controller
+
+    symbols = tuple(f"{1000 + i}.TW" for i in range(65))
+    values = {s: 9_000_000.0 + (i // 2) * 1_000_000 for i, s in enumerate(symbols)}
+    build_store(tmp_path, days=70, symbols=symbols, traded_values=values)
+    boundary = gmd.build_market_boundary(tmp_path, now=NOW)
+    expected = sorted(symbols, key=lambda s: (-values[s], s))[:60]
+    assert set(expected) != set(symbols[:60])
+    assert gmd.select_market_symbols(boundary) == expected
+    assert select_symbols(boundary.liquidity, 60)["symbols"] == expected
+    for dataset in (gmd.dataset_for(boundary, root=tmp_path),
+                    gmd.resolve_governed_dataset(root=tmp_path, now=NOW)):
+        assert {r["instrument"] for r in dataset["records"]} == set(expected)
+        assert dataset["market_boundary"]["symbol_selection"] == {
+            "rule": gmd.LIQUIDITY_SELECTION_RULE, "limit": 60,
+            "boundary_symbol_count": 65, "selected_count": 60}
+    companion = gmd.resolve_governed_dataset(root=tmp_path, now=NOW, symbols=[symbols[0]])
+    assert companion["companion_symbols"] == expected[:1]
+    explicit = gmd.dataset_for(boundary, symbols[:2], root=tmp_path)
+    assert {r["instrument"] for r in explicit["records"]} == set(symbols[:2])
+    assert explicit["market_boundary"]["symbol_selection"]["rule"] == "explicit_symbols"
+    env = {gmd.STORE_ROOT_ENV: str(tmp_path), "PANTHEON_L2_CARD_DATASET_ID": "governed-market:tw-daily"}
+    controller._BINDING_CACHE.clear()
+    binding = controller.card_dataset_binding_from_env(env, as_of=NOW)
+    assert binding["symbols"] == expected
+    assert binding["market_boundary"]["symbol_selection"] == dataset["market_boundary"]["symbol_selection"]
+    probe = gmd.probe_selection(tmp_path, snapshot_id=boundary.snapshot_id)
+    assert probe["canonical_boundary_count"] == 65 and set(probe["symbols"]) == set(expected)
+    assert probe["status"] == "passed" and probe["screen_market_symbol_count"] == 60
+    resolve = build_dataset_resolver(env, now=lambda: NOW)
+    for stored in (list(symbols[:60]), expected):
+        old = {**binding, "symbols": stored, "binding": "governed_reference"}
+        resolved = resolve(old)
+        assert {r["instrument"] for r in resolved["records"]} == set(expected)
+        assert resolved["snapshot_id"] == boundary.snapshot_id
+        assert resolved["market_boundary"]["symbol_selection"]["rule"] == gmd.LIQUIDITY_SELECTION_RULE
+        if stored != expected:
+            assert resolved["replaced_binding_symbols"] == stored
+        else:
+            assert "replaced_binding_symbols" not in resolved
+        assert old["symbols"] == stored  # no stored draft mutation
+
+
+def test_shared_liquidity_selection_ties_and_small_boundary(tmp_path):
+    from services.research.alpha_templates.schedule import select_symbols
+
+    build_store(tmp_path)
+    boundary = gmd.build_market_boundary(tmp_path, now=NOW, policy=SMALL)
+    assert gmd.select_market_symbols(boundary, 60) == ["2317.TW", "2330.TW"]
+    assert gmd.select_market_symbols(boundary, 1) == ["2317.TW"]
+    assert select_symbols(boundary.liquidity, 60)["symbols"] == ["2317.TW", "2330.TW"]
+    assert gmd.select_market_symbols(boundary, 0) == []
+
+
+def measure_hosted_shape() -> dict:
+    """Opt-in, bounded measurement in fresh processes; never a recurring CI/runtime writer.
+
+    Run: python -m services.research.tests.test_governed_market_dataset --measure-hosted-shape
+    The synthetic 1,429 x 500 store is removed when the command exits.
+    """
+    import subprocess
+    import sys
+    import tempfile
+
+    symbols = sorted([f"{1000 + i}.TW" for i in range(1285)] + [f"{10000 + i}B.TWO" for i in range(144)])
+    days = trading_days(500)
+    script = '''
+import json, resource, sys, time
+from datetime import datetime, timezone
+from services.research import governed_market_dataset as gmd
+root, mode = sys.argv[1:]
+t = time.perf_counter()
+boundary = gmd.build_market_boundary(root, now=datetime(2026,11,25,6,tzinfo=timezone.utc))
+boundary_seconds = time.perf_counter() - t
+t = time.perf_counter()
+for _ in range(1000):
+    chosen = gmd.select_market_symbols(boundary)
+ranking_seconds = (time.perf_counter() - t) / 1000
+t = time.perf_counter()
+dataset = gmd.dataset_for(boundary, None if mode == 'liquidity' else boundary.symbols[:60], root=root)
+dataset_seconds = time.perf_counter() - t
+assert len(boundary.symbols) == 1429 and boundary.trade_days == 500
+assert len(dataset['records']) == 30000
+peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+assert peak_mib < 256, peak_mib
+print(json.dumps(dict(mode=mode, boundary_seconds=boundary_seconds, dataset_seconds=dataset_seconds,
+    total_seconds=boundary_seconds+dataset_seconds, ranking_seconds=ranking_seconds, peak_mib=peak_mib,
+    record_count=len(dataset['records']), boundary_count=len(boundary.symbols), sessions=boundary.trade_days,
+    selection_bytes=len(json.dumps(gmd.selection_summary(boundary,chosen,default=True),separators=(',',':')).encode()),
+    symbols=sorted({r['instrument'] for r in dataset['records']}))))
+'''
+    with tempfile.TemporaryDirectory(prefix="liquidity-budget-") as folder:
+        store = DailyBarsStore(Path(folder))
+        for i, day in enumerate(days):
+            store.write_day(day, [row(s, day, 50.0 + j % 300 + i * .01,
+                traded_value=5_000_000.0 * 3000 ** (((j * 487) % len(symbols)) / (len(symbols) - 1)))
+                for j, s in enumerate(symbols)], ingest_run_id="synthetic-budget-" + day)
+        results = []
+        for mode in ("code_order", "liquidity"):
+            proc = subprocess.run([sys.executable, "-c", script, folder, mode], capture_output=True,
+                                  text=True, timeout=480, check=True)
+            results.append(json.loads(proc.stdout))
+    return {"fixture": "synthetic; 1285 plain + 144 lettered codes; 500 weekday sessions; median TWD 5M..15B",
+            "measurements": results, "cleanup": "TemporaryDirectory removed after both bounded subprocesses"}
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] != ["--measure-hosted-shape"]:
+        raise SystemExit("use --measure-hosted-shape")
+    print(json.dumps(measure_hosted_shape(), sort_keys=True))
 
 
 def store_from_records(root: Path, records: list[dict]) -> Path:

@@ -397,14 +397,15 @@ def resolve_card_dataset_binding(*, as_of: datetime, env: Mapping[str, str] | No
             raise governed.GovernedMarketDatasetError(
                 "daily_bars_store_stale", f"newest stored day {boundary.window_end} is {age} days before {end}"
                 f" (limit {boundary.policy.max_stale_calendar_days})")
-        symbols = list(boundary.symbols[:governed.MAX_DATASET_SYMBOLS])
+        symbols = governed.select_market_symbols(boundary)
         result: dict[str, Any] = {
             "status": "bound", "reason": None, "requested_dataset_id": requested,
             "dataset_id": boundary.snapshot_id, "source_dataset_refs": [f"daily_bars:{boundary.snapshot_id}"],
             "symbols": symbols, "scope": CARD_BINDING_SCOPE, "bar_frequency": "1d",
             "market_boundary": {"window_start": boundary.window_start, "window_end": boundary.window_end,
                                 "boundary_symbols": len(boundary.symbols), "bound_symbols": len(symbols),
-                                "store_symbols": boundary.store_symbol_count},
+                                "store_symbols": boundary.store_symbol_count,
+                                "symbol_selection": governed.selection_summary(boundary, symbols, default=True)},
         }
     except governed.GovernedMarketDatasetError as exc:
         # Kept only for _BINDING_RETRY_SECONDS: a stale store costs a full boundary build, so it is not rebuilt
@@ -429,7 +430,7 @@ def card_dataset_binding_from_env(env: Mapping[str, str] | None = None, *,
     resolved = resolve_card_dataset_binding(as_of=as_of or datetime.now(timezone.utc), env=env)
     if resolved["status"] != "bound":
         return None
-    return {k: resolved[k] for k in ("dataset_id", "source_dataset_refs", "symbols", "scope", "bar_frequency")}
+    return {k: resolved[k] for k in ("dataset_id", "source_dataset_refs", "symbols", "scope", "bar_frequency", "market_boundary")}
 
 
 def _binding_now() -> datetime:
