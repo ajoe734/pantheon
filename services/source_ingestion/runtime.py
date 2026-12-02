@@ -10,6 +10,7 @@ import atexit
 import fcntl
 import hmac
 import json
+import logging
 import os
 import re
 import threading
@@ -18,7 +19,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 from .tw_close_reconcile import COLLECTOR_PRICE_HISTORY_SOURCE_IDS
 
 from fastapi import HTTPException
@@ -133,9 +134,11 @@ from .source_management_store import (
     SourceManagementContractError,
 )
 from .source_management_commands import (
+    PENDING_NEXT_COMPLETED_RUN,
     SourceCommandEngine,
     CommandPreconditionError,
     AdapterNotSupportedError,
+    record_run_observed_state,
 )
 from .api_models import (
     ConfigureConnectorRequest,
@@ -1061,6 +1064,7 @@ class SourceIngestionRuntime:
         self._evidence_pg_initialized_repo_id: int | None = None
         self._evidence_pg_last_append_id: int = 0
         self._evidence_pg_last_count: int = 0
+        self._run_winner_records: dict[str, tuple[str, SourceRecord]] = {}
         self._latest_record_cache_key: Any | None = None
         self._latest_record_cache_records: tuple[SourceRecord, ...] = ()
         self._latest_record_cache_value: dict[str, SourceRecord] = {}
@@ -1669,6 +1673,14 @@ class SourceIngestionRuntime:
                 runs_by_connector=grouped["runs_by_connector"],
                 connector_ids=(connector_id,),
             ).get(connector_id)
+            # Readback already paid for the record scan: seed the run-hook winner slot (legacy/cold
+            # instances) so the ingest path never has to scan for it.
+            latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
+            if latest_record is not None and latest_completed is not None and latest_completed.ingest_run_id:
+                with self._registry_cache_lock:
+                    held = self._run_winner_records.get(connector_id)
+                    if held is None or held[0] != str(latest_completed.ingest_run_id):
+                        self._run_winner_records[connector_id] = (str(latest_completed.ingest_run_id), latest_record)
         else:
             latest_record = None
         return self._connector_freshness_summary_from_snapshot(
@@ -1683,6 +1695,145 @@ class SourceIngestionRuntime:
             _preordered_receipts=True,
             _precomputed_latest_run=latest_run,
         )
+
+    def _note_run_winner_record(
+        self, connector_id: str, run_id: str, records: Sequence[SourceRecord]
+    ) -> None:
+        """Maintain the connector's receipt-bound freshness record from the run's own records.
+
+        The existing rank (``_source_record_rank_key``) is applied to the records the finished run
+        produced, with that run as the accepted run, so no stored record is read.  The winner is kept
+        per connector (one slot) and is only consulted while its run is the latest completed one.
+        """
+        if not run_id:
+            return
+        # Rejected rows are never persisted (pipeline keeps only non-rejected records), so they cannot
+        # be the receipt-bound freshness record; a run with only rejected rows delivered nothing new.
+        records = [record for record in records if not record.is_rejected]
+        if not records:
+            # A completed run that delivered nothing new (provider still serving the prior session, or
+            # every row deduped) keeps the previous winner: carry it forward to this run, in process or
+            # by the persisted pointer (keyed read), so the state stays run-derived.
+            with self._registry_cache_lock:
+                held = self._run_winner_records.get(connector_id)
+            if held is None:
+                carried = self._persisted_run_winner(connector_id, None)
+                if carried is not None:
+                    held = (run_id, carried)
+            if held is not None:
+                with self._registry_cache_lock:
+                    self._run_winner_records[connector_id] = (run_id, held[1])
+            return
+        active_symbols = _active_contract_symbols()
+        best: tuple[tuple[Any, ...], SourceRecord] | None = None
+        from .pipeline import with_source_ingest_run
+
+        for record in records:
+            # Rank the run's rows exactly as the durable projection will carry them.
+            stamped = with_source_ingest_run(record, run_id)
+            key = self._source_record_rank_key(stamped, run_id, active_symbols)
+            if best is None or key > best[0]:
+                best = (key, stamped)
+        if best is not None:
+            with self._registry_cache_lock:
+                self._run_winner_records[connector_id] = (run_id, best[1])
+
+    def _persisted_run_winner(self, connector_id: str, run_id: str | None) -> SourceRecord | None:
+        """The receipt-bound freshness record named by the instance's last run-derived snapshot (keyed read)."""
+        mgmt = self.source_management_store
+        instance = mgmt.get_instance_by_connector_id(connector_id)
+        if instance is None:
+            return None
+        # Bounded keyed read: at most the per-instance retention cap of snapshots, newest first. Command
+        # handlers (validate/canary) write snapshots without usage, so the pointer may sit behind them.
+        pointer = None
+        for snap in mgmt.list_observed_snapshots(instance.data_source_id, limit=int(getattr(mgmt, "max_observed_snapshots_per_instance", 100))):
+            candidate = (snap.usage or {}).get("freshness_input")
+            if isinstance(candidate, Mapping) and (run_id is None or str(candidate.get("run_id") or "") == run_id):
+                pointer = candidate
+                break
+        if pointer is None:
+            return None
+        source_id = str(pointer.get("source_id") or "")
+        record = self.evidence_repository.get_source_record(source_id) if source_id else None
+        if record is None or record.connector_id != connector_id:
+            return None
+        return record
+
+    def record_run_observed_state(
+        self,
+        connector_id: str,
+        *,
+        run_status: str,
+        records: Sequence[SourceRecord] = (),
+        run_id: str = "",
+    ) -> bool:
+        """Update the registered instance's observed state after one completed ingest run.
+
+        One connector-scoped freshness read (the same ``_connector_freshness_summary_from_snapshot``
+        rule as health readback) and one bounded store write; never scans the management store.
+        Best effort: an observed-state failure must not fail the ingest that already finished.
+        """
+        try:
+            store = self.store
+            if not hasattr(store, "read_connector_latest_freshness_facts"):
+                return False
+            if run_status == "completed":
+                self._note_run_winner_record(connector_id, run_id, records)
+            snapshot = store.read_connector_latest_freshness_facts(connector_id)
+            runs = snapshot["runs"]
+            # Facts are already in full-snapshot order (durable positions); re-sorting with one run would lose it.
+            receipts = tuple(snapshot["receipts"])
+            latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
+            config = self.connector_store.get_config(connector_id)
+            latest_record = None
+            freshness_input: dict[str, str] | None = None
+            pending_reason: str | None = None
+            if connector_id == "tw-twse-tpex-official-market" or connector_id in CHIP_PUBLICATION_SCHEDULES:
+                with self._registry_cache_lock:
+                    winner = self._run_winner_records.get(connector_id)
+                latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
+                if winner is not None and latest_completed is not None and winner[0] == latest_completed.ingest_run_id:
+                    latest_record = winner[1]
+                    freshness_input = {"run_id": winner[0], "source_id": winner[1].source_id}
+                elif latest_completed is not None:
+                    # Restart / cold cache: the pointer persisted with the last run-derived snapshot is
+                    # re-read by key (one lookup), only while it still names the latest completed run.
+                    latest_record = self._persisted_run_winner(connector_id, str(latest_completed.ingest_run_id))
+                    if latest_record is None:
+                        # No in-process winner and no persisted pointer (legacy/imported instance, or a command
+                        # snapshot hid it): read nothing from the evidence table. The next completed run writes
+                        # the pointer; until then the state reads pending_next_completed_run.
+                        pending_reason = PENDING_NEXT_COMPLETED_RUN
+                    if latest_record is not None:
+                        with self._registry_cache_lock:
+                            self._run_winner_records[connector_id] = (str(latest_completed.ingest_run_id), latest_record)
+                        freshness_input = {"run_id": str(latest_completed.ingest_run_id), "source_id": latest_record.source_id}
+            freshness = self._connector_freshness_summary_from_snapshot(
+                connector_id,
+                connector_metadata=(config.connector.metadata if config is not None else {}),
+                schedule=self.schedule_config_store.get_schedule(connector_id),
+                watermark=snapshot["watermarks"].get(connector_id),
+                runs=runs,
+                receipts=receipts,
+                now=datetime.now(timezone.utc),
+                latest_record=latest_record,
+                _preordered_receipts=True,
+                _precomputed_latest_run=latest_run,
+            )
+            return record_run_observed_state(
+                self.source_management_store,
+                connector_id=connector_id,
+                freshness=freshness,
+                run_status=run_status,
+                freshness_input=freshness_input,
+                pending_reason=pending_reason,
+            ) is not None
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "run-derived observed state update failed for %s", connector_id, exc_info=True
+            )
+            return False
 
     def _warm_snapshot_lookup(self) -> None:
         """Run the first due universe sweep once, before readiness, instead of inside the first lookup.
@@ -2437,6 +2588,52 @@ class SourceIngestionRuntime:
 
         return tuple(repo._source_records.values())
 
+    @staticmethod
+    def _source_record_rank_key(
+        record: SourceRecord, target_run_id: str, active_symbols: Iterable[str]
+    ) -> tuple[Any, ...]:
+        cid = record.connector_id
+        # Historical sweeps grow this population on every tick. Ranking only
+        # reads scalar metadata; avoid allocating serialized record and
+        # metadata mappings for every stored row in each readback.
+        rec_meta = record.metadata or {}
+        norm_row = rec_meta.get("normalized_row") if isinstance(rec_meta.get("normalized_row"), dict) else {}
+        rec_run_id = str(rec_meta.get("source_ingest_run_id") or rec_meta.get("ingest_run_id") or "")
+        is_accepted_run = 1 if (target_run_id and rec_run_id == target_run_id) else 0
+
+        dataset = str(rec_meta.get("dataset") or norm_row.get("dataset") or "")
+        is_price = 1 if dataset == "tw_price_daily" or dataset.endswith("_price_daily") else 0
+
+        symbol = str(rec_meta.get("symbol") or norm_row.get("symbol") or "").strip().upper()
+        is_active_symbol = 1 if (active_symbols and symbol in active_symbols) else 0
+
+        rec_avail = str(
+            rec_meta.get("available_time")
+            or rec_meta.get("date")
+            or norm_row.get("available_time")
+            or norm_row.get("date")
+            or ""
+        )
+        rec_created = (
+            record.created_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            if isinstance(record.created_at, datetime) else str(record.created_at or "")
+        )
+        source_id = str(record.source_id or "")
+
+        if cid in COLLECTOR_PRICE_HISTORY_SOURCE_IDS:
+            # The collector backfills oldest-first after a same-day close is admitted, so the
+            # latest completed run can be an older session; newest admitted session wins.
+            # Rank by the validated trade date / event time, never available_time: the collector
+            # sets available_time to fetched_at, so a later backfill fetch would otherwise displace
+            # a newer close.
+            rec_session = str(
+                rec_meta.get("trade_date") or norm_row.get("trade_date") or str(rec_meta.get("event_time") or "")[:10]
+            )[:10]
+            rec_key = (is_price, rec_session, is_accepted_run, is_active_symbol, rec_avail, rec_created, source_id)
+        else:
+            rec_key = (is_accepted_run, is_price, is_active_symbol, rec_avail, rec_created, source_id)
+        return rec_key
+
     def _latest_source_record_by_connector(
         self,
         receipts_by_connector: Mapping[str, Sequence[IngestReceipt]] | None = None,
@@ -2492,46 +2689,7 @@ class SourceIngestionRuntime:
         latest: dict[str, tuple[tuple[Any, ...], SourceRecord]] = {}
         for record in records:
             cid = record.connector_id
-            # Historical sweeps grow this population on every tick. Ranking only
-            # reads scalar metadata; avoid allocating serialized record and
-            # metadata mappings for every stored row in each readback.
-            rec_meta = record.metadata or {}
-            norm_row = rec_meta.get("normalized_row") if isinstance(rec_meta.get("normalized_row"), dict) else {}
-            rec_run_id = str(rec_meta.get("source_ingest_run_id") or rec_meta.get("ingest_run_id") or "")
-            target_run_id = latest_run_by_connector.get(cid, "")
-            is_accepted_run = 1 if (target_run_id and rec_run_id == target_run_id) else 0
-
-            dataset = str(rec_meta.get("dataset") or norm_row.get("dataset") or "")
-            is_price = 1 if dataset == "tw_price_daily" or dataset.endswith("_price_daily") else 0
-
-            symbol = str(rec_meta.get("symbol") or norm_row.get("symbol") or "").strip().upper()
-            is_active_symbol = 1 if (active_symbols and symbol in active_symbols) else 0
-
-            rec_avail = str(
-                rec_meta.get("available_time")
-                or rec_meta.get("date")
-                or norm_row.get("available_time")
-                or norm_row.get("date")
-                or ""
-            )
-            rec_created = (
-                record.created_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-                if isinstance(record.created_at, datetime) else str(record.created_at or "")
-            )
-            source_id = str(record.source_id or "")
-
-            if cid in COLLECTOR_PRICE_HISTORY_SOURCE_IDS:
-                # The collector backfills oldest-first after a same-day close is admitted, so the
-                # latest completed run can be an older session; newest admitted session wins.
-                # Rank by the validated trade date / event time, never available_time: the collector
-                # sets available_time to fetched_at, so a later backfill fetch would otherwise displace
-                # a newer close.
-                rec_session = str(
-                    rec_meta.get("trade_date") or norm_row.get("trade_date") or str(rec_meta.get("event_time") or "")[:10]
-                )[:10]
-                rec_key = (is_price, rec_session, is_accepted_run, is_active_symbol, rec_avail, rec_created, source_id)
-            else:
-                rec_key = (is_accepted_run, is_price, is_active_symbol, rec_avail, rec_created, source_id)
+            rec_key = self._source_record_rank_key(record, latest_run_by_connector.get(cid, ""), active_symbols)
             if cid not in latest or rec_key > latest[cid][0]:
                 latest[cid] = (rec_key, record)
 

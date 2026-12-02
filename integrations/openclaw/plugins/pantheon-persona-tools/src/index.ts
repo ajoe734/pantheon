@@ -1,14 +1,14 @@
 /**
- * Pantheon persona tools (design H9).
+ * Pantheon persona tools (design H9 / P0-B).
  *
- * Registers three agent tools - persona_memory_recall, persona_mental_model_read,
- * persona_proposal_submit - and forwards every call, with the host-provided agent
- * id, run id and session key, to the Pantheon adapter broker over the internal
- * network. The broker (not this plugin) resolves the persona, enforces the tool
- * profile and run purpose, reads memory and records the call. This plugin holds
- * only the broker secret from its own plugin config: no memory or persona-service
- * credential, no Hindsight path, no write path. There is no reflect tool; the
- * persona reasons itself.
+ * Registers four agent tools - persona_memory_recall, persona_mental_model_read,
+ * persona_capability_snapshot, persona_proposal_submit - and forwards every call,
+ * with the host-provided agent id, run id and session key, to the Pantheon adapter
+ * broker over the internal network. The broker (not this plugin) resolves the
+ * persona, enforces the tool profile and run purpose, reads memory or capability
+ * snapshots and records the call. This plugin holds only the broker secret from
+ * its own plugin config: no memory or persona-service credential, no Hindsight
+ * path, no write path. There is no reflect tool; the persona reasons itself.
  *
  * A before_tool_call hook (same plugin) asks the broker to authorize each
  * Pantheon tool call and blocks on any refusal, handler error or timeout, so a
@@ -22,13 +22,17 @@
 export const PLUGIN_ID = "pantheon-persona-tools";
 export const TOOL_RECALL = "persona_memory_recall";
 export const TOOL_MENTAL_MODEL = "persona_mental_model_read";
+export const TOOL_CAPABILITY_SNAPSHOT = "persona_capability_snapshot";
 export const TOOL_PROPOSAL = "persona_proposal_submit";
-export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_PROPOSAL] as const;
+export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL] as const;
 export type PantheonTool = (typeof PANTHEON_TOOLS)[number];
+// Mirrored with broker MAX_CAPABILITY_CURSOR_CHARS (constant-length HMAC-bound cursor <= ~240 ASCII chars).
+export const MAX_CAPABILITY_CURSOR_CHARS = 512;
 
 const DEFAULT_AUTHORIZE_TIMEOUT_MS = 5_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const PERSONA_CACHE_TTL_MS = 60_000;
+const PERSONA_SESSION_CACHE_MAX = 500;
 
 export interface PluginConfig {
   brokerUrl: string;
@@ -117,6 +121,34 @@ const recallParameters = {
 
 const mentalModelParameters = { type: "object", additionalProperties: false, properties: {} } as const;
 
+const capabilitySnapshotParameters = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    query: {
+      type: "string",
+      maxLength: 200,
+      description: "Optional keyword filter over capabilities visible to this registered session.",
+    },
+    cursor: {
+      type: "string",
+      maxLength: MAX_CAPABILITY_CURSOR_CHARS,
+      description: "Opaque pagination cursor returned by a prior call for this exact session and snapshot.",
+    },
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: 50,
+      description: "Page size (default 20, maximum 50).",
+    },
+    include_schema_ref: {
+      type: "string",
+      maxLength: 200,
+      description: "Optional capability_id or schema_ref to retrieve its bounded schema summary.",
+    },
+  },
+} as const;
+
 const proposalParameters = {
   type: "object",
   additionalProperties: false,
@@ -160,6 +192,15 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
       "Read your own standing-question answers (derived, with canonical citations). Read-only; " +
       "not available in a pre-meeting interpretation run.",
     parameters: mentalModelParameters,
+  },
+  {
+    name: TOOL_CAPABILITY_SNAPSHOT,
+    label: "Persona capability snapshot",
+    description:
+      "Read this session's bound capability snapshot separating effective (invocable now), " +
+      "requestable (discoverable for this tenant), and unknown or degraded capabilities. " +
+      "Read-only; daily-cycle runs only; subject and tenant are bound by the host.",
+    parameters: capabilitySnapshotParameters,
   },
   {
     name: TOOL_PROPOSAL,
@@ -242,7 +283,7 @@ export function createPlugin(deps: PluginDeps = {}) {
   return {
     id: PLUGIN_ID,
     name: "Pantheon Persona Tools",
-    description: "Brokered persona agent tools: memory recall, standing-question read, proposal submit.",
+    description: "Brokered persona agent tools: memory recall, standing-question read, capability snapshot read, proposal submit.",
     configSchema: { safeParse: parseConfig, jsonSchema: CONFIG_JSON_SCHEMA },
     register(api: PluginApi): void {
       // Shipped as a stock plugin (enabled by default, no entry in openclaw.json) so the gateway config
@@ -263,8 +304,26 @@ export function createPlugin(deps: PluginDeps = {}) {
       if (!config) {
         api.logger?.error?.(`${PLUGIN_ID}: invalid plugin config; every Pantheon persona tool call will be blocked`);
       }
-      // agent id -> tools its broker run allows, learned from authorize responses.
-      const personaAgents = new Map<string, { tools: Set<string>; at: number }>();
+      // (agentId|sessionKey) -> tools its broker run allows, learned from authorize responses.
+      // Scoped per session so a daily_cycle run's cache cannot widen a concurrent panel_interpretation
+      // session for the same persona agent (V02).
+      const personaSessions = new Map<string, { tools: Set<string>; at: number }>();
+
+      function sessionCacheKey(agentId: string | undefined, sessionKey: string | undefined): string | null {
+        if (!agentId || !sessionKey) return null;
+        return `${agentId}|${sessionKey}`;
+      }
+
+      function rememberSessionTools(agentId: string, sessionKey: string, tools: string[]): void {
+        const key = `${agentId}|${sessionKey}`;
+        personaSessions.delete(key);
+        personaSessions.set(key, { tools: new Set(tools), at: now() });
+        while (personaSessions.size > PERSONA_SESSION_CACHE_MAX) {
+          const oldest = personaSessions.keys().next().value;
+          if (oldest === undefined) break;
+          personaSessions.delete(oldest);
+        }
+      }
 
       async function post(path: "authorize" | "call", body: Json, timeoutMs: number): Promise<Json> {
         if (!config) throw new BrokerRefused(503, "plugin_config_invalid");
@@ -292,9 +351,10 @@ export function createPlugin(deps: PluginDeps = {}) {
           const tool = event.toolName;
           const isPantheon = (PANTHEON_TOOLS as readonly string[]).includes(tool);
           if (!isPantheon) {
-            // Defense in depth for agents already known as persona agents: the agent's own
+            // Defense in depth for sessions already known as persona runs: the agent's own
             // tools.allow/deny stays the primary control, this only narrows further.
-            const known = ctx.agentId ? personaAgents.get(ctx.agentId) : undefined;
+            const cacheKey = sessionCacheKey(ctx.agentId, ctx.sessionKey);
+            const known = cacheKey ? personaSessions.get(cacheKey) : undefined;
             if (known && now() - known.at <= PERSONA_CACHE_TTL_MS && tool !== "read" && !known.tools.has(tool)) {
               return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
             }
@@ -328,7 +388,7 @@ export function createPlugin(deps: PluginDeps = {}) {
               return { block: true, blockReason: "broker did not allow the call" };
             }
             const allowedTools = Array.isArray(result["allowed_tools"]) ? (result["allowed_tools"] as unknown[]).map(String) : [];
-            personaAgents.set(agentId, { tools: new Set(allowedTools), at: now() });
+            rememberSessionTools(agentId, sessionKey, allowedTools);
             return undefined;
           } catch (error) {
             // Handler error, timeout, refusal and unreachable broker all block (fail closed).

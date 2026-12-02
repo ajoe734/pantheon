@@ -52,6 +52,8 @@ log = logging.getLogger(__name__)
 
 CANONICAL_TELEMETRY_TABLE = "public.telemetry_events"
 HEARTBEAT_SUMMARY_TABLE = "public.telemetry_heartbeat_hourly_summaries"
+RETENTION_14D_ANCHORS_TABLE = "public.telemetry_retention_14d_anchors"
+RETENTION_14D_STATE_TABLE = "public.telemetry_retention_14d_state"
 HEARTBEAT_EVENT_TYPE = "heartbeat"
 INFRA_HEALTH_EVENT_TYPE = "infrastructure_health"
 STATE_SNAPSHOT_EVENT_TYPE = "runtime_state_snapshot"
@@ -73,6 +75,8 @@ STATE_SNAPSHOT_KEEP_STATUSES = ("marks_unavailable", "invalid_ledger", "invalid_
 DEFAULT_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0
 DEFAULT_BATCH_SIZE = 5000
 DEFAULT_MAX_BATCHES_PER_RUN = 20
+DEFAULT_ANCHOR_SYNC_CHUNK_SIZE = 5000
+DEFAULT_WRITER_FENCE_LOCK_TIMEOUT_MS = 200
 DEFAULT_INTERVAL_SECONDS = 300.0
 DEFAULT_STATEMENT_TIMEOUT_MS = 15000
 
@@ -188,6 +192,62 @@ CREATE_HEARTBEAT_SUMMARY_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_telemetry_heartbeat_hourly_summaries_hour_bucket
     ON telemetry_heartbeat_hourly_summaries (hour_bucket DESC);
 """
+
+# TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: bounded incremental keep-set
+# anchor table and single-row checkpoint/cursor state table. Each row in
+# telemetry_retention_14d_anchors holds the current winning anchor event for one
+# (rule_name, group_key) pair and is updated in place via ON CONFLICT.
+CREATE_RETENTION_14D_ANCHORS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS telemetry_retention_14d_anchors (
+    rule_name        TEXT        NOT NULL,
+    group_key        TEXT        NOT NULL,
+    event_id         TEXT        NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL,
+    ingested_seq     BIGINT      NOT NULL,
+    metric_as_of_key TEXT        NOT NULL DEFAULT '',
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (rule_name, group_key)
+);
+"""
+
+CREATE_RETENTION_14D_ANCHORS_EVENT_ID_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_telemetry_retention_14d_anchors_event_id
+    ON telemetry_retention_14d_anchors (event_id);
+"""
+
+CREATE_RETENTION_14D_STATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS telemetry_retention_14d_state (
+    state_id                  TEXT        PRIMARY KEY,
+    anchor_checkpoint_seq     BIGINT      NOT NULL DEFAULT 0,
+    anchor_min_source_seq     BIGINT      NOT NULL DEFAULT 0,
+    anchor_ready              BOOLEAN     NOT NULL DEFAULT FALSE,
+    anchor_row_count          BIGINT      DEFAULT 0,
+    anchor_digest_lo          BIGINT      DEFAULT 0,
+    anchor_digest_hi          BIGINT      DEFAULT 0,
+    anchor_generation         BIGINT      NOT NULL DEFAULT 0,
+    anchor_rebuild_epoch      BIGINT      NOT NULL DEFAULT 0,
+    prune_cursor_seq          BIGINT      NOT NULL DEFAULT 0,
+    prune_first_young_seq     BIGINT,
+    prune_cursor_cutoff       TIMESTAMPTZ,
+    pending_recheck_event_ids TEXT[]      NOT NULL DEFAULT ARRAY[]::text[],
+    last_protected_event_ids  TEXT[]      NOT NULL DEFAULT ARRAY[]::text[],
+    updated_at                TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CHECK (state_id = 'default')
+);
+"""
+
+_RETENTION_14D_MIN_RULES: tuple[str, ...] = (
+    "oldest_per_binding",
+    "distinct_pnl_observations",
+)
+_RETENTION_14D_MAX_RULES: tuple[str, ...] = (
+    "newest_per_binding",
+    "newest_lifecycle_per_binding",
+    "latest_snapshot_by_created",
+    "latest_snapshot_by_as_of",
+    "latest_reconciliation_per_binding",
+    "latest_member_books_per_binding",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -919,10 +979,1528 @@ async def resolve_protected_infrastructure_health_event_ids(
 resolve_protected_telemetry_event_ids = resolve_protected_infrastructure_health_event_ids
 
 
+async def ensure_retention_14d_schema(conn: Any) -> None:
+    """Idempotently ensure the bounded 14-day keep-set anchor and state tables exist."""
+    anchors_reg = await conn.fetchval("SELECT to_regclass($1)", RETENTION_14D_ANCHORS_TABLE)
+    state_reg = await conn.fetchval("SELECT to_regclass($1)", RETENTION_14D_STATE_TABLE)
+    expected_state_cols = [
+        "anchor_row_count",
+        "anchor_digest_lo",
+        "anchor_digest_hi",
+        "anchor_generation",
+        "anchor_rebuild_epoch",
+    ]
+    has_state_cols = False
+    if state_reg is not None:
+        col_count = int(
+            await conn.fetchval(
+                """
+                SELECT COUNT(*)::int
+                FROM pg_attribute
+                WHERE attrelid = $1::regclass
+                  AND attname = ANY($2::text[])
+                  AND NOT attisdropped
+                """,
+                RETENTION_14D_STATE_TABLE,
+                expected_state_cols,
+            )
+            or 0
+        )
+        has_state_cols = col_count == len(expected_state_cols)
+    if anchors_reg is not None and state_reg is not None and has_state_cols:
+        await conn.execute(
+            """
+            INSERT INTO public.telemetry_retention_14d_state (state_id)
+            VALUES ('default')
+            ON CONFLICT (state_id) DO NOTHING
+            """
+        )
+        return
+    async with conn.transaction():
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('pantheon_telemetry_retention_14d_schema'))"
+        )
+        await conn.execute(CREATE_RETENTION_14D_ANCHORS_TABLE_SQL)
+        await conn.execute(CREATE_RETENTION_14D_ANCHORS_EVENT_ID_INDEX_SQL)
+        await conn.execute(CREATE_RETENTION_14D_STATE_TABLE_SQL)
+        if state_reg is not None and not has_state_cols:
+            await conn.execute(
+                """
+                ALTER TABLE public.telemetry_retention_14d_state
+                    ADD COLUMN IF NOT EXISTS anchor_row_count BIGINT,
+                    ADD COLUMN IF NOT EXISTS anchor_digest_lo BIGINT,
+                    ADD COLUMN IF NOT EXISTS anchor_digest_hi BIGINT,
+                    ADD COLUMN IF NOT EXISTS anchor_generation BIGINT NOT NULL DEFAULT 0,
+                    ADD COLUMN IF NOT EXISTS anchor_rebuild_epoch BIGINT NOT NULL DEFAULT 0
+                """
+            )
+        await conn.execute(
+            """
+            INSERT INTO public.telemetry_retention_14d_state (state_id)
+            VALUES ('default')
+            ON CONFLICT (state_id) DO NOTHING
+            """
+        )
+
+
+_ANCHOR_CHUNK_COMMON_CTES_SQL = """
+raw_chunk AS MATERIALIZED (
+    SELECT e.event_id, e.event_type, e.created_at, e.ingested_seq, e.ingested_at, e.payload
+    FROM public.telemetry_events e
+    WHERE e.ingested_seq > $1
+      AND e.ingested_seq <= $2
+    ORDER BY e.ingested_seq ASC
+    LIMIT $3
+),
+chunk_bounds AS (
+    SELECT COUNT(*)::bigint AS scanned_rows,
+           COALESCE(MAX(ingested_seq), $1)::bigint AS max_seq,
+           MIN(ingested_seq)::bigint AS min_seq,
+           MAX(ingested_at) AS max_ingested_at
+    FROM raw_chunk
+),
+scoped AS MATERIALIZED (
+    SELECT
+        r.event_id,
+        r.event_type,
+        r.created_at,
+        r.ingested_seq,
+        t.tenant_key,
+        COALESCE(
+            NULLIF(trim(r.payload->>'runtime_id'), ''),
+            NULLIF(trim(m.meta->>'runtime_id'), ''),
+            'unknown'
+        ) AS runtime_key,
+        COALESCE(
+            NULLIF(trim(r.payload->>'binding_id'), ''),
+            NULLIF(trim(r.payload->>'runtime_binding_id'), ''),
+            NULLIF(trim(m.meta->>'binding_id'), ''),
+            NULLIF(trim(m.meta->>'runtime_binding_id'), ''),
+            ''
+        ) AS binding_key,
+        CASE WHEN r.event_type = ANY($5::text[]) THEN
+            COALESCE(
+                NULLIF(trim(r.payload->>'pnl_as_of'), ''),
+                NULLIF(trim(r.payload->>'drawdown_as_of'), ''),
+                NULLIF(trim(mt.metrics->>'pnl_as_of'), ''),
+                NULLIF(trim(mt.metrics->>'drawdown_as_of'), ''),
+                NULLIF(trim(m.meta->>'valuation_as_of'), ''),
+                NULLIF(trim(r.payload->>'created_at'), ''),
+                r.created_at::text
+            )
+        ELSE '' END AS metric_as_of_key,
+        CASE WHEN r.event_type = 'pnl_snapshot' THEN
+            COALESCE(
+                NULLIF(trim(r.payload->>'pnl_as_of'), ''),
+                NULLIF(trim(mt.metrics->>'pnl_as_of'), ''),
+                NULLIF(trim(m.meta->>'valuation_as_of'), ''),
+                NULLIF(trim(r.payload->>'created_at'), ''),
+                r.created_at::text
+            )
+        ELSE '' END AS valuation_as_of_key,
+        CASE WHEN r.event_type = 'pnl_snapshot' THEN COALESCE(mt.metrics->>'pnl', '') ELSE '' END AS pnl_val,
+        CASE WHEN r.event_type = 'pnl_snapshot' THEN COALESCE(mt.metrics->>'portfolio_value', '') ELSE '' END AS portfolio_val,
+        CASE WHEN r.event_type = ANY($4::text[]) THEN
+            COALESCE(
+                NULLIF(trim(r.payload->>'trace_id'), ''),
+                NULLIF(trim(m.meta->>'trace_id'), ''),
+                NULLIF(trim(r.payload->'correlation_envelope'->>'trace_id'), '')
+            )
+        ELSE NULL END AS trace_key,
+        (jsonb_typeof(m.meta->'member_virtual_books') = 'array') AS has_member_books
+    FROM raw_chunk r
+    CROSS JOIN LATERAL (SELECT r.payload->'metadata' AS meta) m
+    CROSS JOIN LATERAL (SELECT r.payload->'metrics' AS metrics) mt
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(
+            NULLIF(trim(r.payload->>'tenant_id'), ''),
+            NULLIF(trim(m.meta->>'tenant_id'), ''),
+            'default'
+        ) AS tenant_key
+    ) t
+    WHERE r.event_type NOT IN ('heartbeat', 'infrastructure_health', 'runtime_state_snapshot')
+      AND t.tenant_key <> 'tenant-capacity'
+),
+min_upserts AS (
+    SELECT 'oldest_per_binding'::text AS rule_name,
+           jsonb_build_array(tenant_key, runtime_key, binding_key)::text AS group_key,
+           event_id,
+           created_at,
+           ingested_seq,
+           ''::text AS metric_as_of_key
+    FROM (
+        SELECT DISTINCT ON (tenant_key, runtime_key, binding_key)
+               tenant_key, runtime_key, binding_key, event_id, created_at, ingested_seq
+        FROM scoped
+        ORDER BY tenant_key, runtime_key, binding_key, created_at ASC, ingested_seq ASC, event_id ASC
+    ) oldest_per_binding
+    UNION ALL
+    SELECT 'distinct_pnl_observations'::text AS rule_name,
+           jsonb_build_array(tenant_key, runtime_key, binding_key, valuation_as_of_key, pnl_val, portfolio_val)::text AS group_key,
+           event_id,
+           created_at,
+           ingested_seq,
+           ''::text AS metric_as_of_key
+    FROM (
+        SELECT DISTINCT ON (tenant_key, runtime_key, binding_key, valuation_as_of_key, pnl_val, portfolio_val)
+               tenant_key, runtime_key, binding_key, valuation_as_of_key, pnl_val, portfolio_val,
+               event_id, created_at, ingested_seq
+        FROM scoped
+        WHERE event_type = 'pnl_snapshot'
+        ORDER BY tenant_key, runtime_key, binding_key, valuation_as_of_key, pnl_val, portfolio_val,
+                 created_at ASC, ingested_seq ASC, event_id ASC
+    ) distinct_pnl_observations
+),
+max_upserts AS (
+    SELECT 'newest_per_binding'::text AS rule_name,
+           jsonb_build_array(tenant_key, runtime_key, binding_key)::text AS group_key,
+           event_id,
+           created_at,
+           ingested_seq,
+           ''::text AS metric_as_of_key
+    FROM (
+        SELECT DISTINCT ON (tenant_key, runtime_key, binding_key)
+               tenant_key, runtime_key, binding_key, event_id, created_at, ingested_seq
+        FROM scoped
+        ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
+    ) newest_per_binding
+    UNION ALL
+    SELECT 'newest_lifecycle_per_binding'::text AS rule_name,
+           jsonb_build_array(tenant_key, runtime_key, binding_key)::text AS group_key,
+           event_id,
+           created_at,
+           ingested_seq,
+           ''::text AS metric_as_of_key
+    FROM (
+        SELECT DISTINCT ON (tenant_key, runtime_key, binding_key)
+               tenant_key, runtime_key, binding_key, event_id, created_at, ingested_seq
+        FROM scoped
+        WHERE trace_key IS NOT NULL
+          AND event_type = ANY($4::text[])
+        ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
+    ) newest_lifecycle_per_binding
+    UNION ALL
+    SELECT 'latest_snapshot_by_created'::text AS rule_name,
+           jsonb_build_array(tenant_key, runtime_key, binding_key, event_type)::text AS group_key,
+           event_id,
+           created_at,
+           ingested_seq,
+           ''::text AS metric_as_of_key
+    FROM (
+        SELECT DISTINCT ON (tenant_key, runtime_key, binding_key, event_type)
+               tenant_key, runtime_key, binding_key, event_type, event_id, created_at, ingested_seq
+        FROM scoped
+        WHERE event_type = ANY($5::text[])
+        ORDER BY tenant_key, runtime_key, binding_key, event_type, created_at DESC, ingested_seq DESC, event_id DESC
+    ) latest_snapshot_by_created
+    UNION ALL
+    SELECT 'latest_snapshot_by_as_of'::text AS rule_name,
+           jsonb_build_array(tenant_key, runtime_key, binding_key, event_type)::text AS group_key,
+           event_id,
+           created_at,
+           ingested_seq,
+           metric_as_of_key
+    FROM (
+        SELECT DISTINCT ON (tenant_key, runtime_key, binding_key, event_type)
+               tenant_key, runtime_key, binding_key, event_type, metric_as_of_key, event_id, created_at, ingested_seq
+        FROM scoped
+        WHERE event_type = ANY($5::text[])
+        ORDER BY tenant_key, runtime_key, binding_key, event_type, metric_as_of_key DESC, created_at DESC, ingested_seq DESC, event_id DESC
+    ) latest_snapshot_by_as_of
+    UNION ALL
+    SELECT 'latest_reconciliation_per_binding'::text AS rule_name,
+           jsonb_build_array(tenant_key, runtime_key, binding_key)::text AS group_key,
+           event_id,
+           created_at,
+           ingested_seq,
+           ''::text AS metric_as_of_key
+    FROM (
+        SELECT DISTINCT ON (tenant_key, runtime_key, binding_key)
+               tenant_key, runtime_key, binding_key, event_id, created_at, ingested_seq
+        FROM scoped
+        WHERE event_type IN ('reconciliation_completed', 'reconciliation_failed')
+        ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
+    ) latest_reconciliation_per_binding
+    UNION ALL
+    SELECT 'latest_member_books_per_binding'::text AS rule_name,
+           jsonb_build_array(tenant_key, runtime_key, binding_key)::text AS group_key,
+           event_id,
+           created_at,
+           ingested_seq,
+           ''::text AS metric_as_of_key
+    FROM (
+        SELECT DISTINCT ON (tenant_key, runtime_key, binding_key)
+               tenant_key, runtime_key, binding_key, event_id, created_at, ingested_seq
+        FROM scoped
+        WHERE has_member_books
+        ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
+    ) latest_member_books_per_binding
+)
+"""
+
+def _anchor_row_md5_expr(alias: str) -> str:
+    """Return a deterministic SQL md5 expression over all canonical columns of an anchor row."""
+    a = alias
+    return (
+        f"md5({a}.rule_name || E'\\x1f' || {a}.group_key || E'\\x1f' || "
+        f"{a}.event_id || E'\\x1f' || "
+        f"to_char({a}.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || E'\\x1f' || "
+        f"{a}.ingested_seq::text || E'\\x1f' || "
+        f"COALESCE({a}.metric_as_of_key, ''))"
+    )
+
+
+_ANCHOR_CHUNK_UPSERT_SQL = f"""
+WITH
+{_ANCHOR_CHUNK_COMMON_CTES_SQL},
+prev_min AS (
+    SELECT a.rule_name,
+           a.group_key,
+           a.event_id,
+           a.created_at,
+           a.ingested_seq,
+           a.metric_as_of_key,
+           u.event_id AS new_event_id
+    FROM public.telemetry_retention_14d_anchors a
+    JOIN min_upserts u
+      ON a.rule_name = u.rule_name
+     AND a.group_key = u.group_key
+    WHERE (u.created_at, u.ingested_seq, u.event_id)
+        < (a.created_at, a.ingested_seq, a.event_id)
+),
+prev_max AS (
+    SELECT a.rule_name,
+           a.group_key,
+           a.event_id,
+           a.created_at,
+           a.ingested_seq,
+           a.metric_as_of_key,
+           u.event_id AS new_event_id
+    FROM public.telemetry_retention_14d_anchors a
+    JOIN max_upserts u
+      ON a.rule_name = u.rule_name
+     AND a.group_key = u.group_key
+    WHERE (u.metric_as_of_key, u.created_at, u.ingested_seq, u.event_id)
+        > (a.metric_as_of_key, a.created_at, a.ingested_seq, a.event_id)
+),
+superseded_min AS (
+    SELECT event_id
+    FROM prev_min
+    WHERE event_id <> new_event_id
+      AND ingested_seq <= $6
+),
+superseded_max AS (
+    SELECT event_id
+    FROM prev_max
+    WHERE event_id <> new_event_id
+      AND ingested_seq <= $6
+),
+ins_min AS (
+    INSERT INTO public.telemetry_retention_14d_anchors (
+        rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, updated_at
+    )
+    SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, clock_timestamp()
+    FROM min_upserts
+    ON CONFLICT (rule_name, group_key) DO UPDATE SET
+        event_id         = EXCLUDED.event_id,
+        created_at       = EXCLUDED.created_at,
+        ingested_seq     = EXCLUDED.ingested_seq,
+        metric_as_of_key = EXCLUDED.metric_as_of_key,
+        updated_at       = clock_timestamp()
+    WHERE (EXCLUDED.created_at, EXCLUDED.ingested_seq, EXCLUDED.event_id)
+        < (telemetry_retention_14d_anchors.created_at,
+           telemetry_retention_14d_anchors.ingested_seq,
+           telemetry_retention_14d_anchors.event_id)
+    RETURNING rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+),
+ins_max AS (
+    INSERT INTO public.telemetry_retention_14d_anchors (
+        rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, updated_at
+    )
+    SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key, clock_timestamp()
+    FROM max_upserts
+    ON CONFLICT (rule_name, group_key) DO UPDATE SET
+        event_id         = EXCLUDED.event_id,
+        created_at       = EXCLUDED.created_at,
+        ingested_seq     = EXCLUDED.ingested_seq,
+        metric_as_of_key = EXCLUDED.metric_as_of_key,
+        updated_at       = clock_timestamp()
+    WHERE (EXCLUDED.metric_as_of_key, EXCLUDED.created_at, EXCLUDED.ingested_seq, EXCLUDED.event_id)
+        > (telemetry_retention_14d_anchors.metric_as_of_key,
+           telemetry_retention_14d_anchors.created_at,
+           telemetry_retention_14d_anchors.ingested_seq,
+           telemetry_retention_14d_anchors.event_id)
+    RETURNING rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+),
+changed_hashes AS (
+    SELECT
+        ('x' || substr(h, 1, 16))::bit(64)::bigint AS hash_lo,
+        ('x' || substr(h, 17, 16))::bit(64)::bigint AS hash_hi
+    FROM (
+        SELECT {_anchor_row_md5_expr('r')} AS h
+        FROM (
+            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key FROM prev_min
+            UNION ALL
+            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key FROM prev_max
+            UNION ALL
+            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key FROM ins_min
+            UNION ALL
+            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key FROM ins_max
+        ) r
+    ) x
+)
+SELECT
+    b.scanned_rows,
+    b.max_seq,
+    b.min_seq,
+    COALESCE(
+        (
+            SELECT array_agg(DISTINCT s.event_id)
+            FROM (
+                SELECT event_id FROM superseded_min
+                UNION
+                SELECT event_id FROM superseded_max
+            ) s
+        ),
+        ARRAY[]::text[]
+    ) AS superseded_event_ids,
+    (SELECT COUNT(*)::bigint FROM ins_min) + (SELECT COUNT(*)::bigint FROM ins_max) AS upserted_rows,
+    ((SELECT COUNT(*)::bigint FROM ins_min) - (SELECT COUNT(*)::bigint FROM prev_min))
+        + ((SELECT COUNT(*)::bigint FROM ins_max) - (SELECT COUNT(*)::bigint FROM prev_max)) AS row_count_delta,
+    COALESCE((SELECT bit_xor(hash_lo) FROM changed_hashes), 0)::bigint AS digest_delta_lo,
+    COALESCE((SELECT bit_xor(hash_hi) FROM changed_hashes), 0)::bigint AS digest_delta_hi
+FROM chunk_bounds b
+"""
+
+_ANCHOR_CHUNK_READONLY_SQL = f"""
+WITH
+{_ANCHOR_CHUNK_COMMON_CTES_SQL},
+combined AS (
+    SELECT 'min'::text AS direction, rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+    FROM min_upserts
+    UNION ALL
+    SELECT 'max'::text AS direction, rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+    FROM max_upserts
+)
+SELECT
+    b.scanned_rows,
+    b.max_seq,
+    c.direction,
+    c.rule_name,
+    c.group_key,
+    c.event_id,
+    c.created_at,
+    c.ingested_seq,
+    c.metric_as_of_key
+FROM chunk_bounds b
+LEFT JOIN combined c ON TRUE
+"""
+
+
+def _merge_anchor_entry_in_memory(
+    anchors: dict[tuple[str, str], tuple[str, datetime, int, str]],
+    *,
+    direction: str,
+    rule_name: str,
+    group_key: str,
+    event_id: str,
+    created_at: datetime,
+    ingested_seq: int,
+    metric_as_of_key: str,
+) -> None:
+    key = (rule_name, group_key)
+    existing = anchors.get(key)
+    cand = (event_id, created_at, ingested_seq, metric_as_of_key)
+    if existing is None:
+        anchors[key] = cand
+        return
+    ex_eid, ex_created, ex_seq, ex_as_of = existing
+    if direction == "min":
+        if (created_at, ingested_seq, event_id) < (ex_created, ex_seq, ex_eid):
+            anchors[key] = cand
+    else:
+        if (metric_as_of_key, created_at, ingested_seq, event_id) > (
+            ex_as_of,
+            ex_created,
+            ex_seq,
+            ex_eid,
+        ):
+            anchors[key] = cand
+
+
+async def _verify_stored_anchors_integrity(
+    conn: Any,
+    *,
+    expected_row_count: int | None,
+    expected_digest_lo: int | None,
+    expected_digest_hi: int | None,
+    chunk_size: int,
+    statement_timeout_ms: int | None = None,
+    timeout: float | None = None,
+) -> bool:
+    """Verify in bounded chunks that telemetry_retention_14d_anchors is intact and matches state.
+
+    Detects:
+    - missing/uninitialized integrity metadata (legacy rows with NULL count/digest);
+    - truncated or empty anchor table when state expects rows;
+    - partially deleted, extra, or in-place modified anchor rows via 128-bit XOR digest;
+    - stored anchor event_ids that no longer exist in public.telemetry_events.
+    """
+    if (
+        expected_row_count is None
+        or expected_digest_lo is None
+        or expected_digest_hi is None
+        or expected_row_count < 0
+    ):
+        return False
+
+    last_rule = ""
+    last_group = ""
+    eff_chunk = max(1, int(chunk_size))
+    total_rows = 0
+    actual_digest_lo = 0
+    actual_digest_hi = 0
+    verify_sql = f"""
+        WITH anchor_slice AS MATERIALIZED (
+            SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+            FROM public.telemetry_retention_14d_anchors
+            WHERE ($1::text = '' AND $2::text = '')
+               OR (rule_name, group_key) > ($1::text, $2::text)
+            ORDER BY rule_name ASC, group_key ASC
+            LIMIT $3
+        ),
+        hashed AS (
+            SELECT
+                ('x' || substr(h, 1, 16))::bit(64)::bigint AS hash_lo,
+                ('x' || substr(h, 17, 16))::bit(64)::bigint AS hash_hi
+            FROM (
+                SELECT {_anchor_row_md5_expr('s')} AS h
+                FROM anchor_slice s
+            ) x
+        )
+        SELECT
+            COUNT(*)::bigint AS checked_rows,
+            (SELECT rule_name FROM anchor_slice ORDER BY rule_name DESC, group_key DESC LIMIT 1) AS last_rule_name,
+            (SELECT group_key FROM anchor_slice ORDER BY rule_name DESC, group_key DESC LIMIT 1) AS last_group_key,
+            COALESCE((SELECT bit_xor(hash_lo) FROM hashed), 0)::bigint AS slice_digest_lo,
+            COALESCE((SELECT bit_xor(hash_hi) FROM hashed), 0)::bigint AS slice_digest_hi,
+            EXISTS (
+                SELECT 1
+                FROM anchor_slice s
+                LEFT JOIN public.telemetry_events e ON e.event_id = s.event_id
+                WHERE e.event_id IS NULL
+            ) AS has_missing
+        FROM anchor_slice
+    """
+    while True:
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            row = await conn.fetchrow(
+                verify_sql,
+                last_rule,
+                last_group,
+                eff_chunk,
+                timeout=timeout,
+            )
+        checked = int(row["checked_rows"] or 0) if row else 0
+        if row and bool(row["has_missing"]):
+            return False
+        total_rows += checked
+        if row:
+            actual_digest_lo ^= int(row["slice_digest_lo"] or 0)
+            actual_digest_hi ^= int(row["slice_digest_hi"] or 0)
+        if checked < eff_chunk or not row or row["last_rule_name"] is None:
+            return (
+                total_rows == expected_row_count
+                and actual_digest_lo == expected_digest_lo
+                and actual_digest_hi == expected_digest_hi
+            )
+        last_rule = str(row["last_rule_name"])
+        last_group = str(row["last_group_key"])
+
+
+def _anchor_state_valid_for_prune(
+    state_row: Mapping[str, Any] | None,
+    *,
+    expected_rebuild_epoch: int,
+    required_checkpoint_seq: int,
+) -> bool:
+    """Return True iff the locked 14-day state row is ready and unbroken for pruning/reading."""
+    if state_row is None:
+        return False
+    if not bool(state_row["anchor_ready"]):
+        return False
+    if int(state_row["anchor_rebuild_epoch"] or 0) != int(expected_rebuild_epoch):
+        return False
+    if int(state_row["anchor_checkpoint_seq"] or 0) < int(required_checkpoint_seq):
+        return False
+    return True
+
+
+async def _load_stored_anchors_map(
+    conn: Any,
+    *,
+    chunk_size: int,
+    statement_timeout_ms: int | None = None,
+    timeout: float | None = None,
+) -> dict[tuple[str, str], tuple[str, datetime, int, str]]:
+    """Load public.telemetry_retention_14d_anchors in bounded slices for in-memory tail folding."""
+    anchors: dict[tuple[str, str], tuple[str, datetime, int, str]] = {}
+    last_rule = ""
+    last_group = ""
+    eff_chunk = max(1, int(chunk_size))
+    while True:
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            rows = await conn.fetch(
+                """
+                SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+                FROM public.telemetry_retention_14d_anchors
+                WHERE ($1::text = '' AND $2::text = '')
+                   OR (rule_name, group_key) > ($1::text, $2::text)
+                ORDER BY rule_name ASC, group_key ASC
+                LIMIT $3
+                """,
+                last_rule,
+                last_group,
+                eff_chunk,
+                timeout=timeout,
+            )
+        if not rows:
+            break
+        for r in rows:
+            rule_name = str(r["rule_name"])
+            group_key = str(r["group_key"])
+            anchors[(rule_name, group_key)] = (
+                str(r["event_id"]),
+                _coerce_utc(r["created_at"]),
+                int(r["ingested_seq"]),
+                str(r["metric_as_of_key"] or ""),
+            )
+        if len(rows) < eff_chunk:
+            break
+        last_rule = str(rows[-1]["rule_name"])
+        last_group = str(rows[-1]["group_key"])
+    return anchors
+
+
+async def _load_stored_anchors_map_if_valid(
+    conn: Any,
+    *,
+    expected_rebuild_epoch: int,
+    required_checkpoint_seq: int,
+    chunk_size: int,
+    statement_timeout_ms: int | None = None,
+    timeout: float | None = None,
+) -> tuple[int, dict[tuple[str, str], tuple[str, datetime, int, str]]] | None:
+    """Load stored anchors in bounded slices under FOR SHARE on state iff state is still valid."""
+    anchors: dict[tuple[str, str], tuple[str, datetime, int, str]] = {}
+    last_rule = ""
+    last_group = ""
+    eff_chunk = max(1, int(chunk_size))
+    async with conn.transaction():
+        if statement_timeout_ms is not None:
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true)",
+                f"{int(statement_timeout_ms)}ms",
+                timeout=timeout,
+            )
+        st_row = await conn.fetchrow(
+            """
+            SELECT anchor_ready, anchor_checkpoint_seq, anchor_rebuild_epoch
+            FROM public.telemetry_retention_14d_state
+            WHERE state_id = 'default'
+            FOR SHARE
+            """,
+            timeout=timeout,
+        )
+        if not _anchor_state_valid_for_prune(
+            st_row,
+            expected_rebuild_epoch=expected_rebuild_epoch,
+            required_checkpoint_seq=required_checkpoint_seq,
+        ):
+            return None
+        loaded_checkpoint = int(st_row["anchor_checkpoint_seq"] or 0)
+        while True:
+            rows = await conn.fetch(
+                """
+                SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+                FROM public.telemetry_retention_14d_anchors
+                WHERE ($1::text = '' AND $2::text = '')
+                   OR (rule_name, group_key) > ($1::text, $2::text)
+                ORDER BY rule_name ASC, group_key ASC
+                LIMIT $3
+                """,
+                last_rule,
+                last_group,
+                eff_chunk,
+                timeout=timeout,
+            )
+            if not rows:
+                break
+            for r in rows:
+                rule_name = str(r["rule_name"])
+                group_key = str(r["group_key"])
+                anchors[(rule_name, group_key)] = (
+                    str(r["event_id"]),
+                    _coerce_utc(r["created_at"]),
+                    int(r["ingested_seq"]),
+                    str(r["metric_as_of_key"] or ""),
+                )
+            if len(rows) < eff_chunk:
+                break
+            last_rule = str(rows[-1]["rule_name"])
+            last_group = str(rows[-1]["group_key"])
+    return loaded_checkpoint, anchors
+
+
+async def _probe_settled_telemetry_bounds(
+    conn: Any,
+    *,
+    lock_timeout_ms: int = DEFAULT_WRITER_FENCE_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Determine a transaction-safe ceiling on public.telemetry_events.ingested_seq.
+
+    Acquires a brief ``SHARE`` lock on ``public.telemetry_events`` (bounded by
+    ``lock_timeout_ms``) to prove no concurrent ``INSERT``/``UPDATE``/``DELETE``
+    holds a write lock on ``public.telemetry_events``, verifies no other backend
+    holds a lock on the ``ingested_seq`` sequence, and reads ``MIN/MAX(ingested_seq)``
+    in O(1) index-only lookups before immediately releasing the lock.
+
+    When another writer holds a conflicting lock beyond ``lock_timeout_ms`` (or
+    the caller is inside a non-READ-COMMITTED outer transaction), returns
+    ``settled=False`` and ``settled_max_seq=None`` so ``anchor_checkpoint_seq``
+    never advances past an uncommitted MVCC visibility hole.
+    """
+    in_outer_tx = (
+        bool(conn.is_in_transaction())
+        if callable(getattr(conn, "is_in_transaction", None))
+        else False
+    )
+    if in_outer_tx:
+        isolation = str(
+            await conn.fetchval("SHOW transaction_isolation", timeout=timeout) or ""
+        ).strip().lower()
+        if isolation != "read committed":
+            bounds_row = await conn.fetchrow(
+                """
+                SELECT COALESCE(MIN(ingested_seq), 0)::bigint AS min_seq,
+                       COALESCE(MAX(ingested_seq), 0)::bigint AS max_seq
+                FROM public.telemetry_events
+                """,
+                timeout=timeout,
+            )
+            return {
+                "settled": False,
+                "min_seq": int(bounds_row["min_seq"] or 0) if bounds_row else 0,
+                "max_seq": int(bounds_row["max_seq"] or 0) if bounds_row else 0,
+                "settled_max_seq": None,
+            }
+
+    eff_lock_ms = max(1, int(lock_timeout_ms))
+    if statement_timeout_ms is not None:
+        eff_lock_ms = min(eff_lock_ms, max(1, int(statement_timeout_ms)))
+    try:
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            await conn.execute(
+                "SELECT set_config('lock_timeout', $1, true)",
+                f"{eff_lock_ms}ms",
+                timeout=timeout,
+            )
+            await conn.execute(
+                "LOCK TABLE public.telemetry_events IN SHARE MODE",
+                timeout=timeout,
+            )
+            has_seq_holder = bool(
+                await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_locks
+                        WHERE relation = pg_get_serial_sequence('public.telemetry_events', 'ingested_seq')::regclass
+                          AND pid <> pg_backend_pid()
+                          AND granted
+                    )
+                    """,
+                    timeout=timeout,
+                )
+            )
+            bounds_row = await conn.fetchrow(
+                """
+                SELECT COALESCE(MIN(ingested_seq), 0)::bigint AS min_seq,
+                       COALESCE(MAX(ingested_seq), 0)::bigint AS max_seq
+                FROM public.telemetry_events
+                """,
+                timeout=timeout,
+            )
+            min_seq = int(bounds_row["min_seq"] or 0) if bounds_row else 0
+            max_seq = int(bounds_row["max_seq"] or 0) if bounds_row else 0
+            return {
+                "settled": not has_seq_holder,
+                "min_seq": min_seq,
+                "max_seq": max_seq,
+                "settled_max_seq": None if has_seq_holder else max_seq,
+            }
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "sqlstate", None) != "55P03":
+            raise
+
+    async with conn.transaction():
+        if statement_timeout_ms is not None:
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true)",
+                f"{int(statement_timeout_ms)}ms",
+                timeout=timeout,
+            )
+        bounds_row = await conn.fetchrow(
+            """
+            SELECT COALESCE(MIN(ingested_seq), 0)::bigint AS min_seq,
+                   COALESCE(MAX(ingested_seq), 0)::bigint AS max_seq
+            FROM public.telemetry_events
+            """,
+            timeout=timeout,
+        )
+    return {
+        "settled": False,
+        "min_seq": int(bounds_row["min_seq"] or 0) if bounds_row else 0,
+        "max_seq": int(bounds_row["max_seq"] or 0) if bounds_row else 0,
+        "settled_max_seq": None,
+    }
+
+
+async def _fold_anchors_readonly_chunks(
+    conn: Any,
+    *,
+    start_seq: int,
+    target_max_seq: int,
+    chunk_size: int,
+    initial_anchors: dict[tuple[str, str], tuple[str, datetime, int, str]] | None = None,
+    max_chunks: int | None = None,
+    statement_timeout_ms: int | None = None,
+    timeout: float | None = None,
+) -> set[str]:
+    """Fold anchor rules in bounded ingested_seq chunks without writing to the database."""
+    anchors: dict[tuple[str, str], tuple[str, datetime, int, str]] = (
+        dict(initial_anchors) if initial_anchors else {}
+    )
+    cursor_seq = int(start_seq)
+    eff_chunk = max(1, int(chunk_size))
+    lifecycle_types = list(LIFECYCLE_IDENTITY_EVENT_TYPES)
+    snapshot_types = list(SNAPSHOT_ANCHOR_EVENT_TYPES)
+    chunks_used = 0
+
+    while cursor_seq < target_max_seq and (max_chunks is None or chunks_used < max_chunks):
+        if statement_timeout_ms is not None:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+                rows = await conn.fetch(
+                    _ANCHOR_CHUNK_READONLY_SQL,
+                    cursor_seq,
+                    target_max_seq,
+                    eff_chunk,
+                    lifecycle_types,
+                    snapshot_types,
+                    timeout=timeout,
+                )
+        else:
+            rows = await conn.fetch(
+                _ANCHOR_CHUNK_READONLY_SQL,
+                cursor_seq,
+                target_max_seq,
+                eff_chunk,
+                lifecycle_types,
+                snapshot_types,
+                timeout=timeout,
+            )
+        chunks_used += 1
+        if not rows:
+            break
+        scanned = int(rows[0]["scanned_rows"] or 0)
+        max_seq = int(rows[0]["max_seq"] or cursor_seq)
+        for r in rows:
+            if r["rule_name"] is None:
+                continue
+            _merge_anchor_entry_in_memory(
+                anchors,
+                direction=str(r["direction"]),
+                rule_name=str(r["rule_name"]),
+                group_key=str(r["group_key"]),
+                event_id=str(r["event_id"]),
+                created_at=_coerce_utc(r["created_at"]),
+                ingested_seq=int(r["ingested_seq"]),
+                metric_as_of_key=str(r["metric_as_of_key"] or ""),
+            )
+        if scanned == 0 or max_seq <= cursor_seq:
+            break
+        cursor_seq = max_seq
+        if scanned < eff_chunk:
+            break
+
+    return {entry[0] for entry in anchors.values() if entry[0]}
+
+
+async def sync_protected_telemetry_anchors(
+    conn: Any,
+    *,
+    chunk_size: int = DEFAULT_ANCHOR_SYNC_CHUNK_SIZE,
+    max_chunks: int | None = None,
+    statement_timeout_ms: int | None = None,
+    writer_fence_lock_timeout_ms: int = DEFAULT_WRITER_FENCE_LOCK_TIMEOUT_MS,
+    timeout: float | None = None,
+    verify_stored_anchors: bool = True,
+) -> dict[str, Any]:
+    """Incrementally sync public.telemetry_retention_14d_anchors in bounded ingested_seq chunks.
+
+    Each SQL statement touches at most ``chunk_size`` rows of ``public.telemetry_events``
+    via ``idx_telemetry_events_ingested_seq``. Uses a brief ``SHARE`` table lock fence
+    (bounded by ``writer_fence_lock_timeout_ms``) to prove that no uncommitted writer
+    can leave an invisible sequence hole before advancing ``anchor_checkpoint_seq``.
+    Verifies anchor count, 128-bit XOR integrity digest, and source existence in bounded
+    slices so missing, truncated, partially deleted, or stale anchor state triggers a
+    safe bounded rebuild before pruning. While ``complete`` is ``False``, callers must
+    not delete rows.
+    """
+    eff_chunk = max(1, int(chunk_size))
+    lifecycle_types = list(LIFECYCLE_IDENTITY_EVENT_TYPES)
+    snapshot_types = list(SNAPSHOT_ANCHOR_EVENT_TYPES)
+
+    await ensure_retention_14d_schema(conn)
+
+    # 1. Establish transaction-safe settled ceiling via brief SHARE fence.
+    probe = await _probe_settled_telemetry_bounds(
+        conn,
+        lock_timeout_ms=writer_fence_lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
+        timeout=timeout,
+    )
+    settled = bool(probe["settled"])
+    min_source_seq = int(probe["min_seq"])
+    max_source_seq = int(probe["max_seq"])
+    settled_max_seq: int | None = probe["settled_max_seq"]
+
+    # 2. Inspect state row and check for empty/restored/orphan state.
+    async with conn.transaction():
+        if statement_timeout_ms is not None:
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true)",
+                f"{int(statement_timeout_ms)}ms",
+                timeout=timeout,
+            )
+        state_row = await conn.fetchrow(
+            """
+            SELECT anchor_checkpoint_seq,
+                   anchor_min_source_seq,
+                   anchor_ready,
+                   anchor_row_count,
+                   anchor_digest_lo,
+                   anchor_digest_hi,
+                   anchor_generation,
+                   anchor_rebuild_epoch,
+                   prune_cursor_seq
+            FROM public.telemetry_retention_14d_state
+            WHERE state_id = 'default'
+            FOR UPDATE
+            """,
+            timeout=timeout,
+        )
+        checkpoint_seq = int(state_row["anchor_checkpoint_seq"] or 0) if state_row else 0
+        recorded_min_seq = int(state_row["anchor_min_source_seq"] or 0) if state_row else 0
+        anchor_ready = bool(state_row["anchor_ready"]) if state_row else False
+        recorded_row_count = (
+            int(state_row["anchor_row_count"])
+            if state_row and state_row["anchor_row_count"] is not None
+            else None
+        )
+        recorded_digest_lo = (
+            int(state_row["anchor_digest_lo"])
+            if state_row and state_row["anchor_digest_lo"] is not None
+            else None
+        )
+        recorded_digest_hi = (
+            int(state_row["anchor_digest_hi"])
+            if state_row and state_row["anchor_digest_hi"] is not None
+            else None
+        )
+        anchor_generation = int(state_row["anchor_generation"] or 0) if state_row else 0
+        anchor_rebuild_epoch = int(state_row["anchor_rebuild_epoch"] or 0) if state_row else 0
+
+        # Re-read O(1) index bounds under the state lock so concurrent inserts/syncs
+        # between Step 1 and Step 2 cannot trigger a stale empty/reset wipe.
+        live_bounds = await conn.fetchrow(
+            """
+            SELECT COALESCE(MIN(ingested_seq), 0)::bigint AS min_seq,
+                   COALESCE(MAX(ingested_seq), 0)::bigint AS max_seq
+            FROM public.telemetry_events
+            """,
+            timeout=timeout,
+        )
+        live_min_seq = int(live_bounds["min_seq"] or 0) if live_bounds else 0
+        live_max_seq = int(live_bounds["max_seq"] or 0) if live_bounds else 0
+
+        if live_max_seq == 0:
+            if not settled or max_source_seq != 0:
+                return {
+                    "complete": False,
+                    "settled": False,
+                    "rebuilt": False,
+                    "chunks_executed": 0,
+                    "rows_scanned": 0,
+                    "anchor_checkpoint_seq": checkpoint_seq,
+                    "anchor_generation": anchor_generation,
+                    "anchor_rebuild_epoch": anchor_rebuild_epoch,
+                    "target_max_seq": max(max_source_seq, live_max_seq),
+                    "tail_anchor_ids": set(),
+                }
+            await conn.execute("DELETE FROM public.telemetry_retention_14d_anchors", timeout=timeout)
+            empty_row = await conn.fetchrow(
+                """
+                UPDATE public.telemetry_retention_14d_state
+                SET anchor_checkpoint_seq     = 0,
+                    anchor_min_source_seq     = 0,
+                    anchor_ready              = TRUE,
+                    anchor_row_count          = 0,
+                    anchor_digest_lo          = 0,
+                    anchor_digest_hi          = 0,
+                    anchor_generation         = anchor_generation + 1,
+                    anchor_rebuild_epoch      = anchor_rebuild_epoch + 1,
+                    prune_cursor_seq          = 0,
+                    prune_first_young_seq     = NULL,
+                    pending_recheck_event_ids = ARRAY[]::text[],
+                    updated_at                = clock_timestamp()
+                WHERE state_id = 'default'
+                RETURNING anchor_generation, anchor_rebuild_epoch
+                """,
+                timeout=timeout,
+            )
+            anchor_generation = (
+                int(empty_row["anchor_generation"]) if empty_row else anchor_generation + 1
+            )
+            anchor_rebuild_epoch = (
+                int(empty_row["anchor_rebuild_epoch"]) if empty_row else anchor_rebuild_epoch + 1
+            )
+            return {
+                "complete": True,
+                "settled": True,
+                "rebuilt": False,
+                "chunks_executed": 0,
+                "rows_scanned": 0,
+                "anchor_checkpoint_seq": 0,
+                "anchor_generation": anchor_generation,
+                "anchor_rebuild_epoch": anchor_rebuild_epoch,
+                "target_max_seq": 0,
+                "tail_anchor_ids": set(),
+            }
+
+        has_orphan_anchors = False
+        if checkpoint_seq == 0:
+            has_orphan_anchors = bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM public.telemetry_retention_14d_anchors LIMIT 1)",
+                    timeout=timeout,
+                )
+            )
+
+        needs_reset = (
+            checkpoint_seq > live_max_seq
+            or (checkpoint_seq > 0 and recorded_min_seq > 0 and live_min_seq < recorded_min_seq)
+            or (
+                checkpoint_seq == 0
+                and (
+                    recorded_row_count != 0
+                    or recorded_digest_lo != 0
+                    or recorded_digest_hi != 0
+                    or has_orphan_anchors
+                )
+            )
+        )
+        if needs_reset:
+            await conn.execute("DELETE FROM public.telemetry_retention_14d_anchors", timeout=timeout)
+            reset_row = await conn.fetchrow(
+                """
+                UPDATE public.telemetry_retention_14d_state
+                SET anchor_checkpoint_seq     = 0,
+                    anchor_min_source_seq     = 0,
+                    anchor_ready              = FALSE,
+                    anchor_row_count          = 0,
+                    anchor_digest_lo          = 0,
+                    anchor_digest_hi          = 0,
+                    anchor_generation         = anchor_generation + 1,
+                    anchor_rebuild_epoch      = anchor_rebuild_epoch + 1,
+                    prune_cursor_seq          = 0,
+                    prune_first_young_seq     = NULL,
+                    pending_recheck_event_ids = ARRAY[]::text[],
+                    updated_at                = clock_timestamp()
+                WHERE state_id = 'default'
+                RETURNING anchor_generation, anchor_rebuild_epoch
+                """,
+                timeout=timeout,
+            )
+            checkpoint_seq = 0
+            recorded_min_seq = 0
+            anchor_ready = False
+            recorded_row_count = 0
+            recorded_digest_lo = 0
+            recorded_digest_hi = 0
+            anchor_generation = (
+                int(reset_row["anchor_generation"]) if reset_row else anchor_generation + 1
+            )
+            anchor_rebuild_epoch = (
+                int(reset_row["anchor_rebuild_epoch"]) if reset_row else anchor_rebuild_epoch + 1
+            )
+
+    rebuilt = bool(needs_reset)
+
+    # 3. Verify stored anchors are intact (row count, 128-bit digest, and source existence).
+    # Generation-bound: if a mismatch is observed because another caller legitimately
+    # updated or reset state after Step 2, adopt the current snapshot and retry instead
+    # of falsely wiping anchors.
+    max_verify_attempts = 4
+    verify_attempts = 0
+    verify_contended = False
+    while verify_stored_anchors and checkpoint_seq > 0:
+        verify_attempts += 1
+        anchors_intact = await _verify_stored_anchors_integrity(
+            conn,
+            expected_row_count=recorded_row_count,
+            expected_digest_lo=recorded_digest_lo,
+            expected_digest_hi=recorded_digest_hi,
+            chunk_size=eff_chunk,
+            statement_timeout_ms=statement_timeout_ms,
+            timeout=timeout,
+        )
+        if anchors_intact:
+            break
+
+        retry_verify = False
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            cur_row = await conn.fetchrow(
+                """
+                SELECT anchor_checkpoint_seq,
+                       anchor_min_source_seq,
+                       anchor_ready,
+                       anchor_row_count,
+                       anchor_digest_lo,
+                       anchor_digest_hi,
+                       anchor_generation,
+                       anchor_rebuild_epoch
+                FROM public.telemetry_retention_14d_state
+                WHERE state_id = 'default'
+                FOR UPDATE
+                """,
+                timeout=timeout,
+            )
+            cur_checkpoint_seq = int(cur_row["anchor_checkpoint_seq"] or 0) if cur_row else 0
+            cur_min_seq = int(cur_row["anchor_min_source_seq"] or 0) if cur_row else 0
+            cur_ready = bool(cur_row["anchor_ready"]) if cur_row else False
+            cur_row_count = (
+                int(cur_row["anchor_row_count"])
+                if cur_row and cur_row["anchor_row_count"] is not None
+                else None
+            )
+            cur_digest_lo = (
+                int(cur_row["anchor_digest_lo"])
+                if cur_row and cur_row["anchor_digest_lo"] is not None
+                else None
+            )
+            cur_digest_hi = (
+                int(cur_row["anchor_digest_hi"])
+                if cur_row and cur_row["anchor_digest_hi"] is not None
+                else None
+            )
+            cur_generation = int(cur_row["anchor_generation"] or 0) if cur_row else 0
+            cur_rebuild_epoch = int(cur_row["anchor_rebuild_epoch"] or 0) if cur_row else 0
+
+            state_unchanged = (
+                cur_generation == anchor_generation
+                and cur_rebuild_epoch == anchor_rebuild_epoch
+                and cur_checkpoint_seq == checkpoint_seq
+                and cur_row_count == recorded_row_count
+                and cur_digest_lo == recorded_digest_lo
+                and cur_digest_hi == recorded_digest_hi
+            )
+            if state_unchanged:
+                await conn.execute("DELETE FROM public.telemetry_retention_14d_anchors", timeout=timeout)
+                reset_row = await conn.fetchrow(
+                    """
+                    UPDATE public.telemetry_retention_14d_state
+                    SET anchor_checkpoint_seq     = 0,
+                        anchor_min_source_seq     = 0,
+                        anchor_ready              = FALSE,
+                        anchor_row_count          = 0,
+                        anchor_digest_lo          = 0,
+                        anchor_digest_hi          = 0,
+                        anchor_generation         = anchor_generation + 1,
+                        anchor_rebuild_epoch      = anchor_rebuild_epoch + 1,
+                        prune_cursor_seq          = 0,
+                        prune_first_young_seq     = NULL,
+                        pending_recheck_event_ids = ARRAY[]::text[],
+                        updated_at                = clock_timestamp()
+                    WHERE state_id = 'default'
+                    RETURNING anchor_generation, anchor_rebuild_epoch
+                    """,
+                    timeout=timeout,
+                )
+                checkpoint_seq = 0
+                recorded_min_seq = 0
+                anchor_ready = False
+                recorded_row_count = 0
+                recorded_digest_lo = 0
+                recorded_digest_hi = 0
+                anchor_generation = (
+                    int(reset_row["anchor_generation"]) if reset_row else cur_generation + 1
+                )
+                anchor_rebuild_epoch = (
+                    int(reset_row["anchor_rebuild_epoch"])
+                    if reset_row
+                    else cur_rebuild_epoch + 1
+                )
+                rebuilt = True
+            else:
+                # Concurrent sync/reset moved state while verifying; adopt current
+                # snapshot and re-verify instead of falsely wiping valid anchors.
+                checkpoint_seq = cur_checkpoint_seq
+                recorded_min_seq = cur_min_seq
+                anchor_ready = cur_ready
+                recorded_row_count = cur_row_count
+                recorded_digest_lo = cur_digest_lo
+                recorded_digest_hi = cur_digest_hi
+                anchor_generation = cur_generation
+                anchor_rebuild_epoch = cur_rebuild_epoch
+                retry_verify = checkpoint_seq > 0
+
+        if not retry_verify:
+            break
+        if verify_attempts >= max_verify_attempts:
+            verify_contended = True
+            break
+
+    if verify_contended:
+        return {
+            "complete": False,
+            "settled": bool(settled),
+            "rebuilt": rebuilt,
+            "chunks_executed": 0,
+            "rows_scanned": 0,
+            "anchor_checkpoint_seq": checkpoint_seq,
+            "anchor_generation": anchor_generation,
+            "anchor_rebuild_epoch": anchor_rebuild_epoch,
+            "target_max_seq": max_source_seq,
+            "tail_anchor_ids": set(),
+        }
+
+    # 4. Advance persisted anchor table in bounded chunks ONLY up to the proven settled ceiling.
+    chunks_executed = 0
+    rows_scanned = 0
+    tail_anchor_ids: set[str] = set()
+    persist_ceiling_seq = settled_max_seq if settled and settled_max_seq is not None else checkpoint_seq
+    complete = settled and checkpoint_seq >= persist_ceiling_seq and anchor_ready
+
+    while checkpoint_seq < persist_ceiling_seq and (max_chunks is None or chunks_executed < max_chunks):
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            state_row = await conn.fetchrow(
+                """
+                SELECT anchor_checkpoint_seq,
+                       anchor_min_source_seq,
+                       anchor_ready,
+                       anchor_row_count,
+                       anchor_digest_lo,
+                       anchor_digest_hi,
+                       anchor_generation,
+                       anchor_rebuild_epoch,
+                       prune_cursor_seq
+                FROM public.telemetry_retention_14d_state
+                WHERE state_id = 'default'
+                FOR UPDATE
+                """,
+                timeout=timeout,
+            )
+            checkpoint_seq = int(state_row["anchor_checkpoint_seq"] or 0)
+            recorded_min_seq = int(state_row["anchor_min_source_seq"] or 0)
+            cur_ready = bool(state_row["anchor_ready"])
+            cur_row_count = int(state_row["anchor_row_count"] or 0)
+            cur_digest_lo = int(state_row["anchor_digest_lo"] or 0)
+            cur_digest_hi = int(state_row["anchor_digest_hi"] or 0)
+            anchor_generation = int(state_row["anchor_generation"] or 0)
+            anchor_rebuild_epoch = int(state_row["anchor_rebuild_epoch"] or 0)
+            prune_cursor_seq = int(state_row["prune_cursor_seq"] or 0)
+            if checkpoint_seq >= persist_ceiling_seq:
+                if cur_ready:
+                    anchor_ready = True
+                    complete = True
+                    break
+                cur_live_max = int(
+                    await conn.fetchval(
+                        "SELECT COALESCE(MAX(ingested_seq), 0)::bigint FROM public.telemetry_events",
+                        timeout=timeout,
+                    )
+                    or 0
+                )
+                if checkpoint_seq >= cur_live_max and (checkpoint_seq > 0 or cur_live_max == 0):
+                    promo_row = await conn.fetchrow(
+                        """
+                        UPDATE public.telemetry_retention_14d_state
+                        SET anchor_ready      = TRUE,
+                            anchor_generation = anchor_generation + 1,
+                            updated_at        = clock_timestamp()
+                        WHERE state_id = 'default'
+                        RETURNING anchor_generation
+                        """,
+                        timeout=timeout,
+                    )
+                    anchor_generation = (
+                        int(promo_row["anchor_generation"])
+                        if promo_row
+                        else anchor_generation + 1
+                    )
+                    anchor_ready = True
+                    complete = True
+                else:
+                    anchor_ready = False
+                    complete = False
+                break
+
+            res = await conn.fetchrow(
+                _ANCHOR_CHUNK_UPSERT_SQL,
+                checkpoint_seq,
+                persist_ceiling_seq,
+                eff_chunk,
+                lifecycle_types,
+                snapshot_types,
+                prune_cursor_seq,
+                timeout=timeout,
+            )
+            scanned = int(res["scanned_rows"] or 0) if res else 0
+            chunk_max_seq = int(res["max_seq"] or checkpoint_seq) if res else checkpoint_seq
+            chunk_min_seq = res["min_seq"] if res else None
+            superseded_ids = list(res["superseded_event_ids"] or []) if res else []
+            row_count_delta = int(res["row_count_delta"] or 0) if res else 0
+            digest_delta_lo = int(res["digest_delta_lo"] or 0) if res else 0
+            digest_delta_hi = int(res["digest_delta_hi"] or 0) if res else 0
+
+            new_min_seq = recorded_min_seq
+            if chunk_min_seq is not None and (new_min_seq == 0 or int(chunk_min_seq) < new_min_seq):
+                new_min_seq = int(chunk_min_seq)
+
+            new_row_count = cur_row_count + row_count_delta
+            new_digest_lo = cur_digest_lo ^ digest_delta_lo
+            new_digest_hi = cur_digest_hi ^ digest_delta_hi
+
+            reached_target = (
+                scanned == 0
+                or chunk_max_seq >= persist_ceiling_seq
+                or scanned < eff_chunk
+            )
+            new_checkpoint_seq = max(checkpoint_seq, chunk_max_seq)
+            if reached_target:
+                new_checkpoint_seq = max(new_checkpoint_seq, persist_ceiling_seq)
+
+            upd_row = await conn.fetchrow(
+                """
+                UPDATE public.telemetry_retention_14d_state
+                SET anchor_checkpoint_seq     = $1,
+                    anchor_min_source_seq     = $2,
+                    anchor_ready              = CASE WHEN $3 THEN TRUE ELSE anchor_ready END,
+                    anchor_row_count          = $4,
+                    anchor_digest_lo          = $5,
+                    anchor_digest_hi          = $6,
+                    anchor_generation         = anchor_generation + 1,
+                    pending_recheck_event_ids = CASE
+                        WHEN cardinality($7::text[]) = 0 THEN pending_recheck_event_ids
+                        ELSE ARRAY(
+                            SELECT DISTINCT x
+                            FROM unnest(pending_recheck_event_ids || $7::text[]) AS t(x)
+                            ORDER BY x
+                        )
+                    END,
+                    updated_at                = clock_timestamp()
+                WHERE state_id = 'default'
+                RETURNING anchor_ready, anchor_generation, anchor_rebuild_epoch
+                """,
+                new_checkpoint_seq,
+                new_min_seq,
+                bool(reached_target),
+                new_row_count,
+                new_digest_lo,
+                new_digest_hi,
+                superseded_ids,
+                timeout=timeout,
+            )
+            if upd_row:
+                anchor_ready = bool(upd_row["anchor_ready"])
+                anchor_generation = int(upd_row["anchor_generation"])
+                anchor_rebuild_epoch = int(upd_row["anchor_rebuild_epoch"])
+            else:
+                anchor_generation += 1
+
+        chunks_executed += 1
+        rows_scanned += scanned
+        checkpoint_seq = new_checkpoint_seq
+        if reached_target:
+            anchor_ready = True
+            complete = True
+            break
+
+    if settled and not complete and checkpoint_seq >= persist_ceiling_seq:
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            st_row = await conn.fetchrow(
+                """
+                SELECT anchor_checkpoint_seq, anchor_ready, anchor_generation, anchor_rebuild_epoch
+                FROM public.telemetry_retention_14d_state
+                WHERE state_id = 'default'
+                FOR UPDATE
+                """,
+                timeout=timeout,
+            )
+            cur_ckpt = int(st_row["anchor_checkpoint_seq"] or 0) if st_row else 0
+            cur_ready = bool(st_row["anchor_ready"]) if st_row else False
+            cur_gen = int(st_row["anchor_generation"] or 0) if st_row else anchor_generation
+            cur_epoch = (
+                int(st_row["anchor_rebuild_epoch"] or 0) if st_row else anchor_rebuild_epoch
+            )
+            cur_live_max = int(
+                await conn.fetchval(
+                    "SELECT COALESCE(MAX(ingested_seq), 0)::bigint FROM public.telemetry_events",
+                    timeout=timeout,
+                )
+                or 0
+            )
+            checkpoint_seq = cur_ckpt
+            anchor_generation = cur_gen
+            anchor_rebuild_epoch = cur_epoch
+            if cur_ready and cur_ckpt >= persist_ceiling_seq:
+                anchor_ready = True
+                complete = True
+            elif cur_ckpt >= persist_ceiling_seq and cur_ckpt >= cur_live_max and (
+                cur_ckpt > 0 or cur_live_max == 0
+            ):
+                promo_row = await conn.fetchrow(
+                    """
+                    UPDATE public.telemetry_retention_14d_state
+                    SET anchor_ready      = TRUE,
+                        anchor_generation = anchor_generation + 1,
+                        updated_at        = clock_timestamp()
+                    WHERE state_id = 'default'
+                    RETURNING anchor_generation
+                    """,
+                    timeout=timeout,
+                )
+                anchor_generation = (
+                    int(promo_row["anchor_generation"]) if promo_row else cur_gen + 1
+                )
+                anchor_ready = True
+                complete = True
+            else:
+                anchor_ready = cur_ready
+                complete = False
+
+    # When a concurrent writer holds a write lock on public.telemetry_events, we NEVER
+    # advance persisted anchor_checkpoint_seq past the pre-existing settled checkpoint.
+    # If stored anchors are currently ready (anchor_ready=True), fold any visible tail in
+    # memory as defense-in-depth and allow pruning strictly up to anchor_checkpoint_seq.
+    if not settled:
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            st_row = await conn.fetchrow(
+                """
+                SELECT anchor_checkpoint_seq, anchor_ready, anchor_generation, anchor_rebuild_epoch
+                FROM public.telemetry_retention_14d_state
+                WHERE state_id = 'default'
+                FOR SHARE
+                """,
+                timeout=timeout,
+            )
+            if st_row:
+                checkpoint_seq = int(st_row["anchor_checkpoint_seq"] or 0)
+                anchor_ready = bool(st_row["anchor_ready"])
+                anchor_generation = int(st_row["anchor_generation"] or 0)
+                anchor_rebuild_epoch = int(st_row["anchor_rebuild_epoch"] or 0)
+            else:
+                anchor_ready = False
+        if anchor_ready:
+            if max_source_seq > checkpoint_seq:
+                remaining_chunks = (
+                    None if max_chunks is None else max(0, int(max_chunks) - chunks_executed)
+                )
+                if remaining_chunks is None or remaining_chunks > 0:
+                    tail_ids = await _fold_anchors_readonly_chunks(
+                        conn,
+                        start_seq=checkpoint_seq,
+                        target_max_seq=max_source_seq,
+                        chunk_size=eff_chunk,
+                        max_chunks=remaining_chunks,
+                        statement_timeout_ms=statement_timeout_ms,
+                        timeout=timeout,
+                    )
+                    tail_anchor_ids.update(tail_ids)
+            complete = True
+        else:
+            complete = False
+
+    return {
+        "complete": bool(complete),
+        "settled": bool(settled),
+        "rebuilt": rebuilt,
+        "chunks_executed": chunks_executed,
+        "rows_scanned": rows_scanned,
+        "anchor_checkpoint_seq": checkpoint_seq,
+        "anchor_generation": anchor_generation,
+        "anchor_rebuild_epoch": anchor_rebuild_epoch,
+        "target_max_seq": max_source_seq,
+        "tail_anchor_ids": tail_anchor_ids,
+    }
+
+
 async def resolve_protected_telemetry_anchor_event_ids(
     conn: Any,
     *,
     timeout: float | None = None,
+    chunk_size: int = DEFAULT_ANCHOR_SYNC_CHUNK_SIZE,
+    statement_timeout_ms: int | None = None,
 ) -> set[str]:
     """Return per-runtime snapshot, valuation, and boundary anchor event IDs in public.telemetry_events.
 
@@ -941,124 +2519,193 @@ async def resolve_protected_telemetry_anchor_event_ids(
        rows are pruned.
     5. Latest ``reconciliation_completed`` / ``reconciliation_failed`` row and latest
        ``member_virtual_books`` carrier per ``(tenant_key, runtime_key, binding_key)``.
+
+    TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: maintains the anchor set incrementally
+    in ``public.telemetry_retention_14d_anchors`` using bounded ``ingested_seq`` chunks
+    rather than rescanning every non-dedicated row of ``public.telemetry_events``.
     """
-    rows = await conn.fetch(
-        """
-        WITH scoped AS (
-            SELECT
-                e.event_id,
-                e.event_type,
-                e.created_at,
-                e.ingested_seq,
-                COALESCE(
-                    NULLIF(trim(e.payload->>'tenant_id'), ''),
-                    NULLIF(trim(e.payload->'metadata'->>'tenant_id'), ''),
-                    'default'
-                ) AS tenant_key,
-                COALESCE(
-                    NULLIF(trim(e.payload->>'runtime_id'), ''),
-                    NULLIF(trim(e.payload->'metadata'->>'runtime_id'), ''),
-                    'unknown'
-                ) AS runtime_key,
-                COALESCE(
-                    NULLIF(trim(e.payload->>'binding_id'), ''),
-                    NULLIF(trim(e.payload->>'runtime_binding_id'), ''),
-                    NULLIF(trim(e.payload->'metadata'->>'binding_id'), ''),
-                    NULLIF(trim(e.payload->'metadata'->>'runtime_binding_id'), ''),
-                    ''
-                ) AS binding_key,
-                COALESCE(
-                    NULLIF(trim(e.payload->>'pnl_as_of'), ''),
-                    NULLIF(trim(e.payload->>'drawdown_as_of'), ''),
-                    NULLIF(trim(e.payload->'metrics'->>'pnl_as_of'), ''),
-                    NULLIF(trim(e.payload->'metrics'->>'drawdown_as_of'), ''),
-                    NULLIF(trim(e.payload->'metadata'->>'valuation_as_of'), ''),
-                    NULLIF(trim(e.payload->>'created_at'), ''),
-                    e.created_at::text
-                ) AS metric_as_of_key,
-                COALESCE(
-                    NULLIF(trim(e.payload->>'pnl_as_of'), ''),
-                    NULLIF(trim(e.payload->'metrics'->>'pnl_as_of'), ''),
-                    NULLIF(trim(e.payload->'metadata'->>'valuation_as_of'), ''),
-                    NULLIF(trim(e.payload->>'created_at'), ''),
-                    e.created_at::text
-                ) AS valuation_as_of_key,
-                COALESCE(e.payload->'metrics'->>'pnl', '') AS pnl_val,
-                COALESCE(e.payload->'metrics'->>'portfolio_value', '') AS portfolio_val,
-                COALESCE(
-                    NULLIF(trim(e.payload->>'trace_id'), ''),
-                    NULLIF(trim(e.payload->'metadata'->>'trace_id'), ''),
-                    NULLIF(trim(e.payload->'correlation_envelope'->>'trace_id'), '')
-                ) AS trace_key,
-                (jsonb_typeof(e.payload->'metadata'->'member_virtual_books') = 'array') AS has_member_books
-            FROM public.telemetry_events e
-            WHERE e.event_type NOT IN ('heartbeat', 'infrastructure_health', 'runtime_state_snapshot')
-              AND COALESCE(
-                  NULLIF(trim(e.payload->>'tenant_id'), ''),
-                  NULLIF(trim(e.payload->'metadata'->>'tenant_id'), ''),
-                  'default'
-              ) <> 'tenant-capacity'
+    is_read_only = str(await conn.fetchval("SHOW transaction_read_only", timeout=timeout) or "").strip().lower() == "on"
+    if is_read_only:
+        max_source_seq = int(
+            await conn.fetchval(
+                "SELECT COALESCE(MAX(ingested_seq), 0)::bigint FROM public.telemetry_events",
+                timeout=timeout,
+            )
+            or 0
         )
-        SELECT event_id FROM (
-            SELECT DISTINCT ON (tenant_key, runtime_key, binding_key) event_id
-            FROM scoped
-            ORDER BY tenant_key, runtime_key, binding_key, created_at ASC, ingested_seq ASC, event_id ASC
-        ) oldest_per_binding
-        UNION
-        SELECT event_id FROM (
-            SELECT DISTINCT ON (tenant_key, runtime_key, binding_key) event_id
-            FROM scoped
-            ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
-        ) newest_per_binding
-        UNION
-        SELECT event_id FROM (
-            SELECT DISTINCT ON (tenant_key, runtime_key, binding_key) event_id
-            FROM scoped
-            WHERE trace_key IS NOT NULL
-              AND event_type = ANY($1::text[])
-            ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
-        ) newest_lifecycle_per_binding
-        UNION
-        SELECT event_id FROM (
-            SELECT DISTINCT ON (tenant_key, runtime_key, binding_key, event_type) event_id
-            FROM scoped
-            WHERE event_type = ANY($2::text[])
-            ORDER BY tenant_key, runtime_key, binding_key, event_type, created_at DESC, ingested_seq DESC, event_id DESC
-        ) latest_snapshot_by_created
-        UNION
-        SELECT event_id FROM (
-            SELECT DISTINCT ON (tenant_key, runtime_key, binding_key, event_type) event_id
-            FROM scoped
-            WHERE event_type = ANY($2::text[])
-            ORDER BY tenant_key, runtime_key, binding_key, event_type, metric_as_of_key DESC, created_at DESC, ingested_seq DESC, event_id DESC
-        ) latest_snapshot_by_as_of
-        UNION
-        SELECT event_id FROM (
-            SELECT DISTINCT ON (tenant_key, runtime_key, binding_key, valuation_as_of_key, pnl_val, portfolio_val) event_id
-            FROM scoped
-            WHERE event_type = 'pnl_snapshot'
-            ORDER BY tenant_key, runtime_key, binding_key, valuation_as_of_key, pnl_val, portfolio_val, created_at ASC, ingested_seq ASC, event_id ASC
-        ) distinct_pnl_observations
-        UNION
-        SELECT event_id FROM (
-            SELECT DISTINCT ON (tenant_key, runtime_key, binding_key) event_id
-            FROM scoped
-            WHERE event_type IN ('reconciliation_completed', 'reconciliation_failed')
-            ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
-        ) latest_reconciliation_per_binding
-        UNION
-        SELECT event_id FROM (
-            SELECT DISTINCT ON (tenant_key, runtime_key, binding_key) event_id
-            FROM scoped
-            WHERE has_member_books
-            ORDER BY tenant_key, runtime_key, binding_key, created_at DESC, ingested_seq DESC, event_id DESC
-        ) latest_member_books_per_binding
-        """,
-        list(LIFECYCLE_IDENTITY_EVENT_TYPES),
-        list(SNAPSHOT_ANCHOR_EVENT_TYPES),
+        if max_source_seq == 0:
+            return set()
+        return await _fold_anchors_readonly_chunks(
+            conn,
+            start_seq=0,
+            target_max_seq=max_source_seq,
+            chunk_size=chunk_size,
+            statement_timeout_ms=statement_timeout_ms,
+            timeout=timeout,
+        )
+
+    max_read_attempts = 4
+    for _ in range(max_read_attempts):
+        sync_info = await sync_protected_telemetry_anchors(
+            conn,
+            chunk_size=chunk_size,
+            max_chunks=None,
+            statement_timeout_ms=statement_timeout_ms,
+            timeout=timeout,
+            verify_stored_anchors=True,
+        )
+        checkpoint_seq = int(sync_info["anchor_checkpoint_seq"])
+        target_max_seq = int(sync_info["target_max_seq"])
+        expected_rebuild_epoch = int(sync_info.get("anchor_rebuild_epoch") or 0)
+
+        if sync_info.get("complete") and (
+            sync_info.get("settled") or checkpoint_seq >= target_max_seq
+        ):
+            async with conn.transaction():
+                if statement_timeout_ms is not None:
+                    await conn.execute(
+                        "SELECT set_config('statement_timeout', $1, true)",
+                        f"{int(statement_timeout_ms)}ms",
+                        timeout=timeout,
+                    )
+                st_row = await conn.fetchrow(
+                    """
+                    SELECT anchor_ready, anchor_checkpoint_seq, anchor_rebuild_epoch
+                    FROM public.telemetry_retention_14d_state
+                    WHERE state_id = 'default'
+                    FOR SHARE
+                    """,
+                    timeout=timeout,
+                )
+                if _anchor_state_valid_for_prune(
+                    st_row,
+                    expected_rebuild_epoch=expected_rebuild_epoch,
+                    required_checkpoint_seq=target_max_seq,
+                ):
+                    rows = await conn.fetch(
+                        "SELECT DISTINCT event_id FROM public.telemetry_retention_14d_anchors",
+                        timeout=timeout,
+                    )
+                    return {str(r["event_id"]) for r in rows if r["event_id"]}
+            # Anchors were concurrently reset/invalidated before FOR SHARE; retry sync.
+            continue
+
+        if not sync_info.get("settled"):
+            if sync_info.get("complete") and checkpoint_seq > 0:
+                loaded = await _load_stored_anchors_map_if_valid(
+                    conn,
+                    expected_rebuild_epoch=expected_rebuild_epoch,
+                    required_checkpoint_seq=checkpoint_seq,
+                    chunk_size=chunk_size,
+                    statement_timeout_ms=statement_timeout_ms,
+                    timeout=timeout,
+                )
+                if loaded is not None:
+                    loaded_ckpt, initial_anchors = loaded
+                    if loaded_ckpt >= target_max_seq:
+                        return {entry[0] for entry in initial_anchors.values() if entry[0]}
+                    return await _fold_anchors_readonly_chunks(
+                        conn,
+                        start_seq=loaded_ckpt,
+                        target_max_seq=target_max_seq,
+                        chunk_size=chunk_size,
+                        initial_anchors=initial_anchors,
+                        statement_timeout_ms=statement_timeout_ms,
+                        timeout=timeout,
+                    )
+            if target_max_seq == 0:
+                return set()
+            return await _fold_anchors_readonly_chunks(
+                conn,
+                start_seq=0,
+                target_max_seq=target_max_seq,
+                chunk_size=chunk_size,
+                statement_timeout_ms=statement_timeout_ms,
+                timeout=timeout,
+            )
+
+    # Bounded retries exhausted under concurrent churn; compute exact keep set read-only.
+    max_source_seq = int(
+        await conn.fetchval(
+            "SELECT COALESCE(MAX(ingested_seq), 0)::bigint FROM public.telemetry_events",
+            timeout=timeout,
+        )
+        or 0
+    )
+    if max_source_seq == 0:
+        return set()
+    return await _fold_anchors_readonly_chunks(
+        conn,
+        start_seq=0,
+        target_max_seq=max_source_seq,
+        chunk_size=chunk_size,
+        statement_timeout_ms=statement_timeout_ms,
         timeout=timeout,
     )
-    return {str(r["event_id"]) for r in rows if r["event_id"]}
+
+
+def _telemetry_events_14d_json_prunable_where_sql(
+    alias: str = "e",
+    *,
+    canonical_fill_types_param: str = "$5",
+    meta_alias: str | None = None,
+    metrics_alias: str | None = None,
+) -> str:
+    """Return the JSONB portion of the 14-day prunable predicate for public.telemetry_events."""
+    a = alias
+    meta = f"{meta_alias}.meta" if meta_alias else f"{a}.payload->'metadata'"
+    metrics = f"{metrics_alias}.metrics" if metrics_alias else f"{a}.payload->'metrics'"
+    return f"""COALESCE(
+          NULLIF(trim({a}.payload->>'trade_episode_id'), ''),
+          NULLIF(trim({meta}->>'trade_episode_id'), ''),
+          NULLIF(trim({a}.payload->'payload'->>'trade_episode_id'), ''),
+          NULLIF(trim({meta}->'reversal'->>'closed_episode_id'), ''),
+          NULLIF(trim({meta}->'reversal'->>'opened_episode_id'), '')
+      ) IS NULL
+      AND (
+          COALESCE(
+              NULLIF(trim({a}.payload->>'tenant_id'), ''),
+              NULLIF(trim({meta}->>'tenant_id'), ''),
+              'default'
+          ) = 'tenant-capacity'
+          OR (
+              NOT ({a}.event_type = ANY({canonical_fill_types_param}::text[]))
+              AND NOT (
+                  {a}.event_type = 'order_submitted'
+                  AND COALESCE(
+                      NULLIF(trim({metrics}->>'order_quantity'), ''),
+                      NULLIF(trim({metrics}->>'requested_quantity'), ''),
+                      NULLIF(trim({a}.payload->>'quantity'), ''),
+                      NULLIF(trim({meta}->>'submission_sizing_evidence'), '')
+                  ) IS NOT NULL
+              )
+              AND NOT (
+                  {a}.event_type = 'paper_order_simulated'
+                  AND LOWER(COALESCE({metrics}->>'submitted_to_broker', '')) IN ('1', 'true')
+                  AND COALESCE(
+                      NULLIF(trim({metrics}->>'order_quantity'), ''),
+                      NULLIF(trim({metrics}->>'requested_quantity'), ''),
+                      NULLIF(trim({a}.payload->>'quantity'), '')
+                  ) IS NOT NULL
+              )
+              AND NOT (
+                  {a}.event_type = 'trade_decision'
+                  AND (
+                      (
+                          jsonb_typeof({meta}) = 'object'
+                          AND (
+                              {meta} ? 'expression_decision'
+                              OR {meta} ? 'pre_trade_sizing'
+                          )
+                      )
+                      OR COALESCE(
+                          NULLIF(trim({meta}->>'instrument_id'), ''),
+                          NULLIF(trim({a}.payload->>'instrument_id'), '')
+                      ) IS NOT NULL
+                  )
+              )
+          )
+      )"""
 
 
 def _telemetry_events_14d_prunable_where_sql(
@@ -1072,62 +2719,103 @@ def _telemetry_events_14d_prunable_where_sql(
 ) -> str:
     """Return the SQL WHERE predicate identifying 14-day prunable public.telemetry_events rows."""
     a = alias
+    json_where = _telemetry_events_14d_json_prunable_where_sql(
+        a,
+        canonical_fill_types_param=canonical_fill_types_param,
+    )
     return f"""{a}.event_type NOT IN ('heartbeat', 'infrastructure_health', 'runtime_state_snapshot')
       AND {a}.created_at < {cutoff_param}
       AND {a}.ingested_seq <= {safe_seq_param}
       AND NOT ({a}.event_id = ANY({protected_ids_param}::text[]))
       AND NOT ({a}.event_type = ANY({permanent_types_param}::text[]))
-      AND COALESCE(
-          NULLIF(trim({a}.payload->>'trade_episode_id'), ''),
-          NULLIF(trim({a}.payload->'metadata'->>'trade_episode_id'), ''),
-          NULLIF(trim({a}.payload->'payload'->>'trade_episode_id'), ''),
-          NULLIF(trim({a}.payload->'metadata'->'reversal'->>'closed_episode_id'), ''),
-          NULLIF(trim({a}.payload->'metadata'->'reversal'->>'opened_episode_id'), '')
-      ) IS NULL
-      AND (
-          COALESCE(
-              NULLIF(trim({a}.payload->>'tenant_id'), ''),
-              NULLIF(trim({a}.payload->'metadata'->>'tenant_id'), ''),
-              'default'
-          ) = 'tenant-capacity'
-          OR (
-              NOT ({a}.event_type = ANY({canonical_fill_types_param}::text[]))
-              AND NOT (
-                  {a}.event_type = 'order_submitted'
-                  AND COALESCE(
-                      NULLIF(trim({a}.payload->'metrics'->>'order_quantity'), ''),
-                      NULLIF(trim({a}.payload->'metrics'->>'requested_quantity'), ''),
-                      NULLIF(trim({a}.payload->>'quantity'), ''),
-                      NULLIF(trim({a}.payload->'metadata'->>'submission_sizing_evidence'), '')
-                  ) IS NOT NULL
+      AND {json_where}"""
+
+
+def _build_14d_window_candidate_sql() -> str:
+    """Build the bounded ingested_seq window candidate SELECT for one 14-day batch."""
+    json_where = _telemetry_events_14d_json_prunable_where_sql(
+        "e",
+        canonical_fill_types_param="$5",
+        meta_alias="m",
+        metrics_alias="mt",
+    )
+    return f"""
+        WITH window_rows AS MATERIALIZED (
+            SELECT e.event_id, e.event_type, e.created_at, e.ingested_seq, e.payload
+            FROM public.telemetry_events e
+            WHERE e.ingested_seq > $6
+              AND e.ingested_seq <= $2
+            ORDER BY e.ingested_seq ASC
+            LIMIT $7
+        ),
+        window_meta AS (
+            SELECT COUNT(*)::bigint AS scanned_rows,
+                   MAX(ingested_seq)::bigint AS max_seq,
+                   MIN(ingested_seq) FILTER (
+                       WHERE event_type NOT IN ('heartbeat', 'infrastructure_health', 'runtime_state_snapshot')
+                         AND NOT (event_type = ANY($4::text[]))
+                         AND created_at >= $1
+                   )::bigint AS first_young_seq
+            FROM window_rows
+        ),
+        cheap_filtered AS MATERIALIZED (
+            SELECT w.event_id, w.event_type, w.created_at, w.ingested_seq, w.payload
+            FROM window_rows w
+            WHERE w.event_type NOT IN ('heartbeat', 'infrastructure_health', 'runtime_state_snapshot')
+              AND w.created_at < $1
+              AND w.ingested_seq <= $2
+              AND NOT (w.event_id = ANY($3::text[]))
+              AND NOT (w.event_type = ANY($4::text[]))
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.telemetry_retention_14d_anchors a
+                  WHERE a.event_id = w.event_id
               )
-              AND NOT (
-                  {a}.event_type = 'paper_order_simulated'
-                  AND LOWER(COALESCE({a}.payload->'metrics'->>'submitted_to_broker', '')) IN ('1', 'true')
-                  AND COALESCE(
-                      NULLIF(trim({a}.payload->'metrics'->>'order_quantity'), ''),
-                      NULLIF(trim({a}.payload->'metrics'->>'requested_quantity'), ''),
-                      NULLIF(trim({a}.payload->>'quantity'), '')
-                  ) IS NOT NULL
-              )
-              AND NOT (
-                  {a}.event_type = 'trade_decision'
-                  AND (
-                      (
-                          jsonb_typeof({a}.payload->'metadata') = 'object'
-                          AND (
-                              {a}.payload->'metadata' ? 'expression_decision'
-                              OR {a}.payload->'metadata' ? 'pre_trade_sizing'
-                          )
-                      )
-                      OR COALESCE(
-                          NULLIF(trim({a}.payload->'metadata'->>'instrument_id'), ''),
-                          NULLIF(trim({a}.payload->>'instrument_id'), '')
-                      ) IS NOT NULL
-                  )
-              )
+        ),
+        candidates AS (
+            SELECT e.event_id, e.ingested_seq
+            FROM cheap_filtered e
+            CROSS JOIN LATERAL (SELECT e.payload->'metadata' AS meta) m
+            CROSS JOIN LATERAL (SELECT e.payload->'metrics' AS metrics) mt
+            WHERE {json_where}
+            ORDER BY e.ingested_seq ASC
+            LIMIT $8
+        )
+        SELECT
+            m.scanned_rows,
+            m.max_seq,
+            m.first_young_seq,
+            COALESCE(
+                (SELECT array_agg(c.event_id ORDER BY c.ingested_seq ASC) FROM candidates c),
+                ARRAY[]::text[]
+            ) AS candidate_event_ids,
+            (SELECT MAX(c.ingested_seq) FROM candidates c) AS last_candidate_seq
+        FROM window_meta m
+    """
+
+
+def _build_14d_delete_sql() -> str:
+    """Build the PK-bounded DELETE statement for one 14-day batch."""
+    json_where = _telemetry_events_14d_json_prunable_where_sql(
+        "e",
+        canonical_fill_types_param="$5",
+    )
+    return f"""
+        DELETE FROM public.telemetry_events e
+        WHERE e.event_id = ANY($6::text[])
+          AND e.event_type NOT IN ('heartbeat', 'infrastructure_health', 'runtime_state_snapshot')
+          AND e.created_at < $1
+          AND e.ingested_seq <= $2
+          AND NOT (e.event_id = ANY($3::text[]))
+          AND NOT (e.event_type = ANY($4::text[]))
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.telemetry_retention_14d_anchors a
+              WHERE a.event_id = e.event_id
           )
-      )"""
+          AND {json_where}
+        RETURNING e.event_id
+    """
 
 
 def _utc_now() -> datetime:
@@ -1656,6 +3344,7 @@ class RetentionRunResult:
     telemetry_events_cutoff_at: str = ""
     telemetry_events_batches_executed: int = 0
     protected_telemetry_anchor_event_ids_count: int = 0
+    phases: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1688,6 +3377,7 @@ class RetentionRunResult:
             "telemetry_events_cutoff_at": self.telemetry_events_cutoff_at,
             "telemetry_events_batches_executed": self.telemetry_events_batches_executed,
             "protected_telemetry_anchor_event_ids_count": self.protected_telemetry_anchor_event_ids_count,
+            "phases": {name: dict(info) for name, info in self.phases.items()},
         }
 
 
@@ -1702,6 +3392,7 @@ async def run_heartbeat_retention_on_connection(
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_batches: int | None = DEFAULT_MAX_BATCHES_PER_RUN,
     statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+    anchor_chunk_size: int = DEFAULT_ANCHOR_SYNC_CHUNK_SIZE,
     projection_schema: str = "trade_journey_projection",
     extra_consumer_checkpoints: Mapping[str, int] | None = None,
     require_controller_checkpoint: bool = False,
@@ -1724,6 +3415,7 @@ async def run_heartbeat_retention_on_connection(
     )
     effective_batch_size = max(1, int(batch_size))
     effective_timeout_ms = max(100, int(statement_timeout_ms))
+    effective_anchor_chunk_size = max(1, int(anchor_chunk_size))
     reference_now = _coerce_utc(now) if now is not None else _utc_now()
     cutoff_dt = reference_now - timedelta(days=effective_days)
     cutoff_iso = _format_rfc3339(cutoff_dt) or ""
@@ -1743,6 +3435,7 @@ async def run_heartbeat_retention_on_connection(
         readers=telemetry_events_readers,
     )
     await ensure_heartbeat_summary_schema(conn)
+    await ensure_retention_14d_schema(conn)
 
     ceiling_info = await resolve_safe_ingested_seq_ceiling(
         conn,
@@ -1765,6 +3458,44 @@ async def run_heartbeat_retention_on_connection(
     )
 
     if safe_seq <= 0:
+        idle_phases = {
+            "heartbeat": {
+                "status": "ok",
+                "rows_deleted": 0,
+                "batches_executed": 0,
+                "hours_summarized": 0,
+                "duration_ms": 0.0,
+                "error": None,
+            },
+            "infrastructure_health": {
+                "status": "ok",
+                "rows_deleted": 0,
+                "batches_executed": 0,
+                "duration_ms": 0.0,
+                "error": None,
+            },
+            "state_snapshot": {
+                "status": "ok",
+                "rows_deleted": 0,
+                "batches_executed": 0,
+                "duration_ms": 0.0,
+                "error": None,
+            },
+            "telemetry_events_14d": {
+                "status": "ok",
+                "rows_deleted": 0,
+                "batches_executed": 0,
+                "duration_ms": 0.0,
+                "error": None,
+                "anchor_sync_complete": False,
+                "anchor_sync_chunks_executed": 0,
+                "anchor_sync_rows_scanned": 0,
+                "anchor_checkpoint_seq": 0,
+                "recheck_batches_executed": 0,
+                "prune_windows_scanned": 0,
+                "prune_cursor_seq": 0,
+            },
+        }
         return RetentionRunResult(
             status="ok",
             retention_days=effective_days,
@@ -1793,219 +3524,326 @@ async def run_heartbeat_retention_on_connection(
             telemetry_events_cutoff_at=telemetry_cutoff_iso,
             telemetry_events_batches_executed=0,
             protected_telemetry_anchor_event_ids_count=0,
+            phases=idle_phases,
         )
 
+    phases: dict[str, dict[str, Any]] = {}
+    query_timeout = (effective_timeout_ms / 1000.0) + 5.0
+
+    # Phase 1: heartbeat
     total_hb_deleted = 0
     total_hours_summarized = 0
     hb_batches_run = 0
+    hb_error: str | None = None
+    t_hb = time.monotonic()
+    try:
+        while max_batches is None or hb_batches_run < max_batches:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{effective_timeout_ms}ms",
+                    timeout=query_timeout,
+                )
+                candidates = await conn.fetch(
+                    """
+                    SELECT event_id,
+                           created_at,
+                           ingested_seq,
+                           COALESCE(
+                               NULLIF(trim(payload->>'runtime_id'), ''),
+                               NULLIF(trim(payload->'metadata'->>'runtime_id'), ''),
+                               'unknown'
+                           ) AS runtime_id
+                    FROM public.telemetry_events
+                    WHERE event_type = 'heartbeat'
+                      AND created_at < $1
+                      AND ingested_seq <= $2
+                    ORDER BY created_at ASC, ingested_seq ASC, event_id ASC
+                    LIMIT $3
+                    """,
+                    cutoff_dt,
+                    safe_seq,
+                    effective_batch_size,
+                    timeout=query_timeout,
+                )
+                if not candidates:
+                    break
 
-    while max_batches is None or hb_batches_run < max_batches:
-        query_timeout = (effective_timeout_ms / 1000.0) + 5.0
-        async with conn.transaction():
-            await conn.execute(
-                "SELECT set_config('statement_timeout', $1, true)",
-                f"{effective_timeout_ms}ms",
-                timeout=query_timeout,
-            )
-            candidates = await conn.fetch(
-                """
-                SELECT event_id,
-                       created_at,
-                       ingested_seq,
-                       COALESCE(
-                           NULLIF(trim(payload->>'runtime_id'), ''),
-                           NULLIF(trim(payload->'metadata'->>'runtime_id'), ''),
-                           'unknown'
-                       ) AS runtime_id
-                FROM public.telemetry_events
-                WHERE event_type = 'heartbeat'
-                  AND created_at < $1
-                  AND ingested_seq <= $2
-                ORDER BY created_at ASC, ingested_seq ASC, event_id ASC
-                LIMIT $3
-                """,
-                cutoff_dt,
-                safe_seq,
-                effective_batch_size,
-                timeout=query_timeout,
-            )
-            if not candidates:
+                candidate_hours = [
+                    (str(row["runtime_id"]), truncate_utc_hour(row["created_at"]))
+                    for row in candidates
+                ]
+                hours_upserted = await _summarize_hours_before_delete(
+                    conn,
+                    candidate_hours,
+                    safe_ingested_seq=safe_seq,
+                )
+                candidate_event_ids = [str(row["event_id"]) for row in candidates]
+                deleted_rows = await conn.fetch(
+                    """
+                    DELETE FROM public.telemetry_events
+                    WHERE event_id = ANY($1::text[])
+                      AND event_type = 'heartbeat'
+                      AND created_at < $2
+                      AND ingested_seq <= $3
+                    RETURNING event_id
+                    """,
+                    candidate_event_ids,
+                    cutoff_dt,
+                    safe_seq,
+                    timeout=query_timeout,
+                )
+                deleted_in_batch = len(deleted_rows)
+
+            hb_batches_run += 1
+            total_hb_deleted += deleted_in_batch
+            total_hours_summarized += hours_upserted
+            if deleted_in_batch < effective_batch_size:
                 break
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        hb_error = str(exc)
+        log.warning("HeartbeatRetention heartbeat phase failed: %s", hb_error)
+    phases["heartbeat"] = {
+        "status": "error" if hb_error else "ok",
+        "rows_deleted": total_hb_deleted,
+        "batches_executed": hb_batches_run,
+        "hours_summarized": total_hours_summarized,
+        "duration_ms": round((time.monotonic() - t_hb) * 1000.0, 3),
+        "error": hb_error,
+    }
 
-            candidate_hours = [
-                (str(row["runtime_id"]), truncate_utc_hour(row["created_at"]))
-                for row in candidates
-            ]
-            hours_upserted = await _summarize_hours_before_delete(
-                conn,
-                candidate_hours,
-                safe_ingested_seq=safe_seq,
-            )
-            candidate_event_ids = [str(row["event_id"]) for row in candidates]
-            deleted_rows = await conn.fetch(
-                """
-                DELETE FROM public.telemetry_events
-                WHERE event_id = ANY($1::text[])
-                  AND event_type = 'heartbeat'
-                  AND created_at < $2
-                  AND ingested_seq <= $3
-                RETURNING event_id
-                """,
-                candidate_event_ids,
-                cutoff_dt,
-                safe_seq,
-                timeout=query_timeout,
-            )
-            deleted_in_batch = len(deleted_rows)
-
-        hb_batches_run += 1
-        total_hb_deleted += deleted_in_batch
-        total_hours_summarized += hours_upserted
-        if deleted_in_batch < effective_batch_size:
-            break
-
+    # Phase 2: infrastructure_health
     total_infra_deleted = 0
     infra_batches_run = 0
-
-    while max_batches is None or infra_batches_run < max_batches:
-        query_timeout = (effective_timeout_ms / 1000.0) + 5.0
-        async with conn.transaction():
-            await conn.execute(
-                "SELECT set_config('statement_timeout', $1, true)",
-                f"{effective_timeout_ms}ms",
-                timeout=query_timeout,
-            )
-            protected_ids = sorted(
-                await resolve_protected_infrastructure_health_event_ids(
-                    conn,
-                    incident_cases_table=incident_cases_table,
-                    postmortems_table=postmortems_table,
-                    incident_store_paths=incident_store_paths,
-                    bff_health_sqlite_path=bff_health_sqlite_path,
-                    extra_protected_event_ids=extra_protected_event_ids,
+    infra_error: str | None = None
+    t_infra = time.monotonic()
+    try:
+        while max_batches is None or infra_batches_run < max_batches:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{effective_timeout_ms}ms",
+                    timeout=query_timeout,
                 )
-            )
-            infra_candidates = await conn.fetch(
-                """
-                SELECT event_id
-                FROM public.telemetry_events
-                WHERE event_type = 'infrastructure_health'
-                  AND created_at < $1
-                  AND ingested_seq <= $2
-                  AND NOT (event_id = ANY($3::text[]))
-                ORDER BY ingested_seq ASC
-                LIMIT $4
-                """,
-                infra_cutoff_dt,
-                safe_seq,
-                protected_ids,
-                effective_batch_size,
-                timeout=query_timeout,
-            )
-            if not infra_candidates:
+                protected_ids = sorted(
+                    await resolve_protected_infrastructure_health_event_ids(
+                        conn,
+                        incident_cases_table=incident_cases_table,
+                        postmortems_table=postmortems_table,
+                        incident_store_paths=incident_store_paths,
+                        bff_health_sqlite_path=bff_health_sqlite_path,
+                        extra_protected_event_ids=extra_protected_event_ids,
+                    )
+                )
+                infra_candidates = await conn.fetch(
+                    """
+                    SELECT event_id
+                    FROM public.telemetry_events
+                    WHERE event_type = 'infrastructure_health'
+                      AND created_at < $1
+                      AND ingested_seq <= $2
+                      AND NOT (event_id = ANY($3::text[]))
+                    ORDER BY ingested_seq ASC
+                    LIMIT $4
+                    """,
+                    infra_cutoff_dt,
+                    safe_seq,
+                    protected_ids,
+                    effective_batch_size,
+                    timeout=query_timeout,
+                )
+                if not infra_candidates:
+                    break
+
+                candidate_infra_ids = [str(row["event_id"]) for row in infra_candidates]
+                deleted_infra_rows = await conn.fetch(
+                    """
+                    DELETE FROM public.telemetry_events
+                    WHERE event_id = ANY($1::text[])
+                      AND event_type = 'infrastructure_health'
+                      AND created_at < $2
+                      AND ingested_seq <= $3
+                      AND NOT (event_id = ANY($4::text[]))
+                    RETURNING event_id
+                    """,
+                    candidate_infra_ids,
+                    infra_cutoff_dt,
+                    safe_seq,
+                    protected_ids,
+                    timeout=query_timeout,
+                )
+                deleted_infra_in_batch = len(deleted_infra_rows)
+
+            infra_batches_run += 1
+            total_infra_deleted += deleted_infra_in_batch
+            if deleted_infra_in_batch < effective_batch_size:
                 break
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        infra_error = str(exc)
+        log.warning("HeartbeatRetention infrastructure_health phase failed: %s", infra_error)
+    phases["infrastructure_health"] = {
+        "status": "error" if infra_error else "ok",
+        "rows_deleted": total_infra_deleted,
+        "batches_executed": infra_batches_run,
+        "duration_ms": round((time.monotonic() - t_infra) * 1000.0, 3),
+        "error": infra_error,
+    }
 
-            candidate_infra_ids = [str(row["event_id"]) for row in infra_candidates]
-            deleted_infra_rows = await conn.fetch(
-                """
-                DELETE FROM public.telemetry_events
-                WHERE event_id = ANY($1::text[])
-                  AND event_type = 'infrastructure_health'
-                  AND created_at < $2
-                  AND ingested_seq <= $3
-                  AND NOT (event_id = ANY($4::text[]))
-                RETURNING event_id
-                """,
-                candidate_infra_ids,
-                infra_cutoff_dt,
-                safe_seq,
-                protected_ids,
-                timeout=query_timeout,
-            )
-            deleted_infra_in_batch = len(deleted_infra_rows)
-
-        infra_batches_run += 1
-        total_infra_deleted += deleted_infra_in_batch
-        if deleted_infra_in_batch < effective_batch_size:
-            break
-
+    # Phase 3: runtime_state_snapshot
     total_snapshot_deleted = 0
     snapshot_batches_run = 0
+    snapshot_error: str | None = None
+    t_snap = time.monotonic()
     snapshot_runtime_expr = """COALESCE(
                            NULLIF(trim({a}.payload->>'runtime_id'), ''),
                            NULLIF(trim({a}.payload->'metadata'->>'runtime_id'), ''),
                            'unknown')"""
-    while max_batches is None or snapshot_batches_run < max_batches:
-        query_timeout = (effective_timeout_ms / 1000.0) + 5.0
-        async with conn.transaction():
-            await conn.execute(
-                "SELECT set_config('statement_timeout', $1, true)",
-                f"{effective_timeout_ms}ms",
-                timeout=query_timeout,
-            )
-            # Keep: the newest and the oldest snapshot per runtime (the summary's
-            # binding first-event bookkeeping reads the oldest) and any
-            # snapshot the runtime summary keeps as quarter-equity history.
-            snapshot_deleted_rows = await conn.fetch(
-                f"""
-                WITH candidates AS (
-                    SELECT e.event_id
-                    FROM public.telemetry_events e
-                    WHERE e.event_type = 'runtime_state_snapshot'
-                      AND e.created_at < $1
-                      AND e.ingested_seq <= $2
-                      AND COALESCE(e.payload->'metadata'->'performance_telemetry'->>'status', '')
-                          <> ALL($4::text[])
-                      AND EXISTS (
-                          SELECT 1 FROM public.telemetry_events n
-                          WHERE n.event_type = 'runtime_state_snapshot'
-                            AND {snapshot_runtime_expr.format(a="n")}
-                                = {snapshot_runtime_expr.format(a="e")}
-                            AND (n.created_at, n.ingested_seq) > (e.created_at, e.ingested_seq)
-                      )
-                      AND EXISTS (
-                          SELECT 1 FROM public.telemetry_events o
-                          WHERE o.event_type = 'runtime_state_snapshot'
-                            AND {snapshot_runtime_expr.format(a="o")}
-                                = {snapshot_runtime_expr.format(a="e")}
-                            AND (o.created_at, o.ingested_seq) < (e.created_at, e.ingested_seq)
-                      )
-                    ORDER BY e.ingested_seq ASC
-                    LIMIT $3
+    try:
+        while max_batches is None or snapshot_batches_run < max_batches:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{effective_timeout_ms}ms",
+                    timeout=query_timeout,
                 )
-                DELETE FROM public.telemetry_events d
-                USING candidates c
-                WHERE d.event_id = c.event_id
-                  AND d.event_type = 'runtime_state_snapshot'
-                RETURNING d.event_id
-                """,
-                snapshot_cutoff_dt,
-                safe_seq,
-                effective_batch_size,
-                list(STATE_SNAPSHOT_KEEP_STATUSES),
-                timeout=query_timeout,
-            )
-            deleted_snap_in_batch = len(snapshot_deleted_rows)
-        if deleted_snap_in_batch == 0:
-            break
-        snapshot_batches_run += 1
-        total_snapshot_deleted += deleted_snap_in_batch
-        if deleted_snap_in_batch < effective_batch_size:
-            break
+                # Keep: the newest and the oldest snapshot per runtime (the summary's
+                # binding first-event bookkeeping reads the oldest) and any
+                # snapshot the runtime summary keeps as quarter-equity history.
+                snapshot_deleted_rows = await conn.fetch(
+                    f"""
+                    WITH candidates AS (
+                        SELECT e.event_id
+                        FROM public.telemetry_events e
+                        WHERE e.event_type = 'runtime_state_snapshot'
+                          AND e.created_at < $1
+                          AND e.ingested_seq <= $2
+                          AND COALESCE(e.payload->'metadata'->'performance_telemetry'->>'status', '')
+                              <> ALL($4::text[])
+                          AND EXISTS (
+                              SELECT 1 FROM public.telemetry_events n
+                              WHERE n.event_type = 'runtime_state_snapshot'
+                                AND {snapshot_runtime_expr.format(a="n")}
+                                    = {snapshot_runtime_expr.format(a="e")}
+                                AND (n.created_at, n.ingested_seq) > (e.created_at, e.ingested_seq)
+                          )
+                          AND EXISTS (
+                              SELECT 1 FROM public.telemetry_events o
+                              WHERE o.event_type = 'runtime_state_snapshot'
+                                AND {snapshot_runtime_expr.format(a="o")}
+                                    = {snapshot_runtime_expr.format(a="e")}
+                                AND (o.created_at, o.ingested_seq) < (e.created_at, e.ingested_seq)
+                          )
+                        ORDER BY e.ingested_seq ASC
+                        LIMIT $3
+                    )
+                    DELETE FROM public.telemetry_events d
+                    USING candidates c
+                    WHERE d.event_id = c.event_id
+                      AND d.event_type = 'runtime_state_snapshot'
+                    RETURNING d.event_id
+                    """,
+                    snapshot_cutoff_dt,
+                    safe_seq,
+                    effective_batch_size,
+                    list(STATE_SNAPSHOT_KEEP_STATUSES),
+                    timeout=query_timeout,
+                )
+                deleted_snap_in_batch = len(snapshot_deleted_rows)
+            if deleted_snap_in_batch == 0:
+                break
+            snapshot_batches_run += 1
+            total_snapshot_deleted += deleted_snap_in_batch
+            if deleted_snap_in_batch < effective_batch_size:
+                break
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        snapshot_error = str(exc)
+        log.warning("HeartbeatRetention state_snapshot phase failed: %s", snapshot_error)
+    phases["state_snapshot"] = {
+        "status": "error" if snapshot_error else "ok",
+        "rows_deleted": total_snapshot_deleted,
+        "batches_executed": snapshot_batches_run,
+        "duration_ms": round((time.monotonic() - t_snap) * 1000.0, 3),
+        "error": snapshot_error,
+    }
 
+    # Phase 4: 14-day telemetry_events retention (bounded anchor sync + bounded windowed scan/delete)
     total_telemetry_events_deleted = 0
     telemetry_events_batches_run = 0
-    anchor_ids: set[str] = set()
-    prunable_where_sql = _telemetry_events_14d_prunable_where_sql("e")
+    anchor_count = 0
+    anchor_sync_complete = False
+    anchor_sync_chunks_executed = 0
+    anchor_sync_rows_scanned = 0
+    anchor_checkpoint_seq = 0
+    recheck_batches_executed = 0
+    prune_windows_scanned = 0
+    prune_cursor_seq = 0
+    telemetry_14d_error: str | None = None
+    t_14d = time.monotonic()
+    window_candidate_sql = _build_14d_window_candidate_sql()
+    delete_14d_sql = _build_14d_delete_sql()
+    permanent_types_list = list(PERMANENT_TELEMETRY_EVENT_TYPES)
+    canonical_fill_types_list = list(CANONICAL_FILL_AND_REJECTION_EVENT_TYPES)
 
-    while max_batches is None or telemetry_events_batches_run < max_batches:
-        query_timeout = (effective_timeout_ms / 1000.0) + 5.0
+    try:
+        # 4a. Incrementally sync the persisted keep-set anchors once per pass in bounded chunks.
+        sync_info = await sync_protected_telemetry_anchors(
+            conn,
+            chunk_size=effective_anchor_chunk_size,
+            max_chunks=max_batches,
+            statement_timeout_ms=effective_timeout_ms,
+            timeout=query_timeout,
+            verify_stored_anchors=True,
+        )
+        anchor_sync_complete = bool(sync_info["complete"])
+        anchor_sync_chunks_executed = int(sync_info["chunks_executed"])
+        anchor_sync_rows_scanned = int(sync_info["rows_scanned"])
+        anchor_checkpoint_seq = int(sync_info["anchor_checkpoint_seq"])
+        anchor_rebuild_epoch = int(sync_info.get("anchor_rebuild_epoch") or 0)
+        tail_anchor_ids: set[str] = set(sync_info.get("tail_anchor_ids") or set())
+        effective_prune_safe_seq = min(safe_seq, anchor_checkpoint_seq)
+
         async with conn.transaction():
             await conn.execute(
                 "SELECT set_config('statement_timeout', $1, true)",
                 f"{effective_timeout_ms}ms",
                 timeout=query_timeout,
             )
+            stored_anchor_count = int(
+                await conn.fetchval(
+                    "SELECT COUNT(DISTINCT event_id)::bigint FROM public.telemetry_retention_14d_anchors",
+                    timeout=query_timeout,
+                )
+                or 0
+            )
+            if tail_anchor_ids:
+                tail_new_count = int(
+                    await conn.fetchval(
+                        """
+                        SELECT COUNT(*)::bigint
+                        FROM unnest($1::text[]) AS t(eid)
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM public.telemetry_retention_14d_anchors a WHERE a.event_id = t.eid
+                        )
+                        """,
+                        sorted(tail_anchor_ids),
+                        timeout=query_timeout,
+                    )
+                    or 0
+                )
+            else:
+                tail_new_count = 0
+            anchor_count = stored_anchor_count + tail_new_count
+
+        # Safety invariant: never delete 14-day rows while the anchor keep set is incomplete,
+        # and revalidate current anchor_ready/checkpoint/rebuild_epoch under the state FOR UPDATE
+        # lock before both recheck (4b) and normal windowed (4c) DELETEs.
+        if anchor_sync_complete:
             protected_ids = sorted(
                 await resolve_protected_telemetry_event_ids(
                     conn,
@@ -2016,57 +3854,354 @@ async def run_heartbeat_retention_on_connection(
                     extra_protected_event_ids=extra_protected_event_ids,
                 )
             )
-            anchor_ids = await resolve_protected_telemetry_anchor_event_ids(
-                conn,
-                timeout=query_timeout,
-            )
-            all_protected_14d_ids = sorted(set(protected_ids) | anchor_ids)
-            telemetry_candidates = await conn.fetch(
-                f"""
-                SELECT e.event_id
-                FROM public.telemetry_events e
-                WHERE {prunable_where_sql}
-                ORDER BY e.ingested_seq ASC
-                LIMIT $6
-                """,
-                telemetry_cutoff_dt,
-                safe_seq,
-                all_protected_14d_ids,
-                list(PERMANENT_TELEMETRY_EVENT_TYPES),
-                list(CANONICAL_FILL_AND_REJECTION_EVENT_TYPES),
-                effective_batch_size,
-                timeout=query_timeout,
-            )
-            if not telemetry_candidates:
-                break
+            phase_protected_ids = sorted(set(protected_ids) | tail_anchor_ids)
+            phase_14d_batches_used = 0
+            state_invalidated = False
+            all_recheck: list[str] = []
 
-            candidate_telemetry_ids = [str(row["event_id"]) for row in telemetry_candidates]
-            deleted_telemetry_rows = await conn.fetch(
-                f"""
-                DELETE FROM public.telemetry_events e
-                WHERE e.event_id = ANY($6::text[])
-                  AND {prunable_where_sql}
-                RETURNING e.event_id
-                """,
-                telemetry_cutoff_dt,
-                safe_seq,
-                all_protected_14d_ids,
-                list(PERMANENT_TELEMETRY_EVENT_TYPES),
-                list(CANONICAL_FILL_AND_REJECTION_EVENT_TYPES),
-                candidate_telemetry_ids,
-                timeout=query_timeout,
-            )
-            deleted_telemetry_in_batch = len(deleted_telemetry_rows)
+            # 4b. Check any previously-superseded anchors or newly-unprotected incident IDs
+            # behind the cursor via PK, sharing the same max_batches deletion budget with 4c.
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{effective_timeout_ms}ms",
+                    timeout=query_timeout,
+                )
+                st_row = await conn.fetchrow(
+                    """
+                    SELECT anchor_ready,
+                           anchor_checkpoint_seq,
+                           anchor_rebuild_epoch,
+                           prune_cursor_seq,
+                           pending_recheck_event_ids,
+                           last_protected_event_ids
+                    FROM public.telemetry_retention_14d_state
+                    WHERE state_id = 'default'
+                    FOR UPDATE
+                    """,
+                    timeout=query_timeout,
+                )
+                if not _anchor_state_valid_for_prune(
+                    st_row,
+                    expected_rebuild_epoch=anchor_rebuild_epoch,
+                    required_checkpoint_seq=effective_prune_safe_seq,
+                ):
+                    anchor_sync_complete = False
+                    anchor_checkpoint_seq = (
+                        int(st_row["anchor_checkpoint_seq"] or 0) if st_row else 0
+                    )
+                    prune_cursor_seq = int(st_row["prune_cursor_seq"] or 0) if st_row else 0
+                    state_invalidated = True
+                else:
+                    prune_cursor_seq = int(st_row["prune_cursor_seq"] or 0)
+                    pending_recheck = list(st_row["pending_recheck_event_ids"] or [])
+                    prev_protected = set(st_row["last_protected_event_ids"] or [])
+                    newly_unprotected = sorted(prev_protected - set(protected_ids))
+                    all_recheck = sorted(set(pending_recheck) | set(newly_unprotected))
+                    if newly_unprotected or prev_protected != set(protected_ids):
+                        await conn.execute(
+                            """
+                            UPDATE public.telemetry_retention_14d_state
+                            SET pending_recheck_event_ids = $1::text[],
+                                last_protected_event_ids  = $2::text[],
+                                updated_at                = clock_timestamp()
+                            WHERE state_id = 'default'
+                            """,
+                            all_recheck,
+                            protected_ids,
+                            timeout=query_timeout,
+                        )
 
-        if deleted_telemetry_in_batch == 0:
-            break
-        telemetry_events_batches_run += 1
-        total_telemetry_events_deleted += deleted_telemetry_in_batch
-        if deleted_telemetry_in_batch < effective_batch_size:
-            break
+            remaining_recheck = list(all_recheck)
+            while (
+                not state_invalidated
+                and remaining_recheck
+                and (max_batches is None or phase_14d_batches_used < max_batches)
+            ):
+                recheck_batch = remaining_recheck[:effective_batch_size]
+                remaining_recheck = remaining_recheck[effective_batch_size:]
+                recheck_deleted = 0
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('statement_timeout', $1, true)",
+                        f"{effective_timeout_ms}ms",
+                        timeout=query_timeout,
+                    )
+                    st_row = await conn.fetchrow(
+                        """
+                        SELECT anchor_ready,
+                               anchor_checkpoint_seq,
+                               anchor_rebuild_epoch,
+                               prune_cursor_seq,
+                               pending_recheck_event_ids
+                        FROM public.telemetry_retention_14d_state
+                        WHERE state_id = 'default'
+                        FOR UPDATE
+                        """,
+                        timeout=query_timeout,
+                    )
+                    if not _anchor_state_valid_for_prune(
+                        st_row,
+                        expected_rebuild_epoch=anchor_rebuild_epoch,
+                        required_checkpoint_seq=effective_prune_safe_seq,
+                    ):
+                        anchor_sync_complete = False
+                        anchor_checkpoint_seq = (
+                            int(st_row["anchor_checkpoint_seq"] or 0) if st_row else 0
+                        )
+                        prune_cursor_seq = (
+                            int(st_row["prune_cursor_seq"] or 0) if st_row else prune_cursor_seq
+                        )
+                        state_invalidated = True
+                        break
+                    recheck_rows = await conn.fetch(
+                        delete_14d_sql,
+                        telemetry_cutoff_dt,
+                        effective_prune_safe_seq,
+                        phase_protected_ids,
+                        permanent_types_list,
+                        canonical_fill_types_list,
+                        recheck_batch,
+                        timeout=query_timeout,
+                    )
+                    recheck_deleted = len(recheck_rows)
+                    # Retain any recheck IDs that are still younger than cutoff or above effective_prune_safe_seq
+                    still_waiting_rows = await conn.fetch(
+                        """
+                        SELECT event_id
+                        FROM public.telemetry_events
+                        WHERE event_id = ANY($1::text[])
+                          AND (created_at >= $2 OR ingested_seq > $3)
+                        """,
+                        recheck_batch,
+                        telemetry_cutoff_dt,
+                        effective_prune_safe_seq,
+                        timeout=query_timeout,
+                    )
+                    cur_pending = set(st_row["pending_recheck_event_ids"] or [])
+                    batch_still_waiting = {
+                        str(r["event_id"]) for r in still_waiting_rows if r["event_id"]
+                    }
+                    next_pending_recheck = sorted(
+                        (cur_pending - set(recheck_batch)) | batch_still_waiting
+                    )
+                    await conn.execute(
+                        """
+                        UPDATE public.telemetry_retention_14d_state
+                        SET pending_recheck_event_ids = $1::text[],
+                            last_protected_event_ids  = $2::text[],
+                            updated_at                = clock_timestamp()
+                        WHERE state_id = 'default'
+                        """,
+                        next_pending_recheck,
+                        protected_ids,
+                        timeout=query_timeout,
+                    )
+                if state_invalidated:
+                    break
+                phase_14d_batches_used += 1
+                recheck_batches_executed += 1
+                if recheck_deleted > 0:
+                    total_telemetry_events_deleted += recheck_deleted
+                    telemetry_events_batches_run += 1
+
+            # 4c. Scan and delete in bounded ingested_seq windows without rescanning exempt rows,
+            # sharing the same max_batches budget with recheck deletion in 4b.
+            while not state_invalidated and (
+                max_batches is None or phase_14d_batches_used < max_batches
+            ):
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('statement_timeout', $1, true)",
+                        f"{effective_timeout_ms}ms",
+                        timeout=query_timeout,
+                    )
+                    st_row = await conn.fetchrow(
+                        """
+                        SELECT anchor_ready,
+                               anchor_checkpoint_seq,
+                               anchor_rebuild_epoch,
+                               prune_cursor_seq,
+                               prune_first_young_seq
+                        FROM public.telemetry_retention_14d_state
+                        WHERE state_id = 'default'
+                        FOR UPDATE
+                        """,
+                        timeout=query_timeout,
+                    )
+                    if not _anchor_state_valid_for_prune(
+                        st_row,
+                        expected_rebuild_epoch=anchor_rebuild_epoch,
+                        required_checkpoint_seq=effective_prune_safe_seq,
+                    ):
+                        anchor_sync_complete = False
+                        anchor_checkpoint_seq = (
+                            int(st_row["anchor_checkpoint_seq"] or 0) if st_row else 0
+                        )
+                        prune_cursor_seq = (
+                            int(st_row["prune_cursor_seq"] or 0) if st_row else prune_cursor_seq
+                        )
+                        state_invalidated = True
+                        break
+                    cursor_seq = int(st_row["prune_cursor_seq"] or 0)
+                    state_first_young = (
+                        int(st_row["prune_first_young_seq"])
+                        if st_row["prune_first_young_seq"] is not None
+                        else None
+                    )
+                    if cursor_seq >= effective_prune_safe_seq:
+                        prune_cursor_seq = cursor_seq
+                        break
+
+                    win_row = await conn.fetchrow(
+                        window_candidate_sql,
+                        telemetry_cutoff_dt,
+                        effective_prune_safe_seq,
+                        phase_protected_ids,
+                        permanent_types_list,
+                        canonical_fill_types_list,
+                        cursor_seq,
+                        effective_batch_size,
+                        effective_batch_size,
+                        timeout=query_timeout,
+                    )
+                    scanned_rows = int(win_row["scanned_rows"] or 0) if win_row else 0
+                    window_max_seq = (
+                        int(win_row["max_seq"])
+                        if win_row and win_row["max_seq"] is not None
+                        else cursor_seq
+                    )
+                    window_first_young = (
+                        int(win_row["first_young_seq"])
+                        if win_row and win_row["first_young_seq"] is not None
+                        else None
+                    )
+                    candidate_telemetry_ids = (
+                        [str(eid) for eid in (win_row["candidate_event_ids"] or []) if eid]
+                        if win_row
+                        else []
+                    )
+
+                    if scanned_rows == 0:
+                        if state_first_young is not None:
+                            next_cursor_seq = max(0, state_first_young - 1)
+                            await conn.execute(
+                                """
+                                UPDATE public.telemetry_retention_14d_state
+                                SET prune_cursor_seq      = $1,
+                                    prune_first_young_seq = NULL,
+                                    prune_cursor_cutoff   = $2,
+                                    updated_at            = clock_timestamp()
+                                WHERE state_id = 'default'
+                                """,
+                                next_cursor_seq,
+                                telemetry_cutoff_dt,
+                                timeout=query_timeout,
+                            )
+                            prune_cursor_seq = next_cursor_seq
+                        else:
+                            prune_cursor_seq = cursor_seq
+                        break
+
+                    deleted_telemetry_in_batch = 0
+                    if candidate_telemetry_ids:
+                        deleted_telemetry_rows = await conn.fetch(
+                            delete_14d_sql,
+                            telemetry_cutoff_dt,
+                            effective_prune_safe_seq,
+                            phase_protected_ids,
+                            permanent_types_list,
+                            canonical_fill_types_list,
+                            candidate_telemetry_ids,
+                            timeout=query_timeout,
+                        )
+                        deleted_telemetry_in_batch = len(deleted_telemetry_rows)
+
+                    combined_first_young: int | None
+                    if state_first_young is not None and window_first_young is not None:
+                        combined_first_young = min(state_first_young, window_first_young)
+                    elif state_first_young is not None:
+                        combined_first_young = state_first_young
+                    else:
+                        combined_first_young = window_first_young
+
+                    reached_end = (
+                        scanned_rows < effective_batch_size
+                        or window_max_seq >= effective_prune_safe_seq
+                    )
+                    if reached_end:
+                        if combined_first_young is not None:
+                            next_cursor_seq = max(0, combined_first_young - 1)
+                        else:
+                            next_cursor_seq = max(cursor_seq, window_max_seq)
+                        next_first_young = None
+                    else:
+                        next_cursor_seq = max(cursor_seq, window_max_seq)
+                        next_first_young = combined_first_young
+
+                    await conn.execute(
+                        """
+                        UPDATE public.telemetry_retention_14d_state
+                        SET prune_cursor_seq      = $1,
+                            prune_first_young_seq = $2,
+                            prune_cursor_cutoff   = $3,
+                            updated_at            = clock_timestamp()
+                        WHERE state_id = 'default'
+                        """,
+                        next_cursor_seq,
+                        next_first_young,
+                        telemetry_cutoff_dt,
+                        timeout=query_timeout,
+                    )
+                    prune_cursor_seq = next_cursor_seq
+
+                if state_invalidated:
+                    break
+                phase_14d_batches_used += 1
+                prune_windows_scanned += 1
+                if deleted_telemetry_in_batch > 0:
+                    telemetry_events_batches_run += 1
+                    total_telemetry_events_deleted += deleted_telemetry_in_batch
+                if reached_end:
+                    break
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        telemetry_14d_error = str(exc)
+        log.warning("HeartbeatRetention telemetry_events_14d phase failed: %s", telemetry_14d_error)
+
+    phases["telemetry_events_14d"] = {
+        "status": "error" if telemetry_14d_error else "ok",
+        "rows_deleted": total_telemetry_events_deleted,
+        "batches_executed": telemetry_events_batches_run,
+        "duration_ms": round((time.monotonic() - t_14d) * 1000.0, 3),
+        "error": telemetry_14d_error,
+        "anchor_sync_complete": anchor_sync_complete,
+        "anchor_sync_chunks_executed": anchor_sync_chunks_executed,
+        "anchor_sync_rows_scanned": anchor_sync_rows_scanned,
+        "anchor_checkpoint_seq": anchor_checkpoint_seq,
+        "recheck_batches_executed": recheck_batches_executed,
+        "prune_windows_scanned": prune_windows_scanned,
+        "prune_cursor_seq": prune_cursor_seq,
+    }
+
+    failed_phases = [
+        f"{name}: {info['error']}"
+        for name, info in phases.items()
+        if info.get("error")
+    ]
+    if not failed_phases:
+        overall_status = "ok"
+        overall_error = None
+    elif len(failed_phases) == len(phases):
+        overall_status = "error"
+        overall_error = "; ".join(failed_phases)
+    else:
+        overall_status = "partial_error"
+        overall_error = "; ".join(failed_phases)
 
     return RetentionRunResult(
-        status="ok",
+        status=overall_status,
         retention_days=effective_days,
         cutoff_at=cutoff_iso,
         safe_ingested_seq=safe_seq,
@@ -2087,6 +4222,7 @@ async def run_heartbeat_retention_on_connection(
         batch_size=effective_batch_size,
         duration_ms=(time.monotonic() - t0) * 1000.0,
         consumer_checkpoints=checkpoints,
+        error=overall_error,
         heartbeat_rows_deleted=total_hb_deleted,
         infra_health_rows_deleted=total_infra_deleted,
         infra_health_retention_days=effective_infra_days,
@@ -2102,7 +4238,8 @@ async def run_heartbeat_retention_on_connection(
         telemetry_events_retention_days=effective_telemetry_days,
         telemetry_events_cutoff_at=telemetry_cutoff_iso,
         telemetry_events_batches_executed=telemetry_events_batches_run,
-        protected_telemetry_anchor_event_ids_count=len(anchor_ids),
+        protected_telemetry_anchor_event_ids_count=anchor_count,
+        phases=phases,
     )
 
 
@@ -2117,6 +4254,7 @@ async def run_heartbeat_retention(
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_batches: int | None = DEFAULT_MAX_BATCHES_PER_RUN,
     statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+    anchor_chunk_size: int = DEFAULT_ANCHOR_SYNC_CHUNK_SIZE,
     projection_schema: str = "trade_journey_projection",
     extra_consumer_checkpoints: Mapping[str, int] | None = None,
     require_controller_checkpoint: bool = False,
@@ -2144,6 +4282,7 @@ async def run_heartbeat_retention(
             batch_size=batch_size,
             max_batches=max_batches,
             statement_timeout_ms=statement_timeout_ms,
+            anchor_chunk_size=anchor_chunk_size,
             projection_schema=projection_schema,
             extra_consumer_checkpoints=extra_consumer_checkpoints,
             require_controller_checkpoint=require_controller_checkpoint,
@@ -2356,6 +4495,90 @@ class HeartbeatRetentionJob:
         self._last_result: dict[str, Any] | None = None
         self._last_error: str | None = None
         self._blocking_reader: str | None = None
+        self._phase_stats: dict[str, dict[str, Any]] = {
+            "heartbeat": {
+                "runs_succeeded": 0,
+                "runs_failed": 0,
+                "total_rows_deleted": 0,
+                "total_hours_summarized": 0,
+                "last_status": None,
+                "last_run_at": None,
+                "last_success_at": None,
+                "last_rows_deleted": 0,
+                "last_batches_executed": 0,
+                "last_duration_ms": 0.0,
+                "last_error": None,
+            },
+            "infrastructure_health": {
+                "runs_succeeded": 0,
+                "runs_failed": 0,
+                "total_rows_deleted": 0,
+                "last_status": None,
+                "last_run_at": None,
+                "last_success_at": None,
+                "last_rows_deleted": 0,
+                "last_batches_executed": 0,
+                "last_duration_ms": 0.0,
+                "last_error": None,
+            },
+            "state_snapshot": {
+                "runs_succeeded": 0,
+                "runs_failed": 0,
+                "total_rows_deleted": 0,
+                "last_status": None,
+                "last_run_at": None,
+                "last_success_at": None,
+                "last_rows_deleted": 0,
+                "last_batches_executed": 0,
+                "last_duration_ms": 0.0,
+                "last_error": None,
+            },
+            "telemetry_events_14d": {
+                "runs_succeeded": 0,
+                "runs_failed": 0,
+                "total_rows_deleted": 0,
+                "last_status": None,
+                "last_run_at": None,
+                "last_success_at": None,
+                "last_rows_deleted": 0,
+                "last_batches_executed": 0,
+                "last_duration_ms": 0.0,
+                "last_error": None,
+                "anchor_sync_complete": False,
+                "anchor_checkpoint_seq": 0,
+                "prune_cursor_seq": 0,
+            },
+        }
+
+    def _record_phase_results(self, result: RetentionRunResult, run_at_iso: str | None) -> None:
+        for phase_name, pstat in self._phase_stats.items():
+            pres = result.phases.get(phase_name)
+            if not isinstance(pres, Mapping):
+                continue
+            p_status = str(pres.get("status") or "ok")
+            p_deleted = int(pres.get("rows_deleted") or 0)
+            p_batches = int(pres.get("batches_executed") or 0)
+            p_duration = float(pres.get("duration_ms") or 0.0)
+            p_error = pres.get("error")
+            pstat["last_status"] = p_status
+            pstat["last_run_at"] = run_at_iso
+            pstat["last_rows_deleted"] = p_deleted
+            pstat["last_batches_executed"] = p_batches
+            pstat["last_duration_ms"] = round(p_duration, 3)
+            pstat["total_rows_deleted"] += p_deleted
+            if phase_name == "heartbeat":
+                pstat["total_hours_summarized"] += int(pres.get("hours_summarized") or 0)
+            if phase_name == "telemetry_events_14d":
+                pstat["anchor_sync_complete"] = bool(pres.get("anchor_sync_complete", False))
+                pstat["anchor_checkpoint_seq"] = int(pres.get("anchor_checkpoint_seq") or 0)
+                pstat["prune_cursor_seq"] = int(pres.get("prune_cursor_seq") or 0)
+            if p_status == "ok":
+                pstat["runs_succeeded"] += 1
+                pstat["last_success_at"] = run_at_iso
+                pstat["last_error"] = None
+            else:
+                pstat["runs_failed"] += 1
+                pstat["last_error"] = str(p_error) if p_error is not None else "unknown phase error"
 
     @property
     def enabled(self) -> bool:
@@ -2409,17 +4632,28 @@ class HeartbeatRetentionJob:
                 max_batches=self._max_batches_per_run,
                 statement_timeout_ms=self._statement_timeout_ms,
             )
-            self._runs_completed += 1
+            run_at_iso = _format_rfc3339(_utc_now())
             self._total_rows_deleted += result.rows_deleted
             self._total_heartbeat_rows_deleted += result.heartbeat_rows_deleted
             self._total_infra_health_rows_deleted += result.infra_health_rows_deleted
             self._total_state_snapshot_rows_deleted += result.state_snapshot_rows_deleted
             self._total_telemetry_events_rows_deleted += result.telemetry_events_rows_deleted
             self._total_hours_summarized += result.hours_summarized
-            self._last_run_at = _format_rfc3339(_utc_now())
+            self._last_run_at = run_at_iso
             self._last_result = result.to_dict()
-            self._last_error = None
             self._blocking_reader = None
+            self._record_phase_results(result, run_at_iso)
+            if result.status == "ok":
+                self._runs_completed += 1
+                self._last_error = None
+            else:
+                self._runs_failed += 1
+                self._last_error = result.error
+                log.warning(
+                    "HeartbeatRetentionJob pass finished with phase errors (status=%s): %s",
+                    result.status,
+                    result.error,
+                )
             return result
         except HeartbeatRetentionReaderBlocker as exc:
             self._runs_failed += 1
@@ -2499,4 +4733,5 @@ class HeartbeatRetentionJob:
             "last_result": self._last_result,
             "last_error": self._last_error,
             "blocking_reader": self._blocking_reader,
+            "phases": {name: dict(info) for name, info in self._phase_stats.items()},
         }

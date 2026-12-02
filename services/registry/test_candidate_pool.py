@@ -272,3 +272,26 @@ def test_rule_flat_exit_cannot_open_a_short_or_reconstruct_a_phantom_position():
         "2317.TW": {"current_direction": "LONG", "holding_bars": 1}})["2317.TW"]
     assert held["action"] == "SELL" and held["exit_reason"] == "rule_exit"
     assert held["target_direction"] == "FLAT"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("00631L.TWSE", "00631L.TW"), ("00679b.tpex", "00679B.TWO"),
+    ("2887E.TWSE", "2887E.TW"), ("123456a.two", "123456A.TWO"),
+    ("00631.TW", "00631.TW"), ("2330.TWSE", "2330.TW"),
+])
+def test_lettered_screen_symbol_is_canonical_and_distinct(raw, expected):
+    from services.registry.candidate_pool import canonical_symbol
+
+    assert canonical_symbol(raw) == expected
+    assert canonical_symbol("00631L.TW") != canonical_symbol("00631.TW")
+
+
+@pytest.mark.parametrize("raw", [
+    "123A.TW", "1234567.TW", "00631LL.TW", "A00631.TW", "0063L1.TW", "00631L.US",
+    "00631L", " 00631L.TW", "00631L.TW\n", "００６３１L.TW", None,
+])
+def test_screen_symbol_rejects_other_shapes(raw):
+    from services.registry.candidate_pool import canonical_symbol
+
+    with pytest.raises(fr.FactorRuleValidationError):
+        canonical_symbol(raw)
