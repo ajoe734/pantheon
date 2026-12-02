@@ -1343,7 +1343,7 @@ sys.exit(0)
     finmind_proc = _run(steps["finmind_refresh"]["run"], work, {**env, "REFRESH_OUTPUT_PATH": str(finmind_out)})
     assert finmind_proc.returncode == 0, finmind_proc.stdout + finmind_proc.stderr
     finmind_payload = json.loads(finmind_out.read_text(encoding="utf-8"))
-    assert finmind_payload["status"] == "skipped" and finmind_payload["reason"] == "quiet_or_market_window"
+    assert finmind_payload["status"] == "skipped" and finmind_payload["reason"] == "broker window closed: quiet or market window"
 
     calls = (work / "calls").read_text(encoding="utf-8").splitlines()
     assert "tw-twse-tpex-official-market" in calls
@@ -1454,7 +1454,7 @@ def test_workflow_steps_ignore_pantheon_refresh_now_env_override(tmp_path: Path,
     )
     assert finmind_proc.returncode == 0, finmind_proc.stdout + finmind_proc.stderr
     payload = json.loads(finmind_out.read_text(encoding="utf-8"))
-    assert payload["status"] == "skipped" and payload["reason"] == "quiet_or_market_window"
+    assert payload["status"] == "skipped" and payload["reason"] == "broker window closed: quiet or market window"
     assert not (work / "calls").exists()
 
 
@@ -1490,3 +1490,183 @@ sys.exit(0)
     calls = [json.loads(line) for line in (tmp_path / "calls").read_text(encoding="utf-8").splitlines()]
     assert len(calls) == 1 and "--connector-id" in calls[0] and "tw-finmind-broker-daily-report" in calls[0]
     assert json.loads(finmind_out.read_text(encoding="utf-8"))["status"] == "completed"
+
+
+# --- TW-REFRESH-DISPATCH-BROKER-WINDOW-SKIPS-BROKER-ONLY-20261202 -----------
+# Exact dev-host timer slots (23:30Z, 00:25Z, 10:50Z), real workflow summary
+# step reason surfacing, and fail-closed probe error handling.
+
+
+@pytest.mark.parametrize(
+    ("now_iso", "collect"),
+    [
+        ("2026-12-01T23:30:00Z", False),
+        ("2026-12-02T00:25:00Z", False),
+        ("2026-12-02T10:50:00Z", True),
+    ],
+)
+def test_dispatch_timer_slots_2330_0025_1050_and_summary_step_reason(
+    tmp_path: Path, now_iso: str, collect: bool
+) -> None:
+    steps = {s.get("id"): s for s in _steps() if s.get("id")}
+    summary_step = _step("Summarize refresh outcomes")
+
+    lease_proc, acquires = _run_lease_step(tmp_path / "lease", "", now_iso)
+    assert lease_proc.returncode == 0, lease_proc.stdout + lease_proc.stderr
+    assert len(acquires) == 1 and json.loads(acquires[0])[0] == "acquire"
+
+    plan_out = tmp_path / "plan_output"
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", now_iso)
+    plan_proc = _run(
+        steps["plan"]["run"],
+        tmp_path,
+        {
+            **os.environ,
+            "SCHEDULE": "",
+            "HAS_FINMIND_TOKEN": "true",
+            "GITHUB_OUTPUT": str(plan_out),
+        },
+    )
+    assert plan_proc.returncode == 0, plan_proc.stdout + plan_proc.stderr
+    plan = dict(line.split("=", 1) for line in plan_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert plan["broker_window_open"] == ("true" if collect else "false")
+
+    deploy_ok = """import json, os, sys
+a = sys.argv[1:]
+cid = a[a.index('--connector-id') + 1] if '--connector-id' in a else ('steady' if '--steady-check' in a else 'tw-twse-tpex-official-market')
+open(os.environ['CALLS'], 'a').write(cid + '\\n')
+out = a[a.index('--output') + 1]
+if '--steady-check' in a:
+    json.dump({'mode': 'collector_steady_pull', 'reason': '', 'status': 'healthy'}, open(out, 'w'))
+else:
+    json.dump({'connector_id': cid, 'log': '', 'reason': 'refreshed', 'status': 'completed'}, open(out, 'w'))
+sys.exit(0)
+"""
+    work = tmp_path / "exec"
+    env = _layout(work, deploy_ok)
+    _install_fixed_clock_summary_shim(work / "scripts", now_iso)
+    env.update(
+        SCHEDULE="",
+        FINMIND_API_TOKEN="secret-token",
+        PANTHEON_RUN_HOSTS=plan["hosts"],
+        PANTHEON_RUN_FINMIND=plan["finmind"],
+        PANTHEON_RUN_MAX_RECORDS=plan["max_records"],
+    )
+    for step_id, out_name in (
+        ("refresh", "tw-refresh-outcome.json"),
+        ("taifex_refresh", "taifex-ssf-refresh-outcome.json"),
+        ("chip_refresh", None),
+    ):
+        step_env = {**env, "REFRESH_OUTPUT_PATH": str(work / "temp" / out_name)} if out_name else env
+        proc = _run(steps[step_id]["run"], work, step_env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    finmind_outcome = "skipped"
+    if collect:
+        finmind_proc = _run(
+            steps["finmind_refresh"]["run"],
+            work,
+            {**env, "REFRESH_OUTPUT_PATH": str(work / "temp/finmind-broker-refresh-outcome.json")},
+        )
+        assert finmind_proc.returncode == 0, finmind_proc.stdout + finmind_proc.stderr
+        finmind_outcome = "success"
+
+    steady_proc = _run(
+        steps["steady_check"]["run"],
+        work,
+        {
+            **env,
+            "STEADY_CHECK_OUTPUT_PATH": str(work / "temp/steady-restore-check.json"),
+            "REFRESH_OUTCOME_PATH": str(work / "temp/tw-refresh-outcome.json"),
+        },
+    )
+    assert steady_proc.returncode == 0, steady_proc.stdout + steady_proc.stderr
+
+    calls = (work / "calls").read_text(encoding="utf-8").splitlines()
+    assert "tw-twse-tpex-official-market" in calls
+    assert "tw-taifex-futures-options-chip" in calls
+    assert set(_CHIPS) <= set(calls)
+    assert ("tw-finmind-broker-daily-report" in calls) is collect
+
+    summary_file = work / "summary.md"
+    summary_env = {
+        **os.environ,
+        "OUTCOMES_DIR": str(work / "temp"),
+        "GITHUB_STEP_SUMMARY": str(summary_file),
+        "TAIFEX_REFRESH_OUTCOME": "success",
+        "FINMIND_REFRESH_OUTCOME": finmind_outcome,
+        "REFRESH_OUTCOME": "success",
+        "CHIP_REFRESH_OUTCOME": "success",
+        "FUNDAMENTALS_REFRESH_OUTCOME": "skipped",
+        "STEADY_CHECK_OUTCOME": "success",
+        "BROKER_WINDOW_OPEN": plan["broker_window_open"],
+        "BROKER_PREFLIGHT_COMPLETE": "",
+        "SCHEDULE": "",
+    }
+    sum_proc = _run(summary_step["run"], work, summary_env)
+    assert sum_proc.returncode == 0, sum_proc.stdout + sum_proc.stderr
+    table = summary_file.read_text(encoding="utf-8")
+    assert "**Result: all statuses passing**" in table
+    if not collect:
+        assert "| Execute bounded FinMind broker branch refresh | step | skipped | broker window closed: quiet or market window | yes |" in table
+        # Also verify the in-step re-check path records the same reason in the job summary.
+        finmind_out = work / "temp/finmind-broker-refresh-outcome.json"
+        recheck_proc = _run(steps["finmind_refresh"]["run"], work, {**env, "REFRESH_OUTPUT_PATH": str(finmind_out)})
+        assert recheck_proc.returncode == 0, recheck_proc.stdout + recheck_proc.stderr
+        step_summary_file = work / "summary-step-recheck.md"
+        step_sum_proc = _run(
+            summary_step["run"],
+            work,
+            {
+                **summary_env,
+                "GITHUB_STEP_SUMMARY": str(step_summary_file),
+                "FINMIND_REFRESH_OUTCOME": "success",
+                "BROKER_WINDOW_OPEN": "true",
+            },
+        )
+        assert step_sum_proc.returncode == 0, step_sum_proc.stdout + step_sum_proc.stderr
+        step_table = step_summary_file.read_text(encoding="utf-8")
+        assert "| tw-finmind-broker-daily-report | connector | skipped | broker window closed: quiet or market window | yes |" in step_table
+    else:
+        assert "| tw-finmind-broker-daily-report | connector | completed | refreshed | yes |" in table
+
+
+def test_summary_step_does_not_label_morning_cron_broker_skip_as_window_closed(tmp_path: Path) -> None:
+    summary_step = _step("Summarize refresh outcomes")
+    _install_fixed_clock_summary_shim(tmp_path / "scripts", "2026-12-01T07:00:00Z")
+    outcomes = tmp_path / "temp"
+    outcomes.mkdir()
+    _write(outcomes, "tw-refresh-outcome.json", status="completed", steady_restore_check={"reason": "", "status": "healthy"})
+    summary_file = tmp_path / "summary.md"
+    proc = _run(
+        summary_step["run"],
+        tmp_path,
+        {
+            **os.environ,
+            "OUTCOMES_DIR": str(outcomes),
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+            "TAIFEX_REFRESH_OUTCOME": "skipped",
+            "FINMIND_REFRESH_OUTCOME": "skipped",
+            "REFRESH_OUTCOME": "success",
+            "CHIP_REFRESH_OUTCOME": "skipped",
+            "FUNDAMENTALS_REFRESH_OUTCOME": "skipped",
+            "STEADY_CHECK_OUTCOME": "success",
+            "BROKER_WINDOW_OPEN": "false",
+            "BROKER_PREFLIGHT_COMPLETE": "",
+            "SCHEDULE": "0 7 * * 1-5",
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    table = summary_file.read_text(encoding="utf-8")
+    assert "| Execute bounded FinMind broker branch refresh | step | skipped |  | yes |" in table
+    assert "broker window closed" not in table
+
+
+def test_dispatch_window_probe_error_fails_instead_of_skipping(tmp_path: Path) -> None:
+    broker_out = tmp_path / "broker.json"
+    env = {**os.environ, "SCHEDULE": "", "REFRESH_OUTPUT_PATH": str(broker_out)}
+    step = _step("Execute bounded FinMind broker branch refresh")
+    proc = _run("python3() { return 2; }\nset -e\n" + step["run"], tmp_path, env)
+    assert proc.returncode == 2
+    payload = json.loads(broker_out.read_text(encoding="utf-8"))
+    assert payload["status"] == "failed" and payload["reason"] == "broker_window_check_exit_2"

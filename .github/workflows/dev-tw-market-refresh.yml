@@ -288,8 +288,8 @@ jobs:
           window_rc=0
           python3 scripts/tw_refresh_outcome_summary.py --broker-step-window "${SCHEDULE:-}" || window_rc=$?
           if [[ "${window_rc}" -eq 75 ]]; then
-            printf '%s\n' '{"connector_id":"tw-finmind-broker-daily-report","dataset":"tw_broker_top","log":"","reason":"quiet_or_market_window","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
-            echo "FinMind broker refresh skipped: quiet_or_market_window"
+            printf '%s\n' '{"connector_id":"tw-finmind-broker-daily-report","dataset":"tw_broker_top","log":"","reason":"broker window closed: quiet or market window","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
+            echo "FinMind broker refresh skipped: broker window closed: quiet or market window"
             exit 0
           elif [[ "${window_rc}" -ne 0 ]]; then
             printf '%s\n' "{\"connector_id\":\"tw-finmind-broker-daily-report\",\"dataset\":\"tw_broker_top\",\"log\":\"\",\"reason\":\"broker_window_check_exit_${window_rc}\",\"status\":\"failed\"}" > "${REFRESH_OUTPUT_PATH}"
@@ -674,9 +674,17 @@ jobs:
           CHIP_REFRESH_OUTCOME: ${{ steps.chip_refresh.outcome }}
           FUNDAMENTALS_REFRESH_OUTCOME: ${{ steps.finmind_fundamentals_refresh.outcome }}
           STEADY_CHECK_OUTCOME: ${{ steps.steady_check.outcome }}
+          BROKER_WINDOW_OPEN: ${{ steps.plan.outputs.broker_window_open }}
+          BROKER_PREFLIGHT_COMPLETE: ${{ steps.broker_preflight.outputs.complete }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
+          extra_args=()
+          if [[ "${FINMIND_REFRESH_OUTCOME:-}" == "skipped" && "${BROKER_PREFLIGHT_COMPLETE:-}" != "true" && "${BROKER_WINDOW_OPEN:-}" == "false" && ( -z "${SCHEDULE:-}" || "${SCHEDULE:-}" == "30 11,13 * * 1-5" ) ]]; then
+            extra_args+=(--step-reason "finmind_refresh=broker window closed: quiet or market window")
+          fi
           python3 scripts/tw_refresh_outcome_summary.py \
             --outcomes-dir "${OUTCOMES_DIR}" --summary-file "${GITHUB_STEP_SUMMARY}" \
+            ${extra_args[@]+"${extra_args[@]}"} \
             --step "taifex_refresh=${TAIFEX_REFRESH_OUTCOME}" \
             --step "finmind_refresh=${FINMIND_REFRESH_OUTCOME}" \
             --step "refresh=${REFRESH_OUTCOME}" \
