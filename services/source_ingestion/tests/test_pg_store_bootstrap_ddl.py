@@ -8,6 +8,7 @@ bootstrap that completes against it provably issued neither.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import Any
@@ -86,6 +87,9 @@ def test_current_schema_issues_no_alter_no_nonconcurrent_index_and_takes_no_lock
         holder.close()
     assert _ddl(log) == []
     assert not any("CREATE INDEX IF NOT EXISTS" in s or "ALTER TABLE" in s for s in log)
+    # The current-schema check is a catalog read: no temp reference table or any other table DDL.
+    assert not any(s.upper().startswith(("DROP TABLE", "CREATE TEMP", "CREATE TABLE IF NOT EXISTS PG_TEMP")) for s in log)
+    assert not any("TEMP TABLE" in s.upper() for s in log)
     assert second.startup_facts["ddl_skipped"] is True
     assert second.startup_facts["ddl_attempts"] == 0
     assert second.startup_facts["ddl_statements"] == []
@@ -181,3 +185,117 @@ def test_retry_succeeds_when_lock_released_within_budget(real_pg_tables, monkeyp
     repo = PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
     assert repo.startup_facts["ddl_attempts"] >= 2
     assert repo.startup_facts["ddl_statements"][0] == "alter_table"
+
+
+def test_expression_drift_is_reported_from_the_catalog_without_ddl(real_pg_tables, capture):
+    dsn, table = real_pg_tables
+    log, _ = capture
+    PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
+    import psycopg
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f"DROP INDEX IF EXISTS {table.split('.')[0]}.source_evidence_summary_idx")
+        conn.execute(
+            f"ALTER TABLE {table} DROP COLUMN evidence_link_type, ADD COLUMN evidence_link_type TEXT "
+            "GENERATED ALWAYS AS (COALESCE(payload->'metadata'->>'link_type', 'other')) STORED"
+        )
+        conn.execute(f"CREATE INDEX source_evidence_summary_idx ON {table} (evidence_tenant_id)")
+    log.clear()
+    repo = PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
+    assert repo.startup_facts["ddl_skipped"] is True
+    assert repo.startup_facts["ddl_expression_drift"] == ["evidence_link_type"]
+    assert not any("TEMP TABLE" in s.upper() or s.upper().startswith(("DROP TABLE", "ALTER TABLE")) for s in log)
+
+
+def test_budget_shorter_than_one_lock_timeout_bounds_the_wait(real_pg_tables, monkeypatch):
+    """Review repro: lock_timeout 0.8 s with a 0.2 s budget used to wait the full 0.8 s."""
+    dsn, table = real_pg_tables
+    PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
+    import psycopg
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN evidence_link_type")
+    monkeypatch.setenv(pg_store.DDL_LOCK_TIMEOUT_ENV, "0.8")
+    monkeypatch.setenv(pg_store.DDL_LOCK_BUDGET_ENV, "0.2")
+    holder = _hold_row_exclusive(dsn, table)
+    started = time.monotonic()
+    try:
+        with pytest.raises(EvidenceBootstrapLockTimeout) as excinfo:
+            PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
+    finally:
+        elapsed = time.monotonic() - started
+        holder.rollback()
+        holder.close()
+    assert excinfo.value.attempts == 1
+    assert excinfo.value.waited_s < 0.35
+    assert elapsed < 0.6  # construction overhead + a budget of 0.2 s, never the 0.8 s lock_timeout
+
+
+def test_late_attempt_is_clamped_to_the_remaining_budget(real_pg_tables, monkeypatch):
+    """lock_timeout 0.5 s, budget 1.2 s: attempt 0.5 s, backoff 0.35 s, then only ~0.35 s is left for attempt two."""
+    dsn, table = real_pg_tables
+    PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
+    import psycopg
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN evidence_link_type")
+    monkeypatch.setenv(pg_store.DDL_LOCK_TIMEOUT_ENV, "0.5")
+    monkeypatch.setenv(pg_store.DDL_LOCK_BUDGET_ENV, "1.2")
+    holder = _hold_row_exclusive(dsn, table)
+    try:
+        with pytest.raises(EvidenceBootstrapLockTimeout) as excinfo:
+            PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
+    finally:
+        holder.rollback()
+        holder.close()
+    err = excinfo.value
+    assert err.attempts == 2
+    assert 1.0 <= err.waited_s < 1.2 + 0.15
+
+
+def test_budget_unit_clamps_timeout_and_backoff(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(pg_store.time, "monotonic", lambda: clock[0])
+    budget = pg_store._DdlLockBudget(timeout_s=5.0, budget_s=3.0)
+    assert budget.attempt_timeout() == 3.0
+    clock[0] += 2.8  # first attempt waited 2.8 s
+    assert budget.next_backoff() == pytest.approx(0.1)  # half of the 0.2 s left, not the 0.5 s backoff
+    clock[0] += 0.1
+    assert budget.attempt_timeout() == pytest.approx(0.1)  # late attempt clamped to the remainder, not 5 s
+    clock[0] += 0.1
+    assert budget.attempt_timeout() is None
+    assert budget.next_backoff() is None
+
+
+def test_failed_bootstrap_stage_line_records_attempts_wait_and_budget(real_pg_tables, monkeypatch):
+    from services.source_ingestion.runtime import StartupClock
+
+    dsn, table = real_pg_tables
+    PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
+    import psycopg
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN evidence_link_type")
+    monkeypatch.setenv(pg_store.DDL_LOCK_TIMEOUT_ENV, "0.2")
+    monkeypatch.setenv(pg_store.DDL_LOCK_BUDGET_ENV, "0.5")
+    lines: list[dict[str, Any]] = []
+    clock = StartupClock(emit=True)
+    monkeypatch.setattr(clock, "_write", lambda payload: lines.append(json.loads(json.dumps(payload, default=str))))
+    holder = _hold_row_exclusive(dsn, table)
+    try:
+        with pytest.raises(EvidenceBootstrapLockTimeout):
+            with clock.stage("evidence_repository"):
+                PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
+    finally:
+        holder.rollback()
+        holder.close()
+    (line,) = [entry for entry in lines if entry.get("stage") == "evidence_repository"]
+    assert line["event"] == "source_ingest_startup_stage"
+    assert line["error"] == "EvidenceBootstrapLockTimeout"
+    assert line["ddl_skipped"] is False
+    assert line["ddl_failed_statement"] == "alter_table"
+    assert line["ddl_attempts"] >= 2
+    assert 0 < line["ddl_lock_wait_s"] < 0.5 + 0.15
+    assert line["ddl_lock_timeout_s"] == 0.2
+    assert line["ddl_lock_budget_s"] == 0.5
+    assert line["ddl_statements"] == []
