@@ -4461,6 +4461,25 @@ def _execution_states_by_request(
     }
 
 
+def _meeting_conclusion_counts(meeting: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Compact count/boolean summary from stored synthesis; never copy item content or text."""
+    synthesis = meeting.get("synthesis")
+    if not isinstance(synthesis, Mapping):
+        return None
+
+    def _list_len(key: str) -> int:
+        items = synthesis.get(key)
+        return len(items) if isinstance(items, list) else 0
+
+    memo_id = synthesis.get("dissent_memo_id")
+    return {
+        "proposal_count": _list_len("proposals"),
+        "adopted_action_count": _list_len("actions"),
+        "rejected_action_count": _list_len("rejected_actions"),
+        "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
+    }
+
+
 def list_meetings_view(
     store: Any,
     *,
@@ -4567,6 +4586,7 @@ def list_meetings_view(
                 "topic": str(m.get("topic") or ""),
                 "status": str(m.get("status") or "convened"),
                 "outcome": m.get("outcome"),
+                "conclusion_counts": _meeting_conclusion_counts(m),
                 "synthesis_unreadable_reason": cause,
                 "unreadable_reason": cause,
                 "operator_review": op_review,
