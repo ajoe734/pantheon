@@ -1,0 +1,185 @@
+{
+  "task_id": "CI-READER-AUDIT-SITE-FINGERPRINT-20261202",
+  "status": "implemented_source_verified_hosted_acceptance_pending",
+  "delivery_state": "source change ready for independent review; chain not yet merged and not accepted",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "constraints_kept": [
+    "no VM or SSH access; no operator keys read",
+    "selector (scripts/auto_deploy_dev_pair.py), workflows and docs/operations/problem-register.md unchanged",
+    "guard stays advisory as left by CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202; selector fail-open rule unchanged",
+    "no new recurring job or writer; CI never regenerates or commits the inventory"
+  ],
+  "change": {
+    "fingerprint": "scripts/test_auto_deploy_dev_pair.py _fingerprinter/_scope_definitions/_line_fingerprint: sha256 of the statement containing the site (a for/if/with/def contributes its header only) plus the definitions of the names the statement uses (assignment/for/with/walrus targets, parameters with annotation and default, the importing alias only), closed over the names those definitions use, resolved innermost scope first (function, enclosing function/class, module); self.attr reads add the class's self.attr stores. Config/shell sites: the line plus assignments of the variables it expands. Site key = (file, kind, expression, fingerprint); the site field scope_sha256 is renamed fingerprint.",
+    "inventory": "build-input-inventory.json: non_reader_audit (one count + sha256) and non_reader_summary replaced by non_reader_sites, one sorted compact line per site (file, kind, expression, fingerprint, disposition); directory_walks_and_references rows lose line and scope_sha256, gain fingerprint, deduplicated by key and sorted. Line numbers are not part of any key.",
+    "guard": "_reader_guard_errors accepts per-site non_reader_sites rows; a new or retargeted site has no row and is reported as unaudited reader or changed reader scope; a row whose site is gone is inert (removing code needs no inventory edit). The legacy non_reader_audit digest path and _reader_audit_digest are kept so the existing compact-audit test is unchanged.",
+    "not_done": "No new reader or retained reader was added; the 18 retained rows keep their candidate_roots/candidate_filter/reason; 296 non-reader site rows were produced mechanically from the live scan by the new fingerprint (same site set the previous digest covered, deduplicated by key), not re-reviewed one by one. Function-call results (a helper returning a root) and attribute stores other than self.attr are outside the fingerprint closure, as in the task scope."
+  },
+  "replay_2026_12_01": {
+    "method": "git show <merge>^1 vs <merge> for every audited-scope file the merge changed; sites keyed by (file, kind, expression, scope hash) under the previous code (HEAD) and (file, kind, expression, fingerprint) under the new code; invalidates = any site added or with a changed hash.",
+    "merges": [
+      {
+        "merge": "#8158",
+        "sha": "8d01aaeb3",
+        "files": [
+          {
+            "file": "services/trade_journey/lifecycle_projector_capacity.py",
+            "sites": 3,
+            "old_changed": 2,
+            "new_added_or_changed": 0
+          }
+        ],
+        "invalidates_audit_before": true,
+        "invalidates_audit_after": false
+      },
+      {
+        "merge": "#8161",
+        "sha": "2de60b769",
+        "files": [
+          {
+            "file": "services/control-plane/bff/personas/service.py",
+            "sites": 1,
+            "old_changed": 2,
+            "new_added_or_changed": 0
+          }
+        ],
+        "invalidates_audit_before": true,
+        "invalidates_audit_after": false
+      },
+      {
+        "merge": "#8157",
+        "sha": "e2ea916a1",
+        "files": [
+          {
+            "file": ".orchestrator/supervisor.py",
+            "sites": 6,
+            "old_changed": 12,
+            "new_added_or_changed": 0
+          },
+          {
+            "file": "scripts/ai_status.py",
+            "sites": 4,
+            "old_changed": 8,
+            "new_added_or_changed": 0
+          }
+        ],
+        "invalidates_audit_before": true,
+        "invalidates_audit_after": false
+      },
+      {
+        "merge": "#8184",
+        "sha": "6a7c1b22b",
+        "files": [
+          {
+            "file": "deploy/collector/collector_stack/bundle.py",
+            "sites": 2,
+            "old_changed": 4,
+            "new_added_or_changed": 0
+          },
+          {
+            "file": "deploy/collector/collector_stack/pollers.py",
+            "sites": 1,
+            "old_changed": 2,
+            "new_added_or_changed": 0
+          }
+        ],
+        "invalidates_audit_before": true,
+        "invalidates_audit_after": false
+      },
+      {
+        "merge": "#8169 BFF-RISK-RUNTIME-CAPABILITY",
+        "sha": "efd3bd5ee",
+        "files": [
+          {
+            "file": "services/control-plane/bff/personas/service.py",
+            "sites": 1,
+            "old_changed": 2,
+            "new_added_or_changed": 0
+          }
+        ],
+        "invalidates_audit_before": true,
+        "invalidates_audit_after": false
+      }
+    ],
+    "merges_invalidating_before": 5,
+    "merges_invalidating_after": 0,
+    "merges_replayed": 5,
+    "why_none_still_change": "Each merge edited statements in the same function or module that no audited site's statement or name definitions touch; none retargeted a walk or path.",
+    "8203_note": "#8203 is not in this checkout's history; the personas/service.py case is covered by #8161 and #8169 (both edit that file) and by the module-level case in test_site_fingerprint_binds_statement_and_names_it_uses_only. Real retargets (a new directory = Path('services') before os.walk in scripts/ai_status.py, Path rebound in lifecycle_projector_capacity.py) still fail the guard in the rewritten replay test.",
+    "history_tests": "test_real_20261201_merges_no_longer_change_site_fingerprints skips a merge only when its commit is absent from the checkout."
+  },
+  "runtime_budget": {
+    "inventory_bytes_before": 42766,
+    "inventory_bytes_after": 119159,
+    "note": "Larger because 305 non-reader rows replace one digest; that is the price of per-site rows that do not conflict. Rows are one line each.",
+    "guard_test_seconds_before": 34.3,
+    "guard_test_seconds_after": 33.8,
+    "machine": "same worker VM, test_repository_readers_are_covered_by_build_input_inventory alone, repository scan dominates; full scripts/test_auto_deploy_dev_pair.py 42.4s before (231 tests) and 48.6s after (238 tests, includes the five-merge replay).",
+    "new_recurring_job_or_writer": false
+  },
+  "tests": {
+    "before": "231 passed",
+    "after": "245 passed",
+    "added": [
+      "test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope (review R1 reader position vs definitions, R2 branch arm identity, R3 comprehension lexical scope)",
+      "test_real_20261201_merges_no_longer_change_site_fingerprints[5 merges]",
+      "test_site_fingerprint_binds_statement_and_names_it_uses_only",
+      "test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+      "test_site_fingerprint_preserves_binding_order_and_control_dependencies",
+      "test_site_fingerprint_keeps_statement_order_on_one_line (review R1 round 2: same-line retarget and reordered same-line bindings)"
+    ],
+    "changed_assertions": [
+      {
+        "test": "test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+        "was": "an unrelated no-op assignment in the enclosing function/module of an audited site must make the guard report 'unaudited reader or changed reader scope' (retained row) and 'reviewed non-reader set changed' (non-reader row)",
+        "now": "the same unrelated edit must produce no error; retargeting (directory = Path('services') before the real os.walk(directory) in scripts/ai_status.py; Path rebound in lifecycle_projector_capacity.py) must still report 'unaudited reader or changed reader scope'. Justification: the old assertions encode exactly the whole-scope behaviour this task removes (acceptance 1/3); the rejection property is kept and asserted on real rows. Also asserts rows carry no line and the committed inventory has no non_reader_audit."
+      }
+    ],
+    "unchanged_and_passing": "every other existing guard case (new import/path/walk reader, retargeted walk root, future candidate under a scanned subtree, compact non_reader_audit new/removed/changed, selector reader-audit cases)",
+    "deleted": []
+  },
+  "follow_up_acceptance_7": "Pending: after merge, report over the first five merged pull requests touching files with audited sites how many changed the inventory and that none conflicted on it. Until then the chain is reported as merged, not accepted. Hosted verification is left to the operator acceptance task.",
+  "review_repair_r1_r2": {
+    "R1": "definitions now carry enclosing control-flow headers and are hashed in source order (outer scope first), so swapped root reassignments and if False/True guards change the fingerprint",
+    "R2": "shell fingerprint follows variable definitions transitively and keeps file order",
+    "inventory": "fingerprints regenerated for 18 retained + 305 non-reader rows (row counts unchanged)",
+    "regression": "test_site_fingerprint_preserves_binding_order_and_control_dependencies"
+  },
+  "review_repair_r1_same_line": {
+    "fix": "definition ordering and before/after tagging now use (lineno, col_offset) via _pos(), so semicolon-separated statements on one line keep order; absolute positions are used only for ordering, never hashed into the key (test asserts a shifted file keeps the same fingerprint)",
+    "inventory": "unchanged: no audited site in the repository has same-line ordering ambiguity, inventory test passes without regeneration",
+    "residual_not_fixed": "class-level self.root = root closure does not resolve root defined locally in __init__ (class collector queues names in class scope, losing the method scope), so changing that local Path target leaves the self.root.glob fingerprint unchanged. Outside the declared same-function/module closure; routed to the problem-register owner class for a follow-up task, not silently dropped."
+  },
+  "review_repair_r1_r2_reader_relative": {
+    "R1": "shell/config fingerprints tag each expanded-variable assignment 'before' or 'after' the reader line (relative position only; absolute line numbers are not hashed), so an assignment crossing an unchanged reader changes the fingerprint while unrelated line shifts do not",
+    "R2": "definition dependencies resolve in Python's evaluation environment: parameter defaults/annotations and self.attr stores resolve from the scope enclosing the function (not its locals), and class-scope locals are skipped for bare names used inside nested function bodies",
+    "inventory": "fingerprints regenerated for only the rows whose fingerprint changed (24 of 323 lines); row counts unchanged (18 retained, 305 non-reader); inventory size unchanged at 119159 bytes",
+    "regressions": [
+      "test_shell_assignment_crossing_unchanged_reader_changes_fingerprint",
+      "test_shell_unrelated_line_shift_keeps_fingerprint",
+      "test_definition_dependencies_resolve_in_python_lexical_environment (default repro and method repro)"
+    ],
+    "residual_not_fixed": "reviewer residual: guard-header (if enabled:) name dependencies are not queued by the fingerprint; routed to the reader-audit register class owner alongside the self.root/__init__-local closure residual"
+  },
+  "review_repair_r1_comprehension_scope": {
+    "R1": "_uses now returns free names only: comprehension targets and lambda parameters are local to their expression and no longer queued as enclosing-scope dependencies; the outermost iterable, later-generator iterables in the comprehension scope, and lambda defaults are still evaluated outside/with proper bindings. An unused outer assignment shadowed by a comprehension target no longer changes the key.",
+    "regression": "test_comprehension_and_lambda_locals_are_not_enclosing_dependencies (unused outer root edit keeps key; changing roots or a free name still changes it)",
+    "inventory": "8 fingerprint rows regenerated (fingerprints only; row counts unchanged)",
+    "verification": "pytest scripts/test_auto_deploy_dev_pair.py on Python 3.12: 246 passed; git diff --check clean",
+    "assertions_changed": "none; one test added"
+  },
+  "review_repair_merge_dev_20261202": {
+    "change": "Merged origin/dev; sole conflict was build-input-inventory.json (dev #8200 refreshed the old whole-audit digest). Kept the per-site inventory; no source change.",
+    "validation": "coverage guard passes; scripts/test_auto_deploy_dev_pair.py 246 passed; git diff --check clean",
+    "unchanged": "workflow advisory and selector fail-open rule"
+  },
+  "review_repair_self_attr_defining_scope": {
+    "finding": "Independent review REJECT on 624f457: self.attr stores queued their right-hand names in the class scope, so a same-method root assignment (root=Path('/data'); self.root=root) was omitted and retargeting /data did not change the fingerprint.",
+    "change": "self.attr definitions now remember the defining method; their right-hand names resolve in that method's scope chain (method, class, outer scopes), with position tags relative to the defining statement.",
+    "added_test": "test_self_attr_store_rhs_names_resolve_in_defining_method (same-method retarget changes fingerprint; unrelated local edit keeps it)",
+    "inventory": "Refreshed fingerprints of affected rows (same file/kind/expression, dispositions unchanged; sites sharing an expression got their own row); 305 non_reader_sites rows.",
+    "validation": "scripts/test_auto_deploy_dev_pair.py 247 passed; no existing assertion changed",
+    "residual": "Cross-method self.root/__init__-local closure and guard-header name-dependency gaps recorded earlier remain; reader-audit register-class disposition retained."
+  }
+}

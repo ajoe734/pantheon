@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -605,21 +606,256 @@ def _guard_source_paths(root):
             yield path
 
 
+_BLOCK_ITEMS = (ast.stmt, ast.excepthandler, ast.match_case)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _is_block(item):
+    return isinstance(item, _BLOCK_ITEMS)
+
+
+def _header_nodes(node):
+    """Child nodes of a statement that are not nested blocks: a ``for``/``if``/``with``/``def``
+    contributes its header only, a simple statement contributes everything."""
+    return [item for _, value in ast.iter_fields(node)
+            for item in (value if isinstance(value, list) else [value])
+            if isinstance(item, ast.AST) and not _is_block(item)]
+
+
+def _header_dump(node):
+    parts = [type(node).__name__]
+    for name, value in ast.iter_fields(node):
+        items = value if isinstance(value, list) else [value]
+        if any(_is_block(i) for i in items):
+            continue
+        parts.append(name + "=" + ",".join(
+            ast.dump(i, include_attributes=False) if isinstance(i, ast.AST) else repr(i) for i in items))
+    return ";".join(parts)
+
+
+def _uses(nodes):
+    """Free names read and ``self.attr`` reads in the given nodes. Names bound by a comprehension
+    target or lambda parameter are local to it and are not dependencies of the enclosing scope; the
+    outermost iterable and lambda defaults are evaluated outside and stay dependencies."""
+    names = set()
+
+    def targets(node):
+        return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+
+    def walk(n, bound):
+        if isinstance(n, ast.Name):
+            if isinstance(n.ctx, ast.Load) and n.id not in bound:
+                names.add(n.id)
+            return
+        if (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)
+                and isinstance(n.value, ast.Name) and n.value.id == "self" and "self" not in bound):
+            names.add("self." + n.attr)
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            inner = set(bound)
+            for index, gen in enumerate(n.generators):
+                walk(gen.iter, bound if index == 0 else inner)
+                inner |= targets(gen.target)
+                for cond in gen.ifs:
+                    walk(cond, inner)
+            for part in ([n.key, n.value] if isinstance(n, ast.DictComp) else [n.elt]):
+                walk(part, inner)
+            return
+        if isinstance(n, ast.Lambda):
+            a = n.args
+            params = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [y for y in (a.vararg, a.kwarg) if y]}
+            for default in [*a.defaults, *(d for d in a.kw_defaults if d is not None)]:
+                walk(default, bound)
+            walk(n.body, set(bound) | params)
+            return
+        for child in ast.iter_child_nodes(n):
+            walk(child, bound)
+
+    for top in nodes:
+        walk(top, frozenset())
+    return names
+
+
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)
+
+
+def _stores(node):
+    """Names bound in the enclosing scope by ``node``: comprehension and lambda targets are lexically
+    scoped to the comprehension and do not bind here (a walrus inside one does)."""
+    if isinstance(node, _COMPREHENSIONS):
+        for n in ast.walk(node):
+            if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+                yield n.target.id
+        return
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+        yield node.id
+    for child in ast.iter_child_nodes(node):
+        yield from _stores(child)
+
+
+def _arm_guards(node, parents):
+    """Control-flow edges from the enclosing scope down to ``node``: for every enclosing block
+    statement/handler/case its header plus the arm (body/orelse/handlers/finalbody/...) taken."""
+    chain = []
+    while node in parents:
+        parent = parents[node]
+        if isinstance(parent, _SCOPES) or isinstance(parent, ast.Module):
+            break
+        if _is_block(node) and _is_block(parent):
+            arm = next(f for f, v in ast.iter_fields(parent)
+                       if node is v or (isinstance(v, list) and any(node is i for i in v)))
+            chain.append((_header_dump(parent) + "@" + arm, _uses(_header_nodes(parent))))
+        node = parent
+    return tuple(reversed(chain))
+
+
+def _pos(node):
+    """Source order of a node: line and column, so statements sharing a line keep their order."""
+    return (node.lineno, node.col_offset)
+
+
+def _scope_definitions(scope, parents):
+    """name -> [(definition text, names it uses)] for every binding made directly in this scope:
+    parameters, assignment/for/with/walrus targets, imports (the alias binding the name only) and,
+    for a class, ``self.attr = ...`` stores in its methods."""
+    definitions = {}
+
+    def add(name, text, used, line=(0, 0), guards=(), outer=0, via=None):
+        # Control dependencies: the headers of enclosing if/for/while/with/try statements.
+        text = "\n".join([*(g[0] for g in guards), text])
+        used = set(used).union(*(g[1] for g in guards)) if guards else used
+        definitions.setdefault(name, []).append((line, text, used, outer, via))
+
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        args = scope.args
+        positional = args.posonlyargs + args.args
+        defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+        pairs = list(zip(positional, defaults)) + list(zip(args.kwonlyargs, args.kw_defaults))
+        pairs += [(a, None) for a in (args.vararg, args.kwarg) if a]
+        for arg, default in pairs:
+            parts = [n for n in (arg.annotation, default) if n is not None]
+            add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts), _pos(scope), outer=1)
+
+    def visit(node):
+        for child in ast.iter_child_nodes(node):
+            guards = _arm_guards(child, parents) if isinstance(child, ast.stmt) else ()
+            if isinstance(child, _SCOPES):
+                if isinstance(scope, ast.ClassDef):
+                    # Methods of the class assign self.attr; everything else is its own scope.
+                    for n in ast.walk(child):
+                        if isinstance(n, ast.stmt):
+                            for top in _header_nodes(n):
+                                for t in ast.walk(top):
+                                    if (isinstance(t, ast.Attribute) and isinstance(t.ctx, ast.Store)
+                                            and isinstance(t.value, ast.Name) and t.value.id == "self"):
+                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), _pos(n), outer=1, via=child)
+                continue
+            if isinstance(child, ast.stmt):
+                if isinstance(child, (ast.Import, ast.ImportFrom)):
+                    for alias in child.names:
+                        add(alias.asname or alias.name.split(".")[0],
+                            f"import {'.' * getattr(child, 'level', 0)}{getattr(child, 'module', None) or ''}"
+                            f":{alias.name} as {alias.asname}", set(), _pos(child), guards)
+                else:
+                    text, header = _header_dump(child), _header_nodes(child)
+                    stored = {name for top in header for name in _stores(top)}
+                    for name in stored:
+                        add(name, text, _uses(header), _pos(child), guards)
+                visit(child)
+            else:
+                visit(child)
+
+    visit(scope)
+    return definitions
+
+
+def _fingerprinter(tree, parents):
+    """fingerprint(node): the statement containing ``node`` plus the definitions of the names it
+    uses, closed over the names those definitions use. Names resolve innermost scope first
+    (function, enclosing functions/class, module); ``self.attr`` reads resolve to the
+    ``self.attr = ...`` stores in the enclosing class. Other statements of the function or
+    module, the rest of the file and line numbers are not part of the fingerprint."""
+    cache, definitions = {}, {}
+
+    def defs_of(scope):
+        if scope not in definitions:
+            definitions[scope] = _scope_definitions(scope, parents)
+        return definitions[scope]
+
+    def fingerprint(node):
+        statement = node
+        while statement in parents and not (isinstance(statement, _BLOCK_ITEMS)):
+            statement = parents[statement]
+        if statement in cache:
+            return cache[statement]
+        scopes, up = [], statement
+        while up in parents:
+            up = parents[up]
+            if isinstance(up, _SCOPES):
+                scopes.append(up)
+        scopes.append(tree)
+        texts, seen = set(), set()
+        queue = [(name, tuple(scopes), 0, _pos(statement)) for name in _uses(_header_nodes(statement))]
+        while queue:
+            name, chain, start, ref = queue.pop()
+            if (name, chain, start, ref) in seen:
+                continue
+            seen.add((name, chain, start, ref))
+            for index in range(start, len(chain)):
+                if index > start and isinstance(chain[index], ast.ClassDef) and not name.startswith("self."):
+                    continue  # class locals are not visible to nested function bodies
+                found = defs_of(chain[index]).get(name)
+                if found:
+                    for line, text, used, outer, via in found:
+                        # Same-scope definitions are tagged with their position relative to the reader.
+                        place = ("before " if line < ref else "after ") if index == 0 and line != (0, 0) else ""
+                        texts.add((chain[index].lineno if index < len(chain) - 1 else 0, line, place + text))
+                        if via is not None:
+                            # self.attr store: its right-hand names resolve in the defining method.
+                            sub = (via,) + chain[index:]
+                            queue.extend((n, sub, 0, line) for n in used)
+                        else:
+                            queue.extend((n, chain, min(index + outer, len(chain) - 1), ref) for n in used)
+                    break
+        own = "\n".join(g[0] for g in _arm_guards(statement, parents))
+        payload = own + "\n" + _header_dump(statement) + "\n--\n" + "\n".join(t[2] for t in sorted(texts, key=lambda t: (t[0], t[1], t[2])))
+        cache[statement] = sha256(payload.encode()).hexdigest()
+        return cache[statement]
+
+    return fingerprint
+
+
+def _line_fingerprint(text, lines, at):
+    """Configuration/shell site: the line plus the assignments of the variables it expands."""
+    pending, seen, picked = set(re.findall(r"\$\{?(\w+)", text)), set(), {}
+    while pending:
+        v = pending.pop()
+        seen.add(v)
+        for number, l in enumerate(lines):
+            if not l.lstrip().startswith("#") and re.match(rf"\s*(?:export\s+)?{re.escape(v)}\s*[=:]", l):
+                picked[number] = ("before " if number < at else "after ") + l.strip()
+                pending |= set(re.findall(r"\$\{?(\w+)", l)) - seen
+    definitions = [picked[n] for n in sorted(picked)]  # source order is part of the fingerprint
+    return sha256("\n".join([text.strip(), "--", *definitions]).encode()).hexdigest()
+
+
 def _reader_sites(path, source):
     """Find imports, candidate path expressions and *all* directory enumeration sites.
 
-    Unknown sites fail the guard. Reviewed non-readers and walks over external data
-    carry a scope fingerprint: changing the function or module path bindings requires
-    re-auditing it, including when an unchanged glob now points at a different root.
+    Unknown sites fail the guard. Every site carries a fingerprint of the statement that
+    contains it plus the definitions of the names that statement uses (assignments,
+    parameters and imports in the same function or module): retargeting the site, including
+    when an unchanged glob now points at a different root, requires re-auditing it, while an
+    unrelated edit in the same function or module does not.
     """
     if not path.endswith(".py"):
-        signature = sha256(source.encode()).hexdigest()
-        for line, text in enumerate(source.splitlines(), 1):
+        lines = source.splitlines()
+        for line, text in enumerate(lines, 1):
             if text.lstrip().startswith("#"):
                 continue
             if _CANDIDATE_REF.search(text) or re.search(r"\bfind\s+[^\n]*-(?:name|type)|\b(?:rglob|glob|walk|iterdir|listdir|scandir)\(", text):
                 yield {"file": path, "line": line, "kind": "configuration_or_shell",
-                       "expression": text.strip(), "scope_sha256": signature}
+                       "expression": text.strip(),
+                       "fingerprint": _line_fingerprint(text, lines, line - 1)}
         return
     tree = ast.parse(source, filename=path)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -631,19 +867,11 @@ def _reader_sites(path, source):
         alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "pathlib"
         for alias in node.names if alias.asname
     }
-    bindings = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign, ast.Import, ast.ImportFrom))]
-    binding_signature = "\n".join(ast.dump(n, include_attributes=False) for n in bindings)
-    signatures = {}
+    fingerprint = _fingerprinter(tree, parents)
 
     def site(node, kind, expression):
-        scope = node
-        while scope in parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            scope = parents[scope]
-        if scope not in signatures:
-            signature = ast.dump(scope, include_attributes=False) + "\n" + binding_signature
-            signatures[scope] = sha256(signature.encode()).hexdigest()
         return {"file": path, "line": node.lineno, "kind": kind,
-                "expression": expression, "scope_sha256": signatures[scope]}
+                "expression": expression, "fingerprint": fingerprint(node)}
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -714,12 +942,13 @@ def _inventory_candidates(root):
 
 
 def _reader_site_key(site):
-    return tuple(site[k] for k in ("file", "kind", "expression", "scope_sha256"))
+    return tuple(site[k] for k in ("file", "kind", "expression", "fingerprint"))
 
 
 def _reader_audit_digest(sites):
-    # Hash the same scope-bound keys previously stored in the full hit list.
-    # Line shifts/order do not change authority; additions/removals/scope edits do.
+    # Legacy compact format (one count and one digest over every non-reader), still accepted by
+    # _reader_guard_errors when an inventory carries "non_reader_audit". The committed inventory
+    # stores one "non_reader_sites" row per site instead, so concurrent edits do not collide.
     keys = sorted(_reader_site_key(site) for site in sites)
     payload = json.dumps(keys, separators=(",", ":"), ensure_ascii=True).encode()
     return {"count": len(keys), "sha256": sha256(payload).hexdigest()}
@@ -728,12 +957,16 @@ def _reader_audit_digest(sites):
 def _reader_guard_errors(sites, inventory, candidates):
     audited = {_reader_site_key(r): r
                for r in inventory["directory_walks_and_references"]}
+    # One reviewed non-reader row per site: a new or retargeted site has no row and is reported
+    # below as unaudited. A row whose site no longer exists is inert and never an error, so
+    # removing or moving code needs no inventory edit.
+    audited.update((_reader_site_key(r), r) for r in inventory.get("non_reader_sites", []))
     remaining = [s for s in sites if _reader_site_key(s) not in audited and not (
         s["file"] == "scripts/auto_deploy_dev_pair.py" and s["kind"] == "path_reference")]
     errors = []
     # Only the exact previously reviewed set may bypass candidate coverage.
     # Never accept a changed set or treat its new members as reviewed non-readers.
-    if _reader_audit_digest(remaining) == inventory.get("non_reader_audit"):
+    if "non_reader_audit" in inventory and _reader_audit_digest(remaining) == inventory["non_reader_audit"]:
         audited.update((_reader_site_key(s), {"disposition": "audited_non_reader"}) for s in remaining)
     elif "non_reader_audit" in inventory:
         errors.append("reviewed non-reader set changed; rerun and review the inventory audit")
@@ -937,7 +1170,10 @@ def _scope_edit(source, line):
 
 def test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201():
     """Replay of 2026-12-01 (#8157/#8158/#8161): enclosing-scope edits outside every delivery
-    path changed audited scope_sha256 values; the guard only ran on delivery diffs."""
+    path used to change the audited whole-function/module hash. Now such an edit leaves every
+    site fingerprint alone, while retargeting the site's own names still changes it.
+    (CI-READER-AUDIT-SITE-FINGERPRINT-20261202: the two ``replay(...)`` assertions that used to
+    expect an error for an unrelated scope edit now expect none; the retarget cases are added.)"""
     from scripts.component_boundary import classify_paths, load_manifest
 
     root = Path(__file__).resolve().parents[1]
@@ -947,15 +1183,16 @@ def test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201():
     capacity = "services/trade_journey/lifecycle_projector_capacity.py"
     managed_runs = "docs/deployment/evidence/lifecycle-projector/LIFECYCLE-PROJ-CAPACITY-001/managed-runs"
     status = "scripts/ai_status.py"
-    # The real audited rows: a retained_reader row and an ai_status.py site in non_reader_audit.
+    # The real audited rows: a retained_reader row and an ai_status.py non-reader site row.
     retained = [r for r in inventory["directory_walks_and_references"]
                 if r["file"] == capacity and r["expression"] == managed_runs]
     assert [(r["kind"], r["disposition"]) for r in retained] == [("path_reference", "retained_reader")]
+    assert all("line" not in r for r in inventory["directory_walks_and_references"] + inventory["non_reader_sites"])
     reader = next(s for s in live if _reader_site_key(s) == _reader_site_key(retained[0]))
-    audited = {_reader_site_key(r) for r in inventory["directory_walks_and_references"]}
     walk = next(s for s in live if s["file"] == status and s["kind"] == "walk"
                 and s["expression"] == "os.walk(directory)")
-    assert _reader_site_key(walk) not in audited  # covered only by the compact non_reader_audit
+    assert _reader_site_key(walk) in {_reader_site_key(r) for r in inventory["non_reader_sites"]}
+    assert "non_reader_audit" not in inventory
 
     # Selection: the diff touches no delivery path, and the guard step has no condition.
     classification = classify_paths(load_manifest(), [capacity, status])
@@ -964,18 +1201,143 @@ def test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201():
 
     def replay(*edits):
         sites = list(live)
-        for site in edits:
-            edited = _scope_edit((root / site["file"]).read_text(), site["line"])
+        for site, edit in edits:
+            edited = edit((root / site["file"]).read_text(), site["line"])
             sites = [s for s in sites if s["file"] != site["file"]] + list(_reader_sites(site["file"], edited))
         return _reader_guard_errors(sites, inventory, candidates)
 
+    def retarget_walk(source, line):  # the walked directory is now a repository tree
+        lines = source.splitlines(keepends=True)
+        lines.insert(line - 1, " " * (len(lines[line - 1]) - len(lines[line - 1].lstrip())) + "directory = Path('services')\n")
+        return "".join(lines)
+
+    def retarget_root(source, line):  # Path now resolves to another class
+        assert source.count("from pathlib import Path\n") == 1
+        return source.replace("from pathlib import Path\n", "from pathlib import PurePosixPath as Path\n")
+
     assert replay() == []
-    capacity_errors = replay(reader)
-    assert f"unaudited reader or changed reader scope: {capacity}:{retained[0]['line']}: {managed_runs}" in capacity_errors
-    assert replay(walk)[0] == "reviewed non-reader set changed; rerun and review the inventory audit"
-    both = replay(reader, walk)
-    assert "reviewed non-reader set changed; rerun and review the inventory audit" in both
+    assert replay((reader, _scope_edit), (walk, _scope_edit)) == []
+    assert any(e.startswith(f"unaudited reader or changed reader scope: {status}:")
+               for e in replay((walk, retarget_walk)))
+    assert any(e.startswith(f"unaudited reader or changed reader scope: {capacity}:")
+               for e in replay((reader, retarget_root)))
+    both = replay((reader, retarget_root), (walk, retarget_walk))
     assert any(e.startswith(f"unaudited reader or changed reader scope: {capacity}:") for e in both)
+    assert any(e.startswith(f"unaudited reader or changed reader scope: {status}:") for e in both)
+
+
+def _git_source(rev, path):
+    shown = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=Path(__file__).resolve().parents[1],
+                           capture_output=True, text=True)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+# Real 2026-12-01 merges that changed the audit under whole-scope hashing. Each edit left every
+# audited site's own statement and the definitions it uses alone, so no fingerprint changes.
+REPLAYED_MERGES = [
+    ("#8158", "8d01aaeb3", ["services/trade_journey/lifecycle_projector_capacity.py"]),
+    ("#8161", "2de60b769", ["services/control-plane/bff/personas/service.py"]),
+    ("#8157", "e2ea916a1", [".orchestrator/supervisor.py", "scripts/ai_status.py"]),
+    ("#8184", "6a7c1b22b", ["deploy/collector/collector_stack/bundle.py", "deploy/collector/collector_stack/pollers.py"]),
+    ("#8169 BFF-RISK-RUNTIME-CAPABILITY", "efd3bd5ee", ["services/control-plane/bff/personas/service.py"]),
+]
+
+
+@pytest.mark.parametrize("name,merge,files", REPLAYED_MERGES, ids=[m[0] for m in REPLAYED_MERGES])
+def test_real_20261201_merges_no_longer_change_site_fingerprints(name, merge, files):
+    before = [_git_source(merge + "^1", f) for f in files]
+    after = [_git_source(merge, f) for f in files]
+    if None in before + after:
+        pytest.skip(f"{merge} is not in this checkout's history")
+    assert before != after
+    for path, old, new in zip(files, before, after):
+        old_keys, new_keys = _site_keys_in_fresh_process(path, old), _site_keys_in_fresh_process(path, new)
+        assert old_keys, "the file carries audited sites"
+        assert new_keys - old_keys == set(), f"{name} added or retargeted a site in {path}"
+
+
+# Parsing an 800 KB module peaks at tens of MiB. Done in this pytest process the high-water
+# mark is inherited by every later forked child and breaks the memory bound that
+# test_dev_release_artifacts measures through resource.RUSAGE_CHILDREN, so each parse runs in
+# its own short-lived interpreter.
+_SITE_KEYS_CHILD = (
+    "import importlib.util, json, sys\n"
+    "spec = importlib.util.spec_from_file_location('_site_keys_child', sys.argv[1])\n"
+    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+    "src = sys.stdin.read()\n"
+    "print(json.dumps(sorted(m._reader_site_key(x) for x in m._reader_sites(sys.argv[2], src))))\n"
+)
+
+
+def _site_keys_in_fresh_process(path, source):
+    done = subprocess.run([sys.executable, "-c", _SITE_KEYS_CHILD, str(Path(__file__).resolve()), path],
+                          input=source, capture_output=True, text=True, check=True)
+    return {tuple(k) for k in json.loads(done.stdout.strip().splitlines()[-1])}
+
+
+def test_site_fingerprint_binds_statement_and_names_it_uses_only():
+    base = (
+        "from pathlib import Path\nimport os\nOTHER = Path('/srv')\n\n"
+        "def read(label, root: Path):\n    unrelated = 1\n    base = root / 'data'\n"
+        "    return [p for p in base.rglob('*.py')]\n\n"
+        "def elsewhere():\n    return 1\n"
+    )
+    def prints(source):
+        return {(s["expression"], s["fingerprint"]) for s in _reader_sites("services/example/runtime.py", source)}
+    reference = prints(base)
+    assert len(reference) == 1
+    # Unrelated edits: another statement in the function, another function, another module binding,
+    # line shifts and an unused import.
+    for unrelated in (
+        base.replace("unrelated = 1", "unrelated = 2\n    extra = []"),
+        base.replace("return 1", "return 2"),
+        base.replace("OTHER = Path('/srv')", "OTHER = Path('/opt')"),
+        "# header\n\n" + base,
+        base.replace("import os\n", "import os\nimport sys\n"),
+    ):
+        assert prints(unrelated) == reference
+    # Retargets: the root, the parameter's meaning, the import the walk's names come from.
+    for retargeted in (
+        base.replace("root / 'data'", "root / 'services'"),
+        base.replace("root: Path", "root: Path = Path('services')"),
+        base.replace("from pathlib import Path", "from pathlib import PurePath as Path"),
+        base.replace("rglob('*.py')", "rglob('*')"),
+    ):
+        assert prints(retargeted) != reference
+    # Module-level site: bound to its own names, not the whole module.
+    module = "from pathlib import Path\nROOT = Path('/data')\nUNRELATED = 1\nFILES = list(ROOT.glob('*.json'))\n"
+    original = {(s["expression"], s["fingerprint"]) for s in _reader_sites("services/example/m.py", module)}
+    edited = {(s["expression"], s["fingerprint"]) for s in _reader_sites("services/example/m.py", module.replace("UNRELATED = 1", "UNRELATED = 2\nMORE = 3"))}
+    moved = {(s["expression"], s["fingerprint"]) for s in _reader_sites("services/example/m.py", module.replace("/data", "services"))}
+    assert original == edited and original != moved
+    # self.attr reads are bound to the class's stores.
+    klass = "from pathlib import Path\nclass C:\n    def __init__(self):\n        self.root = Path('/data')\n    def run(self):\n        return self.root.glob('*.json')\n"
+    assert prints(klass) != prints(klass.replace("/data", "services"))
+    # Configuration/shell site: the line and the variables it expands.
+    shell = "DIR=/data\nfind $DIR -name '*.py'\n"
+    shell_prints = lambda src: {s["fingerprint"] for s in _reader_sites("deploy/x.sh", src)}
+    assert shell_prints(shell) == shell_prints(shell + "echo unrelated\n")
+    assert shell_prints(shell) != shell_prints(shell.replace("/data", "services"))
+
+
+def test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent():
+    root = Path(__file__).resolve().parents[1]
+    inventory = json.loads((root / BUILD_INPUT_INVENTORY).read_text())
+    rows = inventory["non_reader_sites"]
+    keys = [_reader_site_key(r) for r in rows]
+    assert keys == sorted(keys) and len(set(keys)) == len(keys)
+    assert all(set(r) == {"file", "kind", "expression", "fingerprint", "disposition"} for r in rows)
+    retained_keys = [_reader_site_key(r) for r in inventory["directory_walks_and_references"]]
+    assert retained_keys == sorted(retained_keys) and len(set(retained_keys)) == len(retained_keys)
+    # Two pull requests changing different sites add rows in different files, each independently
+    # accepted; dropping an unrelated row never makes another site unaudited.
+    sites = list(_live_repository_reader_sites())
+    first, last = rows[0], rows[-1]
+    without_last = dict(inventory, non_reader_sites=rows[:-1])
+    errors = _reader_guard_errors(sites, without_last, [])
+    assert len(errors) >= 1 and all(last["file"] in e for e in errors)
+    stale = dict(inventory, non_reader_sites=rows + [dict(first, expression="services/gone/runtime.py")])
+    assert _reader_guard_errors(sites, stale, []) == []
 
 
 @pytest.mark.parametrize("source", [
@@ -1928,3 +2290,108 @@ def test_reader_audit_adds_at_most_three_reads_on_non_build_input_only_candidate
         or f"/check-runs/{JOB_8197}/annotations" in p
     ]
     assert len(audit_paths) == 3
+
+
+def test_site_fingerprint_preserves_binding_order_and_control_dependencies():
+    def prints(path, source):
+        return {s["fingerprint"] for s in _reader_sites(path, source)}
+    swapped_a = "from pathlib import Path\ndef read():\n    root = Path('services')\n    root = Path('/data')\n    return list(root.glob('*.py'))\n"
+    swapped_b = "from pathlib import Path\ndef read():\n    root = Path('/data')\n    root = Path('services')\n    return list(root.glob('*.py'))\n"
+    assert prints("services/x/r.py", swapped_a) != prints("services/x/r.py", swapped_b)
+    guard_false = "from pathlib import Path\ndef read():\n    root = Path('/data')\n    if False:\n        root = Path('services')\n    return list(root.glob('*.py'))\n"
+    assert prints("services/x/r.py", guard_false) != prints("services/x/r.py", guard_false.replace("if False", "if True"))
+    shell_a = "BASE=/data\nDIR=$BASE\nfind $DIR -name '*.py'\n"
+    shell_b = shell_a.replace("/data", "services")
+    assert prints("scripts/x.sh", shell_a) != prints("scripts/x.sh", shell_b)
+    shell_c = "DIR=$BASE\nBASE=/data\nfind $DIR -name '*.py'\n"
+    assert prints("scripts/x.sh", shell_a) != prints("scripts/x.sh", shell_c)
+
+
+def test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    # R1: the walk's root is reassigned after the reader instead of before it.
+    before = head + "def f():\n    root = Path('/data')\n    files = list(root.glob('*.py'))\n    root = Path('/app/services')\n    return files\n"
+    after = head + "def f():\n    root = Path('/data')\n    root = Path('/app/services')\n    files = list(root.glob('*.py'))\n    return files\n"
+    assert prints(before) != prints(after)
+    # R2: the retargeting assignment moves from the taken arm to the other arm.
+    body = head + "def f():\n    root = Path('/data')\n    if True:\n        root = Path('/app/services')\n    else:\n        pass\n    return list(root.glob('*.py'))\n"
+    orelse = head + "def f():\n    root = Path('/data')\n    if True:\n        pass\n    else:\n        root = Path('/app/services')\n    return list(root.glob('*.py'))\n"
+    assert prints(body) != prints(orelse)
+    # R3: a comprehension target does not shadow the module binding.
+    module = head + "root = Path('/data')\ndef read():\n    unused = [root for root in []]\n    return list(root.glob('*.py'))\n"
+    assert prints(module) != prints(module.replace("/data", "/app/services"))
+
+
+def test_comprehension_and_lambda_locals_are_not_enclosing_dependencies():
+    def keys(source):
+        return {_reader_site_key(s) for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    comp = head + "def f():\n    root = Path('/data')\n    roots = [Path('/data')]\n    return [list(root.glob('*.py')) for root in roots]\n"
+    # the outer ``root`` is shadowed by the comprehension target: editing it is unrelated
+    assert keys(comp) == keys(comp.replace("root = Path('/data')", "root = Path('/unrelated')"))
+    # the outermost iterable is evaluated in the enclosing scope: retargeting it still changes the key
+    assert keys(comp) != keys(comp.replace("roots = [Path('/data')]", "roots = [Path('/app/services')]"))
+    lam = head + "def f():\n    root = Path('/data')\n    return (lambda root: list(root.glob('*.py')))(Path('/x'))\n"
+    assert keys(lam) == keys(lam.replace("root = Path('/data')", "root = Path('/unrelated')"))
+    # a free name inside the comprehension body still binds to the enclosing definition
+    free = head + "def f():\n    base = Path('/data')\n    return [list(base.glob('*.py')) for _ in range(2)]\n"
+    assert keys(free) != keys(free.replace("/data", "/app/services"))
+
+
+def test_site_fingerprint_keeps_statement_order_on_one_line():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    external = head + "def f():\n    root = Path('/data')\n    files = list(root.glob('*.py')); root = Path('/app/services')\n    return files\n"
+    retarget = head + "def f():\n    root = Path('/data')\n    root = Path('/app/services'); files = list(root.glob('*.py'))\n    return files\n"
+    assert prints(external) != prints(retarget)
+    ab = head + "def f():\n    root = Path('/a'); root = Path('/b'); return list(root.glob('*.py'))\n"
+    ba = head + "def f():\n    root = Path('/b'); root = Path('/a'); return list(root.glob('*.py'))\n"
+    assert prints(ab) != prints(ba)
+    # absolute source locations are not part of the fingerprint
+    assert prints(ab) == prints(head + "\n\n" + ab[len(head):])
+
+
+def _keys(path, source):
+    return {_reader_site_key(s) for s in _reader_sites(path, source)}
+
+
+@pytest.mark.parametrize("before, after", [
+    # R1: an assignment moving across an unchanged shell reader changes the root it reads.
+    ("DIR=/data\nfind $DIR -name '*.py'\nDIR=/app/services\n",
+     "DIR=/data\nDIR=/app/services\nfind $DIR -name '*.py'\n"),
+])
+def test_shell_assignment_crossing_unchanged_reader_changes_fingerprint(before, after):
+    assert _keys("scripts/example.sh", before) != _keys("scripts/example.sh", after)
+
+
+def test_shell_unrelated_line_shift_keeps_fingerprint():
+    base = "DIR=/data\nfind $DIR -name '*.py'\n"
+    assert _keys("scripts/example.sh", base) == _keys("scripts/example.sh", "# x\necho hi\n" + base + "echo bye\n")
+
+
+@pytest.mark.parametrize("old, new", [
+    # R2: parameter defaults evaluate outside the function's own locals.
+    ("from pathlib import Path\nROOT=Path('/data')\ndef read(root=ROOT):\n    ROOT='unused'\n    return list(root.glob('*.py'))\n",
+     "from pathlib import Path\nROOT=Path('/app/services')\ndef read(root=ROOT):\n    ROOT='unused'\n    return list(root.glob('*.py'))\n"),
+    # R2: a bare name in a method skips class locals and reads the module global.
+    ("from pathlib import Path\nROOT=Path('/data')\nclass C:\n    ROOT='unused'\n    def read(self):\n        return list(ROOT.glob('*.py'))\n",
+     "from pathlib import Path\nROOT=Path('/app/services')\nclass C:\n    ROOT='unused'\n    def read(self):\n        return list(ROOT.glob('*.py'))\n"),
+])
+def test_definition_dependencies_resolve_in_python_lexical_environment(old, new):
+    assert _keys("scripts/example.py", old) != _keys("scripts/example.py", new)
+
+
+def test_self_attr_store_rhs_names_resolve_in_defining_method():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/example/m.py", source)}
+    base = (
+        "from pathlib import Path\nclass C:\n    def read(self):\n        root = Path('/data')\n"
+        "        self.root = root\n        return list(self.root.glob('*.py'))\n"
+    )
+    # Same-method retarget of the root changes the fingerprint.
+    assert prints(base) != prints(base.replace("/data", "/app/services"))
+    # An unrelated local edit in the method keeps it stable.
+    assert prints(base) == prints(base.replace("self.root = root\n", "self.root = root\n        unrelated = 1\n"))
