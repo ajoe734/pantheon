@@ -13,8 +13,8 @@
   },
   "register_class": "RC2 discovery",
   "status": "generation_2_source_validated; dev_research_integration_order_fixed; independent_exact_head_review_pending; hosted_acceptance_pending",
-  "recorded_at": "2026-12-02T12:10:45+00:00",
-  "source_base": "69c00cf5eae7564b4875210ba7c7ae0daf7e10a2",
+  "recorded_at": "2026-12-02T12:34:03+00:00",
+  "source_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
   "behavior": {
     "selection": "governed_market_dataset.select_market_symbols: boundary.liquidity descending, symbol ascending on ties; default n=60. dataset_for / resolve_governed_dataset default, scheduled evaluation, companions and distillation binding share this function.",
     "explicit_symbols": "Explicit dataset lists retain their previous matching, bounds and companion behavior. Their selection metadata says explicit_symbols.",
@@ -235,6 +235,46 @@
       "passed": 54,
       "seconds": 26.35,
       "context": "Post-fix distillation controller binding tests confirming shared governed liquidity selection."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 420 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "exit_code": 0,
+      "passed": 6,
+      "seconds": 198.04,
+      "context": "Post-merge focused card admission production integration suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827 (merge commit 611198f6bccbe85001137872c601fd878d5b60b1)."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/research/tests/test_hypothesis_card_gate_candidate.py services/research/alpha_replication/test_card_production_wiring.py",
+      "exit_code": 0,
+      "passed": 56,
+      "seconds": 103.67,
+      "context": "Post-merge governed selection, compiled-card binding, and whole-market card wiring suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_controller.py",
+      "exit_code": 0,
+      "passed": 54,
+      "seconds": 41.2,
+      "context": "Post-merge distillation controller binding suite on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_candidate_pool.py services/source_ingestion/tests/test_candidate_pool_market_feed.py",
+      "exit_code": 0,
+      "passed": 62,
+      "seconds": 20.71,
+      "context": "Post-merge candidate pool grammar and paper market feed tests on dev 26a2ba2f6126064272bc1f33b293d083ff33f827."
+    },
+    {
+      "generation": 2,
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "exit_code": 0,
+      "passed": 1,
+      "seconds": 6.67,
+      "context": "Isolated post-merge verification of the out-of-scope registry CPU-ratio test that flaked at 66.9% in PR #8266 CI run 46878746623 / job 143452130675."
     }
   ],
   "test_coverage": {
@@ -308,6 +348,10 @@
     {
       "finding": "Registry whole-table retention remains uncapped in the existing storage manifest.",
       "disposition": "Existing RC3 WP3.1; no new writer and no retention-policy change in this task."
+    },
+    {
+      "finding": "PR #8266 Branch CI Gate Service suites (misc) (run 46878746623 / job 143452130675 on prior approved head bab192e9b48956778760e9ea1ede3bb7b7e6b683) failed only on out-of-scope services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families with AssertionError: Expected >= 70% CPU reduction for default first page, got 66.9% (legacy=413.35ms, bounded=136.64ms) (725 passed, 21 skipped). That test asserts a 3-iteration time.process_time() ratio on a shared CI runner and is disjoint from PR #8266's diff (test_card_admission_production_integration.py:342 and evidence.json); it passed locally in 6.67s on the merged head.",
+      "disposition": "Out-of-scope residual finding surfaced in handoff for coordinator attachment to the existing CI required-check timing/CPU-ratio flake class (docs/operations/problem-register.md, same class as CI-PERSONA-LIST-CPU-RATIO-20261128 / TEST-WALL-CLOCK-BOUNDS-DETERMINISTIC); neither services/registry/test_strategy_summary_page_bounded.py nor docs/operations/problem-register.md is modified by this task."
     }
   ],
   "review_admission": {
@@ -331,7 +375,25 @@
     "reopened_at": "2026-12-02T11:59:39Z",
     "owner": "Antigravity",
     "reviewer": "Codex",
-    "dev_base": "69c00cf5eae7564b4875210ba7c7ae0daf7e10a2",
+    "dev_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+    "ci_red_reopen_refresh": {
+      "reopened_at": "2026-12-02T12:20:41Z",
+      "prior_approved_head": "bab192e9b48956778760e9ea1ede3bb7b7e6b683",
+      "prior_dev_base": "69c00cf5eae7564b4875210ba7c7ae0daf7e10a2",
+      "ci_run_id": 46878746623,
+      "failing_job_id": 143452130675,
+      "failing_job_name": "Service suites (misc)",
+      "failing_job_url": "https://github.com/ajoe734/pantheon/actions/runs/46878746623/job/143452130675",
+      "failing_test": "services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "failure_message": "AssertionError: Expected >= 70% CPU reduction for default first page, got 66.9% (legacy=413.35ms, bounded=136.64ms)",
+      "service_suites_misc_summary": "725 passed, 21 skipped, 1 failed",
+      "unrelated_to_pr_diff": true,
+      "local_repro_passed": true,
+      "local_repro_seconds": 6.67,
+      "refresh_merge_commit": "611198f6bccbe85001137872c601fd878d5b60b1",
+      "refreshed_dev_base": "26a2ba2f6126064272bc1f33b293d083ff33f827",
+      "note": "Refreshed branch onto current origin/dev (26a2ba2f6126064272bc1f33b293d083ff33f827) with no force-push and re-validated scoped integration, governed selection, distillation, candidate pool, and market feed suites plus the out-of-scope registry timing test. Recorded the CI timing flake as a residual finding in both this manifest and the handoff."
+    },
     "readback_ref": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/dev-research-8255-card-symbol-order-20261202.mna72uur/readback.json",
     "readback_sha256": "c25b42b75048010872dd7297aaeb2180337c3f7a4dd035cc01c6e36efa894560",
     "repeated_dev_failures": [
