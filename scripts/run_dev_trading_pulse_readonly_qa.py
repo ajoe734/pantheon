@@ -100,8 +100,9 @@ def _is_probe(persona: Mapping[str, Any]) -> bool:
     root = str(Path(__file__).resolve().parents[1])
     if root not in sys.path:
         sys.path.insert(0, root)
+    from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source  # noqa: PLC0415
     from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona  # noqa: PLC0415
-    return bool(is_probe_or_test_persona(persona))
+    return bool(non_trading_identity_source(persona) or is_probe_or_test_persona(persona))
 
 
 Probe = Callable[[Mapping[str, Any]], bool]
