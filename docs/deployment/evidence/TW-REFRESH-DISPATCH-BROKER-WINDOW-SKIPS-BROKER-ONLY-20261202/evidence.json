@@ -6,19 +6,30 @@
   "reviewer": "Claude",
   "independent_review": {
     "status": "pending",
-    "authority": "Canonical exact-head handoff and assigned Claude review; this owner manifest is not approval. Prior approval at 2e3573fb118d54bd837ff37282f10d380accb34d does not carry to the refreshed head."
+    "authority": "Canonical exact-head handoff and assigned Claude review; this owner manifest is not approval. Prior approvals at 2e3573fb118d54bd837ff37282f10d380accb34d and 58b0ddd95102e204881f9891759c2cdde181ed28 do not carry to the conflict-resolved head."
   },
   "problem_class": "RC3 / WP3.1 / WP3.3 tw_broker_top whole-market, market-data owner cb4f6795",
-  "base_commit": "b509b59f5d030f9ee6cbdf4563322965c42cc790",
-  "prior_base_commit": "03152507ee1dc5082545de37e78b81cfd108f933",
+  "base_commit": "d0718c824276108f90643b8d0add349b6a109549",
+  "prior_base_commits": [
+    "03152507ee1dc5082545de37e78b81cfd108f933",
+    "b509b59f5d030f9ee6cbdf4563322965c42cc790"
+  ],
   "anchor_commit": "9ff54f00d",
-  "prior_approved_head": "2e3573fb118d54bd837ff37282f10d380accb34d",
-  "base_sync_merge_commit": "13f25d93e",
+  "prior_approved_heads": [
+    "2e3573fb118d54bd837ff37282f10d380accb34d",
+    "58b0ddd95102e204881f9891759c2cdde181ed28"
+  ],
+  "base_sync_merge_commit": "287777f5466f0b67811552b93203c6cc34e10d69",
+  "merge_conflict_remediation": {
+    "pr_number": 8219,
+    "return_reason": "exact-head-merge-conflict after sibling PR #8209 (SOURCE-BROKER-REFRESH-DISPATCH-WINDOW-20261202, ead5e9ca3) merged into dev",
+    "resolution": "Merged origin/dev d0718c824276108f90643b8d0add349b6a109549 (including PR #8209 ead5e9ca3) cleanly in 287777f54, preserving 100% of PR #8209's pre-lease admission, plan_run broker/egress suppression, dedicated 11:30Z/13:30Z 3900s lease checks, force-bypass protection, and fixed-clock tests. Composed this task's remaining contract on top: added --step-reason and BROKER_WINDOW_CLOSED_REASON to scripts/tw_refresh_outcome_summary.py, wired the Summarize refresh outcomes step in .github/workflows/dev-tw-market-refresh.yml to emit --step-reason 'finmind_refresh=broker window closed: quiet or market window' when a dispatched (or broker-schedule) run skips finmind_refresh due to a closed window (leaving morning/afternoon non-broker crons unlabeled), aligned the in-step --broker-step-window fallback outcome JSON and stdout to the same exact reason string, added end-to-end tests for exact 23:30Z/00:25Z/10:50Z dev-host timer dispatches and real workflow summary execution, and preserved PR #8209's WP3.1/WP3.3 register record while composing this task's follow-on entry."
+  },
   "ci_return_remediation": {
     "pr_number": 8219,
     "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46782632020",
     "smoke_acceptance_job": "https://github.com/ajoe734/pantheon/actions/runs/46782632020/job/143126686357",
-    "smoke_acceptance_cause": "Two fixture-clock failures in services/source_ingestion/tests/test_hypothesis_compiler.py (test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_metric, test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry_and_metric), already fixed on origin/dev by PR #8211 (b509b59f5, CI-L2-HOSTED-PROBE-FIXTURE-CLOCK-20261202). Resolved by merging origin/dev b509b59f5 into this task branch.",
+    "smoke_acceptance_cause": "Two fixture-clock failures in services/source_ingestion/tests/test_hypothesis_compiler.py, fixed on origin/dev by PR #8211 (b509b59f5, CI-L2-HOSTED-PROBE-FIXTURE-CLOCK-20261202).",
     "service_suites_misc_job": "https://github.com/ajoe734/pantheon/actions/runs/46782632020/job/143126686355",
     "service_suites_misc_cause": "Single unrelated load-sensitive CPU-ratio failure in services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families (got 67.5% vs >= 70%, legacy=664.31ms, bounded=215.71ms); file is outside task scope and unchanged by PR #8219. Passed locally (1 passed in 6.62s) and recorded as a residual finding for RC1 required-check timing-flake disposition."
   },
@@ -26,101 +37,67 @@
     "failed_timer_run": "https://github.com/ajoe734/pantheon/actions/runs/46770364252",
     "observed_at": "2026-12-01T23:30:07Z",
     "operator_approved_stopgap_run": "https://github.com/ajoe734/pantheon/actions/runs/46780799392",
-    "cause": "An empty workflow_dispatch schedule took the 155-minute broker admission budget and returned 75 before lease acquisition, suppressing official refresh."
+    "cause": "An empty workflow_dispatch schedule took the 155-minute broker admission budget and returned 75 before lease acquisition, suppressing official refresh. Sibling PR #8209 landed pre-lease admission and plan_run broker suppression, but left the workflow job summary reason empty when finmind_refresh is skipped by if: and emitted quiet_or_market_window instead of 'broker window closed: quiet or market window' on the in-step re-check path."
   },
   "source_contract": {
-    "dispatch_lease": "Empty dispatch schedule never invokes the broker-window pre-lease gate. Existing shared lease acquisition and heartbeat ownership remain authoritative.",
-    "dispatch_broker": "Immediately before broker refresh, check current UTC against the existing collection window with 900s short profile plus 600s restore. A closed window exits the broker step successfully with the existing connector outcome status skipped and exact reason broker window closed: quiet or market window. Non-window probe errors remain failures.",
-    "open_dispatch": "480s broker collection, 900s bounded profile, existing step/runtime/egress plan unchanged.",
+    "dispatch_lease": "Empty dispatch schedule never invokes the broker-window pre-lease gate (preserved from #8209). Existing shared lease acquisition and heartbeat ownership remain authoritative.",
+    "dispatch_broker": "plan_run evaluates broker_window_open with the 900s short profile plus 600s restore budget and excludes tw-finmind-broker-daily-report (and storage.googleapis.com egress) when closed, skipping finmind_refresh via workflow if:. The in-step --broker-step-window defense-in-depth re-check and the Summarize refresh outcomes step both record status skipped with exact reason 'broker window closed: quiet or market window' without counting it as a failure. Non-window probe errors remain fail-closed failures.",
+    "open_dispatch": "480s broker collection, 900s bounded profile, existing step/runtime/egress plan unchanged (verified at 10:50Z).",
     "broker_only_schedule": "30 11,13 * * 1-5 retains its pre-lease persisted-completion probe and 3900s window admission; a delayed closed window still exits 75 before lease. Dedicated 2400s collection and 2820s profile unchanged.",
     "official_steps": "Official market stays first, then TAIFEX, broker and chip; dispatch broker skip does not suppress official TWSE/TPEx/TAIFEX, chip, fundamentals or steady restore.",
-    "summary": "Existing evaluator accepts skipped connector outcome, shows its reason, and still fails other failed/missing outcomes.",
+    "summary": "evaluate() accepts optional --step-reason ID=REASON for ok steps so if:-skipped closed-window broker runs display 'broker window closed: quiet or market window' in the job summary table while morning/afternoon non-broker crons remain unlabeled and failed/missing outcomes still fail.",
     "scope_boundary": "No collector, schedule, timer, lease authority, hosted deployment, provider credential, paper/live or capital changes."
   },
   "regression_before": {
-    "command": "timeout 60 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q -k 'dispatch_broker_window or dispatch_window_skips' --disable-warnings",
-    "fixture": "Baseline workflow and summary from origin/dev commit 03152507ee1dc5082545de37e78b81cfd108f933 copied to a temporary directory with final regression tests; local transport/deployment stubs only.",
-    "result": "4 failed, 2 passed, 222 deselected in 3.49s",
-    "exit_code": 1,
-    "expected_failures": "Direct CLI and actual workflow shell at 23:30Z and 00:25Z return 75 before the lease marker. The two 10:50Z cases pass."
+    "historical_pre_8209": {
+      "base_commit": "03152507ee1dc5082545de37e78b81cfd108f933",
+      "result": "4 failed, 2 passed, 222 deselected in 3.49s (exit 1); 23:30Z and 00:25Z dispatches returned 75 before lease acquisition."
+    },
+    "current_origin_dev": {
+      "command": "git archive origin/dev -- .github/workflows/dev-tw-market-refresh.yml scripts services | tar -x -C $TMP/wt && copy final test files && PYTHONPATH=$TMP/wt timeout 60 $PANTHEON_DEPENDENCY_PYTHON -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q -k 'dispatch_timer_slots or summary_step_reason' --disable-warnings --tb=short",
+      "base_commit": "d0718c824276108f90643b8d0add349b6a109549",
+      "result": "5 failed, 2 passed, 245 deselected in 6.18s",
+      "exit_code": 1,
+      "expected_failures": "On current origin/dev (after #8209), the 23:30Z and 00:25Z end-to-end workflow summary runs produce an empty reason cell instead of 'broker window closed: quiet or market window', CLI --broker-step-window prints 'quiet or market window' without the 'broker window closed:' prefix, and --step-reason / BROKER_WINDOW_CLOSED_REASON do not exist. The two 10:50Z open-window cases pass."
+    }
   },
   "validation": [
-    {
-      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-      "result": "53 passed in 66.01s; subsequent new probe-error test validated separately",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py -q --disable-warnings",
-      "result": "23 passed in 4.37s",
-      "exit_code": 0
-    },
-    {
-      "command": "python3 scripts/check_storage_manifest.py",
-      "result": "passed=true, failures=[], 382 entries",
-      "exit_code": 0
-    },
     {
       "command": "python3 scripts/dev/provision_python_distribution.py",
       "result": "Checkout-scoped .venv-pantheon provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON; imports verified from foreign cwd without PYTHONPATH.",
       "exit_code": 0
     },
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'broker or finmind or dispatch' --disable-warnings",
-      "result": "36 passed, 139 deselected in 10.24s",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py scripts/test_dev_tw_market_refresh_workflow.py -q -k 'dispatch_timer_slots or summary_step_reason or morning_cron_broker_skip or dispatch_window_probe_error or taipei_0730 or pantheon_refresh_now or broker_lease_and_step_window' --disable-warnings",
+      "result": "34 passed, 218 deselected in 15.48s on merged origin/dev d0718c824.",
       "exit_code": 0
     },
     {
-      "command": "timeout 60 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q -k 'dispatch_window' --disable-warnings",
-      "result": "4 passed, 50 deselected in 3.73s; covers closed/open dispatch shell and unexpected probe error.",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'broker or finmind or dispatch or summary_step_reason' --disable-warnings",
+      "result": "52 passed, 139 deselected in 10.40s on merged origin/dev d0718c824.",
       "exit_code": 0
     },
     {
-      "command": "bash -n on every run body loaded from .github/workflows/dev-tw-market-refresh.yml; git diff --check",
-      "result": "14 shell bodies passed; no diff whitespace errors",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py -q --disable-warnings",
+      "result": "23 passed in 4.07s on merged origin/dev d0718c824.",
       "exit_code": 0
     },
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py -q --disable-warnings",
-      "result": "77 passed in 68.40s; final workflow suite (54) plus unchanged per-symbol collector suite (23).",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+      "result": "61 passed in 73.90s on merged origin/dev d0718c824 (covers all PR #8209 workflow proofs plus 23:30Z/00:25Z/10:50Z timer slots, real workflow summary step reason, morning-cron non-labeling, and fail-closed probe error).",
       "exit_code": 0
     },
     {
-      "command": "timeout 600 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py -q --disable-warnings",
-      "result": "175 passed, 1 warning in 315.46s; supplemental full refresh suite.",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py -q --disable-warnings",
-      "result": "77 passed in 69.67s on merged origin/dev b509b59f5 (commit 13f25d93e).",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'broker or finmind or dispatch' --disable-warnings",
-      "result": "36 passed, 139 deselected in 9.39s on merged origin/dev b509b59f5 (commit 13f25d93e).",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_hypothesis_compiler.py -q --disable-warnings",
-      "result": "58 passed, 2 warnings in 6.56s on merged origin/dev b509b59f5 (commit 13f25d93e); confirms PR #8211 Smoke acceptance fix.",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest services/registry/test_strategy_summary_page_bounded.py -q -k test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families --disable-warnings",
-      "result": "1 passed, 30 deselected, 1 warning in 6.62s; confirms Service suites (misc) CI failure is an unrelated load-sensitive flake on unchanged dev code.",
-      "exit_code": 0
-    },
-    {
-      "command": "python3 scripts/check_storage_manifest.py && git diff origin/dev --check && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto && bash -n on all 14 workflow shell bodies",
-      "result": "passed=true (382 entries), no whitespace errors, trailers valid, 14 shell bodies passed.",
+      "command": "python3 scripts/check_storage_manifest.py && bash -n on all 14 workflow shell bodies && git diff origin/dev --check",
+      "result": "passed=true (382 entries, 0 failures), 14 shell bodies passed bash -n, no diff whitespace errors.",
       "exit_code": 0
     }
   ],
   "runtime_storage_acceptance": {
-    "cadence": "No new schedule/timer/job. Existing dispatch timer slots 23:30Z, 00:25Z and 10:50Z; dedicated collection 11:30Z/13:30Z weekdays. One pure local window check per dispatched broker step.",
-    "closed_window_cost": "0 broker requests, 0 broker SSH/transport/deploy calls; skip receipt replaces the existing finmind-broker-refresh-outcome.json in RUNNER_TEMP.",
-    "skip_receipt_size_count": "One fixed JSON object under 512 bytes per run, independent of 2000-2600 traded symbols. Existing artifact path and upload count, no new persistent store.",
-    "growth_per_day": "At most 3 x512 B =1536 B/day for the three timer dispatch skip receipts (normally two closed slots); manual runs add at most 512 B/run.",
+    "cadence": "No new schedule/timer/job. Existing dispatch timer slots 23:30Z, 00:25Z and 10:50Z; dedicated collection 11:30Z/13:30Z weekdays. Summary step only passes one bounded CLI string argument (--step-reason) in memory.",
+    "closed_window_cost": "0 broker requests, 0 broker SSH/transport/deploy calls; storage.googleapis.com omitted from bounded egress when plan_run closes the broker window; in-step fallback receipt replaces the existing finmind-broker-refresh-outcome.json in RUNNER_TEMP.",
+    "skip_receipt_size_count": "One fixed JSON object under 512 bytes per fallback skip (0 extra bytes when skipped at workflow if:), independent of 2000-2600 traded symbols. Existing artifact path and upload count, no new persistent store.",
+    "growth_per_day": "At most 3 x 512 B = 1536 B/day for the three timer dispatch skip receipts (normally 0 B on the if:-skip path); manual runs add at most 512 B/run.",
     "cap_and_cleanup": "Runner temp is job-scoped. Existing tw-refresh-outcome artifact inherits the repository 90-day retention; <=138240 B for 90 days of three skip receipts/day, excluding archive overhead, with the same upload artifact/file count. No cleanup job added.",
     "retention_readback": {
       "command": "gh api repos/ajoe734/pantheon/actions/permissions/artifact-and-log-retention",
@@ -129,20 +106,20 @@
         "maximum_allowed_days": 90
       }
     },
-    "existing_registered_writer": "docs/operations/storage-manifest.json: FinMind whole-market daily broker top-20, cursor and rolling quota ledger entries. This fix only adds skip output on an existing outcome path; no new persistent writer.",
+    "existing_registered_writer": "docs/operations/storage-manifest.json: FinMind whole-market daily broker top-20, cursor and rolling quota ledger entries. This fix adds no persistent writer.",
     "collector_budget": "Existing keyed limit 6 MB/session, 750 calendar days (~500 sessions <=3 GB plus pinned exceptions), receipts newest 750 x16 KiB, cursor 10 x256 KiB. Existing retention sweeper, atomic replacement and superseded-generation cleanup unchanged."
   },
   "hosted_acceptance": {
     "status": "pending_after_merge",
     "write_authority": "Read-only observation only. Worker did not dispatch workflows, deploy, alter hosted state or run collectors.",
-    "required_timer_proof": "First 23:30Z dev-host workflow_dispatch after merge on a head containing the fix: record run id/head; Acquire shared dev environment lease success; official market, TAIFEX and chip step success; broker outcome status skipped with broker window closed: quiet or market window; summary passes for this skip. Do not claim a failed overall run passed.",
+    "required_timer_proof": "First 23:30Z dev-host workflow_dispatch after merge on a head containing the fix: record run id/head; Acquire shared dev environment lease success; official market, TAIFEX and chip step success; broker step skipped with job summary reason 'broker window closed: quiet or market window'; summary passes for this skip. Do not claim a failed overall run passed.",
     "required_broker_schedule_proof": "Record the next 11:30Z broker-only scheduled run after merge, exact head, preflight completion/window/lease outcomes, broker and summary outcomes (including legitimate already-complete or closed-window refusal).",
     "read_only_commands": [
       "gh run list --workflow dev-tw-market-refresh.yml --limit 30 --json databaseId,event,headSha,createdAt,status,conclusion",
       "gh run view <RUN_ID> --json databaseId,event,headSha,createdAt,status,conclusion,jobs",
       "gh run view <RUN_ID> --log",
       "gh run download <RUN_ID> -n tw-refresh-outcome -D <LOCAL_EVIDENCE_DIR>",
-      "python3 scripts/tw_refresh_outcome_summary.py --outcomes-dir <LOCAL_EVIDENCE_DIR> --step refresh=success --step taifex_refresh=success --step finmind_refresh=success --step chip_refresh=success --step finmind_fundamentals_refresh=success --step steady_check=success (substitute actual observed step outcomes)"
+      "python3 scripts/tw_refresh_outcome_summary.py --outcomes-dir <LOCAL_EVIDENCE_DIR> --step refresh=success --step taifex_refresh=success --step finmind_refresh=skipped --step-reason 'finmind_refresh=broker window closed: quiet or market window' --step chip_refresh=success --step finmind_fundamentals_refresh=skipped --step steady_check=success (substitute actual observed step outcomes)"
     ],
     "timer_run": null,
     "broker_schedule_run": null
@@ -158,7 +135,7 @@
     }
   ],
   "handoff_obligations": [
-    "Assigned independent Claude review and canonical supervisor merge remain required.",
+    "Assigned independent Claude review and canonical supervisor merge remain required on the new exact head.",
     "Hosted acceptance remains pending both real scheduled observations; source tests are not hosted proof.",
     "Coordinator cb4f6795 owns deletion of temporary stopgap branch ops/tw-refresh-pre8175-20261202 after this fix merges."
   ]

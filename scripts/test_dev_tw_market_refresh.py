@@ -4322,3 +4322,65 @@ def test_production_broker_window_ignores_pantheon_refresh_now_env(monkeypatch, 
     assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 0
     assert summary.main(["--broker-step-window", ""]) == 0
     assert summary.plan_run("", True)["broker_window_open"] is True
+
+
+# TW-REFRESH-DISPATCH-BROKER-WINDOW-SKIPS-BROKER-ONLY-20261202: exact timer slots (23:30Z, 00:25Z, 10:50Z)
+# and job-summary reason surfacing for closed broker windows.
+@pytest.mark.parametrize(
+    ("stamp", "broker_open"),
+    [
+        ("2026-12-01T23:30:00+00:00", False),
+        ("2026-12-02T00:25:00+00:00", False),
+        ("2026-12-02T10:50:00+00:00", True),
+    ],
+)
+def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch, capsys, stamp, broker_open):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+
+    monkeypatch.setattr(summary, "datetime", Clock)
+    assert summary.main(["--broker-lease-window", ""]) == 0
+    step_rc = summary.main(["--broker-step-window", ""])
+    assert step_rc == (0 if broker_open else 75)
+    out = capsys.readouterr().out
+    if not broker_open:
+        assert "broker window closed: quiet or market window" in out
+    plan = summary.plan_run("", True)
+    assert plan["broker_window_open"] is broker_open
+    assert ("tw-finmind-broker-daily-report" in plan["profiles"]) is broker_open
+    assert "tw-twse-tpex-official-market" in plan["profiles"]
+    assert "tw-taifex-futures-options-chip" in plan["profiles"]
+
+
+def test_summary_step_reason_surfaces_closed_broker_window_and_passes(tmp_path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    (tmp_path / "tw-refresh-outcome.json").write_text(
+        json.dumps({"status": "completed", "reason": "refreshed", "steady_restore_check": {"status": "healthy", "reason": ""}}),
+        encoding="utf-8",
+    )
+    summary_file = tmp_path / "summary.md"
+    rc = summary.main(
+        [
+            "--outcomes-dir",
+            str(tmp_path),
+            "--summary-file",
+            str(summary_file),
+            "--step",
+            "refresh=success",
+            "--step",
+            "finmind_refresh=skipped",
+            "--step-reason",
+            f"finmind_refresh={summary.BROKER_WINDOW_CLOSED_REASON}",
+            "--step",
+            "steady_check=success",
+        ]
+    )
+    assert rc == 0
+    table = summary_file.read_text(encoding="utf-8")
+    assert "| Execute bounded FinMind broker branch refresh | step | skipped | broker window closed: quiet or market window | yes |" in table
+    assert "**Result: all statuses passing**" in table

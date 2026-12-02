@@ -85,6 +85,7 @@ DEDICATED_BROKER_LEASE_BUDGET_SECONDS = 3900
 DEDICATED_BROKER_STEP_WINDOW_BUDGET_SECONDS = 600
 # Manual workflow_dispatch short broker leg reserves its 15-minute step (900s) plus 10-minute restore (600s).
 MANUAL_BROKER_WINDOW_BUDGET_SECONDS = 900 + 600
+BROKER_WINDOW_CLOSED_REASON = "broker window closed: quiet or market window"
 
 
 def _current_utc_time(now: datetime | None = None) -> datetime:
@@ -219,10 +220,16 @@ def _whole_market_row(wm: dict) -> tuple[str, str, bool]:
     return status, "; ".join(parts), ok
 
 
-def evaluate(step_outcomes: dict[str, str], outcomes_dir: Path) -> tuple[list[dict[str, str]], list[str]]:
+def evaluate(
+    step_outcomes: dict[str, str],
+    outcomes_dir: Path,
+    *,
+    step_reasons: dict[str, str] | None = None,
+) -> tuple[list[dict[str, str]], list[str]]:
     """Return (rows, failures). Each row: kind, name, status, reason, ok."""
     rows: list[dict[str, str]] = []
     failures: list[str] = []
+    reasons = step_reasons or {}
 
     def add(kind: str, name: str, status: str, reason: str, ok: bool) -> None:
         rows.append({"kind": kind, "name": name, "status": status, "reason": reason, "ok": "yes" if ok else "no"})
@@ -234,7 +241,8 @@ def evaluate(step_outcomes: dict[str, str], outcomes_dir: Path) -> tuple[list[di
         if step_id not in step_outcomes:
             continue
         ok = outcome in OK_STEP_OUTCOMES
-        add("step", label, outcome or "unknown", "" if ok else "step outcome is not success/skipped", ok)
+        step_reason = reasons.get(step_id, "") if ok else "step outcome is not success/skipped"
+        add("step", label, outcome or "unknown", step_reason, ok)
         if outcome == "skipped":
             continue  # step did not run: its outcome files are not expected or read
         for connector, filename in files:
@@ -258,7 +266,8 @@ def evaluate(step_outcomes: dict[str, str], outcomes_dir: Path) -> tuple[list[di
     steady_outcome = (step_outcomes.get("steady_check") or "").strip().lower()
     if "steady_check" in step_outcomes:
         ok = steady_outcome in OK_STEP_OUTCOMES
-        add("step", "Verify and restore steady source-ingest posture", steady_outcome or "unknown", "" if ok else "step outcome is not success/skipped", ok)
+        steady_reason = reasons.get("steady_check", "") if ok else "step outcome is not success/skipped"
+        add("step", "Verify and restore steady source-ingest posture", steady_outcome or "unknown", steady_reason, ok)
     steady = None
     for filename, key in (("tw-refresh-outcome.json", "steady_restore_check"), ("steady-restore-check.json", None)):
         data = _read_json(outcomes_dir / filename)
@@ -324,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--outcomes-dir", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None, help="job summary file (GITHUB_STEP_SUMMARY)")
     parser.add_argument("--step", action="append", default=[], metavar="ID=OUTCOME")
+    parser.add_argument("--step-reason", action="append", default=[], metavar="ID=REASON")
     args = parser.parse_args(argv)
     if args.broker_prelease_python:
         print(broker_prelease_python())
@@ -337,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.broker_step_window is not None:
         if not broker_window_open_for_schedule(args.broker_step_window, phase="step"):
-            print("FinMind broker refresh skipped: quiet or market window")
+            print(f"FinMind broker refresh skipped: {BROKER_WINDOW_CLOSED_REASON}")
             return 75
         return 0
     if args.plan is not None:
@@ -353,7 +363,12 @@ def main(argv: list[str] | None = None) -> int:
     for item in args.step:
         key, _, value = item.partition("=")
         step_outcomes[key] = value
-    rows, failures = evaluate(step_outcomes, args.outcomes_dir)
+    step_reasons: dict[str, str] = {}
+    for item in args.step_reason:
+        key, _, value = item.partition("=")
+        if key:
+            step_reasons[key] = value
+    rows, failures = evaluate(step_outcomes, args.outcomes_dir, step_reasons=step_reasons)
     text = render(rows, failures)
     if args.summary_file:
         with args.summary_file.open("a", encoding="utf-8") as fh:
