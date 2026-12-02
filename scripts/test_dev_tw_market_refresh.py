@@ -4160,7 +4160,11 @@ def test_dispatch_broker_window_never_refuses_official_refresh_lease(monkeypatch
 
 
 @pytest.mark.parametrize("stamp,allowed", [("2026-12-01T22:19:59+00:00", True),
-                                           ("2026-12-01T22:20:00+00:00", False)])
+                                           ("2026-12-01T22:20:00+00:00", False),
+                                           ("2026-12-01T11:30:00+00:00", True),
+                                           ("2026-12-01T13:30:00+00:00", True),
+                                           ("2026-12-01T23:30:00+00:00", False),
+                                           ("2026-12-02T00:25:00+00:00", False)])
 def test_dedicated_broker_lease_admission_reserves_3900_seconds(monkeypatch, stamp, allowed):
     from scripts import tw_refresh_outcome_summary as summary
     class Delayed(datetime):
@@ -4169,6 +4173,18 @@ def test_dedicated_broker_lease_admission_reserves_3900_seconds(monkeypatch, sta
             return datetime.fromisoformat(stamp)
     monkeypatch.setattr(summary, "datetime", Delayed)
     assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == (0 if allowed else 75)
+
+
+@pytest.mark.parametrize("stamp,allowed", [("2026-12-01T22:59:59+00:00", True),
+                                           ("2026-12-01T23:00:00+00:00", False)])
+def test_dispatch_step_window_reserves_short_profile_and_restore(monkeypatch, stamp, allowed):
+    from scripts import tw_refresh_outcome_summary as summary
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+    monkeypatch.setattr(summary, "datetime", Clock)
+    assert summary.main(["--broker-step-window"]) == (0 if allowed else 75)
 
 
 def test_completed_broker_preflight_skips_lease_and_runtime(tmp_path):

@@ -1116,6 +1116,14 @@ with open(args[args.index('--output') + 1], 'w') as stream:
         assert "| skipped | broker window closed: quiet or market window | yes |" in table
 
 
+def test_dispatch_window_probe_error_fails_instead_of_skipping(tmp_path):
+    env = {**os.environ, "SCHEDULE": "", "REFRESH_OUTPUT_PATH": str(tmp_path / "broker.json")}
+    step = _step("Execute bounded FinMind broker branch refresh")
+    proc = _run("python3() { return 2; }\nset -e\n" + step["run"], tmp_path, env)
+    assert proc.returncode == 2
+    assert not (tmp_path / "broker.json").exists()
+
+
 def _plan(schedule: str, token: bool) -> dict[str, str]:
     args = ["python3", str(ROOT / "scripts/tw_refresh_outcome_summary.py"), "--plan", schedule]
     if token:
