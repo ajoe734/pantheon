@@ -194,5 +194,36 @@
       "pytest factor_rule, portfolio_envelope, sector_features, candidate_pool_parity, portfolio_envelope_parity, template_demand_search, vectorbt test_adapter (193 passed + 17 subtests, then template_demand_search 64 passed after guard change)"
     ]
   },
-  "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py); they read the uncommitted export"
+  "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py); they read the uncommitted export",
+  "full_gate_evidence_repair": {
+    "status": "blocked_on_suspension_execution_contract",
+    "reproduced_on": "a14a96d474709d8f31d26819f5747181cb88f90f, vectorbt 1.1.1 / numba 0.68.1, export sha256 7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
+    "warning": "the 13 s / ~338 MB 'full_evaluate_template_candidate' runs above measured the refusal path (VectorbtWorkflowError, outer status rejected); they are NOT a completed screened + control measurement and must not be used to derive MAX_EVALUATION_SYMBOL_DAYS or EVALUATION_MEMORY_INCREMENT_BYTES",
+    "replay_itself": "replay_screened_views over 60 symbols x 487 sessions completes without error; the raise comes from the vectorbt record() callback",
+    "missing_bars_in_60x487": {
+      "0050.TW": [
+        "2025-06-11",
+        "2025-06-12",
+        "2025-06-13",
+        "2025-06-16",
+        "2025-06-17"
+      ],
+      "2317.TW": [
+        "2025-07-30"
+      ],
+      "3665.TW": [
+        "2026-06-10"
+      ]
+    },
+    "0050_decisions": {
+      "2025-06-10": "BUY/LONG",
+      "2025-06-11": "BUY/LONG (no execution bar: raises)",
+      "2025-06-12": "SELL left_candidate_pool (missing_prior_session; no execution bar)",
+      "2025-06-18": "HOLD outside_candidate_pool"
+    },
+    "contract_finding": "The governed contract learns suspensions from per-session official non-traded lists (candidate_pool_market_feed._suspension_captures / survivorship_attestation), not from bars. market_from_dataset and the exported fixture carry bars only; STOCK_DAY has no row for a suspended session. The screen's 'suspended' reason only fires on a present zero-volume prior-session bar, so an absent session leaves the member eligible and emits a non-HOLD decision that _screened_artifact_view_sequence fail-closes on (lacks an execution bar). No governed rule says how a decision on an officially non-tradable day is executed or deferred.",
+    "not_done": "No semantics change, symbol removal, invented bar, memory cap, Docker or hosted change. Guards unchanged. Original 60-symbol requirement not counted as passed.",
+    "owner_dependency": "Research/Discovery coordinator 2dc972b7: decide the governed handling of a screen decision on a session where a member has an official non-traded status and no bar (and supply the per-session non-traded list to the dataset/market, or amend the adapter contract). Then this task re-runs the full gate, records screened + control window/fold outcomes, and derives the cap.",
+    "diagnostic_scripts": "measure/full_eval.py should also assert the screened and control stages completed, not only record admission_status."
+  }
 }
