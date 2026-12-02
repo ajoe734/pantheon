@@ -2146,10 +2146,14 @@ def _extract_runtime_tool_records(
             item.get("pluginId") or item.get("plugin_id")
             or group_meta.get("pluginId") or group_meta.get("plugin_id") or ""
         ).strip()
+        channel_id = str(
+            item.get("channelId") or item.get("channel_id")
+            or group_meta.get("channelId") or group_meta.get("channel_id") or ""
+        ).strip()
         server_id = str(
             item.get("server_id") or item.get("serverId")
             or group_meta.get("server_id") or group_meta.get("serverId")
-            or plugin_id or ""
+            or plugin_id or channel_id or ""
         ).strip()
         if not server_id:
             if source.lower() in {"core", "builtin"}:
@@ -2230,17 +2234,26 @@ def _extract_runtime_tool_records(
 
 
 def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
-    """Read live Gateway effective tool catalog via authenticated config.get + runtime tools RPC.
+    """Read live Gateway effective tool catalog via authenticated OpenClaw 2026.7.1 RPCs.
 
-    Enforces full effective Gateway/plugin/agent/provider policy and requires genuine runtime
-    registration/schema/version evidence from Gateway `tools.effective` / `tools.catalog`.
-    Never substitutes config allowlists, adapter-local metadata constants, or the operator
-    ToolWorkflowBridge degraded allowlist.
+    Uses only genuine RPCs supported by the pinned deployed OpenClaw commit
+    `2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4`:
+      - `config.get` for layered Gateway/plugin/agent/provider/sandbox policy and runner;
+      - `tools.effective` (or `tools.catalog` when no session key is bound) for live tool
+        inventory (`id`, `label`, `description`, `rawDescription`, `source`, `pluginId`/`channelId`);
+      - `status` (best-effort) for live Gateway `runtimeVersion`.
+
+    Upstream `2d2ddc43` `ToolsEffectiveEntrySchema` and `ToolCatalogEntrySchema` enforce
+    `additionalProperties: false` and omit per-tool `parameters`/`schema_digest` and per-plugin
+    `version`. Those fields intentionally remain `"unknown"` (never synthesized from adapter
+    constants or masked via a dead `tools.catalog` enrichment call), causing `PersonaToolBroker`
+    to fail closed with `runtime_identity_unverified` until a genuine Gateway runtime read
+    source exposes verified tool schema/version provenance.
     """
     from integrations.openclaw.persona_agent_sync import PERSONA_BROKERED_TOOLS
 
-    default_deployed = os.getenv("PANTHEON_RELEASE_SHA") or os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown"
-    default_digest = os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown"
+    default_deployed = os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown"
+    gateway_digest = os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown"
 
     try:
         snapshot = _OPENCLAW_AGENT_PROVIDER._gateway_call("config.get", timeout_seconds=8.0)
@@ -2259,7 +2272,7 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
             "tools": [],
             "runner": "unknown",
             "deployed_version": default_deployed,
-            "gateway_digest": default_digest,
+            "gateway_digest": gateway_digest,
         }
     entry = matches[0]
 
@@ -2275,7 +2288,8 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
     defaults_cfg = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
     runner = _extract_model(entry.get("model")) or _extract_model(defaults_cfg.get("model")) or "unknown"
 
-    # Query genuine live Gateway runtime tool registrations & session-effective surface.
+    # Query genuine live Gateway runtime tool inventory (`tools.effective` for a session,
+    # `tools.catalog` only when no session key is provided).
     rpc_method = "tools.effective" if session_key else "tools.catalog"
     rpc_params: Dict[str, Any] = (
         {"sessionKey": session_key, "agentId": agent_id}
@@ -2290,23 +2304,23 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
             "reason": f"gateway_runtime_catalog_unavailable:{type(exc).__name__}",
             "runner": runner,
             "deployed_version": default_deployed,
-            "gateway_digest": default_digest,
+            "gateway_digest": gateway_digest,
             "tools": [],
         }
 
-    gw_version = ""
-    gw_digest = ""
-    if isinstance(runtime_payload, dict):
-        gw_version = str(
-            runtime_payload.get("gatewayVersion") or runtime_payload.get("version") or ""
-        ).strip()
-        gw_digest = str(
-            runtime_payload.get("gatewayDigest") or runtime_payload.get("gateway_digest") or ""
-        ).strip()
-    deployed_version = gw_version or default_deployed
-    gateway_digest = gw_digest or default_digest
+    # Read genuine live Gateway runtimeVersion from the existing `status` RPC (best-effort;
+    # omitted/failed status leaves deployed_version at env fallback or "unknown" and core tool
+    # version at "unknown").
+    live_runtime_version = ""
+    try:
+        status_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call("status", timeout_seconds=5.0)
+        if isinstance(status_payload, dict):
+            live_runtime_version = str(status_payload.get("runtimeVersion") or "").strip()
+    except Exception:  # noqa: BLE001 - best-effort; missing version remains "unknown" and fails closed
+        live_runtime_version = ""
 
-    records = _extract_runtime_tool_records(runtime_payload, gateway_version=deployed_version)
+    deployed_version = live_runtime_version or default_deployed
+    records = _extract_runtime_tool_records(runtime_payload, gateway_version=live_runtime_version)
     if records is None:
         return {
             "status": "unavailable",
@@ -2316,36 +2330,6 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
             "gateway_digest": gateway_digest,
             "tools": [],
         }
-
-    # If tools.effective omitted runtime provenance/schema/version for any tool, query live
-    # tools.catalog to enrich strictly from Gateway runtime evidence (never adapter constants).
-    if session_key and any(
-        r.get("schema_digest") in ("", "unknown")
-        or r.get("version") in ("", "unknown")
-        or r.get("server_id") in ("", "unknown")
-        for r in records
-    ):
-        try:
-            catalog_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call(
-                "tools.catalog", {"agentId": agent_id, "includePlugins": True}, timeout_seconds=8.0
-            )
-            cat_records = _extract_runtime_tool_records(catalog_payload, gateway_version=deployed_version) or []
-            cat_by_name = {c["name"]: c for c in cat_records}
-            for rec in records:
-                cat = cat_by_name.get(rec["name"])
-                if not cat:
-                    continue
-                for field in ("server_id", "version", "schema_digest", "source"):
-                    if rec.get(field) in ("", "unknown") and cat.get(field) not in ("", "unknown"):
-                        rec[field] = cat[field]
-                if not rec.get("plugin_id") and cat.get("plugin_id"):
-                    rec["plugin_id"] = cat["plugin_id"]
-                if not rec.get("description") and cat.get("description"):
-                    rec["description"] = cat["description"]
-                if "schema" not in rec and "schema" in cat:
-                    rec["schema"] = cat["schema"]
-        except Exception:  # noqa: BLE001 - missing enrichment remains "unknown" and fails closed
-            pass
 
     plugins_cfg = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
     persona_plugin_enabled = _gateway_plugin_enabled(plugins_cfg, "pantheon-persona-tools")

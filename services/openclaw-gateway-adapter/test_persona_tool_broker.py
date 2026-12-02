@@ -1679,60 +1679,45 @@ def test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog(t
         ],
     }
 
-    def _fake_gateway_call(method: str, params=None, *, timeout_seconds=None):
+    def _contract_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
+        """Contract test double supplying verified runtime schema/version metadata.
+
+        Pinned OpenClaw `2d2ddc43` `tools.effective` omits per-tool `parameters`/`schema_digest`
+        and plugin `version` (tested separately against exact upstream shapes in
+        `test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence`).
+        This double exercises the HTTP broker + Persona owner positive-path contract under
+        the required runtime identity prerequisite.
+        """
         if gateway_state["fail"]:
-            raise RuntimeError("gateway_connection_refused")
-        if method == "config.get":
-            return {
-                "valid": True,
-                "hash": "gw-hash-p0b",
-                "config": {
-                    "agents": {"list": copy.deepcopy(gateway_state["agents"])},
-                    "plugins": {
-                        "entries": {
-                            "pantheon-persona-tools": {"enabled": gateway_state["plugin_enabled"]},
-                        }
-                    },
-                },
+            raise GatewayCatalogError("gateway_connection_refused")
+        agent = next((a for a in gateway_state["agents"] if a["id"] == agent_id), None)
+        if agent is None:
+            return {"status": "unavailable", "reason": "gateway_agent_not_found", "tools": []}
+        tools_list = [
+            {
+                "name": "read",
+                "server_id": "openclaw-gateway-core",
+                "version": "2026.7.1",
+                "schema_digest": "sha256:contract-read",
             }
-        if method in ("tools.effective", "tools.catalog"):
-            plugin_tools = [
+        ]
+        if gateway_state["plugin_enabled"]:
+            tools_list.extend(
                 {
                     "name": t,
-                    "source": "plugin",
-                    "pluginId": "pantheon-persona-tools",
+                    "server_id": "pantheon-persona-tools",
                     "version": "1.0.0",
-                    "parameters": {"type": "object", "properties": {"tool": {"const": t}}},
+                    "schema_digest": f"sha256:contract-{t}",
                 }
                 for t in PERSONA_BROKERED_TOOLS
-            ] if gateway_state["plugin_enabled"] else []
-            return {
-                "status": "ok",
-                "gatewayVersion": "test-release-sha-p0b",
-                "gatewayDigest": "sha256:test-gateway-digest-p0b",
-                "groups": [
-                    {
-                        "id": "core",
-                        "source": "core",
-                        "tools": [
-                            {
-                                "name": "read",
-                                "source": "core",
-                                "version": "2026.7.1",
-                                "parameters": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}},
-                            }
-                        ],
-                    },
-                    {
-                        "id": "plugin:pantheon-persona-tools",
-                        "source": "plugin",
-                        "pluginId": "pantheon-persona-tools",
-                        "version": "1.0.0",
-                        "tools": plugin_tools,
-                    },
-                ],
-            }
-        raise AssertionError(f"unexpected gateway RPC method: {method}")
+            )
+        return {
+            "status": "ok",
+            "runner": agent["model"],
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:test-gateway-digest-p0b",
+            "tools": tools_list,
+        }
 
     broker_cfg = BrokerConfig(
         enabled=True,
@@ -1744,7 +1729,7 @@ def test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog(t
         agent_lookup=lambda aid: next((a for a in gateway_state["agents"] if a["id"] == aid), None),
         memory_get=lambda path, params, actor_roles=None: {"hits": [], "answers": [], "persona_id": params.get("persona_id", "")},
         capability_get=_real_owner_capability_get,
-        gateway_catalog_get=adapter_main._persona_gateway_catalog_get,
+        gateway_catalog_get=_contract_gateway_catalog_get,
     )
 
     with patch.object(adapter_main, "_PERSONA_TOOL_BROKER_CONFIG", broker_cfg), patch.object(
@@ -1753,7 +1738,7 @@ def test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog(t
         adapter_main, "_ASSISTANT_SERVICE_TOKEN", "adapter-svc-secret"
     ), patch.object(
         adapter_main, "_ASSISTANT_SERVICE_AUTH_REQUIRED", True
-    ), patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_fake_gateway_call):
+    ):
         adapter_client = TestClient(adapter_main.app)
         auth_headers = {"Authorization": "Bearer http-broker-secret"}
         svc_headers = {"X-Pantheon-Service-Token": "adapter-svc-secret"}
@@ -1845,7 +1830,7 @@ def test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog(t
         assert snap_a1["owner_status"] == "ok" and snap_a1["gateway_status"] == "ok"
         assert snap_a1["snapshot_id"] == "snap-alpha-v1"
         assert snap_a1["runtime"]["runner"] == "anthropic/claude-opus-4-8"
-        assert snap_a1["runtime"]["deployed_version"] == "test-release-sha-p0b"
+        assert snap_a1["runtime"]["deployed_version"] == "2026.7.1"
         assert snap_a1["runtime"]["gateway_digest"] == "sha256:test-gateway-digest-p0b"
         assert {e["capability_id"] for e in snap_a1["effective"]} == {
             "read",
@@ -1946,58 +1931,72 @@ def test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog(t
 
 
 def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence(tmp_path, monkeypatch):
-    """Negative tests against production _persona_gateway_catalog_get and PersonaToolBroker.
+    """Exact OpenClaw 2d2ddc43 upstream-shape & policy tests against production _persona_gateway_catalog_get.
+
+    Uses the exact `ToolsEffectiveResultSchema` (`id`, `label`, `description`, `rawDescription`,
+    `source`, `pluginId?`) and `status` (`runtimeVersion`) payloads emitted by the pinned deployed
+    OpenClaw commit `2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4` (zero unsupported `gatewayVersion`,
+    `gatewayDigest`, `version`, or `parameters` fields on `tools.effective`/`tools.catalog`).
 
     Verifies:
-    - plugins.enabled=false + global tools.deny=['persona_memory_recall'] cannot pass as effective.
-    - plugins.deny, plugins.allow, agents.defaults.tools.deny, and byProvider deny all filter tools.
-    - tools.effective RPC failure fails closed to unavailable (never substitutes config.get allowlist).
-    - Missing runtime schema_digest/version/server_id remain 'unknown' (never invented from local
-      constants) and broker classifies them unknown_or_degraded with invocable=False.
+    - Exact `2d2ddc43` `tools.effective` + `status` yields genuine `deployed_version="2026.7.1"`,
+      `server_id` (`openclaw-gateway-core` / `pantheon-persona-tools`), core `read` `version="2026.7.1"`,
+      plugin `version="unknown"`, and all 5 `schema_digest="unknown"` without calling `tools.catalog`;
+      `PersonaToolBroker` therefore fails closed (`effective=[]`, `runtime_identity_unverified`,
+      `invocable=False`) — proving the unavailable Gateway runtime schema/version prerequisite is
+      never masked by adapter constants.
+    - Exact same fail-closed result holds through the real HTTP `/internal/persona-tools/v1/call` route.
+    - `plugins.enabled=false` + global `tools.deny=['persona_memory_recall']`, `plugins.deny`,
+      `plugins.allow`, `agents.defaults.tools.deny`, and `byProvider` deny all filter tools.
+    - `tools.effective` RPC failure fails closed to `unavailable` (never substitutes `config.get` allowlist).
+    - `status` RPC failure leaves `deployed_version="unknown"` and core tool `version="unknown"`
+      (never borrows `PANTHEON_RELEASE_SHA`).
     """
     from unittest.mock import patch
+    from fastapi.testclient import TestClient
     import main as adapter_main
+
+    monkeypatch.delenv("OPENCLAW_GATEWAY_VERSION", raising=False)
+    monkeypatch.delenv("OPENCLAW_GATEWAY_IMAGE_DIGEST", raising=False)
+    monkeypatch.setenv("PANTHEON_RELEASE_SHA", "pantheon-backend-sha-must-not-become-gw-version")
 
     _, _, _, upsert_snap, capability_get, _ = _seed_persona_owner_app(tmp_path, monkeypatch)
     upsert_snap(snapshot_id="snap-neg", persona_id=ALPHA, tenant_id="tenant-alpha")
 
     agent_entry = {"id": ALPHA, "model": "anthropic/claude-opus-4-8", "tools": _profile()}
 
-    def _all_five_runtime_groups(*, omit_runtime_identity: bool = False):
-        if omit_runtime_identity:
-            return {
-                "status": "ok",
-                "tools": [{"name": t} for t in PERSONA_AGENT_TOOL_PROFILE["allow"]],
-            }
+    def _pinned_2d2ddc43_tools_effective(agent_id: str = ALPHA) -> Dict[str, Any]:
+        """Exact `ToolsEffectiveResultSchema` shape from OpenClaw commit 2d2ddc43 (additionalProperties: false)."""
         return {
-            "status": "ok",
-            "gatewayVersion": "2026.7.1",
-            "gatewayDigest": "sha256:live-gw-digest",
+            "agentId": agent_id,
+            "profile": "minimal",
             "groups": [
                 {
                     "id": "core",
+                    "label": "Built-in",
                     "source": "core",
                     "tools": [
                         {
-                            "name": "read",
+                            "id": "read",
+                            "label": "Read",
+                            "description": "Read a file from the workspace.",
+                            "rawDescription": "Read a file from the workspace.",
                             "source": "core",
-                            "version": "2026.7.1",
-                            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
                         }
                     ],
                 },
                 {
-                    "id": "plugin:pantheon-persona-tools",
+                    "id": "plugin",
+                    "label": "Plugins",
                     "source": "plugin",
-                    "pluginId": "pantheon-persona-tools",
-                    "version": "1.0.0",
                     "tools": [
                         {
-                            "name": t,
+                            "id": t,
+                            "label": t,
+                            "description": f"Brokered persona tool {t}.",
+                            "rawDescription": f"Brokered persona tool {t}.",
                             "source": "plugin",
                             "pluginId": "pantheon-persona-tools",
-                            "version": "1.0.0",
-                            "parameters": {"type": "object", "properties": {"k": {"const": t}}},
                         }
                         for t in PERSONA_BROKERED_TOOLS
                     ],
@@ -2005,7 +2004,78 @@ def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence
             ],
         }
 
-    # 1. Exact Codex reproduction: plugins.enabled=false + global tools.deny=['persona_memory_recall'].
+    # 1. Exact Codex P1 reproduction on pinned OpenClaw 2d2ddc43 upstream shapes (direct + HTTP route):
+    #    `tools.effective` omits parameters/schema_digest/version; `status` provides only runtimeVersion.
+    rpc_calls: List[str] = []
+
+    def _gw_pinned_2d2ddc43(method: str, params=None, *, timeout_seconds=None):
+        rpc_calls.append(method)
+        if method == "config.get":
+            return {"valid": True, "config": {"agents": {"list": [copy.deepcopy(agent_entry)]}}}
+        if method == "tools.effective":
+            return _pinned_2d2ddc43_tools_effective(ALPHA)
+        if method == "status":
+            return {"runtimeVersion": "2026.7.1"}
+        raise AssertionError(f"unexpected RPC method on pinned 2d2ddc43 path: {method}")
+
+    with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_pinned_2d2ddc43):
+        cat = adapter_main._persona_gateway_catalog_get(ALPHA, session_key="agent:persona-alpha:openai-user:s-2d2ddc43")
+        assert rpc_calls == ["config.get", "tools.effective", "status"]
+        assert "tools.catalog" not in rpc_calls
+        assert cat["status"] == "ok"
+        assert cat["deployed_version"] == "2026.7.1"
+        assert cat["gateway_digest"] == "unknown"
+        by_name = {t["name"]: t for t in cat["tools"]}
+        assert set(by_name) == set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+        assert by_name["read"]["server_id"] == "openclaw-gateway-core"
+        assert by_name["read"]["version"] == "2026.7.1"
+        assert by_name["read"]["schema_digest"] == "unknown"
+        for tool_name in PERSONA_BROKERED_TOOLS:
+            assert by_name[tool_name]["server_id"] == "pantheon-persona-tools"
+            assert by_name[tool_name]["version"] == "unknown"
+            assert by_name[tool_name]["schema_digest"] == "unknown"
+
+        broker_cfg = BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0, state_path=str(tmp_path / "p2d.sqlite3"))
+        broker = PersonaToolBroker(
+            broker_cfg,
+            agent_lookup=Registry(),
+            memory_get=Memory(),
+            capability_get=capability_get,
+            gateway_catalog_get=adapter_main._persona_gateway_catalog_get,
+        )
+        broker.register_run(ALPHA, "daily_cycle", "s-2d2ddc43", tenant_id="tenant-alpha", snapshot_id="snap-neg")
+        with patch.object(adapter_main, "_PERSONA_TOOL_BROKER_CONFIG", broker_cfg), patch.object(
+            adapter_main, "_PERSONA_TOOL_BROKER", broker
+        ):
+            client = TestClient(adapter_main.app)
+            hdrs = {"Authorization": f"Bearer {TOKEN}"}
+            req_body = {
+                "tool": "persona_capability_snapshot",
+                "agent_id": ALPHA,
+                "run_id": "r-2d2ddc43",
+                "session_key": "agent:persona-alpha:openai-user:s-2d2ddc43",
+                "tool_call_id": "tc-2d2ddc43",
+                "params": {},
+            }
+            assert client.post("/internal/persona-tools/v1/authorize", headers=hdrs, json=req_body).status_code == 200
+            http_resp = client.post("/internal/persona-tools/v1/call", headers=hdrs, json=req_body)
+            assert http_resp.status_code == 200, http_resp.text
+            res = http_resp.json()["result"]
+            assert res["owner_status"] == "ok" and res["gateway_status"] == "ok"
+            assert res["catalog_status"] == "partial"
+            assert res["runtime"]["deployed_version"] == "2026.7.1"
+            assert res["runtime"]["gateway_digest"] == "unknown"
+            assert res["effective"] == []
+            assert {u["capability_id"] for u in res["unknown_or_degraded"]} == set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+            assert all(
+                u["invocable"] is False
+                and u["availability_status"] == "unknown"
+                and u["reason"] == "runtime_identity_unverified"
+                and u["schema_digest"] == "unknown"
+                for u in res["unknown_or_degraded"]
+            )
+
+    # 2. Exact policy negative: plugins.enabled=false + global tools.deny=['persona_memory_recall'].
     def _gw_plugins_disabled_and_global_deny(method: str, params=None, *, timeout_seconds=None):
         if method == "config.get":
             return {
@@ -2016,13 +2086,16 @@ def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence
                     "agents": {"list": [copy.deepcopy(agent_entry)]},
                 },
             }
-        return _all_five_runtime_groups()
+        if method == "tools.effective":
+            return _pinned_2d2ddc43_tools_effective(ALPHA)
+        if method == "status":
+            return {"runtimeVersion": "2026.7.1"}
+        raise AssertionError(method)
 
     with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_plugins_disabled_and_global_deny):
         cat = adapter_main._persona_gateway_catalog_get(ALPHA, session_key="agent:persona-alpha:openai-user:s-1")
         assert cat["status"] == "ok"
         assert [t["name"] for t in cat["tools"]] == ["read"]
-        assert cat["tools"][0]["schema_digest"].startswith("sha256:")
 
         broker = PersonaToolBroker(
             BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0),
@@ -2036,11 +2109,15 @@ def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence
                     session_key="agent:persona-alpha:openai-user:s-1")
         assert resp.status_code == 200
         res = resp.body["result"]
-        assert [e["capability_id"] for e in res["effective"]] == ["read"]
-        assert {u["capability_id"] for u in res["unknown_or_degraded"]} == set(PERSONA_BROKERED_TOOLS)
-        assert all(u["invocable"] is False and u["reason"] == "absent_from_gateway_catalog" for u in res["unknown_or_degraded"])
+        assert res["effective"] == []
+        by_u = {u["capability_id"]: u for u in res["unknown_or_degraded"]}
+        assert all(
+            by_u[t]["invocable"] is False and by_u[t]["reason"] == "absent_from_gateway_catalog"
+            for t in PERSONA_BROKERED_TOOLS
+        )
+        assert by_u["read"]["invocable"] is False and by_u["read"]["reason"] == "runtime_identity_unverified"
 
-    # 2. plugins.deny, plugins.allow, agents.defaults.tools.deny, byProvider deny, and wildcard deny.
+    # 3. plugins.deny, plugins.allow, agents.defaults.tools.deny, and byProvider deny.
     def _gw_layered_denies(method: str, params=None, *, timeout_seconds=None):
         if method == "config.get":
             return {
@@ -2054,7 +2131,11 @@ def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence
                     },
                 },
             }
-        return _all_five_runtime_groups()
+        if method == "tools.effective":
+            return _pinned_2d2ddc43_tools_effective(ALPHA)
+        if method == "status":
+            return {"runtimeVersion": "2026.7.1"}
+        raise AssertionError(method)
 
     with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_layered_denies):
         cat = adapter_main._persona_gateway_catalog_get(ALPHA, session_key="agent:persona-alpha:openai-user:s-2")
@@ -2064,7 +2145,7 @@ def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence
         assert "persona_proposal_submit" not in names
         assert {"read", "persona_memory_recall", "persona_capability_snapshot"} <= names
 
-    # 2b. plugins.deny=['pantheon-persona-tools'] and plugins.allow=['other-plugin'] exclude brokered tools.
+    # 3b. plugins.deny=['pantheon-persona-tools'] and plugins.allow=['other-plugin'] exclude brokered tools.
     for plugins_cfg in (
         {"deny": ["pantheon-persona-tools"]},
         {"allow": ["other-plugin"]},
@@ -2075,31 +2156,18 @@ def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence
                     "valid": True,
                     "config": {"plugins": _pcfg, "agents": {"list": [copy.deepcopy(agent_entry)]}},
                 }
-            return _all_five_runtime_groups()
+            if method == "tools.effective":
+                return _pinned_2d2ddc43_tools_effective(ALPHA)
+            if method == "status":
+                return {"runtimeVersion": "2026.7.1"}
+            raise AssertionError(method)
 
         with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_plugin_policy):
             cat = adapter_main._persona_gateway_catalog_get(ALPHA, session_key="agent:persona-alpha:openai-user:s-2b")
             assert cat["status"] == "ok"
             assert [t["name"] for t in cat["tools"]] == ["read"]
 
-    # 2c. tools.effective enriched from live tools.catalog when effective omits parameters/version.
-    def _gw_effective_plus_catalog(method: str, params=None, *, timeout_seconds=None):
-        if method == "config.get":
-            return {"valid": True, "config": {"agents": {"list": [copy.deepcopy(agent_entry)]}}}
-        if method == "tools.effective":
-            return {"status": "ok", "tools": [{"name": "read", "source": "core"}]}
-        if method == "tools.catalog":
-            return _all_five_runtime_groups()
-        raise AssertionError(method)
-
-    with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_effective_plus_catalog):
-        cat = adapter_main._persona_gateway_catalog_get(ALPHA, session_key="agent:persona-alpha:openai-user:s-2c")
-        assert cat["status"] == "ok"
-        assert len(cat["tools"]) == 1 and cat["tools"][0]["name"] == "read"
-        assert cat["tools"][0]["version"] == "2026.7.1"
-        assert cat["tools"][0]["schema_digest"].startswith("sha256:")
-
-    # 3. Runtime tools.effective RPC unavailable -> fails closed (never falls back to config.get allowlist).
+    # 4. Runtime tools.effective RPC unavailable -> fails closed (never falls back to config.get allowlist).
     def _gw_runtime_rpc_down(method: str, params=None, *, timeout_seconds=None):
         if method == "config.get":
             return {"valid": True, "config": {"agents": {"list": [copy.deepcopy(agent_entry)]}}}
@@ -2125,15 +2193,21 @@ def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence
         assert res["effective"] == []
         assert all(u["invocable"] is False and u["availability_status"] == "unknown" for u in res["unknown_or_degraded"])
 
-    # 4. Runtime omits server_id/version/schema_digest -> stays 'unknown', NEVER invented or marked effective.
+    # 5. Status RPC unavailable + minimal runtime payload -> deployed_version and all tool identities stay 'unknown'.
     def _gw_unknown_runtime_identities(method: str, params=None, *, timeout_seconds=None):
         if method == "config.get":
             return {"valid": True, "config": {"agents": {"list": [copy.deepcopy(agent_entry)]}}}
-        return _all_five_runtime_groups(omit_runtime_identity=True)
+        if method == "tools.effective":
+            return {"tools": [{"id": t} for t in PERSONA_AGENT_TOOL_PROFILE["allow"]]}
+        if method == "status":
+            raise RuntimeError("status_unavailable")
+        raise AssertionError(method)
 
     with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_unknown_runtime_identities):
         cat = adapter_main._persona_gateway_catalog_get(ALPHA, session_key="agent:persona-alpha:openai-user:s-4")
         assert cat["status"] == "ok"
+        assert cat["deployed_version"] == "unknown"
+        assert cat["gateway_digest"] == "unknown"
         assert all(
             t["server_id"] == "unknown" and t["version"] == "unknown" and t["schema_digest"] == "unknown"
             for t in cat["tools"]

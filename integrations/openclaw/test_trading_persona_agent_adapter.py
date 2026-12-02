@@ -204,11 +204,12 @@ def test_concurrent_persona_syncs_do_not_lose_each_others_tool_policy(env):
     results: dict = {}
 
     def run(pid):
-        with patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
-                   return_value=_Memory({"hits": []})):
-            results[pid] = _post(TestClient(adapter_main.app), root, _persona(pid)).status_code
+        results[pid] = _post(TestClient(adapter_main.app), root, _persona(pid)).status_code
 
-    with patch.object(adapter_main, "_gateway_state_agent_runner", slow):
+    with patch.object(adapter_main, "_gateway_state_agent_runner", slow), patch(
+        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
+        side_effect=lambda *a, **kw: _Memory({"hits": []}),
+    ):
         threads = [threading.Thread(target=run, args=(p,)) for p in ("persona-a", "persona-b")]
         [t.start() for t in threads]
         [t.join(30) for t in threads]
@@ -263,11 +264,12 @@ def test_standalone_cli_reconcile_and_http_ensure_share_one_registry_lock(env, t
 
     def run_http():
         time.sleep(0.1)  # CLI is mid read-modify-write
-        with patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
-                   return_value=_Memory({"hits": []})):
-            results["http"] = _post(TestClient(adapter_main.app), root, _persona("persona-b")).status_code
+        results["http"] = _post(TestClient(adapter_main.app), root, _persona("persona-b")).status_code
 
-    with patch.object(adapter_main, "_gateway_state_agent_runner", slow):
+    with patch.object(adapter_main, "_gateway_state_agent_runner", slow), patch(
+        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
+        side_effect=lambda *a, **kw: _Memory({"hits": []}),
+    ):
         threads = [threading.Thread(target=run_cli), threading.Thread(target=run_http)]
         [t.start() for t in threads]
         [t.join(30) for t in threads]
