@@ -842,6 +842,9 @@ class JsonlIngestScheduleStore:
         self._watermarks: dict[str, SourceWatermark] = {}
         self._frontier: dict[str, CrawlFrontierItem] = {}
         self._receipts: dict[str, IngestReceipt] = {}
+        self._conn_runs: dict[str, dict[str, tuple[int, IngestRun]]] = {}
+        self._conn_receipts: dict[str, dict[str, tuple[int, IngestReceipt]]] = {}
+        self._conn_seq = 0
         self._read_key: tuple[int, int, int] | None = (-1, -1, -1)
         self._read_offset = 0
         self._read_line_no = 0
@@ -1058,6 +1061,9 @@ class JsonlIngestScheduleStore:
             self._watermarks = {}
             self._frontier = {}
             self._receipts = {}
+            self._conn_runs = {}
+            self._conn_receipts = {}
+            self._conn_seq = 0
             self._read_offset = 0
             self._read_line_no = 0
             self._read_key = None
@@ -1091,7 +1097,7 @@ class JsonlIngestScheduleStore:
             raise SourceEvidenceError(f"Invalid ingest schedule payload at {self.path}:{line_no}")
         if record_type == "ingest_run":
             run = IngestRun.from_dict(payload)
-            self._runs[run.ingest_run_id] = run
+            self._put_run_unlocked(run)
         elif record_type == "source_watermark":
             watermark = SourceWatermark.from_dict(payload)
             self._watermarks[watermark.connector_id] = watermark
@@ -1102,9 +1108,27 @@ class JsonlIngestScheduleStore:
             self._note_receipt_line(len(line))
             payload, _ = compact_receipt_payload(payload)
             receipt = IngestReceipt.from_dict(payload)
-            self._receipts[receipt.ingest_run_id] = receipt
+            self._put_receipt_unlocked(receipt)
         else:
             raise SourceEvidenceError(f"Unsupported ingest schedule record: {record_type or '<missing>'}")
+
+    def _put_run_unlocked(self, run: IngestRun) -> None:
+        self._runs[run.ingest_run_id] = run
+        index = self._conn_runs.setdefault(run.connector_id, {})
+        if run.ingest_run_id in index:
+            index[run.ingest_run_id] = (index[run.ingest_run_id][0], run)
+        else:
+            self._conn_seq += 1
+            index[run.ingest_run_id] = (self._conn_seq, run)
+
+    def _put_receipt_unlocked(self, receipt: IngestReceipt) -> None:
+        self._receipts[receipt.ingest_run_id] = receipt
+        index = self._conn_receipts.setdefault(receipt.connector_id, {})
+        if receipt.ingest_run_id in index:
+            index[receipt.ingest_run_id] = (index[receipt.ingest_run_id][0], receipt)
+        else:
+            self._conn_seq += 1
+            index[receipt.ingest_run_id] = (self._conn_seq, receipt)
 
     def _note_receipt_line(self, size: int) -> None:
         self._max_receipt_line = max(self._max_receipt_line, size)
@@ -1154,7 +1178,7 @@ class JsonlIngestScheduleStore:
                 },
             )
             self._append("ingest_receipt", terminal_receipt.ingest_run_id, terminal_receipt.to_dict())
-            self._receipts[ingest_run_id] = terminal_receipt
+            self._put_receipt_unlocked(terminal_receipt)
             recovered.append(terminal_receipt)
         return recovered
 
@@ -1162,7 +1186,7 @@ class JsonlIngestScheduleStore:
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()
             self._append("ingest_run", run.ingest_run_id, run.to_dict())
-            self._runs[run.ingest_run_id] = run
+            self._put_run_unlocked(run)
             return run
 
     def update_watermark(self, watermark: SourceWatermark) -> SourceWatermark:
@@ -1229,7 +1253,7 @@ class JsonlIngestScheduleStore:
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()
             self._append("ingest_receipt", receipt.ingest_run_id, receipt.to_dict())
-            self._receipts[receipt.ingest_run_id] = receipt
+            self._put_receipt_unlocked(receipt)
             if self.retention_days and time.monotonic() - self._last_retention_check > 86400:
                 self.enforce_retention_unlocked()
             return receipt
@@ -1281,17 +1305,31 @@ class JsonlIngestScheduleStore:
             }
 
     def read_connector_freshness_snapshot(self, connector_id: str) -> dict[str, Any]:
-        """Freshness inputs for one connector: no journal replay beyond the incremental tail."""
+        """Freshness inputs for one connector, bounded by that connector's own history.
+
+        Per-connector indexes are maintained incrementally with the journal tail, so cost does
+        not grow with unrelated connectors' runs or receipts. Ordering matches
+        ``_sort_receipts_unlocked`` using the global arrival sequence stored at first insert.
+        """
 
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()
-            runs = tuple(run for run in self._runs.values() if run.connector_id == connector_id)
-            receipts = self._sort_receipts_unlocked(
-                receipt for receipt in self._receipts.values() if receipt.connector_id == connector_id
-            )
+            run_index = self._conn_runs.get(connector_id, {})
+            receipt_index = self._conn_receipts.get(connector_id, {})
+            runs = tuple(run for _, run in run_index.values())
+
+            def key(item: tuple[int, IngestReceipt]) -> tuple[Any, ...]:
+                seq, receipt = item
+                ts = receipt.finished_at or receipt.started_at
+                run_entry = run_index.get(receipt.ingest_run_id)
+                if run_entry is not None:
+                    return (ts, 0, run_entry[0], receipt.ingest_run_id)
+                return (ts, 1, seq, receipt.ingest_run_id)
+
+            receipts = tuple(receipt for _, receipt in sorted(receipt_index.values(), key=key))
             return {
                 "runs": runs,
-                "receipts": tuple(receipts),
+                "receipts": receipts,
                 "watermarks": {connector_id: self._watermarks[connector_id]} if connector_id in self._watermarks else {},
             }
 

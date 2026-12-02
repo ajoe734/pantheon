@@ -257,3 +257,49 @@ def test_run_path_never_lists_or_reloads_management_store(tmp_path, monkeypatch)
     for name in ("list_instances", "list_desired_states", "list_observed_snapshots", "reload"):
         monkeypatch.setattr(store, name, boom)
     assert runtime.record_run_observed_state(connector.connector_id, run_status="completed") is True
+
+
+def test_delivery_ack_failure_writes_observed_state_once_as_failed(tmp_path, monkeypatch):
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    calls: list[str] = []
+    original = runtime.record_run_observed_state
+
+    def spy(connector_id, *, run_status):
+        calls.append(run_status)
+        return original(connector_id, run_status=run_status)
+
+    monkeypatch.setattr(runtime, "record_run_observed_state", spy)
+    fetch = runtime.pipeline.configured_fetch(connector.connector_id, trace_id="t")
+
+    def failing_fetch(*a, **k):
+        batch = fetch(*a, **k)
+        return batch
+
+    import services.source_ingestion.pipeline as module
+
+    monkeypatch.setattr(
+        module, "persist_latest_market_snapshots",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("ack-stage stand-in failure")),
+    )
+    with pytest.raises(OSError):
+        runtime.pipeline.run_job(connector=connector, trace_id="t", trigger_type="scheduled", fetch_batch=failing_fetch)
+    assert calls == ["failed"]
+
+
+def test_connector_freshness_snapshot_ignores_unrelated_history(tmp_path, monkeypatch):
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    from services.source_ingestion.api_models import RunScheduledRequest
+
+    runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[connector.connector_id]))
+    store = runtime.store
+    base = store.read_connector_freshness_snapshot(connector.connector_id)
+    # Unrelated history must not be touched by the connector-scoped read.
+    class Boom(dict):
+        def values(self):
+            raise AssertionError("connector snapshot scanned the global map")
+
+    monkeypatch.setattr(store, "_runs", Boom(store._runs))
+    monkeypatch.setattr(store, "_receipts", Boom(store._receipts))
+    again = store.read_connector_freshness_snapshot(connector.connector_id)
+    assert [r.ingest_run_id for r in again["runs"]] == [r.ingest_run_id for r in base["runs"]]
+    assert [r.ingest_run_id for r in again["receipts"]] == [r.ingest_run_id for r in base["receipts"]]

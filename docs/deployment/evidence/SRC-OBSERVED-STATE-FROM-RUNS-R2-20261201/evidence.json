@@ -1,295 +1,303 @@
 {
- "task": "SRC-OBSERVED-STATE-FROM-RUNS-R2-20261201",
- "kind": "functional_local_not_hosted",
- "hosted_verification": "after deploy by coordinator via read-only GET /bff/management/data-sources; no VM/SSH/keys used",
- "design": {
-  "hook": "pipeline.run_job after receipt_finalize and in the post-processing failure path -> runtime.record_run_observed_state -> source_management_commands.record_run_observed_state -> store.save_run_observed_snapshot",
-  "freshness_rule": "runtime._connector_freshness_summary_from_snapshot with a connector-scoped input (scheduler.read_connector_freshness_snapshot); no new rule or age threshold",
-  "health_map": "run not completed -> degraded (reason run_failed:<code>); completed + stale/provider_publication_late -> stale; otherwise healthy (not_yet_published recorded as reason)",
-  "desired_state_and_commands": "unchanged; commands still write new revisions"
- },
- "acceptance": {
-  "1": "test_scheduled_run_updates_observed_state_through_store (real runtime, real pipeline run, JSONL store)",
-  "2": "test_not_yet_published_chip_session_reads_healthy_not_degraded (tw-taifex chip connectors), test_provider_publication_late..., test_failed_run_reads_degraded_with_named_reason",
-  "3": {
-   "per_run_cost_ms_median": 1.528,
-   "p95_ms": 1.945,
-   "fixture": "hosted-shape 39 configured connectors imported (39 instances), 300 consecutive run-derived writes, JSONL store",
-   "reads": "one connector-scoped freshness read of the in-memory ingest journal (incremental tail reload only), get_instance_by_connector_id (index), get_desired_state, get_latest_observed_snapshot (<=100 revisions); no list_instances/list_*/reload (test_run_path_never_lists_or_reloads_management_store)",
-   "caveat": "the connector-scoped read filters the in-memory journal maps by connector (CPU, no I/O); the pre-existing update_source_health_and_usage already did a fleet scan per run and is untouched"
+  "task": "SRC-OBSERVED-STATE-FROM-RUNS-R2-20261201",
+  "kind": "functional_local_not_hosted",
+  "hosted_verification": "after deploy by coordinator via read-only GET /bff/management/data-sources; no VM/SSH/keys used",
+  "design": {
+    "hook": "pipeline.run_job after receipt_finalize and in the post-processing failure path -> runtime.record_run_observed_state -> source_management_commands.record_run_observed_state -> store.save_run_observed_snapshot",
+    "freshness_rule": "runtime._connector_freshness_summary_from_snapshot with a connector-scoped input (scheduler.read_connector_freshness_snapshot); no new rule or age threshold",
+    "health_map": "run not completed -> degraded (reason run_failed:<code>); completed + stale/provider_publication_late -> stale; otherwise healthy (not_yet_published recorded as reason)",
+    "desired_state_and_commands": "unchanged; commands still write new revisions"
   },
-  "4": "no startup code added: the only startup-path change is none; cold-start stage tests (test_cold_start_construction_stages, test_cold_start_stage_bounds) pass; stage list unchanged (source_management_store stage constructs the store only)",
-  "5": {
-   "summary": "credential_state per connector; run-derived records add usage.credential = {required, present, valid} booleans only; no env/secret read (a completed run proves the credential, an auth-category failure marks invalid)",
-   "fixture_projection_of_39": {
-    "credential_unavailable": 29,
-    "ready": 3,
-    "not_required": 7
-   },
-   "credential_unavailable_instances": [
-    {
-     "connector_id": "agora-platform-source",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": [
-      "secret_ref_id"
-     ]
+  "acceptance": {
+    "1": "test_scheduled_run_updates_observed_state_through_store (real runtime, real pipeline run, JSONL store)",
+    "2": "test_not_yet_published_chip_session_reads_healthy_not_degraded (tw-taifex chip connectors), test_provider_publication_late..., test_failed_run_reads_degraded_with_named_reason",
+    "3": {
+      "per_run_cost_ms_median": 1.528,
+      "p95_ms": 1.945,
+      "fixture": "hosted-shape 39 configured connectors imported (39 instances), 300 consecutive run-derived writes, JSONL store",
+      "reads": "one connector-scoped freshness read of the in-memory ingest journal (incremental tail reload only), get_instance_by_connector_id (index), get_desired_state, get_latest_observed_snapshot (<=100 revisions); no list_instances/list_*/reload (test_run_path_never_lists_or_reloads_management_store)",
+      "caveat": "the connector-scoped read filters the in-memory journal maps by connector (CPU, no I/O); the pre-existing update_source_health_and_usage already did a fleet scan per run and is untouched"
     },
-    {
-     "connector_id": "collector-gdelt",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
+    "4": "no startup code added: the only startup-path change is none; cold-start stage tests (test_cold_start_construction_stages, test_cold_start_stage_bounds) pass; stage list unchanged (source_management_store stage constructs the store only)",
+    "5": {
+      "summary": "credential_state per connector; run-derived records add usage.credential = {required, present, valid} booleans only; no env/secret read (a completed run proves the credential, an auth-category failure marks invalid)",
+      "fixture_projection_of_39": {
+        "credential_unavailable": 29,
+        "ready": 3,
+        "not_required": 7
+      },
+      "credential_unavailable_instances": [
+        {
+          "connector_id": "agora-platform-source",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": [
+            "secret_ref_id"
+          ]
+        },
+        {
+          "connector_id": "collector-gdelt",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-library-books",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-macro-dbnomics",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-news-rss",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-paper-arxiv",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-paper-nber-rss",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-paper-openalex",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-cmoney-forum",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-instagram-popular",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-macro-cbc",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-macro-dgbas",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-macro-ndc",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-ptt-stock",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-threads",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-tpex-price-history",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-trading-holidays",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-trading-suspension",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-twse-index-breadth",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-twse-price-history",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-twse-t86",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-tw-twse-taiex-history",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "collector-youtube-finance",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        },
+        {
+          "connector_id": "conn-dev-product-20261110t102427z",
+          "requires_credential": true,
+          "auth_modes": [
+            "api_key"
+          ],
+          "secret_fields": [
+            "secret_ref_id"
+          ]
+        },
+        {
+          "connector_id": "conn-dev-product-20261110t105239z",
+          "requires_credential": true,
+          "auth_modes": [
+            "api_key"
+          ],
+          "secret_fields": [
+            "secret_ref_id"
+          ]
+        },
+        {
+          "connector_id": "dev-paper-us-equity-simulation",
+          "requires_credential": true,
+          "auth_modes": [
+            "api_key"
+          ],
+          "secret_fields": [
+            "secret_ref_id"
+          ]
+        },
+        {
+          "connector_id": "hosted-all12-20261108t034716z",
+          "requires_credential": true,
+          "auth_modes": [
+            "api_key"
+          ],
+          "secret_fields": [
+            "secret_ref_id"
+          ]
+        },
+        {
+          "connector_id": "hosted-all12-20261108t035428z",
+          "requires_credential": true,
+          "auth_modes": [
+            "api_key"
+          ],
+          "secret_fields": [
+            "secret_ref_id"
+          ]
+        },
+        {
+          "connector_id": "strategy-seed-paper-corpus",
+          "requires_credential": true,
+          "auth_modes": [
+            "bearer_token"
+          ],
+          "secret_fields": []
+        }
+      ],
+      "finding": "22 collector-* connectors need only the host-level PANTHEON_COLLECTOR_BUNDLE_TOKEN (adapter reads it, not a per-connector token_env) yet the import projection (source_management_import._resolve_credential_state, outside this task's artifact contract) reports credential_unavailable even when that token is set; this equals the hosted 16+6 credential_unavailable collector rows. This task corrects them only after a completed run (completed run => ready). The import-time projection fix is handed off as a residual finding.",
+      "remaining_unavailable": "agora/conn-dev/hosted-all12/dev-paper/strategy-seed rows use secret_ref_id or inline secrets: unavailable is truthful unless a secret ref is resolved"
     },
-    {
-     "connector_id": "collector-library-books",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
+    "6": {
+      "cap": "100 revisions/instance (both stores) + run-derived in-place rewrite",
+      "cleanup": "PG DELETE beyond cap on each write; JSONL compaction after 500 appends or prune",
+      "cadence_runs_per_day": 947.1,
+      "record_bytes": 1305,
+      "rows_at_hosted_scale": "~78 live (hard ceiling 3900)",
+      "manifest": "docs/operations/storage-manifest.json (both entries updated, RC2)"
     },
-    {
-     "connector_id": "collector-macro-dbnomics",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-news-rss",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-paper-arxiv",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-paper-nber-rss",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-paper-openalex",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-cmoney-forum",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-instagram-popular",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-macro-cbc",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-macro-dgbas",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-macro-ndc",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-ptt-stock",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-threads",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-tpex-price-history",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-trading-holidays",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-trading-suspension",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-twse-index-breadth",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-twse-price-history",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-twse-t86",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-tw-twse-taiex-history",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "collector-youtube-finance",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    },
-    {
-     "connector_id": "conn-dev-product-20261110t102427z",
-     "requires_credential": true,
-     "auth_modes": [
-      "api_key"
-     ],
-     "secret_fields": [
-      "secret_ref_id"
-     ]
-    },
-    {
-     "connector_id": "conn-dev-product-20261110t105239z",
-     "requires_credential": true,
-     "auth_modes": [
-      "api_key"
-     ],
-     "secret_fields": [
-      "secret_ref_id"
-     ]
-    },
-    {
-     "connector_id": "dev-paper-us-equity-simulation",
-     "requires_credential": true,
-     "auth_modes": [
-      "api_key"
-     ],
-     "secret_fields": [
-      "secret_ref_id"
-     ]
-    },
-    {
-     "connector_id": "hosted-all12-20261108t034716z",
-     "requires_credential": true,
-     "auth_modes": [
-      "api_key"
-     ],
-     "secret_fields": [
-      "secret_ref_id"
-     ]
-    },
-    {
-     "connector_id": "hosted-all12-20261108t035428z",
-     "requires_credential": true,
-     "auth_modes": [
-      "api_key"
-     ],
-     "secret_fields": [
-      "secret_ref_id"
-     ]
-    },
-    {
-     "connector_id": "strategy-seed-paper-corpus",
-     "requires_credential": true,
-     "auth_modes": [
-      "bearer_token"
-     ],
-     "secret_fields": []
-    }
-   ],
-   "finding": "22 collector-* connectors need only the host-level PANTHEON_COLLECTOR_BUNDLE_TOKEN (adapter reads it, not a per-connector token_env) yet the import projection (source_management_import._resolve_credential_state, outside this task's artifact contract) reports credential_unavailable even when that token is set; this equals the hosted 16+6 credential_unavailable collector rows. This task corrects them only after a completed run (completed run => ready). The import-time projection fix is handed off as a residual finding.",
-   "remaining_unavailable": "agora/conn-dev/hosted-all12/dev-paper/strategy-seed rows use secret_ref_id or inline secrets: unavailable is truthful unless a secret ref is resolved"
+    "7": "services/source_ingestion/tests/test_source_observed_from_runs.py: scheduled run, failed run (builder + real post-processing failure), not-yet-published chip, pruning at cap in JSONL (real) and Postgres (SQL-capture: one upsert + capped DELETE; no PG server available locally)",
+    "8": "no existing test changed"
   },
-  "6": {
-   "cap": "100 revisions/instance (both stores) + run-derived in-place rewrite",
-   "cleanup": "PG DELETE beyond cap on each write; JSONL compaction after 500 appends or prune",
-   "cadence_runs_per_day": 947.1,
-   "record_bytes": 1305,
-   "rows_at_hosted_scale": "~78 live (hard ceiling 3900)",
-   "manifest": "docs/operations/storage-manifest.json (both entries updated, RC2)"
-  },
-  "7": "services/source_ingestion/tests/test_source_observed_from_runs.py: scheduled run, failed run (builder + real post-processing failure), not-yet-published chip, pruning at cap in JSONL (real) and Postgres (SQL-capture: one upsert + capped DELETE; no PG server available locally)",
-  "8": "no existing test changed"
- },
- "tests": "431 passed 62 skipped (observed_from_runs, source_management_import, srcm_p1_contracts, srcm_p1_source_commands, controller_worker, collector_outcome_truth, cold_start x2); test_service.py 40 passed 2 skipped",
- "residual_findings": [
-  "source_management_import._resolve_credential_state ignores PANTHEON_COLLECTOR_BUNDLE_TOKEN for collector-bundle connectors (file not in artifact contract)",
-  "Postgres pruning is proven by SQL capture, not against a live Postgres",
-  "hosted schedule intervals used for cadence are the fixture's; real hosted cadence to confirm after deploy"
- ]
+  "tests": "431 passed 62 skipped (observed_from_runs, source_management_import, srcm_p1_contracts, srcm_p1_source_commands, controller_worker, collector_outcome_truth, cold_start x2); test_service.py 40 passed 2 skipped",
+  "residual_findings": [
+    "source_management_import._resolve_credential_state ignores PANTHEON_COLLECTOR_BUNDLE_TOKEN for collector-bundle connectors (file not in artifact contract)",
+    "Postgres pruning is proven by SQL capture, not against a live Postgres",
+    "hosted schedule intervals used for cadence are the fixture's; real hosted cadence to confirm after deploy"
+  ],
+  "r2_review_resume": {
+    "scheduler_connector_snapshot": "JsonlIngestScheduleStore.read_connector_freshness_snapshot now reads per-connector indexes (_conn_runs/_conn_receipts) maintained incrementally with the journal tail; no iteration or sort over global _runs/_receipts, so cost is bounded by that connector's own history and independent of unrelated receipt growth.",
+    "proof_test": "test_connector_freshness_snapshot_ignores_unrelated_history (global maps made to raise on values())",
+    "single_write_per_final_outcome": "pipeline.run_job moved the completed observed write after delivery ack and watermark update; an ack/post-processing failure now yields exactly one write (failed). Test: test_delivery_ack_failure_writes_observed_state_once_as_failed",
+    "ac5_credential_state": "unchanged: booleans only, no secret values read",
+    "tests": "source_ingestion focused suite 497 passed (3 cwd-dependent schema tests pass from repo root); tests/test_source_observed_from_runs.py 27 passed incl. cold-start suite",
+    "not_measured": "hosted-shape wall-clock cost not re-measured in this environment; shown structurally via the global-map-guard test"
+  }
 }
