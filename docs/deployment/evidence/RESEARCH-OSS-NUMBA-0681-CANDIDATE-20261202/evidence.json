@@ -1,0 +1,1517 @@
+{
+  "schema_version": 1,
+  "task_id": "RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202",
+  "title": "Validate and update Numba 0.68.1 in the active Research image",
+  "generated_at": "2026-12-02T07:19:28Z",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "review_independence": "Antigravity (owner) -> Codex2 (cross-family independent reviewer)",
+  "base_branch": "dev",
+  "base_sha": "ef7bf60761772aa2b2f5e5fd30d1fb91c323c21c",
+  "branch": "task/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202",
+  "scoped_artifacts": [
+    "dependencies/locks/services-research.txt",
+    "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/evidence.json"
+  ],
+  "delivery_states": {
+    "source": "ready_for_independent_review",
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "hosted_track_status": "pending",
+    "hosted_track_note": "Preserved pending per completion_tracks.hosted. Local isolated Docker baseline/candidate/rollback proofs validate the source change for independent review; hosted Dev deployment and hosted isolated Research same-input, canary, and rollback receipts remain separate under the normal dev release process coordinated with Research/Discovery component owner 2dc972b7."
+  },
+  "related_links": {
+    "design_pr": {
+      "task_id": "PERSONA-TOOL-AUTONOMY-DESIGN-20261201",
+      "pr_number": 8196,
+      "status": "merged",
+      "merged_at": "2026-12-02T02:50:18Z",
+      "url": "https://github.com/ajoe734/pantheon/pull/8196",
+      "requirement": "OSS-A M01 compatible-candidate upgrade and rollback verification"
+    },
+    "oss_a_inventory_pr": {
+      "task_id": "PERSONA-TOOL-OSS-A-20261201",
+      "pr_number": 8239,
+      "head_sha": "b137af006ac3aa07586d3523e1963d805acad91f",
+      "url": "https://github.com/ajoe734/pantheon/pull/8239"
+    },
+    "research_discovery_component_owner": "2dc972b7",
+    "rc2_chain": "docs/operations/problem-register.md (RC2 Research/Discovery chain)",
+    "upstream_pypi": "https://pypi.org/project/numba/0.68.1/",
+    "upstream_release_notes": "https://numba.readthedocs.io/en/stable/release/0.68.1-notes.html"
+  },
+  "lock_regeneration": {
+    "lockfile": "dependencies/locks/services-research.txt",
+    "input_requirements": "services/research/runtime-requirements.txt",
+    "dockerfile": "services/research/Dockerfile",
+    "dockerfile_modified": false,
+    "resolver_tool": "uv 0.12.9 (x86_64-unknown-linux-gnu)",
+    "resolver_command": "uv pip compile --python-version 3.11 --python-platform x86_64-unknown-linux-gnu --generate-hashes --upgrade-package numba==0.68.1 services/research/runtime-requirements.txt -o dependencies/locks/services-research.txt",
+    "baseline_lock_sha256": "sha256:b1208c3d11c47e01a44d89366a695b0752de7934c01b70f5b7ff5f684f15cd26",
+    "candidate_lock_sha256": "sha256:b18ee2f0eb889269db38ba2eee9bcced7e605a894f914b7d98ec84ebaf772f5e",
+    "diff_stats": "1 file changed, 33 insertions(+), 33 deletions(-)",
+    "non_hash_diff": "numba==0.68.0 -> numba==0.68.1 only; 0 other package versions changed",
+    "out_of_scope_locks_preserved_unchanged": [
+      {
+        "path": "dependencies/locks/services-research-vectorbt.txt",
+        "reason": "Separate Python 3.12 vectorbt framework lock outside this active Python 3.11 Research image candidate."
+      },
+      {
+        "path": "dependencies/locks/services-training-session.txt",
+        "reason": "Separate Python 3.12 training-session image lock outside this candidate."
+      }
+    ],
+    "recorded_incompatible_case": {
+      "package": "numpy 2.5.x",
+      "status": "blocked_incompatible_on_active_runner",
+      "reason": "Requires Python >=3.12; active Research image runs Python 3.11.18 with numpy==2.4.6 pinned in services/research/runtime-requirements.txt.",
+      "recheck_trigger": "Re-evaluate only when the active Research base image upgrades to Python >=3.12."
+    }
+  },
+  "upstream_provenance": {
+    "package": "numba",
+    "from_version": "0.68.0",
+    "to_version": "0.68.1",
+    "release_date": "2026-10-26",
+    "license": "BSD",
+    "requires_python": ">=3.10",
+    "requires_dist": [
+      "llvmlite<0.51,>=0.50.0dev0",
+      "numpy<2.6,>=1.22"
+    ],
+    "pypi_release_files_count": 32,
+    "cp311_manylinux_x86_64_wheel": {
+      "filename": "numba-0.68.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "upload_time_utc": "2026-10-27T18:12:21.678254Z",
+      "sha256": "58fe7a3810261cf13797d8aa94c018cfe91e1e8adf634df60eb60ef834f9367b"
+    },
+    "sdist": {
+      "filename": "numba-0.68.1.tar.gz",
+      "upload_time_utc": "2026-10-27T18:13:04.352631Z",
+      "sha256": "9de461812470173a14eeb7e0bbd27c897dffe835402a33861166842fc5f6ea57"
+    },
+    "upstream_changes_summary": [
+      "PR-#10850: Fix np.sum performance regression introduced by ArrayIterator",
+      "PR-#10852: Fix advanced (fancy) array indexing performance regression",
+      "PR-#10866: Align np.sum, np.prod, np.cumsum, np.cumprod, np.nansum, np.nanprod accumulator dtypes with NumPy (unsigned ints no longer coerced to signed intp)",
+      "PR-#10896: Fix ZipCacheLocator Windows path separator handling"
+    ],
+    "breaking_changes": "None for float64 numerical Research workloads; unsigned integer reduction accumulator dtypes now match NumPy 2.4.6."
+  },
+  "image_provenance": {
+    "image_build_source_sha": "8ea0b06206e15587d92f1eac09f709f8b2298086",
+    "base_sha_diff_in_research_and_dependencies": "0 files changed between image_build_source_sha and base_sha",
+    "base_python_image": "docker.io/library/python:3.11-slim",
+    "base_python_digest_prefix": "sha256:7032841967d07aa3",
+    "shared_base_rootfs_layers": [
+      "sha256:54ae9782e24f4abba5eebc5cc388f983b590abb011b69f20e0e592240bb7a698",
+      "sha256:87580868fddd35ea220200fd8291dc6fad807c2e7d6c40fa57a40b8baf227210",
+      "sha256:091c101662453e73d920ee66262c81c9d836f405b278a5d8d310490f89bd9244",
+      "sha256:7d3798b9daa6a3964ae34738ee9b899d0c086fcb4f6538efd2a874187ae33423",
+      "sha256:07a6399edcf5ef75e7d7da2eedfe6eff076a878782ed88c84633ed98c5084bcd"
+    ],
+    "shared_base_layer_count": 5,
+    "baseline_image": {
+      "tag": "pantheon-research-baseline:numba-0.68.0",
+      "image_id": "sha256:32256f627fb603c73d85267940ccc9936874ed247b21036e5abd673860267f5d",
+      "created_at": "2026-12-02T07:03:59.705151806Z",
+      "python_version": "3.11.18",
+      "platform": "Linux-7.0.0-1017-gcp-x86_64-with-glibc2.41",
+      "pip_check": "No broken requirements found.",
+      "installed_package_count": 93,
+      "key_packages": {
+        "asyncpg": "0.31.0",
+        "cryptography": "50.0.1",
+        "fastapi": "0.142.2",
+        "jsonschema": "4.26.0",
+        "llvmlite": "0.50.0",
+        "numba": "0.68.0",
+        "numpy": "2.4.6",
+        "pandas": "3.0.6",
+        "psycopg": "3.3.6",
+        "pyarrow": "26.0.1",
+        "pydantic": "2.13.5",
+        "quantlib": "1.43",
+        "ruptures": "1.1.10",
+        "scikit-learn": "1.9.1",
+        "scipy": "1.17.1",
+        "statsmodels": "0.15.0",
+        "uvicorn": "0.54.0",
+        "vectorbt": "1.1.1"
+      },
+      "installed_packages": {
+        "annotated-doc": "0.0.5",
+        "annotated-types": "0.8.0",
+        "anyio": "4.15.1",
+        "anywidget": "0.11.0",
+        "asttokens": "3.0.2",
+        "asyncpg": "0.31.0",
+        "attrs": "26.1.0",
+        "certifi": "2026.7.22",
+        "cffi": "2.1.1",
+        "charset-normalizer": "3.5.2",
+        "click": "8.5.0",
+        "cloudpickle": "3.1.2",
+        "comm": "0.2.3",
+        "contourpy": "1.3.3",
+        "cryptography": "50.0.1",
+        "cycler": "0.12.1",
+        "dateparser": "1.4.3",
+        "dill": "0.4.1",
+        "executing": "2.3.0",
+        "fastapi": "0.142.2",
+        "fonttools": "4.67.0",
+        "formulaic": "1.2.2",
+        "h11": "0.16.0",
+        "idna": "3.20",
+        "imageio": "2.38.1",
+        "interface_meta": "2.0.1",
+        "ipython": "9.17.1",
+        "ipython_pygments_lexers": "1.1.1",
+        "ipywidgets": "8.1.9",
+        "jedi": "0.20.1",
+        "joblib": "1.6.0",
+        "jsonschema": "4.26.0",
+        "jsonschema-specifications": "2025.9.1",
+        "jupyterlab_widgets": "3.0.17",
+        "kiwisolver": "1.5.1",
+        "llvmlite": "0.50.0",
+        "matplotlib": "3.11.2",
+        "matplotlib-inline": "0.2.2",
+        "mypy_extensions": "1.1.0",
+        "narwhals": "2.27.1",
+        "numba": "0.68.0",
+        "numpy": "2.4.6",
+        "opentelemetry-api": "1.45.0",
+        "packaging": "26.3",
+        "pandas": "3.0.6",
+        "parso": "0.8.7",
+        "patsy": "1.0.3",
+        "pexpect": "4.9.0",
+        "pillow": "12.3.0",
+        "pip": "24.0",
+        "plotly": "7.1.0",
+        "prompt_toolkit": "3.0.53",
+        "psutil": "7.2.2",
+        "psycopg": "3.3.6",
+        "psycopg-binary": "3.3.6",
+        "psygnal": "0.16.1",
+        "ptyprocess": "0.7.0",
+        "pure_eval": "0.2.4",
+        "pyarrow": "26.0.1",
+        "pycparser": "3.0",
+        "pydantic": "2.13.5",
+        "pydantic_core": "2.46.5",
+        "pygments": "2.21.0",
+        "pyparsing": "3.3.3",
+        "python-dateutil": "2.9.0.post0",
+        "pytz": "2026.5",
+        "quantlib": "1.43",
+        "referencing": "0.37.0",
+        "regex": "2026.9.29",
+        "requests": "2.34.2",
+        "rpds-py": "2026.6.3",
+        "ruptures": "1.1.10",
+        "schedule": "1.2.2",
+        "scikit-learn": "1.9.1",
+        "scipy": "1.17.1",
+        "setuptools": "79.0.1",
+        "six": "1.17.0",
+        "stack-data": "0.6.3",
+        "starlette": "1.7.0",
+        "statsmodels": "0.15.0",
+        "threadpoolctl": "3.7.0",
+        "tqdm": "4.70.1",
+        "traitlets": "5.16.1",
+        "typing-inspection": "0.4.4",
+        "typing_extensions": "4.16.0",
+        "tzlocal": "5.4.4",
+        "urllib3": "2.8.0",
+        "uvicorn": "0.54.0",
+        "vectorbt": "1.1.1",
+        "wcwidth": "0.9.2",
+        "wheel": "0.46.3",
+        "widgetsnbextension": "4.0.16",
+        "wrapt": "2.5.2"
+      }
+    },
+    "candidate_image": {
+      "tag": "pantheon-research-candidate:numba-0.68.1",
+      "image_id": "sha256:c51ca9eecbf1ceb71c4b9dfaf9b9f44acf887515037ce2208195fe3ffeee22ba",
+      "created_at": "2026-12-02T07:07:14.256063168Z",
+      "python_version": "3.11.18",
+      "platform": "Linux-7.0.0-1017-gcp-x86_64-with-glibc2.41",
+      "pip_check": "No broken requirements found.",
+      "installed_package_count": 93,
+      "key_packages": {
+        "asyncpg": "0.31.0",
+        "cryptography": "50.0.1",
+        "fastapi": "0.142.2",
+        "jsonschema": "4.26.0",
+        "llvmlite": "0.50.0",
+        "numba": "0.68.1",
+        "numpy": "2.4.6",
+        "pandas": "3.0.6",
+        "psycopg": "3.3.6",
+        "pyarrow": "26.0.1",
+        "pydantic": "2.13.5",
+        "quantlib": "1.43",
+        "ruptures": "1.1.10",
+        "scikit-learn": "1.9.1",
+        "scipy": "1.17.1",
+        "statsmodels": "0.15.0",
+        "uvicorn": "0.54.0",
+        "vectorbt": "1.1.1"
+      },
+      "installed_packages": {
+        "annotated-doc": "0.0.5",
+        "annotated-types": "0.8.0",
+        "anyio": "4.15.1",
+        "anywidget": "0.11.0",
+        "asttokens": "3.0.2",
+        "asyncpg": "0.31.0",
+        "attrs": "26.1.0",
+        "certifi": "2026.7.22",
+        "cffi": "2.1.1",
+        "charset-normalizer": "3.5.2",
+        "click": "8.5.0",
+        "cloudpickle": "3.1.2",
+        "comm": "0.2.3",
+        "contourpy": "1.3.3",
+        "cryptography": "50.0.1",
+        "cycler": "0.12.1",
+        "dateparser": "1.4.3",
+        "dill": "0.4.1",
+        "executing": "2.3.0",
+        "fastapi": "0.142.2",
+        "fonttools": "4.67.0",
+        "formulaic": "1.2.2",
+        "h11": "0.16.0",
+        "idna": "3.20",
+        "imageio": "2.38.1",
+        "interface_meta": "2.0.1",
+        "ipython": "9.17.1",
+        "ipython_pygments_lexers": "1.1.1",
+        "ipywidgets": "8.1.9",
+        "jedi": "0.20.1",
+        "joblib": "1.6.0",
+        "jsonschema": "4.26.0",
+        "jsonschema-specifications": "2025.9.1",
+        "jupyterlab_widgets": "3.0.17",
+        "kiwisolver": "1.5.1",
+        "llvmlite": "0.50.0",
+        "matplotlib": "3.11.2",
+        "matplotlib-inline": "0.2.2",
+        "mypy_extensions": "1.1.0",
+        "narwhals": "2.27.1",
+        "numba": "0.68.1",
+        "numpy": "2.4.6",
+        "opentelemetry-api": "1.45.0",
+        "packaging": "26.3",
+        "pandas": "3.0.6",
+        "parso": "0.8.7",
+        "patsy": "1.0.3",
+        "pexpect": "4.9.0",
+        "pillow": "12.3.0",
+        "pip": "24.0",
+        "plotly": "7.1.0",
+        "prompt_toolkit": "3.0.53",
+        "psutil": "7.2.2",
+        "psycopg": "3.3.6",
+        "psycopg-binary": "3.3.6",
+        "psygnal": "0.16.1",
+        "ptyprocess": "0.7.0",
+        "pure_eval": "0.2.4",
+        "pyarrow": "26.0.1",
+        "pycparser": "3.0",
+        "pydantic": "2.13.5",
+        "pydantic_core": "2.46.5",
+        "pygments": "2.21.0",
+        "pyparsing": "3.3.3",
+        "python-dateutil": "2.9.0.post0",
+        "pytz": "2026.5",
+        "quantlib": "1.43",
+        "referencing": "0.37.0",
+        "regex": "2026.9.29",
+        "requests": "2.34.2",
+        "rpds-py": "2026.6.3",
+        "ruptures": "1.1.10",
+        "schedule": "1.2.2",
+        "scikit-learn": "1.9.1",
+        "scipy": "1.17.1",
+        "setuptools": "79.0.1",
+        "six": "1.17.0",
+        "stack-data": "0.6.3",
+        "starlette": "1.7.0",
+        "statsmodels": "0.15.0",
+        "threadpoolctl": "3.7.0",
+        "tqdm": "4.70.1",
+        "traitlets": "5.16.1",
+        "typing-inspection": "0.4.4",
+        "typing_extensions": "4.16.0",
+        "tzlocal": "5.4.4",
+        "urllib3": "2.8.0",
+        "uvicorn": "0.54.0",
+        "vectorbt": "1.1.1",
+        "wcwidth": "0.9.2",
+        "wheel": "0.46.3",
+        "widgetsnbextension": "4.0.16",
+        "wrapt": "2.5.2"
+      }
+    },
+    "installed_package_diff": {
+      "added": [],
+      "removed": [],
+      "changed": {
+        "numba": {
+          "baseline": "0.68.0",
+          "candidate": "0.68.1"
+        }
+      }
+    }
+  },
+  "pre_declared_tolerances": {
+    "declared_before_comparison": true,
+    "float_metrics_abs_tol": 1e-12,
+    "float_metrics_rel_tol": 1e-09,
+    "integer_counts_tol": 0,
+    "rows_signals_fills_match": "exact",
+    "lineage_and_schema_match": "exact",
+    "http_auth_and_tenant_status_match": "exact"
+  },
+  "fixed_input_specification": {
+    "authorization_posture": "authorized offline deterministic TWSE-calendar fixture (no external egress, no live capital)",
+    "dataset_id": "dataset:tw-oss-numba-0681-fixed-v1",
+    "dataset_digest": "sha256:c3d2b5bccea0e7a39a16024a31aa424e1f09d349fe1e2a956511cd1bf3c29d5b",
+    "seed": 20261202,
+    "calendar": {
+      "bars_per_instrument": 120,
+      "end_date": "2025-06-18",
+      "instruments": [
+        "2330.TWSE",
+        "0050.TWSE"
+      ],
+      "start_date": "2025-01-02",
+      "total_rows": 240
+    },
+    "fees_and_fill_convention": {
+      "init_cash": 100000.0,
+      "apply_taiwan_fill_costs": true,
+      "commission_rate": 0.001425,
+      "equity_transaction_tax_rate": 0.003,
+      "etf_transaction_tax_rate": 0.001,
+      "fill_convention": "daily_decision_close_d_fills_open_d_plus_1"
+    },
+    "strategy_configurations": {
+      "ma_crossover_from_signals": {
+        "short_window": 5,
+        "long_window": 20
+      },
+      "canonical_momentum_from_orders": {
+        "strategy_kind": "close_to_close_momentum",
+        "symbols": [
+          "2330.TW",
+          "0050.TW"
+        ],
+        "lookback_bars": 3,
+        "momentum_threshold": 0.005,
+        "order_quantity": 10
+      }
+    }
+  },
+  "typed_api_abi_and_jit": {
+    "baseline": {
+      "cryptography_sha256_prefix": "a4d63e70b6dfd8e2",
+      "cryptography_version": "50.0.1",
+      "disable_jit": false,
+      "llvm_version_info": [
+        22,
+        1,
+        0
+      ],
+      "llvmlite_version": "0.50.0",
+      "njit_kernel_result": 0.010014247078141601,
+      "njit_nopython_signatures": [
+        "(Array(float64, 1, 'C', False, aligned=True), Array(float64, 1, 'C', False, aligned=True)) -> float64"
+      ],
+      "njit_py_abs_diff": 0.0,
+      "numba_version": "0.68.0",
+      "numpy_version": "2.4.6",
+      "pandas_version": "3.0.6",
+      "py_func_result": 0.010014247078141601,
+      "pyarrow_sum_float64": 6.0,
+      "pyarrow_version": "26.0.1",
+      "quantlib_date_iso": "2026-12-02",
+      "quantlib_version": "1.43",
+      "ruptures_version": "v1.1.10",
+      "statsmodels_file": "/usr/local/lib/python3.11/site-packages/statsmodels/api.py",
+      "statsmodels_version": "0.15.0",
+      "vectorbt_file": "/usr/local/lib/python3.11/site-packages/vectorbt/__init__.py",
+      "vectorbt_version": "1.1.1"
+    },
+    "candidate": {
+      "cryptography_sha256_prefix": "a4d63e70b6dfd8e2",
+      "cryptography_version": "50.0.1",
+      "disable_jit": false,
+      "llvm_version_info": [
+        22,
+        1,
+        0
+      ],
+      "llvmlite_version": "0.50.0",
+      "njit_kernel_result": 0.010014247078141601,
+      "njit_nopython_signatures": [
+        "(Array(float64, 1, 'C', False, aligned=True), Array(float64, 1, 'C', False, aligned=True)) -> float64"
+      ],
+      "njit_py_abs_diff": 0.0,
+      "numba_version": "0.68.1",
+      "numpy_version": "2.4.6",
+      "pandas_version": "3.0.6",
+      "py_func_result": 0.010014247078141601,
+      "pyarrow_sum_float64": 6.0,
+      "pyarrow_version": "26.0.1",
+      "quantlib_date_iso": "2026-12-02",
+      "quantlib_version": "1.43",
+      "ruptures_version": "v1.1.10",
+      "statsmodels_file": "/usr/local/lib/python3.11/site-packages/statsmodels/api.py",
+      "statsmodels_version": "0.15.0",
+      "vectorbt_file": "/usr/local/lib/python3.11/site-packages/vectorbt/__init__.py",
+      "vectorbt_version": "1.1.1"
+    },
+    "vectorbt_jit_dispatchers_compiled_count": 48,
+    "vectorbt_jit_dispatchers_identical": true,
+    "sample_compiled_vectorbt_nb_dispatchers": [
+      "add_nb",
+      "approx_order_value_nb",
+      "asset_flow_nb",
+      "asset_value_nb",
+      "assets_nb",
+      "benchmark_value_nb",
+      "buy_nb",
+      "cash_flow_nb",
+      "cash_nb",
+      "check_group_init_cash_nb",
+      "check_group_lens_nb",
+      "execute_order_nb",
+      "fill_log_record_nb",
+      "fill_order_record_nb",
+      "fill_trade_record_nb"
+    ],
+    "outcome": "pass"
+  },
+  "same_input_comparison": {
+    "ma_crossover_from_signals": {
+      "backend": "vectorbt_portfolio",
+      "dataset_summary_exact_match": true,
+      "lineage_exact_match": true,
+      "signals_and_fills_exact_match": true,
+      "per_instrument_metrics_exact_match": true,
+      "aggregate_metrics_exact_match": true,
+      "canonical_bundle_sha256_baseline": "sha256:18cf7fe9c60ef4400b9af0efc93de5c47a3ebebe9702f6275bec55b135e3033d",
+      "canonical_bundle_sha256_candidate": "sha256:18cf7fe9c60ef4400b9af0efc93de5c47a3ebebe9702f6275bec55b135e3033d",
+      "rows_signals_fills_summary": {
+        "0050.TWSE": {
+          "rows": 120,
+          "entry_signal_count": 6,
+          "exit_signal_count": 6,
+          "entry_signal_indices": [
+            24,
+            42,
+            59,
+            76,
+            89,
+            108
+          ],
+          "exit_signal_indices": [
+            34,
+            50,
+            67,
+            85,
+            102,
+            119
+          ],
+          "fill_count": 12
+        },
+        "2330.TWSE": {
+          "rows": 120,
+          "entry_signal_count": 5,
+          "exit_signal_count": 4,
+          "entry_signal_indices": [
+            29,
+            50,
+            73,
+            95,
+            119
+          ],
+          "exit_signal_indices": [
+            42,
+            64,
+            85,
+            108
+          ],
+          "fill_count": 9
+        }
+      },
+      "aggregate_metrics": {
+        "commission_rate": 0.001425,
+        "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+        "mean_max_drawdown": 0.311556,
+        "mean_sharpe_ratio": -5.673369,
+        "mean_total_return": -0.276265,
+        "num_instruments": 2,
+        "total_commission_paid": 2496.816959,
+        "total_fees_paid": 3975.35149,
+        "total_round_trips": 10,
+        "total_trades": 11,
+        "total_transaction_tax_paid": 1478.534531,
+        "transaction_tax_rate": 0.003
+      },
+      "per_instrument_metrics": {
+        "0050.TWSE": {
+          "buy_fill_count": 6,
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "fill_rule": "next_open",
+          "final_portfolio_value": 69832.7889,
+          "max_drawdown": 0.310181,
+          "num_bars": 120,
+          "round_trips": 6,
+          "sell_fill_count": 6,
+          "sharpe_ratio": -8.275246,
+          "total_commission_paid": 1408.874972,
+          "total_fees_paid": 1889.078001,
+          "total_return": -0.301672,
+          "total_transaction_tax_paid": 480.203029,
+          "trade_count": 6,
+          "transaction_tax_rate": 0.001,
+          "unfilled_decisions": []
+        },
+        "2330.TWSE": {
+          "buy_fill_count": 5,
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "fill_rule": "next_open",
+          "final_portfolio_value": 74914.1589,
+          "max_drawdown": 0.312931,
+          "num_bars": 120,
+          "round_trips": 4,
+          "sell_fill_count": 4,
+          "sharpe_ratio": -3.071493,
+          "total_commission_paid": 1087.941987,
+          "total_fees_paid": 2086.273489,
+          "total_return": -0.250858,
+          "total_transaction_tax_paid": 998.331502,
+          "trade_count": 5,
+          "transaction_tax_rate": 0.003,
+          "unfilled_decisions": []
+        }
+      },
+      "lineage": {
+        "artifact_family": "vectorbt_backtest",
+        "dataset_id": "dataset:tw-oss-numba-0681-fixed-v1",
+        "framework": "vectorbt",
+        "framework_version": "1.1.1",
+        "governance": {
+          "direct_live_influence": false,
+          "lean_consumption": "scoring_only_not_direct_action",
+          "notes": [
+            "vectorbt 1.1.1 MA-crossover backtest complete."
+          ],
+          "output_type": "backtest_result",
+          "required_ohlcv_fields": [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume"
+          ]
+        },
+        "registry_artifact_state": "draft",
+        "registry_metadata_framework": "vectorbt",
+        "source_dataset_refs": [
+          "dataset:twse-daily-ohlcv-fixed-seed-20261202"
+        ],
+        "strategy_id": "strat-oss-numba-0681-fixed-v1"
+      },
+      "max_abs_diff": 0.0,
+      "within_pre_declared_tolerances": true
+    },
+    "canonical_momentum_from_orders": {
+      "backend": "vectorbt_portfolio",
+      "strategy_artifact_checksum": "sha256:878e821a14edc1c5baed465b357e5126c5f212a68bd217aa31a4480fc968290d",
+      "dataset_summary_exact_match": true,
+      "lineage_exact_match": true,
+      "per_instrument_metrics_exact_match": true,
+      "aggregate_metrics_exact_match": true,
+      "canonical_bundle_sha256_baseline": "sha256:5143e02a17ba8d0f3d76b2f57348c44cb3411f380bf1b9db4ee40c6712064350",
+      "canonical_bundle_sha256_candidate": "sha256:5143e02a17ba8d0f3d76b2f57348c44cb3411f380bf1b9db4ee40c6712064350",
+      "aggregate_metrics": {
+        "commission_rate": 0.001425,
+        "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+        "mean_max_drawdown": 0.085962,
+        "mean_sharpe_ratio": -2.722052,
+        "mean_total_return": -0.060243,
+        "num_instruments": 2,
+        "total_commission_paid": 2243.11279,
+        "total_fees_paid": 4328.680853,
+        "total_round_trips": 114,
+        "total_trades": 232,
+        "total_transaction_tax_paid": 2085.568063,
+        "transaction_tax_rate": 0.003
+      },
+      "per_instrument_metrics": {
+        "0050.TWSE": {
+          "buy_fill_count": 54,
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "fill_rule": "next_open",
+          "final_portfolio_value": 97993.6143,
+          "max_drawdown": 0.032163,
+          "net_position": -90.0,
+          "num_bars": 120,
+          "round_trips": 54,
+          "sell_fill_count": 63,
+          "sharpe_ratio": -3.636828,
+          "total_commission_paid": 335.748105,
+          "total_fees_paid": 461.950738,
+          "total_return": -0.020064,
+          "total_transaction_tax_paid": 126.202633,
+          "trade_count": 117,
+          "transaction_tax_rate": 0.001,
+          "unfilled_decisions": []
+        },
+        "2330.TWSE": {
+          "buy_fill_count": 59,
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "fill_rule": "next_open",
+          "final_portfolio_value": 89957.7395,
+          "max_drawdown": 0.139762,
+          "net_position": 18.910077600516487,
+          "num_bars": 120,
+          "round_trips": 60,
+          "sell_fill_count": 56,
+          "sharpe_ratio": -1.807276,
+          "total_commission_paid": 1907.364685,
+          "total_fees_paid": 3866.730115,
+          "total_return": -0.100423,
+          "total_transaction_tax_paid": 1959.36543,
+          "trade_count": 115,
+          "transaction_tax_rate": 0.003,
+          "unfilled_decisions": []
+        }
+      },
+      "lineage": {
+        "artifact_family": "vectorbt_backtest",
+        "dataset_id": "dataset:tw-oss-numba-0681-fixed-v1",
+        "framework": "vectorbt",
+        "framework_version": "1.1.1",
+        "governance": {
+          "direct_live_influence": false,
+          "lean_consumption": "scoring_only_not_direct_action",
+          "notes": [
+            "vectorbt 1.1.1 from_orders backtest of canonical close_to_close_momentum complete."
+          ],
+          "output_type": "backtest_result",
+          "required_ohlcv_fields": [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume"
+          ]
+        },
+        "registry_artifact_state": "draft",
+        "source_dataset_refs": [
+          "dataset:twse-daily-ohlcv-fixed-seed-20261202"
+        ],
+        "strategy_id": "strat-oss-numba-0681-fixed-v1"
+      },
+      "max_abs_diff": 0.0,
+      "within_pre_declared_tolerances": true
+    },
+    "research_http_stage_execute": {
+      "abs_diffs": {
+        "mean_max_drawdown": 0.0,
+        "mean_sharpe_ratio": 0.0,
+        "mean_total_return": 0.0,
+        "total_trades": 0.0
+      },
+      "auth_matrix_identical_baseline_vs_candidate": true,
+      "auth_matrix_identical_baseline_vs_rollback": true,
+      "baseline_metrics": {
+        "mean_max_drawdown": 0.311556,
+        "mean_sharpe_ratio": -5.673369,
+        "mean_total_return": -0.276265,
+        "total_trades": 11.0
+      },
+      "candidate_metrics": {
+        "mean_max_drawdown": 0.311556,
+        "mean_sharpe_ratio": -5.673369,
+        "mean_total_return": -0.276265,
+        "total_trades": 11.0
+      },
+      "max_abs_diff": 0.0
+    }
+  },
+  "upstream_accumulator_dtype_behavior": {
+    "reference": "Numba 0.68.1 PR-#10866 (np.sum, np.prod, np.cumsum, np.cumprod, np.nansum, np.nanprod vs eager NumPy 2.4.6)",
+    "tested_ops": [
+      "np.sum",
+      "np.prod",
+      "np.cumsum",
+      "np.cumprod",
+      "np.nansum",
+      "np.nanprod"
+    ],
+    "tested_dtypes": [
+      "bool",
+      "int8",
+      "int16",
+      "int32",
+      "int64",
+      "uint8",
+      "uint16",
+      "uint32",
+      "uint64",
+      "float32",
+      "float64"
+    ],
+    "total_cases": 66,
+    "baseline_numba_0_68_0": {
+      "matches_numpy_2_4_6": 49,
+      "mismatches_vs_numpy_2_4_6": 17,
+      "mismatches": [
+        {
+          "op": "np.sum",
+          "input_dtype": "uint8",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.sum",
+          "input_dtype": "uint16",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.sum",
+          "input_dtype": "uint32",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.cumsum",
+          "input_dtype": "uint8",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.cumsum",
+          "input_dtype": "uint16",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.cumsum",
+          "input_dtype": "uint32",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.cumprod",
+          "input_dtype": "uint8",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "uint8",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.cumprod",
+          "input_dtype": "uint16",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "uint16",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.cumprod",
+          "input_dtype": "uint32",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "uint32",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.nansum",
+          "input_dtype": "uint8",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.nansum",
+          "input_dtype": "uint16",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.nansum",
+          "input_dtype": "uint32",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.nansum",
+          "input_dtype": "uint64",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.nanprod",
+          "input_dtype": "uint8",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.nanprod",
+          "input_dtype": "uint16",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.nanprod",
+          "input_dtype": "uint32",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        },
+        {
+          "op": "np.nanprod",
+          "input_dtype": "uint64",
+          "numpy_dtype": "uint64",
+          "numba_dtype": "int64",
+          "matches_numpy": false
+        }
+      ]
+    },
+    "candidate_numba_0_68_1": {
+      "matches_numpy_2_4_6": 66,
+      "mismatches_vs_numpy_2_4_6": 0,
+      "mismatches": []
+    },
+    "float64_impact_on_research_workloads": "Zero drift: float64 reductions matched NumPy 2.4.6 in both Numba 0.68.0 and 0.68.1. All 17 baseline unsigned-integer accumulator dtype mismatches (uint8/16/32/64 across np.sum, np.cumsum, np.cumprod, np.nansum, np.nanprod) are resolved in Numba 0.68.1."
+  },
+  "baseline_artifact_readback_on_candidate": {
+    "committed_repo_fixture": {
+      "baseline": {
+        "aggregate_metrics": {
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "mean_max_drawdown": 0.001536,
+          "mean_sharpe_ratio": 3.191273,
+          "mean_total_return": 0.123052,
+          "num_instruments": 1,
+          "total_commission_paid": 6877.77269,
+          "total_fees_paid": 14157.227042,
+          "total_round_trips": 379,
+          "total_trades": 758,
+          "total_transaction_tax_paid": 7279.454352,
+          "transaction_tax_rate": 0.003
+        },
+        "artifact_checksum": "sha256:c5e702b8bdb878fd085c7bfd9b1ef781718d0e90366220a7ae7d4612017f68c4",
+        "evaluation_digest": "sha256:4bbd964998cd1acf6edf769a33097e460997eebb8259880d8ada9a73bdfad6f4",
+        "fixture_path": "services/research/replication/fixtures/recorded_backtest_tw_2330.json",
+        "loaded_present": true,
+        "recorded_run_id": "bt-promo-gate-001"
+      },
+      "candidate": {
+        "aggregate_metrics": {
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "mean_max_drawdown": 0.001536,
+          "mean_sharpe_ratio": 3.191273,
+          "mean_total_return": 0.123052,
+          "num_instruments": 1,
+          "total_commission_paid": 6877.77269,
+          "total_fees_paid": 14157.227042,
+          "total_round_trips": 379,
+          "total_trades": 758,
+          "total_transaction_tax_paid": 7279.454352,
+          "transaction_tax_rate": 0.003
+        },
+        "artifact_checksum": "sha256:c5e702b8bdb878fd085c7bfd9b1ef781718d0e90366220a7ae7d4612017f68c4",
+        "evaluation_digest": "sha256:4bbd964998cd1acf6edf769a33097e460997eebb8259880d8ada9a73bdfad6f4",
+        "fixture_path": "services/research/replication/fixtures/recorded_backtest_tw_2330.json",
+        "loaded_present": true,
+        "recorded_run_id": "bt-promo-gate-001"
+      },
+      "exact_match": true
+    },
+    "live_persistent_volume_readback": {
+      "baseline_stage_artifact": {
+        "artifact_id": "rart-6794d4c31571",
+        "http_status": 200,
+        "matches_baseline_exact": true,
+        "sha256": "sha256:0944e5a145ee1ba8d3fa5855f3036529ba48adebd6fafc5ac4eda12d4aa4f684"
+      },
+      "baseline_owner_bound_backtest_digest_matched": true,
+      "baseline_persona_demand": {
+        "baseline_demand_present": true,
+        "http_status": 200
+      }
+    }
+  },
+  "tenant_and_permission_outcomes": {
+    "auth_mode": "PANTHEON_RESEARCH_AUTH_MODE=strict (HS256 local test JWTs, no auth overrides)",
+    "baseline_matrix": {
+      "owner_binding_cross_tenant_status": 404,
+      "owner_binding_digest_matches": true,
+      "owner_binding_forged_jwt_status": 401,
+      "owner_binding_header_claim_mismatch_status": 403,
+      "owner_binding_insufficient_role_viewer_status": 403,
+      "owner_binding_same_tenant_writer_status": 200,
+      "owner_binding_unauthenticated_status": 401,
+      "persona_demand_cross_tenant_status": 403,
+      "persona_demand_unauthenticated_status": 401,
+      "persona_demand_wrong_principal_status": 403,
+      "production_adapter_http_status": 201,
+      "production_adapter_rejection_reason": "production_adapter_disabled",
+      "production_adapter_run_status": "rejected",
+      "production_adapter_task_create_status": 201
+    },
+    "candidate_matrix": {
+      "owner_binding_cross_tenant_status": 404,
+      "owner_binding_digest_matches": true,
+      "owner_binding_forged_jwt_status": 401,
+      "owner_binding_header_claim_mismatch_status": 403,
+      "owner_binding_insufficient_role_viewer_status": 403,
+      "owner_binding_same_tenant_writer_status": 200,
+      "owner_binding_unauthenticated_status": 401,
+      "persona_demand_cross_tenant_status": 403,
+      "persona_demand_unauthenticated_status": 401,
+      "persona_demand_wrong_principal_status": 403,
+      "production_adapter_http_status": 201,
+      "production_adapter_rejection_reason": "production_adapter_disabled",
+      "production_adapter_run_status": "rejected",
+      "production_adapter_task_create_status": 201
+    },
+    "rollback_matrix": {
+      "owner_binding_cross_tenant_status": 404,
+      "owner_binding_digest_matches": true,
+      "owner_binding_forged_jwt_status": 401,
+      "owner_binding_header_claim_mismatch_status": 403,
+      "owner_binding_insufficient_role_viewer_status": 403,
+      "owner_binding_same_tenant_writer_status": 200,
+      "owner_binding_unauthenticated_status": 401,
+      "persona_demand_cross_tenant_status": 403,
+      "persona_demand_unauthenticated_status": 401,
+      "persona_demand_wrong_principal_status": 403,
+      "production_adapter_http_status": 201,
+      "production_adapter_rejection_reason": "production_adapter_disabled",
+      "production_adapter_run_status": "rejected",
+      "production_adapter_task_create_status": 201
+    },
+    "baseline_artifact_cross_tenant_readback_status": 404,
+    "candidate_artifact_cross_tenant_readback_status": 404,
+    "identical_across_baseline_candidate_rollback": true
+  },
+  "isolated_research_canary_and_rollback": {
+    "scope": "Isolated local Docker containers running real services/research/Dockerfile with shared ephemeral volume; zero hosted dev mutation.",
+    "executed_at": "2026-12-02T07:16:36Z",
+    "hosted_dev_mutated": false,
+    "phase1_known_good_baseline": {
+      "auth_and_boundary_matrix": {
+        "owner_binding_cross_tenant_status": 404,
+        "owner_binding_digest_matches": true,
+        "owner_binding_forged_jwt_status": 401,
+        "owner_binding_header_claim_mismatch_status": 403,
+        "owner_binding_insufficient_role_viewer_status": 403,
+        "owner_binding_same_tenant_writer_status": 200,
+        "owner_binding_unauthenticated_status": 401,
+        "persona_demand_cross_tenant_status": 403,
+        "persona_demand_unauthenticated_status": 401,
+        "persona_demand_wrong_principal_status": 403,
+        "production_adapter_http_status": 201,
+        "production_adapter_rejection_reason": "production_adapter_disabled",
+        "production_adapter_run_status": "rejected",
+        "production_adapter_task_create_status": 201
+      },
+      "container": {
+        "container_id": "6c255f36d9a8941cb0d39183e46157aa98215a8108bea494cd2783942014fc6b",
+        "health_body": {
+          "active_run_count": 0,
+          "data_dir": "/data/research-orchestrator",
+          "max_active_runs": 8,
+          "production_adapters_enabled": false,
+          "run_count": 0,
+          "service": "research-orchestrator",
+          "status": "ok",
+          "task_count": 0
+        },
+        "health_status": 200,
+        "image_id": "sha256:32256f627fb603c73d85267940ccc9936874ed247b21036e5abd673860267f5d",
+        "image_tag": "pantheon-research-baseline:numba-0.68.0",
+        "live_versions": {
+          "llvmlite": "0.50.0",
+          "numba": "0.68.0",
+          "numpy": "2.4.6",
+          "pandas": "3.0.6",
+          "python": "3.11.18",
+          "vectorbt": "1.1.1"
+        },
+        "readyz_body": {
+          "dependencies": {
+            "persistence": {
+              "backends": {
+                "RESEARCH_ORCHESTRATOR_EVENT_STORE_BACKEND": "jsonl"
+              },
+              "database_backend": "missing",
+              "database_url_configured": false,
+              "dev_fallback_allowed": true,
+              "enforced": false,
+              "errors": [],
+              "mode": "dev",
+              "object_store_configured": true,
+              "service": "research-orchestrator",
+              "status": "ok"
+            }
+          },
+          "details": {
+            "data_dir": "/data/research-orchestrator",
+            "max_active_runs": 8,
+            "persistence_posture": {
+              "backends": {
+                "RESEARCH_ORCHESTRATOR_EVENT_STORE_BACKEND": "jsonl"
+              },
+              "database_backend": "missing",
+              "database_url_configured": false,
+              "dev_fallback_allowed": true,
+              "enforced": false,
+              "errors": [],
+              "mode": "dev",
+              "object_store_configured": true,
+              "service": "research-orchestrator",
+              "status": "ok"
+            },
+            "production_adapters_enabled": false,
+            "store_backend": "jsonl"
+          },
+          "live": true,
+          "metrics": {
+            "active_run_count": 0,
+            "run_count": 0,
+            "service_up": 1
+          },
+          "ready": true,
+          "service": "research-orchestrator",
+          "status": "ok",
+          "timestamp": "2026-12-02T07:16:39Z"
+        },
+        "readyz_status": 200
+      },
+      "owner_bound_backtest": {
+        "artifact_checksum": "sha256:c5e702b8bdb878fd085c7bfd9b1ef781718d0e90366220a7ae7d4612017f68c4",
+        "evaluation_digest": "sha256:4bbd964998cd1acf6edf769a33097e460997eebb8259880d8ada9a73bdfad6f4",
+        "run_id": "bt-promo-gate-001"
+      },
+      "persona_demand_created": {
+        "demand_id": "rd-ed5f6b9e35cbea0d6865",
+        "status": 201
+      },
+      "stage_execution": {
+        "artifact_cross_tenant_readback_status": 404,
+        "artifact_digest": "sha256:10d0c86ef82ee453b92e0f1f6f97f5afdc86726aaafe2a1c6ca6d0dd0f77341f",
+        "artifact_id": "rart-6794d4c31571",
+        "artifact_readback_sha256": "sha256:0944e5a145ee1ba8d3fa5855f3036529ba48adebd6fafc5ac4eda12d4aa4f684",
+        "artifact_readback_status": 200,
+        "backend_reference": "research-orchestrator://stages/prototype_backtest/rrun-20261202-001",
+        "http_status": 200,
+        "metrics": [
+          {
+            "metric": "mean_total_return",
+            "provenance": "real",
+            "value": -0.276265
+          },
+          {
+            "metric": "mean_sharpe_ratio",
+            "provenance": "real",
+            "value": -5.673369
+          },
+          {
+            "metric": "mean_max_drawdown",
+            "provenance": "real",
+            "value": 0.311556
+          },
+          {
+            "metric": "total_trades",
+            "provenance": "real",
+            "value": 11.0
+          }
+        ],
+        "outcome": "succeeded",
+        "provenance": "real",
+        "receipt_mode": "real",
+        "run_id": "rrun-20261202-001",
+        "status": "succeeded",
+        "task_id": "rtask-20261202-001"
+      }
+    },
+    "phase2_candidate_canary": {
+      "auth_and_boundary_matrix": {
+        "owner_binding_cross_tenant_status": 404,
+        "owner_binding_digest_matches": true,
+        "owner_binding_forged_jwt_status": 401,
+        "owner_binding_header_claim_mismatch_status": 403,
+        "owner_binding_insufficient_role_viewer_status": 403,
+        "owner_binding_same_tenant_writer_status": 200,
+        "owner_binding_unauthenticated_status": 401,
+        "persona_demand_cross_tenant_status": 403,
+        "persona_demand_unauthenticated_status": 401,
+        "persona_demand_wrong_principal_status": 403,
+        "production_adapter_http_status": 201,
+        "production_adapter_rejection_reason": "production_adapter_disabled",
+        "production_adapter_run_status": "rejected",
+        "production_adapter_task_create_status": 201
+      },
+      "baseline_artifact_readback": {
+        "artifact_id": "rart-6794d4c31571",
+        "http_status": 200,
+        "matches_baseline_exact": true,
+        "sha256": "sha256:0944e5a145ee1ba8d3fa5855f3036529ba48adebd6fafc5ac4eda12d4aa4f684"
+      },
+      "baseline_persona_demand_readback": {
+        "baseline_demand_present": true,
+        "http_status": 200
+      },
+      "container": {
+        "container_id": "d3a37f6af6bec242ccc405df8fb1bfbaa6e0e6b25356b9b74f5640e218607216",
+        "health_body": {
+          "active_run_count": 0,
+          "data_dir": "/data/research-orchestrator",
+          "max_active_runs": 8,
+          "production_adapters_enabled": false,
+          "run_count": 2,
+          "service": "research-orchestrator",
+          "status": "ok",
+          "task_count": 2
+        },
+        "health_status": 200,
+        "image_id": "sha256:c51ca9eecbf1ceb71c4b9dfaf9b9f44acf887515037ce2208195fe3ffeee22ba",
+        "image_tag": "pantheon-research-candidate:numba-0.68.1",
+        "live_versions": {
+          "llvmlite": "0.50.0",
+          "numba": "0.68.1",
+          "numpy": "2.4.6",
+          "pandas": "3.0.6",
+          "python": "3.11.18",
+          "vectorbt": "1.1.1"
+        },
+        "readyz_body": {
+          "dependencies": {
+            "persistence": {
+              "backends": {
+                "RESEARCH_ORCHESTRATOR_EVENT_STORE_BACKEND": "jsonl"
+              },
+              "database_backend": "missing",
+              "database_url_configured": false,
+              "dev_fallback_allowed": true,
+              "enforced": false,
+              "errors": [],
+              "mode": "dev",
+              "object_store_configured": true,
+              "service": "research-orchestrator",
+              "status": "ok"
+            }
+          },
+          "details": {
+            "data_dir": "/data/research-orchestrator",
+            "max_active_runs": 8,
+            "persistence_posture": {
+              "backends": {
+                "RESEARCH_ORCHESTRATOR_EVENT_STORE_BACKEND": "jsonl"
+              },
+              "database_backend": "missing",
+              "database_url_configured": false,
+              "dev_fallback_allowed": true,
+              "enforced": false,
+              "errors": [],
+              "mode": "dev",
+              "object_store_configured": true,
+              "service": "research-orchestrator",
+              "status": "ok"
+            },
+            "production_adapters_enabled": false,
+            "store_backend": "jsonl"
+          },
+          "live": true,
+          "metrics": {
+            "active_run_count": 0,
+            "run_count": 2,
+            "service_up": 1
+          },
+          "ready": true,
+          "service": "research-orchestrator",
+          "status": "ok",
+          "timestamp": "2026-12-02T07:17:15Z"
+        },
+        "readyz_status": 200
+      },
+      "stage_execution": {
+        "artifact_cross_tenant_readback_status": 404,
+        "artifact_digest": "sha256:16788f4e150ead7e44d82c69cfbd5ea6cf35fc878177c07d943988055c72c4f1",
+        "artifact_id": "rart-254cdfac3d22",
+        "artifact_readback_sha256": "sha256:1adc5ed3e8200ac678bc7288e15fa35c0edb95960f89ec6d143d299dad906769",
+        "artifact_readback_status": 200,
+        "backend_reference": "research-orchestrator://stages/prototype_backtest/rrun-20261202-003",
+        "http_status": 200,
+        "metrics": [
+          {
+            "metric": "mean_total_return",
+            "provenance": "real",
+            "value": -0.276265
+          },
+          {
+            "metric": "mean_sharpe_ratio",
+            "provenance": "real",
+            "value": -5.673369
+          },
+          {
+            "metric": "mean_max_drawdown",
+            "provenance": "real",
+            "value": 0.311556
+          },
+          {
+            "metric": "total_trades",
+            "provenance": "real",
+            "value": 11.0
+          }
+        ],
+        "outcome": "succeeded",
+        "provenance": "real",
+        "receipt_mode": "real",
+        "run_id": "rrun-20261202-003",
+        "status": "succeeded",
+        "task_id": "rtask-20261202-003"
+      }
+    },
+    "phase3_rollback_restoration": {
+      "auth_and_boundary_matrix": {
+        "owner_binding_cross_tenant_status": 404,
+        "owner_binding_digest_matches": true,
+        "owner_binding_forged_jwt_status": 401,
+        "owner_binding_header_claim_mismatch_status": 403,
+        "owner_binding_insufficient_role_viewer_status": 403,
+        "owner_binding_same_tenant_writer_status": 200,
+        "owner_binding_unauthenticated_status": 401,
+        "persona_demand_cross_tenant_status": 403,
+        "persona_demand_unauthenticated_status": 401,
+        "persona_demand_wrong_principal_status": 403,
+        "production_adapter_http_status": 201,
+        "production_adapter_rejection_reason": "production_adapter_disabled",
+        "production_adapter_run_status": "rejected",
+        "production_adapter_task_create_status": 201
+      },
+      "candidate_artifact_readable_after_rollback": {
+        "artifact_id": "rart-254cdfac3d22",
+        "http_status": 200,
+        "matches_phase2_exact": true,
+        "sha256": "sha256:1adc5ed3e8200ac678bc7288e15fa35c0edb95960f89ec6d143d299dad906769"
+      },
+      "container": {
+        "container_id": "8a30d0b677d412c212445044bad2771d56ff40fe59589e0f399016b808a648eb",
+        "health_body": {
+          "active_run_count": 0,
+          "data_dir": "/data/research-orchestrator",
+          "max_active_runs": 8,
+          "production_adapters_enabled": false,
+          "run_count": 4,
+          "service": "research-orchestrator",
+          "status": "ok",
+          "task_count": 4
+        },
+        "health_status": 200,
+        "image_id": "sha256:32256f627fb603c73d85267940ccc9936874ed247b21036e5abd673860267f5d",
+        "image_tag": "pantheon-research-baseline:numba-0.68.0",
+        "live_versions": {
+          "llvmlite": "0.50.0",
+          "numba": "0.68.0",
+          "numpy": "2.4.6",
+          "pandas": "3.0.6",
+          "python": "3.11.18",
+          "vectorbt": "1.1.1"
+        },
+        "readyz_body": {
+          "dependencies": {
+            "persistence": {
+              "backends": {
+                "RESEARCH_ORCHESTRATOR_EVENT_STORE_BACKEND": "jsonl"
+              },
+              "database_backend": "missing",
+              "database_url_configured": false,
+              "dev_fallback_allowed": true,
+              "enforced": false,
+              "errors": [],
+              "mode": "dev",
+              "object_store_configured": true,
+              "service": "research-orchestrator",
+              "status": "ok"
+            }
+          },
+          "details": {
+            "data_dir": "/data/research-orchestrator",
+            "max_active_runs": 8,
+            "persistence_posture": {
+              "backends": {
+                "RESEARCH_ORCHESTRATOR_EVENT_STORE_BACKEND": "jsonl"
+              },
+              "database_backend": "missing",
+              "database_url_configured": false,
+              "dev_fallback_allowed": true,
+              "enforced": false,
+              "errors": [],
+              "mode": "dev",
+              "object_store_configured": true,
+              "service": "research-orchestrator",
+              "status": "ok"
+            },
+            "production_adapters_enabled": false,
+            "store_backend": "jsonl"
+          },
+          "live": true,
+          "metrics": {
+            "active_run_count": 0,
+            "run_count": 4,
+            "service_up": 1
+          },
+          "ready": true,
+          "service": "research-orchestrator",
+          "status": "ok",
+          "timestamp": "2026-12-02T07:17:50Z"
+        },
+        "readyz_status": 200
+      },
+      "original_baseline_artifact_readback": {
+        "artifact_id": "rart-6794d4c31571",
+        "http_status": 200,
+        "matches_phase1_exact": true,
+        "sha256": "sha256:0944e5a145ee1ba8d3fa5855f3036529ba48adebd6fafc5ac4eda12d4aa4f684"
+      },
+      "original_persona_demand_readback": {
+        "baseline_demand_present": true,
+        "http_status": 200
+      },
+      "restored_image_matches_baseline_sha256": true
+    },
+    "rollback_proof_summary": {
+      "restored_image_matches_baseline_sha256": true,
+      "restored_live_numba_version": "0.68.0",
+      "original_baseline_artifact_readback_exact": true,
+      "candidate_artifact_still_readable_after_rollback": true,
+      "original_persona_demand_present_after_rollback": true
+    }
+  },
+  "release_coordination_and_boundaries": {
+    "research_discovery_component_owner": "2dc972b7",
+    "release_path": "Scoped lock + evidence PR -> independent cross-family review by Codex2 -> normal Branch CI Gate -> supervisor merge to dev -> normal dev release workflow -> hosted isolated Research canary and rollback receipts before completion_tracks.hosted transitions from pending to done.",
+    "execution_and_capital_boundaries": {
+      "live_capital_or_broker_touched": false,
+      "runtime_binding_or_registry_approval_modified": false,
+      "production_adapters_enabled": false,
+      "production_adapter_rejection_verified": "production_adapter_disabled",
+      "external_egress_policy": "deny",
+      "new_persistent_writers_or_recurring_jobs_added": 0
+    }
+  },
+  "legacy_cleanup_report": {
+    "retired_files": [],
+    "deleted_lines_outside_lock_hashes": 0,
+    "zero_deletion_justification": "This task is a single-package patch update (numba 0.68.0 -> 0.68.1) inside the active Python 3.11 Research hash lockfile. No obsolete compatibility glue, duplicate lockfile, or unused script exists to retire inside this scope.",
+    "verified_active_consumers": [
+      {
+        "artifact": "dependencies/locks/services-research.txt",
+        "consumer": "services/research/Dockerfile (research-orchestrator-svc)",
+        "status": "active"
+      },
+      {
+        "artifact": "services/research/runtime-requirements.txt",
+        "consumer": "uv pip compile input for dependencies/locks/services-research.txt and tests/deployment/test_production_release.py",
+        "status": "active"
+      },
+      {
+        "artifact": "dependencies/locks/services-research-vectorbt.txt",
+        "consumer": "Separate Python 3.12 vectorbt framework environment (outside this candidate)",
+        "status": "active_out_of_scope"
+      },
+      {
+        "artifact": "dependencies/locks/services-training-session.txt",
+        "consumer": "services/training-session/Dockerfile (Python 3.12 training-session image, outside this candidate)",
+        "status": "active_out_of_scope"
+      }
+    ]
+  },
+  "validation_suite_results": [
+    {
+      "name": "lock_shared_deps_guard_and_unit_tests",
+      "command": "python3 scripts/check_service_lock_shared_deps.py && python3 -m unittest scripts/test_check_service_lock_shared_deps.py",
+      "result": "8 tests OK; 0 errors",
+      "exit_code": 0
+    },
+    {
+      "name": "image_pip_check_baseline_and_candidate",
+      "command": "docker run --rm pantheon-research-baseline:numba-0.68.0 pip check && docker run --rm pantheon-research-candidate:numba-0.68.1 pip check",
+      "result": "No broken requirements found in both images",
+      "exit_code": 0
+    },
+    {
+      "name": "candidate_container_real_vectorbt_adapter_suite",
+      "command": "docker run --rm -e PANTHEON_VECTORBT_BACKEND=real pantheon-research-candidate:numba-0.68.1 bash -c \"pip install -q pytest httpx && python -m pytest -q services/research/vectorbt/test_adapter.py && python -m pytest -q services/research/tests/test_research_orchestrator_http_service.py -k test_saved_model\"",
+      "result": "vectorbt/test_adapter.py: 61 passed, 5 subtests passed; test_saved_model: 5 passed, 0 skipped",
+      "exit_code": 0
+    },
+    {
+      "name": "host_research_auth_readback_compose_suite",
+      "command": "\"$PANTHEON_PY\" -m pytest -q services/research/tests/test_research_orchestrator_compose_activation.py services/research/tests/test_backtest_owner_readback.py services/research/tests/test_persona_demand_routes_auth.py",
+      "result": "55 passed",
+      "exit_code": 0
+    },
+    {
+      "name": "host_research_http_service_suite",
+      "command": "\"$PANTHEON_PY\" -m pytest -q services/research/tests/test_research_orchestrator_http_service.py",
+      "result": "33 passed",
+      "exit_code": 0
+    },
+    {
+      "name": "deployment_lock_crypto_contract_test",
+      "command": "\"$PANTHEON_PY\" -m pytest -q tests/deployment/test_production_release.py -k test_stage_and_prod_wire_owner_oidc_and_role_map_posture",
+      "result": "1 passed",
+      "exit_code": 0
+    },
+    {
+      "name": "compose_contract_and_wiring_tests",
+      "command": "\"$PANTHEON_PY\" -m pytest -q tests/integration/test_product_functional_compose_contract.py scripts/test_current_l12_compose_wiring.py scripts/test_compose_memory_limits.py",
+      "result": "6 passed + 11 passed + 8 passed = 25 passed",
+      "exit_code": 0
+    },
+    {
+      "name": "dependabot_reachability_tests",
+      "command": "python3 -m unittest scripts/security/test_dependabot_reachability.py",
+      "result": "5 tests OK",
+      "exit_code": 0
+    }
+  ],
+  "limits_and_next_steps": [
+    "This PR validates the active Python 3.11 Research lock change and isolated local Docker baseline/candidate/rollback behavior only; it does not deploy to hosted Dev or mark completion_tracks.hosted done.",
+    "After independent Codex2 review, CI pass, and merge to dev, coordinate with Research/Discovery component owner 2dc972b7 to deploy through the normal dev release process and record dated hosted same-input, canary, and rollback receipts before closing the hosted track.",
+    "Temporary local Docker images (pantheon-research-baseline:numba-0.68.0, pantheon-research-candidate:numba-0.68.1) and ephemeral local test volumes were used solely for isolated validation and cleaned up."
+  ]
+}
