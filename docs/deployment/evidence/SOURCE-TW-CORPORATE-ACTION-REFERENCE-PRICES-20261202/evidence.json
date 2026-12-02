@@ -1,0 +1,75 @@
+{
+  "task_id": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+  "source_status": "implementation_in_progress",
+  "hosted_status": "operator_install_and_backfill_pending",
+  "reports": [
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/split/TWTCAU?response=json&startDate=20241111&endDate=20261202",
+      "status": 200,
+      "headers": {
+        "Server": "HiNetCDN",
+        "Date": "Wed, 02 Dec 2026 23:30:49 GMT",
+        "Content-Type": "application/json;charset=UTF-8",
+        "Transfer-Encoding": "chunked",
+        "Connection": "close",
+        "Vary": "Accept-Encoding",
+        "X-Application-Context": "application:production",
+        "vary": "Accept-Encoding",
+        "Content-Security-Policy": "frame-ancestors 'self' *.twse.com.tw *.tdcc.com.tw http://digitalprocesssyst-epassbook.cdn.hinet.net digitalprocesssys-epassbook.cdn.hinet.net;",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "Permissions-Policy": "camera=(),microphone=(),geolocation=(),sync-xhr=*,gyroscope=()",
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+        "Access-Control-Allow-Origin": "*",
+        "X-Cache": "MISS, MISS, MISS",
+        "x-request-id": "f9d2afaf468b88f9bee88bc8347a2b29"
+      },
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-etf.json",
+      "response_sha256": "958805e9372d72917d990ba09f4f48e0b34181af2bfbed19536f540bde2825c7",
+      "bytes": 1798
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/split/TWTC9U?response=json&startDate=20241111&endDate=20261202",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:32:07.428155+00:00",
+      "sha256": "e15019146eb8a6b03b71acab5221382138fef25143b5ca9f902ee5d62111c3ed",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-etf-ann.json",
+      "response_sha256": "e15019146eb8a6b03b71acab5221382138fef25143b5ca9f902ee5d62111c3ed",
+      "bytes": 459
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/change/TWTB8U?response=json&startDate=20241111&endDate=20261202",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:32:12.494420+00:00",
+      "sha256": "6dbce226a4111a0895af1945b20672dd922aa7cdf0ab1a35099d3b2676e42650",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-par-ref.json",
+      "response_sha256": "6dbce226a4111a0895af1945b20672dd922aa7cdf0ab1a35099d3b2676e42650",
+      "bytes": 1184
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU?response=json&startDate=20241111&endDate=20261202",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:33:28.545957+00:00",
+      "sha256": "62f039e47c001fa5a32adb14a58c45fce1b78f678aab0e56fa9b635a76007bbc",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-reduction-ref.json",
+      "response_sha256": "62f039e47c001fa5a32adb14a58c45fce1b78f678aab0e56fa9b635a76007bbc",
+      "bytes": 5532
+    },
+    {
+      "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/etfSplitRslt?startDate=2024/11/11&endDate=2026/12/02&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:32:23.127952+00:00",
+      "sha256": "47195375ba320d2460c2f5a0cdf9d58ca23680bce28dedd1b709bbd0d34bf0b4",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-etf-ref.json",
+      "response_sha256": "47195375ba320d2460c2f5a0cdf9d58ca23680bce28dedd1b709bbd0d34bf0b4",
+      "bytes": 296
+    }
+  ],
+  "findings": [
+    "TWTC9U is an upcoming-only preview: supplied startDate/endDate are ignored; it does not prove historical ETF halt windows or published ratios.",
+    "TWTCAU records 0050 2025-06-18 previous close 188.65 / reference 47.16; 00631L 2026-03-31 previous close 443.15 / reference 20.14. Its 00631L action-type cell is blank; never infer action type or quantity ratio from rounded prices.",
+    "TWSE capital-reduction controller is reducation (official spelling), not reduction or afterTrading.",
+    "A proposed market_data_storage.py artifact extension was rejected by the governed command (Only Human/Ops can revise task artifact contracts). That file is unchanged; persistence will stay inside the assigned collector adapter boundary."
+  ],
+  "residual_findings": []
+}
