@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from datetime import datetime, timezone
@@ -91,12 +90,6 @@ MANUAL_BROKER_WINDOW_BUDGET_SECONDS = 900 + 600
 def _current_utc_time(now: datetime | None = None) -> datetime:
     if now is not None:
         return now.astimezone(timezone.utc)
-    raw = os.environ.get("PANTHEON_REFRESH_NOW", "").strip()
-    if raw:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            raise ValueError(f"PANTHEON_REFRESH_NOW must include timezone offset: {raw!r}")
-        return parsed.astimezone(timezone.utc)
     return datetime.now(timezone.utc)
 
 

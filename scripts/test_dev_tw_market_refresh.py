@@ -4206,7 +4206,6 @@ def test_workflow_dispatch_at_taipei_0730_and_0830_admits_normal_lease_and_suppr
         def now(cls, tz=None):
             return datetime.fromisoformat(stamp)
 
-    monkeypatch.delenv("PANTHEON_REFRESH_NOW", raising=False)
     monkeypatch.setattr(summary, "datetime", Fixed)
 
     # Empty schedule (workflow_dispatch) must NOT be blocked at pre-lease; normal refresh stays eligible.
@@ -4266,7 +4265,12 @@ def test_broker_lease_and_step_window_boundaries_across_schedules(
 ):
     from scripts import tw_refresh_outcome_summary as summary
 
-    monkeypatch.setenv("PANTHEON_REFRESH_NOW", stamp)
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+
+    monkeypatch.setattr(summary, "datetime", Fixed)
     assert summary.main(["--broker-lease-window", schedule]) == expected_lease_rc
     assert summary.main(["--broker-step-window", schedule]) == (0 if expected_broker_open else 75)
     plan = summary.plan_run(schedule, True)
@@ -4278,3 +4282,43 @@ def test_broker_lease_and_step_window_boundaries_across_schedules(
     elif schedule in {"30 10 * * 1-5", "30 12 * * 1-5"}:
         assert plan["finmind"] is True
         assert int(plan["max_records"]) == 500
+
+
+@pytest.mark.parametrize(
+    "env_value",
+    [
+        "2026-12-01T11:30:00Z",      # stale/allowed timestamp must not bypass protected actual time
+        "2026-12-01T13:30:00+00:00", # second dedicated cron timestamp must not bypass protected actual time
+        "2026-12-01T11:30:00",       # naive timestamp must not raise or alter admission
+        "not-a-timestamp",           # malformed value must not raise or alter admission
+    ],
+)
+def test_production_broker_window_ignores_pantheon_refresh_now_env(monkeypatch, env_value):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    class FixedProtected(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, 23, 30, 35, tzinfo=timezone.utc)  # Taipei 07:30:35
+
+    monkeypatch.setattr(summary, "datetime", FixedProtected)
+    monkeypatch.setenv("PANTHEON_REFRESH_NOW", env_value)
+
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 75
+    assert summary.main(["--broker-lease-window", ""]) == 0
+    assert summary.main(["--broker-step-window", "30 11,13 * * 1-5"]) == 75
+    assert summary.main(["--broker-step-window", ""]) == 75
+    plan = summary.plan_run("", True)
+    assert plan["broker_window_open"] is False
+    assert "tw-finmind-broker-daily-report" not in plan["profiles"]
+
+    class FixedAllowed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, 11, 30, 0, tzinfo=timezone.utc)  # Taipei 19:30:00
+
+    monkeypatch.setattr(summary, "datetime", FixedAllowed)
+    monkeypatch.setenv("PANTHEON_REFRESH_NOW", "2026-12-01T23:30:35Z" if "11:30" in env_value else env_value)
+    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 0
+    assert summary.main(["--broker-step-window", ""]) == 0
+    assert summary.plan_run("", True)["broker_window_open"] is True

@@ -18,7 +18,7 @@
     "summary": "Separated dedicated broker pre-lease gating from mixed-profile workflow_dispatch broker suppression at the existing planner and broker step boundaries.",
     "changes": [
       "scripts/tw_refresh_outcome_summary.py: --broker-lease-window now enforces the 3900s pre-lease quiet/market window gate only for BROKER_RESUME_SCHEDULES ('30 11,13 * * 1-5'), leaving empty schedule ('') and non-broker schedules eligible to reach dev_environment_lease.py acquire.",
-      "scripts/tw_refresh_outcome_summary.py: added broker_window_open_for_schedule(schedule, phase='lease'|'step') delegating to the unchanged broker_collection_window_open() in services/source_ingestion/finmind_broker_backfill.py (3900s pre-lease / 600s post-lease restore margin for dedicated broker crons; 1500s = 900s step + 600s restore for manual workflow_dispatch; False for non-broker crons).",
+      "scripts/tw_refresh_outcome_summary.py: added broker_window_open_for_schedule(schedule, phase='lease'|'step') delegating to the unchanged broker_collection_window_open() in services/source_ingestion/finmind_broker_backfill.py (3900s pre-lease / 600s post-lease restore margin for dedicated broker crons; 1500s = 900s step + 600s restore for manual workflow_dispatch; False for non-broker crons). Production CLI admission, step gate, and planner always read actual UTC via datetime.now(timezone.utc) with no environment clock override (PANTHEON_REFRESH_NOW ignored in production; deterministic clock patching lives solely inside tests).",
       "scripts/tw_refresh_outcome_summary.py: plan_run() outputs broker_window_open=true|false and omits tw-finmind-broker-daily-report (and storage.googleapis.com) from workflow_dispatch plans outside the broker window while preserving ordinary market, TAIFEX, chip, fundamentals, and max_records budgets. Added --broker-step-window CLI check (exit 75 when closed).",
       ".github/workflows/dev-tw-market-refresh.yml: finmind_refresh now requires steps.plan.outputs.broker_window_open == 'true' in its step if condition and re-checks --broker-step-window before any lease guard or deploy_nonprod_vm.sh call (exit 75 writes status=skipped reason=quiet_or_market_window and exits 0; unexpected non-zero fails closed). Neither boundary inspects inputs.force / FORCE_REFRESH.",
       "docs/operations/problem-register.md: recorded run 46770364252 and this repair strictly in the existing WP3.1 / WP3.3 tw_broker_top row; all other rows untouched."
@@ -97,10 +97,12 @@
         "scripts/test_dev_tw_market_refresh.py::test_completed_broker_preflight_skips_lease_and_runtime",
         "scripts/test_dev_tw_market_refresh.py::test_dedicated_broker_lease_admission_reserves_3900_seconds",
         "scripts/test_dev_tw_market_refresh.py::test_broker_lease_and_step_window_boundaries_across_schedules",
+        "scripts/test_dev_tw_market_refresh.py::test_production_broker_window_ignores_pantheon_refresh_now_env",
         "scripts/test_dev_tw_market_refresh_workflow.py::test_dedicated_broker_cron_lease_step_refuses_protected_and_allows_permitted_windows",
+        "scripts/test_dev_tw_market_refresh_workflow.py::test_workflow_steps_ignore_pantheon_refresh_now_env_override",
         "scripts/test_dev_tw_market_refresh_workflow.py::test_workflow_dispatch_manual_short_broker_leg_runs_when_window_allows"
       ],
-      "proof": "Dedicated broker cron 30 11,13 * * 1-5 retains pre-lease completion short-circuit and 3900s admission budget (allowed at 11:30Z/13:30Z/22:19:59Z, refused rc=75 before acquire at 22:20:00Z/23:30:35Z/00:30:00Z). Manual workflow_dispatch retains the bounded short broker leg when 1500s fits (11:30Z, 22:59:59Z) and refuses bypass under FORCE_REFRESH=true during protected windows. Close (0 7, 0 8) and fundamentals (30 10, 30 12) schedules keep their selection and budgets."
+      "proof": "Dedicated broker cron 30 11,13 * * 1-5 retains pre-lease completion short-circuit and 3900s admission budget (allowed at 11:30Z/13:30Z/22:19:59Z, refused rc=75 before acquire at 22:20:00Z/23:30:35Z/00:30:00Z). Manual workflow_dispatch retains the bounded short broker leg when 1500s fits (11:30Z, 22:59:59Z) and refuses bypass under FORCE_REFRESH=true during protected windows. Stale/allowed, naive, or malformed PANTHEON_REFRESH_NOW values cannot alter production lease admission, planner output, or broker step gating (remediated Codex review P1 from d63ef96ea444a8d375dedca3c612be9c2612a8bb). Close (0 7, 0 8) and fundamentals (30 10, 30 12) schedules keep their selection and budgets."
     },
     "ac3_runtime_budget_and_single_lifecycle": {
       "status": "verified_locally",
@@ -118,18 +120,18 @@
   },
   "validation": [
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker or taipei_0730 or broker_lease_and_step' --disable-warnings",
-      "result": "38 passed, 145 deselected in 6.74s",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker or taipei_0730 or broker_lease_and_step or production_broker_window' --disable-warnings",
+      "result": "42 passed, 145 deselected in 6.25s",
       "exit_code": 0
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-      "result": "54 passed in 69.86s",
+      "result": "56 passed in 67.34s",
       "exit_code": 0
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py scripts/test_deploy_nonprod_vm.py::test_finmind_refresh_workflow_polls_after_18_taipei_publication scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
-      "result": "27 passed in 45.76s",
+      "result": "27 passed in 43.72s",
       "exit_code": 0
     },
     {
@@ -138,8 +140,8 @@
       "exit_code": 0
     },
     {
-      "command": "origin/dev:scripts/tw_refresh_outcome_summary.py vs repaired CLI comparison at 23:30:35Z, 00:30:00Z, 11:30:00Z",
-      "result": "empty schedule at 23:30:35Z and 00:30:00Z changed from lease_rc=75 to lease_rc=0 with step_rc=75; dedicated cron 30 11,13 * * 1-5 remained lease_rc=75 in protected windows and lease_rc=0 at 11:30Z",
+      "command": "origin/dev:scripts/tw_refresh_outcome_summary.py vs repaired CLI comparison + PANTHEON_REFRESH_NOW non-override check at 23:30:35Z, 00:30:00Z, 11:30:00Z",
+      "result": "empty schedule at 23:30:35Z and 00:30:00Z changed from lease_rc=75 to lease_rc=0 with step_rc=75; dedicated cron 30 11,13 * * 1-5 remained lease_rc=75 in protected windows and lease_rc=0 at 11:30Z; setting PANTHEON_REFRESH_NOW to allowed, naive, or malformed values at protected actual UTC 23:30:35Z kept dedicated lease rc=75, manual lease rc=0, manual step rc=75, broker_window_open=False",
       "exit_code": 0
     }
   ],
