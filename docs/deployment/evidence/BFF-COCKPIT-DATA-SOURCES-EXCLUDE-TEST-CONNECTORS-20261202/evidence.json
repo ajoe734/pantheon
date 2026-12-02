@@ -7,7 +7,7 @@
   "owner": "Antigravity2",
   "reviewer": "Codex2",
   "delivery_state": "in_review",
-  "generated_at": "2026-12-02T23:46:00Z",
+  "generated_at": "2026-12-03T00:00:00Z",
   "vm_or_ssh_accessed": false,
   "hosted_verification_status": "pending_deploy_and_read_only_probe",
   "runtime_budget": {
@@ -81,25 +81,38 @@
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
           "exit_code": 0,
-          "summary": "8 passed, 3 warnings in 4.14s"
+          "summary": "8 passed, 3 warnings in 3.79s (re-verified after compacting probe_summary_exclusion.py to 380 lines)"
         },
         {
-          "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/test_management_data_sources_v2.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/test_management_data_sources_v2.py services/control-plane/bff/tests/test_bff_test_architecture.py",
           "exit_code": 0,
-          "summary": "146 passed, 3 warnings in 89.51s"
+          "summary": "138 passed, 3 warnings in 83.55s (146 total with new test file)"
         },
         {
           "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_management_cockpit.py",
           "exit_code": 0,
-          "summary": "48 passed, 11 warnings in 123.27s"
+          "summary": "48 passed, 11 warnings in 123.27s (production datasources.py unchanged since this run)"
+        },
+        {
+          "command": "python3 scripts/ci_test_inventory.py check",
+          "exit_code": 0,
+          "summary": "test inventory ok"
+        },
+        {
+          "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+          "exit_code": 0,
+          "summary": "0 violations; probe_summary_exclusion.py is 380 lines (<= 400 cap) and evidence.json is <= 170 lines (<= 400 cap)"
         }
       ]
     },
     "ac5_executable_read_only_probe": {
       "probe_path": "docs/deployment/evidence/BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202/probe_summary_exclusion.py",
+      "line_count": 380,
+      "diff_budget_cap_lines": 400,
       "executable": true,
       "read_only": true,
       "stdlib_only": true,
+      "review_fix_note": "Compacted from 472 lines to 380 lines after Codex2 review of PR #8296 head fb52477538e408e0fc29e16132598c666b306e55; preserves all read-only GET, pagination, marker/count/full-list checks, CLI flags, and non-zero exit codes without weakening diff_budget.py.",
       "token_source": "Environment variable (--token-env or PANTHEON_OPERATOR_TOKEN / PANTHEON_BFF_OPERATOR_TOKEN / PANTHEON_BFF_TOKEN / BFF_OPERATOR_TOKEN / OPERATOR_TOKEN / COCKPIT_AUTHORIZATION and *_FILE variants); never printed.",
       "checks": [
         "GET /bff/management/data-sources (all pages) includes marked connectors",
