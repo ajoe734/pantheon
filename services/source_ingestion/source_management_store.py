@@ -304,20 +304,35 @@ class JsonlSourceManagementStore(SourceManagementStore):
                     self._canaries[can.canary_id] = can
                     self._canaries_by_instance.setdefault(can.source_instance_id, []).append(can.canary_id)
 
+            self._observed_appended_lines = 0
             if self._observed_path.exists():
+                disk_lines = 0
                 for line in self._observed_path.read_text(encoding="utf-8").splitlines():
                     if not line.strip():
                         continue
+                    disk_lines += 1
                     row = json.loads(line)
                     obs = SourceObservedState.from_dict(row["payload"])
                     self._observed.setdefault(obs.source_instance_id, {})[obs.observed_revision] = obs
-                self._prune_observed_in_memory_unlocked()
+                pruned = self._prune_observed_in_memory_unlocked()
+                live = sum(len(m) for m in self._observed.values())
+                # Restore the persisted stale-line count so the disk bound survives restarts.
+                stale = disk_lines - live
+                if pruned or stale > OBSERVED_FILE_COMPACT_AFTER_APPENDS:
+                    self._rewrite_observed_file_unlocked()
+                else:
+                    self._observed_appended_lines = max(0, stale)
 
-    def _prune_observed_in_memory_unlocked(self) -> bool:
+    def _prune_observed_in_memory_unlocked(self, source_instance_id: str | None = None) -> bool:
+        """Prune to the per-instance cap; with an instance id only that instance is touched."""
         pruned_any = False
         cap = self.max_observed_snapshots_per_instance
-        for inst_id, rev_map in list(self._observed.items()):
-            if len(rev_map) > cap:
+        if source_instance_id is not None:
+            targets = [(source_instance_id, self._observed.get(source_instance_id))]
+        else:
+            targets = list(self._observed.items())
+        for _inst_id, rev_map in targets:
+            if rev_map and len(rev_map) > cap:
                 keep_revs = set(sorted(rev_map.keys())[-cap:])
                 for rev in list(rev_map.keys()):
                     if rev not in keep_revs:
@@ -633,17 +648,16 @@ class JsonlSourceManagementStore(SourceManagementStore):
         with self._thread_lock:
             rev_map = self._observed.setdefault(observed.source_instance_id, {})
             rev_map[observed.observed_revision] = observed
-            if self._prune_observed_in_memory_unlocked():
-                self._rewrite_observed_file_unlocked()
-                self._observed_appended_lines = 0
-                return
+            # Instance-scoped prune: no fleet iteration on the ingest write path.
+            pruned = self._prune_observed_in_memory_unlocked(observed.source_instance_id)
             self._append_line(
                 self._observed_path,
                 "source_observed_snapshot",
                 f"{observed.source_instance_id}::{observed.observed_revision}",
                 observed.to_dict(),
             )
-            self._observed_appended_lines += 1
+            # A pruned revision (or a replaced one) leaves one stale line on disk.
+            self._observed_appended_lines += 1 + (1 if pruned else 0)
             if self._observed_appended_lines > OBSERVED_FILE_COMPACT_AFTER_APPENDS:
                 self._rewrite_observed_file_unlocked()
                 self._observed_appended_lines = 0

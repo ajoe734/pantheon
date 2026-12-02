@@ -1082,7 +1082,7 @@
    "bound_status": "bounded",
    "cadence": "one write per completed run; ~947 scheduled runs/day across 39 instances on the hosted-shape fixture schedules",
    "cap": "max 100 revisions per instance (SOURCE_MANAGEMENT_MAX_OBSERVED_SNAPSHOTS_PER_INSTANCE, pruned in memory and file rewrite); run-derived updates reuse the instance's latest run-derived revision, so a run adds 0 revisions; the file gets one appended line per completed run and is compacted (rewritten from memory) after 500 appended lines",
-   "cleanup": "JsonlSourceManagementStore.save_run_observed_snapshot compacts the file after OBSERVED_FILE_COMPACT_AFTER_APPENDS=500 appends and on any prune; loader keeps the last line per (instance, revision)",
+   "cleanup": "JsonlSourceManagementStore.save_run_observed_snapshot prunes only the written instance (no fleet iteration), compacts the file (amortized) after OBSERVED_FILE_COMPACT_AFTER_APPENDS=500 stale lines; reload restores the persisted stale-line count from disk and compacts when it exceeds the bound, so the disk bound holds across restarts; loader keeps the last line per (instance, revision)",
    "count_at_hosted_scale": "39 instances x (1 legacy/command revision + 1 run-derived revision) = ~78 live records",
    "growth_driver": "one appended line per completed ingest run of a registered instance (pipeline.run_job -> runtime.record_run_observed_state), plus command writes",
    "growth_per_day": "about 947 lines/day x ~1305 bytes = ~1206 KB/day written, but file size stays <= (39 instances x <=100 revisions + 500 lines) x ~1305 bytes (<~ 8 MB) because of compaction",

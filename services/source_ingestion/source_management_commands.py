@@ -1684,7 +1684,8 @@ def build_run_derived_observed_state(
     }
     last_run = {
         "ingest_run_id": latest_run.get("ingest_run_id"),
-        "status": latest_run.get("status"),
+        # Final outcome wins: post-processing failure after a completed receipt reads failed.
+        "status": (str(run_status).lower() if not completed else latest_run.get("status")),
         "trigger_type": latest_run.get("trigger_type"),
         "row_count": int(latest_run.get("normalized_count") or 0),
         "rejected_count": int(latest_run.get("rejected_count") or 0),

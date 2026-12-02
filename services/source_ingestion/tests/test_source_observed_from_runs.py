@@ -303,3 +303,58 @@ def test_connector_freshness_snapshot_ignores_unrelated_history(tmp_path, monkey
     again = store.read_connector_freshness_snapshot(connector.connector_id)
     assert [r.ingest_run_id for r in again["runs"]] == [r.ingest_run_id for r in base["runs"]]
     assert [r.ingest_run_id for r in again["receipts"]] == [r.ingest_run_id for r in base["receipts"]]
+
+
+def test_genuine_watermark_ack_failure_projects_failed_last_run(tmp_path, monkeypatch):
+    """Real post-processing OSError at the delivery-ack stage: last_run and health agree on failed."""
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        runtime.store, "update_watermark",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("watermark ack failure")),
+    )
+    with pytest.raises(OSError):
+        runtime.pipeline.run_job(connector=connector, trace_id="t", trigger_type="scheduled",
+                                 fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="t"))
+    store = runtime.source_management_store
+    obs = store.get_latest_observed_snapshot(store.get_instance_by_connector_id(connector.connector_id).data_source_id)
+    assert obs.health_state == HealthState.DEGRADED
+    assert any(r.startswith("run_failed:post_processing_failed") for r in obs.reasons)
+    assert obs.last_run["status"] == "failed"
+
+
+def test_run_write_prunes_only_its_own_instance(tmp_path, monkeypatch):
+    store = _jsonl_store(tmp_path, cap=1)
+    store.save_observed_snapshot(_prior("src-a", revision=1))
+    store.save_observed_snapshot(_prior("src-b", revision=1))
+
+    class _Guard(dict):
+        def items(self):
+            raise AssertionError("fleet scan on run write path")
+
+    store._observed = _Guard(store._observed)
+    store.save_run_observed_snapshot(_prior("src-a", revision=2))
+    assert list(store._observed["src-a"]) == [2]
+
+
+def test_jsonl_disk_bound_survives_restart_each_write(tmp_path):
+    import services.source_ingestion.source_management_store as module
+
+    path = tmp_path / "source_observed_snapshots.jsonl"
+    for i in range(1, module.OBSERVED_FILE_COMPACT_AFTER_APPENDS + 6):
+        store = _jsonl_store(tmp_path, cap=1)  # constructor == restart
+        store.save_run_observed_snapshot(_prior("src-x", revision=i))
+        assert len(path.read_text().splitlines()) <= 1 + module.OBSERVED_FILE_COMPACT_AFTER_APPENDS + 1
+    reopened = _jsonl_store(tmp_path, cap=1)
+    assert len(reopened.list_observed_snapshots("src-x")) == 1
+    assert len(path.read_text().splitlines()) <= 1 + module.OBSERVED_FILE_COMPACT_AFTER_APPENDS
+
+
+def test_jsonl_reload_compacts_duplicate_revisions(tmp_path):
+    import services.source_ingestion.source_management_store as module
+
+    store = _jsonl_store(tmp_path, cap=5)
+    obs = _prior("src-x", revision=1)
+    for _ in range(module.OBSERVED_FILE_COMPACT_AFTER_APPENDS + 50):
+        store._append_line(store._observed_path, "source_observed_snapshot", "src-x::1", obs.to_dict())
+    reopened = _jsonl_store(tmp_path, cap=5)
+    assert len(reopened._observed_path.read_text().splitlines()) == 1

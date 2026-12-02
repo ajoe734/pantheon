@@ -760,3 +760,42 @@ def test_preserve_verified_desired_state_false_and_disabled_by_build_conflict(
         assert des is not None
         assert des.desired_lifecycle == DesiredLifecycleState.CONFIGURED_DISABLED
         assert des.schedule["enabled"] is False
+
+
+def _collector_credential_states(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, token: str | None) -> dict[str, str]:
+    connector_store, schedule_config_store, schedule_store = _populate_hosted_39_configured_connectors(
+        tmp_path, monkeypatch
+    )
+    if token is None:
+        monkeypatch.delenv("PANTHEON_COLLECTOR_BUNDLE_TOKEN", raising=False)
+    management_store = JsonlSourceManagementStore(tmp_path)
+    import_configured_connectors(
+        management_store=management_store,
+        connector_store=connector_store,
+        schedule_config_store=schedule_config_store,
+        schedule_store=schedule_store,
+        deployment_sha="9d463652c25e05a834055ddf2e1dec7e4dd7f22f",
+        now_iso="2026-11-20T03:00:00Z",
+    )
+    out: dict[str, str] = {}
+    for inst in management_store.list_instances():
+        if inst.connector_id.startswith("collector-"):
+            obs = management_store.get_latest_observed_snapshot(inst.data_source_id)
+            out[inst.connector_id] = getattr(obs.credential_state, "value", str(obs.credential_state))
+    return out
+
+
+def test_import_collector_bundle_token_present_projects_ready_without_leaking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    states = _collector_credential_states(tmp_path, monkeypatch, token="x")
+    assert states and set(states.values()) == {"ready"}
+    for p in tmp_path.glob("*.jsonl"):
+        assert "test-collector-bundle-token" not in p.read_text(encoding="utf-8")
+
+
+def test_import_collector_bundle_token_absent_projects_credential_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    states = _collector_credential_states(tmp_path, monkeypatch, token=None)
+    assert states and set(states.values()) == {"credential_unavailable"}

@@ -573,6 +573,14 @@ def _resolve_credential_state(
     ).strip()
     if token_env and os.getenv(token_env, "").strip():
         return CredentialState.READY
+    # Collector-bundle adapters read the host-level bundle token, not a per-connector token_env.
+    # Presence only (boolean); the value is never read into the projection.
+    from .connectors.collector_bundle import COLLECTOR_BUNDLE_ADAPTER_TOKEN, COLLECTOR_BUNDLE_TOKEN_ENV
+
+    if defn.adapter_token == COLLECTOR_BUNDLE_ADAPTER_TOKEN:
+        if os.getenv(COLLECTOR_BUNDLE_TOKEN_ENV, "").strip():
+            return CredentialState.READY
+        return CredentialState.CREDENTIAL_UNAVAILABLE
     if "finmind" in defn.definition_id and os.getenv("FINMIND_API_TOKEN", "").strip():
         return CredentialState.READY
     if "none" in auth_modes:

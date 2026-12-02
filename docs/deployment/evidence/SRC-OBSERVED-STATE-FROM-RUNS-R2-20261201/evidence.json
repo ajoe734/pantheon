@@ -16,7 +16,8 @@
       "p95_ms": 1.945,
       "fixture": "hosted-shape 39 configured connectors imported (39 instances), 300 consecutive run-derived writes, JSONL store",
       "reads": "one connector-scoped freshness read of the in-memory ingest journal (incremental tail reload only), get_instance_by_connector_id (index), get_desired_state, get_latest_observed_snapshot (<=100 revisions); no list_instances/list_*/reload (test_run_path_never_lists_or_reloads_management_store)",
-      "caveat": "the connector-scoped read filters the in-memory journal maps by connector (CPU, no I/O); the pre-existing update_source_health_and_usage already did a fleet scan per run and is untouched"
+      "caveat": "the connector-scoped read filters the in-memory journal maps by connector (CPU, no I/O); the pre-existing update_source_health_and_usage already did a fleet scan per run and is untouched",
+      "r2_instance_scoped": "save_run_observed_snapshot prunes only the written instance (_prune_observed_in_memory_unlocked(instance_id)); test_run_write_prunes_only_its_own_instance guards dict.items() on the helper path. File compaction is amortized: one rewrite per >500 stale lines, bounded by 39 x cap lines."
     },
     "4": "no startup code added: the only startup-path change is none; cold-start stage tests (test_cold_start_construction_stages, test_cold_start_stage_bounds) pass; stage list unchanged (source_management_store stage constructs the store only)",
     "5": {
@@ -272,7 +273,7 @@
           "secret_fields": []
         }
       ],
-      "finding": "22 collector-* connectors need only the host-level PANTHEON_COLLECTOR_BUNDLE_TOKEN (adapter reads it, not a per-connector token_env) yet the import projection (source_management_import._resolve_credential_state, outside this task's artifact contract) reports credential_unavailable even when that token is set; this equals the hosted 16+6 credential_unavailable collector rows. This task corrects them only after a completed run (completed run => ready). The import-time projection fix is handed off as a residual finding.",
+      "finding": "22 collector-* connectors need only the host-level PANTHEON_COLLECTOR_BUNDLE_TOKEN. source_management_import.py is in the canonical artifact contract; _resolve_credential_state now reads presence only (boolean) of that env for collector-bundle adapters: present -> ready, absent -> credential_unavailable. No token value is read into logs/evidence. Tests: test_import_collector_bundle_token_present_projects_ready_without_leaking (22 collector rows ready, token string absent from stored jsonl) and test_import_collector_bundle_token_absent_projects_credential_unavailable.",
       "remaining_unavailable": "agora/conn-dev/hosted-all12/dev-paper/strategy-seed rows use secret_ref_id or inline secrets: unavailable is truthful unless a secret ref is resolved"
     },
     "6": {
@@ -281,14 +282,14 @@
       "cadence_runs_per_day": 947.1,
       "record_bytes": 1305,
       "rows_at_hosted_scale": "~78 live (hard ceiling 3900)",
-      "manifest": "docs/operations/storage-manifest.json (both entries updated, RC2)"
+      "manifest": "docs/operations/storage-manifest.json (both entries updated, RC2)",
+      "restart_bound": "reload counts disk lines, restores stale count and compacts when >500 or pruned; tests test_jsonl_disk_bound_survives_restart_each_write (store rebuilt before each of 505 writes, cap=1, lines <= cap+501) and test_jsonl_reload_compacts_duplicate_revisions"
     },
     "7": "services/source_ingestion/tests/test_source_observed_from_runs.py: scheduled run, failed run (builder + real post-processing failure), not-yet-published chip, pruning at cap in JSONL (real) and Postgres (SQL-capture: one upsert + capped DELETE; no PG server available locally)",
     "8": "no existing test changed"
   },
-  "tests": "431 passed 62 skipped (observed_from_runs, source_management_import, srcm_p1_contracts, srcm_p1_source_commands, controller_worker, collector_outcome_truth, cold_start x2); test_service.py 40 passed 2 skipped",
+  "tests": "observed_from_runs + source_management_import 33 passed; srcm_p1_contracts, srcm_p1_source_commands, controller_worker, collector_outcome_truth 376 passed (all exit 0)",
   "residual_findings": [
-    "source_management_import._resolve_credential_state ignores PANTHEON_COLLECTOR_BUNDLE_TOKEN for collector-bundle connectors (file not in artifact contract)",
     "Postgres pruning is proven by SQL capture, not against a live Postgres",
     "hosted schedule intervals used for cadence are the fixture's; real hosted cadence to confirm after deploy"
   ],
