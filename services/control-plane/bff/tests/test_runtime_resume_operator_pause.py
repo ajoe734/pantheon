@@ -125,13 +125,14 @@ def test_catalog_requires_approval_set_is_pinned():
 
 
 # --- Mounted POST /bff/v1/commands end-to-end (real confirm token, memo, no approval) ---
-from services.control_plane.bff.command_adapters import preconditions as pre
+from fastapi.testclient import TestClient
+
 from services.control_plane.bff.command_adapters import runtime_adapter
+from services.control_plane.bff.command_adapters.service import process_command
+from services.control_plane.bff.command_queue import CommandStore
+from services.control_plane.bff.tests.conftest import build_command_security_app
 from services.control_plane.bff.tests.test_runtime_pause_operator_expiry import (  # noqa: F401
     pause_world, owners, login,
-)
-from services.control_plane.bff.tests.test_command_target_binding_entry_points import (
-    mounted_prod_callback,
 )
 
 from services.control_plane.bff.personas import service as persona_service
@@ -161,13 +162,19 @@ class _MountedStore:
 
 
 @pytest.fixture
-def world(pause_world, mounted_prod_callback, monkeypatch):
+def world(pause_world, monkeypatch, tmp_path):
     w = pause_world
-    _, client = mounted_prod_callback
     store = _MountedStore(w.client)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
     monkeypatch.setattr(pre, "_OPS_CONSOLE_READ_SURFACE_RESOLVER", lambda: store)
-    import services.control_plane.bff.main as main
-    monkeypatch.setattr(main._command_adapter_service, "_get_read_store", lambda: store)
+    command_store = CommandStore(str(tmp_path / "commands.jsonl"))
+    app = build_command_security_app(
+        command_store=command_store, read_store=store,
+        validators=pre.build_default_validators(),
+        process_command_task=lambda cmd_id: process_command(
+            cmd_id, command_store=command_store, read_store=store))
+    client = TestClient(app, raise_server_exceptions=False)
     monkeypatch.setattr(runtime_adapter, "_get_read_store", lambda: store)
     real_http = runtime_adapter.http_request_json
     monkeypatch.setattr(runtime_adapter, "http_request_json",

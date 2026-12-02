@@ -7,7 +7,8 @@
     "test_runtime_pause_operator_expiry.py": "7 passed unchanged (market_input_* resume still 409 MARKET_ADMISSION_PAUSE)",
     "test_management_domain_actions.py": "22 passed unchanged",
     "test_tenant_fallback_audit.py": "140 passed, 1 skipped unchanged",
-    "test_runtime_resume_operator_pause.py (mounted section)": "6 passed: mounted POST /bff/v1/commands with real /bff/confirm-tokens token, 66-char memo, no approval; plain and [retired, paused] replacement shapes -> binding active, tracked receipt authoritative_readback active, GET /bff/personas/{id} paperRuntime active; no token 428; risk_breach pause 409; empty memo 400; non-paper 422 stage_mismatch"
+    "test_runtime_resume_operator_pause.py (mounted section)": "6 passed: mounted POST /bff/v1/commands with real /bff/confirm-tokens token, 66-char memo, no approval; plain and [retired, paused] replacement shapes -> binding active, tracked receipt authoritative_readback active, GET /bff/personas/{id} paperRuntime active; no token 428; risk_breach pause 409; empty memo 400; non-paper 422 stage_mismatch",
+    "ci_regression_fix": "test_runtime_resume_operator_pause.py no longer imports services.control_plane.bff.main (directly or via mounted_prod_callback); mounts build_command_security_app from tests/conftest.py with real CommandStore, pre.build_default_validators and process_command. test_bff_test_architecture.py + resume suite: 57 passed; expiry + management_domain_actions: 29 passed"
   },
   "changed_assertions": "none; no existing test weakened or deleted",
   "runtime_budget": "no new job, writer or recurring read; one binding read on ResumePaperRuntime only",
