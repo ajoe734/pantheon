@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, quote, urlencode
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -5860,7 +5860,7 @@ class PaperExecutionAlgorithm:
             if self._binding_lineage and ids[:len(self._binding_lineage)] != self._binding_lineage:
                 raise ValueError("paper_account_ledger_lineage_mismatch")
             if history.get("complete") is not True:
-                raise ValueError("paper_account_fill_history_incomplete")
+                raise ValueError(history.get("reason") or "paper_account_fill_history_incomplete")
             events = history.get("events")
             if not isinstance(events, list):
                 raise ValueError("paper_account_fill_history_unreadable")
@@ -8090,6 +8090,8 @@ class PaperRuntimeService:
             capital_pool_reader=capital_pool_reader,
         )
         self._algo._after_signal_context_hook = self._maybe_process_futures_lifecycle
+        self._account_ledger_enabled = _as_bool(os.getenv("PANTHEON_PAPER_ACCOUNT_LEDGER"))
+        self._account_adoption_attempt: tuple[str, bool] | None = None
         self._algo._member_virtual_books = self._member_virtual_books
         self._performance_state_restore_error: str | None = None
         try:
@@ -8165,6 +8167,70 @@ class PaperRuntimeService:
         if self._heartbeat_thread is not None:
             self._heartbeat_thread.join(timeout=5)
 
+    def _bind_performance_ledger(self, binding: Mapping[str, Any]) -> bool:
+        binding_id = str(binding.get('binding_id') or '')
+        if not self._account_ledger_enabled:
+            return self._algo.BindPerformanceBinding(binding_id)
+        if self._account_adoption_attempt is not None and self._account_adoption_attempt[0] == binding_id:
+            return self._account_adoption_attempt[1]
+        # At most one recovery read per boot/adoption. A failed recovery is a
+        # named refusal until restart, never a database scan on each drain tick.
+        self._account_adoption_attempt = (binding_id, False)
+        try:
+            identity = paper_account_identity(binding)
+            if (identity['runtime_id'] != self._identity.runtime_id
+                    or identity['capital_pool_id'] != self._identity.capital_pool_id
+                    or identity['tenant_id'] != (os.getenv('PANTHEON_TENANT_ID', 'default').strip() or 'default')):
+                raise ValueError('paper_account_runtime_identity_mismatch')
+            catalog = self._runtime_manager_client.list_by_pool(identity['capital_pool_id'])
+            lineage = verified_paper_account_lineage(binding, catalog)
+            path = self._algo._state_path
+            if path is None or path.name != paper_account_state_filename(binding):
+                raise ValueError('paper_account_state_path_mismatch')
+            # Never erase unpublished predecessor fills or an undecodable book.
+            # Binding outbox delivery retains its existing owner and retry path.
+            for item in lineage:
+                legacy_name = ''.join(c if c.isalnum() or c in {'-', '_', '.'} else '_' for c in item['binding_id']) + '.json'
+                legacy = path.parent / legacy_name
+                for candidate, keys in ((legacy, ('pending_fill_publications', 'pending_performance_pair')),
+                                        (legacy.with_name(legacy.name + '.lifecycle-outbox.json'), ('pending',))):
+                    if candidate.exists():
+                        payload = json.loads(candidate.read_text(encoding='utf-8'))
+                        if not isinstance(payload, dict) or any(payload.get(key) for key in keys):
+                            raise ValueError('paper_account_predecessor_publications_pending')
+            url = str(self._identity.telemetry_url or os.getenv('PANTHEON_TELEMETRY_URL', '')).rstrip('/')
+            if not url:
+                raise ValueError('paper_account_durable_history_unavailable')
+            request = urllib.request.Request(
+                f"{url}/api/telemetry/paper-accounts/{quote(identity['runtime_id'], safe='')}/history?{urlencode({'binding_id': binding_id})}",
+                headers={'Accept': 'application/json', 'X-Tenant-Id': identity['tenant_id'],
+                         'Authorization': 'Bearer ' + os.getenv('PANTHEON_TELEMETRY_SERVICE_TOKEN', '').strip()},
+                method='GET')
+            try:
+                response = urllib.request.urlopen(request, timeout=35)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 503:
+                    raise
+                response = exc
+            with response:
+                raw = response.read(32 * 1024 * 1024 + 1)
+            if len(raw) > 32 * 1024 * 1024:
+                raise ValueError('paper_account_history_byte_limit')
+            history = json.loads(raw)
+            if history.get('complete') is not True:
+                raise ValueError(history.get('reason') or 'paper_account_fill_history_incomplete')
+            if (history.get('paper_account') != identity
+                    or history.get('binding_lineage') != [item['binding_id'] for item in lineage]):
+                raise ValueError('paper_account_history_lineage_mismatch')
+            ok = self._algo.BindPerformanceAccount(binding, catalog, history=history)
+            self._account_adoption_attempt = (binding_id, ok)
+            return ok
+        except Exception as exc:
+            self._algo._state_binding_error = (str(exc) if isinstance(exc, ValueError)
+                                               and str(exc).startswith('paper_account_')
+                                               else 'paper_account_history_owner_unavailable')
+            return False
+
     def drain_once(self) -> dict[str, Any]:
         # Lifecycle replay performs remote I/O and a durable JSON rewrite.  It
         # must not hold the service-state lock: readiness/heartbeat readers
@@ -8195,7 +8261,7 @@ class PaperRuntimeService:
                     or binding.get("runtime_binding_id")
                     or ""
                 )
-                if not self._algo.BindPerformanceBinding(binding_id):
+                if not self._bind_performance_ledger(binding):
                     ledger = self._algo.performance_ledger()
                     ledger_binding_failed = True
                     self._performance_telemetry = {
@@ -8389,8 +8455,8 @@ class PaperRuntimeService:
                     or binding.get("runtime_binding_id")
                     or ""
                 )
-                if binding_id:
-                    self._algo.BindPerformanceBinding(binding_id)
+                if binding_id and not self._bind_performance_ledger(binding):
+                    raise RuntimeError(self._algo.performance_ledger().get('state_binding_error'))
             effective_source = (
                 final_settlement_source
                 if final_settlement_source is not None

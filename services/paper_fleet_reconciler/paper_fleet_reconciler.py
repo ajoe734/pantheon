@@ -29,7 +29,7 @@ Environment variables consumed by the reconciler:
   PANTHEON_SOURCE_INGEST_URL        market-mark source forwarded to each worker
   PANTHEON_PERFORMANCE_MARK_MAX_AGE_SECONDS
                                      maximum accepted market-mark age (default 172800)
-  PANTHEON_PERFORMANCE_STATE_ROOT   persistent per-binding ledger directory
+  PANTHEON_PERFORMANCE_STATE_ROOT   persistent paper account ledger directory
   SIGNAL_STORE_URL                  forwarded to each worker
   WORKER_SCRIPT_PATH                override path to paper_runtime.py
   HOST / PORT                       reconciler HTTP interface (default 0.0.0.0/8011)
@@ -1478,7 +1478,13 @@ class PaperFleetReconciler:
         if binding_id:
             env["PANTHEON_SIGNAL_QUEUE_KEY"] = f"pantheon:signals:pending:{binding_id}"
             env["PANTHEON_PERFORMANCE_STATE_PATH"] = str(
-                self._performance_state_root / _binding_state_filename(binding_id)
+                self._performance_state_root / paper_account_state_filename(binding)
+            )
+            env["PANTHEON_PAPER_ACCOUNT_LEDGER"] = "1"
+            # Publication delivery remains binding-scoped; a successor must not
+            # consume another worker's outbox or race its atomic replacement.
+            env["PANTHEON_LIFECYCLE_OUTBOX_PATH"] = str(
+                self._performance_state_root / (f"{_binding_state_filename(binding_id)}.lifecycle-outbox.json")
             )
         for k in ("PANTHEON_ENGINE_BRIDGE_REMOTE", "PANTHEON_ENGINE_BRIDGE_REPO", "PANTHEON_ENGINE_BRIDGE_SOURCE_PATH", "PANTHEON_ENGINE_BRIDGE_PATH", "PANTHEON_ENGINE_BRIDGE_COMMIT", "PANTHEON_RUNTIME_ADAPTER_VERSION", "PANTHEON_CONTEXT_SOURCE"):
             env.pop(k, None)
