@@ -562,7 +562,8 @@ sys.exit(1)
     finmind_proc = subprocess.run(
         ["bash", "-e", "-c", steps["finmind_refresh"]["run"]],
         cwd=tmp_path,
-        env={**base_env, "REFRESH_OUTPUT_PATH": str(finmind_out), "FINMIND_API_TOKEN": "secret-token"},
+        env={**base_env, "REFRESH_OUTPUT_PATH": str(finmind_out), "FINMIND_API_TOKEN": "secret-token",
+             "SCHEDULE": "30 11,13 * * 1-5"},
         text=True,
         capture_output=True,
         timeout=20,
@@ -1046,6 +1047,73 @@ FULL_RUN_UNION = {
     "openapi.taifex.com.tw", "www.taifex.com.tw", "openapi.twse.com.tw", "www.tpex.org.tw",
     "api.finmindtrade.com", "storage.googleapis.com",
 }
+
+
+@pytest.mark.parametrize("stamp,collect", [
+    ("2026-12-01T23:30:00+00:00", False),
+    ("2026-12-02T00:25:00+00:00", False),
+    ("2026-12-02T10:50:00+00:00", True),
+])
+def test_dispatch_window_skips_only_broker_and_summary_passes(tmp_path, stamp, collect):
+    # Run the real lease-window command and refresh step shells with a fixed clock.
+    # Only lease acquisition/transport/deploy are local stubs; no hosted writes.
+    import shlex
+    env = _layout(tmp_path, '''import json, os, sys
+args = sys.argv[1:]
+connector = args[args.index('--connector-id') + 1] if '--connector-id' in args else 'tw-twse-tpex-official-market'
+with open(os.environ['CALLS'], 'a') as stream:
+    stream.write(connector + '\\n')
+with open(args[args.index('--output') + 1], 'w') as stream:
+    json.dump({'status': 'completed', 'reason': 'refreshed'}, stream)
+''')
+    env.update(SCHEDULE="", FINMIND_API_TOKEN="fixture", PANTHEON_RUN_HOSTS="fixture",
+               PANTHEON_RUN_FINMIND="true", PANTHEON_RUN_MAX_RECORDS="500")
+    clock = tmp_path / "clock.py"
+    clock.write_text(
+        "import sys\nfrom datetime import datetime\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "from scripts import tw_refresh_outcome_summary as summary\n"
+        "class Clock(datetime):\n"
+        "    @classmethod\n"
+        f"    def now(cls, tz=None): return datetime.fromisoformat({stamp!r})\n"
+        "summary.datetime = Clock\nsys.exit(summary.main(sys.argv[2:]))\n"
+    )
+    prefix = (f'python3() {{ if [[ "$1" == scripts/tw_refresh_outcome_summary.py ]]; then '
+              f'{shlex.quote(_sys.executable)} {shlex.quote(str(clock))} "$@"; '
+              f'else {shlex.quote(_sys.executable)} "$@"; fi; }}\n')
+    lease = _step("Acquire shared dev environment lease")["run"]
+    command = next(line.strip() for line in lease.splitlines() if "--broker-lease-window" in line)
+    command = command.replace("${{ github.event.schedule }}", "")
+    admitted = _run(prefix + "set -e\n" + command + '\nprintf acquired > "$CALLS"', tmp_path, env)
+    assert admitted.returncode == 0, admitted.stdout + admitted.stderr
+    assert (tmp_path / "calls").read_text() == "acquired"
+    (tmp_path / "calls").unlink()
+
+    outcomes = tmp_path / "temp"
+    steps = _real_run(outcomes)
+    for step_id, filename in (("refresh", "tw-refresh-outcome.json"),
+                              ("taifex_refresh", "taifex-ssf-refresh-outcome.json"),
+                              ("finmind_refresh", "finmind-broker-refresh-outcome.json"),
+                              ("chip_refresh", "unused.json")):
+        step = next(s for s in _steps() if s.get("id") == step_id)
+        assert "steps.broker_preflight.outputs.complete" not in step.get("if", "") or step_id == "finmind_refresh"
+        proc = _run(prefix + "set -e\n" + step["run"], tmp_path,
+                    {**env, "REFRESH_OUTPUT_PATH": str(outcomes / filename)})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert "tw-twse-tpex-official-market" in calls
+    assert "tw-taifex-futures-options-chip" in calls
+    assert set(_CHIPS) <= set(calls)
+    assert ("tw-finmind-broker-daily-report" in calls) is collect
+    broker = json.loads((outcomes / "finmind-broker-refresh-outcome.json").read_text())
+    assert broker["status"] == ("completed" if collect else "skipped")
+    if not collect:
+        assert broker["reason"] == "broker window closed: quiet or market window"
+    _write(outcomes, "steady-restore-check.json", status="healthy")
+    rc, output, table = _run_summary(outcomes, steps)
+    assert rc == 0, output + table
+    if not collect:
+        assert "| skipped | broker window closed: quiet or market window | yes |" in table
 
 
 def _plan(schedule: str, token: bool) -> dict[str, str]:

@@ -4147,6 +4147,18 @@ def test_delayed_broker_run_refuses_lease_before_quiet_window(monkeypatch, capsy
     assert "not acquired" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("stamp", ["2026-12-01T23:30:00+00:00", "2026-12-02T00:25:00+00:00",
+                                   "2026-12-02T10:50:00+00:00"])
+def test_dispatch_broker_window_never_refuses_official_refresh_lease(monkeypatch, stamp):
+    from scripts import tw_refresh_outcome_summary as summary
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(stamp)
+    monkeypatch.setattr(summary, "datetime", Clock)
+    assert summary.main(["--broker-lease-window", ""]) == 0
+
+
 @pytest.mark.parametrize("stamp,allowed", [("2026-12-01T22:19:59+00:00", True),
                                            ("2026-12-01T22:20:00+00:00", False)])
 def test_dedicated_broker_lease_admission_reserves_3900_seconds(monkeypatch, stamp, allowed):

@@ -8,7 +8,7 @@ on:
     - cron: '30 10 * * 1-5'
     - cron: '30 12 * * 1-5'
     # Two dedicated broker windows: up to 2400s collecting, with separate startup/restore budgets.
-    # No broker collection in the 10:30Z run (10:50Z dev-host timer).
+    # No broker collection in the 10:30Z scheduled run; dispatch retains the short profile.
     - cron: '30 11,13 * * 1-5'
   workflow_dispatch:
     inputs:
@@ -255,7 +255,7 @@ jobs:
           PY
 
       - name: Execute bounded FinMind broker branch refresh
-        # Dedicated collection windows; manual dispatch retains the original short profile.
+        # Dedicated windows check before the lease; dispatch checks here, after official refresh.
         if: ${{ steps.broker_preflight.outputs.complete != 'true' && (github.event.schedule == '30 11,13 * * 1-5' || github.event_name == 'workflow_dispatch') }}
         id: finmind_refresh
         continue-on-error: true
@@ -267,6 +267,7 @@ jobs:
           DEV_DEPLOY_DEADLINE_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2820 || 840 }}
           SOURCE_INGEST_BOUNDED_READY_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 300 || 600 }}
           BROKER_WHOLE_MARKET_MAX_WALL_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2400 || 480 }}
+          SCHEDULE: ${{ github.event.schedule }}
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
           PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.ld }}/state.json
           PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE: ${{ steps.lease.outputs.ld }}/heartbeat.pid
@@ -284,6 +285,17 @@ jobs:
           PANTHEON_RUN_MAX_RECORDS: ${{ steps.plan.outputs.max_records }}
         run: |
           refresh_rc=0
+          if [[ "${SCHEDULE:-}" != '30 11,13 * * 1-5' ]]; then
+            window_rc=0
+            python3 scripts/tw_refresh_outcome_summary.py --broker-step-window || window_rc=$?
+            if [[ "${window_rc}" == 75 ]]; then
+              printf '%s\n' '{"connector_id":"tw-finmind-broker-daily-report","dataset":"tw_broker_top","log":"","reason":"broker window closed: quiet or market window","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
+              echo "FinMind broker refresh skipped: broker window closed: quiet or market window"
+              exit 0
+            elif [[ "${window_rc}" != 0 ]]; then
+              exit "${window_rc}"
+            fi
+          fi
           if [[ -z "${FINMIND_API_TOKEN}" ]]; then
             printf '%s\n' '{"connector_id":"tw-finmind-broker-daily-report","dataset":"tw_broker_top","log":"","reason":"missing_credential","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
             echo "FinMind broker refresh skipped: missing_credential"

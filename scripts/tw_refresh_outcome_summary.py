@@ -261,6 +261,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--broker-prelease-python", action="store_true")
     parser.add_argument("--broker-lease-window", metavar="SCHEDULE", default=None)
+    parser.add_argument("--broker-step-window", action="store_true",
+                        help="check the dispatched short broker profile immediately before collection")
     parser.add_argument("--plan", metavar="SCHEDULE", default=None, help="print the bounded runtime plan (GITHUB_OUTPUT lines) for this cron schedule and exit")
     parser.add_argument("--finmind-token-present", action="store_true")
     parser.add_argument("--outcomes-dir", type=Path, default=None)
@@ -271,14 +273,23 @@ def main(argv: list[str] | None = None) -> int:
         print(broker_prelease_python())
         return 0
     if args.broker_lease_window is not None:
-        if args.broker_lease_window in BROKER_RESUME_SCHEDULES | {""}:
+        # Dispatches must acquire the lease for official refresh even in broker quiet hours.
+        if args.broker_lease_window in BROKER_RESUME_SCHEDULES:
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
             # Includes profile, restore, SSH setup, heartbeat stop and release/TTL headroom.
-            budget = 3900 if args.broker_lease_window in BROKER_RESUME_SCHEDULES else 155 * 60
+            budget = 3900
             if not broker_collection_window_open(datetime.now(timezone.utc), budget):
                 print("Broker collection lease not acquired: quiet or market window")
                 return 75
+        return 0
+    if args.broker_step_window:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
+        # Short profile (900s including startup/collection) plus the existing 600s restore reserve.
+        if not broker_collection_window_open(datetime.now(timezone.utc), 900 + 600):
+            print("broker window closed: quiet or market window")
+            return 75
         return 0
     if args.plan is not None:
         plan = plan_run(args.plan, args.finmind_token_present)
