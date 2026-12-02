@@ -1440,3 +1440,7 @@ failed or retry with a fresh key. A legacy review without a key returns a null
 before retrying. Connection refused before sending remains HTTP 503
 `consultation_owner_unavailable`; an unconfigured owner retains HTTP 503
 `consultation_owner_unconfigured` (or its credential configuration reason).
+
+## Paper resume of an operator pause (PAPER-RESUME-OWN-PAUSE-NO-APPROVAL-20261202)
+
+By operator decision 2026-12-02, `ResumePaperRuntime` on a paper runtime whose current binding is `paused` with `metadata.session_admission.reason_code == operator_requested_pause` needs the confirm token and the audit memo only; no governance approval evidence is required. Every other resume keeps the catalog rule (`requires_approval=True`, `409 HUMAN_GATE_PENDING` / `APPROVAL_EVIDENCE_MISSING`): a binding paused for any other reason, an active binding, a non-paper runtime, or a missing binding. `market_input_*` pauses are still refused by runtime-manager with `MARKET_ADMISSION_PAUSE`. Missing confirm token is still `428`; roles operator, approver or admin are still required (`403` otherwise). The exemption lives in `_is_operator_paused_paper_resume` (`command_adapters/preconditions.py`) and reuses the runtime binding read the resume validation already performs.
