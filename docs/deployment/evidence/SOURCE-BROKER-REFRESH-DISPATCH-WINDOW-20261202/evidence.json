@@ -1,0 +1,197 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task": "SOURCE-BROKER-REFRESH-DISPATCH-WINDOW-20261202",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "WP3.1 / WP3.3 tw_broker_top whole market (market-data owner cb4f6795)",
+  "delivery_state": "source_and_tests_ready_for_exact_head_review",
+  "base_dev_sha": "b509b59f5d030f9ee6cbdf4563322965c42cc790",
+  "ci_return_base_sync": {
+    "prior_reviewed_head": "3d41637ee5c0b6bbfd7fe22c22788484cab86529",
+    "prior_smoke_job_url": "https://github.com/ajoe734/pantheon/actions/runs/46776641821/job/143104203469",
+    "prior_smoke_failure": "Failed only the two shared wall-clock fixture cases in services/source_ingestion/tests/test_hypothesis_compiler.py (same root as #8154); all other required checks on PR #8209 passed.",
+    "upstream_fix_pr": "#8211 (CI-L2-HOSTED-PROBE-FIXTURE-CLOCK-20261202, merged to dev as b509b59f5d030f9ee6cbdf4563322965c42cc790 at 2026-12-02T01:05:21Z)",
+    "base_merge_commit": "4e36dc50b4fb603f302c80f3b6f46f19a13606a1",
+    "broker_repair_changed": false,
+    "fixture_fix_duplicated": false
+  },
+  "incident": {
+    "regression_source_pr": "#8175 (SOURCE-BROKER-WHOLE-MARKET-PER-SYMBOL-20261201)",
+    "official_run_url": "https://github.com/ajoe734/pantheon/actions/runs/46770364252/job/143081995942",
+    "official_run_sha": "1b7ec969174c6e645fae2c7dace5437522015735",
+    "official_run_time_utc": "2026-12-01T23:30:07Z (pre-lease exit 75 at 2026-12-01T23:30:35Z; 2026-12-02 07:30 Taipei)",
+    "natural_repeat_run_url": "https://github.com/ajoe734/pantheon/actions/runs/46778707495/job/143110900307",
+    "natural_repeat_run_sha": "03152507ee1dc5082545de37e78b81cfd108f933",
+    "natural_repeat_run_time_utc": "2026-12-02T00:25:07Z (pre-lease exit 75 at 2026-12-02T00:25:37Z; 2026-12-02 08:25 Taipei; no hosted data collected)",
+    "trigger": "workflow_dispatch (empty github.event.schedule)",
+    "root_cause": "scripts/tw_refresh_outcome_summary.py --broker-lease-window grouped empty schedule '' with BROKER_RESUME_SCHEDULES ('30 11,13 * * 1-5') and exited 75 ('Broker collection lease not acquired: quiet or market window') before dev_environment_lease.py acquire, preventing ordinary market, TAIFEX, chip collection, and steady restore from running on host next-open workflow_dispatch triggers."
+  },
+  "repair": {
+    "summary": "Separated dedicated broker pre-lease gating from mixed-profile workflow_dispatch broker suppression at the existing planner and broker step boundaries.",
+    "changes": [
+      "scripts/tw_refresh_outcome_summary.py: --broker-lease-window now enforces the 3900s pre-lease quiet/market window gate only for BROKER_RESUME_SCHEDULES ('30 11,13 * * 1-5'), leaving empty schedule ('') and non-broker schedules eligible to reach dev_environment_lease.py acquire.",
+      "scripts/tw_refresh_outcome_summary.py: added broker_window_open_for_schedule(schedule, phase='lease'|'step') delegating to the unchanged broker_collection_window_open() in services/source_ingestion/finmind_broker_backfill.py (3900s pre-lease / 600s post-lease restore margin for dedicated broker crons; 1500s = 900s step + 600s restore for manual workflow_dispatch; False for non-broker crons). Production CLI admission, step gate, and planner always read actual UTC via datetime.now(timezone.utc) with no environment clock override (PANTHEON_REFRESH_NOW ignored in production; deterministic clock patching lives solely inside tests).",
+      "scripts/tw_refresh_outcome_summary.py: plan_run() outputs broker_window_open=true|false and omits tw-finmind-broker-daily-report (and storage.googleapis.com) from workflow_dispatch plans outside the broker window while preserving ordinary market, TAIFEX, chip, fundamentals, and max_records budgets. Added --broker-step-window CLI check (exit 75 when closed).",
+      ".github/workflows/dev-tw-market-refresh.yml: finmind_refresh now requires steps.plan.outputs.broker_window_open == 'true' in its step if condition and re-checks --broker-step-window before any lease guard or deploy_nonprod_vm.sh call (exit 75 writes status=skipped reason=quiet_or_market_window and exits 0; unexpected non-zero fails closed). Neither boundary inspects inputs.force / FORCE_REFRESH.",
+      "docs/operations/problem-register.md: recorded run 46770364252, natural repeat 46778707495, and this repair strictly in the existing WP3.1 / WP3.3 tw_broker_top row; all other rows untouched."
+    ],
+    "unchanged_boundaries": [
+      "Pinned .lease-controller commit a4b0cdca261b714c386341534b07fc43badd1a7e and SHA256 checks",
+      "services/source_ingestion/finmind_broker_backfill.py collection windows (23:25Z..00:55Z daily, 00:55Z..05:30Z weekdays), quota, and retention rules",
+      "Dedicated broker cron 30 11,13 * * 1-5 pre-lease completion short-circuit (broker_preflight), 3900s lease admission budget, and 2400s/2820s/48m collection limits",
+      "Manual workflow_dispatch bounded short broker leg (480s wall / 900s profile / 15m step) when window allows",
+      "Non-broker close (0 7, 0 8) and fundamentals (30 10, 30 12) schedule selection and budgets",
+      "Original #8145/#8147 and market-data/release coordinator hosted acceptance ownership"
+    ]
+  },
+  "old_vs_new_reproduction": {
+    "origin_dev_sha": "b509b59f5d030f9ee6cbdf4563322965c42cc790",
+    "comparison": [
+      {
+        "timestamp_utc": "2026-12-01T23:30:35+00:00",
+        "taipei_label": "Wed 07:30:35 (run 46770364252)",
+        "schedule": "",
+        "old_lease_rc": 75,
+        "new_lease_rc": 0,
+        "new_step_rc": 75,
+        "new_plan_broker_window_open": false,
+        "new_plan_profile_count": 11
+      },
+      {
+        "timestamp_utc": "2026-12-02T00:25:37+00:00",
+        "taipei_label": "Wed 08:25:37 (run 46778707495)",
+        "schedule": "",
+        "old_lease_rc": 75,
+        "new_lease_rc": 0,
+        "new_step_rc": 75,
+        "new_plan_broker_window_open": false,
+        "new_plan_profile_count": 11
+      },
+      {
+        "timestamp_utc": "2026-12-02T00:30:00+00:00",
+        "taipei_label": "Wed 08:30:00",
+        "schedule": "",
+        "old_lease_rc": 75,
+        "new_lease_rc": 0,
+        "new_step_rc": 75,
+        "new_plan_broker_window_open": false,
+        "new_plan_profile_count": 11
+      },
+      {
+        "timestamp_utc": "2026-12-01T23:30:35+00:00",
+        "taipei_label": "Wed 07:30:35",
+        "schedule": "30 11,13 * * 1-5",
+        "old_lease_rc": 75,
+        "new_lease_rc": 75,
+        "new_step_rc": 75,
+        "new_plan_broker_window_open": false,
+        "new_plan_profile_count": 0
+      },
+      {
+        "timestamp_utc": "2026-12-02T00:25:37+00:00",
+        "taipei_label": "Wed 08:25:37 (run 46778707495)",
+        "schedule": "30 11,13 * * 1-5",
+        "old_lease_rc": 75,
+        "new_lease_rc": 75,
+        "new_step_rc": 75,
+        "new_plan_broker_window_open": false,
+        "new_plan_profile_count": 0
+      },
+      {
+        "timestamp_utc": "2026-12-01T11:30:00+00:00",
+        "taipei_label": "Tue 19:30:00 (allowed window)",
+        "schedule": "",
+        "old_lease_rc": 0,
+        "new_lease_rc": 0,
+        "new_step_rc": 0,
+        "new_plan_broker_window_open": true,
+        "new_plan_profile_count": 12
+      },
+      {
+        "timestamp_utc": "2026-12-01T11:30:00+00:00",
+        "taipei_label": "Tue 19:30:00 (allowed window)",
+        "schedule": "30 11,13 * * 1-5",
+        "old_lease_rc": 0,
+        "new_lease_rc": 0,
+        "new_step_rc": 0,
+        "new_plan_broker_window_open": true,
+        "new_plan_profile_count": 1
+      }
+    ]
+  },
+  "acceptance": {
+    "ac1_taipei_0730_0830_workflow_dispatch": {
+      "status": "verified_locally",
+      "tests": [
+        "scripts/test_dev_tw_market_refresh.py::test_workflow_dispatch_at_taipei_0730_and_0830_admits_normal_lease_and_suppresses_broker",
+        "scripts/test_dev_tw_market_refresh_workflow.py::test_workflow_dispatch_at_taipei_0730_and_0830_reaches_lease_runs_ordinary_profiles_and_suppresses_broker"
+      ],
+      "proof": "At fixed 2026-12-01T23:30:35Z (07:30 Taipei), 2026-12-02T00:25:37Z (08:25 Taipei repeat 46778707495), and 2026-12-02T00:30:00Z (08:30 Taipei), real workflow_dispatch (empty schedule) passes --broker-lease-window (rc=0) and reaches dev_environment_lease.py acquire, runs 11 non-broker profiles (ordinary market, TAIFEX, chip, fundamentals) plus steady restore, and suppresses broker at both plan and step boundaries before any broker-side effects."
+    },
+    "ac2_dedicated_cron_manual_short_leg_and_force_protection": {
+      "status": "verified_locally",
+      "tests": [
+        "scripts/test_dev_tw_market_refresh.py::test_completed_broker_preflight_skips_lease_and_runtime",
+        "scripts/test_dev_tw_market_refresh.py::test_dedicated_broker_lease_admission_reserves_3900_seconds",
+        "scripts/test_dev_tw_market_refresh.py::test_broker_lease_and_step_window_boundaries_across_schedules",
+        "scripts/test_dev_tw_market_refresh.py::test_production_broker_window_ignores_pantheon_refresh_now_env",
+        "scripts/test_dev_tw_market_refresh_workflow.py::test_dedicated_broker_cron_lease_step_refuses_protected_and_allows_permitted_windows",
+        "scripts/test_dev_tw_market_refresh_workflow.py::test_workflow_steps_ignore_pantheon_refresh_now_env_override",
+        "scripts/test_dev_tw_market_refresh_workflow.py::test_workflow_dispatch_manual_short_broker_leg_runs_when_window_allows"
+      ],
+      "proof": "Dedicated broker cron 30 11,13 * * 1-5 retains pre-lease completion short-circuit and 3900s admission budget (allowed at 11:30Z/13:30Z/22:19:59Z, refused rc=75 before acquire at 22:20:00Z/23:30:35Z/00:25:37Z/00:30:00Z). Manual workflow_dispatch retains the bounded short broker leg when 1500s fits (11:30Z, 22:59:59Z) and refuses bypass under FORCE_REFRESH=true during protected windows. Stale/allowed, naive, or malformed PANTHEON_REFRESH_NOW values cannot alter production lease admission, planner output, or broker step gating (remediated Codex review P1 from d63ef96ea444a8d375dedca3c612be9c2612a8bb). Close (0 7, 0 8) and fundamentals (30 10, 30 12) schedules keep their selection and budgets."
+    },
+    "ac3_runtime_budget_and_single_lifecycle": {
+      "status": "verified_locally",
+      "cadence_change": "none",
+      "new_timers_or_workflows": "none",
+      "new_persistent_writers": "none",
+      "storage_growth_change": "none (scripts/check_storage_manifest.py passed, failures=[])",
+      "skipped_broker_summary_behavior": "Passing (rc=0) both when skipped via workflow if condition (finmind_refresh=skipped) and when skipped at broker step boundary (status=skipped, reason=quiet_or_market_window)."
+    },
+    "ac4_problem_register_and_source_only_scope": {
+      "status": "verified_locally",
+      "problem_register_row": "docs/operations/problem-register.md line 673 (existing WP3.1 / WP3.3 tw_broker_top row only; 1 line changed, cites run 46770364252 and repeat 46778707495)",
+      "hosted_actions_performed": "none (source and local tests only; no workflow dispatch, deployment, or operator session)"
+    }
+  },
+  "validation": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_hypothesis_compiler.py",
+      "result": "58 passed, 2 warnings in 6.38s (both previously failing L2 hosted probe fixture tests pass on merged dev b509b59f5)",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'finmind or broker_progress or broker_only or delayed_broker or dedicated_broker or completed_broker or taipei_0730 or broker_lease_and_step or production_broker_window' --disable-warnings",
+      "result": "42 passed, 145 deselected in 6.55s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+      "result": "56 passed in 67.76s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py scripts/test_deploy_nonprod_vm.py::test_finmind_refresh_workflow_polls_after_18_taipei_publication scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "result": "27 passed in 44.62s",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "passed=true, failures=[]",
+      "exit_code": 0
+    },
+    {
+      "command": "origin/dev:scripts/tw_refresh_outcome_summary.py vs merged head CLI comparison + PANTHEON_REFRESH_NOW non-override check at 23:30:35Z, 00:25:37Z (run 46778707495), 00:30:00Z, 11:30:00Z",
+      "result": "empty schedule at 23:30:35Z, 00:25:37Z, and 00:30:00Z changed from lease_rc=75 to lease_rc=0 with step_rc=75 and 11 non-broker profiles (broker_window_open=false); dedicated cron 30 11,13 * * 1-5 remained lease_rc=75 and step_rc=75 in protected windows and lease_rc=0 at 11:30Z; PANTHEON_REFRESH_NOW non-override check OK",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    {
+      "class": "WP3.1 / WP3.3 tw_broker_top (existing market-data and #8145/#8147 chains)",
+      "finding": "Hosted next-open official refresh execution after this source fix merges remains pending normal post-merge dev integration and the next scheduled host dispatch; natural repeat 46778707495 (08:25 Taipei on 03152507e) exited 75 pre-lease with no hosted data collected. No manual workflow dispatch or hosted deployment was executed by this source-only worker.",
+      "disposition": "Owned by the existing market-data (cb4f6795) and release coordinators and original #8145/#8147 tasks; no new task opened."
+    }
+  ]
+}

@@ -4007,3 +4007,154 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
     assert consultation_main.store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-2')['next_due_at']
     assert ConsultationServiceClient(base_url=stack['api_url'], token=SERVICE_TOKEN,
         tenant_id='tenant-other', service_actor=ACTOR).get_meeting(created['meeting_id']) is None
+
+
+# --- CONSULT-MTG-DEAD-LETTER-ANY-ROUND-20261202: recorded hosted shape (mtg-4aa14e1dff8715bf) ---
+
+def _later_round_fixture(rounds_status):
+    meetings = []
+    wf = []
+    for mid, rnd, status, wf_status in rounds_status:
+        meetings.append({
+            "meeting_id": mid, "meeting_type": "MT-2", "topic": "W49 optimisation review",
+            "status": status, "round": rnd, "outcome": None, "tenant_id": "t1",
+            "created_at": "2026-11-30T10:00:00Z", "participants": [],
+        })
+        if wf_status:
+            wf.append({
+                "tenant_id": "t1", "request_id": mid, "status": wf_status, "attempt_count": 3,
+                "blocked_count": 3, "last_error": "persona agent answer is not valid JSON",
+                "updated_at": 1764497829.0,
+            })
+    return _FakeMeetingStore(meetings), _FakeWorkflowState(wf)
+
+
+def test_dead_letter_at_round_1_and_2_is_execution_failed():
+    st, wf = _later_round_fixture([
+        ("mtg-4aa14e1dff8715bf", 1, "in_round", "dead_letter"),
+        ("mtg-r2", 2, "in_round", "dead_letter"),
+        ("mtg-7087ea03a30a391a", 0, "convened", "dead_letter"),
+    ])
+    up = meetings_mod.list_meetings_view(st, tenant_id="t1", status="upcoming", workflow_state=wf)
+    assert up["items"] == []
+    assert up["summary"]["dead_letter_count"] == 3
+    inc = meetings_mod.list_meetings_view(
+        st, tenant_id="t1", status="upcoming", workflow_state=wf, include_failed=True
+    )
+    by_id = {i["meeting_id"]: i for i in inc["items"]}
+    row = by_id["mtg-4aa14e1dff8715bf"]
+    assert row["effective_status"] == "execution_failed"
+    assert row["status"] == "in_round" and row["round"] == 1
+    es = row["execution_state"]
+    assert es["status"] == "dead_letter" and es["attempt_count"] == 3 and es["max_attempts"] == 3
+    assert by_id["mtg-r2"]["effective_status"] == "execution_failed"
+    assert st.get_meeting("mtg-4aa14e1dff8715bf")["status"] == "in_round"  # never rewritten
+
+
+def test_redriven_or_closed_round_1_meeting_keeps_stored_status():
+    st, wf = _later_round_fixture([
+        ("m-pending", 1, "in_round", "pending"),
+        ("m-leased", 1, "in_round", "leased"),
+        ("m-done", 1, "in_round", "completed"),
+        ("m-closed", 1, "closed", "dead_letter"),
+        ("m-refused", 1, "refused", "dead_letter"),
+    ])
+    d = lambda mid: meetings_mod.get_meeting_detail_view(st, tenant_id="t1", meeting_id=mid, workflow_state=wf)
+    for mid in ("m-pending", "m-leased", "m-done"):
+        assert d(mid)["effective_status"] == "in_round"
+    assert d("m-closed")["effective_status"] == "closed"
+    assert d("m-refused")["effective_status"] == "refused"
+
+
+def test_compose_meeting_case_file_recognises_case_file_item_ids_pool_shift_and_refuse_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.knowledge import case_file as cf
+
+    pid = "persona-2448c7053e33ea48da47"
+    pool_member = "artifact-persona-paper-06d4775a9b6a8f63b311"
+    other_member = "artifact-persona-paper-039ad01f8bcd2b4aa466"
+    reg_reads: list[str] = []
+
+    def _owner_double(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        if path.startswith("/api/registry/entries/"):
+            aid = path.rsplit("/", 1)[-1]
+            reg_reads.append(aid)
+            if aid in {pool_member, other_member}:
+                return {
+                    "registry_id": aid,
+                    "artifact_type": "execution_bundle",
+                    "strategy_id": f"strategy-{aid}",
+                    "version": "1.0.0",
+                    "artifact_state": "approved",
+                    "approved_scope": "paper",
+                }
+            raise cf.OwnerUnavailable(f"http_404:Registry entry not found: {aid}")
+        if path == f"/api/personas/{pid}/strategy-pool":
+            return {
+                "pool_version": 12,
+                "members": [{"artifact_ref": pool_member, "stage": "active", "risk_weight": 1.0}],
+            }
+        if path == f"/api/personas/{pid}/strategy-pool/versions":
+            return {"versions": [], "refusals": []}
+        return {}
+
+    monkeypatch.setattr(cf, "http_json", _owner_double)
+    owners = cf.Owners(
+        registry=cf.OwnerEndpoint("http://registry"),
+        pool=cf.OwnerEndpoint("http://persona"),
+    )
+
+    cited_refs = [
+        f"facts:strategy_pool:{pid}@11",  # older pool version while current is @12
+        f"facts:registry_entry:{pool_member}",
+        f"facts:registry_entry:{other_member}",  # non-pool approved entry resolved via bounded owner read
+        "meeting_action:rt-action-ac71eba28b4007b1941a4c4adceab910",
+        "mem-886f4bff7c8ea0257c1c",
+        "pmem-4ff56598-64ee-5ef4-91af-356b70f5d189",
+        "harness-patch:hp-42",
+    ]
+    case_file, items, _ = meetings_mod.compose_meeting_case_file(
+        meeting_id="mtg-case-id-resolve",
+        meeting_code="MT-2",
+        topic=f"Optimisation review for {pid}: lessons:4",
+        subject_ref=f"persona:{pid}",
+        evidence_refs=cited_refs,
+        attribution_record_id=None,
+        attribution_record=None,
+        supplied_case_file=None,
+        tenant_id=TENANT,
+        owners=owners,
+        refuse_unresolved_refs=True,
+    )
+    by_id = {it["item_id"]: it for it in items}
+    assert f"facts:strategy_pool:{pid}@12" in by_id
+    assert f"facts:strategy_pool:{pid}@11" in by_id[f"facts:strategy_pool:{pid}@12"]["cited_refs"]
+    assert f"facts:registry_entry:{pool_member}" in by_id
+    assert f"facts:registry_entry:{other_member}" in by_id
+    assert by_id[f"facts:registry_entry:{other_member}"].get("status") != "unavailable"
+    assert reg_reads == [pool_member, other_member]
+    assert all(not (it.get("kind") == "registry_entry" and it.get("status") == "unavailable") for it in items)
+
+    collected = meetings_mod._collect_meeting_evidence_refs({"case_file_items": items, "case_file": case_file})
+    for ref in cited_refs:
+        assert ref in collected
+
+    # With refuse_unresolved_refs=True, an unknown bare ref raises 422 naming each ref
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc_info:
+        meetings_mod.compose_meeting_case_file(
+            meeting_id="mtg-case-id-refuse",
+            meeting_code="MT-2",
+            topic=f"Optimisation review for {pid}: lessons:4",
+            subject_ref=f"persona:{pid}",
+            evidence_refs=["not-a-registry-id", f"facts:registry_entry:facts:strategy_pool:{pid}@11"],
+            attribution_record_id=None,
+            attribution_record=None,
+            supplied_case_file=None,
+            tenant_id=TENANT,
+            owners=owners,
+            refuse_unresolved_refs=True,
+        )
+    assert exc_info.value.status_code == 422
+    assert "not-a-registry-id" in exc_info.value.reason
+    assert f"facts:registry_entry:facts:strategy_pool:{pid}@11" in exc_info.value.reason

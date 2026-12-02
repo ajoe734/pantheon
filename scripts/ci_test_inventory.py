@@ -14,10 +14,12 @@ second hand-kept list of covered files.
 Usage:
   python3 scripts/ci_test_inventory.py check      # CI guard (exit 1 on violation)
   python3 scripts/ci_test_inventory.py report     # JSON of uncovered files
-  python3 scripts/ci_test_inventory.py run-shard --shard I --of N
+  python3 scripts/ci_test_inventory.py run-shard --shard I --of N [--batch-size K]
       # the default sweep: every tracked test file that no other job command
-      # names and that is not in the inventory, one pytest process per file,
-      # split over N shards by a stable hash of the path
+      # names and that is not in the inventory, split over N shards by a stable
+      # hash of the path, batched by parent directory (same conftest chain)
+      # with explicit per-file isolation for stateful/heavy files and automatic
+      # per-file fallback on batch failure or timeout
 
 The sweep is what makes a new test file run in CI by default: it is selected by
 subtraction (all tracked tests minus files other jobs name minus the inventory),
@@ -27,11 +29,14 @@ that is red fails the sweep and must be fixed or listed with a reason and owner.
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import fnmatch
 import os
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import re
 import shlex
@@ -348,6 +353,98 @@ def shard_of(path: str, shards: int) -> int:
     return zlib.crc32(path.encode()) % shards
 
 
+DEFAULT_BATCH_SIZE = 10
+
+# Files that share process-global singletons, composed-app state, or tight
+# latency assertions when batched with neighbor files in the same directory.
+# Each always runs in its own isolated pytest process.
+ISOLATED_STATE_FILES: frozenset[str] = frozenset({
+    "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+    "services/control-plane/bff/tests/test_bff_management_cockpit.py",
+    "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+    "services/control-plane/bff/tests/test_list_scope_classification.py",
+    "services/control-plane/bff/tests/test_management_nl_assistant_provider.py",
+    "services/control-plane/bff/tests/test_persona_main_residue.py",
+})
+
+# Slowest sweep files (>45s on GitHub Actions) scheduled solo at t=0 so they
+# never create multi-file batch stragglers at the end of a shard.
+HEAVY_SOLO_FILES: frozenset[str] = frozenset({
+    "tests/telemetry/test_ingest_load_10x.py",
+    "docs/04/pantheon_full_product_operation_audit_2026-08-29/test_mutations.py",
+    "services/control-plane/bff/test_bff_approvals_decide_contract.py",
+    "scripts/test_dev_tw_market_refresh_workflow.py",
+    ".orchestrator/rewrite/test_worker_workspace.py",
+    "services/control-plane/bff/tests/test_command_adapters_router.py",
+    "scripts/test_issue_dev_paper_principals.py",
+    "services/control-plane/bff/test_downstream_health_monitor.py",
+    "services/control-plane/bff/tests/test_persona_lifecycle_forward.py",
+    "services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+    "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+    "services/control-plane/bff/tests/test_bff_main_composition.py",
+    "services/control-plane/bff/tests/test_ports_namespace_consolidation.py",
+})
+
+ISOLATED_FILES: frozenset[str] = ISOLATED_STATE_FILES | HEAVY_SOLO_FILES
+
+
+def plan_batches(
+    files: list[str],
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    isolated: set[str] | frozenset[str] | None = None,
+) -> list[list[str]]:
+    """Group test files into deterministic same-directory batches.
+
+    Grouping by parent directory guarantees every file in a batch shares the
+    exact same ancestor conftest.py chain and has a unique module basename.
+    Files in `isolated` always run alone in their own pytest process.
+    """
+    if batch_size <= 1:
+        return [[f] for f in files]
+    iso = ISOLATED_FILES if isolated is None else frozenset(isolated)
+    solo: list[list[str]] = []
+    by_dir: dict[str, list[str]] = defaultdict(list)
+    for f in sorted(files):
+        if f in iso:
+            solo.append([f])
+        else:
+            by_dir[Path(f).parent.as_posix()].append(f)
+    grouped: list[list[str]] = []
+    for d in sorted(by_dir):
+        dir_files = by_dir[d]
+        for i in range(0, len(dir_files), batch_size):
+            grouped.append(dir_files[i : i + batch_size])
+    grouped.sort(key=lambda b: (-len(b), b[0]))
+    # Schedule heavy solo files first, then isolated-state solo files, then largest dir batches.
+    solo.sort(key=lambda b: (0 if b[0] in HEAVY_SOLO_FILES else 1, b[0]))
+    return solo + grouped
+
+
+def _parse_junit_by_file(junit_path: Path) -> tuple[dict[str, dict[str, float | int]], bool]:
+    """Return ({rel_file: {tests, skipped, secs}}, has_failure_or_error)."""
+    if not junit_path.is_file() or junit_path.stat().st_size == 0:
+        return {}, False
+    try:
+        root_el = ET.parse(junit_path).getroot()
+    except ET.ParseError:
+        return {}, False
+    by_file: dict[str, dict[str, float | int]] = {}
+    has_bad = False
+    for case in root_el.iter("testcase"):
+        if case.find("failure") is not None or case.find("error") is not None:
+            has_bad = True
+        rel = (case.get("file") or "").replace("\\", "/").removeprefix("./")
+        entry = by_file.setdefault(rel, {"tests": 0, "skipped": 0, "secs": 0.0})
+        entry["tests"] = int(entry["tests"]) + 1
+        if case.find("skipped") is not None:
+            entry["skipped"] = int(entry["skipped"]) + 1
+        try:
+            entry["secs"] = float(entry["secs"]) + float(case.get("time") or 0.0)
+        except ValueError:
+            pass
+    return by_file, has_bad
+
+
 def run_one(root: Path, path: str, timeout: float) -> dict:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [".orchestrator", env.get("PYTHONPATH", "")]))
@@ -367,20 +464,122 @@ def run_one(root: Path, path: str, timeout: float) -> dict:
             "summary": lines[-1] if lines else "", "failed": failed, "output": out[-4000:]}
 
 
-def run_shard(shard: int, shards: int, jobs: int, timeout: float, results: str | None,
-              only: list[str] | None = None) -> int:
-    files = only if only is not None else [f for f in sweep_files() if shard_of(f, shards) == shard]
-    print(f"shard {shard}/{shards}: {len(files)} test files", flush=True)
+def run_batch(root: Path, batch: list[str], timeout: float) -> list[dict]:
+    """Run a same-directory batch in one pytest process; fall back per-file on failure or timeout."""
+    if len(batch) <= 1:
+        return [run_one(root, batch[0], timeout)] if batch else []
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [".orchestrator", env.get("PYTHONPATH", "")]))
+    start = time.time()
+    fd, junit_name = tempfile.mkstemp(prefix="ci-sweep-", suffix=".xml")
+    os.close(fd)
+    junit_path = Path(junit_name)
+    timed_out = False
+    try:
+        try:
+            p = subprocess.run(
+                [
+                    sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                    "-o", "junit_family=xunit1", f"--junitxml={junit_path}",
+                    "-rfE", "--tb=short", *batch,
+                ],
+                cwd=root, env=env, capture_output=True, text=True, timeout=timeout,
+            )
+            rc = p.returncode
+        except subprocess.TimeoutExpired:
+            rc = -9
+            timed_out = True
+        batch_secs = round(time.time() - start, 1)
+        by_file, has_bad = _parse_junit_by_file(junit_path)
+    finally:
+        try:
+            junit_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if rc in (0, 5) and not has_bad:
+        results: list[dict] = []
+        for path in batch:
+            info = by_file.get(path)
+            if info:
+                total = int(info["tests"])
+                skipped = int(info["skipped"])
+                passed = total - skipped
+                parts = []
+                if passed:
+                    parts.append(f"{passed} passed")
+                if skipped:
+                    parts.append(f"{skipped} skipped")
+                summary = f"{', '.join(parts) or '0 passed'} (batched/{len(batch)} in {batch_secs:.1f}s)"
+                file_secs = round(float(info["secs"]), 1)
+                file_rc = 0
+            else:
+                summary = f"0 collected (batched/{len(batch)} in {batch_secs:.1f}s)"
+                file_secs = 0.0
+                file_rc = 5
+            results.append({
+                "file": path,
+                "rc": file_rc,
+                "ok": True,
+                "secs": file_secs,
+                "summary": summary,
+                "failed": [],
+                "output": "",
+                "batched": True,
+            })
+        return results
+
+    # Any failure, collection error, or timeout falls back to per-file isolation
+    # so every file runs cleanly and reports exact per-file rc/failed/TIMEOUT.
+    reason = f"TIMEOUT after {timeout:.0f}s" if timed_out else f"exit {rc}"
+    print(
+        f"batch fallback ({reason}, {len(batch)} files in {Path(batch[0]).parent}): "
+        "rerunning individually for isolation and exact reporting",
+        flush=True,
+    )
+    isolated_results = [run_one(root, path, timeout) for path in batch]
+    if not timed_out and all(r["ok"] for r in isolated_results):
+        print(
+            f"WARN batch-isolation fallback: batch failed ({reason}) but all "
+            f"{len(batch)} files passed individually: {', '.join(batch)}",
+            flush=True,
+        )
+    return isolated_results
+
+
+def run_shard(
+    shard: int,
+    shards: int,
+    jobs: int,
+    timeout: float,
+    results: str | None,
+    only: list[str] | None = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    root: Path = REPO_ROOT,
+) -> int:
+    files = only if only is not None else [f for f in sweep_files(root) if shard_of(f, shards) == shard]
+    batches = plan_batches(files, batch_size)
+    print(
+        f"shard {shard}/{shards}: {len(files)} test files in {len(batches)} batches "
+        f"(max_batch={batch_size}, jobs={jobs})",
+        flush=True,
+    )
     t0 = time.time()
     res: list[dict] = []
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-        for r in ex.map(lambda f: run_one(REPO_ROOT, f, timeout), files):
-            res.append(r)
-            print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['secs']:6.1f}s {r['file']}  {r['summary']}", flush=True)
-            if not r["ok"]:
-                print(r["output"], flush=True)
+        futs = [ex.submit(run_batch, root, batch, timeout) for batch in batches]
+        for fut in as_completed(futs):
+            for r in fut.result():
+                res.append(r)
+                print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['secs']:6.1f}s {r['file']}  {r['summary']}", flush=True)
+                if not r["ok"]:
+                    print(r["output"], flush=True)
+    res.sort(key=lambda r: r["file"])
     bad = [r for r in res if not r["ok"]]
-    print(f"shard {shard}/{shards}: {len(res) - len(bad)} passed, {len(bad)} failed, wall {time.time() - t0:.0f}s")
+    print(
+        f"shard {shard}/{shards}: {len(res) - len(bad)} passed, {len(bad)} failed, "
+        f"wall {time.time() - t0:.0f}s ({len(batches)} batches)"
+    )
     if results:
         Path(results).write_text(json.dumps(res, indent=1))
     return 1 if bad else 0
@@ -392,7 +591,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--of", dest="shards", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=3)
-    ap.add_argument("--timeout", type=float, default=300.0, help="seconds per test file")
+    ap.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
+                    help="max files per same-directory pytest process (1 disables batching)")
+    ap.add_argument("--timeout", type=float, default=300.0, help="seconds per test file or batch before per-file fallback")
     ap.add_argument("--results", help="write per-file results JSON here")
     ap.add_argument("--files-from", help="classification only: run exactly the files listed in this file")
     args = ap.parse_args(argv)
@@ -400,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
         only = None
         if args.files_from:
             only = [l.strip() for l in Path(args.files_from).read_text().splitlines() if l.strip()]
-        return run_shard(args.shard, args.shards, args.jobs, args.timeout, args.results, only)
+        return run_shard(args.shard, args.shards, args.jobs, args.timeout, args.results, only, batch_size=args.batch_size)
     if args.mode == "report":
         tests = tracked_test_files()
         cov = covered_files()

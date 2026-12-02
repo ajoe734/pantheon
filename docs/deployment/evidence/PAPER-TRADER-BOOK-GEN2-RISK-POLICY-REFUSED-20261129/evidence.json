@@ -1,0 +1,178 @@
+{
+  "task_id": "PAPER-TRADER-BOOK-GEN2-RISK-POLICY-REFUSED-20261129",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "updated_at": "2026-12-01",
+  "delivery": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8072",
+    "state": "source implementation pending independent review; no new deployment or hosted acceptance claimed",
+    "composition": "Current dev including #8076 merged without force-pushing the existing published task history. Dedicated diagnostic tests retained, general owner tests moved to test_paper_book_gen2_owner_refusals.py.",
+    "integrated_base": "8aefa698a"
+  },
+  "diagnostic_dependency": {
+    "id": "AGORA-PAPER-BOOK-CAPITAL-REFUSAL-DIAGNOSTIC-20261130",
+    "canonical_status": "done; satisfied",
+    "proof_file": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/PAPER-TRADER-BOOK-GEN2-RISK-POLICY-REFUSED-20261129/20261201/gen2_ensure_diagnostic_proof.json",
+    "sha256": "506bbdaf047ff55461f06cd9ab39b3491a46f7c9ba68b0788073d0a74b97d865",
+    "verified_local_file_digest": true,
+    "captured_at": "2026-12-01T13:31:58Z",
+    "recorded_state": {
+      "ledger_step": "trader_paper_book_generation_started",
+      "ledger_state": "provisioning",
+      "generation": 2,
+      "generation_1": "retired",
+      "tenant": "tenant-dev",
+      "persona": "agora-servant-799a3ce8c021b91cbb54",
+      "pool": "pool-persona-paper-9a93b9d77c9fb6cbafb8",
+      "capital_binding": "pcb-persona-paper-9a93b9d77c9fb6cbafb8",
+      "currency": "TWD",
+      "budget": 10000000,
+      "symbol": "2330.TW",
+      "attempt_count": 52
+    }
+  },
+  "acceptance": {
+    "1_capital_rule": {
+      "status": "LOCAL_REGRESSION_PASSED; hosted proof pending deployment",
+      "exact_rule": "RiskPolicyEvaluator.evaluate pre-normalization fact-availability check: configured max_sector_exposure requires sector_exposures even for an empty stage=paper activation; liquidity_constraints next requires liquidity.",
+      "observed_hosted_readonly_simulation_error": "RiskPolicyError: Risk policy limit max_sector_exposure cannot be evaluated: sector_exposures unavailable",
+      "owner_http_mapping": "CapitalService.update_pool_status -> _authorize_pool_activation -> CapitalGuard._require_inline_paper_risk_policy -> RiskPolicyEvaluator.evaluate; CapitalGuard wraps RiskPolicyError as Risk policy unavailable and Capital main._raise_http_error maps PermissionError to 403.",
+      "inputs": {
+        "approved_draft_id": "apv-risk-profile-b0963b7cf6b210206383",
+        "max_sector_exposure": 0.3,
+        "liquidity_constraints": {
+          "max_order_pct_adv": 0.05
+        },
+        "projected_facts": {
+          "target_weights": {},
+          "gross_exposure": 0.0,
+          "stage": "paper"
+        }
+      },
+      "fix": "Only capital_pool_activation/capital_binding_activation with stage paper, empty target_weights, gross_exposure zero, no runtime_action, and the relevant fact absent may skip those two unavailable-fact checks. Present malformed facts, observations that breach limits, nonempty allocations, stage-absent/canary/live activation, policy validation and order-time rules remain strict.",
+      "real_owner_test": "test_gen2_hosted_sector_liquidity_draft_two_step_with_real_authority uses real Capital and Governance FastAPI apps, issued inbound principals, real guards and existing P-4 gate. Only sockets and risk-officer drafting are isolated. No role or service allowlist change."
+    },
+    "2_generation_two_replay": {
+      "status": "LOCAL_REGRESSION_PASSED",
+      "expired_unapplied_approval": "Hosted Dec 1 one-shot ensure returned 409 policy_approval_expired. The Nov 29 403 left no profile_mapping_approval_id on the pool; the approved proposal expired 2026-11-30T09:46:07Z. Renewing bound approvals alone could not recover it.",
+      "fix": "Expired decided+approved, unrevoked and unsuperseded matching proposals lead to a deterministic renewal ID, GET-first reuse and the existing proposer/review/decide P-4 path. At most 16 expired IDs followed per repair. Rejected, revoked, superseded, mismatched and malformed-expiry evidence never authorizes a new renewal.",
+      "additional_root_cause": "ensure must verify the approval ID is already persisted on the Capital pool before taking its idempotent shortcut; discovering an unbound approval does not mean Capital applied it.",
+      "tests": [
+        "test_expired_unapplied_gen2_draft_is_reproposed_then_applied (real Capital + Governance)",
+        "test_recorded_generation_two_replay_with_expired_unapplied_approval (recorded hosted IDs/ledger shape; real Capital + RuntimeManagerService, isolated Governance/Registry/Deployment transport)",
+        "test_expired_draft_renewal_reuses_pending_proposal_after_gate_refusal"
+      ],
+      "verified_in_replay": "Same gen2 pool/capital binding, no new Capital POST, gen1 retired once, one active RuntimeBinding on 2330.TW, ledger succeeded/trader_paper_book_provisioned, book_generations contains only archived generation 1."
+    },
+    "3_typed_owner_refusals": {
+      "status": "LOCAL_REGRESSION_PASSED",
+      "behavior": "Owner 401/403/409/5xx and transport failures retain owner_status, owner_message and typed reason_code. Route returns 409 for owner 4xx or 503 for unavailable/5xx. RuntimeManagerClientError is preserved at read, deploy and reconciliation boundaries; Registry mutation causes and Governance gate error receipts survive coordinator wrapping. Unrelated implementation exceptions still propagate.",
+      "diagnostic_composition": "The #8076 Capital status PATCH diagnostic keeps its public-safe rule/message contract. Pass owner fields into its base exception constructor so they are not reset. Other owners are never labelled Capital."
+    },
+    "4_protected_readback_scope": "No edits to services/control-plane/bff/agora/trading_room/paper_book_readback.py; independent readback source retained from dev.",
+    "5_runtime_budget": {
+      "new_writer": false,
+      "new_recurring_job": false,
+      "existing_writers": "Capital pool metadata in place, existing Governance ApprovalDecision and audit records; no new file/table/cache/job/emitter.",
+      "cadence": "On demand per ensure. Successful persisted binding ends this recovery branch; ordinary replays write no new proposal. A continually unapplied approval can renew only after its ~23h55m TTL expires.",
+      "owner_calls_before_after": "Normal already-bound ensure: no new owner call. Empty-paper evaluator and error typing add zero owner calls. Expired-unapplied path adds one Governance GET per expired predecessor (max 16/repair), plus the existing propose/review/decide/readback sequence for a fresh renewal. Up to two repair passes per ensure; no new Capital pool/binding POST or repeated gen1 retirement.",
+      "hosted_scale": "Three paper pools: at most one fresh recovery decision per expired predecessor/pool (~3 per day if all remain unapplied and ensure is explicitly retried daily); no autonomous recovery cadence.",
+      "size_count_growth": "Measured isolated Governance decisions: 4171/4183/4247 JSON bytes including draft/approval metadata (record counts include legacy and gen2 decisions). At three daily explicit retries against still-unapplied expired approvals: <=3 new recovery decisions/day (~12.8 KB/day at measured 4247 B/row) plus <=1.86 KB/day proposal-created audit using existing manifest 620 B/event estimate; unchanged review/decide audit events are additional. Physical hosted row/index sizes are unmeasured. No growth from this recovery branch after approval application; normal bound-policy renewal is pre-existing behavior.",
+      "cap": "GET-first deterministic IDs prevent retry duplicates. Recovery follows at most 16 predecessor IDs per repair, returning expired_approval_history_limit without new writes beyond that depth. Existing Governance historical storage has no verified whole-file cap; owned by RC3 WP3.1, not a new cap claim.",
+      "cleanup": "Uses existing keyed updates and owner-managed historical records; no new cleanup job. Historical audit retention remains RC3-owned.",
+      "storage_manifest_registration": "Already registered existing writers: docs/operations/storage-manifest.json entries /data/governance/approval_decisions.json, governance audit JSONL, and capital pools. Updated incremental recovery estimate is supplied here for register/storage owner composition; this task does not edit their out-of-contract manifest.",
+      "isolated_replay_measurement": {
+        "exit_status": 0,
+        "ensures": [
+          {
+            "outcome": "PersonaProvisioningCoordinationError",
+            "capital_calls": {
+              "GET": 29,
+              "PATCH": 5,
+              "POST": 3
+            },
+            "authority_calls": {
+              "GET:governance": 50,
+              "POST:governance": 6,
+              "GET:deployment": 2,
+              "GET:registry": 1
+            },
+            "risk_approval_count": 2,
+            "risk_approval_json_bytes": [
+              4171,
+              4183
+            ]
+          },
+          {
+            "outcome": "succeeded",
+            "capital_calls": {
+              "GET": 12,
+              "PATCH": 1
+            },
+            "authority_calls": {
+              "GET:governance": 61,
+              "POST:governance": 15,
+              "GET:deployment": 3,
+              "GET:registry": 17,
+              "POST:registry": 8,
+              "POST:deployment": 1
+            },
+            "risk_approval_count": 3,
+            "risk_approval_json_bytes": [
+              4171,
+              4183,
+              4247
+            ]
+          }
+        ]
+      },
+      "measurement_interpretation": "First ensure includes retiring gen1/creating gen2 and an injected refusal (96 Capital/Governance/Registry/Deployment calls). Replay continues existing gen2 (118 calls: 13 Capital, 76 Governance, 25 Registry, 4 Deployment); zero Capital POST. These scenarios are not a like-for-like latency comparison. Successful replay also has three Runtime-Manager calls by source path (list_by_pool, deploy, get); these three are source-derived, not instrumented by the owner transport counter. Thus 121 calls for the successful isolated ensure on this complete authority stack. No hosted call-count/latency claim."
+    },
+    "6_hosted_proof": {
+      "status": "PENDING",
+      "authority": "After exact-version dev deployment and verification of every expected healthy service, coordinator 70b5f70f performs read-only verification and Human/Ops performs the separately authorized single admintest ensure. This worker made no hosted write or probe.",
+      "required": "HTTP 200; exactly one non-terminal 2330.TW binding for agora-servant-799a3ce8c021b91cbb54; rb-77d962be4e324032808324109f2c154e stays retired; ledger succeeded. Next Taiwan session: one worker, telemetry summary 200, zero strategy signals."
+    },
+    "7_coordination": {
+      "reviewer": "Claude (different family from Codex2 owner)",
+      "register": "f4c32790 owns the RC4 Agora servant row update; source fix does not claim register closure."
+    }
+  },
+  "validation": [
+    {
+      "command": "timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/capital/test_risk_policy.py services/capital/test_capital_guard.py services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py",
+      "result": "Initial batch: 86 passed, 1 failed in 15.52s; terminal exit 1. Failure exposed the unpersisted-approval shortcut, subsequently fixed. Not passing evidence."
+    },
+    {
+      "command": "timeout 120 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py services/control-plane/bff/tests/test_paper_book_gen2_owner_refusals.py services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py",
+      "result": "73 passed, 3 dependency deprecation warnings in 42.54s; terminal exit 0. Pending-renewal regression added afterwards is validated separately below."
+    },
+    {
+      "command": "timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/control-plane/bff/test_persona_provisioning_coordinator.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py services/control-plane/bff/tests/test_trader_paper_book_legacy_book_repair.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_trader_paper_book_readback_paused.py",
+      "result": "259 passed, 3 dependency deprecation warnings in 137.07s; terminal exit 0."
+    },
+    {
+      "command": "timeout 180 \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/capital/test_risk_policy.py services/capital/test_capital_guard.py services/control-plane/bff/tests/test_paper_book_gen2_risk_policy_real_chain.py services/control-plane/bff/tests/test_paper_book_gen2_owner_refusals.py services/control-plane/bff/tests/test_paper_book_owner_refusal_typed.py",
+      "instrumentation": "Temporary /tmp pytest hook collected existing test fixture call deltas and serialized approval sizes; no product code or repo test changed for measurement.",
+      "result": "156 passed, 3 dependency deprecation warnings in 53.62s; terminal exit 0. Includes pending-renewal refusal/retry case."
+    },
+    {
+      "command": "git diff --exit-code origin/dev HEAD -- services/control-plane/bff/agora/trading_room/paper_book_readback.py; git diff --check; python3 -m json.tool <evidence.json>; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
+      "result": "Protected readback matches dev; JSON and whitespace validated; commit trailers verified before handoff."
+    }
+  ],
+  "residual_findings": [
+    {
+      "owner": "coordinator 70b5f70f / BFF-COCKPIT-FANOUT-CPU",
+      "finding": "Existing synchronous ensure can hold one BFF worker for approximately two minutes. This repair retains per-call timeouts and does not add a total-request deadline."
+    },
+    {
+      "owner": "register owner f4c32790",
+      "finding": "Attach exact Capital refusal, expired-unapplied approval recovery and eventual hosted acceptance to RC4 Agora servant row."
+    },
+    {
+      "owner": "RC3 storage manifest owner",
+      "finding": "Existing Governance approval/audit historical cap remains unverified. Compose the incremental recovery cadence/size/count estimate from this evidence into existing manifest entries; no new writer is introduced."
+    }
+  ]
+}

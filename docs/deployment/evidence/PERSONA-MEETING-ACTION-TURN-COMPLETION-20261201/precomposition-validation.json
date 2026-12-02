@@ -1,0 +1,62 @@
+{
+  "task_id": "PERSONA-MEETING-ACTION-TURN-COMPLETION-20261201",
+  "stage": "intermediate_before_8183_source_composition",
+  "ready_for_independent_review": false,
+  "source_order": {
+    "first_pr": 8183,
+    "this_pr": 8179,
+    "required": "Integrate accepted #8183 first; preserve its projection and single agent_turn_timeout; rerun combined suites before final binding."
+  },
+  "runner_contract": "Only actual production daily run_persona_ooda_turn receives deadline kwargs; injected runners keep (pid,prompt,session_user=None). No TypeError retry. Existing old test double signatures restored.",
+  "transport": "Established adapter stdlib transport moved once; both callers share it. Adapter streaming/TLS and both patch seams preserved.",
+  "validation": [
+    {
+      "command": "timeout 300 /tmp/claude2-review-venv/bin/python -m pytest -q services/openclaw-gateway-adapter/tests",
+      "exit_code": 0,
+      "result": "337 passed, 3 warnings in 67.18s",
+      "log": "precomposition-adapter-tests.log"
+    },
+    {
+      "command": "timeout 120 /tmp/claude2-review-venv/bin/python -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_pool_autonomy_cycle.py services/persona/test_lesson_cycle.py services/persona/test_risk_policy_draft.py",
+      "exit_code": 0,
+      "result": "141 passed, 81 warnings in 40.65s",
+      "log": "precomposition-runtime-caller-final.log"
+    },
+    {
+      "command": "timeout 90 /tmp/claude2-review-venv/bin/python -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py -k 'whole_turn or injected_daily_runner'",
+      "exit_code": 0,
+      "result": "9 passed, 128 deselected in 8.66s",
+      "log": "precomposition-tls-and-injection.log"
+    },
+    {
+      "command": "timeout 180 /tmp/claude2-review-venv/bin/python -m pytest -q services/persona/test_persona_cycle_controller.py -k 'injected_daily_runner or blocked_tools or turn_input_size or cron_dispatched_cycle_turn'",
+      "exit_code": 0,
+      "result": "5 passed, 100 deselected in 11.20s",
+      "log": "precomposition-original-seams.log"
+    }
+  ],
+  "exploratory_checks": [
+    {
+      "exit_code": 1,
+      "result": "3 failed, 161 passed: TLS fixture patched the old context constructor. Moved fixture CA injection to stdlib _create_default_https_context; all corrected TLS cases passed in subsequent final runtime suite. No verification disabled."
+    },
+    {
+      "command": "timeout 360 /tmp/claude2-review-venv/bin/python -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py services/persona/test_pool_autonomy_cycle.py services/persona/test_lesson_cycle.py services/persona/test_risk_policy_draft.py",
+      "exit_code": 1,
+      "result": "3 failed, 334 passed, 4 skipped in 228.08s. Only the three stale TLS fixture injection cases failed; all passed in the corrected full runtime suite. The old runner signatures were separately restored and their five focused tests passed. This batch is not counted passed.",
+      "log": "precomposition-initial-full-tests.log"
+    }
+  ],
+  "residual_findings": [
+    "Source-order composition remains pending accepted #8183; this is not merged, deployed or accepted.",
+    "Original genuine-ticket hosted result and all prior README residual findings remain with their existing coordinators."
+  ],
+  "source_sha256": {
+    "integrations/openclaw/deadline_transport.py": "429d4fa0784126b106df538601b52b1f7b4c56aa1ae88d5ee68ca13e3e9457ed",
+    "integrations/openclaw/persona_ooda_runtime.py": "241f5e9414da286769ac9f807c522dfbee490e5dc271ee839cc779dc2a735ab7",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "0d5e4e32034a23e6fc192088ef165553a2a7aa227e7c307968b51fd8663cdd72",
+    "services/openclaw-gateway-adapter/assistant_openclaw_provider.py": "ebb861c47e49d4b06374f29a1d77a95f7cd29568f90bb4585aa8cdeb03e1217f",
+    "services/persona/persona_cycle_controller.py": "e3b0e088b05e5a185af60ad790b9e19e1123e8f1bf2b322ff4bec2f4897bd8ba",
+    "services/persona/test_persona_cycle_controller.py": "980e9c4302eebb1ae144c3ce9e46779dcd9c3714ede144df6d5041d8fe1ff3e5"
+  }
+}

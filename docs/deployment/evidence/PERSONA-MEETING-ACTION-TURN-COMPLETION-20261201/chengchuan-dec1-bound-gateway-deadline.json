@@ -1,0 +1,1 @@
+{"exact_run": true, "log": [{"at": "2026-12-01T10:06:38", "labels": ["timeout", "timed out", "runId", "embedded", "sessionId", "timeoutMs"], "budgets": [["timeoutMs", "2000"]]}, {"at": "2026-12-01T10:06:39", "labels": ["aborted", "runId", "embedded", "Error"], "budgets": []}, {"at": "2026-12-01T10:06:39", "labels": ["aborted"], "budgets": []}]}

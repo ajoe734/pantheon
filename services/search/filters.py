@@ -18,6 +18,45 @@ class SearchCapabilityUnavailableError(SearchPolicyError):
     """Raised when a requested search retrieval mode or capability is unavailable."""
 
 
+# Test-origin provenance. Records written by the L12 deployed E2E (or another
+# probe connector) are not product evidence. The rule reads only provenance the
+# stored rows already carry: connector id, content ref, bundle/item metadata.
+E2E_CONNECTOR_ID_PREFIXES = ("conn-l12-e2e-", "hosted-all12-")
+E2E_CONTENT_REF_PREFIXES = ("urn:pantheon:l12-e2e:",)
+E2E_METADATA_KEYS = ("e2e_task_id", "e2e_run_token")
+E2E_PROVIDER_MARKER = "l12 deployed e2e"
+# Only this purpose may opt in; shared case-file composers use other purposes.
+E2E_OPT_IN_PURPOSE = "l12_e2e_readback"
+
+
+def is_test_origin_record(
+    knowledge_object: KnowledgeObject,
+    evidence_item: EvidenceItem | None = None,
+    bundle: EvidenceBundle | None = None,
+) -> bool:
+    """True when recorded provenance marks the record as E2E/probe written."""
+    layers = [
+        dict(knowledge_object.metadata or {}),
+        dict(getattr(evidence_item, "metadata", None) or {}),
+        dict(getattr(bundle, "metadata", None) or {}),
+    ]
+    for meta in layers:
+        connector_id = str(meta.get("connector_id") or "").strip()
+        if connector_id.startswith(E2E_CONNECTOR_ID_PREFIXES):
+            return True
+        for ref_key in ("content_ref", "canonical_url"):
+            if str(meta.get(ref_key) or "").strip().startswith(E2E_CONTENT_REF_PREFIXES):
+                return True
+        if any(meta.get(key) for key in E2E_METADATA_KEYS):
+            return True
+        if E2E_PROVIDER_MARKER in str(meta.get("provider") or "").lower():
+            return True
+    for ref in (getattr(evidence_item, "content_ref", None),):
+        if str(ref or "").startswith(E2E_CONTENT_REF_PREFIXES):
+            return True
+    return False
+
+
 RETRIEVAL_MODES = ("keyword", "full_text", "semantic", "hybrid", "structured_alpha")
 
 
@@ -64,6 +103,7 @@ class SearchFilters:
     available_time_lte: str | None = None
     asset_class: tuple[str, ...] = field(default_factory=tuple)
     strategy_id: str | None = None
+    include_test_origin: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_types", _strings(self.source_types))
@@ -91,6 +131,7 @@ class SearchFilters:
             "available_time_lte": self.available_time_lte,
             "asset_class": list(self.asset_class),
             "strategy_id": self.strategy_id,
+            "include_test_origin": bool(self.include_test_origin),
         }
 
     @classmethod
@@ -107,6 +148,7 @@ class SearchFilters:
             available_time_lte=data.get("available_time_lte"),
             asset_class=_strings(data.get("asset_class")),
             strategy_id=data.get("strategy_id"),
+            include_test_origin=data.get("include_test_origin") is True,
         )
 
 
@@ -212,6 +254,11 @@ class SearchRequest:
             base_filter_dict["event_time_gte"] = event_gte
         if event_lte is not None:
             base_filter_dict["event_time_lte"] = event_lte
+
+        # Test-origin opt-in is only honoured for the E2E readback purpose; every
+        # other purpose (including decision_case_file) has it forced off.
+        if str(self.purpose or "").strip() != E2E_OPT_IN_PURPOSE:
+            base_filter_dict["include_test_origin"] = False
 
         resolved_filters = SearchFilters.from_dict(base_filter_dict)
         object.__setattr__(self, "filters", resolved_filters)
@@ -355,6 +402,12 @@ class SearchAccessContext:
         if filters and filters.source_types:
             if knowledge_object.source_type not in set(filters.source_types):
                 return False, "source_type"
+
+        # 7b. Test-origin records (E2E / probe connectors) are not product evidence.
+        # The opt-in survives only for the E2E readback purpose (see SearchRequest).
+        if not (filters and filters.include_test_origin):
+            if is_test_origin_record(knowledge_object, evidence_item, bundle):
+                return False, "test_origin"
 
         # 8. Sensitivity / Data classification
         object_sensitivity = metadata.get("sensitivity") or metadata.get("data_classification")
