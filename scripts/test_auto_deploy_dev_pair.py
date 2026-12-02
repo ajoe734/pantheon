@@ -1329,15 +1329,117 @@ def test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent():
     assert all(set(r) == {"file", "kind", "expression", "fingerprint", "disposition"} for r in rows)
     retained_keys = [_reader_site_key(r) for r in inventory["directory_walks_and_references"]]
     assert retained_keys == sorted(retained_keys) and len(set(retained_keys)) == len(retained_keys)
-    # Two pull requests changing different sites add rows in different files, each independently
-    # accepted; dropping an unrelated row never makes another site unaudited.
-    sites = list(_live_repository_reader_sites())
+    # Build controlled independent sites from the reviewed inventory rows (never
+    # _live_repository_reader_sites) so unrelated advisory drift in a product PR
+    # cannot turn this required regression into a blocking reader-inventory gate.
+    assert len(rows) >= 2
     first, last = rows[0], rows[-1]
+    assert first["file"] != last["file"] and last["kind"] != "import"
+    controlled_sites = [
+        {
+            "file": r["file"],
+            "line": idx,
+            "kind": r["kind"],
+            "expression": r["expression"],
+            "fingerprint": r["fingerprint"],
+        }
+        for idx, r in enumerate(rows, 1)
+    ]
+    assert _reader_guard_errors(controlled_sites, inventory, []) == []
+    # Two pull requests changing different sites add rows in different files, each independently
+    # accepted; dropping one exact reviewed row reports only that site's violation.
     without_last = dict(inventory, non_reader_sites=rows[:-1])
-    errors = _reader_guard_errors(sites, without_last, [])
-    assert len(errors) >= 1 and all(last["file"] in e for e in errors)
-    stale = dict(inventory, non_reader_sites=rows + [dict(first, expression="services/gone/runtime.py")])
-    assert _reader_guard_errors(sites, stale, []) == []
+    errors = _reader_guard_errors(controlled_sites, without_last, [])
+    expected_last = f"unaudited reader or changed reader scope: {last['file']}:{len(rows)}: {last['expression']}"
+    assert errors == [expected_last]
+    # Retaining or adding an inert/unrelated row is accepted when all sites are covered,
+    # and never hides a removed reviewed row's violation.
+    unrelated_row = dict(first, expression="services/gone/runtime.py")
+    stale = dict(inventory, non_reader_sites=rows + [unrelated_row])
+    assert _reader_guard_errors(controlled_sites, stale, []) == []
+    without_last_with_unrelated = dict(inventory, non_reader_sites=rows[:-1] + [unrelated_row])
+    assert _reader_guard_errors(controlled_sites, without_last_with_unrelated, []) == [expected_last]
+
+
+def test_per_site_isolation_with_unrelated_advisory_drift_replay_8274():
+    """Replay of PR #8274 (11f585899a45ec38dfecac840353451afe1bc627, CI 46957742506 /
+    job 143737428870): changing one audited site's scope produces its own real audit error
+    (1 as-is candidate, 2 with an unrelated row removed, vs 0 as-is base and 1 removed base),
+    while the incremental effect of removing one reviewed row stays isolated and retaining or
+    adding unrelated rows cannot hide either violation."""
+    paper_path = "services/execution/lean_runtime/paper_runtime.py"
+    tool_path = "tools/final_go_no_go_assembler.py"
+    paper_base_src = (
+        "from pathlib import Path\n"
+        "def load_books():\n"
+        "    books_dir = Path('/data/paper-books')\n"
+        "    return list(books_dir.glob('*.member-books.json'))\n"
+    )
+    paper_cand_src = paper_base_src.replace("/data/paper-books", "/data/paper-accounts")
+    tool_src = (
+        "from pathlib import Path\n"
+        "def assemble():\n"
+        "    evidence_root = Path('/data/evidence')\n"
+        "    return list(evidence_root.rglob('*.json'))\n"
+    )
+    paper_base_sites = list(_reader_sites(paper_path, paper_base_src))
+    paper_cand_sites = list(_reader_sites(paper_path, paper_cand_src))
+    tool_sites = list(_reader_sites(tool_path, tool_src))
+    assert len(paper_base_sites) == 1 and len(paper_cand_sites) == 1 and len(tool_sites) == 1
+    assert _reader_site_key(paper_cand_sites[0]) != _reader_site_key(paper_base_sites[0])
+
+    def _row(site):
+        return {
+            "file": site["file"],
+            "kind": site["kind"],
+            "expression": site["expression"],
+            "fingerprint": site["fingerprint"],
+            "disposition": "audited_non_reader",
+        }
+
+    paper_base_row, tool_row = _row(paper_base_sites[0]), _row(tool_sites[0])
+    extra_row = dict(paper_base_row, file="services/gone/runtime.py", expression="gone.glob('*.json')")
+    base_inventory = {
+        "directory_walks_and_references": [],
+        "non_reader_sites": sorted([paper_base_row, tool_row], key=_reader_site_key),
+    }
+    without_tool = dict(base_inventory, non_reader_sites=[paper_base_row])
+    without_tool_plus_extra = dict(
+        base_inventory,
+        non_reader_sites=sorted([paper_base_row, extra_row], key=_reader_site_key),
+    )
+    with_extra = dict(
+        base_inventory,
+        non_reader_sites=sorted([paper_base_row, tool_row, extra_row], key=_reader_site_key),
+    )
+
+    base_sites = paper_base_sites + tool_sites
+    cand_sites = paper_cand_sites + tool_sites
+
+    as_is_base = _reader_guard_errors(base_sites, base_inventory, [])
+    removed_base = _reader_guard_errors(base_sites, without_tool, [])
+    as_is_cand = _reader_guard_errors(cand_sites, base_inventory, [])
+    removed_cand = _reader_guard_errors(cand_sites, without_tool, [])
+
+    expected_tool = (
+        f"unaudited reader or changed reader scope: "
+        f"{tool_path}:{tool_sites[0]['line']}: {tool_sites[0]['expression']}"
+    )
+    expected_paper = (
+        f"unaudited reader or changed reader scope: "
+        f"{paper_path}:{paper_cand_sites[0]['line']}: {paper_cand_sites[0]['expression']}"
+    )
+    # Exact 0 / 1 / 1 / 2 split reproducing PR #8274 on job 143737428870.
+    assert as_is_base == []
+    assert removed_base == [expected_tool]
+    assert as_is_cand == [expected_paper]
+    assert removed_cand == [expected_paper, expected_tool]
+    # Incremental effect of removing the exact reviewed tool row is identical with or without drift.
+    assert [e for e in removed_cand if e not in as_is_cand] == removed_base
+    # Retaining or adding an unrelated row cannot hide either the removed row or the unaudited candidate.
+    assert _reader_guard_errors(base_sites, without_tool_plus_extra, []) == [expected_tool]
+    assert _reader_guard_errors(cand_sites, without_tool_plus_extra, []) == [expected_paper, expected_tool]
+    assert _reader_guard_errors(cand_sites, with_extra, []) == [expected_paper]
 
 
 @pytest.mark.parametrize("source", [
@@ -2157,6 +2259,30 @@ def test_real_20261202_benign_notice_and_warning_annotations_still_skip():
     assert result["state"] == "report_only_no_deploy"
     assert result["reader_audit"]["matched"] is True
     assert not backend.dispatches
+
+
+def test_real_20261202_8274_unaudited_candidate_cannot_receive_audit_deploy_skip():
+    # Replay of PR #8274 (11f585899a45ec38dfecac840353451afe1bc627, run 46957742506,
+    # Smoke acceptance job 143737428870): even after decoupling the required per-site
+    # regression from live drift, an unaudited candidate's Smoke acceptance job still
+    # carries the advisory Build-input reader inventory guard failure annotation, so
+    # candidate_reader_audit fails open and never grants an audit-based deploy skip.
+    sha_8274 = "11f585899a45ec38dfecac840353451afe1bc627"
+    run_8274 = 46957742506
+    job_8274 = 143737428870
+    backend, _, run = _setup_audit_case(
+        sha_8274, run_8274, job_8274, _real_failed_guard_annotations(sha_8274)
+    )
+    audit = candidate_reader_audit(backend, sha_8274)
+    assert audit["matched"] is False and audit["reason"] == "guard_failed"
+    assert audit["commit_sha"] == sha_8274
+    assert audit["run_id"] == run_8274 and audit["job_id"] == job_8274
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == sha_8274
+    assert result["reader_audit"]["matched"] is False
+    assert result["reader_audit"]["reason"] == "guard_failed"
+    assert "reader audit did not match" in summary_lines(result)
 
 
 def test_build_input_change_never_skips_and_makes_zero_reader_audit_reads():
