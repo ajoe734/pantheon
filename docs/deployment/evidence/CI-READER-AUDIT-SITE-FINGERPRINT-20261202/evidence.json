@@ -173,5 +173,13 @@
     "change": "Merged origin/dev; sole conflict was build-input-inventory.json (dev #8200 refreshed the old whole-audit digest). Kept the per-site inventory; no source change.",
     "validation": "coverage guard passes; scripts/test_auto_deploy_dev_pair.py 246 passed; git diff --check clean",
     "unchanged": "workflow advisory and selector fail-open rule"
+  },
+  "review_repair_self_attr_defining_scope": {
+    "finding": "Independent review REJECT on 624f457: self.attr stores queued their right-hand names in the class scope, so a same-method root assignment (root=Path('/data'); self.root=root) was omitted and retargeting /data did not change the fingerprint.",
+    "change": "self.attr definitions now remember the defining method; their right-hand names resolve in that method's scope chain (method, class, outer scopes), with position tags relative to the defining statement.",
+    "added_test": "test_self_attr_store_rhs_names_resolve_in_defining_method (same-method retarget changes fingerprint; unrelated local edit keeps it)",
+    "inventory": "Refreshed fingerprints of affected rows (same file/kind/expression, dispositions unchanged; sites sharing an expression got their own row); 305 non_reader_sites rows.",
+    "validation": "scripts/test_auto_deploy_dev_pair.py 247 passed; no existing assertion changed",
+    "residual": "Cross-method self.root/__init__-local closure and guard-header name-dependency gaps recorded earlier remain; reader-audit register-class disposition retained."
   }
 }

@@ -718,11 +718,11 @@ def _scope_definitions(scope, parents):
     for a class, ``self.attr = ...`` stores in its methods."""
     definitions = {}
 
-    def add(name, text, used, line=(0, 0), guards=(), outer=0):
+    def add(name, text, used, line=(0, 0), guards=(), outer=0, via=None):
         # Control dependencies: the headers of enclosing if/for/while/with/try statements.
         text = "\n".join([*(g[0] for g in guards), text])
         used = set(used).union(*(g[1] for g in guards)) if guards else used
-        definitions.setdefault(name, []).append((line, text, used, outer))
+        definitions.setdefault(name, []).append((line, text, used, outer, via))
 
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
         args = scope.args
@@ -746,7 +746,7 @@ def _scope_definitions(scope, parents):
                                 for t in ast.walk(top):
                                     if (isinstance(t, ast.Attribute) and isinstance(t.ctx, ast.Store)
                                             and isinstance(t.value, ast.Name) and t.value.id == "self"):
-                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), _pos(n), outer=1)
+                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), _pos(n), outer=1, via=child)
                 continue
             if isinstance(child, ast.stmt):
                 if isinstance(child, (ast.Import, ast.ImportFrom)):
@@ -793,22 +793,27 @@ def _fingerprinter(tree, parents):
                 scopes.append(up)
         scopes.append(tree)
         texts, seen = set(), set()
-        queue = [(name, 0) for name in _uses(_header_nodes(statement))]
+        queue = [(name, tuple(scopes), 0, _pos(statement)) for name in _uses(_header_nodes(statement))]
         while queue:
-            name, start = queue.pop()
-            if (name, start) in seen:
+            name, chain, start, ref = queue.pop()
+            if (name, chain, start, ref) in seen:
                 continue
-            seen.add((name, start))
-            for index in range(start, len(scopes)):
-                if index > start and isinstance(scopes[index], ast.ClassDef) and not name.startswith("self."):
+            seen.add((name, chain, start, ref))
+            for index in range(start, len(chain)):
+                if index > start and isinstance(chain[index], ast.ClassDef) and not name.startswith("self."):
                     continue  # class locals are not visible to nested function bodies
-                found = defs_of(scopes[index]).get(name)
+                found = defs_of(chain[index]).get(name)
                 if found:
-                    for line, text, used, outer in found:
+                    for line, text, used, outer, via in found:
                         # Same-scope definitions are tagged with their position relative to the reader.
-                        place = ("before " if line < _pos(statement) else "after ") if index == 0 and line != (0, 0) else ""
-                        texts.add((scopes[index].lineno if index < len(scopes) - 1 else 0, line, place + text))
-                        queue.extend((n, min(index + outer, len(scopes) - 1)) for n in used)
+                        place = ("before " if line < ref else "after ") if index == 0 and line != (0, 0) else ""
+                        texts.add((chain[index].lineno if index < len(chain) - 1 else 0, line, place + text))
+                        if via is not None:
+                            # self.attr store: its right-hand names resolve in the defining method.
+                            sub = (via,) + chain[index:]
+                            queue.extend((n, sub, 0, line) for n in used)
+                        else:
+                            queue.extend((n, chain, min(index + outer, len(chain) - 1), ref) for n in used)
                     break
         own = "\n".join(g[0] for g in _arm_guards(statement, parents))
         payload = own + "\n" + _header_dump(statement) + "\n--\n" + "\n".join(t[2] for t in sorted(texts, key=lambda t: (t[0], t[1], t[2])))
@@ -2358,3 +2363,16 @@ def test_shell_unrelated_line_shift_keeps_fingerprint():
 ])
 def test_definition_dependencies_resolve_in_python_lexical_environment(old, new):
     assert _keys("scripts/example.py", old) != _keys("scripts/example.py", new)
+
+
+def test_self_attr_store_rhs_names_resolve_in_defining_method():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/example/m.py", source)}
+    base = (
+        "from pathlib import Path\nclass C:\n    def read(self):\n        root = Path('/data')\n"
+        "        self.root = root\n        return list(self.root.glob('*.py'))\n"
+    )
+    # Same-method retarget of the root changes the fingerprint.
+    assert prints(base) != prints(base.replace("/data", "/app/services"))
+    # An unrelated local edit in the method keeps it stable.
+    assert prints(base) == prints(base.replace("self.root = root\n", "self.root = root\n        unrelated = 1\n"))
