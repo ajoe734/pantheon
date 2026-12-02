@@ -4762,12 +4762,12 @@
     "file": "services/telemetry/heartbeat_retention.py"
    },
    "bound_status": "bounded",
-   "cap": "5 GB / <= 100 MB/day steady-state table budget (scripts/measure_hosted_storage.py BUDGETS): heartbeat rows deleted after hourly summary (raw 3 days, PANTHEON_TELEMETRY_HEARTBEAT_RAW_RETENTION_DAYS); runtime_state_snapshot rows deleted after 3 days except newest/oldest per runtime and unknown-valuation history (PANTHEON_TELEMETRY_STATE_SNAPSHOT_RETENTION_DAYS, emitted at <= 1 start + structural changes + 4 MTM/hour via PANTHEON_RUNTIME_STATE_SNAPSHOT_MTM_MAX_PER_HOUR); unreferenced infrastructure_health rows deleted after 7 days (PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS); all other unreferenced non-permanent telemetry_events rows deleted after 14 days (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14 per 2026-11-25 operator decision) while preserving ingested_seq consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and permanent canonical fill/governance/deploy/decision/episode rows (< 15 KB/day = < 0.5 MB/month); paper sizing evidence bounded per event to metadata.pre_trade_sizing <= 384 B and metadata.submission_sizing_evidence <= 320 B (PAPER-SIZING-BOUND-RISK-POLICY-20261121)",
+   "cap": "target steady-state budget 5 GB / <= 100 MB/day (scripts/measure_hosted_storage.py BUDGETS; NOT yet met on hosted as of 2026-12-02: measured 5.84 GB / ~1.29M rows pending deploy and backlog drain under TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202): heartbeat rows deleted after hourly summary (raw 3 days, PANTHEON_TELEMETRY_HEARTBEAT_RAW_RETENTION_DAYS); runtime_state_snapshot rows deleted after 3 days except newest/oldest per runtime and unknown-valuation history (PANTHEON_TELEMETRY_STATE_SNAPSHOT_RETENTION_DAYS, emitted at <= 1 start + structural changes + 4 MTM/hour via PANTHEON_RUNTIME_STATE_SNAPSHOT_MTM_MAX_PER_HOUR); unreferenced infrastructure_health rows deleted after 7 days (PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS); all other unreferenced non-permanent telemetry_events rows deleted after 14 days (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14 per 2026-11-25 operator decision) using a 14-day phase that is bounded per statement (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: incremental 5000-row ingested_seq keep-set sync into telemetry_retention_14d_anchors plus windowed 5000-row ingested_seq candidate select and PK delete tracked by telemetry_retention_14d_state inside the 15s statement timeout) while preserving ingested_seq consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and permanent canonical fill/governance/deploy/decision/episode rows (< 15 KB/day = < 0.5 MB/month); paper sizing evidence bounded per event to metadata.pre_trade_sizing <= 384 B and metadata.submission_sizing_evidence <= 320 B (PAPER-SIZING-BOUND-RISK-POLICY-20261121)",
    "changed_fields": {
     "cadence": "HeartbeatRetentionJob runs every 300s (<= 20 batches x 5000 rows per event class per run, 15s statement timeout, no second background scheduler); 0 extra rows emitted by sizing evidence (attached only to existing paper trade_decision, paper_fill_simulated, paper_order_simulated, and order_rejection events across 3 enrolled dev paper personas)",
-    "cap": "14-day retention window (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0 in services/telemetry/heartbeat_retention.py) for unreferenced non-permanent rows alongside 3d heartbeat, 3d runtime_state_snapshot, and 7d infrastructure_health windows; steady-state public.telemetry_events bounded within 5 GB and <= 100 MB/day (exempt permanent audit/fill/decision/episode rows grow at < 15 KB/day = < 0.5 MB/month); metadata.pre_trade_sizing <= 384 UTF-8 bytes and metadata.submission_sizing_evidence <= 320 UTF-8 bytes",
-    "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob and scripts/telemetry_heartbeat_reclaim.py prune >3d heartbeat, >3d runtime_state_snapshot, >7d unreferenced infrastructure_health, and >14d unreferenced non-permanent telemetry_events rows in bounded 5000-row batches under safe_ingested_seq watermark and incident/postmortem/anchor/canonical-fill protection",
-    "count_at_hosted_scale": "4 dev paper runtimes / 3 enrolled dev paper personas (~20-40 MB/day total raw telemetry after heartbeat & snapshot cadence bounds; <= 0.5 GB steady-state across the 3d/7d/14d windows; permanent canonical fill/governance/deploy/decision/episode rows ~5-25 rows/day = < 15 KB/day)",
+    "cap": "14-day retention window (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0 in services/telemetry/heartbeat_retention.py) with per-statement bounded 14-day keep-set sync and windowed candidate selection/deletion (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202) alongside 3d heartbeat, 3d runtime_state_snapshot, and 7d infrastructure_health windows; target steady-state budget 5 GB and <= 100 MB/day (NOT yet met on hosted as of 2026-12-02: 5.84 GB pending deploy and backlog drain); metadata.pre_trade_sizing <= 384 UTF-8 bytes and metadata.submission_sizing_evidence <= 320 UTF-8 bytes",
+    "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob and scripts/telemetry_heartbeat_reclaim.py prune >3d heartbeat, >3d runtime_state_snapshot, >7d unreferenced infrastructure_health, and >14d unreferenced non-permanent telemetry_events rows in bounded 5000-row ingested_seq windows under safe_ingested_seq watermark and incremental anchor/incident/postmortem/canonical-fill protection (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+    "count_at_hosted_scale": "hosted 2026-12-02 measured ~1.29M rows (1,214,759 non-dedicated rows across 172 binding keys, 1,213,577 older than 14 days, ~926,230 prunable before keep-set, 22-98 new non-dedicated rows/day); 4 dev paper runtimes / 3 enrolled dev paper personas",
     "fields": [
      "metadata.pre_trade_sizing",
      "metadata.submission_sizing_evidence",
@@ -4775,21 +4775,21 @@
      "metadata.risk_policy_version",
      "metadata.risk_policy_digest"
     ],
-    "growth_per_day": "<= 100 MB/day gross (~20-40 MB/day measured after heartbeat and runtime_state_snapshot cadence fixes, bounded at steady state by 3d/7d/14d retention); permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day (< 0.5 MB/month)",
-    "size": "steady-state <= 0.5 GB (cap 5 GB in scripts/measure_hosted_storage.py); 266 B measured (<= 384 B cap) for compact metadata.pre_trade_sizing and 215 B measured (<= 320 B cap) for compact metadata.submission_sizing_evidence",
-    "task": "TELEMETRY-EVENTS-RETENTION-14D-20261125"
+    "growth_per_day": "<= 100 MB/day gross budget (22-98 new non-dedicated rows/day on hosted 2026-11-24..12-02; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month)",
+    "size": "5.84 GB on hosted 2026-12-02 (5 GB target budget in scripts/measure_hosted_storage.py is NOT yet met on hosted; backlog drain and hosted acceptance pending after deploy of TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 266 B measured (<= 384 B cap) for compact metadata.pre_trade_sizing and 215 B measured (<= 320 B cap) for compact metadata.submission_sizing_evidence",
+    "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
    },
-   "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob (every 300s, <= 20 batches x 5000 rows per run, 15s statement_timeout) and scripts/telemetry_heartbeat_reclaim.py: heartbeat rows > 3d summarized into telemetry_heartbeat_hourly_summaries and deleted (TELEMETRY-HEARTBEAT-RETENTION-20261117); runtime_state_snapshot rows > 3d deleted except newest/oldest per runtime and unknown-valuation history (PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118); unreferenced infrastructure_health rows > 7d deleted (TELEMETRY-INFRA-HEALTH-RETENTION-20261117); unreferenced non-permanent telemetry_events rows > 14d (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14) deleted while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and canonical fill/governance/deploy/decision/episode rows (TELEMETRY-EVENTS-RETENTION-14D-20261125)",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE); high-volume transient rows bounded by 3d/7d/14d retention windows while exempt canonical audit/fill/decision/episode rows grow at < 15 KB/day (< 0.5 MB/month)",
-   "growth_per_day": "<= 100 MB/day gross (~20-40 MB/day after heartbeat/snapshot cadence fixes, capped at steady state by 3d/7d/14d retention; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month; was ~0.75 GB/day on 2026-11-17 before heartbeat cadence fix)",
+   "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob (every 300s, <= 20 batches x 5000 rows per run, 15s statement_timeout) and scripts/telemetry_heartbeat_reclaim.py: heartbeat rows > 3d summarized into telemetry_heartbeat_hourly_summaries and deleted (TELEMETRY-HEARTBEAT-RETENTION-20261117); runtime_state_snapshot rows > 3d deleted except newest/oldest per runtime and unknown-valuation history (PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118); unreferenced infrastructure_health rows > 7d deleted (TELEMETRY-INFRA-HEALTH-RETENTION-20261117); unreferenced non-permanent telemetry_events rows > 14d (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14) deleted via a per-statement bounded 14-day phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: incremental keep-set anchors in telemetry_retention_14d_anchors and windowed ingested_seq cursor in telemetry_retention_14d_state) while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and canonical fill/governance/deploy/decision/episode rows (TELEMETRY-EVENTS-RETENTION-14D-20261125)",
+   "growth_driver": "rows inserted by the owner service (CREATE TABLE); high-volume transient rows bounded in code by 3d/7d/14d retention windows while exempt canonical audit/fill/decision/episode rows grow at < 15 KB/day (< 0.5 MB/month)",
+   "growth_per_day": "<= 100 MB/day gross budget (22-98 new non-dedicated rows/day on hosted 2026-11-24..12-02; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month; was ~0.75 GB/day on 2026-11-17 before heartbeat cadence fix)",
    "kind": "table",
    "measured": {
-    "growth": "about 0.75 GB/day before the heartbeat fix; ~20-40 MB/day after cadence fixes (< 15 KB/day permanent canonical rows)",
-    "size": "29 GB, 13.7M rows (9.7M heartbeat, 2.75M infrastructure_health) on 2026-11-17; 5.55 GB, 1.58M rows on 2026-11-21 before 14-day non-permanent row pruning",
-    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and 2026-11-21 reclaim measurement"
+    "growth": "about 0.75 GB/day before the heartbeat fix; 22-98 non-dedicated rows/day on 2026-11-24..12-02 (< 15 KB/day permanent canonical rows)",
+    "size": "29 GB, 13.7M rows (9.7M heartbeat, 2.75M infrastructure_health) on 2026-11-17; 5.55 GB, 1.58M rows on 2026-11-21; 5.84 GB, ~1.29M rows on 2026-12-02 (5 GB bound NOT yet met on hosted before TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 deploy and backlog drain)",
+    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2), 2026-11-21 reclaim measurement, and 2026-12-02 read-only hosted dev inspection"
    },
    "name": "telemetry_events",
-   "note": "bounded by 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (2026-11-25 operator decision)",
+   "note": "code enforces 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and per-statement bounded 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (TELEMETRY-EVENTS-RETENTION-14D-20261125, TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 5 GB bound is NOT yet met on hosted (5.84 GB on 2026-12-02) until deployed and accepted after backlog drain",
    "owner": "telemetry",
    "readers": [
     "scripts/db_migrate.sh",
@@ -4815,6 +4815,47 @@
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "bound_proof": {
+    "contains": "ON CONFLICT (rule_name, group_key) DO UPDATE",
+    "file": "services/telemetry/heartbeat_retention.py"
+   },
+   "bound_status": "bounded",
+   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~4.81 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
+   "cleanup": "updated in place via ON CONFLICT (rule_name, group_key) DO UPDATE so superseded anchors never accumulate; automatically cleared and rebuilt in bounded 5000-row ingested_seq chunks by sync_protected_telemetry_anchors if missing, truncated, or stale",
+   "growth_driver": "bounded incremental 14-day retention anchor cache maintained by sync_protected_telemetry_anchors in services/telemetry/heartbeat_retention.py (one row per active anchor key; overwrites in place when newer rows arrive)",
+   "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
+   "kind": "table",
+   "name": "telemetry_retention_14d_anchors",
+   "note": "persisted incremental keep-set anchor cache for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "owner": "telemetry",
+   "readers": [
+    "services/telemetry/heartbeat_retention.py",
+    "scripts/telemetry_heartbeat_reclaim.py"
+   ],
+   "register_class": "RC3",
+   "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "CHECK (state_id = 'default')",
+    "file": "services/telemetry/heartbeat_retention.py"
+   },
+   "bound_status": "bounded",
+   "cap": "strictly 1 row enforced by CHECK (state_id = 'default') and PRIMARY KEY (state_id); ~32 KB total relation size (1 heap page + 1 PK index page); pending_recheck_event_ids drained each 14-day pass",
+   "cleanup": "single row updated in place by sync_protected_telemetry_anchors and run_heartbeat_retention_on_connection; pending_recheck_event_ids drained every pass and reset on anchor rebuild",
+   "growth_driver": "single-row checkpoint and prune cursor state updated in place by the 14-day phase of HeartbeatRetentionJob",
+   "growth_per_day": "0 rows/day, 0 bytes/day steady-state (single row updated in place)",
+   "kind": "table",
+   "name": "telemetry_retention_14d_state",
+   "note": "single-row anchor sync checkpoint and bounded prune cursor state for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "owner": "telemetry",
+   "readers": [
+    "services/telemetry/heartbeat_retention.py"
+   ],
+   "register_class": "RC3",
+   "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
   },
   {
    "bound_status": "unreviewed",
@@ -5635,12 +5676,12 @@
     "file": "services/telemetry/heartbeat_retention.py"
    },
    "bound_status": "bounded",
-   "cap": "5 GB / <= 100 MB/day steady-state table budget (scripts/measure_hosted_storage.py BUDGETS): heartbeat rows deleted after hourly summary (raw 3 days, PANTHEON_TELEMETRY_HEARTBEAT_RAW_RETENTION_DAYS); runtime_state_snapshot rows deleted after 3 days except newest/oldest per runtime and unknown-valuation history (PANTHEON_TELEMETRY_STATE_SNAPSHOT_RETENTION_DAYS, emitted at <= 1 start + structural changes + 4 MTM/hour via PANTHEON_RUNTIME_STATE_SNAPSHOT_MTM_MAX_PER_HOUR); unreferenced infrastructure_health rows deleted after 7 days (PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS); all other unreferenced non-permanent public.telemetry_events rows deleted after 14 days (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14 per 2026-11-25 operator decision) while preserving ingested_seq consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and permanent canonical fill/governance/deploy/decision/episode rows (< 15 KB/day = < 0.5 MB/month); paper sizing evidence bounded per event to metadata.pre_trade_sizing <= 384 B and metadata.submission_sizing_evidence <= 320 B (PAPER-SIZING-BOUND-RISK-POLICY-20261121)",
+   "cap": "target steady-state budget 5 GB / <= 100 MB/day (scripts/measure_hosted_storage.py BUDGETS; NOT yet met on hosted as of 2026-12-02: measured 5.84 GB / ~1.29M rows pending deploy and backlog drain under TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202): heartbeat rows deleted after hourly summary (raw 3 days, PANTHEON_TELEMETRY_HEARTBEAT_RAW_RETENTION_DAYS); runtime_state_snapshot rows deleted after 3 days except newest/oldest per runtime and unknown-valuation history (PANTHEON_TELEMETRY_STATE_SNAPSHOT_RETENTION_DAYS, emitted at <= 1 start + structural changes + 4 MTM/hour via PANTHEON_RUNTIME_STATE_SNAPSHOT_MTM_MAX_PER_HOUR); unreferenced infrastructure_health rows deleted after 7 days (PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS); all other unreferenced non-permanent public.telemetry_events rows deleted after 14 days (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14 per 2026-11-25 operator decision) using a 14-day phase that is bounded per statement (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: incremental 5000-row ingested_seq keep-set sync into public.telemetry_retention_14d_anchors plus windowed 5000-row ingested_seq candidate select and PK delete tracked by public.telemetry_retention_14d_state inside the 15s statement timeout) while preserving ingested_seq consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and permanent canonical fill/governance/deploy/decision/episode rows (< 15 KB/day = < 0.5 MB/month); paper sizing evidence bounded per event to metadata.pre_trade_sizing <= 384 B and metadata.submission_sizing_evidence <= 320 B (PAPER-SIZING-BOUND-RISK-POLICY-20261121)",
    "changed_fields": {
     "cadence": "HeartbeatRetentionJob runs every 300s (<= 20 batches x 5000 rows per event class per run, 15s statement timeout, no second background scheduler); 0 extra rows emitted by sizing evidence (attached only to existing paper trade_decision, paper_fill_simulated, paper_order_simulated, and order_rejection events across 3 enrolled dev paper personas)",
-    "cap": "14-day retention window (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0 in services/telemetry/heartbeat_retention.py) for unreferenced non-permanent rows alongside 3d heartbeat, 3d runtime_state_snapshot, and 7d infrastructure_health windows; steady-state public.telemetry_events bounded within 5 GB and <= 100 MB/day (exempt permanent audit/fill/decision/episode rows grow at < 15 KB/day = < 0.5 MB/month); metadata.pre_trade_sizing <= 384 UTF-8 bytes and metadata.submission_sizing_evidence <= 320 UTF-8 bytes",
-    "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob and scripts/telemetry_heartbeat_reclaim.py prune >3d heartbeat, >3d runtime_state_snapshot, >7d unreferenced infrastructure_health, and >14d unreferenced non-permanent public.telemetry_events rows in bounded 5000-row batches under safe_ingested_seq watermark and incident/postmortem/anchor/canonical-fill protection",
-    "count_at_hosted_scale": "4 dev paper runtimes / 3 enrolled dev paper personas (~20-40 MB/day total raw telemetry after heartbeat & snapshot cadence bounds; <= 0.5 GB steady-state across the 3d/7d/14d windows; permanent canonical fill/governance/deploy/decision/episode rows ~5-25 rows/day = < 15 KB/day)",
+    "cap": "14-day retention window (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0 in services/telemetry/heartbeat_retention.py) with per-statement bounded 14-day keep-set sync and windowed candidate selection/deletion (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202) alongside 3d heartbeat, 3d runtime_state_snapshot, and 7d infrastructure_health windows; target steady-state budget 5 GB and <= 100 MB/day (NOT yet met on hosted as of 2026-12-02: 5.84 GB pending deploy and backlog drain); metadata.pre_trade_sizing <= 384 UTF-8 bytes and metadata.submission_sizing_evidence <= 320 UTF-8 bytes",
+    "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob and scripts/telemetry_heartbeat_reclaim.py prune >3d heartbeat, >3d runtime_state_snapshot, >7d unreferenced infrastructure_health, and >14d unreferenced non-permanent public.telemetry_events rows in bounded 5000-row ingested_seq windows under safe_ingested_seq watermark and incremental anchor/incident/postmortem/canonical-fill protection (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+    "count_at_hosted_scale": "hosted 2026-12-02 measured ~1.29M rows (1,214,759 non-dedicated rows across 172 binding keys, 1,213,577 older than 14 days, ~926,230 prunable before keep-set, 22-98 new non-dedicated rows/day); 4 dev paper runtimes / 3 enrolled dev paper personas",
     "fields": [
      "metadata.pre_trade_sizing",
      "metadata.submission_sizing_evidence",
@@ -5648,21 +5689,21 @@
      "metadata.risk_policy_version",
      "metadata.risk_policy_digest"
     ],
-    "growth_per_day": "<= 100 MB/day gross (~20-40 MB/day measured after heartbeat and runtime_state_snapshot cadence fixes, bounded at steady state by 3d/7d/14d retention); permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day (< 0.5 MB/month)",
-    "size": "steady-state <= 0.5 GB (cap 5 GB in scripts/measure_hosted_storage.py); 266 B measured (<= 384 B cap) for compact metadata.pre_trade_sizing and 215 B measured (<= 320 B cap) for compact metadata.submission_sizing_evidence",
-    "task": "TELEMETRY-EVENTS-RETENTION-14D-20261125"
+    "growth_per_day": "<= 100 MB/day gross budget (22-98 new non-dedicated rows/day on hosted 2026-11-24..12-02; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month)",
+    "size": "5.84 GB on hosted 2026-12-02 (5 GB target budget in scripts/measure_hosted_storage.py is NOT yet met on hosted; backlog drain and hosted acceptance pending after deploy of TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 266 B measured (<= 384 B cap) for compact metadata.pre_trade_sizing and 215 B measured (<= 320 B cap) for compact metadata.submission_sizing_evidence",
+    "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
    },
-   "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob (every 300s, <= 20 batches x 5000 rows per run, 15s statement_timeout) and scripts/telemetry_heartbeat_reclaim.py: heartbeat rows > 3d summarized into telemetry_heartbeat_hourly_summaries and deleted (TELEMETRY-HEARTBEAT-RETENTION-20261117); runtime_state_snapshot rows > 3d deleted except newest/oldest per runtime and unknown-valuation history (PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118); unreferenced infrastructure_health rows > 7d deleted (TELEMETRY-INFRA-HEALTH-RETENTION-20261117); unreferenced non-permanent public.telemetry_events rows > 14d (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14) deleted while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and canonical fill/governance/deploy/decision/episode rows (TELEMETRY-EVENTS-RETENTION-14D-20261125)",
-   "growth_driver": "owner-store or SQL table rows written by the owner service; high-volume transient rows bounded by 3d/7d/14d retention windows while exempt canonical audit/fill/decision/episode rows grow at < 15 KB/day (< 0.5 MB/month)",
-   "growth_per_day": "<= 100 MB/day gross (~20-40 MB/day after heartbeat/snapshot cadence fixes, capped at steady state by 3d/7d/14d retention; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month; was ~0.75 GB/day on 2026-11-17 before heartbeat cadence fix)",
+   "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob (every 300s, <= 20 batches x 5000 rows per run, 15s statement_timeout) and scripts/telemetry_heartbeat_reclaim.py: heartbeat rows > 3d summarized into telemetry_heartbeat_hourly_summaries and deleted (TELEMETRY-HEARTBEAT-RETENTION-20261117); runtime_state_snapshot rows > 3d deleted except newest/oldest per runtime and unknown-valuation history (PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118); unreferenced infrastructure_health rows > 7d deleted (TELEMETRY-INFRA-HEALTH-RETENTION-20261117); unreferenced non-permanent public.telemetry_events rows > 14d (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14) deleted via a per-statement bounded 14-day phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: incremental keep-set anchors in public.telemetry_retention_14d_anchors and windowed ingested_seq cursor in public.telemetry_retention_14d_state) while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and canonical fill/governance/deploy/decision/episode rows (TELEMETRY-EVENTS-RETENTION-14D-20261125)",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; high-volume transient rows bounded in code by 3d/7d/14d retention windows while exempt canonical audit/fill/decision/episode rows grow at < 15 KB/day (< 0.5 MB/month)",
+   "growth_per_day": "<= 100 MB/day gross budget (22-98 new non-dedicated rows/day on hosted 2026-11-24..12-02; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month; was ~0.75 GB/day on 2026-11-17 before heartbeat cadence fix)",
    "kind": "schema_table",
    "measured": {
-    "growth": "about 0.75 GB/day before the heartbeat fix; ~20-40 MB/day after cadence fixes (< 15 KB/day permanent canonical rows)",
-    "size": "29 GB, 13.7M rows (9.7M heartbeat, 2.75M infrastructure_health) on 2026-11-17; 5.55 GB, 1.58M rows on 2026-11-21 before 14-day non-permanent row pruning",
-    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and 2026-11-21 reclaim measurement"
+    "growth": "about 0.75 GB/day before the heartbeat fix; 22-98 non-dedicated rows/day on 2026-11-24..12-02 (< 15 KB/day permanent canonical rows)",
+    "size": "29 GB, 13.7M rows (9.7M heartbeat, 2.75M infrastructure_health) on 2026-11-17; 5.55 GB, 1.58M rows on 2026-11-21; 5.84 GB, ~1.29M rows on 2026-12-02 (5 GB bound NOT yet met on hosted before TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 deploy and backlog drain)",
+    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2), 2026-11-21 reclaim measurement, and 2026-12-02 read-only hosted dev inspection"
    },
    "name": "public.telemetry_events",
-   "note": "bounded by 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (2026-11-25 operator decision)",
+   "note": "code enforces 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and per-statement bounded 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (TELEMETRY-EVENTS-RETENTION-14D-20261125, TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 5 GB bound is NOT yet met on hosted (5.84 GB on 2026-12-02) until deployed and accepted after backlog drain",
    "owner": "schema:public",
    "readers": [
     "services/telemetry/heartbeat_retention.py",
@@ -5686,6 +5727,47 @@
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "bound_proof": {
+    "contains": "ON CONFLICT (rule_name, group_key) DO UPDATE",
+    "file": "services/telemetry/heartbeat_retention.py"
+   },
+   "bound_status": "bounded",
+   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~4.81 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
+   "cleanup": "updated in place via ON CONFLICT (rule_name, group_key) DO UPDATE so superseded anchors never accumulate; automatically cleared and rebuilt in bounded 5000-row ingested_seq chunks by sync_protected_telemetry_anchors if missing, truncated, or stale",
+   "growth_driver": "owner-store incremental 14-day retention anchor cache maintained by sync_protected_telemetry_anchors in services/telemetry/heartbeat_retention.py (one row per active anchor key; overwrites in place when newer rows arrive)",
+   "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
+   "kind": "schema_table",
+   "name": "public.telemetry_retention_14d_anchors",
+   "note": "persisted incremental keep-set anchor cache for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "owner": "schema:public",
+   "readers": [
+    "services/telemetry/heartbeat_retention.py",
+    "scripts/telemetry_heartbeat_reclaim.py"
+   ],
+   "register_class": "RC3",
+   "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "CHECK (state_id = 'default')",
+    "file": "services/telemetry/heartbeat_retention.py"
+   },
+   "bound_status": "bounded",
+   "cap": "strictly 1 row enforced by CHECK (state_id = 'default') and PRIMARY KEY (state_id); ~32 KB total relation size (1 heap page + 1 PK index page); pending_recheck_event_ids drained each 14-day pass",
+   "cleanup": "single row updated in place by sync_protected_telemetry_anchors and run_heartbeat_retention_on_connection; pending_recheck_event_ids drained every pass and reset on anchor rebuild",
+   "growth_driver": "owner-store single-row checkpoint and prune cursor state updated in place by the 14-day phase of HeartbeatRetentionJob",
+   "growth_per_day": "0 rows/day, 0 bytes/day steady-state (single row updated in place)",
+   "kind": "schema_table",
+   "name": "public.telemetry_retention_14d_state",
+   "note": "single-row anchor sync checkpoint and bounded prune cursor state for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "owner": "schema:public",
+   "readers": [
+    "services/telemetry/heartbeat_retention.py"
+   ],
+   "register_class": "RC3",
+   "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
   },
   {
    "bound_status": "unreviewed",
