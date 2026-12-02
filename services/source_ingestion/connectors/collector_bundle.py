@@ -1846,9 +1846,12 @@ class CollectorBundleAdapter:
             observed = {**observed, "health_state": "degraded",
                         "reasons": (*observed["reasons"], *(f"collector_bundle_paused:{r}" for r in paused))}
         if (self.source_type == "market" and records and not complete and not paused
-                and all(b.status == "complete" for b in verified)):
+                and all(b.status == "complete"
+                        or (b.status == "partial" and bool(b.resolution) and not b.items)
+                        for b in verified)):
             # A verified prefix cut by the output/deadline budget is ready to continue.
-            # Producer partial/paused bundles wait for cadence rather than retrying hot.
+            # Resolved empty partials acknowledged by _resolve_partial_bundle count as
+            # traversed; unresolved partial/paused bundles still wait for cadence.
             observed = {**observed, "continuation_pending": True}
         result = CollectorPullResult(
             records=(*feature_records, *records),

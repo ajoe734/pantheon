@@ -298,7 +298,7 @@ def _market_bundle(source, run_id, trade_date, *, finished, rows=0, status="comp
     return files, entry
 
 
-def _build_market(tmp_path, source, dataset, specs, *, cadence=None):
+def _build_market(tmp_path, source, dataset, specs, *, cadence=None, max_records=100):
     files, entries = {}, []
     for spec in specs:
         f, e = _market_bundle(source, spec[0], spec[1], **spec[2])
@@ -308,7 +308,7 @@ def _build_market(tmp_path, source, dataset, specs, *, cadence=None):
     root = tmp_path / "store"
     return CollectorBundleAdapter(
         connector_id=source, source_id=source, source_type="market", dataset=dataset,
-        attribution_required=True, max_records=100,
+        attribution_required=True, max_records=max_records,
         **({"cadence_seconds": cadence} if cadence else {}),
         transport=FakeTransport(files), raw_root=str(root),
     )
@@ -747,3 +747,186 @@ def test_configured_fetcher_no_new_data_verification_unchanged_for_market_partia
     assert batch.metadata["collector_outcome"]["observed"]["resolved_partial_bundles"] == [
         {"run_id": "run-20261118T121743Z", "resolution": "recovered_empty_attempt:run-20261120T121743Z"}
     ]
+
+
+# -- COLLECTOR-INTAKE-RESOLVED-PARTIAL-CONTINUATION-20261202 ----------------
+
+@pytest.mark.parametrize("case", [
+    "index_breadth_parse_failed_prefix",
+    "t86_recorded_closure_prefix",
+    "suspension_read_timeout_prefix",
+    "t86_resolved_partial_bundle_boundary_more_waiting",
+])
+def test_resolved_empty_partial_prefix_cut_by_budget_sets_continuation_pending(tmp_path, case):
+    if case == "index_breadth_parse_failed_prefix":
+        specs = [
+            ("run-20261118T121743Z", "2026-11-18", {
+                "finished": "2026-11-18T12:17:43Z", "status": "partial", "rows": 0,
+                "reason": "parse_failed: invalid numeric value '--'",
+            }),
+            ("run-20261120T121743Z", "2026-11-20", {
+                "finished": "2026-11-20T12:17:43Z", "status": "complete", "rows": 4,
+            }),
+        ]
+        adapter = _build_market(tmp_path, BREADTH, "tw_index_daily", specs, cadence=86400, max_records=2)
+        result = adapter.pull(cursor="2026-11-18T12:17:43Z#run-20261118T121743Z|items=0")
+        assert result.next_cursor == "2026-11-20T12:17:43Z#run-20261120T121743Z|items=2"
+        expected_resolved_run = "run-20261118T121743Z"
+    elif case == "t86_recorded_closure_prefix":
+        specs = [
+            ("backfill-2026-07-10", "2026-07-10", {
+                "finished": "2026-11-11T09:33:18Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+            }),
+            ("backfill-2026-07-13", "2026-07-13", {
+                "finished": "2026-11-11T09:40:00Z", "status": "complete", "rows": 4,
+            }),
+        ]
+        adapter = _build_market(tmp_path, T86, "tw_institutional_flow", specs, cadence=86400, max_records=2)
+        _write_recorded_closures(tmp_path / "store", ["2026-07-10"])
+        result = adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+        assert result.next_cursor == "2026-11-11T09:40:00Z#backfill-2026-07-13|items=2"
+        expected_resolved_run = "backfill-2026-07-10"
+    elif case == "suspension_read_timeout_prefix":
+        specs = [
+            ("run-20261130T061532Z", "2026-11-30", {
+                "finished": "2026-11-30T06:15:32Z", "status": "partial", "rows": 0,
+                "reason": "parse_failed: The read operation timed out",
+            }),
+            ("run-20261130T121652Z", "2026-11-30", {
+                "finished": "2026-11-30T12:16:52Z", "status": "complete", "rows": 4,
+            }),
+        ]
+        adapter = _build_market(tmp_path, SUSPENSION, "tw_trading_suspension", specs, cadence=86400, max_records=2)
+        result = adapter.pull(cursor="2026-11-30T06:15:32Z#run-20261130T061532Z|items=0")
+        assert result.next_cursor == "2026-11-30T12:16:52Z#run-20261130T121652Z|items=2"
+        expected_resolved_run = "run-20261130T061532Z"
+    else:
+        specs = [
+            ("backfill-2026-07-10", "2026-07-10", {
+                "finished": "2026-11-11T09:33:18Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+            }),
+            ("backfill-2026-07-13", "2026-07-13", {
+                "finished": "2026-11-11T09:40:00Z", "status": "complete", "rows": 2,
+            }),
+            ("backfill-2026-07-14", "2026-07-14", {
+                "finished": "2026-11-11T09:50:00Z", "status": "complete", "rows": 2,
+            }),
+        ]
+        adapter = _build_market(tmp_path, T86, "tw_institutional_flow", specs, cadence=86400, max_records=2)
+        _write_recorded_closures(tmp_path / "store", ["2026-07-10"])
+        result = adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+        assert result.next_cursor == "2026-11-11T09:40:00Z#backfill-2026-07-13"
+        expected_resolved_run = "backfill-2026-07-10"
+
+    assert len(result.records) == 2
+    assert not result.complete
+    assert any(r["run_id"] == expected_resolved_run for r in result.observed["resolved_partial_bundles"])
+    assert result.observed.get("continuation_pending") is True
+
+
+@pytest.mark.parametrize("case", [
+    "unresolved_empty_partial",
+    "resolved_then_complete_then_unresolved_empty_partial",
+    "resolved_then_complete_then_nonempty_partial",
+    "resolved_then_complete_then_paused",
+])
+def test_unresolved_partial_or_paused_in_window_withholds_continuation_pending(tmp_path, case):
+    if case == "unresolved_empty_partial":
+        specs = [
+            ("run-20261119T121743Z", "2026-11-19", {
+                "finished": "2026-11-19T12:17:43Z", "status": "complete", "rows": 2,
+            }),
+            ("run-20261120T121743Z", "2026-11-20", {
+                "finished": "2026-11-20T12:17:43Z", "status": "partial", "rows": 0,
+                "reason": "parse_failed: invalid numeric value '--'",
+            }),
+        ]
+        adapter = _build_market(tmp_path, BREADTH, "tw_index_daily", specs, cadence=86400, max_records=10)
+        result = adapter.pull(cursor="2026-11-18T12:17:43Z#run-20261118T121743Z")
+        assert len(result.records) == 2
+    elif case == "resolved_then_complete_then_unresolved_empty_partial":
+        specs = [
+            ("backfill-2026-07-10", "2026-07-10", {
+                "finished": "2026-11-11T09:33:18Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+            }),
+            ("backfill-2026-07-13", "2026-07-13", {
+                "finished": "2026-11-11T09:40:00Z", "status": "complete", "rows": 2,
+            }),
+            ("backfill-2026-07-14", "2026-07-14", {
+                "finished": "2026-11-11T09:50:00Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+            }),
+            ("backfill-2026-07-15", "2026-07-15", {
+                "finished": "2026-11-11T10:00:00Z", "status": "complete", "rows": 2,
+            }),
+        ]
+        adapter = _build_market(tmp_path, T86, "tw_institutional_flow", specs, cadence=86400, max_records=10)
+        _write_recorded_closures(tmp_path / "store", ["2026-07-10"])
+        result = adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+        assert len(result.records) == 2
+        assert result.observed["resolved_partial_bundles"] == [
+            {"run_id": "backfill-2026-07-10", "resolution": "market_closure:2026-07-10"},
+        ]
+    elif case == "resolved_then_complete_then_nonempty_partial":
+        specs = [
+            ("run-20261118T121743Z", "2026-11-18", {
+                "finished": "2026-11-18T12:17:43Z", "status": "partial", "rows": 0,
+                "reason": "parse_failed: invalid numeric value '--'",
+            }),
+            ("run-20261119T121743Z", "2026-11-19", {
+                "finished": "2026-11-19T12:17:43Z", "status": "complete", "rows": 2,
+            }),
+            ("run-20261120T121743Z", "2026-11-20", {
+                "finished": "2026-11-20T12:17:43Z", "status": "partial", "rows": 1,
+                "reason": "parse_failed: invalid numeric value '--'",
+            }),
+            ("run-20261121T121743Z", "2026-11-21", {
+                "finished": "2026-11-21T12:17:43Z", "status": "complete", "rows": 2,
+            }),
+        ]
+        adapter = _build_market(tmp_path, BREADTH, "tw_index_daily", specs, cadence=86400, max_records=10)
+        result = adapter.pull(cursor="2026-11-18T12:17:43Z#run-20261118T121743Z|items=0")
+        assert len(result.records) == 3
+    else:
+        specs = [
+            ("run-20261118T121743Z", "2026-11-18", {
+                "finished": "2026-11-18T12:17:43Z", "status": "partial", "rows": 0,
+                "reason": "parse_failed: invalid numeric value '--'",
+            }),
+            ("run-20261119T121743Z", "2026-11-19", {
+                "finished": "2026-11-19T12:17:43Z", "status": "complete", "rows": 2,
+            }),
+            ("run-20261120T121743Z", "2026-11-20", {
+                "finished": "2026-11-20T12:17:43Z", "status": "paused", "rows": 0,
+                "paused_reason": "operator_hold",
+            }),
+            ("run-20261121T121743Z", "2026-11-21", {
+                "finished": "2026-11-21T12:17:43Z", "status": "complete", "rows": 2,
+            }),
+        ]
+        adapter = _build_market(tmp_path, BREADTH, "tw_index_daily", specs, cadence=86400, max_records=10)
+        result = adapter.pull(cursor="2026-11-18T12:17:43Z#run-20261118T121743Z|items=0")
+        assert len(result.records) == 2
+        assert result.paused_reasons
+
+    assert not result.complete
+    assert "continuation_pending" not in result.observed
+
+
+def test_resolved_empty_partial_ending_complete_reports_no_continuation(tmp_path):
+    specs = [
+        ("run-20261118T121743Z", "2026-11-18", {
+            "finished": "2026-11-18T12:17:43Z", "status": "partial", "rows": 0,
+            "reason": "parse_failed: invalid numeric value '--'",
+        }),
+        ("run-20261120T121743Z", "2026-11-20", {
+            "finished": "2026-11-20T12:17:43Z", "status": "complete", "rows": 2,
+        }),
+    ]
+    adapter = _build_market(tmp_path, BREADTH, "tw_index_daily", specs, cadence=86400, max_records=10)
+    result = adapter.pull(cursor="2026-11-18T12:17:43Z#run-20261118T121743Z|items=0")
+    assert result.complete
+    assert len(result.records) == 2
+    assert result.observed["resolved_partial_bundles"] == [
+        {"run_id": "run-20261118T121743Z", "resolution": "recovered_empty_attempt:run-20261120T121743Z"},
+    ]
+    assert "continuation_pending" not in result.observed
