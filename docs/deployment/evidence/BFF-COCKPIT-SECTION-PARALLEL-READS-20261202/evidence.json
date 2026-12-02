@@ -2,7 +2,7 @@
   "task_id": "BFF-COCKPIT-SECTION-PARALLEL-READS-20261202",
   "owner": "Codex",
   "reviewer": "Claude2",
-  "source_state": "implementation_in_progress",
+  "source_state": "ready_for_independent_review",
   "delivery_state": null,
   "scope": "RC3 WP3.4 cockpit independent-section scheduling; no hosted access",
   "base_commit": "ec057cff344905f2e1b3b92a363765a96c54dfa5",
@@ -83,12 +83,28 @@
       "command": "timeout 90s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_management_read_budget.py",
       "result": "135 passed, 12 warnings, 77.92 s",
       "exit_code": 0
+    },
+    {
+      "command": "timeout 300s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_bff_test_architecture.py::test_no_global_monkeypatching_in_migrated_suites",
+      "result": "36 passed, 3 warnings, 161.61 s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py::test_payloads_match_uncached_copying_and_fastapi_encoding scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "result": "45 passed, 1 failed, 123 warnings, 164.37 s before fixing the new parity test domain-class mutation. All five event-loop tests, the build-input inventory and old fanout parity passed. The sole failing global-monkeypatch guard passed after the instance-injection correction in the final 36-test batch.",
+      "exit_code": 1,
+      "resolved_by": "Final 36-test batch above; no architecture guard was weakened."
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed",
+      "exit_code": 0
     }
   ],
   "test_changes": {
     "existing_assertions": "No existing assertion weakened or removed; cockpit failure classification adds builtin TimeoutError; probe assertions explicitly require all six exact paths.",
     "fixture_transport": "HostedScaleOwnerServer used ThreadingHTTPServer with the Python 3.12 default five-slot TCP listen backlog, despite its docstring claiming no five-slot bottleneck. Concurrent cold sections caused connection timeouts and variable inbox counts (4/7/9). A test-only subclass sets request_queue_size=128 on the single socket that emulates all owners; production budgets and owners are unchanged. The older fanout/idle fixture also represented every owner with serial HTTPServer handlers and a five-slot backlog; its fixture now uses ThreadingHTTPServer with backlog 128. Neither fixture changes row shapes or production code/timeout defaults.",
-    "new_tests": "Event recorder runs before in explicit serial baseline mode and after by default. Eight-request full/deadline barriers exercise real health fanout and pulse batch/telemetry nesting on 16 blocked leaf workers, context propagation, queued deadline skips and cleanup. Full HTTP body parity includes the inbox on 173 personas, 172 bindings, 4 large incidents, 3 approvals and 2 reviews; existing stable timestamp/snapshot-id normalization only. A deterministic queued-Future test proves batch/telemetry joins receive remaining deadline, cancel queued futures and do not submit later batches after expiry."
+    "new_tests": "Event recorder runs before in explicit serial baseline mode and after by default. Eight-request full/deadline barriers exercise real health fanout and pulse batch/telemetry nesting on 16 blocked leaf workers, context propagation, queued deadline skips and cleanup. Full HTTP body parity includes the inbox on 173 personas, 172 bindings, 4 large incidents, 3 approvals and 2 reviews; existing stable timestamp/snapshot-id normalization only. A deterministic queued-Future test proves batch/telemetry joins receive remaining deadline, cancel queued futures and do not submit later batches after expiry. The reference composer is injected into a fixture-owned service instance; no production domain-class monkeypatch or architecture allowlist exception is used."
   },
   "hosted_acceptance": {
     "status": "pending_operator_acceptance",
@@ -140,7 +156,7 @@
       "disposition": "Record in review handoff and retain owner follow-up if it blocks hosted bound."
     }
   ],
-  "review_base_commit": "a7ce775cd",
+  "review_base_commit": "61046bd01",
   "intermediate_validation": [
     {
       "result": "1 failed, 148 passed in 218.17 s",
@@ -148,7 +164,22 @@
     },
     {
       "result": "1 failed, 29 passed in 183.62 s",
-      "failure": "Old serial fanout fixture complete-body parity diverged under parallel owner connections. Rerun pending after fixture correction."
+      "failure": "Old serial fanout fixture complete-body parity diverged under parallel owner connections. Resolved by concurrent test handlers/backlog; the original assertion passes in the final 36-test batch."
     }
-  ]
+  ],
+  "independent_review": {
+    "reviewer": "Claude2",
+    "status": "pending",
+    "model_family_independence": "Owner Codex; assigned reviewer Claude2 is a different model family."
+  },
+  "functional_acceptance": {
+    "AC1": "Pass: same event recorder run before runtime changes in serial baseline mode and after in default parallel mode; traces preserve all dependency finishes before consumer starts.",
+    "AC2": "Pass: independent starts and dependency graph; complete 173-persona fixture HTTP body parity includes human inbox; existing completed-owner partial response tests pass.",
+    "AC3": "Pass for cooperative bounded owners: eight requests overlap 40 independent sections with 16 occupied leaf workers, all full/deadline responses are collected; no leaf-thread wait, no queued owner starts after logical expiry, all started fake sections/owners finish. Additional queued-Future tests prove pulse joins cancel at remaining deadline. Arbitrary noncooperating Python code cannot be forcibly interrupted by thread cancellation.",
+    "AC4": "Source pass: 3.0-second cockpit default and other defaults/process model unchanged; new section cap 40, existing leaf cap 16; local idle thread facts recorded. Hosted after thread count remains pending, no persistent writer/job/cache introduced.",
+    "AC5": "Pass: exact six default GET paths, body sizes and surface reason/status recording; injected read_timeout produces bounds_pass=false and exit 1. Probe stays optional and read-only.",
+    "AC6": "Pending operator hosted acceptance; no hosted, VM or SSH access used by this worker.",
+    "AC7": "Pass: task/state appended to existing RC3 WP3.4 cockpit row without opening a new root-cause class.",
+    "AC8": "Pass: no existing assertion weakened or deleted. Test-only transport concurrency/backlog corrections are explained above; timeout classification and exact six-path probe assertions add coverage."
+  }
 }

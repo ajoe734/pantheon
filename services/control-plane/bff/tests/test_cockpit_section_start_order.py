@@ -293,7 +293,8 @@ def test_full_hosted_shape_body_matches_sequential_reference(hosted_scale_client
             return svc.compose_management_cockpit_sections(sections, snapshot_at=snap)
 
     _clear_all_caches(server)
-    monkeypatch.setattr(ManagementService, "get_management_cockpit", sequential)
+    monkeypatch.setattr(server.cockpit_service, "get_management_cockpit",
+                        lambda **kwargs: sequential(server.cockpit_service, **kwargs))
     reference = client.get("/bff/management/cockpit", headers=auth)
     assert reference.status_code == 200
     def differences(left, right, path=""):

@@ -976,7 +976,10 @@ def hosted_scale_client(monkeypatch, tmp_path, _saved_evaluator_result_stub):
     def compose(**kwargs):
         def resolve(name, deps):
             if name == "_build_management_cockpit_payload":
-                return ManagementService(read_store=deps.read_surface).get_management_cockpit
+                server.cockpit_service = ManagementService(read_store=deps.read_surface)
+                # Bind this fixture's instance, allowing a reference composer
+                # without patching a production domain class globally.
+                return lambda **kwargs: server.cockpit_service.get_management_cockpit(**kwargs)
             return source.resolve_with_stand_ins(name, deps)
         return original(dependency_resolver=resolve)
 
