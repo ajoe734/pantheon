@@ -392,5 +392,11 @@
     "behaviour": "A completed run with no records carries the previous winner (in-process) or the persisted pointer (keyed newest-snapshot read + keyed get_source_record) forward to the new run id; state stays run-derived, freshness from the existing per-connector rule (not_yet_published/degraded unchanged). No evidence-table scan; pg_store.py untouched.",
     "tests": "test_zero_record_completed_run_stays_run_derived x4 (file/pg-keyed-only x warm/cold_pointer); fail without the change, pass with it",
     "acceptance_unchanged": "pending only for legacy instances with no winner/pointer, each turning run-derived within one cadence"
+  },
+  "r12_rejected_rows_fix": {
+    "finding": "R12 P1 AC2: run winner ranked rejected rows that the pipeline never persists, so a mixed accepted/rejected completed batch pointed freshness_input at the rejected newer row and read fresh while the existing rule reads stale",
+    "fix": "_note_run_winner_record drops is_rejected rows before ranking (same filter as pipeline persist_source_evidence_refs); an all-rejected run takes the zero-record carry-forward path. Freshness rule unchanged.",
+    "test": "test_mixed_accepted_rejected_batch_ranks_only_accepted_rows (warm write pointer + cold _persisted_run_winner + status equals _connector_freshness_summary); reviewer repro was the base of it; no existing assertion changed",
+    "verification": "observed_from_runs, source_management_import, srcm_p1_contracts, srcm_p1_source_commands, controller_worker: 333 passed, exit 0"
   }
 }
