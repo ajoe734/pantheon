@@ -1678,19 +1678,22 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "opens a SQLite database with sqlite3.connect",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_proof": {
+    "contains": "MAX_RUNS = 500",
+    "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
+   },
+   "bound_status": "bounded",
+   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=44 calls/run); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
+   "cleanup": "expired runs (expires_at <= now) and their calls deleted by _Store._prune_locked on register, find_for_session, and run_record; orphan calls deleted and oldest runs over MAX_RUNS or MAX_CALLS evicted atomically (runs + calls together, never deleting individual rows from a still-live run); active runs refuse fail-closed (call_store_cap_reached) if no older run can be evicted; authorizations deleted on first use and on TTL/cap at add_authorization",
+   "growth_driver": "registered persona daily_cycle and panel_interpretation runs, per-run tool calls, and one-time hook authorizations in SQLite",
+   "growth_per_day": "about 3-10 runs/day (<=440 calls/day, <=45 authorizations/day) at hosted scale; <=5 KB/day incremental for 3 capability binding columns before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS",
    "kind": "sqlite_connect",
    "name": "services/openclaw-gateway-adapter/persona_tool_broker.py",
    "owner": "openclaw-gateway-adapter",
    "readers": [
     "services/openclaw-gateway-adapter/persona_tool_broker.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "PERSONA-TOOL-P0-B-20261201"
   },
   {
    "bound_status": "unreviewed",
@@ -3065,10 +3068,10 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "cap": "persona_tool_broker.py bounded by MAX_CALLS = 10000 and run TTL/MAX_RUNS cascade (PERSONA-TOOL-P0-B-20261201); memory_llm_bridge.py and hypothesis_card.py daily counter tables remain unreviewed under RC3 WP3.1",
+   "cleanup": "persona_tool_broker.py deletes calls when their run expires (run_ttl_seconds = 3600s) or is atomically evicted by MAX_RUNS = 500 / MAX_CALLS = 10000 (never deleting individual rows from a still-live run) and refuses fail-closed when active runs fill MAX_CALLS; memory_llm_bridge.py and hypothesis_card.py cleanup tracked under RC3 WP3.1",
+   "growth_driver": "rows inserted by persona_tool_broker.py (per-run tool calls, <=44/run) plus daily counter rows in memory_llm_bridge.py and hypothesis_card.py",
+   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=440 calls/day) pruned within 3600s TTL and capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
    "kind": "table",
    "name": "calls",
    "owner": "openclaw-gateway-adapter",
@@ -3078,7 +3081,7 @@
     "services/source_ingestion/hypothesis_card.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (persona_tool_broker.py bounded by PERSONA-TOOL-P0-B-20261201 with MAX_CALLS = 10000; memory_llm_bridge.py and hypothesis_card.py remain under RC3 WP3.1)"
   },
   {
    "bound_status": "unreviewed",
@@ -3791,19 +3794,22 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_proof": {
+    "contains": "MAX_RUNS = 500",
+    "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
+   },
+   "bound_status": "bounded",
+   "cap": "MAX_RUNS = 500 rows, oldest evicted first on register/lookup/readback; TTL run_ttl_seconds = 3600s (default, min 60s)",
+   "cleanup": "expired runs (expires_at <= now) and rows over MAX_RUNS deleted together with their calls by _Store._prune_locked on register, find_for_session, and run_record",
+   "growth_driver": "one row per registered persona daily_cycle or panel_interpretation run (including tenant_id, snapshot_id, profile_revision binding columns)",
+   "growth_per_day": "about 3-10 runs/day at hosted scale (<=440 bytes/row incremental for binding columns, <=5 KB/day before 3600s TTL pruning)",
    "kind": "table",
    "name": "runs",
    "owner": "openclaw-gateway-adapter",
    "readers": [
     "services/openclaw-gateway-adapter/persona_tool_broker.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "PERSONA-TOOL-P0-B-20261201"
   },
   {
    "bound_status": "unreviewed",

@@ -12,6 +12,7 @@ import copy
 import fcntl
 import hashlib
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -956,7 +957,21 @@ class PersonaCycleController:
             raise ToolRecordError(TURN_INPUT_BUDGET_EXCEEDED)
         broker = self._broker()
         session_user = f"daily-cycle-{uuid.uuid4().hex}"
-        run = broker.register_run(persona_id, "daily_cycle", session_user)
+        owners = getattr(self, "owners", None)
+        binding = (
+            owners.run_capability_binding(persona, run_purpose="daily_cycle")
+            if owners is not None and hasattr(owners, "run_capability_binding")
+            else {}
+        )
+        reg_kwargs = {
+            key: binding[key].strip()
+            for key in ("tenant_id", "snapshot_id", "profile_revision")
+            if isinstance(binding.get(key), str) and binding[key].strip()
+        }
+        if reg_kwargs and _supports_register_run_binding(broker):
+            run = broker.register_run(persona_id, "daily_cycle", session_user, **reg_kwargs)
+        else:
+            run = broker.register_run(persona_id, "daily_cycle", session_user)
         # Transport options belong to the production daily caller. Injected
         # runners retain their established (persona, prompt, session_user) contract;
         # lesson/draft callers continue to use the unmodified runner as well.
@@ -1303,6 +1318,19 @@ class PersonaCycleController:
         return report
 
 
+def _supports_register_run_binding(broker: Any) -> bool:
+    if isinstance(broker, AdapterToolBrokerClient):
+        return True
+    try:
+        params = inspect.signature(broker.register_run).parameters
+    except (TypeError, ValueError):
+        return False
+    return (
+        any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        or {"tenant_id", "snapshot_id", "profile_revision"}.issubset(params)
+    )
+
+
 class AgentEnsureError(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -1353,17 +1381,73 @@ class CycleOwners:
     def _action_payload(payload):
         return payload.get("data", payload) if isinstance(payload, dict) else payload
 
+    def _capability_snapshot_owner(self, *, allow_default_store: bool = True):
+        if hasattr(self, "_action_capability_owner"):
+            return self._action_capability_owner
+        if not allow_default_store:
+            store_keys = (
+                "PERSONA_CAPABILITY_STORE_BACKEND",
+                "PERSONA_CAPABILITY_STORE_DSN",
+                "PERSONA_CAPABILITY_STORE_PATH",
+                "PERSONA_STORE_BACKEND",
+                "PERSONA_STORE_DSN",
+                "DATABASE_URL",
+            )
+            if type(self.env) is dict and not any(self.env.get(k) or os.getenv(k) for k in store_keys):
+                return None
+        from services.persona.write_owner import build_capability_snapshot_owner
+        self._action_capability_owner = build_capability_snapshot_owner()
+        return self._action_capability_owner
+
+    def run_capability_binding(self, persona: Mapping[str, Any], *, run_purpose: str = "daily_cycle") -> dict[str, str]:
+        """Read the owner-authenticated tenant and original recorded snapshot/revision for a run.
+
+        Reuses the existing persona and capability snapshot owners without creating a second
+        publisher. Missing, mismatched, or unavailable owner evidence remains omitted so the
+        broker fails closed as unknown.
+        """
+        persona_id = str(persona.get("persona_id") or "").strip()
+        expected_tenant = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not expected_tenant or self.persona_owner is None:
+            return {}
+        try:
+            fresh = self.persona_owner.get(persona_id).model_dump(mode="json")
+        except Exception:
+            return {}
+        fresh_tenant = str(fresh.get("tenant_id") or "").strip()
+        if not fresh_tenant or fresh_tenant != expected_tenant:
+            return {}
+        binding: dict[str, str] = {"tenant_id": fresh_tenant}
+        persona_meta = fresh.get("metadata") if isinstance(fresh.get("metadata"), Mapping) else {}
+        profile_revision = str(persona_meta.get("profile_revision") or "").strip()
+        try:
+            snapshots = self._capability_snapshot_owner(allow_default_store=False)
+            if snapshots is not None:
+                snapshot = snapshots.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
+                if isinstance(snapshot, Mapping) and str(snapshot.get("persona_id") or "") == persona_id:
+                    snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+                    snap_tenant = str(snap_meta.get("tenant_id") or "").strip()
+                    if not snap_tenant or snap_tenant == fresh_tenant:
+                        snapshot_id = str(snapshot.get("snapshot_id") or "").strip()
+                        if snapshot_id:
+                            binding["snapshot_id"] = snapshot_id
+                        snap_rev = str(snap_meta.get("profile_revision") or "").strip()
+                        if snap_rev:
+                            profile_revision = snap_rev
+        except Exception:
+            pass
+        if profile_revision:
+            binding["profile_revision"] = profile_revision
+        return binding
+
     def action_capability(self, persona, requirements=None):
         """Re-read both owners, rather than trust the scheduler's earlier record."""
-        from services.persona.write_owner import build_capability_snapshot_owner
         from services.control_plane.persona.persona_policy_resolver import evaluate_participant_action_capability
         try:
             fresh = self.persona_owner.get(persona["persona_id"]).model_dump(mode="json")
             if fresh.get("tenant_id") != persona["tenant_id"]:
                 raise ValueError("persona_tenant_changed")
-            if not hasattr(self, "_action_capability_owner"):
-                self._action_capability_owner = build_capability_snapshot_owner()
-            snapshots = self._action_capability_owner
+            snapshots = self._capability_snapshot_owner()
             snapshot = snapshots.get_for_persona(persona["persona_id"], "daily_cycle").model_dump(mode="json")
             return evaluate_participant_action_capability(fresh, snapshot, requirements=requirements)
         except Exception:

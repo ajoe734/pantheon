@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
@@ -155,22 +156,38 @@ def _trait_value(persona: Mapping[str, Any], key: str) -> str:
 # Active harness (read from the Persona owner record; never synthesized)
 # ----------------------------------------------------------------------------
 
-# Tool profile of a trading persona agent: read-only plus three brokered Pantheon
-# tools (memory recall, standing-question read, proposal submission). The tools are
-# registered by the pantheon-persona-tools gateway plugin and forwarded to the adapter
-# broker, which enforces per-persona scope; there is no reflect tool (the persona
-# reasons itself). Order / broker / capital / lifecycle / runtime tools are never
-# granted; the deterministic gates of the owning services keep authority over every action.
+# Tool profile of a trading persona agent: read-only plus four brokered Pantheon
+# tools (memory recall, standing-question read, session-bound capability snapshot,
+# proposal submission). The tools are registered by the pantheon-persona-tools
+# gateway plugin and forwarded to the adapter broker, which enforces per-persona
+# and per-purpose scope; there is no reflect tool (the persona reasons itself).
+# Order / broker / capital / lifecycle / runtime tools are never granted; the
+# deterministic gates of the owning services keep authority over every action.
 PERSONA_PROPOSAL_TOOL = "persona_proposal_submit"
 PERSONA_MEMORY_RECALL_TOOL = "persona_memory_recall"
 PERSONA_MENTAL_MODEL_READ_TOOL = "persona_mental_model_read"
-PERSONA_BROKERED_TOOLS = (
+PERSONA_CAPABILITY_SNAPSHOT_TOOL = "persona_capability_snapshot"
+LEGACY_PERSONA_BROKERED_TOOLS = (
     PERSONA_MEMORY_RECALL_TOOL,
     PERSONA_MENTAL_MODEL_READ_TOOL,
     PERSONA_PROPOSAL_TOOL,
 )
+PERSONA_BROKERED_TOOLS = (
+    PERSONA_MEMORY_RECALL_TOOL,
+    PERSONA_MENTAL_MODEL_READ_TOOL,
+    PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+    PERSONA_PROPOSAL_TOOL,
+)
+PERSONA_TOOL_PROFILE_REVISION = "persona-tool-profile-v2"
+LEGACY_PERSONA_TOOL_PROFILE_REVISION = "persona-tool-profile-v1"
 PERSONA_AGENT_TOOL_PROFILE: Dict[str, Any] = {
-    "allow": ["read", PERSONA_PROPOSAL_TOOL, PERSONA_MEMORY_RECALL_TOOL, PERSONA_MENTAL_MODEL_READ_TOOL],
+    "allow": [
+        "read",
+        PERSONA_PROPOSAL_TOOL,
+        PERSONA_MEMORY_RECALL_TOOL,
+        PERSONA_MENTAL_MODEL_READ_TOOL,
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+    ],
     "deny": ["exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search"],
     "exec": {"security": "deny", "ask": "always"},
 }
@@ -182,16 +199,43 @@ _PERSONA_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS))
 _PERSONA_REQUIRED_DENY = frozenset(PERSONA_AGENT_TOOL_PROFILE["deny"])
 
 
-def assert_persona_agent_tool_profile(profile: Mapping[str, Any]) -> None:
-    """Fail closed unless the profile allows exactly `read` plus the three brokered
-    Pantheon tools and keeps every deny and the exec lock."""
+def persona_tool_profile_revision(profile: Mapping[str, Any]) -> str:
+    """Return a deterministic revision identifier for a validated persona tool profile."""
+    allow = sorted(str(item) for item in profile.get("allow") or [])
+    deny = sorted(str(item) for item in profile.get("deny") or [])
+    exec_policy = dict(profile.get("exec")) if isinstance(profile.get("exec"), Mapping) else {}
+    digest = hashlib.sha256(
+        json.dumps(
+            {"allow": allow, "deny": deny, "exec": exec_policy},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    prefix = (
+        PERSONA_TOOL_PROFILE_REVISION
+        if PERSONA_CAPABILITY_SNAPSHOT_TOOL in allow
+        else LEGACY_PERSONA_TOOL_PROFILE_REVISION
+    )
+    return f"{prefix}:{digest}"
+
+
+def assert_persona_agent_tool_profile(profile: Mapping[str, Any], *, allow_legacy: bool = False) -> None:
+    """Fail closed unless the profile allows only `read` plus the governed brokered
+    Pantheon tools and keeps every deny and the exec lock.
+
+    With ``allow_legacy=True`` (used during rolling upgrade before agents re-sync),
+    an already-synced 3-tool profile lacking ``persona_capability_snapshot`` is
+    accepted as a legacy persona profile while keeping every forbidden-tool, deny,
+    and exec check intact.
+    """
     allow = [str(item) for item in profile.get("allow") or []]
     if len(set(allow)) != len(allow):
         raise ValueError("persona_agent_tool_profile_duplicate_tool")
     for tool in allow:
         if tool not in _PERSONA_ALLOWED_TOOLS:
             raise ValueError(f"persona_agent_tool_profile_forbidden_tool:{tool}")
-    for tool in PERSONA_BROKERED_TOOLS:
+    required_tools = LEGACY_PERSONA_BROKERED_TOOLS if allow_legacy else PERSONA_BROKERED_TOOLS
+    for tool in required_tools:
         if tool not in allow:
             raise ValueError(
                 "persona_agent_tool_profile_missing_proposal_tool"
@@ -343,7 +387,7 @@ When asked to assess or decide, answer **as this persona**, concretely:
 - **Paper unless a live capital binding is explicitly active** (`is_real_capital=false` by default). You never place real orders or move capital on your own.
 - Stay inside your mandate; don't answer other personas' domains.
 - Be direct and quantitative — no filler, no bare 「在，老闆」 / `NO_REPLY`. Reply in 繁體中文 by default.
-- Your tools are read-only plus `{PERSONA_MEMORY_RECALL_TOOL}` (your own memory and the shared facts), `{PERSONA_MENTAL_MODEL_READ_TOOL}` (your own standing-question answers) and `{PERSONA_PROPOSAL_TOOL}`. You reason yourself; there is no reflect tool. You have no order, broker, capital, lifecycle or runtime tool; you only propose, deterministic gates decide.
+- Your tools are read-only plus `{PERSONA_MEMORY_RECALL_TOOL}` (your own memory and the shared facts), `{PERSONA_MENTAL_MODEL_READ_TOOL}` (your own standing-question answers), `{PERSONA_CAPABILITY_SNAPSHOT_TOOL}` (your session-bound effective and requestable capability summary) and `{PERSONA_PROPOSAL_TOOL}`. You reason yourself; there is no reflect tool. You have no order, broker, capital, lifecycle or runtime tool; you only propose, deterministic gates decide.
 
 {memory_section}"""
 
