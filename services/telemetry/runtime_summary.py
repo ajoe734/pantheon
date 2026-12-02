@@ -83,6 +83,7 @@ _PAPER_ACCOUNT_BOOK_KEYS = (
     "_positions_by_symbol", "_cost_by_symbol", "_cost_applied_fill_count",
     "_currency_by_symbol", "_broker_by_symbol", "_instrument_by_key", "_decision_by_key",
     "_paper_account", "_paper_account_lineage", "_paper_account_replayed_event_ids",
+    "_paper_account_fill_watermark", "_paper_account_pending_fill_counts",
     "_paper_account_recovery_error",
 )
 _LIFECYCLE_IDENTITY_FIELDS = (
@@ -1118,7 +1119,8 @@ class RuntimeSummaryProjectionStore:
             binding = self._paper_account_binding_store.get_binding(bid)
             binding = binding if isinstance(binding, dict) else vars(binding)
             identity = paper_account_identity(binding)
-            if (any(event.get(k) != identity[k] for k in ("tenant_id", "runtime_id", "capital_pool_id"))
+            if (binding.get("binding_id") != bid
+                    or any(event.get(k) != identity[k] for k in ("tenant_id", "runtime_id", "capital_pool_id"))
                     or (event.get("execution_mode") not in (None, "paper"))):
                 return None
             catalog = self._paper_account_binding_store.list_by_pool(identity["capital_pool_id"])
@@ -1161,6 +1163,7 @@ class RuntimeSummaryProjectionStore:
                 executed_trade_count=len(rows), total_trades=len(rows),
                 _paper_account=identity, _paper_account_lineage=ids,
                 _paper_account_replayed_event_ids=[row["event_id"] for row in ordered],
+                _paper_account_fill_watermark=len(rows),
             )
             if ordered:
                 book["ledger_cash_as_of"] = ordered[-1]["created_at"]
@@ -1644,8 +1647,22 @@ class RuntimeSummaryProjectionStore:
                 if metadata.get("paper_account") != current["_paper_account"]:
                     current["_paper_account_recovery_error"] = "paper_account_fill_account_mismatch"
                 count = metadata.get("ledger_fill_count")
-                if isinstance(count, int) and not isinstance(count, bool):
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
                     current["ledger_fill_count"] = max(int(current.get("ledger_fill_count") or 0), count)
+                    watermark = int(current.get("_paper_account_fill_watermark") or 0)
+                    pending_counts = set(current.get("_paper_account_pending_fill_counts") or [])
+                    replayed_fill = count <= watermark or count in pending_counts
+                    if not replayed_fill:
+                        pending_counts.add(count)
+                        while watermark + 1 in pending_counts:
+                            watermark += 1
+                            pending_counts.remove(watermark)
+                        if len(pending_counts) > _MAX_PENDING_COST_FILLS:
+                            current["_paper_account_recovery_error"] = "paper_account_projection_pending_limit"
+                        current["_paper_account_fill_watermark"] = watermark
+                        current["_paper_account_pending_fill_counts"] = sorted(pending_counts)[:_MAX_PENDING_COST_FILLS]
+                else:
+                    current["_paper_account_recovery_error"] = "paper_account_committed_fill_sequence_gap"
             if (event_type == "paper_fill_simulated" and not replayed_fill
                     and not current.get("_paper_account_recovery_error")):
                 symbol = metadata.get("symbol") or metrics.get("symbol")

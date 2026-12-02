@@ -11,6 +11,8 @@ The export has bindings (the complete runtime-manager catalog), histories
 This checks account ledger invariants only. Next-replacement continuity and
 BFF trading-pulse/portfolio-book acceptance still require their hosted reads.
 No ledger is instantiated with a state_path: even temp-file sweeping is avoided.
+Exit 77 means the release-stage process has no read-only account inputs mounted;
+that is pending acceptance, never a passing account witness.
 """
 from __future__ import annotations
 
@@ -24,10 +26,6 @@ from urllib.parse import quote, urlencode
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from services.execution.lean_runtime.paper_runtime import (
-    PaperExecutionAlgorithm, paper_account_identity, paper_account_state_filename,
-    verified_paper_account_lineage,
-)
 
 DEFAULT_RUNTIMES = ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b")
 MAX_INPUT_BYTES = 32 * 1024 * 1024
@@ -70,6 +68,10 @@ def read_json(path):
 
 
 def audit(snapshot, state_root, runtime_ids):
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm, paper_account_identity, paper_account_state_filename,
+        verified_paper_account_lineage,
+    )
     results = []
     catalog = snapshot["bindings"]
     for runtime_id in runtime_ids:
@@ -112,14 +114,21 @@ def audit(snapshot, state_root, runtime_ids):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", help='Previously captured complete owner export; no owner network reads')
-    parser.add_argument('--runtime-manager-url', help='Read current catalog with GET only')
-    parser.add_argument('--telemetry-url', help='Read complete durable histories with GET only')
-    parser.add_argument("--state-root", required=True)
+    parser.add_argument('--runtime-manager-url', default=os.getenv('PANTHEON_RUNTIME_MANAGER_URL'),
+                        help='Read current catalog with GET only')
+    parser.add_argument('--telemetry-url', default=os.getenv('PANTHEON_TELEMETRY_URL'),
+                        help='Read complete durable histories with GET only')
+    parser.add_argument("--state-root", default=os.getenv('PANTHEON_PERFORMANCE_STATE_ROOT'))
     parser.add_argument("--runtime-id", action="append")
     args = parser.parse_args()
+    if len(sys.argv) == 1 and (not args.state_root or not (args.runtime_manager_url and args.telemetry_url)):
+        print(json.dumps({"status": "unverifiable", "code": "paper_account_read_only_inputs_unavailable"}))
+        return 77
+    if not args.state_root:
+        parser.error('--state-root or PANTHEON_PERFORMANCE_STATE_ROOT is required')
     if not args.snapshot and not (args.runtime_manager_url and args.telemetry_url):
         parser.error('--snapshot or both --runtime-manager-url and --telemetry-url are required')
-    if args.snapshot and (args.runtime_manager_url or args.telemetry_url):
+    if args.snapshot and ('--runtime-manager-url' in sys.argv or '--telemetry-url' in sys.argv):
         parser.error('choose one owner input mode')
     try:
         runtime_ids = args.runtime_id or DEFAULT_RUNTIMES

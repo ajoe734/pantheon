@@ -7091,11 +7091,21 @@
    "cleanup": "Atomic replacement removes prior snapshot and existing atomic helper cleans temporary siblings. Drained retired per-binding lifecycle outboxes/temp files keep existing cleanup. A legacy ledger is deleted only after account metadata proves adoption. Binding retirement never removes the shared account file; final account removal requires separately verified whole-runtime retirement and operator/storage-owner cleanup. Retired account files are retained safely, not automatically pruned by binding churn.",
    "readers": [
     "services/execution/lean_runtime/paper_runtime.py",
-    "acceptance/probes/paper-ledger-carry-across-bindings"
+    "acceptance/probes/paper-ledger-carry-across-bindings",
+    "services/telemetry/runtime_summary.py"
    ],
    "bound_proof": {
     "file": "services/execution/lean_runtime/paper_runtime.py",
     "contains": "raise ValueError('paper_account_ledger_byte_limit')"
+   },
+   "summary_projection": {
+    "writer": "Existing RuntimeSummaryProjectionStore snapshot/delta writer only; no new file, table, queue, emitter or recurring job.",
+    "cadence": "One catalog lookup and at most one complete durable account snapshot per encountered paper binding per Telemetry process after boot/rollover; attempts including failures are cached in memory. No reads on summary GETs. Existing per-event summary persistence and 60 s full-snapshot compaction cadence unchanged.",
+    "hosted_count": "One account book embedded in each existing paper runtime summary; 3 trading accounts today. One in-memory attempt marker per encountered runtime summary. Other active paper bindings retain the same finite-per-binding lookup rule; no deployment-wide account count cap is introduced.",
+    "size": "Offline: 797 B account facts, 4782 B whole summary for one symbol, two bindings and one fill. Three equivalent added account books about 2391 B; not hosted measurements.",
+    "growth_per_day": "No new files/day. Account state replaces previous summary fields. Recovery IDs are replaced at recovery, never appended per poll or fill; <=4999 IDs and <=4096 lineage IDs. Live out-of-order count storage <=64 integers; the contiguous watermark is one integer.",
+    "cap": "Each recovered account projection candidate <=8 MiB serialized, history <5000 rows and <=32 MiB with existing 30 s DB deadline; lineage <=4096. Three recovery books <=24 MiB of existing summary content. Failures withhold positions. Existing position/mark summary storage and compaction bounds are unchanged.",
+    "cleanup": "Replacing a binding replaces its recovered account metadata; existing snapshot/delta compaction reclaims obsolete bytes. Process restart releases attempt markers. No replay log is added."
    }
   }
  ]

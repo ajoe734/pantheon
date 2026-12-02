@@ -3295,10 +3295,17 @@ class PaperAccountCarryTest(unittest.TestCase):
                                      [{"symbol": "2330.TW", "quantity": 6, "price": 100}])
 
     def test_probe_reads_account_bytes_and_detects_a_reset(self):
+        import io
         import runpy
+        import sys
+        from contextlib import redirect_stdout
         from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
         probe = runpy.run_path(str(Path(__file__).resolve().parents[3]
                                    / "acceptance/probes/paper-ledger-carry-across-bindings"))
+        with patch.object(sys, "argv", ["paper-ledger-carry-across-bindings"]), \
+                patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(probe["main"](), 77)
+            self.assertEqual(json.loads(output.getvalue())["status"], "unverifiable")
         bindings = self.bindings()
         events = [self.fill("first", "old", 1, 6, 100, 1)]
         history = {"complete": True, "initial_cash": 100000, "events": events}

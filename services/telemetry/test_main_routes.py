@@ -337,6 +337,36 @@ class TestMainRoutes(unittest.TestCase):
             self.assertEqual(result.json, {'complete': False, 'reason': 'paper_account_history_page_limit'})
             self.assertEqual(self.raw_client.get(url).status_code, 401)
 
+    def test_built_service_exposes_recovered_account_through_summary_gets(self):
+        import tempfile
+        from unittest.mock import Mock
+        from services.telemetry.test_runtime_summary_projection import TestPaperAccountSummaryCarry
+        case = TestPaperAccountSummaryCarry()
+        case.setUp()
+        for binding in case.bindings:
+            binding["tenant_id"] = _TENANT_ID
+        case.rows[0]["tenant_id"] = _TENANT_ID
+        event = case.heartbeat()
+        env = {"TELEMETRY_BUFFER_BACKEND": "memory", "TELEMETRY_DB_DSN": "postgresql://unused/unused",
+               "PANTHEON_RUNTIME_MANAGER_URL": "http://owner.test"}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, dict(env, TELEMETRY_STORAGE_DIR=tmp)), \
+                patch.object(_main, "build_postgres_write_fn", return_value=None), \
+                patch.object(_main, "build_postgres_event_reader", return_value=(Mock(), case.source)), \
+                patch.object(_main, "_RuntimeBindingAdapter", return_value=case.owner):
+            svc = _main._build_service()
+            svc._runtime_summary_store.project_event(event)
+            calls = case.source.paper_account_snapshot.call_count
+            with patch.object(_main, "_get_service", return_value=svc):
+                result = self.client.get("/api/telemetry/runtime-summaries/runtime-a")
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json["executed_trade_count"], 1)
+                self.assertEqual(result.json["positions"][0]["quantity"], 6)
+                self.assertEqual(result.json["ledger_cash"], 99399)
+                rows = self.client.get("/api/telemetry/runtime-summaries").json["summaries"]
+                self.assertEqual(rows[0]["executed_trade_count"], 1)
+                self.assertEqual(case.source.paper_account_snapshot.call_count, calls)
+                self.assertEqual(calls, 1)  # GETs never cause recovery scans
+
     @classmethod
     def tearDownClass(cls):
         if cls._svc is not None:

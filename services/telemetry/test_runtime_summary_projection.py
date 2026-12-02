@@ -86,6 +86,28 @@ class TestPaperAccountSummaryCarry(unittest.TestCase):
         self.assertEqual(summary["executed_trade_count"], 2)
         self.assertEqual(summary["positions"][0]["quantity"], 8)
 
+    def test_out_of_order_successor_fills_withhold_gap_and_retries_do_not_inflate(self):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        store = self.connect(RuntimeSummaryProjectionStore())
+        store.project_event(self.heartbeat())
+        account = paper_account_identity(self.bindings[-1])
+        second = self.fixture.fill("fill-2", "new", 2, 2, 110, 2)
+        third = self.fixture.fill("fill-3", "new", 3, -1, 120, 3)
+        for event in (second, third):
+            event["metadata"]["paper_account"] = account
+        gap = store.project_event(third)
+        self.assertEqual(gap["positions_status"], "unavailable")
+        self.assertEqual(gap["executed_trade_count"], 2)
+        self.assertEqual(store.project_event(third)["executed_trade_count"], 2)
+        fixed = store.project_event(second)
+        self.assertEqual(fixed["executed_trade_count"], 3)
+        self.assertEqual(fixed["positions"][0]["quantity"], 7)
+        self.assertNotIn("positions_status", fixed)
+        # Cost availability is separate from account-event deduplication.
+        key = next(iter(store._summaries))
+        store._summaries[key]["_cost_withheld"] = True
+        self.assertEqual(store.project_event(second)["executed_trade_count"], 3)
+
     def test_incomplete_duplicate_and_trailing_gap_refuse_without_partial_book(self):
         import copy
         bad_fill = copy.deepcopy(self.rows[0])
