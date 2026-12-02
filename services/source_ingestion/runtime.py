@@ -1744,6 +1744,55 @@ class SourceIngestionRuntime:
 
     RUN_WINNER_RECOVERY_PAGE = 500
 
+    @staticmethod
+    def _read_run_source_records(
+        repository: Any, tenant_id: str | None, *, connector_id: str, run_id: str, limit: int
+    ) -> list[SourceRecord]:
+        """Rows one ingest run produced for one connector, newest first, at most ``limit`` (receipt-bound).
+
+        Postgres: one run-id-filtered query on the connector page index (explicit tenant required).
+        In-memory/JSONL: lazy newest-first walk of the insertion-ordered map, stopping at ``limit``
+        matches; no list of the whole population is built.
+        """
+        from .pg_store import PostgresSourceEvidenceRepository, _SOURCE_CONNECTOR_EXPR
+
+        if isinstance(repository, PostgresSourceEvidenceRepository):
+            if not tenant_id:
+                return []
+            where = (
+                f"record_type = 'source_record' AND evidence_tenant_id = %s AND {_SOURCE_CONNECTOR_EXPR} = %s"
+                " AND (payload->'metadata'->>'source_ingest_run_id' = %s OR payload->'metadata'->>'ingest_run_id' = %s)"
+            )
+            with repository._get_connection() as conn:
+                rows = conn.execute(
+                    f"SELECT payload FROM {repository.table} WHERE {where} ORDER BY append_id DESC LIMIT %s",
+                    (tenant_id, connector_id, run_id, run_id, int(limit)),
+                ).fetchall()
+            out = []
+            for row in rows:
+                payload = row[0] if isinstance(row, (tuple, list)) else row.get("payload")
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                record = SourceRecord.from_dict(payload)
+                if record.tenant_id == tenant_id and record.connector_id == connector_id:
+                    out.append(record)
+            return out
+        mapping = repository._source_records_by_tenant if tenant_id else repository._source_records
+        out = []
+        for key in reversed(mapping):
+            source = mapping[key]
+            if tenant_id and key[0] != tenant_id:
+                continue
+            if source.connector_id != connector_id:
+                continue
+            meta = source.metadata or {}
+            if str(meta.get("source_ingest_run_id") or meta.get("ingest_run_id") or "") != run_id:
+                continue
+            out.append(source)
+            if len(out) >= limit:
+                break
+        return out
+
     def _recover_run_winner_bounded(self, connector_id: str, run_id: str) -> SourceRecord | None:
         """Rank the latest completed run's own records (receipt-bound: filtered by run id, newest first, capped).
 
@@ -1751,7 +1800,6 @@ class SourceIngestionRuntime:
         ``RUN_WINNER_RECOVERY_PAGE`` rows of this connector (keyset index on Postgres); a Postgres owner
         without a resolvable tenant is skipped rather than scanned.
         """
-        from .pg_store import read_run_source_records
         from .pipeline import _resolve_connector_tenant
 
         try:
@@ -1759,7 +1807,7 @@ class SourceIngestionRuntime:
             tenant = _resolve_connector_tenant(config.connector if config is not None else None, self)
             if not tenant:
                 tenant = str(os.getenv("SOURCE_INGEST_DEFAULT_TENANT_ID") or os.getenv("PANTHEON_TENANT_ID") or "").strip() or None
-            page = read_run_source_records(
+            page = self._read_run_source_records(
                 self.evidence_repository,
                 tenant,
                 connector_id=connector_id,
