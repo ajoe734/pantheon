@@ -1239,7 +1239,11 @@ class SourceIngestionRuntime:
 
     def _register_or_validate_connector(self, connector: SourceConnector) -> SourceConnector:
         connector = validate_external_source_connector(connector)
-        existing = self.manager.get_connector(connector.connector_id)
+        # The manager is only a process-local cache and starts empty in the bounded runtime.
+        # Compare against persisted ownership/contract even before a reconciler has warmed it,
+        # and prefer that authority if another process has updated a cached connector.
+        config = self.connector_store.get_config(connector.connector_id)
+        existing = config.connector if config is not None else self.manager.get_connector(connector.connector_id)
         if existing is None:
             return self.manager.register_connector(connector)
         incoming = connector.to_dict()
@@ -1253,6 +1257,7 @@ class SourceIngestionRuntime:
             stored = {**stored, "metadata": stored_metadata}
         if stored != incoming:
             raise SourceEvidenceError(f"Connector already registered with different contract: {connector.connector_id}")
+        self.manager.upsert_connector(existing)
         return existing
 
     def _assert_fetch_within_limit(self, fetch: ConfiguredFetchBody) -> None:
