@@ -1130,6 +1130,7 @@ def test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_met
     # Observe a completed past day; seed and timestamps are synthetic fixture data.
     with sqlite3.connect(tmp_path / 'ledger.sqlite') as c:
         c.execute("UPDATE events SET ts='2026-11-30T12:00:00+00:00'")
+        c.execute("UPDATE calls SET day='2026-11-30'")
     with sqlite3.connect(tmp_path / 'compiler.sqlite') as c:
         c.execute("UPDATE rule_drafts SET first_seen='2026-11-30T12:00:00+00:00'")
     seed = {'seed_id': 'fixture-seed', 'metadata': {'hypothesis_card': {
@@ -1515,6 +1516,7 @@ def test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry
             c.close()
 
     _sql(tmp_path / "ledger.sqlite", "UPDATE events SET ts='2026-11-30T12:00:00+00:00'")
+    _sql(tmp_path / "ledger.sqlite", "UPDATE calls SET day='2026-11-30'")
     _sql(tmp_path / "compiler.sqlite", "UPDATE rule_drafts SET first_seen='2026-11-30T12:00:00+00:00'")
     seed = {"seed_id": "fixture-seed", "source_ids": ["src-1"], "metadata": {"hypothesis_card": {
         "factor_rule_v1": {"rule_fingerprint": out.fingerprint}}}}
