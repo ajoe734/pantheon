@@ -347,5 +347,11 @@
       "test_run_winner_ignored_when_its_run_is_not_the_latest_completed: None -> not the unaccepted cached winner; legacy no-pointer now recovers the receipt-bound record (R6 P1) while the unaccepted winner is still never used."
     ],
     "tests": "new test_r6_cold_cache_failed_run_recovers_receipt_bound_record (legacy_import, command_snapshot) and test_r6_credential_valid_flag_is_boolean_on_every_outcome; focused suites 320 passed (observed/import/contracts/commands/controller)."
+  },
+  "r7_fix": {
+    "p1_ac3": "record_run_observed_state no longer calls _latest_source_record_by_connector / _sync_and_list_source_records. Legacy/no-pointer winners are seeded into the run-winner slot by the health readback path (_connector_freshness_summary, which already pays the scan); the ingest hook performs zero full-population reads. Regression: test_r7_legacy_recovery_does_not_scan_all_source_records (wraps _sync_and_list_source_records during the hook, expects no calls).",
+    "p2_ac2": "Hook uses the maintained facts receipts in their durable order instead of re-sorting with the single latest run. Regression: test_r7_run_hook_preserves_full_rule_receipt_tie_order (delayed same-second receipts, parity with full runtime rule).",
+    "changed_assertions": [],
+    "tests": "observed/import/contracts/commands/controller/latest-record/read-cost suites: 327+ passed; both R7 repros pass."
   }
 }

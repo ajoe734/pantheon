@@ -1672,6 +1672,14 @@ class SourceIngestionRuntime:
                 runs_by_connector=grouped["runs_by_connector"],
                 connector_ids=(connector_id,),
             ).get(connector_id)
+            # Readback already paid for the record scan: seed the run-hook winner slot (legacy/cold
+            # instances) so the ingest path never has to scan for it.
+            latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
+            if latest_record is not None and latest_completed is not None and latest_completed.ingest_run_id:
+                with self._registry_cache_lock:
+                    held = self._run_winner_records.get(connector_id)
+                    if held is None or held[0] != str(latest_completed.ingest_run_id):
+                        self._run_winner_records[connector_id] = (str(latest_completed.ingest_run_id), latest_record)
         else:
             latest_record = None
         return self._connector_freshness_summary_from_snapshot(
@@ -1756,7 +1764,8 @@ class SourceIngestionRuntime:
                 self._note_run_winner_record(connector_id, run_id, records)
             snapshot = store.read_connector_latest_freshness_facts(connector_id)
             runs = snapshot["runs"]
-            receipts = tuple(_ordered_run_receipts(snapshot["receipts"], runs))
+            # Facts are already in full-snapshot order (durable positions); re-sorting with one run would lose it.
+            receipts = tuple(snapshot["receipts"])
             latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
             config = self.connector_store.get_config(connector_id)
             latest_record = None
@@ -1772,15 +1781,9 @@ class SourceIngestionRuntime:
                     # Restart / cold cache: the pointer persisted with the last run-derived snapshot is
                     # re-read by key (one lookup), only while it still names the latest completed run.
                     latest_record = self._persisted_run_winner(connector_id, str(latest_completed.ingest_run_id))
-                    if latest_record is None:
-                        # Legacy/imported instance with no pointer yet: one-time recovery through the existing
-                        # latest-record rule for this connector; the pointer persisted below ends the fallback.
-                        latest_record = self._latest_source_record_by_connector(
-                            receipts_by_connector={connector_id: receipts},
-                            runs_by_connector={connector_id: runs},
-                            connector_ids=(connector_id,),
-                            _precomputed_latest_run_by_connector={connector_id: str(latest_completed.ingest_run_id)},
-                        ).get(connector_id)
+                    # No pointer (legacy/imported instance): never scan the source-record population on the
+                    # ingest path. The next in-process completed run installs the winner; until then the rule
+                    # runs without the receipt-bound record, exactly as for a connector with no record.
                     if latest_record is not None:
                         freshness_input = {"run_id": str(latest_completed.ingest_run_id), "source_id": latest_record.source_id}
             freshness = self._connector_freshness_summary_from_snapshot(

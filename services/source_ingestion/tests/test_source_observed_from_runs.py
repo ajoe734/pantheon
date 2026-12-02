@@ -724,3 +724,78 @@ def test_r6_credential_valid_flag_is_boolean_on_every_outcome():
     assert run(None, True, required=False)["valid"] is True
     for flags in (run(None, False, "network"), run(None, True, required=False)):
         assert all(isinstance(v, bool) for v in flags.values())
+
+from datetime import timezone
+from services.source_ingestion import runtime as rt
+from services.source_ingestion.connectors.base import IngestRun
+from services.source_ingestion.scheduler import IngestReceipt
+
+
+
+
+def test_r7_legacy_recovery_does_not_scan_all_source_records(tmp_path, monkeypatch):
+    active = []
+    scans = []
+    original_observe = rt.SourceIngestionRuntime.record_run_observed_state
+    original_sync = rt.SourceIngestionRuntime._sync_and_list_source_records
+
+    def observe(self, *args, **kwargs):
+        active.append(True)
+        try:
+            return original_observe(self, *args, **kwargs)
+        finally:
+            active.pop()
+
+    def sync(self, *args, **kwargs):
+        result = original_sync(self, *args, **kwargs)
+        if active:
+            scans.append(len(result))
+        return result
+
+    monkeypatch.setattr(rt.SourceIngestionRuntime, 'record_run_observed_state', observe)
+    monkeypatch.setattr(rt.SourceIngestionRuntime, '_sync_and_list_source_records', sync)
+    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
+    assert scans == [], f'run hook read the complete source-record population: {scans}'
+
+
+def test_r7_run_hook_preserves_full_rule_receipt_tie_order(tmp_path, monkeypatch):
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    cid = connector.connector_id
+    stamp = '2026-12-02T00:00:00Z'
+    later = '2026-12-02T00:00:02Z'
+    now = datetime(2026, 12, 2, 0, 0, 3, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(rt, 'datetime', Clock)
+    runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+    try:
+        for rid, status, run_at, receipt_at in (
+            ('z-failed', 'failed', stamp, later),
+            ('a-success', 'completed', stamp, later),
+            ('m-latest-run', 'completed', '2026-12-02T00:00:01Z', '2026-12-02T00:00:01Z'),
+        ):
+            runtime.store.upsert_run(IngestRun(
+                ingest_run_id=rid, connector_id=cid, source_type=connector.source_type,
+                trigger_type='scheduled', trace_id='review-r7', status=status,
+                started_at=stamp, finished_at=run_at,
+            ))
+            runtime.store.upsert_receipt(IngestReceipt(
+                ingest_run_id=rid, connector_id=cid, status=status, trigger_type='scheduled',
+                trace_id='review-r7', started_at=stamp, finished_at=receipt_at,
+                raw_count=1, normalized_count=1, rejected_count=0, watermark=None,
+                source_timestamp=stamp, source_timestamp_status='valid',
+                typed_failure={'category': 'network', 'code': 'timeout'} if status == 'failed' else None,
+            ))
+        expected = runtime._connector_freshness_summary(cid)
+        facts = runtime.store.read_connector_latest_freshness_facts(cid)
+        assert facts['receipts'][-1].ingest_run_id == 'a-success'
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id='a-success')
+        instance = runtime.source_management_store.get_instance_by_connector_id(cid)
+        actual = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert actual.freshness['status'] == expected['status'], (actual.freshness, expected)
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
