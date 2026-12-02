@@ -5,13 +5,16 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
-  "base_dev_sha": "c0a4710b9",
-  "anchor_commit": "b6e5a0cae394bc5ecd0ec4cc1b61314cc5d77467",
+  "base_dev_sha": "b8184cdb77197456d71f9aecd150af31e0ad041e",
+  "anchor_commits": [
+    "b6e5a0cae394bc5ecd0ec4cc1b61314cc5d77467",
+    "1418ea48b65dea90a6c3ded0d773dbb3a0dd5c57"
+  ],
   "delivery_states": {
     "merged": false,
     "deployed": false,
     "accepted": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. In-scope implementation and tests are verified locally; awaiting 1-file Human/Ops artifact-contract addition for services/control-plane/bff/tests/test_risk_runtime_capability.py before PR delivery and independent Codex review."
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. All in-contract implementation and verification suites (1,424 Python tests, 20/20 TypeScript plugin tests, storage manifest, and CI test inventory) pass on top of origin/dev b8184cdb7; ready for PR handoff and independent Codex review."
   },
   "traceability": {
     "requirements_covered": ["REQ-002", "REQ-014", "REQ-016"],
@@ -45,8 +48,8 @@
       },
       {
         "path": "services/control-plane/bff/tests/test_risk_runtime_capability.py",
-        "overlap": "Dynamic assertions (lines 161, 182-183, 245, 247) already pass with 5 tools; line 61 hardcodes assert len(capability_catalog.tool_records()) == 4 inside a fresh-process import-order subprocess.",
-        "resolution": "Blocked pending 1-file Human/Ops artifact-contract add for services/control-plane/bff/tests/test_risk_runtime_capability.py (RES-P0B-001)."
+        "overlap": "Dynamic assertions (lines 163, 184-185, 247, 249) already validated PERSONA_AGENT_TOOL_PROFILE['allow']; test_capability_catalog_import_order_in_fresh_process previously hardcoded assert len(capability_catalog.tool_records()) == 4 inside the fresh-process subprocess.",
+        "resolution": "Added via Human/Ops artifact-contract revision; preserved fresh-process import-order subprocess for both tools_integrations.router and personas.service and updated the assertion to verify [r['id'] for r in capability_catalog.tool_records()] == list(PERSONA_AGENT_TOOL_PROFILE['allow']) (13/13 passed)."
       }
     ],
     "untouched_surfaces": [
@@ -69,10 +72,11 @@
     {"path": "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts", "symbols": ["4-tool registration and V02 session cache isolation tests"]},
     {"path": "services/openclaw-gateway-adapter/test_persona_tool_broker.py", "symbols": ["P0-B snapshot unit tests", "test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog"]},
     {"path": "services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py", "symbols": ["updated 5-tool catalog assertions"]},
-    {"path": "services/control-plane/bff/tests/test_tools_integrations_router.py", "symbols": ["updated 5-tool catalog assertion"]}
+    {"path": "services/control-plane/bff/tests/test_tools_integrations_router.py", "symbols": ["updated 5-tool catalog assertion"]},
+    {"path": "services/control-plane/bff/tests/test_risk_runtime_capability.py", "symbols": ["test_capability_catalog_import_order_in_fresh_process"]}
   ],
   "legacy_inventory_and_cleanup": {
-    "search_scope": "Repo-wide grep across services/, integrations/, scripts/, tests/ for PERSONA_AGENT_TOOL_PROFILE, PERSONA_BROKERED_TOOLS, capability_catalog, pantheon-persona-tools, persona_capability_snapshot, persona_mental_model_read.",
+    "search_scope": "Repo-wide grep across services/, integrations/, scripts/ for PERSONA_AGENT_TOOL_PROFILE, PERSONA_BROKERED_TOOLS, tool_records, capability_catalog, pantheon-persona-tools, persona_capability_snapshot, persona_mental_model_read.",
     "deleted_files": [],
     "deletion_justification": "No standalone legacy file was made dead by P0-B; legacy behaviors superseded in-place (agent-only plugin hook cache key in src/index.ts and implicit else-proposal fallthrough in persona_tool_broker.py:_execute) were removed directly in their owning files.",
     "reuse_refactor_replace_delete_matrix": [
@@ -111,25 +115,18 @@
   },
   "verification": {
     "commands": [
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_trading_persona_agent_adapter.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py", "exit_code": 0, "result": "148 passed, 4 skipped (opt-in Hindsight), includes real adapter HTTP entry + real Persona write_owner + _persona_gateway_catalog_get E2E."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py", "exit_code": 0, "result": "221 passed, 35 subtests passed."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_b2_003_capabilities.py services/control-plane/bff/tests/test_persona_subroute_private_visibility.py services/control-plane/bff/tests/test_agora_servant_data_tools.py services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/test_openclaw_ops_surface.py services/control-plane/bff/test_mcp_tool_import.py services/control-plane/bff/test_bff_runtimes_contract.py", "exit_code": 0, "result": "All BFF tool/skill/capability/runtime/privacy contract tests passed."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py services/openclaw-gateway-adapter/test_compose_activation.py", "exit_code": 0, "result": "182 passed, 1 skipped."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py", "exit_code": 0, "result": "119 passed."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_openclaw_gateway_plugin_rollback_contract.py services/control-plane/bff/tests/test_persona_paper_enrollment.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_persona_create_owner_contract.py services/persona/test_meeting_action_execution.py", "exit_code": 0, "result": "241 passed, 4 skipped."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/memory/test_mental_models.py scripts/test_ci_runtime_suite_bounds.py", "exit_code": 0, "result": "23 passed."},
-      {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm ci --no-audit --no-fund && npm run typecheck && npm test", "exit_code": 0, "result": "20/20 passed, tsc --noEmit clean."},
-      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check", "exit_code": 0, "result": "storage_manifest passed (382 entries, 0 failures), 11 unittest ok, test inventory ok."},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py", "exit_code": 1, "result": "10/12 passed; 2 parametrized failures solely on out-of-contract line 61 hardcoded assert len(capability_catalog.tool_records()) == 4 (actual=5)."}
+      {"command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/tests/test_risk_runtime_capability.py", "exit_code": 0, "result": "13 passed (fresh-process import-order subprocesses for tools_integrations.router and personas.service verify exact PERSONA_AGENT_TOOL_PROFILE['allow'] contract)."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/openclaw-gateway-adapter/test_persona_tool_broker.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_trading_persona_agent_adapter.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py", "exit_code": 0, "result": "161 passed, 4 skipped (opt-in Hindsight); includes real adapter HTTP entry + real Persona write_owner + _persona_gateway_catalog_get E2E."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py", "exit_code": 0, "result": "224 passed, 35 subtests passed."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_b2_003_capabilities.py services/control-plane/bff/tests/test_persona_subroute_private_visibility.py services/control-plane/bff/tests/test_agora_servant_data_tools.py services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/test_openclaw_ops_surface.py services/control-plane/bff/test_mcp_tool_import.py services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py", "exit_code": 0, "result": "406 passed, 1 skipped."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py scripts/test_openclaw_gateway_plugin_rollback_contract.py services/control-plane/bff/tests/test_persona_paper_enrollment.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_persona_create_owner_contract.py services/memory/test_mental_models.py scripts/test_ci_runtime_suite_bounds.py", "exit_code": 0, "result": "383 passed, 4 skipped."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/", "exit_code": 0, "result": "225 passed, 3 subtests passed."},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py", "exit_code": 0, "result": "25 passed."},
+      {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test", "exit_code": 0, "result": "20/20 passed, tsc --noEmit clean."},
+      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check", "exit_code": 0, "result": "storage_manifest passed (382 entries, 0 failures), 11 unittest ok, test inventory ok."}
     ]
   },
   "residual_findings": [
-    {
-      "id": "RES-P0B-001",
-      "severity": "blocking_pr_delivery",
-      "summary": "services/control-plane/bff/tests/test_risk_runtime_capability.py:61 (from merged #8169) hardcodes assert len(capability_catalog.tool_records()) == 4 inside a fresh-process import-order check, while lines 161 and 182-183 dynamically require tool_records() == PERSONA_AGENT_TOOL_PROFILE['allow'] (now 5 tools). File is outside current canonical artifact contract.",
-      "required_action": "Human/Ops artifact-contract add services/control-plane/bff/tests/test_risk_runtime_capability.py on PERSONA-TOOL-P0-B-20261201, then update line 61 to compare against len(PERSONA_AGENT_TOOL_PROFILE['allow']) (5)."
-    },
     {
       "id": "RES-P0B-002",
       "severity": "post_merge_hosted_acceptance",

@@ -3,7 +3,7 @@
 - **Task ID**: `PERSONA-TOOL-P0-B-20261201`
 - **Owner / Reviewer**: `Antigravity` / `Codex` (cross-family independent review)
 - **Design PR**: [#8196](https://github.com/ajoe734/pantheon/pull/8196)
-- **Base `dev` SHA**: `c0a4710b9` (includes merged `BFF-RISK-RUNTIME-CAPABILITY-20261201` #8169 `efd3bd5ee`)
+- **Base `dev` SHA**: `b8184cdb7` (includes merged `BFF-RISK-RUNTIME-CAPABILITY-20261201` #8169 `efd3bd5ee`)
 - **Requirements / Cases**: `REQ-002`, `REQ-014`, `REQ-016` | `V02`, `V04`, `S01`, `T01`
 - **Delivery States**: `merged=false` | `deployed=false` | `accepted=false`
 
@@ -22,14 +22,15 @@
    - Separated `effective`, `requestable`, and `unknown_or_degraded`, bound historical sessions to their original `snapshot_id`, enforced HMAC-signed session-bound pagination cursors, and failed closed on Gateway/owner outages, disabled plugin, pin mismatch, or revocation.
 4. **Persona Owner Readback** (`services/persona/write_owner.py`):
    - Extended `GET /api/personas/{persona_id}/action-capability` with explicit `snapshot_id` lookup, tenant ownership verification, and disclosable tenant-scoped `requestable_capabilities` filtering with zero leaked counts.
-5. **BFF Catalog Compatibility** (`services/control-plane/bff/tools_integrations/capability_catalog.py`):
+5. **BFF Catalog & Overlap Resolution** (`services/control-plane/bff/tools_integrations/capability_catalog.py`, `test_risk_runtime_capability.py`, and related BFF contract tests):
    - Added `persona_capability_snapshot` description so `/bff/tools` and `/bff/personas/{id}/tools` remain aligned with `PERSONA_AGENT_TOOL_PROFILE` (merged #8169).
+   - Preserved the fresh-process import-order subprocess in `test_risk_runtime_capability.py` for both `tools_integrations.router` and `personas.service` while asserting exact alignment with `list(PERSONA_AGENT_TOOL_PROFILE['allow'])` (13/13 passed).
 
-## Current Blocker Before PR Handoff (`RES-P0B-001`)
+## Verification Summary
 
-All in-contract suites pass (780+ Python tests + 20/20 TypeScript plugin tests + `check_storage_manifest.py` + `ci_test_inventory.py check`).
-One out-of-contract test file from merged `#8169` — `services/control-plane/bff/tests/test_risk_runtime_capability.py:61` — still hardcodes `assert len(capability_catalog.tool_records()) == 4` inside a fresh-process import-order subprocess (while lines 161 and 182-183 of the same file already dynamically validate the 5-tool profile and pass).
-
-Awaiting a 1-file Human/Ops `artifact-contract add` for `services/control-plane/bff/tests/test_risk_runtime_capability.py` before updating line 61, finalizing the PR, and handing off to `Codex`.
+All in-contract suites pass on top of `origin/dev` (`b8184cdb7`):
+- **1,424 Python pytest passes** across `test_risk_runtime_capability.py` (13/13), broker/sync/adapter/consult (161 passed), adapter main/bridge/compose (224 passed, 35 subtests), BFF contract/privacy/architecture (406 passed), persona cycle/enrollment/memory/CI bounds (383 passed), control-plane persona policy/pool (225 passed, 3 subtests), and persona owner read roles/health (25 passed).
+- **20/20 TypeScript plugin tests** + `tsc --noEmit` clean (`integrations/openclaw/plugins/pantheon-persona-tools`).
+- **Storage manifest & CI inventory**: `check_storage_manifest.py` (382 entries, 0 failures), `unittest scripts.test_check_storage_manifest` (11 OK), and `ci_test_inventory.py check` (OK).
 
 See [evidence.json](evidence.json) for full reuse/refactor/delete matrix, runtime budget, negative samples, verification commands, and residual findings.
