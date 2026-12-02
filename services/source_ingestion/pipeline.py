@@ -1294,7 +1294,10 @@ class IngestPipelineService:
                     self.store.update_watermark(result.watermark)
             # One observed write per final outcome: only after delivery ack and watermark succeeded.
             self.runtime.record_run_observed_state(
-                connector.connector_id, run_status=result.run.status.value
+                connector.connector_id,
+                run_status=result.run.status.value,
+                records=result.records,
+                run_id=result.run.ingest_run_id,
             )
         except Exception as exc:
             persist_ingest_receipt(

@@ -369,8 +369,19 @@ def _guard_global_reads(runtime, monkeypatch):
     monkeypatch.setattr(runtime, "_latest_source_record_by_connector", boom)
 
 
-def test_chip_run_write_uses_connector_scoped_record_without_global_scan(tmp_path, monkeypatch):
-    """Chip/TW connectors take the latest-record input from one connector page, never the fleet scans."""
+def _no_store_record_reads(runtime, monkeypatch):
+    """Any record read from the evidence store (page index or tenant scan) fails the test."""
+    import services.source_ingestion.pg_store as pg
+
+    def boom(*a, **k):
+        raise AssertionError("run-derived write must not read stored source records")
+
+    monkeypatch.setattr(pg, "read_source_records_page", boom)
+    monkeypatch.setattr(runtime.evidence_repository, "list_source_records", boom)
+    _guard_global_reads(runtime, monkeypatch)
+
+
+def _chip_runtime(tmp_path, monkeypatch):
     import services.source_ingestion.runtime as module
     from services.source_ingestion.api_models import RunScheduledRequest
 
@@ -378,17 +389,138 @@ def test_chip_run_write_uses_connector_scoped_record_without_global_scan(tmp_pat
     runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[connector.connector_id]))
     chip_id = next(iter(CHIP_PUBLICATION_SCHEDULES))
     monkeypatch.setitem(module.CHIP_PUBLICATION_SCHEDULES, connector.connector_id, CHIP_PUBLICATION_SCHEDULES[chip_id])
-    pages: list[str] = []
-    import services.source_ingestion.pg_store as pg
+    return runtime, connector
 
-    real = pg.read_source_records_page
 
-    def spy(repo, tenant_id, **kw):
-        pages.append(kw["connector_id"])
-        assert kw["limit"] <= runtime.RUN_OBSERVED_RECORD_PAGE
-        return real(repo, tenant_id, **kw)
+def _rows(connector_id, run_id, sessions):
+    from services.source_ingestion.connectors import SourceRecord
 
-    monkeypatch.setattr(pg, "read_source_records_page", spy)
-    _guard_global_reads(runtime, monkeypatch)
-    assert runtime.record_run_observed_state(connector.connector_id, run_status="completed") is True
-    assert pages == [connector.connector_id]
+    return [
+        SourceRecord(
+            source_id=f"row-{i}", connector_id=connector_id, source_type="market", title="t",
+            content_ref=f"ref-{i}", status="normalized",
+            metadata={"available_time": session, "date": session, "source_ingest_run_id": run_id},
+            trace_id="t", created_at=datetime(2026, 11, 28, 1, 0, 0),
+        )
+        for i, session in enumerate(sessions)
+    ]
+
+
+def _captured_latest_record(runtime, monkeypatch):
+    seen: list = []
+    original = runtime._connector_freshness_summary_from_snapshot
+
+    def spy(*a, **k):
+        seen.append(k.get("latest_record"))
+        return original(*a, **k)
+
+    monkeypatch.setattr(runtime, "_connector_freshness_summary_from_snapshot", spy)
+    return seen
+
+
+def test_chip_run_write_uses_run_winner_without_any_store_record_read(tmp_path, monkeypatch):
+    """Chip/TW connectors take the latest-record input from the finished run's own rows."""
+    runtime, connector = _chip_runtime(tmp_path, monkeypatch)
+    run_id = runtime.store.read_connector_latest_freshness_facts(connector.connector_id)["receipts"][-1].ingest_run_id
+    _no_store_record_reads(runtime, monkeypatch)
+    assert runtime.record_run_observed_state(
+        connector.connector_id, run_status="completed", records=_rows(connector.connector_id, run_id, ["2026-11-27"]),
+        run_id=run_id,
+    ) is True
+
+
+def test_run_winner_matches_full_rank_beyond_200_mixed_session_rows(tmp_path, monkeypatch):
+    """One 11/27 row followed by 200 11/26 rows of the same run: the existing full rank picks 11/27."""
+    runtime, connector = _chip_runtime(tmp_path, monkeypatch)
+    cid = connector.connector_id
+    run_id = runtime.store.read_connector_latest_freshness_facts(cid)["receipts"][-1].ingest_run_id
+    rows = _rows(cid, run_id, ["2026-11-27"] + ["2026-11-26"] * 200)
+    seen = _captured_latest_record(runtime, monkeypatch)
+    _no_store_record_reads(runtime, monkeypatch)
+    assert runtime.record_run_observed_state(cid, run_status="completed", records=rows, run_id=run_id)
+    active = module_active_symbols()
+    full = max(rows, key=lambda r: runtime._source_record_rank_key(r, run_id, active))
+    assert seen[-1].source_id == full.source_id == "row-0"
+
+
+def test_run_winner_ignored_when_its_run_is_not_the_latest_completed(tmp_path, monkeypatch):
+    runtime, connector = _chip_runtime(tmp_path, monkeypatch)
+    cid = connector.connector_id
+    runtime._run_winner_records[cid] = ("some-unaccepted-run", _rows(cid, "some-unaccepted-run", ["2026-11-27"])[0])
+    seen = _captured_latest_record(runtime, monkeypatch)
+    assert runtime.record_run_observed_state(cid, run_status="failed")
+    assert seen[-1] is None
+
+
+def test_legacy_connector_without_tenant_metadata_still_gets_run_record(tmp_path, monkeypatch):
+    runtime, connector = _chip_runtime(tmp_path, monkeypatch)
+    cid = connector.connector_id
+    run_id = runtime.store.read_connector_latest_freshness_facts(cid)["receipts"][-1].ingest_run_id
+    import services.source_ingestion.pipeline as pipeline_module
+
+    monkeypatch.setattr(pipeline_module, "_resolve_connector_tenant", lambda *a, **k: None)
+    seen = _captured_latest_record(runtime, monkeypatch)
+    assert runtime.record_run_observed_state(
+        cid, run_status="completed", records=_rows(cid, run_id, ["2026-11-27"]), run_id=run_id
+    )
+    assert seen[-1] is not None and seen[-1].source_id == "row-0"
+
+
+def module_active_symbols():
+    from services.source_ingestion.runtime import _active_contract_symbols
+
+    return _active_contract_symbols()
+
+
+def test_latest_freshness_facts_match_full_snapshot_and_survive_demotion(tmp_path, monkeypatch):
+    """Maintained winners equal the full-history rule, including after a receipt is replaced."""
+    from dataclasses import replace
+
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    from services.source_ingestion.api_models import RunScheduledRequest
+
+    cid = connector.connector_id
+    for _ in range(3):
+        runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[cid]))
+    store = runtime.store
+
+    def check():
+        full = store.read_connector_freshness_snapshot(cid)
+        facts = store.read_connector_latest_freshness_facts(cid)
+        ordered = full["receipts"]
+        assert facts["receipts"][-1].ingest_run_id == ordered[-1].ingest_run_id
+        assert next(r for r in reversed(facts["receipts"]) if r.status == "completed").ingest_run_id == \
+            next(r for r in reversed(ordered) if r.status == "completed").ingest_run_id
+        full_failed = next((r for r in reversed(ordered) if r.typed_failure is not None), None)
+        fact_failed = next((r for r in reversed(facts["receipts"]) if r.typed_failure is not None), None)
+        assert (fact_failed and fact_failed.ingest_run_id) == (full_failed and full_failed.ingest_run_id)
+        assert len(facts["runs"]) <= 1 and len(facts["receipts"]) <= 3
+
+    check()
+    last = store.read_connector_freshness_snapshot(cid)["receipts"][-1]
+    with store._lock:
+        store._put_receipt_unlocked(replace(last, status="failed"))
+    check()  # the winner was demoted: rebuilt from the connector's own index, not stale
+
+
+def test_latest_freshness_facts_do_not_walk_history(tmp_path, monkeypatch):
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    from services.source_ingestion.api_models import RunScheduledRequest
+
+    cid = connector.connector_id
+    runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[cid]))
+    store = runtime.store
+    store.read_connector_latest_freshness_facts(cid)
+
+    class Boom(dict):
+        def values(self):
+            raise AssertionError("bounded facts read walked stored history")
+
+        def items(self):
+            raise AssertionError("bounded facts read walked stored history")
+
+    monkeypatch.setitem(store._conn_runs, cid, Boom(store._conn_runs[cid]))
+    monkeypatch.setitem(store._conn_receipts, cid, Boom(store._conn_receipts[cid]))
+    monkeypatch.setattr(store, "_runs", Boom(store._runs))
+    monkeypatch.setattr(store, "_receipts", Boom(store._receipts))
+    assert store.read_connector_latest_freshness_facts(cid)["receipts"]

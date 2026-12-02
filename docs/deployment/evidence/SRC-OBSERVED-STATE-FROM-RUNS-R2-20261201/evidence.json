@@ -4,7 +4,7 @@
   "hosted_verification": "after deploy by coordinator via read-only GET /bff/management/data-sources; no VM/SSH/keys used",
   "design": {
     "hook": "pipeline.run_job after receipt_finalize and in the post-processing failure path -> runtime.record_run_observed_state -> source_management_commands.record_run_observed_state -> store.save_run_observed_snapshot",
-    "freshness_rule": "runtime._connector_freshness_summary_from_snapshot with a connector-scoped input (scheduler.read_connector_freshness_snapshot); no new rule or age threshold",
+    "freshness_rule": "runtime._connector_freshness_summary_from_snapshot fed by scheduler.read_connector_latest_freshness_facts (maintained per-connector winners: latest run, latest/completed/typed-failure receipt) and the finished run's own rank-winning record; no new rule or age threshold",
     "health_map": "run not completed -> degraded (reason run_failed:<code>); completed + stale/provider_publication_late -> stale; otherwise healthy (not_yet_published recorded as reason)",
     "desired_state_and_commands": "unchanged; commands still write new revisions"
   },
@@ -17,7 +17,29 @@
       "fixture": "hosted-shape 39 configured connectors imported (39 instances), 300 consecutive run-derived writes, JSONL store",
       "reads": "one connector-scoped freshness read of the in-memory ingest journal (incremental tail reload only), get_instance_by_connector_id (index), get_desired_state, get_latest_observed_snapshot (<=100 revisions); no list_instances/list_*/reload (test_run_path_never_lists_or_reloads_management_store)",
       "caveat": "the connector-scoped read filters the in-memory journal maps by connector (CPU, no I/O); the pre-existing update_source_health_and_usage already did a fleet scan per run and is untouched",
-      "r2_instance_scoped": "save_run_observed_snapshot prunes only the written instance (_prune_observed_in_memory_unlocked(instance_id)); test_run_write_prunes_only_its_own_instance guards dict.items() on the helper path. File compaction is amortized: one rewrite per >500 stale lines, bounded by 39 x cap lines."
+      "r2_instance_scoped": "save_run_observed_snapshot prunes only the written instance (_prune_observed_in_memory_unlocked(instance_id)); test_run_write_prunes_only_its_own_instance guards dict.items() on the helper path. File compaction is amortized: one rewrite per >500 stale lines, bounded by 39 x cap lines.",
+      "review_r3_fix": {
+        "p1_ac2_record": "the 200-row page lookup is removed. The pipeline passes the finished run's own records; runtime._note_run_winner_record ranks them with the unchanged _source_record_rank_key (run = accepted run) and keeps one winner per connector, used only while its run is the latest completed one (the chip rule already ignores any other run's row). No stored record is read.",
+        "p1_ac3_scaling": {
+          "measured": "median ms, 30 reads, JsonlIngestScheduleStore, synthetic run+receipt pairs",
+          "full_snapshot_100_runs": 0.25,
+          "full_snapshot_10000_runs": 4.156,
+          "maintained_facts_100_runs": 0.163,
+          "maintained_facts_10000_runs": 0.053,
+          "note": "facts are updated O(1) per journal row; a winner replaced by a row that no longer outranks it marks that connector dirty and the next read rebuilds once from that connector's own index (rare)."
+        },
+        "p2_legacy_tenantless": "no tenant resolution is needed any more, so registered legacy connectors without tenant metadata get the same receipt-bound record as the existing rule.",
+        "limits": "after a process restart a failed run has no cached winner, so latest_record is None for that write; the failed run is degraded with a named reason independent of the record. Hosted acceptance remains unproven (no true-Postgres run here).",
+        "tests": [
+          "test_chip_run_write_uses_run_winner_without_any_store_record_read",
+          "test_run_winner_matches_full_rank_beyond_200_mixed_session_rows",
+          "test_run_winner_ignored_when_its_run_is_not_the_latest_completed",
+          "test_legacy_connector_without_tenant_metadata_still_gets_run_record",
+          "test_latest_freshness_facts_match_full_snapshot_and_survive_demotion",
+          "test_latest_freshness_facts_do_not_walk_history"
+        ],
+        "changed_assertion": "test_chip_run_write_uses_connector_scoped_record_without_global_scan (this task's own test) asserted the removed page lookup; replaced by the run-winner tests above, strictly stronger (any stored-record read fails)."
+      }
     },
     "4": "no startup code added: the only startup-path change is none; cold-start stage tests (test_cold_start_construction_stages, test_cold_start_stage_bounds) pass; stage list unchanged (source_management_store stage constructs the store only)",
     "5": {

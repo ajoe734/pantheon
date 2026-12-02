@@ -1063,6 +1063,7 @@ class SourceIngestionRuntime:
         self._evidence_pg_initialized_repo_id: int | None = None
         self._evidence_pg_last_append_id: int = 0
         self._evidence_pg_last_count: int = 0
+        self._run_winner_records: dict[str, tuple[str, SourceRecord]] = {}
         self._latest_record_cache_key: Any | None = None
         self._latest_record_cache_records: tuple[SourceRecord, ...] = ()
         self._latest_record_cache_value: dict[str, SourceRecord] = {}
@@ -1686,39 +1687,39 @@ class SourceIngestionRuntime:
             _precomputed_latest_run=latest_run,
         )
 
-    RUN_OBSERVED_RECORD_PAGE = 200
+    def _note_run_winner_record(
+        self, connector_id: str, run_id: str, records: Sequence[SourceRecord]
+    ) -> None:
+        """Maintain the connector's receipt-bound freshness record from the run's own records.
 
-    def _connector_scoped_latest_record(
-        self, connector_id: str, *, config: Any, receipts: Sequence[IngestReceipt], runs: Sequence[Any]
-    ) -> SourceRecord | None:
-        """Newest-ranked source record of one connector from one bounded connector-scoped page.
-
-        Never calls the fleet freshness snapshot or the full source-record scan: the accepted run id
-        comes from the caller's connector-scoped receipts and the records from one page of at most
-        ``RUN_OBSERVED_RECORD_PAGE`` rows served by the connector page index.  A connector without a
-        bound tenant has no scoped read and returns None (the freshness rule then reads no record).
+        The existing rank (``_source_record_rank_key``) is applied to the records the finished run
+        produced, with that run as the accepted run, so no stored record is read.  The winner is kept
+        per connector (one slot) and is only consulted while its run is the latest completed one.
         """
-        from .pg_store import read_source_records_page
-        from .pipeline import _resolve_connector_tenant
-
-        latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
-        target_run = str(latest_completed.ingest_run_id) if latest_completed is not None else ""
-        connector = config.connector if config is not None else None
-        tenant = _resolve_connector_tenant(connector, runtime=self)
-        if not tenant:
-            return None
-        records, _ = read_source_records_page(
-            self.evidence_repository, tenant, connector_id=connector_id, limit=self.RUN_OBSERVED_RECORD_PAGE
-        )
+        if not records or not run_id:
+            return
         active_symbols = _active_contract_symbols()
         best: tuple[tuple[Any, ...], SourceRecord] | None = None
-        for record in records:
-            key = self._source_record_rank_key(record, target_run, active_symbols)
-            if best is None or key > best[0]:
-                best = (key, record)
-        return best[1] if best else None
+        from .pipeline import with_source_ingest_run
 
-    def record_run_observed_state(self, connector_id: str, *, run_status: str) -> bool:
+        for record in records:
+            # Rank the run's rows exactly as the durable projection will carry them.
+            stamped = with_source_ingest_run(record, run_id)
+            key = self._source_record_rank_key(stamped, run_id, active_symbols)
+            if best is None or key > best[0]:
+                best = (key, stamped)
+        if best is not None:
+            with self._registry_cache_lock:
+                self._run_winner_records[connector_id] = (run_id, best[1])
+
+    def record_run_observed_state(
+        self,
+        connector_id: str,
+        *,
+        run_status: str,
+        records: Sequence[SourceRecord] = (),
+        run_id: str = "",
+    ) -> bool:
         """Update the registered instance's observed state after one completed ingest run.
 
         One connector-scoped freshness read (the same ``_connector_freshness_summary_from_snapshot``
@@ -1727,18 +1728,22 @@ class SourceIngestionRuntime:
         """
         try:
             store = self.store
-            if not hasattr(store, "read_connector_freshness_snapshot"):
+            if not hasattr(store, "read_connector_latest_freshness_facts"):
                 return False
-            snapshot = store.read_connector_freshness_snapshot(connector_id)
+            if run_status == "completed":
+                self._note_run_winner_record(connector_id, run_id, records)
+            snapshot = store.read_connector_latest_freshness_facts(connector_id)
             runs = snapshot["runs"]
             receipts = tuple(_ordered_run_receipts(snapshot["receipts"], runs))
             latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
             config = self.connector_store.get_config(connector_id)
             latest_record = None
             if connector_id == "tw-twse-tpex-official-market" or connector_id in CHIP_PUBLICATION_SCHEDULES:
-                latest_record = self._connector_scoped_latest_record(
-                    connector_id, config=config, receipts=receipts, runs=runs
-                )
+                with self._registry_cache_lock:
+                    winner = self._run_winner_records.get(connector_id)
+                latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
+                if winner is not None and latest_completed is not None and winner[0] == latest_completed.ingest_run_id:
+                    latest_record = winner[1]
             freshness = self._connector_freshness_summary_from_snapshot(
                 connector_id,
                 connector_metadata=(config.connector.metadata if config is not None else {}),
