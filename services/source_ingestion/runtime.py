@@ -10,6 +10,7 @@ import atexit
 import fcntl
 import hmac
 import json
+import logging
 import os
 import re
 import threading
@@ -136,6 +137,7 @@ from .source_management_commands import (
     SourceCommandEngine,
     CommandPreconditionError,
     AdapterNotSupportedError,
+    record_run_observed_state,
 )
 from .api_models import (
     ConfigureConnectorRequest,
@@ -1677,6 +1679,53 @@ class SourceIngestionRuntime:
             _preordered_receipts=True,
             _precomputed_latest_run=latest_run,
         )
+
+    def record_run_observed_state(self, connector_id: str, *, run_status: str) -> bool:
+        """Update the registered instance's observed state after one completed ingest run.
+
+        One connector-scoped freshness read (the same ``_connector_freshness_summary_from_snapshot``
+        rule as health readback) and one bounded store write; never scans the management store.
+        Best effort: an observed-state failure must not fail the ingest that already finished.
+        """
+        try:
+            store = self.store
+            if not hasattr(store, "read_connector_freshness_snapshot"):
+                return False
+            snapshot = store.read_connector_freshness_snapshot(connector_id)
+            runs = snapshot["runs"]
+            receipts = tuple(_ordered_run_receipts(snapshot["receipts"], runs))
+            latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
+            config = self.connector_store.get_config(connector_id)
+            latest_record = None
+            if connector_id == "tw-twse-tpex-official-market" or connector_id in CHIP_PUBLICATION_SCHEDULES:
+                latest_record = self._latest_source_record_by_connector(
+                    receipts_by_connector={connector_id: receipts},
+                    runs_by_connector={connector_id: tuple(runs)},
+                    connector_ids=(connector_id,),
+                ).get(connector_id)
+            freshness = self._connector_freshness_summary_from_snapshot(
+                connector_id,
+                connector_metadata=(config.connector.metadata if config is not None else {}),
+                schedule=self.schedule_config_store.get_schedule(connector_id),
+                watermark=snapshot["watermarks"].get(connector_id),
+                runs=runs,
+                receipts=receipts,
+                now=datetime.now(timezone.utc),
+                latest_record=latest_record,
+                _preordered_receipts=True,
+                _precomputed_latest_run=latest_run,
+            )
+            return record_run_observed_state(
+                self.source_management_store,
+                connector_id=connector_id,
+                freshness=freshness,
+                run_status=run_status,
+            ) is not None
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "run-derived observed state update failed for %s", connector_id, exc_info=True
+            )
+            return False
 
     def _warm_snapshot_lookup(self) -> None:
         """Run the first due universe sweep once, before readiness, instead of inside the first lookup.

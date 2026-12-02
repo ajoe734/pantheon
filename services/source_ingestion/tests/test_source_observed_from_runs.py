@@ -1,0 +1,259 @@
+"""SRC-OBSERVED-STATE-FROM-RUNS-R2: completed ingest runs update the instance's observed state."""
+from __future__ import annotations
+
+import contextlib
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from services.source_ingestion.chip_publication_schedule import CHIP_PUBLICATION_SCHEDULES
+from services.source_ingestion.registry.data_source_registry import DataSourceEntryV2  # noqa: F401
+from services.source_ingestion.source_management_commands import (
+    RUN_DERIVED_REASON,
+    build_run_derived_observed_state,
+    record_run_observed_state,
+)
+from services.source_ingestion.source_management_import import import_configured_connectors
+from services.source_ingestion.source_management_models import (
+    CanaryState,
+    CredentialState,
+    EffectiveLifecycleState,
+    HealthState,
+    ReconciliationStatus,
+    SourceObservedState,
+    ValidationState,
+)
+from services.source_ingestion.source_management_store import (
+    JsonlSourceManagementStore,
+    PostgresSourceManagementStore,
+)
+from services.source_ingestion.tests.test_chip_readback_published_session_freshness import freshness
+from services.source_ingestion.tests.test_collector_outcome_truth import setup_governed_pipeline
+
+
+def _prior(instance_id: str, *, revision: int = 1, cred=CredentialState.CREDENTIAL_UNAVAILABLE, reasons=("source:legacy_projection",)):
+    return SourceObservedState(
+        source_instance_id=instance_id, desired_revision=1, observed_revision=revision,
+        reconciliation_status=ReconciliationStatus.DRIFTED, effective_lifecycle=EffectiveLifecycleState.ENABLED,
+        definition={"definition_id": "d", "deployment_sha": "sha", "state": "supported"},
+        credential_state=cred, validation_state=ValidationState.PASSED, canary_state=CanaryState.PASSED,
+        health_state=HealthState.DEGRADED,
+        freshness={"last_success_at": "2026-11-20T08:11:53Z", "watermark": None, "age_seconds": 1, "sla_seconds": 3600},
+        reasons=reasons, observed_at="2026-11-20T08:14:54Z",
+    )
+
+
+class _Inst:
+    data_source_id = "src-x"
+    definition_id = "d"
+
+
+class _Desired:
+    revision = 1
+    desired_lifecycle = "enabled"
+
+
+def _build(freshness_summary, run_status, prior=None):
+    return build_run_derived_observed_state(
+        prior=prior if prior is not None else _prior("src-x"),
+        desired=_Desired(), instance=_Inst(), freshness=freshness_summary, run_status=run_status,
+    )
+
+
+@pytest.mark.parametrize("connector_id", [c for c in CHIP_PUBLICATION_SCHEDULES if c.startswith("tw-taifex-")])
+def test_not_yet_published_chip_session_reads_healthy_not_degraded(connector_id):
+    now = datetime.fromisoformat("2026-11-30T23:40:00+00:00")  # Tuesday 07:40 Taipei, prior session pending
+    summary, _ = freshness(connector_id, now, "2026-11-27")
+    assert summary["status"] == "not_yet_published"
+    obs = _build(summary, "completed")
+    assert obs.health_state == HealthState.HEALTHY
+    assert "not_yet_published" in obs.reasons
+    assert obs.freshness["status"] == "not_yet_published"
+    assert obs.freshness["last_success_at"] == summary["last_success_at"]
+
+
+def test_provider_publication_late_reads_stale_with_named_reason():
+    connector_id = next(c for c in CHIP_PUBLICATION_SCHEDULES if c.startswith("tw-taifex-"))
+    summary, _ = freshness(connector_id, datetime.fromisoformat("2026-12-01T01:30:00+00:00"), "2026-11-27")
+    assert summary["status"] == "provider_publication_late"
+    obs = _build(summary, "completed")
+    assert obs.health_state == HealthState.STALE
+    assert "freshness_provider_publication_late" in obs.reasons
+
+
+def test_failed_run_reads_degraded_with_named_reason():
+    summary = {"status": "degraded", "last_typed_failure": {"code": "upstream_timeout", "category": "network"},
+               "latest_run": {"ingest_run_id": "run-9", "status": "failed", "finished_at": "2026-12-01T01:00:00Z"}}
+    obs = _build(summary, "failed")
+    assert obs.health_state == HealthState.DEGRADED
+    assert "run_failed:upstream_timeout" in obs.reasons
+    assert obs.last_run["ingest_run_id"] == "run-9"
+    assert obs.credential_state == CredentialState.CREDENTIAL_UNAVAILABLE  # a network failure proves nothing
+
+
+def test_completed_run_proves_credential_and_records_booleans_only():
+    obs = _build({"status": "fresh", "last_success_at": "2026-12-01T00:00:00Z"}, "completed")
+    assert obs.credential_state == CredentialState.READY
+    assert obs.usage["credential"] == {"required": True, "present": True, "valid": True}
+    not_required = _build({"status": "fresh"}, "completed", prior=_prior("src-x", cred=CredentialState.NOT_REQUIRED))
+    assert not_required.usage["credential"] == {"required": False, "present": True, "valid": None}
+
+
+def test_auth_failure_marks_credential_invalid():
+    obs = _build({"status": "degraded", "last_typed_failure": {"code": "401", "category": "auth"}}, "failed")
+    assert obs.credential_state == CredentialState.INVALID
+    assert obs.usage["credential"]["valid"] is False
+
+
+def test_revision_rewritten_in_place_after_first_run_derived_record():
+    first = _build({"status": "fresh"}, "completed", prior=_prior("src-x", revision=1))
+    assert first.observed_revision == 2 and RUN_DERIVED_REASON in first.reasons
+    second = _build({"status": "fresh"}, "completed", prior=first)
+    assert second.observed_revision == 2
+
+
+def _jsonl_store(tmp_path, cap=5):
+    return JsonlSourceManagementStore(tmp_path, max_observed_snapshots_per_instance=cap)
+
+
+def test_jsonl_run_writes_are_append_only_and_bounded(tmp_path):
+    store = _jsonl_store(tmp_path, cap=3)
+    obs = _prior("src-x", revision=1)
+    store.save_observed_snapshot(obs)
+    run_obs = _build({"status": "fresh"}, "completed", prior=obs)
+    path = tmp_path / "source_observed_snapshots.jsonl"
+    store.save_run_observed_snapshot(run_obs)
+    lines_after_one = len(path.read_text().splitlines())
+    for _ in range(50):
+        store.save_run_observed_snapshot(_build({"status": "fresh"}, "completed", prior=store.get_latest_observed_snapshot("src-x")))
+    assert len(store.list_observed_snapshots("src-x")) == 2  # legacy rev 1 + one run-derived rev
+    assert len(path.read_text().splitlines()) == lines_after_one + 50  # appends, never a rewrite per run
+    reopened = _jsonl_store(tmp_path, cap=3)
+    assert reopened.get_latest_observed_snapshot("src-x").observed_revision == 2
+
+
+def test_jsonl_compacts_after_append_bound(tmp_path, monkeypatch):
+    import services.source_ingestion.source_management_store as module
+
+    monkeypatch.setattr(module, "OBSERVED_FILE_COMPACT_AFTER_APPENDS", 10)
+    store = _jsonl_store(tmp_path)
+    obs = _build({"status": "fresh"}, "completed", prior=_prior("src-x"))
+    for _ in range(25):
+        store.save_run_observed_snapshot(obs)
+    lines = (tmp_path / "source_observed_snapshots.jsonl").read_text().splitlines()
+    assert len(lines) <= 11
+
+
+def test_jsonl_prunes_at_cap_when_commands_add_revisions(tmp_path):
+    store = _jsonl_store(tmp_path, cap=3)
+    prior = _prior("src-x", revision=1)
+    store.save_observed_snapshot(prior)
+    for _ in range(6):
+        run_obs = _build({"status": "fresh"}, "completed", prior=store.get_latest_observed_snapshot("src-x"))
+        store.save_run_observed_snapshot(run_obs)
+        cmd = _prior("src-x", revision=run_obs.observed_revision + 1)  # a command writes the next revision
+        store.save_observed_snapshot(cmd)
+    revs = [o.observed_revision for o in store.list_observed_snapshots("src-x")]
+    assert len(revs) == 3 and revs == sorted(revs, reverse=True)
+    assert _jsonl_store(tmp_path, cap=3).get_latest_observed_snapshot("src-x").observed_revision == revs[0]
+
+
+class _FakeConn:
+    def __init__(self, log):
+        self.log = log
+
+    def execute(self, sql, params=()):
+        self.log.append((" ".join(sql.split()), params))
+        return self
+
+
+def test_postgres_run_write_is_one_upsert_plus_capped_prune(monkeypatch):
+    store = PostgresSourceManagementStore("postgresql://localhost/test", bootstrap=False,
+                                          max_observed_snapshots_per_instance=7)
+    log: list = []
+
+    @contextlib.contextmanager
+    def fake_connect():
+        yield _FakeConn(log)
+
+    monkeypatch.setattr(store, "_connect", fake_connect)
+    store.save_run_observed_snapshot(_build({"status": "fresh"}, "completed"))
+    assert len(log) == 2  # O(1): no read, no scan
+    upsert, prune = log
+    assert upsert[0].startswith("INSERT INTO source_ingest.source_observed_snapshots")
+    assert "ON CONFLICT (source_instance_id, observed_revision) DO UPDATE" in upsert[0]
+    assert prune[0].startswith("DELETE FROM source_ingest.source_observed_snapshots")
+    assert prune[1][-1] == 7 and prune[1][0] == "src-x"
+
+
+def _hosted_runtime(tmp_path, monkeypatch):
+    runtime, connector, _ = setup_governed_pipeline(tmp_path, monkeypatch, "macro", producer=True)
+    runtime.schedule_config_store.upsert_schedule(connector.connector_id, interval_seconds=60, enabled=True)
+    import_configured_connectors(
+        management_store=runtime.source_management_store, connector_store=runtime.connector_store,
+        schedule_config_store=runtime.schedule_config_store, runtime=runtime, exclude_test_fixtures=False,
+    )
+    return runtime, connector
+
+
+def test_scheduled_run_updates_observed_state_through_store(tmp_path, monkeypatch):
+    from services.source_ingestion.api_models import RunScheduledRequest
+
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    store = runtime.source_management_store
+    instance = store.get_instance_by_connector_id(connector.connector_id)
+    before = store.get_latest_observed_snapshot(instance.data_source_id)
+    assert before is not None and RUN_DERIVED_REASON not in before.reasons
+    out = runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[connector.connector_id]))
+    assert not out["failed"], out
+    after = store.get_latest_observed_snapshot(instance.data_source_id)
+    assert RUN_DERIVED_REASON in after.reasons
+    run_id = out["ran"][0]["receipt"]["ingest_run_id"]
+    assert after.last_run["ingest_run_id"] == run_id
+    assert after.freshness["last_success_at"] == out["ran"][0]["receipt"]["finished_at"]
+    # Health follows the runtime's own freshness rule (fixture bundle rows carry an old source timestamp).
+    rule = runtime._connector_freshness_summary(connector.connector_id)
+    assert after.freshness["status"] == rule["status"]
+    expected = HealthState.STALE if rule["status"] in {"stale", "provider_publication_late"} else HealthState.HEALTHY
+    assert after.health_state == expected
+    assert after.observed_at >= before.observed_at
+    # Desired state untouched by a run.
+    assert store.get_desired_state(instance.data_source_id).revision == 1
+    # Second run rewrites the same record.
+    runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[connector.connector_id]))
+    again = store.get_latest_observed_snapshot(instance.data_source_id)
+    assert again.observed_revision == after.observed_revision
+    assert len(store.list_observed_snapshots(instance.data_source_id)) == 2
+
+
+def test_failed_post_processing_run_reads_degraded(tmp_path, monkeypatch):
+    import services.source_ingestion.pipeline as module
+
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "persist_latest_market_snapshots",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("fixture persistence failure")))
+    with pytest.raises(OSError):
+        runtime.pipeline.run_job(connector=connector, trace_id="t", trigger_type="scheduled",
+                                 fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="t"))
+    store = runtime.source_management_store
+    obs = store.get_latest_observed_snapshot(store.get_instance_by_connector_id(connector.connector_id).data_source_id)
+    assert obs.health_state == HealthState.DEGRADED
+    assert any(r.startswith("run_failed:") for r in obs.reasons)
+
+
+def test_unregistered_connector_is_a_no_op(tmp_path):
+    store = _jsonl_store(tmp_path)
+    assert record_run_observed_state(store, connector_id="nope", freshness={}, run_status="completed") is None
+
+
+def test_run_path_never_lists_or_reloads_management_store(tmp_path, monkeypatch):
+    runtime, connector = _hosted_runtime(tmp_path, monkeypatch)
+    store = runtime.source_management_store
+
+    def boom(*a, **k):
+        raise AssertionError("ingest path must not scan the management store")
+
+    for name in ("list_instances", "list_desired_states", "list_observed_snapshots", "reload"):
+        monkeypatch.setattr(store, name, boom)
+    assert runtime.record_run_observed_state(connector.connector_id, run_status="completed") is True

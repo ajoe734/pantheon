@@ -1280,6 +1280,21 @@ class JsonlIngestScheduleStore:
                 "watermarks": dict(self._watermarks),
             }
 
+    def read_connector_freshness_snapshot(self, connector_id: str) -> dict[str, Any]:
+        """Freshness inputs for one connector: no journal replay beyond the incremental tail."""
+
+        with exclusive_file_lock(self._lock_path, self._lock):
+            self._reload_if_changed_unlocked()
+            runs = tuple(run for run in self._runs.values() if run.connector_id == connector_id)
+            receipts = self._sort_receipts_unlocked(
+                receipt for receipt in self._receipts.values() if receipt.connector_id == connector_id
+            )
+            return {
+                "runs": runs,
+                "receipts": tuple(receipts),
+                "watermarks": {connector_id: self._watermarks[connector_id]} if connector_id in self._watermarks else {},
+            }
+
     def get_watermark(self, connector_id: str) -> SourceWatermark | None:
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()

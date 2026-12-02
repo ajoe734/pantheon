@@ -1286,6 +1286,9 @@ class IngestPipelineService:
                 evidence_refs,
                 future_tolerance_seconds=self.runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS,
             )
+            self.runtime.record_run_observed_state(
+                connector.connector_id, run_status=result.run.status.value
+            )
             if result.run.status.value == "completed":
                 post_processing_stage = "delivery_acknowledgement"
                 if result.collector_delivery is not None:
@@ -1301,6 +1304,7 @@ class IngestPipelineService:
                 typed_failure=post_processing_typed_failure(exc, stage=post_processing_stage),
                 future_tolerance_seconds=self.runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS,
             )
+            self.runtime.record_run_observed_state(connector.connector_id, run_status="failed")
             raise
         source_search_refresh: dict[str, Any] | None = None
         if result.run.status.value == "completed":

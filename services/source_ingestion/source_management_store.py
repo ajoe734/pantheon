@@ -46,6 +46,8 @@ def _utc_now() -> str:
 
 
 DEFAULT_MAX_OBSERVED_SNAPSHOTS_PER_INSTANCE = 100
+# Run-derived observed writes append one line each; compact the JSONL file after this many.
+OBSERVED_FILE_COMPACT_AFTER_APPENDS = 500
 
 
 def _resolve_max_observed_snapshots_per_instance(value: int | None = None) -> int:
@@ -180,6 +182,14 @@ class SourceManagementStore(ABC):
     def save_observed_snapshot(self, observed: SourceObservedState) -> None:
         """Save a source observed state snapshot."""
 
+    def save_run_observed_snapshot(self, observed: SourceObservedState) -> None:
+        """Bounded O(1) write of a run-derived observed record.
+
+        The caller reuses the instance's latest run-derived observed_revision, so this replaces
+        that one record instead of adding a revision. Backends override to avoid file rewrites.
+        """
+        self.save_observed_snapshot(observed)
+
     @abstractmethod
     def get_latest_observed_snapshot(self, source_instance_id: str) -> SourceObservedState | None:
         """Get most recent observed state snapshot for an instance."""
@@ -231,6 +241,7 @@ class JsonlSourceManagementStore(SourceManagementStore):
         self._canaries: dict[str, SourceCanaryResult] = {}  # canary_id -> canary
         self._canaries_by_instance: dict[str, list[str]] = {}  # instance_id -> [canary_id]
         self._observed: dict[str, dict[int, SourceObservedState]] = {}  # instance_id -> {obs_rev: state}
+        self._observed_appended_lines = 0
 
         self.reload()
 
@@ -613,6 +624,29 @@ class JsonlSourceManagementStore(SourceManagementStore):
                     f"{observed.source_instance_id}::{observed.observed_revision}",
                     observed.to_dict(),
                 )
+
+    def save_run_observed_snapshot(self, observed: SourceObservedState) -> None:
+        """Append-only replace of one (instance, revision) record; the loader keeps the last line.
+
+        The file is compacted once appended lines exceed a fixed bound, so a run never rewrites it.
+        """
+        with self._thread_lock:
+            rev_map = self._observed.setdefault(observed.source_instance_id, {})
+            rev_map[observed.observed_revision] = observed
+            if self._prune_observed_in_memory_unlocked():
+                self._rewrite_observed_file_unlocked()
+                self._observed_appended_lines = 0
+                return
+            self._append_line(
+                self._observed_path,
+                "source_observed_snapshot",
+                f"{observed.source_instance_id}::{observed.observed_revision}",
+                observed.to_dict(),
+            )
+            self._observed_appended_lines += 1
+            if self._observed_appended_lines > OBSERVED_FILE_COMPACT_AFTER_APPENDS:
+                self._rewrite_observed_file_unlocked()
+                self._observed_appended_lines = 0
 
     def get_latest_observed_snapshot(self, source_instance_id: str) -> SourceObservedState | None:
         with self._thread_lock:
