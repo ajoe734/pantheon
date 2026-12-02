@@ -1137,7 +1137,8 @@ def build_postgres_event_reader(
         sql = (f"WITH history AS (SELECT event_id, payload, ingested_seq, created_at FROM {table}"
                " WHERE event_type IN ('paper_fill_simulated', 'paper_futures_settled')"
                " AND (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
-               " AND COALESCE(payload->>'binding_id', payload->>'runtime_binding_id', payload->'metadata'->>'binding_id') = ANY($1::text[])),"
+               " AND (payload->>'binding_id' = ANY($1::text[]) OR payload->>'runtime_binding_id' = ANY($1::text[])"
+               " OR payload->'metadata'->>'binding_id' = ANY($1::text[]))),"
                f" anchors AS (SELECT DISTINCT ON (payload->>'binding_id') event_id, payload, ingested_seq, created_at FROM {table}"
                " WHERE event_type = 'pnl_snapshot'"
                " AND (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
@@ -1211,6 +1212,8 @@ class CanonicalFillHistoryReader:
             return {'complete': False, 'reason': reason}
         try:
             identity = paper_account_identity(binding)
+            if identity['tenant_id'] == 'tenant-capacity':
+                return incomplete('paper_account_history_retention_not_guaranteed')
             lineage = verified_paper_account_lineage(binding, bindings)
             ids = [item['binding_id'] for item in lineage]
             source = getattr(self._binding_events, 'paper_account_snapshot', None)
@@ -1222,6 +1225,9 @@ class CanonicalFillHistoryReader:
             rows = snapshot.get('events')
             if not isinstance(rows, list) or len(rows) >= 5000:
                 return incomplete('paper_account_history_page_limit')
+            if not rows and len(lineage) == 1:
+                return {'complete': True, 'initial_cash': None, 'unfunded': True, 'events': [],
+                        'paper_account': identity, 'binding_lineage': ids, 'bindings': lineage}
             seen, cash_values, fills, checkpoints = set(), set(), [], {}
             for event in rows:
                 meta = event.get('metadata') or {}
@@ -1252,6 +1258,8 @@ class CanonicalFillHistoryReader:
                     return incomplete('paper_account_futures_recovery_requires_settlement_history')
                 elif kind == 'pnl_snapshot':
                     metrics = event.get('metrics') or {}
+                    if meta.get('paper_account') not in (None, identity):
+                        return incomplete('paper_account_history_identity_mismatch')
                     cash_values.add(float(metrics['initial_cash']))
                     count = metrics.get('fill_count')
                     if isinstance(count, bool) or not isinstance(count, int) or count < 0:

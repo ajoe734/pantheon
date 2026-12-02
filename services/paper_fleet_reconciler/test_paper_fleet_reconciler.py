@@ -459,7 +459,9 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
         )
         state_path = Path(env["PANTHEON_PERFORMANCE_STATE_PATH"])
         self.assertEqual(state_path.parent, Path("/data/runtime/paper-performance"))
-        self.assertTrue(state_path.name.startswith("binding-safe-001-"))
+        self.assertTrue(state_path.name.startswith("paper-account-"))
+        self.assertEqual(env['PANTHEON_PAPER_ACCOUNT_LEDGER'], '1')
+        self.assertIn('binding-safe-001-', env['PANTHEON_LIFECYCLE_OUTBOX_PATH'])
         self.assertEqual(state_path.suffix, ".json")
 
     def test_retired_binding_state_removed_only_when_nothing_pending(self) -> None:
@@ -553,7 +555,9 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
             for binding_id in hostile_ids
         }
 
-        self.assertEqual(len(state_paths), len(hostile_ids))
+        # A binding id, even a hostile one, never creates a second book for
+        # the same account. Outbox filenames remain independently path-safe.
+        self.assertEqual(len(state_paths), 1)
         for state_path in state_paths:
             self.assertEqual(state_path.parent, state_root)
             self.assertNotIn("..", state_path.name)
@@ -884,6 +888,9 @@ class TestPaperFleetMinimumFunctionalClosure(unittest.TestCase):
             def list_all(self):
                 return [dict(binding)]
 
+            def list_by_pool(self, pool_id):
+                return [dict(binding)]
+
         class _TelemetryCapture:
             enabled = True
 
@@ -981,8 +988,15 @@ class TestPaperFleetMinimumFunctionalClosure(unittest.TestCase):
                 def _spawn(self, binding_id, port, env):  # noqa: ANN001
                     test_case.assertEqual(binding_id, binding["binding_id"])
                     worker_env = dict(env)
+                    worker_env['PANTHEON_TELEMETRY_URL'] = 'http://telemetry.test'
                     captured_envs.append(worker_env)
-                    with patch.dict(os.environ, worker_env, clear=False):
+                    from io import BytesIO
+                    from services.execution.lean_runtime.paper_runtime import paper_account_identity
+                    history = {'complete': True, 'initial_cash': None, 'unfunded': True, 'events': [],
+                               'paper_account': paper_account_identity(binding),
+                               'binding_lineage': [binding_id], 'bindings': [dict(binding)]}
+                    with patch.dict(os.environ, worker_env, clear=False), patch('urllib.request.urlopen',
+                            side_effect=lambda *a, **kw: BytesIO(json.dumps(history).encode())):
                         service = PaperRuntimeService(
                             store=store,
                             identity=RuntimeIdentity.from_env(worker_env),
@@ -3787,7 +3801,7 @@ class TestPaperFleetReconcilerDynamicBearerAuth(unittest.TestCase):
 
         self.assertEqual(recon._token, "")
         self.assertEqual(recon._runtime_manager_headers(), {})
-        env = recon._build_worker_env({"binding_id": "b-test"})
+        env = recon._build_worker_env(_make_binding('b-test'))
         self.assertEqual(env["PANTHEON_RUNTIME_BINDING_ID"], "b-test")
 
         recon._token = "custom-static-token"

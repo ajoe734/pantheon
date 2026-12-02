@@ -3105,6 +3105,75 @@ class PaperExecutionInputHardeningTest(unittest.TestCase):
 
 
 class PaperAccountCarryTest(unittest.TestCase):
+    def test_production_boot_reads_once_and_failure_preserves_account_bytes(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename, paper_account_identity
+        bindings = self.bindings()
+        binding = bindings[-1]
+        history = {'complete': True, 'events': [self.fill('old:1', 'old', 1, 6, 100, 1)],
+                   'initial_cash': 100000, 'paper_account': paper_account_identity(binding),
+                   'binding_lineage': ['old', 'new']}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'PANTHEON_TENANT_ID': 'tenant-a'}):
+            path = Path(directory) / paper_account_state_filename(binding)
+            service = PaperRuntimeService.__new__(PaperRuntimeService)
+            service._algo = PaperExecutionAlgorithm(state_path=path)
+            service._identity = SimpleNamespace(runtime_id='runtime-a', capital_pool_id='pool-a', telemetry_url='http://telemetry')
+            service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda pid: bindings)
+            service._account_ledger_enabled = True
+            service._account_adoption_attempt = None
+            with patch('urllib.request.urlopen', side_effect=lambda *a, **kw: BytesIO(json.dumps(history).encode())) as source:
+                self.assertTrue(service._bind_performance_ledger(binding), service._algo.performance_ledger())
+                self.assertTrue(service._bind_performance_ledger(binding))
+                self.assertEqual(source.call_count, 1)
+            before = path.read_bytes()
+            service._algo = PaperExecutionAlgorithm(state_path=path)
+            service._account_adoption_attempt = None
+            with patch('urllib.request.urlopen', side_effect=lambda *a, **kw: BytesIO(json.dumps({
+                'complete': False, 'reason': 'paper_account_history_page_limit'}).encode())) as source:
+                self.assertFalse(service._bind_performance_ledger(binding))
+                self.assertFalse(service._bind_performance_ledger(binding))
+                self.assertEqual(source.call_count, 1)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(service._algo._state_binding_error, 'paper_account_history_page_limit')
+
+    def test_settled_predecessor_sell_consumed_by_successor_closes_long(self):
+        from services.execution.lean_runtime.test_paper_signal_producer import retirement_r2_case
+        from services.execution.lean_runtime.signal_consumer import SignalConsumer
+        producer, stores, old, new, pending = retirement_r2_case(with_replacement_decision=False)
+        # The recorded parked decision is released by the real producer into
+        # the successor queue. Make it a close of the predecessor's six shares.
+        pending[0]['decision_out'].update(action='SELL', direction='SHORT', quantity=6)
+        pending[0]['decision_out']['metadata']['target_notional'] = 0
+        stores[old['binding_id']]._decision_records[pending[0]['decision_id'] + '#intraday-pending'] = pending[0]
+        self.assertEqual(producer.tick([new, old], '2026-12-02T09:00:00Z')[old['binding_id']], 1)
+        queued = stores[new['binding_id']].get_pending()
+        self.assertEqual(queued[0]['binding_id'], new['binding_id'])
+        for signal in queued:
+            stores[new['binding_id']].enqueue(signal)
+        identity = {key: old[key] for key in ('runtime_id', 'capital_pool_id', 'deployment_mode')}
+        identity['tenant_id'] = old.get('tenant_id') or 'default'
+        old.update(identity)
+        new.update(identity)
+        symbol = queued[0]['symbol']
+        fill = self.fill('original-long', old['binding_id'], 1, 6, 100, 1)
+        fill.update({key: identity[key] for key in ('tenant_id', 'runtime_id', 'capital_pool_id')})
+        fill['metadata']['symbol'] = symbol
+        with tempfile.TemporaryDirectory() as directory:
+            observed = []
+            algo = PaperExecutionAlgorithm(state_path=Path(directory) / 'book.json', event_sink=observed.append,
+                                           in_process_broker=True)
+            self.assertTrue(algo.BindPerformanceAccount(new, [old, new], history={
+                'complete': True, 'events': [fill], 'initial_cash': 100000}), algo.performance_ledger())
+            consumer = SignalConsumer(store_client=stores[new['binding_id']], binding_id=new['binding_id'],
+                                      runtime_id=new['runtime_id'], capital_pool_id=new['capital_pool_id'])
+            algo.BindRuntimeBinding(new)
+            consumer.drain(algo=algo)
+            consumer.flush_rebalance(queued[0]['run_id'], algo)
+            self.assertEqual(algo._fill_count, 2, [(e.event_type, e.metadata.get('noop_reason'),
+                e.metadata.get('execution_error_message')) for e in observed])
+            self.assertFalse(any(abs(row['quantity']) > 1e-12 for row in algo.performance_ledger()['positions']))
+
     @staticmethod
     def bindings():
         identity = {"tenant_id": "tenant-a", "runtime_id": "runtime-a",
@@ -4052,6 +4121,7 @@ class TestPaperRuntimeObservabilityEnvelope(unittest.TestCase):
         binding = {
             "binding_id": "b-test",
             "runtime_id": "rt-test",
+            "deployment_mode": "paper",
             "plan_id": "p-test",
             "artifact_id": "art-test",
             "artifact_version": "1.0",

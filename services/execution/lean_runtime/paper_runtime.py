@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import sys
 import tempfile
@@ -119,6 +120,9 @@ def paper_account_identity(binding: Mapping[str, Any]) -> dict[str, str]:
         field: str(binding.get(field) or metadata.get(field) or "").strip()
         for field in ("tenant_id", "runtime_id", "capital_pool_id", "deployment_mode")
     }
+    if any(binding.get(key) and metadata.get(key) and binding[key] != metadata[key]
+           for key in identity):
+        raise ValueError('paper_account_conflicting_identity')
     # Runtime-manager's default tenant is explicit in the worker environment.
     identity["tenant_id"] = identity["tenant_id"] or os.getenv("PANTHEON_TENANT_ID", "default")
     if not all(identity.values()) or identity["deployment_mode"] != "paper":
@@ -141,7 +145,12 @@ def verified_paper_account_lineage(
     A truncated catalog, rollback, cycle, or disconnected account fails closed.
     """
     identity = paper_account_identity(binding)
-    by_id = {str(item["binding_id"]): dict(item) for item in bindings}
+    by_id = {}
+    for item in bindings:
+        bid = item.get('binding_id')
+        if not isinstance(bid, str) or not bid or bid in by_id:
+            raise ValueError('paper_account_binding_catalog_duplicate_or_invalid')
+        by_id[bid] = dict(item)
     current = by_id.get(str(binding.get("binding_id") or ""))
     if current is None or paper_account_identity(current) != identity:
         raise ValueError("paper_account_binding_catalog_missing")
@@ -158,6 +167,8 @@ def verified_paper_account_lineage(
         metadata = current.get("metadata") or {}
         parent_id = metadata.get("replacement_parent_binding_id")
         if not parent_id:
+            if metadata.get('replacement_kind'):
+                raise ValueError('paper_account_forward_lineage_unverified')
             break
         parent = by_id.get(str(parent_id))
         if (metadata.get("replacement_kind") != "forward" or parent is None
@@ -5903,7 +5914,7 @@ class PaperExecutionAlgorithm:
             else:
                 # Keep the live cash/PnL/marks and outboxes. Adoption only
                 # changes ownership after validating forward lineage.
-                if ids[-1] != self._performance_binding_id and self._pending_performance_pair:
+                if ids[-1] != self._performance_binding_id and (self._pending_performance_pair or self._pending_fill_publications):
                     raise ValueError("paper_account_adoption_has_pending_performance_pair")
                 checkpoint = (self._paper_account, self._binding_lineage,
                               self._performance_binding_id, self._instrument_positions)
@@ -6881,6 +6892,8 @@ class PaperExecutionAlgorithm:
                            fill_replay=self._fill_replay)
         try:
             serialized = json.dumps(payload, sort_keys=True, allow_nan=False)
+            if self._paper_account is not None and len(serialized.encode('utf-8')) > 8 * 1024 * 1024:
+                raise ValueError('paper_account_ledger_byte_limit')
             atomic_write_text(self._state_path, serialized)
             self._state_error = None
             return True
@@ -8010,7 +8023,7 @@ class PaperRuntimeService:
         # immutable member histories under the persona identity across replacements, also when the
         # reconciler sets a per-binding PANTHEON_PERFORMANCE_STATE_PATH (hosted): one book file per
         # persona, never one per binding (MEMBER-BOOK-ADMISSION-GAP-FILL-20261126).
-        if not configured_lifecycle_path and self._identity.persona_id:
+        if (not configured_lifecycle_path or _as_bool(os.getenv('PANTHEON_PAPER_ACCOUNT_LEDGER'))) and self._identity.persona_id:
             import hashlib
             from services.execution.lean_runtime.member_virtual_book import (
                 governed_admission_replay_source,
@@ -8190,7 +8203,9 @@ class PaperRuntimeService:
             # Never erase unpublished predecessor fills or an undecodable book.
             # Binding outbox delivery retains its existing owner and retry path.
             for item in lineage:
-                legacy_name = ''.join(c if c.isalnum() or c in {'-', '_', '.'} else '_' for c in item['binding_id']) + '.json'
+                legacy_id = item['binding_id']
+                slug = (re.sub(r'[^A-Za-z0-9._-]+', '-', legacy_id).strip('._-') or 'binding')[:48]
+                legacy_name = f"{slug}-{hashlib.sha256(legacy_id.encode()).hexdigest()[:12]}.json"
                 legacy = path.parent / legacy_name
                 for candidate, keys in ((legacy, ('pending_fill_publications', 'pending_performance_pair')),
                                         (legacy.with_name(legacy.name + '.lifecycle-outbox.json'), ('pending',))):
@@ -8222,6 +8237,19 @@ class PaperRuntimeService:
             if (history.get('paper_account') != identity
                     or history.get('binding_lineage') != [item['binding_id'] for item in lineage]):
                 raise ValueError('paper_account_history_lineage_mismatch')
+            if history.get('unfunded') is True:
+                if len(lineage) != 1 or history.get('events') != [] or self._algo._fill_count:
+                    raise ValueError('paper_account_unfunded_history_conflict')
+                if self._algo._starting_cash_resolved:
+                    history['initial_cash'] = self._algo._initial_cash
+                else:
+                    # A genuinely new, fill-free account uses the existing pool
+                    # funding contract, isolated so refusal never writes a book.
+                    funding = PaperExecutionAlgorithm(capital_pool_id=identity['capital_pool_id'],
+                        capital_pool_reader=self._algo._capital_pool_reader)
+                    funding.BindRuntimeBinding(binding)
+                    funding._ensure_starting_cash()
+                    history['initial_cash'] = funding._initial_cash
             ok = self._algo.BindPerformanceAccount(binding, catalog, history=history)
             self._account_adoption_attempt = (binding_id, ok)
             return ok
