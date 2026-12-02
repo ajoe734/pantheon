@@ -111,8 +111,8 @@
   },
   "runtime_budget": {
     "inventory_bytes_before": 42766,
-    "inventory_bytes_after": 116996,
-    "note": "Larger because 296 non-reader rows replace one digest; that is the price of per-site rows that do not conflict. Rows are one line each.",
+    "inventory_bytes_after": 119159,
+    "note": "Larger because 305 non-reader rows replace one digest; that is the price of per-site rows that do not conflict. Rows are one line each.",
     "guard_test_seconds_before": 34.3,
     "guard_test_seconds_after": 33.8,
     "machine": "same worker VM, test_repository_readers_are_covered_by_build_input_inventory alone, repository scan dominates; full scripts/test_auto_deploy_dev_pair.py 42.4s before (231 tests) and 48.6s after (238 tests, includes the five-merge replay).",
@@ -120,8 +120,9 @@
   },
   "tests": {
     "before": "231 passed",
-    "after": "239 passed",
+    "after": "240 passed",
     "added": [
+      "test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope (review R1 reader position vs definitions, R2 branch arm identity, R3 comprehension lexical scope)",
       "test_real_20261201_merges_no_longer_change_site_fingerprints[5 merges]",
       "test_site_fingerprint_binds_statement_and_names_it_uses_only",
       "test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
@@ -141,7 +142,7 @@
   "review_repair_r1_r2": {
     "R1": "definitions now carry enclosing control-flow headers and are hashed in source order (outer scope first), so swapped root reassignments and if False/True guards change the fingerprint",
     "R2": "shell fingerprint follows variable definitions transitively and keeps file order",
-    "inventory": "fingerprints regenerated for 18 retained + 296 non-reader rows (row counts unchanged)",
+    "inventory": "fingerprints regenerated for 18 retained + 305 non-reader rows (row counts unchanged)",
     "regression": "test_site_fingerprint_preserves_binding_order_and_control_dependencies"
   }
 }

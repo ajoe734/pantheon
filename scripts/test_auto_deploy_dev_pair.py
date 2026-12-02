@@ -645,7 +645,40 @@ def _uses(nodes):
     return names
 
 
-def _scope_definitions(scope):
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)
+
+
+def _stores(node):
+    """Names bound in the enclosing scope by ``node``: comprehension and lambda targets are lexically
+    scoped to the comprehension and do not bind here (a walrus inside one does)."""
+    if isinstance(node, _COMPREHENSIONS):
+        for n in ast.walk(node):
+            if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+                yield n.target.id
+        return
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+        yield node.id
+    for child in ast.iter_child_nodes(node):
+        yield from _stores(child)
+
+
+def _arm_guards(node, parents):
+    """Control-flow edges from the enclosing scope down to ``node``: for every enclosing block
+    statement/handler/case its header plus the arm (body/orelse/handlers/finalbody/...) taken."""
+    chain = []
+    while node in parents:
+        parent = parents[node]
+        if isinstance(parent, _SCOPES) or isinstance(parent, ast.Module):
+            break
+        if _is_block(node) and _is_block(parent):
+            arm = next(f for f, v in ast.iter_fields(parent)
+                       if node is v or (isinstance(v, list) and any(node is i for i in v)))
+            chain.append((_header_dump(parent) + "@" + arm, _uses(_header_nodes(parent))))
+        node = parent
+    return tuple(reversed(chain))
+
+
+def _scope_definitions(scope, parents):
     """name -> [(definition text, names it uses)] for every binding made directly in this scope:
     parameters, assignment/for/with/walrus targets, imports (the alias binding the name only) and,
     for a class, ``self.attr = ...`` stores in its methods."""
@@ -667,8 +700,9 @@ def _scope_definitions(scope):
             parts = [n for n in (arg.annotation, default) if n is not None]
             add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts), scope.lineno)
 
-    def visit(node, guards=()):
+    def visit(node):
         for child in ast.iter_child_nodes(node):
+            guards = _arm_guards(child, parents) if isinstance(child, ast.stmt) else ()
             if isinstance(child, _SCOPES):
                 if isinstance(scope, ast.ClassDef):
                     # Methods of the class assign self.attr; everything else is its own scope.
@@ -688,13 +722,12 @@ def _scope_definitions(scope):
                             f":{alias.name} as {alias.asname}", set(), child.lineno, guards)
                 else:
                     text, header = _header_dump(child), _header_nodes(child)
-                    stored = {n.id for top in header for n in ast.walk(top)
-                              if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+                    stored = {name for top in header for name in _stores(top)}
                     for name in stored:
                         add(name, text, _uses(header), child.lineno, guards)
-                visit(child, guards + ((text, _uses(header)),) if not isinstance(child, (ast.Import, ast.ImportFrom)) else guards)
+                visit(child)
             else:
-                visit(child, guards)
+                visit(child)
 
     visit(scope)
     return definitions
@@ -710,7 +743,7 @@ def _fingerprinter(tree, parents):
 
     def defs_of(scope):
         if scope not in definitions:
-            definitions[scope] = _scope_definitions(scope)
+            definitions[scope] = _scope_definitions(scope, parents)
         return definitions[scope]
 
     def fingerprint(node):
@@ -736,10 +769,13 @@ def _fingerprinter(tree, parents):
                 found = defs_of(scopes[index]).get(name)
                 if found:
                     for line, text, used in found:
-                        texts.add((scopes[index].lineno if index < len(scopes) - 1 else 0, line, text))
+                        # Same-scope definitions are tagged with their position relative to the reader.
+                        place = ("before " if (line, 0) < (statement.lineno, 0) else "after ") if index == 0 and line else ""
+                        texts.add((scopes[index].lineno if index < len(scopes) - 1 else 0, line, place + text))
                         queue.extend((n, index) for n in used)
                     break
-        payload = _header_dump(statement) + "\n--\n" + "\n".join(t[2] for t in sorted(texts, key=lambda t: (t[0], t[1], t[2])))
+        own = "\n".join(g[0] for g in _arm_guards(statement, parents))
+        payload = own + "\n" + _header_dump(statement) + "\n--\n" + "\n".join(t[2] for t in sorted(texts, key=lambda t: (t[0], t[1], t[2])))
         cache[statement] = sha256(payload.encode()).hexdigest()
         return cache[statement]
 
@@ -2209,3 +2245,20 @@ def test_site_fingerprint_preserves_binding_order_and_control_dependencies():
     assert prints("scripts/x.sh", shell_a) != prints("scripts/x.sh", shell_b)
     shell_c = "DIR=$BASE\nBASE=/data\nfind $DIR -name '*.py'\n"
     assert prints("scripts/x.sh", shell_a) != prints("scripts/x.sh", shell_c)
+
+
+def test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    # R1: the walk's root is reassigned after the reader instead of before it.
+    before = head + "def f():\n    root = Path('/data')\n    files = list(root.glob('*.py'))\n    root = Path('/app/services')\n    return files\n"
+    after = head + "def f():\n    root = Path('/data')\n    root = Path('/app/services')\n    files = list(root.glob('*.py'))\n    return files\n"
+    assert prints(before) != prints(after)
+    # R2: the retargeting assignment moves from the taken arm to the other arm.
+    body = head + "def f():\n    root = Path('/data')\n    if True:\n        root = Path('/app/services')\n    else:\n        pass\n    return list(root.glob('*.py'))\n"
+    orelse = head + "def f():\n    root = Path('/data')\n    if True:\n        pass\n    else:\n        root = Path('/app/services')\n    return list(root.glob('*.py'))\n"
+    assert prints(body) != prints(orelse)
+    # R3: a comprehension target does not shadow the module binding.
+    module = head + "root = Path('/data')\ndef read():\n    unused = [root for root in []]\n    return list(root.glob('*.py'))\n"
+    assert prints(module) != prints(module.replace("/data", "/app/services"))
