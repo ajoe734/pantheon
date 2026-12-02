@@ -4,9 +4,9 @@
   "reviewer": "Claude",
   "register_class": "RC2",
   "coordination_owner": "persona-loop owner 77b586b6",
-  "implementation_stage": "account_summary_source_anchored_ci_fixture_scope_hold",
+  "implementation_stage": "account_summary_source_and_authorized_integration_fixtures",
   "delivery": {
-    "source": "Draft PR #8274 now includes the authorized RuntimeSummaryProjectionStore and HTTP read-path source. Do not integrate: two existing CI fixtures outside the artifact contract require alignment before independent Claude review.",
+    "source": "Existing PR #8274 includes account ledger and summary recovery plus the two integration fixtures authorized by Human/Ops on 2026-12-02. Independent Claude exact-head review and canonical integration remain required.",
     "anchor": "4e1077f0d",
     "merged": false,
     "hosted": "not deployed; no hosted acceptance performed",
@@ -19,7 +19,9 @@
       "11c4f95d8",
       "7a6f6a736",
       "849ae0fe5",
-      "33d3a7d1d"
+      "33d3a7d1d",
+      "a94e33ad9670e6bf9f83407cf9bbd4fe2f43bd4d",
+      "978814a36"
     ]
   },
   "implemented": [
@@ -43,23 +45,23 @@
     "Complete source candidates are folded in a pathless temporary projection only after strict account replay validates every event. Partial/duplicate/gapped/unreadable histories produce a named refusal and no partial holdings. A snapshot behind the already-projected fill count is refused rather than moving the book backwards.",
     "Recovered IDs prevent replayed legacy fills being counted again. A separate account-global contiguous watermark and bounded out-of-order counts keep live retries idempotent even when cost availability is withheld. Missing fills keep positions unavailable until the gap is filled.",
     "The deployable Telemetry service bootstrap wires the strict reader into its summary store. HTTP tests prove both runtime summary GET routes expose carried counts/holdings/cash without an additional durable read.",
-    "The account probe now returns exit 77 with a typed unverifiable result when invoked by the release stage without read-only account inputs. Runtime replay imports are lazy in the probe, so a missing mount cannot turn into a dependency/argument failure. Exit 77 is pending acceptance, not a passing hosted witness."
+    "The account probe now returns exit 77 with a typed unverifiable result when invoked by the release stage without read-only account inputs. Runtime replay imports are lazy in the probe, so a missing mount cannot turn into a dependency/argument failure. Exit 77 is pending acceptance, not a passing hosted witness.",
+    "The existing three-persona member-book retirement regression now requires byte-for-byte preservation of each unadopted predecessor ledger while still requiring drained outbox removal, legacy member-book survival, full admission replay and all recorded marks. No member-book assertion was relaxed.",
+    "The existing acceptance-stage repository inventory includes the account probe. With read-only account inputs absent it asserts skipped, exit 77, the exact task owner and the named unavailable-input reason. Historical persona-day exclusion and all other stage assertions remain unchanged. Only test fixtures changed in this handback; no runtime or pipeline behavior changed."
   ],
   "not_implemented": [
-    "Two source integration fixture updates are blocked by the current exact artifact contract: services/execution/lean_runtime/test_member_virtual_book.py and scripts/test_dev_acceptance_stage.py. Both failures reproduce locally and in the existing PR CI. The former expects deletion of an unadopted predecessor ledger, contrary to original account safety acceptance; the latter has a fixed probe list missing this task probe. No production safety rule or CI check was weakened to satisfy them.",
     "Hosted read-only evidence for the three named accounts after an authorized Root deployment, and exact successor cash/holdings equality to predecessor at retired_at on the next natural replacement. No deployment or hosted account operation is authorized or performed in this worker turn.",
     "Full futures settlement/margin replay is deliberately refused with paper_account_futures_recovery_requires_settlement_history, including when settlement rows are present but cannot prove complete policy state. No partial funded futures book is created.",
     "Automatic whole-runtime deletion is not inferred from binding retirement. Account files are retained until separately verified whole-runtime retirement and operator/storage-owner cleanup."
   ],
   "blocker": {
+    "status": "resolved",
     "kind": "artifact_contract_scope",
-    "required_actor": "Human/Ops",
-    "reason": "The authorized summary read path is implemented and locally verified. Required CI still fails in two existing test fixtures outside the exact contract; source admission and independent review remain held.",
-    "required_artifacts": [
+    "resolution": "Human/Ops granted both exact fixture paths and reopened the existing task on 2026-12-02 at 19:49Z. Both authorized fixtures now pass locally; source still requires independent Claude review and canonical integration.",
+    "resolved_artifacts": [
       "services/execution/lean_runtime/test_member_virtual_book.py",
       "scripts/test_dev_acceptance_stage.py"
-    ],
-    "resume": "RC2 persona-loop owner 77b586b6 reconciles these two narrow integration test artifacts with their current owners; Human/Ops grants artifact-contract for this same task and reopens it. Preserve original acceptance, original draft PR #8274, reviewer Claude, all prior residuals and the three named hosted witnesses plus next natural successor equality. Then align the fixtures, rerun their suites, and hand off the exact source head through the governed command root. No duplicate task, hosted repair, deployment, credential or capital change is requested."
+    ]
   },
   "validation": [
     {
@@ -116,6 +118,21 @@
       "command": "timeout 30s <worker-test-python>/bin/python3 -c <offline account-summary measurement using TestPaperAccountSummaryCarry fixture>",
       "exit_code": 0,
       "result": "One-symbol, two-binding, one-fill account facts serialize to 797 B; entire summary 4782 B; one durable history read, zero new files. Offline measurement, not hosted size evidence."
+    },
+    {
+      "command": "timeout 90s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "result": "96 passed, 1 warning, 6 subtests passed in 30.18s. Both formerly failing fixtures and their complete files pass. Bounded foreground batch; terminal output collected."
+    },
+    {
+      "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
+      "exit_code": 0,
+      "result": "325 passed, 2 skipped, 76 subtests passed in 30.78s. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+    },
+    {
+      "command": "timeout 300s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/execution",
+      "exit_code": 0,
+      "result": "1074 passed, 13 skipped, 103 warnings, 124 subtests passed in 229.58s. Complete execution suite includes runtime account carry, producer settlement, member-book and retired outbox regressions. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
     }
   ],
   "runtime_budget": {
@@ -145,7 +162,7 @@
     },
     {
       "finding": "RuntimeSummaryProjectionStore explicitly clears metrics/positions/history when a runtime changes binding (runtime_summary.py around 1197). Account persistence alone therefore does not prove the BFF executed-trade count and portfolio views retain account history.",
-      "disposition": "Original RC2 handback scope was authorized 2026-12-02. Source now rebuilds complete verified account facts into this exact read path and HTTP regressions pass. Hosted BFF and next replacement witnesses remain required; CI fixture hold below prevents review admission."
+      "disposition": "Original RC2 handback scope was authorized 2026-12-02. Source now rebuilds complete verified account facts into this exact read path and HTTP regressions pass. Hosted BFF and next replacement witnesses remain required; the two authorized CI fixture corrections now pass locally."
     },
     {
       "finding": "A cash-share fill-only replay cannot reconstruct futures session settlements/margin changes. The core refuses stock_future recovery with paper_account_futures_recovery_requires_settlement_history rather than inventing a book.",
@@ -160,13 +177,13 @@
       "disposition": "Retain shared account files safely; storage budget records no automatic retirement pruning or global account count cap. Persona-loop RC2 owner governs eventual whole-runtime cleanup; this task never deletes a live/unadopted account."
     },
     {
-      "finding": "Two source integration fixture updates are blocked by the current exact artifact contract: services/execution/lean_runtime/test_member_virtual_book.py and scripts/test_dev_acceptance_stage.py. Both failures reproduce locally and in the existing PR CI. The former expects deletion of an unadopted predecessor ledger, contrary to original account safety acceptance; the latter has a fixed probe list missing this task probe. No production safety rule or CI check was weakened to satisfy them.",
-      "disposition": "RC2 persona-loop owner 77b586b6 reconciles these two narrow integration test artifacts with their current owners; Human/Ops grants artifact-contract for this same task and reopens it. Preserve original acceptance, original draft PR #8274, reviewer Claude, all prior residuals and the three named hosted witnesses plus next natural successor equality. Then align the fixtures, rerun their suites, and hand off the exact source head through the governed command root. No duplicate task, hosted repair, deployment, credential or capital change is requested."
+      "finding": "Prior PR heads failed the member-book unadopted-ledger deletion expectation and the fixed acceptance-stage probe inventory. Both fixtures were outside the original artifact contract.",
+      "disposition": "Resolved in the same task after Human/Ops granted both paths on 2026-12-02 at 19:49Z. Tests now require unadopted ledger preservation and include the account probe with absent inputs skipped at exit 77. All member-book replay, retired outbox and historical persona-day assertions remain. No new task or product/pipeline behavior change."
     }
   ],
   "review": {
-    "status": "not_requested",
-    "reason": "Keep original #8274 draft and auto-merge disabled. Two exact CI fixture scope extensions are needed before all source acceptance is reviewable. Independent Claude review must use the normal exact-head handoff after those checks pass; no merged, deployed or accepted claim."
+    "status": "prepared_for_exact_head_handoff",
+    "reason": "Publish this committed manifest with the same PR #8274, keep auto-merge disabled and hand off the exact head through the governed command root to independent Claude. No merged, deployed or accepted claim. Hosted read-only witnesses remain pending."
   },
   "bff_read_path": {
     "trading_pulse": [
@@ -224,6 +241,27 @@
     "run": "https://github.com/ajoe734/pantheon/actions/runs/46950495503",
     "misc_job": "143710500403",
     "sweep_job": "143710500234",
-    "status": "blocking; exact failures reproduced locally; no fixture edits outside contract"
+    "status": "Historical failing head; both authorized fixture failures corrected and full fixture files pass locally. New PR head must run required checks; the canonical review gate awaits independent Claude approval."
+  },
+  "integration_fixture_handback": {
+    "base": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
+    "base_in_head": true,
+    "scope": "Two authorized test files and this evidence only relative to a94e33ad9670e6bf9f83407cf9bbd4fe2f43bd4d; no runtime/pipeline changes.",
+    "hosted_witnesses_pending": [
+      "rt-3b65a843",
+      "rt-3252fa75",
+      "rt-ad81501b",
+      "BFF trading-pulse executed_trade_count",
+      "BFF portfolio-book holdings",
+      "Next natural binding replacement cash and holdings equality to predecessor at retired_at"
+    ],
+    "no_hosted_mutation_performed": true,
+    "prior_ci_reproduction": {
+      "head": "a94e33ad9670e6bf9f83407cf9bbd4fe2f43bd4d",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/46955410114",
+      "execution_job": "143728606371",
+      "stage_fixture_sweep_job": "143728606594",
+      "result": "Terminal job logs confirmed the two authorized fixture failures. Both complete affected files and complete execution suite pass after alignment."
+    }
   }
 }
