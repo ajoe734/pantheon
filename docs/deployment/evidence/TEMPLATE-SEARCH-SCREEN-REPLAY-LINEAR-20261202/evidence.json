@@ -1,0 +1,144 @@
+{
+  "task_id": "TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "scope": "local source and measurement only; no hosted claim",
+  "hosted_acceptance": {
+    "status": "not_run_here",
+    "owner": "coordinator",
+    "requirement": "SCREEN_REPLAY_EXISTING_HOSTED_ACCEPTANCE_R42_20261202: after a genuine exact Dev pair serves this replay and its governed dataset and the market is attested, probe:discovery-pipeline (read-only) shows a template search reaching evaluate_template_candidate without market_evaluation_over_limit; fixture equality, time/RSS and 60x500 admission reporting retained."
+  },
+  "data": {
+    "export": "~/pantheon-collector-real-fixtures-20261110/twse_daily_2y_20241111_20261113/twse_daily_2y.json.gz",
+    "sha256": "7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
+    "not_committed": true,
+    "filter": "4-6 digit numeric codes only (00631L excluded, separate task)",
+    "symbols_numeric": 61,
+    "bars": "open/high/low/close/volume_shares/turnover_twd; available_time = date 08:00Z; suspended = volume<=0",
+    "committed_cases": "candidate_pool_tw_recorded.json and persona_cycle_twse_daily_recorded.json only"
+  },
+  "host": {
+    "cpu": "AMD EPYC 7B12",
+    "python": "3.12.3",
+    "cores": 12,
+    "note": "dev VM; timings are single-process unless stated"
+  },
+  "implementation": {
+    "replay": "services/registry/candidate_pool.py ScreenReplay + replay_screened_views; evaluate_screened_views/evaluate_screened_view are one-day ScreenReplay calls; reference_screened_views keeps the unindexed per-day path as the equality oracle",
+    "index": "_BarIndex parses event_time/available_time once per bar per replay; a symbol with unique event times and non-decreasing visibility times answers each cutoff by bisect over the pre-sorted keys, any other symbol (late revision, out-of-order availability) keeps the exact keep-latest logic over pre-parsed timestamps; first malformed-row error is stored and raised on every query exactly as before",
+    "stage_reuse": "boundary results per cutoff day and stage results per (step, anchor) are shared across days of one replay; deep-copied on read as before",
+    "fast_env": "plain daily-bar payloads with a clean visible prefix build the point-in-time input environment from pre-validated float tuples (factor_rule.FloatSeries) cut to factor_rule.trailing_bars_required(expression) bars; payloads with extra features, malformed or sparse values, lagged or non-price inputs take the unchanged general path so errors read identically",
+    "factor_rule_changes": [
+      "FloatSeries marker skips re-casting known floats",
+      "trailing_bars_required(): upper bound on trailing bars deciding an expression's last value (all operators are bounded windows; unknown -> None -> full history)",
+      "evaluate_factor_rule_view replays only the final bar of the state machine when current_direction and holding_bars are supplied (they overwrite the state at that bar), plus a private _resolved_env hook"
+    ],
+    "callers": "vectorbt _screened_artifact_view_sequence and portfolio_envelope.screened_member_history both call replay_screened_views",
+    "memory": "index and stage results live on the ScreenReplay object and are freed when replay_screened_views returns; no process cache, file, queue, writer or job"
+  },
+  "equality": {
+    "recorded_top60_60x485": {
+      "method": "replay with evolving virtual holdings (60 symbols, 485 days, 423 days with open positions) recorded per-day positions and sha256 of every day's full views dict; 12 parallel shards re-ran reference_screened_views (old per-day path) for every day with identical positions",
+      "days": 485,
+      "mismatches": 0,
+      "reference_cpu_seconds": 1309.8,
+      "reference_note": "user CPU summed over 12 contended shards (wall 129.8 s); the coordinator's single-process figure is about 815 s"
+    },
+    "recorded_fixture_cases": "services/registry/test_candidate_pool.py: plain, late revision of a visible bar, bar available after its decision day, suspended day, symbol starting mid-window, weekly+monthly refresh (and with revision): per-day views and candidate_pool digests equal at every day; recorded year (140 sessions of persona_cycle_twse_daily_recorded.json) with a windowed screen",
+    "screened_member_history": "services/research/tests/test_portfolio_envelope_parity.py: equal to the pre-replay algorithm at five decision times including intraday finals"
+  },
+  "parse_count_test": "test_replay_parses_each_bar_once...: _parse_timestamp_utc calls 2030 at 240 sessions (715 bars) vs 4190 at 480 sessions (1435 bars), ratio 2.06 (limit 2.2); the per-day path costs 43,614 calls at 60 sessions and 982,554 at 120. No wall-clock threshold in any check.",
+  "measurement": {
+    "replay_60x485_seconds": [
+      6.16,
+      6.08,
+      6.08,
+      6.12
+    ],
+    "replay_60x485_before_seconds": "about 815 (coordinator); this task's sharded reference run used 1309.8 CPU-s under 12-way contention",
+    "limit_seconds": 60,
+    "replay_60x240_seconds": [
+      2.67,
+      2.71,
+      2.62
+    ],
+    "per_symbol_day_ms": {
+      "240_days": 0.1854,
+      "485_days": 0.2096,
+      "ratio_485_over_240": 1.13,
+      "limit_ratio": 1.3
+    },
+    "full_evaluate_template_candidate": {
+      "template": "qlib_alpha158:KMID, compile_template, whole_governed_tw_boundary.v1, real SharedReplicationGate",
+      "note_485_days": "60x485 spans fewer than 730 calendar days and the gate answers insufficient_history in 0.1 s, so the full evaluation is measured at the whole 487-session export",
+      "runs": [
+        {
+          "symbols": 60,
+          "days": 487,
+          "seconds": 13.79,
+          "baseline_rss_bytes": 115527680,
+          "peak_rss_bytes": 454479872,
+          "increment_bytes": 338952192
+        },
+        {
+          "symbols": 61,
+          "days": 487,
+          "seconds": 13.86,
+          "baseline_rss_bytes": 116731904,
+          "peak_rss_bytes": 454832128,
+          "increment_bytes": 338100224
+        },
+        {
+          "symbols": 61,
+          "days": 487,
+          "seconds": 13.08,
+          "baseline_rss_bytes": 116588544,
+          "peak_rss_bytes": 455536640,
+          "increment_bytes": 338948096
+        },
+        {
+          "symbols": 60,
+          "days": 487,
+          "seconds": 13.15,
+          "baseline_rss_bytes": 115261440,
+          "peak_rss_bytes": 453591040,
+          "increment_bytes": 338329600
+        }
+      ],
+      "rss_method": "/proc/self/statm sampled every 20 ms during the call minus RSS after data load and gc"
+    }
+  },
+  "guards": {
+    "MAX_EVALUATION_SYMBOL_DAYS": {
+      "before": 5200,
+      "after": 30000,
+      "derivation": "one evaluation takes 13.1-13.9 s at 29,220-29,707 symbol-days (0.45-0.47 ms each) against 287 s: time alone would allow about 600,000; the memory increment is measured only up to 29,707, so the bound stops at 30,000 (+1.0%)"
+    },
+    "EVALUATION_MEMORY_INCREMENT_BYTES": {
+      "before": 257949696,
+      "after": 339738624,
+      "derivation": "largest measured increment 338,949,000 B (323.2 MiB), rounded up to 324 MiB"
+    },
+    "ordering_unchanged": "both guards still refuse before compile_template and before a family trial; the boundary is never truncated",
+    "hosted_60x500_admitted_by_symbol_day_guard": true,
+    "hosted_60x500": "30000 symbol-days <= 30000; estimated about 14 s",
+    "hosted_memory_guard": "rss + 324 MiB must stay under 90% of the 1024 MiB limit, so the Research service must idle below about 597 MiB RSS; the problem register reports about 330 MiB after loading the governed dataset (admitted if that holds). This is arithmetic on a reported figure, not a hosted measurement."
+  },
+  "runtime_budget": "no new persistent writer, job, emitter, file, queue, cache file or process-level cache; replay memory is one market's index and is released on return",
+  "residual_findings": {
+    "per_bar_member_history": {
+      "where": "vectorbt _portfolio_target_sequence -> evaluate_portfolio_bar -> screened_member_history, one full replay per bar (portfolio target-position backtests with a screened member only; the template demand search does not use it)",
+      "measured_recorded_3_symbols": "one history replay 0.012 s at 60 bars, 0.124 s at 240, 0.277 s at 480; one replay per bar over 480 bars totals about 61.5 s (trapezoid over eight points) vs 0.28 s for a single replay; roughly 20x that at 60 symbols. Still quadratic in days; not changed here.",
+      "suggested_fix": "carry virtual holdings across bars in _portfolio_target_sequence instead of rebuilding history per bar (needs the portfolio envelope's netting contract; separate task)"
+    },
+    "remaining_in_replay": "no super-linear step: per symbol-day cost ratio 1.13 from 240 to 485 days. cProfile of 60x485 shows per-member-day constant work: fr.validate_factor_rule_logic 35% cumulative (6.56 of 18.6 s), parse_factor_expression about 17%, bisect_right 2.6%; the remaining O(n) pieces are C-speed tuple slices",
+    "fast_path_fallbacks": "payloads carrying extra features (for example sector flows or industry grouping), revised or out-of-order bars, or sparse fields still pay per-day O(history) point-in-time work on the unchanged general path, over pre-parsed timestamps; not exercised by the default screen"
+  },
+  "validation": {
+    "commands": [
+      "pytest services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_sector_features.py services/registry/test_portfolio_envelope.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py",
+      "pytest services/research/vectorbt/test_adapter.py services/research/tests/test_template_demand_search.py"
+    ]
+  },
+  "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py); they read the uncommitted export"
+}
