@@ -508,15 +508,15 @@ def _shape_proposal_item(raw: Mapping[str, Any], default_meeting_id: Optional[st
 
 
 _POOL_EVOLUTION_TOPIC_RE = re.compile(
-    r"^Pool evolution review for (?P<persona>persona-\S+?) \((?P<period>\d{4}-W\d{2})\)$"
+    r"^Pool evolution review for (?P<persona>persona-\S+?) \((?P<period>\d{4}-W\d{2})\)"
 )
 _OPTIMISATION_TOPIC_RE = re.compile(
-    r"^Optimisation review for (?P<persona>persona-\S+?): lessons:(?P<lessons>\d+)$"
+    r"^Optimisation review for (?P<persona>persona-\S+?): lessons:(?P<lessons>\d+)\b"
 )
 
 
 def parse_topic_summary(topic: Any) -> Optional[Dict[str, Any]]:
-    """Parse machine-generated topic templates; None when topic is free text."""
+    """Parse a known topic prefix, keeping any operator note out of the summary."""
     text = str(topic or "").strip()
     m = _POOL_EVOLUTION_TOPIC_RE.match(text)
     if m:
@@ -525,6 +525,7 @@ def parse_topic_summary(topic: Any) -> Optional[Dict[str, Any]]:
             "subject_persona_id": m.group("persona"),
             "period": m.group("period"),
             "lesson_count": None,
+            "has_note": bool(text[m.end():].strip()),
         }
     m = _OPTIMISATION_TOPIC_RE.match(text)
     if m:
@@ -533,8 +534,33 @@ def parse_topic_summary(topic: Any) -> Optional[Dict[str, Any]]:
             "subject_persona_id": m.group("persona"),
             "period": None,
             "lesson_count": int(m.group("lessons")),
+            "has_note": bool(text[m.end():].strip()),
         }
     return None
+
+
+def _shape_meeting_conclusion(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Fixed-size summary of stored synthesis; never copy text or identities."""
+    synthesis = raw.get("synthesis")
+    if not isinstance(synthesis, Mapping):
+        return None
+    convened_by = raw.get("convened_by")
+    kind = convened_by.get("kind") if isinstance(convened_by, Mapping) else None
+    if not isinstance(kind, str) or kind not in {"persona", "operator", "agora_user", "trader"}:
+        kind = None
+
+    def count(key: str) -> int:
+        items = synthesis.get(key)
+        return len(items) if isinstance(items, list) else 0
+
+    memo_id = synthesis.get("dissent_memo_id")
+    return {
+        "proposal_count": count("proposals"),
+        "adopted_action_count": count("actions"),
+        "rejected_action_count": count("rejected_actions"),
+        "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
+        "convened_by_kind": kind,
+    }
 
 
 def _execution_fields(raw: Mapping[str, Any]) -> Dict[str, Any]:
@@ -858,6 +884,7 @@ def shape_meeting_list_item(
         "created_at": raw.get("created_at"),
         "closed_at": raw.get("closed_at"),
         "topic_summary": parse_topic_summary(raw.get("topic")),
+        "conclusion": _shape_meeting_conclusion(raw),
         **_execution_fields(raw),
         "href": f"/management/meetings/{quote(meeting_id, safe='')}" if meeting_id else None,
     })
@@ -1239,6 +1266,7 @@ def shape_meeting_detail(
         "meeting_type": raw.get("meeting_type") or raw.get("type"),
         "topic": raw.get("topic"),
         "topic_summary": parse_topic_summary(raw.get("topic")),
+        "conclusion": _shape_meeting_conclusion(raw),
         "status": raw.get("status"),
         **_execution_fields(raw),
         "outcome": raw.get("outcome") or synthesis.get("outcome"),
