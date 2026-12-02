@@ -254,6 +254,7 @@ class _StartupStage:
         self.facts = facts
 
     def __enter__(self) -> dict[str, Any]:
+        self.facts.setdefault("rss_before_mb", _process_rss_mb())
         self._t0 = time.monotonic()
         return self.facts
 
@@ -1016,13 +1017,22 @@ class SourceIngestionRuntime:
         self.source_execution_lock = threading.RLock()
         # The dated security listing: the collector host's state, read through the bundle transport (no provider
         # egress from hosted), kept as one file. Mode: SOURCE_INGEST_SECURITY_LISTING_MODE off|shadow|enforce.
-        with startup.stage("listing_storage_writer_distillation_queue"):
+        # One stage line each (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201; Root 35 measured the three
+        # together as listing_storage_writer_distillation_queue 38.4 s).
+        with startup.stage("hosted_listing", bytes=_file_size(self.DATA_DIR / HOSTED_STATE_FILENAME)):
             self.hosted_listing = HostedListing(self.DATA_DIR / HOSTED_STATE_FILENAME, transport=self._listing_transport)
             set_hosted_listing(self.hosted_listing)
+        with startup.stage("market_data_storage_writer"):
             self.market_data_storage_writer = MarketDataStorageWriter(
                 self.MARKET_DATA_STORAGE_ROOT, listing_provider=self.hosted_listing
             )
+        with startup.stage(
+            "distillation_job_queue",
+            bytes=_file_size(self.DISTILLATION_JOB_QUEUE_PATH),
+            wal_bytes=_file_size(Path(f"{self.DISTILLATION_JOB_QUEUE_PATH}-wal")),
+        ) as facts:
             self.distillation_job_queue = IngestDistillationJobQueue(self.DISTILLATION_JOB_QUEUE_PATH)
+            facts["open_check"] = getattr(self.distillation_job_queue, "open_check", None)
         with startup.stage("source_management_store"):
             self.source_management_store = build_source_management_store(self.DATA_DIR)
         self._STRATEGY_SEED_STORE_PATH = Path(
@@ -1072,6 +1082,10 @@ class SourceIngestionRuntime:
         self.controller_readback_warm_error: str | None = None
         with startup.stage("warm_controller_readback"):
             self._warm_controller_readback(clock=startup)
+        # The whole-file queue check reads every page; it starts only now so it never competes with the warm-up.
+        start_queue_check = getattr(self.distillation_job_queue, "start_integrity_check", None)
+        if start_queue_check is not None:
+            start_queue_check()
         startup.total("runtime")
 
     def import_configured_connectors_if_changed(self, *, force: bool = False) -> Any | None:
@@ -2685,7 +2699,9 @@ class SourceIngestionRuntime:
         controller_state = read_controller_state(self.CONTROLLER_STATE_PATH)
         requirement_snapshot = self.requirement_snapshot_store.latest
         dlq_summary = self._dlq_readback_summary()
-        if hasattr(self.evidence_repository, "_source_records"):
+        if hasattr(self.evidence_repository, "_source_records") and getattr(
+            self.evidence_repository, "startup_replay", True
+        ):
             source_record_count = len(self.evidence_repository._source_records)
         else:
             source_record_count = len(self._sync_and_list_source_records())
