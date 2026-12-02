@@ -112,6 +112,66 @@ def test_shared_liquidity_selection_ties_and_small_boundary(tmp_path):
     assert gmd.select_market_symbols(boundary, 0) == []
 
 
+def measure_hosted_shape() -> dict:
+    """Opt-in, bounded measurement in fresh processes; never a recurring CI/runtime writer.
+
+    Run: python -m services.research.tests.test_governed_market_dataset --measure-hosted-shape
+    The synthetic 1,429 x 500 store is removed when the command exits.
+    """
+    import subprocess
+    import sys
+    import tempfile
+
+    symbols = sorted([f"{1000 + i}.TW" for i in range(1285)] + [f"{10000 + i}B.TWO" for i in range(144)])
+    days = trading_days(500)
+    script = '''
+import json, resource, sys, time
+from datetime import datetime, timezone
+from services.research import governed_market_dataset as gmd
+root, mode = sys.argv[1:]
+t = time.perf_counter()
+boundary = gmd.build_market_boundary(root, now=datetime(2026,11,25,6,tzinfo=timezone.utc))
+boundary_seconds = time.perf_counter() - t
+t = time.perf_counter()
+for _ in range(1000):
+    chosen = gmd.select_market_symbols(boundary)
+ranking_seconds = (time.perf_counter() - t) / 1000
+t = time.perf_counter()
+dataset = gmd.dataset_for(boundary, None if mode == 'liquidity' else boundary.symbols[:60], root=root)
+dataset_seconds = time.perf_counter() - t
+assert len(boundary.symbols) == 1429 and boundary.trade_days == 500
+assert len(dataset['records']) == 30000
+peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+assert peak_mib < 256, peak_mib
+print(json.dumps(dict(mode=mode, boundary_seconds=boundary_seconds, dataset_seconds=dataset_seconds,
+    total_seconds=boundary_seconds+dataset_seconds, ranking_seconds=ranking_seconds, peak_mib=peak_mib,
+    record_count=len(dataset['records']), boundary_count=len(boundary.symbols), sessions=boundary.trade_days,
+    selection_bytes=len(json.dumps(gmd.selection_summary(boundary,chosen,default=True),separators=(',',':')).encode()),
+    symbols=sorted({r['instrument'] for r in dataset['records']}))))
+'''
+    with tempfile.TemporaryDirectory(prefix="liquidity-budget-") as folder:
+        store = DailyBarsStore(Path(folder))
+        for i, day in enumerate(days):
+            store.write_day(day, [row(s, day, 50.0 + j % 300 + i * .01,
+                traded_value=5_000_000.0 * 3000 ** (((j * 487) % len(symbols)) / (len(symbols) - 1)))
+                for j, s in enumerate(symbols)], ingest_run_id="synthetic-budget-" + day)
+        results = []
+        for mode in ("code_order", "liquidity"):
+            proc = subprocess.run([sys.executable, "-c", script, folder, mode], capture_output=True,
+                                  text=True, timeout=480, check=True)
+            results.append(json.loads(proc.stdout))
+    return {"fixture": "synthetic; 1285 plain + 144 lettered codes; 500 weekday sessions; median TWD 5M..15B",
+            "measurements": results, "cleanup": "TemporaryDirectory removed after both bounded subprocesses"}
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] != ["--measure-hosted-shape"]:
+        raise SystemExit("use --measure-hosted-shape")
+    print(json.dumps(measure_hosted_shape(), sort_keys=True))
+
+
 def store_from_records(root: Path, records: list[dict]) -> Path:
     """A daily_bars store written from recorded official OHLCV records (fixture only: traded_value is
     close*volume and available_time is 08:00Z of the day; the boundary reads both, nothing else does)."""

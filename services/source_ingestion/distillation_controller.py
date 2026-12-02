@@ -532,11 +532,6 @@ def _build_registry_payload(
     registry_payload = dict(conversion.registry_payload)
 
     metadata = dict(registry_payload.get("metadata") or {})
-    if binding and "backtest_dataset" in metadata:
-        # Persist the exact governed choice with the compiled card's existing binding. Older drafts are
-        # left intact; the gate resolves their whole-market reference at its pinned snapshot.
-        metadata["backtest_dataset"] = {**metadata["backtest_dataset"],
-                                        **{k: binding[k] for k in ("symbols", "scope", "market_boundary")}}
     # Bind the immutable registry projection to the same tenant scope used by
     # the supervised controller. Ingest records may omit tenant metadata.
     metadata.setdefault(

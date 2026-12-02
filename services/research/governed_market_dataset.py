@@ -480,3 +480,42 @@ def resolve_governed_dataset(
     if companions:
         dataset["companion_symbols"] = companions
     return dataset
+
+
+def probe_selection(root: str | Path | None = None, *, snapshot_id: str | None = None) -> dict[str, Any]:
+    """Read-only release acceptance; run inside the deployed image with its store mounted read-only."""
+    from services.registry.candidate_pool import _market, canonical_symbol
+    from services.research.template_demand_search import market_from_dataset
+
+    end = None
+    if snapshot_id:
+        parts = snapshot_id.split("-")
+        if len(parts) != 5 or parts[0] != "gmd":
+            raise GovernedMarketDatasetError("snapshot_id_unknown", snapshot_id)
+        end = "-".join(parts[1:4])
+    boundary = build_market_boundary(root, end_date=end)
+    if snapshot_id and snapshot_id != boundary.snapshot_id:
+        raise GovernedMarketDatasetError("snapshot_not_reproducible", snapshot_id)
+    canonical = [canonical_symbol(s) for s in boundary.symbols]
+    dataset = dataset_for(boundary, root=root)
+    expected = select_market_symbols(boundary)
+    actual = sorted({r["instrument"] for r in dataset["records"]})
+    if set(actual) != set(expected):
+        raise GovernedMarketDatasetError("selection_probe_failed", "dataset differs from liquidity top n")
+    _, market = _market(market_from_dataset(dataset, root=root))
+    if set(market) != {canonical_symbol(s) for s in expected}:
+        raise GovernedMarketDatasetError("selection_probe_failed", "screen market differs from dataset")
+    return {"status": "passed", "snapshot_id": boundary.snapshot_id,
+            "symbol_selection": dataset["market_boundary"]["symbol_selection"],
+            "symbols": expected, "canonical_boundary_count": len(canonical),
+            "screen_market_symbol_count": len(market), "record_count": len(dataset["records"])}
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Read-only governed dataset selection release probe")
+    parser.add_argument("root", nargs="?", default=None)
+    parser.add_argument("--snapshot-id", default=None)
+    args = parser.parse_args()
+    print(json.dumps(probe_selection(args.root, snapshot_id=args.snapshot_id), sort_keys=True))
