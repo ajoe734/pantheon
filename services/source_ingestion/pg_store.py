@@ -171,6 +171,49 @@ SOURCE_RECORD_PAGE_MAX = 1000
 EVIDENCE_STARTUP_REPLAY_ENV = "SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY"
 
 
+# SOURCE-INGEST-EVIDENCE-STARTUP-DDL-NO-EXCLUSIVE-LOCK-20261201: start reads the catalog first and issues DDL on
+# source_evidence only for what is missing.  When DDL is needed each attempt waits at most
+# ``DDL_LOCK_TIMEOUT_ENV`` seconds for its lock (default 5 s); LockNotAvailable is retried with doubling backoff
+# (0.5 s, 1 s, ... capped at 8 s) until ``DDL_LOCK_BUDGET_ENV`` total seconds (default 60 s) have been spent, then
+# the start fails with ``EvidenceBootstrapLockTimeout`` instead of leaning on the container restart policy.
+DDL_LOCK_TIMEOUT_ENV = "SOURCE_INGEST_EVIDENCE_DDL_LOCK_TIMEOUT_S"
+DDL_LOCK_BUDGET_ENV = "SOURCE_INGEST_EVIDENCE_DDL_LOCK_BUDGET_S"
+_DDL_LOCK_TIMEOUT_DEFAULT_S = 5.0
+_DDL_LOCK_BUDGET_DEFAULT_S = 60.0
+_DDL_BACKOFF_FIRST_S = 0.5
+_DDL_BACKOFF_CAP_S = 8.0
+_LOCK_NOT_AVAILABLE_SQLSTATE = "55P03"
+_VERIFIED_MARKER = "verification-record-v2"
+_REWRITTEN_PROJECTIONS = ("evidence_verified", "evidence_credibility_tier")
+_NON_CONCURRENT_INDEXES = ("source_evidence_page_idx", "source_evidence_summary_idx", "source_evidence_linked_types_idx")
+
+
+class EvidenceBootstrapLockTimeout(RuntimeError):
+    """source_evidence DDL could not take its lock within the bootstrap budget (typed start failure)."""
+
+    def __init__(self, statement: str, attempts: int, waited_s: float, budget_s: float) -> None:
+        self.statement = statement
+        self.attempts = attempts
+        self.waited_s = waited_s
+        self.budget_s = budget_s
+        super().__init__(
+            f"source_evidence DDL {statement!r} could not get its lock: {attempts} attempt(s) over "
+            f"{waited_s:.1f}s exceeded the {budget_s:.1f}s bootstrap budget"
+        )
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _is_lock_not_available(exc: BaseException) -> bool:
+    return getattr(exc, "sqlstate", None) == _LOCK_NOT_AVAILABLE_SQLSTATE or type(exc).__name__ == "LockNotAvailable"
+
+
 def _metadata_dedupe_text(metadata: Any, field: str) -> str:
     value = metadata.get(field) if isinstance(metadata, dict) else None
     return str(value).strip() if value not in (None, "") else ""
@@ -218,6 +261,22 @@ def _safe_close(conn: Any) -> None:
         pass
 
 
+class _DdlLockBudget:
+    """Attempts and wall time spent waiting for bootstrap DDL locks, against one total budget."""
+
+    def __init__(self, *, timeout_s: float, budget_s: float) -> None:
+        self.timeout_s = timeout_s
+        self.budget_s = budget_s
+        self.attempts = 0
+        self.waited_s = 0.0
+        self._backoff = _DDL_BACKOFF_FIRST_S
+
+    def next_backoff(self) -> float:
+        delay = self._backoff
+        self._backoff = min(self._backoff * 2, _DDL_BACKOFF_CAP_S)
+        return delay
+
+
 class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
     """Postgres-backed source evidence store for source-ingest.
 
@@ -246,6 +305,8 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         # default stays the full replay so direct callers and their tests keep the behaviour they were written for.
         self.startup_replay = bool(startup_replay)
         self.startup_facts: Dict[str, Any] = {}
+        # What the schema bootstrap did (ddl_skipped, ddl_attempts, ...); merged into the construction stage facts.
+        self._bootstrap_facts: Dict[str, Any] = {}
         # Lazy mode only, never filled at construction.  ``_lazy_inprocess_scope`` (keyed by record type, tenant and
         # id, as the replay keyed records) holds this process's writes whose key or tenant is not round-trip exact
         # through JSON/jsonb (float, object/array, ...): the replay indexed those by ``str()`` of the in-process value,
@@ -395,21 +456,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                     "AND LENGTH(BTRIM(COALESCE(payload->'metadata'->'verification'->>'verified_at', "
                     "payload->'metadata'->'verification'->>'time', ''))) > 0 THEN TRUE ELSE FALSE END"
                 )
-                marker = "verification-record-v2"
-                existing_rows = conn.execute(
-                    "SELECT col_description(a.attrelid, a.attnum) FROM pg_attribute a "
-                    "WHERE a.attrelid = %s::regclass AND a.attname = 'evidence_verified' AND NOT a.attisdropped",
-                    (self.table,),
-                ).fetchall()
-                existing = existing_rows[0] if existing_rows else None
-                rewrite_columns = existing is not None and (
-                    existing[0] if isinstance(existing, tuple) else list(existing.values())[0]
-                ) != marker
-                # Bound the wait for ACCESS EXCLUSIVE so a busy old container cannot hang
-                # service start; the one-time rewrite below is a single atomic ALTER
-                # (drop + re-add in one statement), so an old container reading during
-                # the switch sees either the old or the new column, never none.
-                conn.execute("SET lock_timeout = '15s'")
+                marker = _VERIFIED_MARKER
                 entity_values = " || ".join([
                     "jsonb_path_query_array(document, '$.metadata.linked_entity_type')",
                     "jsonb_path_query_array(document, '$.metadata.linked_object_summary.entity_type')",
@@ -438,30 +485,76 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                     "evidence_credibility_tier": ("TEXT", f"COALESCE(NULLIF(BTRIM(payload->'metadata'->>'credibility_tier'), ''), CASE WHEN ({verified_expr}) THEN 'verified' ELSE 'unverified' END)"),
                     "evidence_verified": ("BOOLEAN", verified_expr),
                 }
-                rewritten = ("evidence_verified", "evidence_credibility_tier")
-                alterations = ", ".join(
-                    ("DROP COLUMN " + name + ", ADD COLUMN " if rewrite_columns and name in rewritten else "ADD COLUMN IF NOT EXISTS ")
-                    + f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED"
-                    for name, (kind, expr) in projections.items()
+                # Catalog-only check (pg_attribute/pg_attrdef/pg_index): a schema that is already current takes no
+                # ACCESS EXCLUSIVE (ALTER TABLE) and no SHARE (CREATE INDEX) lock, so a busy table cannot fail the start.
+                state = self._read_projection_state(conn, projections)
+                missing = [name for name in projections if name not in state]
+                marker_current = state.get("evidence_verified", {}).get("comment") == marker
+                # Bound the wait for ACCESS EXCLUSIVE so a busy old container cannot hang
+                # service start; the one-time rewrite below is a single atomic ALTER
+                # (drop + re-add in one statement), so an old container reading during
+                # the switch sees either the old or the new column, never none.
+                # A marker rewrite applies only to a column that exists (a new column is created current).
+                rewrite_columns = "evidence_verified" in state and not marker_current
+                budget = _DdlLockBudget(
+                    timeout_s=_env_seconds(DDL_LOCK_TIMEOUT_ENV, _DDL_LOCK_TIMEOUT_DEFAULT_S),
+                    budget_s=_env_seconds(DDL_LOCK_BUDGET_ENV, _DDL_LOCK_BUDGET_DEFAULT_S),
                 )
-                conn.execute(f"ALTER TABLE {self.table} {alterations}")
-                conn.execute("RESET lock_timeout")
-                conn.execute(f"COMMENT ON COLUMN {self.table}.evidence_verified IS '{marker}'")
+                executed: list[str] = []
+                if missing or rewrite_columns:
+                    alterations = ", ".join(
+                        ("DROP COLUMN " + name + ", ADD COLUMN " if rewrite_columns and name in _REWRITTEN_PROJECTIONS and name in state else "ADD COLUMN IF NOT EXISTS ")
+                        + f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED"
+                        for name, (kind, expr) in projections.items()
+                        if name in missing or (rewrite_columns and name in _REWRITTEN_PROJECTIONS)
+                    )
+                    self._execute_ddl_with_lock_retry(conn, f"ALTER TABLE {self.table} {alterations}", "alter_table", budget)
+                    executed.append("alter_table")
+                    state = self._read_projection_state(conn, projections)
+                if state.get("evidence_verified", {}).get("comment") != marker:
+                    self._execute_ddl_with_lock_retry(
+                        conn, f"COMMENT ON COLUMN {self.table}.evidence_verified IS '{marker}'", "comment_marker", budget
+                    )
+                    executed.append("comment_marker")
                 # Paging selects ids from this index only (no payload read for rows
                 # skipped by the offset); size/build time recorded in evidence.
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_page_idx ON {self.table} "
-                    "(evidence_tenant_id, append_id DESC) WHERE record_type = 'evidence_item'"
-                )
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_summary_idx ON {self.table} "
-                    "(evidence_tenant_id, evidence_source_type, evidence_link_type, "
-                    "evidence_credibility_tier, evidence_verified) WHERE record_type = 'evidence_item'"
-                )
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_linked_types_idx ON {self.table} "
-                    "USING GIN (evidence_linked_types) WHERE record_type = 'evidence_item'"
-                )
+                index_statements = {
+                    "source_evidence_page_idx": (
+                        f"CREATE INDEX IF NOT EXISTS source_evidence_page_idx ON {self.table} "
+                        "(evidence_tenant_id, append_id DESC) WHERE record_type = 'evidence_item'"
+                    ),
+                    "source_evidence_summary_idx": (
+                        f"CREATE INDEX IF NOT EXISTS source_evidence_summary_idx ON {self.table} "
+                        "(evidence_tenant_id, evidence_source_type, evidence_link_type, "
+                        "evidence_credibility_tier, evidence_verified) WHERE record_type = 'evidence_item'"
+                    ),
+                    "source_evidence_linked_types_idx": (
+                        f"CREATE INDEX IF NOT EXISTS source_evidence_linked_types_idx ON {self.table} "
+                        "USING GIN (evidence_linked_types) WHERE record_type = 'evidence_item'"
+                    ),
+                }
+                usable = self._usable_index_names(conn)
+                for index_name in _NON_CONCURRENT_INDEXES:
+                    if index_name in usable:
+                        continue
+                    self._execute_ddl_with_lock_retry(conn, index_statements[index_name], f"create_{index_name}", budget)
+                    executed.append(f"create_{index_name}")
+                self._bootstrap_facts = {
+                    "ddl_skipped": not executed,
+                    "ddl_statements": executed,
+                    "ddl_attempts": budget.attempts,
+                    "ddl_lock_wait_s": round(budget.waited_s, 3),
+                    "ddl_lock_timeout_s": budget.timeout_s,
+                    "ddl_lock_budget_s": budget.budget_s,
+                }
+                expression_drift = self._projection_expression_drift(conn, projections, state)
+                if expression_drift:
+                    self._bootstrap_facts["ddl_expression_drift"] = expression_drift
+                    logger.warning(
+                        "source_evidence generated projection expressions differ from the expected form: %s "
+                        "(not rewritten at start)",
+                        expression_drift,
+                    )
                 self._ensure_concurrent_lookup_indexes(conn)
             finally:
                 if lock_acquired:
@@ -472,6 +565,100 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                         )
                     except Exception:
                         pass
+
+    def _read_projection_state(self, conn: Any, projections: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """Catalog read of the generated projection columns that exist: expression, generated flag, comment."""
+        rows = conn.execute(
+            "SELECT a.attname, a.attgenerated, pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum) "
+            "FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+            "WHERE a.attrelid = %s::regclass AND a.attname = ANY(%s) AND a.attnum > 0 AND NOT a.attisdropped",
+            (self.table, list(projections)),
+        ).fetchall()
+        state: Dict[str, Dict[str, Any]] = {}
+        for row in rows or ():
+            values = list(row.values()) if isinstance(row, dict) else list(row)
+            if len(values) != 4 or not isinstance(values[0], str):
+                continue
+            generated = values[1]
+            if isinstance(generated, bytes):
+                generated = generated.decode()
+            # A same-named column that is not a stored generated one is not the projection: treat it as missing so the
+            # ALTER (ADD COLUMN IF NOT EXISTS) behaves as before; it never rewrites a plain column.
+            if generated != "s":
+                continue
+            state[values[0]] = {"expression": values[2], "comment": values[3]}
+        return state
+
+    def _projection_expression_drift(self, conn: Any, projections: Dict[str, Any], state: Dict[str, Dict[str, Any]]) -> list[str]:
+        """Names whose stored generation expression differs from a temp table built from the expected expressions.
+
+        The temp table is deparsed by the same server, so spelling differences cannot raise a false drift.  Reports
+        only; a drifted column is never rewritten at start (that would be a full table rewrite).  Any failure to
+        build the reference yields no report.
+        """
+        temp_name = "source_evidence_projection_reference"
+        try:
+            columns = ", ".join(
+                f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED" for name, (kind, expr) in projections.items()
+            )
+            conn.execute(f"DROP TABLE IF EXISTS pg_temp.{temp_name}")
+            conn.execute(f"CREATE TEMP TABLE {temp_name} (payload JSONB, {columns})")
+            try:
+                rows = conn.execute(
+                    "SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a "
+                    "JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+                    "WHERE a.attrelid = ('pg_temp.' || %s)::regclass AND a.attgenerated = 's' AND NOT a.attisdropped",
+                    (temp_name,),
+                ).fetchall()
+            finally:
+                conn.execute(f"DROP TABLE IF EXISTS pg_temp.{temp_name}")
+        except Exception:  # noqa: BLE001 - report only
+            return []
+        expected = {row[0]: row[1] for row in rows or () if isinstance(row, (tuple, list)) and len(row) == 2}
+        return sorted(name for name, info in state.items() if name in expected and info.get("expression") != expected[name])
+
+    def _usable_index_names(self, conn: Any) -> set[str]:
+        """Non-concurrent bootstrap indexes that exist and are valid and ready (catalog read only)."""
+        rows = conn.execute(
+            "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = COALESCE(NULLIF(%s, ''), current_schema()) AND c.relname = ANY(%s) "
+            "AND i.indisvalid AND i.indisready",
+            (self.schema, list(_NON_CONCURRENT_INDEXES)),
+        ).fetchall()
+        names: set[str] = set()
+        for row in rows or ():
+            name = row.get("relname") if isinstance(row, dict) else (row[0] if isinstance(row, (tuple, list)) and row else None)
+            if isinstance(name, str):
+                names.add(name)
+        return names
+
+    def _execute_ddl_with_lock_retry(self, conn: Any, sql: str, label: str, budget: "_DdlLockBudget") -> None:
+        """Run one DDL statement; LockNotAvailable is retried with bounded backoff inside the total budget."""
+        while True:
+            budget.attempts += 1
+            started = time.monotonic()
+            try:
+                conn.execute(f"SET lock_timeout = '{max(1, int(budget.timeout_s * 1000))}ms'")
+                try:
+                    conn.execute(sql)
+                finally:
+                    conn.execute("RESET lock_timeout")
+                budget.waited_s += time.monotonic() - started
+                return
+            except Exception as exc:
+                budget.waited_s += time.monotonic() - started
+                if not _is_lock_not_available(exc):
+                    raise
+                delay = budget.next_backoff()
+                if budget.waited_s + delay >= budget.budget_s:
+                    raise EvidenceBootstrapLockTimeout(label, budget.attempts, budget.waited_s, budget.budget_s) from exc
+                logger.warning(
+                    "source_evidence DDL %s: lock not available (attempt %d, %.1fs of %.1fs budget); retrying in %.1fs",
+                    label, budget.attempts, budget.waited_s, budget.budget_s, delay,
+                )
+                time.sleep(delay)
+                budget.waited_s += delay
 
     def _ensure_concurrent_lookup_indexes(self, conn: Any) -> None:
         """Create or repair non-blocking concurrent expression lookup indexes.
@@ -585,6 +772,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self._lazy_written_rows.clear()
         self._lazy_startup_rows.clear()
         facts: Dict[str, Any] = {"mode": "replay" if self.startup_replay else "lazy"}
+        facts.update(self._bootstrap_facts)
         facts.update(self._stored_size_facts())
         if not self.startup_replay:
             facts.update({"rows_read": 0, "bytes_read": 0, "source_records": 0, "evidence_items": 0})
