@@ -161,5 +161,12 @@
       "test_definition_dependencies_resolve_in_python_lexical_environment (default repro and method repro)"
     ],
     "residual_not_fixed": "reviewer residual: guard-header (if enabled:) name dependencies are not queued by the fingerprint; routed to the reader-audit register class owner alongside the self.root/__init__-local closure residual"
+  },
+  "review_repair_r1_comprehension_scope": {
+    "R1": "_uses now returns free names only: comprehension targets and lambda parameters are local to their expression and no longer queued as enclosing-scope dependencies; the outermost iterable, later-generator iterables in the comprehension scope, and lambda defaults are still evaluated outside/with proper bindings. An unused outer assignment shadowed by a comprehension target no longer changes the key.",
+    "regression": "test_comprehension_and_lambda_locals_are_not_enclosing_dependencies (unused outer root edit keeps key; changing roots or a free name still changes it)",
+    "inventory": "8 fingerprint rows regenerated (fingerprints only; row counts unchanged)",
+    "verification": "pytest scripts/test_auto_deploy_dev_pair.py on Python 3.12: 246 passed; git diff --check clean",
+    "assertions_changed": "none; one test added"
   }
 }

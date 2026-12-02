@@ -633,15 +633,44 @@ def _header_dump(node):
 
 
 def _uses(nodes):
-    """Names read and ``self.attr`` reads in the given nodes."""
+    """Free names read and ``self.attr`` reads in the given nodes. Names bound by a comprehension
+    target or lambda parameter are local to it and are not dependencies of the enclosing scope; the
+    outermost iterable and lambda defaults are evaluated outside and stay dependencies."""
     names = set()
-    for top in nodes:
-        for n in ast.walk(top):
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+
+    def targets(node):
+        return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+
+    def walk(n, bound):
+        if isinstance(n, ast.Name):
+            if isinstance(n.ctx, ast.Load) and n.id not in bound:
                 names.add(n.id)
-            elif (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)
-                  and isinstance(n.value, ast.Name) and n.value.id == "self"):
-                names.add("self." + n.attr)
+            return
+        if (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)
+                and isinstance(n.value, ast.Name) and n.value.id == "self" and "self" not in bound):
+            names.add("self." + n.attr)
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            inner = set(bound)
+            for index, gen in enumerate(n.generators):
+                walk(gen.iter, bound if index == 0 else inner)
+                inner |= targets(gen.target)
+                for cond in gen.ifs:
+                    walk(cond, inner)
+            for part in ([n.key, n.value] if isinstance(n, ast.DictComp) else [n.elt]):
+                walk(part, inner)
+            return
+        if isinstance(n, ast.Lambda):
+            a = n.args
+            params = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [y for y in (a.vararg, a.kwarg) if y]}
+            for default in [*a.defaults, *(d for d in a.kw_defaults if d is not None)]:
+                walk(default, bound)
+            walk(n.body, set(bound) | params)
+            return
+        for child in ast.iter_child_nodes(n):
+            walk(child, bound)
+
+    for top in nodes:
+        walk(top, frozenset())
     return names
 
 
@@ -2269,6 +2298,22 @@ def test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope():
     # R3: a comprehension target does not shadow the module binding.
     module = head + "root = Path('/data')\ndef read():\n    unused = [root for root in []]\n    return list(root.glob('*.py'))\n"
     assert prints(module) != prints(module.replace("/data", "/app/services"))
+
+
+def test_comprehension_and_lambda_locals_are_not_enclosing_dependencies():
+    def keys(source):
+        return {_reader_site_key(s) for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    comp = head + "def f():\n    root = Path('/data')\n    roots = [Path('/data')]\n    return [list(root.glob('*.py')) for root in roots]\n"
+    # the outer ``root`` is shadowed by the comprehension target: editing it is unrelated
+    assert keys(comp) == keys(comp.replace("root = Path('/data')", "root = Path('/unrelated')"))
+    # the outermost iterable is evaluated in the enclosing scope: retargeting it still changes the key
+    assert keys(comp) != keys(comp.replace("roots = [Path('/data')]", "roots = [Path('/app/services')]"))
+    lam = head + "def f():\n    root = Path('/data')\n    return (lambda root: list(root.glob('*.py')))(Path('/x'))\n"
+    assert keys(lam) == keys(lam.replace("root = Path('/data')", "root = Path('/unrelated')"))
+    # a free name inside the comprehension body still binds to the enclosing definition
+    free = head + "def f():\n    base = Path('/data')\n    return [list(base.glob('*.py')) for _ in range(2)]\n"
+    assert keys(free) != keys(free.replace("/data", "/app/services"))
 
 
 def test_site_fingerprint_keeps_statement_order_on_one_line():
