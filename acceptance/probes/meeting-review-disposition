@@ -39,8 +39,9 @@ MAX_SUBSURFACE_REASON_CHARS = 120
 
 
 def _usable_cached_surface(surface: dict) -> bool:
-    stale = surface.get("staleness") or {}
-    if surface.get("status") != "degraded" or stale.get("served_from") != "cache":
+    stale = surface.get("staleness")
+    if (surface.get("status") != "degraded" or not isinstance(stale, dict)
+            or stale.get("served_from") != "cache" or not isinstance(stale.get("last_known_at"), str)):
         return False
     try:
         stamp = datetime.fromisoformat(stale["last_known_at"].replace("Z", "+00:00"))
@@ -227,6 +228,8 @@ def check(fetch) -> dict:
     inbox_meta = inbox_body.get("meta") if isinstance(inbox_body, dict) and isinstance(inbox_body.get("meta"), dict) else {}
     meetings_surface = (inbox_meta.get("surfaces") or {}).get("meetings") if isinstance(inbox_meta.get("surfaces"), dict) else {}
     meetings_surface = meetings_surface if isinstance(meetings_surface, dict) else {}
+    staleness = meetings_surface.get("staleness")
+    staleness = staleness if isinstance(staleness, dict) else {}
     surface_failure = None
     if isinstance(meetings_surface, dict) and str(meetings_surface.get("status") or "").lower() in {"degraded", "unavailable"}:
         surface_failure = _meeting_surface_failure(meetings_surface)
@@ -272,9 +275,9 @@ def check(fetch) -> dict:
         "pending_review_count": pending_count,
         "reviewed_count": reviewed_count,
         "inbox_meetings": {
-            "served_from": (meetings_surface.get("staleness") or {}).get(
+            "served_from": staleness.get(
                 "served_from", "fresh" if meetings_surface.get("status") == "ok" else "unavailable"),
-            "last_known_at": (meetings_surface.get("staleness") or {}).get("last_known_at"),
+            "last_known_at": staleness.get("last_known_at"),
             "failed_read": surface_failure,
         },
         "results": dict(sorted(checked.items())),

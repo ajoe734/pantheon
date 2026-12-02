@@ -693,7 +693,8 @@ def test_probe_accepts_listed_last_good_meetings_and_reports_failed_read(failed_
     assert "read_timeout" in report["inbox_meetings"]["failed_read"]
 
 
-@pytest.mark.parametrize("invalid", ["expired", "future", "malformed", "missing", "uncached_owner"])
+@pytest.mark.parametrize("invalid", ["expired", "future", "malformed", "missing", "uncached_owner",
+                                     "null_stamp", "numeric_stamp", "nonobject_staleness"])
 def test_probe_rejects_invalid_cache_windows_and_uncached_failures(invalid):
     from datetime import datetime, timezone, timedelta
     stamp = datetime.now(timezone.utc)
@@ -706,6 +707,12 @@ def test_probe_rejects_invalid_cache_windows_and_uncached_failures(invalid):
         stale["last_known_at"] = "unknown"
     elif invalid == "missing":
         stale.pop("last_known_at")
+    elif invalid == "null_stamp":
+        stale["last_known_at"] = None
+    elif invalid == "numeric_stamp":
+        stale["last_known_at"] = 123
+    elif invalid == "nonobject_staleness":
+        stale = ["cache"]
     surface = copy.deepcopy(INBOX_MEETINGS_SURFACE_FIXTURE)
     surface["staleness"] = stale
     surface["surfaces"]["consultation"].update(status="degraded", staleness=stale)

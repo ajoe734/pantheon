@@ -79,6 +79,11 @@
       "command": "timeout 30 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py::test_last_good_snapshot_fifo_cap_bytes_and_existing_ttl --disable-warnings",
       "exit_code": 0,
       "result": "1 passed; added explicit slow-copy retention-window coverage after the 81-test batch."
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_review_disposition.py --disable-warnings",
+      "exit_code": 0,
+      "result": "30 passed, 1 warning in 6.56 s; final probe also fails closed on null/numeric timestamps and nonobject staleness metadata."
     }
   ],
   "composition": {
