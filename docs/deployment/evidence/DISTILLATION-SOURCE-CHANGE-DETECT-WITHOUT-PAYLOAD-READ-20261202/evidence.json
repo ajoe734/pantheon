@@ -2,7 +2,7 @@
   "task_id": "DISTILLATION-SOURCE-CHANGE-DETECT-WITHOUT-PAYLOAD-READ-20261202",
   "owner": "Codex2",
   "reviewer": "Claude",
-  "stage": "design_feasibility_in_progress",
+  "stage": "blocked_source_owner_design_contract",
   "delivery_state": "not_merged",
   "scope": "Design feasibility evidence only; no product reader, schema, writer, job, cadence, hosted service, or problem-register change.",
   "source": ".orchestrator/assistant-dev-packets/sources/distillation-source-change-detect-without-payload-read-20261202/EXECUTION_TASKS.md (canonical coordination root)",
@@ -35,17 +35,276 @@
   "postgres16_xmin": {
     "reference": "https://www.postgresql.org/docs/16/routine-vacuuming.html#VACUUM-FOR-WRAPAROUND",
     "semantics": "PG16 freeze sets a flag and preserves the original public xmin. Pre-9.4 upgraded tuples may expose FrozenTransactionId=2. Equality-only comparison causes zero freeze refetches on native PG16; a transition to a different token would cause one refetch. An UPDATE creates a new tuple xmin. XIDs are 32-bit and are not globally unique forever; any future xmin memo also needs a lifetime/reset policy for wraparound.",
-    "system_columns_reference": "https://www.postgresql.org/docs/16/ddl-system-columns.html"
+    "system_columns_reference": "https://www.postgresql.org/docs/16/ddl-system-columns.html",
+    "isolated_observation": {
+      "before": "815",
+      "frozen": "815",
+      "after_noop_update": "1020"
+    }
   },
   "validation": {
-    "isolated_pg16_budget": "1x and 2x finished; 10x still running. No test batch is reported passed until its terminal exit status is collected.",
-    "product_tests": "Not run: no product change.",
-    "hosted_24h": "Not started: no implementation, review, merge, or worker switch."
+    "isolated_pg16_budget": {
+      "command": "timeout 600 <venv>/bin/python /tmp/distillation-xmin-budget.py <isolated-task-dsn> /tmp/distillation-xmin-budget-results.json",
+      "exit_code": 1,
+      "meaning": "All three scale measurements were collected before the final parallel VACUUM FREEZE failed on the container default 64 MiB /dev/shm limit. This batch failed; it is not a passing acceptance result. The independent serial-freeze retry below completed the assertions."
+    },
+    "serial_freeze_retry": {
+      "command": "timeout 90 <venv>/bin/python /tmp/distillation-xmin-freeze-retry.py <same-isolated-task-dsn> /tmp/distillation-xmin-budget-results.json",
+      "exit_code": 0,
+      "meaning": "VACUUM (FREEZE, PARALLEL 0) and xmin freeze/no-op UPDATE assertions completed."
+    },
+    "no_extra_index_followup": {
+      "command": "timeout 120 <venv>/bin/python /tmp/distillation-xmin-noindex.py <same-isolated-task-dsn> /tmp/distillation-xmin-noindex-results.json",
+      "exit_code": 1,
+      "meaning": "1x/2x prefix row-count assertions completed, then the first 10x full listing was QueryCanceled at 4500ms. Failed batch, not acceptance. Completed observations were extracted from its terminal log; no successful 10x duration or buffers are fabricated."
+    },
+    "product_tests": "Not run: no product implementation change. AC1/AC2/AC3 are not claimed passed.",
+    "runtime_budget": "AC4 is not satisfied by the full-listing design; no production memo or writer change exists to accept.",
+    "hosted_24h": "AC5 pending: no implementation review, merge, deployment or worker switch.",
+    "cleanup": "Task-owned disposable Postgres container and its anonymous data volume removed after terminal output collection; no hosted or other worker resource touched."
   },
   "residual_findings": [
     {
       "path": "services/search/pg_store.py::source_watermarks",
       "disposition": "Known payload-wide read already recorded in the RC2 discovery register class; unchanged here. Coordinator must retain its separate ownership."
     }
-  ]
+  ],
+  "recorded_at": "2026-12-02T23:12:50.633503+00:00",
+  "isolated_feasibility": {
+    "postgres_version": "PostgreSQL 16.15 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "environment": "Disposable postgres:16-alpine container; 128 MiB default shared_buffers, 1 GiB container memory limit, task-local loopback port. Not hosted, not a controller tick.",
+    "shape": "201858 total / 58535 source / 58422 tenant-source rows at 1x; multiplied at 2x/10x. Each source body is 2048 bytes of distinct MD5-generated text; other records have a 640-byte body. Rows are grouped by type in each 201858-row block, not naturally interleaved as on hosted. Heap/TOAST distribution and concurrent workload differ from hosted.",
+    "index_caveat": "Initial benchmark adds a hypothetical partial (evidence_tenant_id, append_id) index on source records. This is not an existing owner index or an authorized schema change. It deliberately measures an optimistic listing. Follow-up removes it and tests one full listing over 1x/2x/10x append-id prefixes of the 10x table. That prefix experiment is not three independently-sized tables.",
+    "measurement_caveat": "server_listing_ms sums EXPLAIN ANALYZE execution times. longest_fetch_seconds includes client round trip and result transfer. client_wall_including_explain_seconds also includes a second execution of every page for EXPLAIN and must not be read as a production tick duration. These measure change detection only, not queue receipts, admission, source selection, restart or worker processing.",
+    "optimistic_index_projection_comparison": [
+      {
+        "scale": 1,
+        "rows": 201858,
+        "source_rows": 58535,
+        "tenant_source_rows": 58422,
+        "heap_bytes": 135405568,
+        "total_bytes": 304955392,
+        "xmin_paged_runs": [
+          {
+            "run": 0,
+            "client_wall_including_explain_seconds": 0.088990165037103,
+            "longest_fetch_seconds": 0.012417439022101462,
+            "server_listing_ms": 21.72,
+            "shared_hit_blocks": 913,
+            "shared_read_blocks": 0,
+            "rows": 58422,
+            "statements": 6,
+            "payloads_fetched": 0
+          },
+          {
+            "run": 1,
+            "client_wall_including_explain_seconds": 0.08638581493869424,
+            "longest_fetch_seconds": 0.01230259903240949,
+            "server_listing_ms": 24.947999999999997,
+            "shared_hit_blocks": 913,
+            "shared_read_blocks": 0,
+            "rows": 58422,
+            "statements": 6,
+            "payloads_fetched": 0
+          },
+          {
+            "run": 2,
+            "client_wall_including_explain_seconds": 0.07849281607195735,
+            "longest_fetch_seconds": 0.01077395910397172,
+            "server_listing_ms": 24.572,
+            "shared_hit_blocks": 913,
+            "shared_read_blocks": 0,
+            "rows": 58422,
+            "statements": 6,
+            "payloads_fetched": 0
+          }
+        ],
+        "old_projection": {
+          "server_listing_ms": 6430.879999999999,
+          "longest_statement_ms": 1193.108,
+          "shared_hit_blocks": 682167,
+          "shared_read_blocks": 36398,
+          "statements": 21,
+          "payloads_hashed": 58422,
+          "payloads_returned_to_python": 0
+        }
+      },
+      {
+        "scale": 2,
+        "rows": 403716,
+        "source_rows": 117070,
+        "tenant_source_rows": 116844,
+        "heap_bytes": 270761984,
+        "total_bytes": 611663872,
+        "xmin_paged_runs": [
+          {
+            "run": 0,
+            "client_wall_including_explain_seconds": 0.5116370610194281,
+            "longest_fetch_seconds": 0.10292633401695639,
+            "server_listing_ms": 219.51600000000002,
+            "shared_hit_blocks": 1853,
+            "shared_read_blocks": 32600,
+            "rows": 116844,
+            "statements": 12,
+            "payloads_fetched": 0
+          },
+          {
+            "run": 1,
+            "client_wall_including_explain_seconds": 0.5791850780369714,
+            "longest_fetch_seconds": 0.10884443297982216,
+            "server_listing_ms": 234.01700000000002,
+            "shared_hit_blocks": 1855,
+            "shared_read_blocks": 32598,
+            "rows": 116844,
+            "statements": 12,
+            "payloads_fetched": 0
+          },
+          {
+            "run": 2,
+            "client_wall_including_explain_seconds": 0.4818215330597013,
+            "longest_fetch_seconds": 0.08462213492020965,
+            "server_listing_ms": 197.25900000000001,
+            "shared_hit_blocks": 1855,
+            "shared_read_blocks": 32598,
+            "rows": 116844,
+            "statements": 12,
+            "payloads_fetched": 0
+          }
+        ],
+        "old_projection": {
+          "server_listing_ms": 16348.537000000004,
+          "longest_statement_ms": 1458.085,
+          "shared_hit_blocks": 1831168,
+          "shared_read_blocks": 73822,
+          "statements": 41,
+          "payloads_hashed": 116844,
+          "payloads_returned_to_python": 0
+        }
+      },
+      {
+        "scale": 10,
+        "rows": 2018580,
+        "source_rows": 585350,
+        "tenant_source_rows": 584220,
+        "heap_bytes": 1339523072,
+        "total_bytes": 3051216896,
+        "xmin_paged_runs": [
+          {
+            "run": 0,
+            "client_wall_including_explain_seconds": 8.98208126600366,
+            "longest_fetch_seconds": 0.7865005750209093,
+            "server_listing_ms": 2815.007,
+            "shared_hit_blocks": 91709,
+            "shared_read_blocks": 99289,
+            "rows": 584220,
+            "statements": 59,
+            "payloads_fetched": 0
+          },
+          {
+            "run": 1,
+            "client_wall_including_explain_seconds": 8.021438549971208,
+            "longest_fetch_seconds": 0.6957743209786713,
+            "server_listing_ms": 2427.348000000001,
+            "shared_hit_blocks": 91709,
+            "shared_read_blocks": 99289,
+            "rows": 584220,
+            "statements": 59,
+            "payloads_fetched": 0
+          },
+          {
+            "run": 2,
+            "client_wall_including_explain_seconds": 8.046324948081747,
+            "longest_fetch_seconds": 0.7540225769625977,
+            "server_listing_ms": 2415.184999999999,
+            "shared_hit_blocks": 91709,
+            "shared_read_blocks": 99289,
+            "rows": 584220,
+            "statements": 59,
+            "payloads_fetched": 0
+          }
+        ],
+        "old_projection": {
+          "server_listing_ms": 81944.96900000001,
+          "longest_statement_ms": 2692.388,
+          "shared_hit_blocks": 9160353,
+          "shared_read_blocks": 447206,
+          "statements": 202,
+          "payloads_hashed": 584220,
+          "payloads_returned_to_python": 0
+        }
+      }
+    ],
+    "no_extra_index_full_listing": [
+      {
+        "scale": 1,
+        "rows": 58422,
+        "payloads_fetched": 0,
+        "server_listing_ms": [
+          86.411,
+          96.135,
+          82.747
+        ],
+        "fetch_wall_seconds": [
+          0.5987004159251228,
+          0.12184245290700346,
+          0.11948989308439195
+        ],
+        "shared_hit_blocks": [
+          5,
+          4,
+          0
+        ],
+        "shared_read_blocks": [
+          17079,
+          17080,
+          17084
+        ],
+        "plan_nodes": [
+          "Index Scan"
+        ]
+      },
+      {
+        "scale": 2,
+        "rows": 116844,
+        "payloads_fetched": 0,
+        "server_listing_ms": [
+          168.018,
+          183.311,
+          173.391
+        ],
+        "fetch_wall_seconds": [
+          1.3850345930550247,
+          0.22146239702124149,
+          0.2312201060121879
+        ],
+        "shared_hit_blocks": [
+          252,
+          252,
+          252
+        ],
+        "shared_read_blocks": [
+          34159,
+          34159,
+          34159
+        ],
+        "plan_nodes": [
+          "Index Scan"
+        ]
+      },
+      {
+        "scale": 10,
+        "failure": "QueryCanceled at the 4500ms statement_timeout on the first full listing; no successful 10x timing or buffer result"
+      }
+    ]
+  },
+  "reproduction": {
+    "steps": [
+      "Start a task-owned disposable postgres:16-alpine container with 1 GiB memory, default 128 MiB shared_buffers, a loopback-only port, and no mounted hosted data. Create a temporary Python venv and install psycopg[binary].",
+      "Extract budget_python and followup_python to temporary .py files, run the two bounded commands in validation sequentially, then remove that container with docker rm -fv. DSN is a disposable local test identity only.",
+      "Initial draft failed with AmbiguousFunction for generate_series(smallint,smallint); corrected script explicitly casts bounds to bigint. The scale-measurement batch later exited 1 on parallel VACUUM shared-memory allocation; execute the bounded serial-freeze retry script before the no-extra-index follow-up. That follow-up also exited 1: the first 10x full listing was QueryCanceled at 4500ms. Capture its JSON output lines for completed 1x/2x observations. Failed invocations are not reported passed."
+    ],
+    "budget_python": "import datetime\nimport json\nimport statistics\nimport sys\nimport time\n\nimport psycopg\n\ndsn = sys.argv[1]\nout = sys.argv[2]\nresults = {\"kind\": \"isolated_design_feasibility_not_acceptance\", \"scales\": []}\nwith psycopg.connect(dsn, autocommit=True) as conn:\n    results[\"postgres_version\"] = conn.execute(\"select version()\").fetchone()[0]\n    conn.execute(\"set statement_timeout = '55s'\")\n    conn.execute(\"create table source_evidence (append_id bigint primary key, record_type text, payload jsonb, evidence_tenant_id text generated always as (payload->'metadata'->>'tenant_id') stored)\")\n    conn.execute(\"create index on source_evidence (evidence_tenant_id, append_id) where record_type='source_record'\")\n    for scale in (1, 2, 10):\n        total, sources = 201858 * scale, 58535 * scale\n        conn.execute(\"truncate source_evidence\")\n        # Bounded inserts. All source bodies contain 2 KiB of uncompressible\n        # synthetic text; non-source rows retain 640 B, with types interleaved.\n        for start in range(1, total + 1, 10000):\n            conn.execute(\"\"\"\n                insert into source_evidence\n                (append_id, record_type, payload)\n                select n, case when (n-1) %% 201858 < 58535 then 'source_record' else 'evidence_item' end,\n                  jsonb_build_object('source_id','s-'||n, 'status','normalized',\n                    'source_type','paper', 'title','Synthetic paper '||n,\n                    'metadata',jsonb_build_object('tenant_id',\n                      case when (n-1) %% 201858 < 58422 then 'tenant-dev' else 'tenant-other' end,\n                      'body', case when (n-1) %% 201858 < 58535 then\n                        (select string_agg(md5(n::text || '-' || k::text),'') from generate_series(1,64) k)\n                        else repeat('e',640) end))\n                from generate_series(%s::bigint,%s::bigint) n\n            \"\"\", (start, min(total, start + 9999)))\n        conn.execute(\"analyze source_evidence\")\n        counts = conn.execute(\"select count(*), count(*) filter (where record_type='source_record'), count(*) filter (where record_type='source_record' and evidence_tenant_id='tenant-dev'), pg_relation_size('source_evidence'), pg_total_relation_size('source_evidence') from source_evidence\").fetchone()\n        row = {\"scale\": scale, \"rows\": counts[0], \"source_rows\": counts[1], \"tenant_source_rows\": counts[2], \"heap_bytes\": counts[3], \"total_bytes\": counts[4]}\n        new_sql = \"select append_id, xmin::text from source_evidence where record_type='source_record' and evidence_tenant_id='tenant-dev' and append_id > %s order by append_id limit 10000\"\n        runs = []\n        for run in range(3):\n            after, count, statements, longest, db_ms, blocks_hit, blocks_read = 0, 0, 0, 0, 0, 0, 0\n            started = time.monotonic()\n            while True:\n                t = time.monotonic()\n                batch = conn.execute(new_sql, (after,)).fetchall()\n                longest = max(longest, time.monotonic() - t)\n                plan = conn.execute('explain (analyze, buffers, format json) ' + new_sql, (after,)).fetchone()[0][0]\n                db_ms += plan['Execution Time']\n                blocks_hit += plan['Plan'].get('Shared Hit Blocks', 0)\n                blocks_read += plan['Plan'].get('Shared Read Blocks', 0)\n                statements += 1\n                count += len(batch)\n                if len(batch) < 10000:\n                    break\n                after = batch[-1][0]\n            runs.append(dict(run=run, client_wall_including_explain_seconds=time.monotonic()-started,\n                             longest_fetch_seconds=longest, server_listing_ms=db_ms,\n                             shared_hit_blocks=blocks_hit, shared_read_blocks=blocks_read,\n                             rows=count, statements=statements, payloads_fetched=0))\n        row['xmin_paged_runs'] = runs\n        old_db_ms, old_longest, hit, read, after, statements = 0, 0, 0, 0, 0, 0\n        while True:\n            plan = conn.execute(\"\"\"explain (analyze, buffers, format json)\n                with batch as materialized (\n                  select append_id, case when record_type='source_record'\n                    and payload->'metadata'->>'tenant_id'='tenant-dev'\n                    and coalesce(payload->>'status','normalized')='normalized'\n                    and not (payload->>'source_type'='market' and\n                      coalesce(payload->'metadata'->'collector_market_bundle','null'::jsonb)\n                      not in ('null'::jsonb,'false'::jsonb,'0'::jsonb,'\\\"\\\"'::jsonb,'[]'::jsonb,'{}'::jsonb))\n                    then md5(payload::text) end as payload_fingerprint\n                  from source_evidence where append_id > %s order by append_id limit 10000)\n                select append_id, payload_fingerprint from batch order by append_id\n            \"\"\", (after,)).fetchone()[0][0]\n            ms = plan['Execution Time']\n            old_db_ms += ms\n            old_longest = max(old_longest, ms)\n            hit += plan['Plan'].get('Shared Hit Blocks',0)\n            read += plan['Plan'].get('Shared Read Blocks',0)\n            statements += 1\n            after += 10000\n            if after >= total:\n                break\n        row['old_projection'] = dict(server_listing_ms=old_db_ms, longest_statement_ms=old_longest,\n                                     shared_hit_blocks=hit, shared_read_blocks=read, statements=statements,\n                                     payloads_hashed=counts[2], payloads_returned_to_python=0)\n        results['scales'].append(row)\n        with open(out, 'w') as f:\n            json.dump(results, f, indent=2)\n        print(json.dumps(row), flush=True)\n    # Verify PG16's public xmin before and after freeze and no-op update.\n    before = conn.execute(\"select xmin::text from source_evidence where append_id=1\").fetchone()[0]\n    conn.execute('vacuum (freeze) source_evidence')\n    frozen = conn.execute(\"select xmin::text from source_evidence where append_id=1\").fetchone()[0]\n    conn.execute('update source_evidence set payload=payload where append_id=1')\n    rewritten = conn.execute(\"select xmin::text from source_evidence where append_id=1\").fetchone()[0]\n    assert before == frozen and frozen != rewritten\n    results['freeze'] = dict(before=before, frozen=frozen, after_noop_update=rewritten)\n    with open(out, 'w') as f:\n        json.dump(results, f, indent=2)\n    print(json.dumps({'freeze':results['freeze']}), flush=True)\n",
+    "freeze_retry_python": "import json\nimport sys\nimport psycopg\n\nwith psycopg.connect(sys.argv[1],autocommit=True) as conn:\n    conn.execute(\"set statement_timeout='55s'\")\n    before=conn.execute('select xmin::text from source_evidence where append_id=1').fetchone()[0]\n    conn.execute('vacuum (freeze, parallel 0) source_evidence')\n    frozen=conn.execute('select xmin::text from source_evidence where append_id=1').fetchone()[0]\n    conn.execute('update source_evidence set payload=payload where append_id=1')\n    rewritten=conn.execute('select xmin::text from source_evidence where append_id=1').fetchone()[0]\n    assert before==frozen and frozen!=rewritten\nresult=json.load(open(sys.argv[2]))\nresult['freeze']=dict(before=before,frozen=frozen,after_noop_update=rewritten)\nwith open(sys.argv[2],'w') as f:\n    json.dump(result,f,indent=2)\nprint(json.dumps(result['freeze']))\n",
+    "followup_python": "import json\nimport sys\nimport time\nimport psycopg\n\nwith psycopg.connect(sys.argv[1], autocommit=True) as conn:\n    conn.execute(\"set statement_timeout='4500ms'\")\n    conn.execute('drop index source_evidence_evidence_tenant_id_append_id_idx')\n    measurements = []\n    for scale in (1, 2, 10):\n        sql = (\"select append_id, xmin::text from source_evidence \"\n               \"where record_type='source_record' and evidence_tenant_id='tenant-dev' \"\n               \"and append_id <= %s order by append_id\")\n        runs = []\n        for run in range(3):\n            started = time.monotonic()\n            rows = conn.execute(sql, (201858 * scale,)).fetchall()\n            wall = time.monotonic() - started\n            assert len(rows) == 58422 * scale\n            plan = conn.execute('explain (analyze,buffers,format json) '+sql,\n                                (201858 * scale,)).fetchone()[0][0]\n            runs.append(dict(rows=len(rows), fetch_wall_seconds=wall,\n                             server_listing_ms=plan['Execution Time'],\n                             shared_hit_blocks=plan['Plan'].get('Shared Hit Blocks',0),\n                             shared_read_blocks=plan['Plan'].get('Shared Read Blocks',0),\n                             plan=plan))\n            del rows\n        measurements.append(dict(scale=scale, runs=runs))\n        print(json.dumps(measurements[-1]), flush=True)\n    with open(sys.argv[2],'w') as f:\n        json.dump(measurements,f,indent=2)\n"
+  }
 }
