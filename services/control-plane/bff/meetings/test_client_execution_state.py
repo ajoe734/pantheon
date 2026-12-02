@@ -26,10 +26,10 @@ def _raw(mid, topic, mtype="MT-1"):
 def test_topic_templates_parse_structured():
     a = parse_topic_summary("Pool evolution review for persona-alpha-1 (2026-W47)")
     assert a == {"kind": "pool_evolution_review", "subject_persona_id": "persona-alpha-1",
-                 "period": "2026-W47", "lesson_count": None}
+                 "period": "2026-W47", "lesson_count": None, "has_note": False}
     b = parse_topic_summary("Optimisation review for persona-beta: lessons:4")
     assert b == {"kind": "optimisation_review", "subject_persona_id": "persona-beta",
-                 "period": None, "lesson_count": 4}
+                 "period": None, "lesson_count": 4, "has_note": False}
     assert parse_topic_summary("Quarterly strategy chat") is None
     assert parse_topic_summary(None) is None
 
