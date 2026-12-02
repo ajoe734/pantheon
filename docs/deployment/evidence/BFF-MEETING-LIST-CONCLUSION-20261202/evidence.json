@@ -17,14 +17,32 @@
   "functional_results": {
     "mtg-b6daec0bc86b1651": {
       "outcome_preserved": "completed_no_proposal",
-      "conclusion": {"proposal_count": 0, "adopted_action_count": 0, "rejected_action_count": 1, "has_dissent_memo": true, "convened_by_kind": "operator"},
+      "conclusion": {
+        "proposal_count": 0,
+        "adopted_action_count": 0,
+        "rejected_action_count": 1,
+        "has_dissent_memo": true,
+        "convened_by_kind": "operator"
+      },
       "conclusion_compact_json_bytes": 125,
-      "topic_summary": {"kind": "optimisation_review", "subject_persona_id": "persona-2448c7053e33ea48da47", "period": null, "lesson_count": 4, "has_note": true},
+      "topic_summary": {
+        "kind": "optimisation_review",
+        "subject_persona_id": "persona-2448c7053e33ea48da47",
+        "period": null,
+        "lesson_count": 4,
+        "has_note": true
+      },
       "topic_preserved": true
     },
     "mtg-c7bc36c4e4522551": {
       "outcome_preserved": "REVIEW",
-      "conclusion": {"proposal_count": 0, "adopted_action_count": 0, "rejected_action_count": 1, "has_dissent_memo": true, "convened_by_kind": null},
+      "conclusion": {
+        "proposal_count": 0,
+        "adopted_action_count": 0,
+        "rejected_action_count": 1,
+        "has_dissent_memo": true,
+        "convened_by_kind": null
+      },
       "conclusion_compact_json_bytes": 119,
       "convener_note": "The brief does not supply this row's convened_by; the fixture leaves it absent rather than inventing a hosted value. Known stored kinds are preserved by the projection."
     },
@@ -42,8 +60,31 @@
     "test_topic_templates_parse_structured retains both exact dictionary comparisons and adds has_note: false to each expected summary; all existing fields and free-text/null assertions remain enforced. No existing test weakened or deleted."
   ],
   "validation": [
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/meetings/test_client_conclusion.py", "exit_code": 0, "result": "23 passed in 3.71s"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings", "exit_code": 0, "result": "23 passed in 3.96s"}
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/meetings/test_client_conclusion.py",
+      "exit_code": 0,
+      "result": "23 passed in 3.71s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings",
+      "exit_code": 0,
+      "result": "23 passed in 3.96s"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_agora_meetings.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_meetings_owner_writes.py services/control-plane/bff/tests/test_meeting_action_human_response.py",
+      "exit_code": 0,
+      "result": "316 passed, 3 skipped, 3 warnings in 102.34s; terminal output collected"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "command": "python3 -m json.tool docs/deployment/evidence/BFF-MEETING-LIST-CONCLUSION-20261202/evidence.json",
+      "exit_code": 0,
+      "result": "valid JSON"
+    }
   ],
   "runtime_budget": {
     "cadence": "Only on existing meeting list/detail responses; no recurring job",
