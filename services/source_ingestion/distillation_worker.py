@@ -46,7 +46,8 @@ from services.source_ingestion.seed_materializer import (
 )
 from services.source_ingestion.hypothesis_card import (
     DAILY_CAP_REACHED,
-    COMPILER_CONTRACT_DEFECT,
+    COMPILER_ONLY_DEFECTS,
+    COMPILER_NULL_EMPTY_MARKET_DEFECT,
     ExtractionOutcome,
     FIXED_DEFECT_REATTEMPT_OUTCOMES,
     HOSTED_DEFECT_CLOSED_SOURCE_BACKLOG,
@@ -3013,7 +3014,7 @@ class DistillationJobQueue:
                     digest = str(latest["source_digest"] or row["source_digest"] or "")
                     if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
                         continue
-                    if defect is not None and defect.code == COMPILER_CONTRACT_DEFECT:
+                    if defect is not None and defect.code in COMPILER_ONLY_DEFECTS:
                         if ledger is None or ledger.get_card(source_id, digest) is None:
                             continue
                     redrive_note = (
@@ -3115,15 +3116,17 @@ class DistillationJobQueue:
             try:
                 rows = connection.execute(
                     f"""
-                    SELECT job_id, source_id, source_digest, skip_reason, priority_reason
+                    SELECT job_id, source_id, source_digest, skip_reason, priority_reason, status, last_error, deferred_since
                       FROM distillation_outbox
-                     WHERE status = 'skipped'
-                       AND pruned_at IS NULL
-                       AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
+                     WHERE pruned_at IS NULL
+                       AND ((status = 'skipped' AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                             OR skip_reason LIKE 'no_hypothesis:%'
                             OR skip_reason LIKE 'hypothesis_compiler_failed:%'
                             OR skip_reason LIKE 'hypothesis_rejected:%'
-                            OR skip_reason LIKE 'hypothesis_not_expressible:%')
+                            OR skip_reason LIKE 'hypothesis_not_expressible:%'
+                            OR skip_reason LIKE 'l2_extraction_attempts_exhausted:%'))
+                            OR (status = 'retry_wait' AND deferred_since IS NOT NULL
+                                AND last_error = 'attempts_deferred'))
                        {tenant_clause}
                        AND NOT EXISTS (
                            SELECT 1
@@ -3142,6 +3145,18 @@ class DistillationJobQueue:
                         break
                     if remaining_daily is not None and len(reopened) >= remaining_daily:
                         break
+                    reason = row["skip_reason"]
+                    if (row["status"] == "retry_wait" or
+                            str(reason or "").startswith("l2_extraction_attempts_exhausted:")):
+                        # Deferral overwrites the outbox error; the ledger retains
+                        # the adapter refusal. Never infer a generic compiler retry.
+                        if answer_shape or ledger is None:
+                            continue
+                        last = ledger.record_attempts(str(row["source_id"]))["last_reason"]
+                        reason = "hypothesis_compiler_failed: " + last
+                        candidate = fixed_defect_for_skip_reason(reason)
+                        if candidate is None or candidate.code != COMPILER_NULL_EMPTY_MARKET_DEFECT:
+                            continue
                     history = _fix_history(row["priority_reason"])
                     defect = None
                     if answer_shape:
@@ -3149,7 +3164,7 @@ class DistillationJobQueue:
                             continue
                         code = MODEL_ANSWER_SHAPE_RETRY
                     else:
-                        defect = _untried_fixed_defect(row["skip_reason"], history)
+                        defect = _untried_fixed_defect(reason, history)
                         if defect is None:
                             continue
                         code = defect.code
@@ -3169,7 +3184,7 @@ class DistillationJobQueue:
                         ).fetchone()
                         if payload_row is None or str(payload_row["payload_json"]) == PRUNED_PAYLOAD_JSON:
                             continue
-                    if code == COMPILER_CONTRACT_DEFECT:
+                    if code in COMPILER_ONLY_DEFECTS:
                         # Never spend another card call for a compiler-only defect.
                         if ledger is None or ledger.get_card(source_id, digest) is None:
                             continue
@@ -3199,13 +3214,13 @@ class DistillationJobQueue:
                                lease_started = 0,
                                defect_reattempted = 1,
                                updated_at = ?
-                         WHERE job_id = ? AND status = 'skipped'
+                         WHERE job_id = ? AND status = ?
                         """,
                         (
                             effective_now,
                             _record_fix(row["priority_reason"], code, effective_now),
                             effective_now,
-                            job_id,
+                            job_id, row["status"],
                         ),
                     ).rowcount
                     if changed != 1:
@@ -3222,7 +3237,7 @@ class DistillationJobQueue:
                                last_error = NULL,
                                applied_at = NULL,
                                updated_at = ?
-                         WHERE job_id = ? AND status = 'skipped'
+                         WHERE job_id = ? AND status IN ('skipped', 'retry_wait')
                         """,
                         (effective_now, job_id),
                     )
@@ -4311,7 +4326,7 @@ class DistillationWorker:
                     return "deferred", DEFERRAL_EXTRACTION_TICK_BUDGET
                 started = time.monotonic()
                 try:
-                    compiler_reattempt = bool(job.defect_reattempts) and next(reversed(job.defect_reattempts)) == COMPILER_CONTRACT_DEFECT
+                    compiler_reattempt = bool(job.defect_reattempts) and next(reversed(job.defect_reattempts)) in COMPILER_ONLY_DEFECTS
                     if compiler_reattempt:
                         saved_card = self._hypothesis_extractor.ledger.get_card(source.source_id, version_key or "")
                         if saved_card is None:

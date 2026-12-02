@@ -10,6 +10,9 @@ from fastapi import APIRouter, Body, Header, HTTPException, Query
 
 from services.control_plane.bff.core.owner_reads import request_read_scope
 from services.control_plane.bff.models import ErrorCode
+from ...tools_integrations.capability_catalog import (
+    uses_persona_agent_profile, catalog_meta,
+)
 from ..service import (
     _PERSONA_PATCH_SERVER_MANAGED_FIELDS,
     _bff_me_tenant_payload,
@@ -19,8 +22,6 @@ from ..service import (
     _get_persona_directory_snapshot,
     _get_persona_record_for_detail,
     _list_governance_audit_events,
-    _merged_skill_records,
-    _merged_tool_records,
     _persona_fleet_record_visible_to,
     _persona_provisioning_store,
     _persona_record_for_provisioning,
@@ -618,6 +619,8 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
                 overlay=rb_overlay or None,
                 routed_strategies=_routed_strategies_for_persona(persona_id),
             )
+            dto["paperRuntime"] = (rb_overlay or {}).get("paperRuntime")
+            dto["paperRuntimeUnavailableReason"] = (rb_overlay or {}).get("paperRuntimeUnavailableReason")
             from ..risk_changes import project_risk_change
 
             project_risk_change(dto, raw, caller_tenant)
@@ -842,7 +845,22 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         }
 
 
+    def _profile_fallback(persona_id: str, snapshot: Optional[dict]) -> bool:
+        if snapshot is not None:
+            return False
+        persona = _get_persona_directory_snapshot().records_by_id.get(persona_id) or {}
+        return uses_persona_agent_profile(persona)
+
+    def _capability_meta(dataset: str, surface: str, snapshot_at: str, fallback: bool,
+                         total: Optional[int] = None) -> dict:
+        if fallback:
+            return catalog_meta(dataset, surface, snapshot_at=snapshot_at, total=total,
+                                source="persona_agent_tool_profile")
+        kwargs = {"total": total} if total is not None else {}
+        return _read_surface_meta("capability_snapshots", surface, snapshot_at=snapshot_at, **kwargs)
+
     @router.get("/bff/personas/{persona_id}/skills")
+    @request_read_scope()
     def bff_get_persona_skills(
         persona_id: str,
         authorization: Optional[str] = Header(default=None),
@@ -854,7 +872,8 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         snapshot_at = utc_now()
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
         effective_skill_ids = list((snapshot or {}).get("effective_skills") or [])
-        all_skills = _merged_skill_records()
+        fallback = _profile_fallback(persona_id, snapshot)
+        all_skills = _service.capability_skill_catalog() if snapshot is not None else []
         skill_by_id: Dict[str, Dict[str, Any]] = {
             str(s.get("skill_id") or s.get("id") or ""): s
             for s in all_skills
@@ -872,14 +891,12 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
             "data": items,
             "items": items,
             "page_info": {"next_page_token": None, "total": len(items)},
-            "meta": _read_surface_meta(
-                "capability_snapshots", "persona_skills",
-                snapshot_at=snapshot_at, total=len(items),
-            ),
+            "meta": _capability_meta("skills", "persona_skills", snapshot_at, fallback, len(items)),
         }
 
 
     @router.get("/bff/personas/{persona_id}/tools")
+    @request_read_scope()
     def bff_get_persona_tools(
         persona_id: str,
         authorization: Optional[str] = Header(default=None),
@@ -891,7 +908,10 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         snapshot_at = utc_now()
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
         effective_tool_ids = list((snapshot or {}).get("effective_tools") or [])
-        all_tools = _merged_tool_records()
+        fallback = _profile_fallback(persona_id, snapshot)
+        all_tools = _service.capability_tool_catalog(include_stored=snapshot is not None)
+        if fallback:
+            effective_tool_ids = [t["id"] for t in all_tools]
         tool_by_id: Dict[str, Dict[str, Any]] = {
             str(t.get("tool_id") or t.get("id") or ""): t
             for t in all_tools
@@ -909,14 +929,12 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
             "data": items,
             "items": items,
             "page_info": {"next_page_token": None, "total": len(items)},
-            "meta": _read_surface_meta(
-                "capability_snapshots", "persona_tools",
-                snapshot_at=snapshot_at, total=len(items),
-            ),
+            "meta": _capability_meta("tools", "persona_tools", snapshot_at, fallback, len(items)),
         }
 
 
     @router.get("/bff/personas/{persona_id}/capabilities")
+    @request_read_scope()
     def bff_get_persona_capabilities_surface(
         persona_id: str,
         authorization: Optional[str] = Header(default=None),
@@ -927,10 +945,15 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         _ensure_persona_exists(persona_id, viewer_user_id=_lazy_viewer_user_id(identity, utc_now))
         snapshot_at = utc_now()
         snapshot = _service.get_capability_snapshot_for_persona(persona_id)
+        fallback = _profile_fallback(persona_id, snapshot)
+        effective_tools = (
+            [t["id"] for t in _service.capability_tool_catalog()]
+            if fallback else (snapshot or {}).get("effective_tools") or []
+        )
         data: Dict[str, Any] = {
             "personaId": persona_id,
             "effectiveSkills": (snapshot or {}).get("effective_skills") or [],
-            "effectiveTools": (snapshot or {}).get("effective_tools") or [],
+            "effectiveTools": effective_tools,
             "effectiveWorkflows": (snapshot or {}).get("effective_workflows") or [],
             "restrictions": (snapshot or {}).get("restrictions") or [],
             "generatedAt": (snapshot or {}).get("generated_at"),
@@ -939,10 +962,7 @@ def build_detail_router(ctx: PersonaRouteContext) -> APIRouter:
         }
         return {
             "data": data,
-            "meta": _read_surface_meta(
-                "capability_snapshots", "persona_capabilities",
-                snapshot_at=snapshot_at,
-            ),
+            "meta": _capability_meta("capabilities", "persona_capabilities", snapshot_at, fallback),
         }
 
     return router

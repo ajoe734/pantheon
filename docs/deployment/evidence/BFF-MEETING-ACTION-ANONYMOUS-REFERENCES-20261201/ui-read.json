@@ -1,0 +1,39 @@
+{
+  "frontendCommit": "b39945b56fe0987dedfcc51de1b70ff33955d26d",
+  "results": [
+    {
+      "role": "viewer",
+      "language": "en-US",
+      "technicalDetailsOpened": true,
+      "reviewRetained": true,
+      "evidenceTargetRetained": true,
+      "ticketTargetRetained": true
+    },
+    {
+      "role": "operator",
+      "language": "en-US",
+      "technicalDetailsOpened": true,
+      "reviewRetained": true,
+      "evidenceTargetRetained": true,
+      "ticketTargetRetained": true
+    },
+    {
+      "role": "viewer",
+      "language": "zh-TW",
+      "technicalDetailsOpened": true,
+      "reviewRetained": true,
+      "evidenceTargetRetained": true,
+      "ticketTargetRetained": true
+    },
+    {
+      "role": "operator",
+      "language": "zh-TW",
+      "technicalDetailsOpened": true,
+      "reviewRetained": true,
+      "evidenceTargetRetained": true,
+      "ticketTargetRetained": true
+    }
+  ],
+  "productRequests": 0,
+  "browserErrors": []
+}

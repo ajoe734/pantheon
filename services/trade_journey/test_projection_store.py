@@ -2644,3 +2644,34 @@ def test_prune_non_lifecycle_receipts_enforces_statement_timeout(
         with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
             cur.execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
 
+
+
+def test_event_order_migration_installs_valid_indexes_idempotently(postgres_dsn: str) -> None:
+    """The real migrate path builds the additive indexes outside a transaction."""
+    import psycopg
+
+    schema = f"test_event_indexes_{uuid4().hex[:8]}"
+    store = ProjectionStore(postgres_dsn, schema=schema)
+    try:
+        store.bootstrap_schema()
+        store.bootstrap_schema()
+        with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT c.relname, i.indisvalid, pg_get_indexdef(i.indexrelid) "
+                "FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
+                "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=%s",
+                (schema,),
+            )
+            indexes = {name: (valid, definition) for name, valid, definition in cur.fetchall()}
+            for name, columns in (
+                ("idx_journeys_tenant_env_last_occurred_journey", "(tenant_id, environment, last_occurred_at DESC, journey_id DESC)"),
+                ("idx_journeys_tenant_env_status_last_occurred_journey", "(tenant_id, environment, status, last_occurred_at DESC, journey_id DESC)"),
+            ):
+                valid, definition = indexes[name]
+                assert valid
+                assert columns in definition
+            assert {"idx_journeys_tenant_env_updated_journey", "idx_journeys_tenant_env_status_updated_journey", "idx_journeys_tenant_env_created_journey"} <= indexes.keys()
+    finally:
+        store.close()
+        with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

@@ -1,0 +1,186 @@
+{
+  "adapter_summary": {
+    "calls_by_purpose_tool_outcome": [
+      {
+        "count": 24,
+        "max_at": "2026-12-01T10:08:43.880214Z",
+        "min_at": "2026-11-26T10:04:40.244548Z",
+        "outcome": "ok",
+        "purpose": "daily_cycle",
+        "reason": "",
+        "tool": "persona_memory_recall"
+      },
+      {
+        "count": 2,
+        "max_at": "2026-11-25T10:05:54.270710Z",
+        "min_at": "2026-11-25T10:04:04.407515Z",
+        "outcome": "unavailable",
+        "purpose": "daily_cycle",
+        "reason": "memory_http_403",
+        "tool": "persona_memory_recall"
+      },
+      {
+        "count": 4,
+        "max_at": "2026-12-01T10:08:45.797616Z",
+        "min_at": "2026-11-30T10:07:36.765753Z",
+        "outcome": "ok",
+        "purpose": "daily_cycle",
+        "reason": "",
+        "tool": "persona_mental_model_read"
+      },
+      {
+        "count": 1,
+        "max_at": "2026-11-20T10:01:10.424008Z",
+        "min_at": "2026-11-20T10:01:10.424008Z",
+        "outcome": "unavailable",
+        "purpose": "daily_cycle",
+        "reason": "memory_http_403",
+        "tool": "persona_mental_model_read"
+      },
+      {
+        "count": 36,
+        "max_at": "2026-12-01T10:09:51.976312Z",
+        "min_at": "2026-11-20T10:01:22.260093Z",
+        "outcome": "recorded",
+        "purpose": "daily_cycle",
+        "reason": "",
+        "tool": "persona_proposal_submit"
+      },
+      {
+        "count": 15,
+        "max_at": "2026-11-24T10:17:42.153490Z",
+        "min_at": "2026-11-23T10:07:28.140033Z",
+        "outcome": "unavailable",
+        "purpose": "panel_interpretation",
+        "reason": "memory_http_403",
+        "tool": "persona_memory_recall"
+      }
+    ],
+    "runs_by_purpose": [
+      {
+        "count": 25,
+        "max_ts": "2026-12-01T10:08:30.472831Z",
+        "min_ts": "2026-11-18T10:01:41.332927Z",
+        "purpose": "daily_cycle"
+      },
+      {
+        "count": 7,
+        "max_ts": "2026-11-24T10:17:36.804825Z",
+        "min_ts": "2026-11-23T10:07:22.781896Z",
+        "purpose": "panel_interpretation"
+      }
+    ],
+    "upstream_capabilities_status": "not_exposed"
+  },
+  "deployed_versions": {
+    "adapter_claude_cli_version": "2.1.161 (Claude Code)",
+    "adapter_codex_cli_version": "codex-cli 0.136.0",
+    "adapter_image_created": "2026-12-02T01:19:41.17589338Z",
+    "adapter_image_id": "sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935",
+    "adapter_image_labels": {},
+    "adapter_openclaw_cli_version": "OpenClaw 2026.7.1",
+    "adapter_openclaw_node_version": "v24.16.0",
+    "adapter_python_version": "Python 3.12.16",
+    "adapter_system_node_version": "v20.19.2",
+    "deployment_id": "46783411267",
+    "gateway_claude_cli_version": "unknown",
+    "gateway_config_image": "pantheon-openclaw-gateway:2026.7.1",
+    "gateway_gemini_cli_version": "unknown",
+    "gateway_image_created": "2026-12-02T01:15:36.074035361Z",
+    "gateway_image_id": "sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+    "gateway_node_version": "unknown",
+    "gateway_openclaw_version": "unknown",
+    "gateway_upstream_commit_label": "2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4",
+    "gateway_upstream_version_label": "2026.7.1",
+    "pantheon_sha": "03152507ee1dc5082545de37e78b81cfd108f933"
+  },
+  "environment": "managed-dev (35.194.154.62)",
+  "full_report_digest": {
+    "bytes": 14453,
+    "contract_errors": 0,
+    "observation_count": 4,
+    "sha256": "bbb8312799dd7f9115571a54b0d7fc83da72af8bbc19d5934b4690bbfe0d4431"
+  },
+  "inject_fault": "gateway_probe",
+  "legacy_drifted_persona_agents": [],
+  "observation_groups": [
+    {
+      "agents": [
+        "unknown"
+      ],
+      "announce_result": "unknown",
+      "observation_count": 1,
+      "profile": "unknown",
+      "purpose": "daily_cycle",
+      "runner": "unknown",
+      "sandbox_state": "unknown",
+      "spawn_result": "probe_failed",
+      "status": "unknown",
+      "tool_id": "unknown"
+    },
+    {
+      "agents": [
+        "unknown"
+      ],
+      "announce_result": "unknown",
+      "observation_count": 1,
+      "profile": "unknown",
+      "purpose": "panel_interpretation",
+      "runner": "unknown",
+      "sandbox_state": "unknown",
+      "spawn_result": "probe_failed",
+      "status": "unknown",
+      "tool_id": "unknown"
+    },
+    {
+      "agents": [
+        "unknown"
+      ],
+      "announce_result": "unknown",
+      "observation_count": 1,
+      "profile": "unknown",
+      "purpose": "consultation",
+      "runner": "unknown",
+      "sandbox_state": "unknown",
+      "spawn_result": "probe_failed",
+      "status": "unknown",
+      "tool_id": "unknown"
+    },
+    {
+      "agents": [
+        "unknown"
+      ],
+      "announce_result": "unknown",
+      "observation_count": 1,
+      "profile": "unknown",
+      "purpose": "research_child",
+      "runner": "unknown",
+      "sandbox_state": "unknown",
+      "spawn_result": "probe_failed",
+      "status": "unknown",
+      "tool_id": "unknown"
+    }
+  ],
+  "observed_at": "2026-12-02T03:23:33.103363+00:00",
+  "pin_checks": {
+    "execution_gates_fail_closed": true,
+    "gateway_adapter_openclaw_version_match": null,
+    "gateway_config_preserved_unchanged": null,
+    "gateway_matches_upstream_commit": null,
+    "gateway_matches_upstream_tag": null
+  },
+  "plugin_identity": {
+    "status": "probe_failed"
+  },
+  "probe_degraded_reasons": [
+    "gateway_probe:injected_fault:gateway_probe"
+  ],
+  "probe_status": "degraded_probe_failed",
+  "release_manifests": {
+    "acceptance_state": "failed",
+    "bff_commit": "03152507ee1dc5082545de37e78b81cfd108f933",
+    "fe_release": "20261202T024744Z-78b7d39fb0b7-gate-46791599606-46794819859-1-2592819"
+  },
+  "schema_version": "pantheon.persona-tool.p0-a-probe-summary.v1",
+  "task_id": "PERSONA-TOOL-P0-A-20261201"
+}

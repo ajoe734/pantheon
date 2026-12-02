@@ -1,0 +1,244 @@
+{
+  "task_id": "HOLDINGS-COST-HOSTED-ACCEPTANCE-20261106",
+  "kind": "hosted_acceptance",
+  "verdict": "passed",
+  "measured_at": "2026-12-01T16:26:20.659Z",
+  "measured_by": "Coordinator hosted acceptance (Root 38, run 46645600037); manifest assembled and arithmetic re-verified by Claude (task owner) from the attached read-only evidence files",
+  "deployed_pair": {
+    "frontend_sha": "b1e8a163ebd553964f932a3d8832ec970cea04b9",
+    "bff_sha": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+    "manifest_bff_sha": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+    "pair_id": "bf158c71f61b5522a26843203f1d09c9a8b615a9a2ab76cea89639e17864be48",
+    "manifest_state": "accepted",
+    "stable_before_and_after": true,
+    "telemetry": {
+      "health": "healthy",
+      "image": "sha256:106c55397e57540cb0e31b1a290afa6b8b97342924dfded7883d89e2adad428e",
+      "restart_count": 0,
+      "sha": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+      "start": "2026-12-01T13:51:14.524988443Z"
+    },
+    "root_run": "https://github.com/ajoe734/pantheon/actions/runs/46645600037",
+    "admit_and_switch_job": "https://github.com/ajoe734/pantheon/actions/runs/46645600037/job/142697944460"
+  },
+  "browser": {
+    "signed_in_viewer": true,
+    "roles": [
+      "viewer"
+    ],
+    "tenant": "tenant-dev",
+    "page_http": 200,
+    "holdings_http": 200,
+    "displayed_rows": 3,
+    "api_rows": 3,
+    "api_total": 3,
+    "mutation_attempts": []
+  },
+  "rows": [
+    {
+      "symbol": "0050.TWSE",
+      "runtime_id": "rt-3b65a843",
+      "binding_id": "rb-2b0df30559154a93902c209b0318d95c",
+      "currency": "TWD",
+      "broker": "shioaji_paper",
+      "quantity": "215.0",
+      "average_entry": "92.8",
+      "last_close": "97.9",
+      "close_as_of": "2026-12-01T00:00:00Z",
+      "mark_source_ref": "source-ingest://snapshots/mss-b8e4e45c3f26235a444f724d",
+      "unrealized_pnl": "1096.5",
+      "realized_pnl": "-38.420291",
+      "reported_runtime_pnl": "1058.0797087499814",
+      "replay": {
+        "fill_count": 3,
+        "average_entry": "92.8",
+        "net_realized": "-38.42029125000000002",
+        "recognized_fees_and_tax": "28.77029125000000002",
+        "unrealized": "1096.50",
+        "total": "1058.07970874999999998"
+      },
+      "worker_recheck": {
+        "unrealized_eq_close_minus_avg_times_qty": "1096.50",
+        "realized_plus_unrealized": "1058.07970874999999998",
+        "abs_diff_vs_runtime_pnl_TWD": "1.859998E-11",
+        "within_0_01": true,
+        "unchanged_across_telemetry_recreation": true
+      },
+      "displayed": {
+        "symbol": "0050.TWSE",
+        "quantity": "215",
+        "average": "NT$92.80",
+        "close": [
+          "NT$97.90",
+          "截至 2026-12-01"
+        ],
+        "valuation": [
+          "NT$1,096.50 (+5.50%)",
+          "已實現 -NT$38.42"
+        ],
+        "stage": "paper",
+        "broker": "shioaji_paper",
+        "staleQuote": false
+      }
+    },
+    {
+      "symbol": "2317.TWSE",
+      "runtime_id": "rt-3252fa75",
+      "binding_id": "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
+      "currency": "TWD",
+      "broker": "shioaji_paper",
+      "quantity": "45.0",
+      "average_entry": "217.5",
+      "last_close": "226.5",
+      "close_as_of": "2026-12-01T00:00:00Z",
+      "mark_source_ref": "source-ingest://snapshots/mss-dc625f9789ab615d13992d9e",
+      "unrealized_pnl": "405.0",
+      "realized_pnl": "-13.947188",
+      "reported_runtime_pnl": "391.05281249999825",
+      "replay": {
+        "fill_count": 1,
+        "average_entry": "217.5",
+        "net_realized": "-13.9471875",
+        "recognized_fees_and_tax": "13.9471875",
+        "unrealized": "405.00",
+        "total": "391.0528125"
+      },
+      "worker_recheck": {
+        "unrealized_eq_close_minus_avg_times_qty": "405.00",
+        "realized_plus_unrealized": "391.0528125",
+        "abs_diff_vs_runtime_pnl_TWD": "1.75E-12",
+        "within_0_01": true,
+        "unchanged_across_telemetry_recreation": true
+      },
+      "displayed": {
+        "symbol": "2317.TWSE",
+        "quantity": "45",
+        "average": "NT$217.50",
+        "close": [
+          "NT$226.50",
+          "截至 2026-12-01"
+        ],
+        "valuation": [
+          "NT$405 (+4.14%)",
+          "已實現 -NT$13.95"
+        ],
+        "stage": "paper",
+        "broker": "shioaji_paper",
+        "staleQuote": false
+      }
+    },
+    {
+      "symbol": "2330.TWSE",
+      "runtime_id": "rt-ad81501b",
+      "binding_id": "rb-eb74118dd3ca4b169496b1c239087512",
+      "currency": "TWD",
+      "broker": "shioaji_paper",
+      "quantity": "6.0",
+      "average_entry": "2225.0",
+      "last_close": "2280.0",
+      "close_as_of": "2026-12-01T00:00:00Z",
+      "mark_source_ref": "source-ingest://snapshots/mss-f25ff22a4e9948703db92109",
+      "unrealized_pnl": "330.0",
+      "realized_pnl": "-205.914625",
+      "reported_runtime_pnl": "124.08537500000966",
+      "replay": {
+        "fill_count": 3,
+        "average_entry": "2225.0",
+        "net_realized": "-205.914625",
+        "recognized_fees_and_tax": "30.914625",
+        "unrealized": "330.00",
+        "total": "124.085375"
+      },
+      "worker_recheck": {
+        "unrealized_eq_close_minus_avg_times_qty": "330.00",
+        "realized_plus_unrealized": "124.085375",
+        "abs_diff_vs_runtime_pnl_TWD": "9.66E-12",
+        "within_0_01": true,
+        "unchanged_across_telemetry_recreation": true
+      },
+      "displayed": {
+        "symbol": "2330.TWSE",
+        "quantity": "6",
+        "average": "NT$2,225",
+        "close": [
+          "NT$2,280",
+          "截至 2026-12-01"
+        ],
+        "valuation": [
+          "NT$330 (+2.47%)",
+          "已實現 -NT$205.91"
+        ],
+        "stage": "paper",
+        "broker": "shioaji_paper",
+        "staleQuote": false
+      }
+    }
+  ],
+  "acceptance": [
+    {
+      "ac": 1,
+      "status": "passed",
+      "detail": "Signed-in tenant-dev viewer on the stable accepted pair; all 3 Taiwan holding rows (0050, 2317, 2330) render TWD (NT$), quantity, average entry, last close with '截至 2026-12-01', unrealized and realized PnL, and broker shioaji_paper; no missing-currency label; displayed rows == API rows == 3."
+    },
+    {
+      "ac": 2,
+      "status": "passed",
+      "detail": "Independent Decimal moving-average replay of the 7 durably committed paper fills (3+1+3, contiguous ordinals, read-only transaction, 0 rows after cutoff) reproduces each runtime's average entry, net realized (with recognized fees/tax) and unrealized; realized+unrealized equals the reported single-symbol runtime pnl within TWD 0.01 for every row (see rows[].worker_recheck). Browser/API numbers equal the native post-recreation readback field by field."
+    },
+    {
+      "ac": 3,
+      "status": "passed",
+      "detail": "Positions opened before deployment (fills from 2026-11-19 and 2026-11-28) carried cost values with owner_cost_withheld=false and no manual step (restart_before_after); after the natural Telemetry recreation at 2026-12-01T13:51:14Z all three bindings retained identical quantity, average, dated mark, realized/unrealized PnL and runtime total (post_telemetry_recreation vs seven_fill_replay snapshot at 13:37Z)."
+    },
+    {
+      "ac": 4,
+      "status": "passed",
+      "detail": "The natural post-deployment 2330 paper fill (ledger ordinal 3, event hash prefix 1ba6b5b0e212a5b3, created 2026-11-30T23:38:21+00:00, ingested 2026-11-30T23:38:52.646437+00:00) propagated through normal hosted ingestion to the same-binding position (ledger_count 3) with Decimal matches on quantity/average/costs/realized; it is the third committed ref in the rt-ad81501b replay, and the rendered 2330 row (6 @ 2225, close 2280, U 330, R -205.91) matches the recomputation."
+    },
+    {
+      "ac": 5,
+      "status": "passed",
+      "detail": "Measured values recorded with FE b1e8a163ebd553964f932a3d8832ec970cea04b9, BFF bc958f5c5f8361a37e5ae672a6b23443e686d91d, pair bf158c71f61b5522a26843203f1d09c9a8b615a9a2ab76cea89639e17864be48 (identical before and after the browser read)."
+    }
+  ],
+  "evidence_refs": {
+    "paired_browser": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/root38-backend-steady-20261201.IYWW5Sec/holdings-paired-browser-1796142380659.json",
+      "sha256": "7fb63631a707b495acfc1263b9a64a79cb4bef600a553acbc17471955780db29"
+    },
+    "post_telemetry_recreation": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/root38-backend-steady-20261201.IYWW5Sec/holdings-post-telemetry-recreation.json",
+      "sha256": "9d5802cb3199a7a8047fb211a15cbd0785ea1afbfaa9fab708083264f5ae9b61"
+    },
+    "seven_fill_replay": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/tw-late-close-runtime-resume-20261201.skt05f2l/holdings-replay.json",
+      "sha256": "26deb2a0dde405acb3403e52e5854d143007489b200cfa99ccd68996d4a959d8"
+    },
+    "ac4_ordinal_three_fill": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/holdings-ac4-root37-native-decimal-20261201.x3lnws7z/durable-fill-replay.json",
+      "sha256": "754c50566c2c629ffd0d8789a42aeaf5385d0601bb4aa418956cc20d2ca9bae3"
+    },
+    "restart_before_after": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/holdings-durable-before-after-telemetry-20261130.5h5wp301/result.json",
+      "sha256": "051ee67ec3a6fb889b7e7566bbf66f10194c514f7dbf1536b73d8ce061365d94"
+    },
+    "prior_signed_in_row": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/holdings-ac4-root37-rendered-row-20261201.xph1r2j_/measurement.json",
+      "sha256": "baf63463f0a68e356cc933cba50ceda4a28da4388b179af2dfb8567a4cbac357"
+    }
+  },
+  "writes": "none by this task: all measurements are read-only (viewer browser session, Telemetry summary GETs, read-only PostgreSQL transactions); the Telemetry recreation was a natural release event, not triggered by this task",
+  "prior_measurements": [
+    {
+      "note": "Superseded 2026-11-26 not_passed reading (no open holdings at that time). Full record preserved by digest in git history, not inlined in this summary.",
+      "verdict": "not_passed",
+      "measured_at": "2026-11-26T02:52:49.674Z",
+      "verdict_reason_summary": "All Performance Center runtimes were flat (0 holdings rows); not counted as a vacuous pass.",
+      "commit": "2676d4a76d729e0f65365d48922ab99f4268915c",
+      "path": "docs/deployment/evidence/HOLDINGS-COST-HOSTED-ACCEPTANCE-20261106/evidence.json",
+      "git_blob": "2cfcb1bfde35765fd3e21e38050eb5b4879089b4",
+      "sha256": "99211f9ef52dbe703fcc053603eaf97efdb1bf4c3d7778ddfa70ac4eaece0807",
+      "retrieve": "git show 2676d4a76d729e0f65365d48922ab99f4268915c:docs/deployment/evidence/HOLDINGS-COST-HOSTED-ACCEPTANCE-20261106/evidence.json"
+    }
+  ]
+}

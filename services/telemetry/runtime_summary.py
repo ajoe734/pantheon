@@ -642,14 +642,15 @@ def _rebuild_positions(
                 row["realized_pnl"] = _round6(unrounded_realized - unrounded_costs)
             else:
                 row["costs_status"] = "unknown"
+        failed_symbols = failure.get("symbols") if isinstance(failure, dict) else None
+        failure_applies = isinstance(failure, dict) and (
+            not failed_symbols
+            or symbol in failed_symbols
+            or position_key in failed_symbols
+        )
         mark = marks.get(position_key)
         if isinstance(mark, dict) and str(mark.get("binding_id") or "") == binding_id:
-            failed_symbols = failure.get("symbols") if isinstance(failure, dict) else None
-            if isinstance(failure, dict) and (
-                not failed_symbols
-                or symbol in failed_symbols
-                or position_key in failed_symbols
-            ):
+            if failure_applies:
                 # The producer's latest valuation attempt failed: keep the last
                 # known quote only as explicitly unavailable provenance.
                 row["mark_unavailable_reason"] = failure.get("code") or failure.get("status")
@@ -736,6 +737,10 @@ def _rebuild_positions(
                 )
             if mark.get("quote_currency"):
                 row["currency"] = mark["quote_currency"]
+        elif failure_applies:
+            reason = failure.get("code") or failure.get("status")
+            if reason:
+                row["mark_unavailable_reason"] = reason
         rows.append(row)
     current["positions"] = rows
     current["position_count"] = len(rows)

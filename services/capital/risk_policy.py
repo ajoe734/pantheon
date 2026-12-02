@@ -422,6 +422,19 @@ class RiskPolicyEvaluator:
                     continue
                 if (
                     facts["target_type"] in {"capital_pool_activation", "capital_binding_activation"}
+                    and facts.get("stage") == "paper"
+                    and facts.get("target_weights") == {}
+                    and facts.get("gross_exposure") == 0.0
+                    and not facts.get("runtime_action")
+                    and limit in {"max_sector_exposure", "liquidity_constraints"}
+                    and facts.get(fact) is None
+                ):
+                    # An empty paper book has no sector allocation or order to
+                    # measure yet. Present (including malformed) observations
+                    # and all order-time checks still use the normal rules.
+                    continue
+                if (
+                    facts["target_type"] in {"capital_pool_activation", "capital_binding_activation"}
                     and facts.get("target_weights") == {}
                     and facts.get("gross_exposure") == 0.0
                     and limit in (

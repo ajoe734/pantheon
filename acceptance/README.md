@@ -120,8 +120,12 @@ Task: BFF-TRADE-JOURNEY-READABLE-20261120. Read-only release probe. Logs in at `
 `ACCEPTANCE_VIEWER_CLIENT_ID` / `ACCEPTANCE_VIEWER_CLIENT_SECRET` (never printed); exit 77 naming the missing variable
 when either (or `ACCEPTANCE_BFF_URL`) is absent. Reads the first page of `GET /bff/management/trade-journeys`
 (`page_size=50`) and fails when no row is read, when rows with a persona have no `persona_name`, when any row has
-`persona_is_probe` true, or when `attention=recon_mismatch` returns as many rows as the unfiltered page.
-Tests: `acceptance/test_trade_journey_readable_probe.py` with `fixtures/hosted_trade_journeys_20261120.json`.
+`persona_is_probe` true, or when `attention=recon_mismatch` has a total greater than or equal to the unfiltered total
+(top-level `page_info.total`). The default page must also have timezone-aware `updated_at` values descending,
+with `journey_id` descending for ties. This is the last business event time, independent of projector writes/replays
+(TRADE-JOURNEY-LIST-EVENT-ORDER-20261201). The recorded 2026-12-01 page fails this check; the same rows in event order pass.
+Tests: `acceptance/test_trade_journey_readable_probe.py` with `fixtures/hosted_trade_journeys_20261120.json`
+and `fixtures/hosted_trade_journeys_list_order_20261201.json`.
 
 ## Governed paper risk and journey proof
 

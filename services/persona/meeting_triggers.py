@@ -24,9 +24,12 @@ No number here is computed by a language model; attribution numbers belong to th
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
+import math
 import os
+import urllib.error
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
@@ -97,11 +100,70 @@ def _key(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:40]
 
 
-def _reason(exc: Exception) -> str:
+# PERSONA-CYCLE-MEETING-OPEN-OUTCOME-UNKNOWN-20261201: opening a meeting composes its case file on the
+# owner before it answers, which can outlast the consultation client's default read budget (10 s). The
+# cycle's meeting writes therefore use their own named budget (same 30 s floor as the BFF owner writes);
+# owner reads keep the client default. The env override exists for tests and operators.
+MEETING_OPEN_WRITE_TIMEOUT_SECONDS = 30.0
+MEETING_OPEN_WRITE_TIMEOUT_ENV = "PANTHEON_PERSONA_MEETING_OPEN_TIMEOUT_SECONDS"
+OUTCOME_UNKNOWN_REASON = "owner_write_outcome_unknown"
+READBACK_LIMIT = 500  # one owner list page (the owner's maximum), filtered to this persona and type
+
+
+def meeting_open_timeout_seconds(env: Mapping[str, str] | None = None) -> float:
+    raw = (os.environ if env is None else env).get(MEETING_OPEN_WRITE_TIMEOUT_ENV, "")
+    try:
+        value = float(raw) if str(raw).strip() else MEETING_OPEN_WRITE_TIMEOUT_SECONDS
+    except ValueError:
+        return MEETING_OPEN_WRITE_TIMEOUT_SECONDS
+    return value if math.isfinite(value) and value > 0 else MEETING_OPEN_WRITE_TIMEOUT_SECONDS
+
+
+def _causes(exc: BaseException) -> list[BaseException]:
+    out: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and len(out) < 6 and cur not in out:
+        out.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return out
+
+
+def _classify(exc: Exception) -> tuple[str, bool]:
+    """``(bounded reason, outcome_unknown)`` for an opener failure; never a body or a URL.
+
+    ``outcome_unknown`` is true only when the request reached the owner and the answer was lost
+    (a read timeout or a dropped connection after sending): the owner may hold the meeting.
+    """
     payload = getattr(exc, "payload", None)
     if isinstance(payload, Mapping) and payload.get("reason"):
-        return str(payload["reason"])[:120]
-    return (type(exc).__name__ + ":" + str(getattr(exc, "status_code", "") or ""))[:120]
+        return str(payload["reason"])[:120], False
+    status = getattr(exc, "status_code", None)
+    if type(status) is int and status > 0:
+        return f"owner_http_{status}", False
+    # the root too: a truncated body (http.client.IncompleteRead) escapes the client unwrapped
+    for cause in _causes(exc):
+        if isinstance(cause, urllib.error.URLError) and not isinstance(cause, urllib.error.HTTPError):
+            return "owner_unreachable", False  # failed while connecting or sending: nothing was committed
+        if isinstance(cause, TimeoutError):
+            return "owner_write_timeout", True
+        if isinstance(cause, (ConnectionError, http.client.HTTPException)):
+            return "owner_unreachable", True  # sent, then the connection was lost before the answer
+        if isinstance(cause, OSError):
+            return "owner_unreachable", False
+        if isinstance(cause, ValueError):
+            return "owner_invalid_response", False
+    if type(exc).__name__ == "ConsultationClientError":
+        return ("owner_unconfigured" if "not configured" in str(exc) else "owner_error"), False
+    return (type(exc).__name__ + ":" + str(status or ""))[:120], False
+
+
+def _reason(exc: Exception) -> str:
+    return _classify(exc)[0]
+
+
+def owner_meeting_id(tenant_id: str, idempotency_key: str) -> str:
+    """The id the consultation owner derives for a keyed meeting (services/consultation/meetings.py)."""
+    return "mtg-" + hashlib.sha256(f"{tenant_id}\0{idempotency_key}".encode("utf-8")).hexdigest()[:16]
 
 
 class AttributionPort:
@@ -233,13 +295,33 @@ def attribution_port_from_env(env: Mapping[str, str] | None = None, tenant: str 
 
 
 def default_opener(persona: Mapping[str, Any], env: Mapping[str, str] | None = None) -> Callable[..., dict[str, Any]]:
-    """open_persona_meeting bound to this persona's tenant and service identity."""
+    """open_persona_meeting bound to this persona's tenant and service identity, with the write budget."""
+    timeout = meeting_open_timeout_seconds(env)
+
     def open_(**kwargs: Any) -> dict[str, Any]:
         from services.consultation.client import ConsultationServiceClient
-        client = ConsultationServiceClient(tenant_id=persona["tenant_id"],
+        client = ConsultationServiceClient(tenant_id=persona["tenant_id"], timeout_seconds=timeout,
                                            service_actor=f"persona:{persona['persona_id']}")
         return client.open_persona_meeting(tenant_id=persona["tenant_id"], **kwargs)
     return open_
+
+
+def default_readback(persona: Mapping[str, Any]) -> Callable[..., "dict | None"]:
+    """One owner list read (tenant, type, persona; no status filter so failed meetings are included)
+    matched to the idempotency key by the meeting id the owner derives from it. Default read timeout."""
+    def read(*, meeting_type: str, idempotency_key: str) -> dict | None:
+        from services.consultation.client import ConsultationServiceClient
+        tenant = str(persona["tenant_id"])
+        client = ConsultationServiceClient(tenant_id=tenant, service_actor=f"persona:{persona['persona_id']}")
+        listing = client.list_meetings(meeting_type=meeting_type, persona_id=str(persona["persona_id"]),
+                                       limit=READBACK_LIMIT, tenant_id=tenant)
+        wanted = owner_meeting_id(tenant, idempotency_key)
+        for item in (listing or {}).get("items") or []:
+            if isinstance(item, Mapping) and (item.get("meeting_id") == wanted
+                                              or item.get("idempotency_key") == idempotency_key):
+                return dict(item)
+        return None
+    return read
 
 
 # A meeting whose consultation work dead-lettered past its recovery budget was never held; its
@@ -268,11 +350,13 @@ class MeetingTriggers:
     def __init__(self, *, config: MeetingTriggerConfig | None = None,
                  opener: Callable[..., dict[str, Any]] | None = None,
                  reader: Callable[[str], "dict | None"] | None = None,
+                 readback: Callable[..., "dict | None"] | None = None,
                  attribution: AttributionPort | None = None,
                  now: Callable[[], datetime] | None = None):
         self.config = config or MeetingTriggerConfig()
         self._opener = opener
         self._reader = reader
+        self._readback = readback
         self.attribution = attribution
         self.now = now or (lambda: datetime.now(timezone.utc))
         self._day_counts: dict[str, int] = {}
@@ -375,13 +459,35 @@ class MeetingTriggers:
             result = opener(meeting_type=meeting_type, topic=topic, convened_by={"kind": "persona", "id": persona["persona_id"]},
                             idempotency_key=key, iso_week=ctx["week"], **body)
         except Exception as exc:
-            record["refused"].append({**label, "reason": _reason(exc)})
-            return None
+            reason, unknown = _classify(exc)
+            if not unknown:
+                record["refused"].append({**label, "reason": reason})
+                return None
+            result = self._read_back(persona, meeting_type, key)
+            if result is None:
+                # the owner may still hold it: the next cycle reuses this key and the owner's
+                # idempotency returns the original meeting instead of a duplicate
+                record["refused"].append({**label, "reason": OUTCOME_UNKNOWN_REASON, "owner_error": reason})
+                return None
         self._day_counts[today] = self._day_counts.get(today, 0) + 1
         self._convened_keys.add((str(persona.get("tenant_id") or ""), key))
         entry = {**label, "meeting_id": result.get("meeting_id"), "status": result.get("status"), "iso_week": ctx["week"]}
+        if result.get("outcome_recovered_by_readback"):
+            entry["outcome_recovered_by_readback"] = True
         record["convened"].append(entry)
         return entry
+
+    def _read_back(self, persona: Mapping[str, Any], meeting_type: str, key: str) -> dict | None:
+        """At most one owner list read after a sent open lost its answer; None when not found or unreadable."""
+        try:
+            reader = self._readback or default_readback(persona)
+            found = reader(meeting_type=meeting_type, idempotency_key=key)
+        except Exception as exc:
+            log.warning("meeting readback unavailable: %s", _reason(exc))
+            return None
+        if not isinstance(found, Mapping) or not found.get("meeting_id"):
+            return None
+        return {"meeting_id": found["meeting_id"], "status": found.get("status"), "outcome_recovered_by_readback": True}
 
     # --------------------------------------------------------------- entry
     def run(self, persona: Mapping[str, Any], observe: Mapping[str, Any], packet: dict[str, Any],

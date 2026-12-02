@@ -20,6 +20,7 @@ from runtime_manager_dispatch_adapter import (
     _build_deploy_request,
     _classify_client_error,
     _classify_runtime_manager_error,
+    validate_authoritative_readback,
 )
 
 try:
@@ -983,3 +984,107 @@ def test_paper_replace_replay_rejects_unverifiable_parent_lineage(override):
     assert result.outcome == DispatchOutcome.TERMINAL_ERROR
     assert result.error_code == "BINDING_READBACK_MISMATCH"
     client.replace.assert_not_called()
+
+
+def _operator_pause(binding):
+    binding["status"] = "paused"
+    binding["metadata"]["session_admission"] = {
+        "reason_code": "operator_requested_pause",
+        "reason": "operator requested pause",
+        "paused_by": "pantheon-dev-operator-a",
+        "paused_at": "2026-12-01T06:31:00Z",
+        "pause_policy": "until_resume",
+        "pause_expires_at": None,
+    }
+    return binding
+
+
+def test_operator_paused_paper_forward_replace_dispatch_and_replay():
+    saga, context, client = _paper_replace_fixture()
+    source = _operator_pause(client.get("rb-old"))
+    child = _operator_pause(client.get("rb-new"))
+    result = dispatch_to_runtime_manager(saga=saga, deploy_context=context, client=client)
+    assert result.succeeded(), result.error_message
+    assert result.binding == child
+    assert child["metadata"]["session_admission"] == source["metadata"]["session_admission"]
+    client.replace.assert_called_once()
+    client.deploy.assert_not_called()
+    client.promote.assert_not_called()
+
+    # The plan now points at the child. Replay must recover and verify the
+    # immutable parent, retain the same binding and never dispatch another one.
+    replay, replay_context, replay_client = _binding_created_replay_fixture()
+    replay_child = _operator_pause(replay_client.get("rb-new"))
+    replay_client.get("rb-old")["status"] = "retired"
+    result = dispatch_to_runtime_manager(
+        saga=replay, deploy_context=replay_context, client=replay_client,
+    )
+    assert result.succeeded(), result.error_message
+    assert result.idempotent_replay is True
+    assert result.binding == replay_child
+    replay_client.replace.assert_not_called()
+    replay_client.deploy.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["market_input_stale", "market_input_missing", "", None])
+def test_paused_replace_source_rejects_non_operator_pause(reason):
+    saga, context, client = _paper_replace_fixture()
+    source = _operator_pause(client.get("rb-old"))
+    source["metadata"]["session_admission"]["reason_code"] = reason
+    result = dispatch_to_runtime_manager(saga=saga, deploy_context=context, client=client)
+    assert result.outcome == DispatchOutcome.TERMINAL_ERROR
+    assert result.error_code == "REPLACE_SOURCE_BINDING_MISMATCH"
+    client.replace.assert_not_called()
+
+
+@pytest.mark.parametrize("override", [
+    {"capital_pool_id": "pool-other"},
+    {"persona_capital_binding_id": "pcb-other"},
+    {"deployment_mode": "canary"},
+    {"runtime_id": ""},
+    {"artifact_id": "artifact-002", "artifact_version": "v2.0.0"},
+])
+def test_operator_paused_replace_source_preserves_identity_guards(override):
+    saga, context, client = _paper_replace_fixture()
+    source = _operator_pause(client.get("rb-old"))
+    source.update(override)
+    result = dispatch_to_runtime_manager(saga=saga, deploy_context=context, client=client)
+    assert result.error_code == "REPLACE_SOURCE_BINDING_MISMATCH"
+    client.replace.assert_not_called()
+
+
+@pytest.mark.parametrize("drift", [
+    None, "market_pause", "missing_pause", "malformed_pause", "canary", "new_deploy",
+    "pool", "artifact", "lineage", "authority",
+])
+def test_operator_pause_shared_outbox_readback_retains_authority_guards(drift):
+    # The outbox calls this same validator after independently checking parent
+    # lineage, without the optional dispatch context/authority report arguments.
+    saga, context, client = _paper_replace_fixture()
+    child = _operator_pause(client.get("rb-new"))
+    if drift == "market_pause":
+        child["metadata"]["session_admission"]["reason_code"] = "market_input_stale"
+    elif drift == "missing_pause":
+        child["metadata"].pop("session_admission")
+    elif drift == "malformed_pause":
+        child["metadata"]["session_admission"] = []
+    elif drift == "canary":
+        saga["target_stage"] = child["deployment_mode"] = child["execution_mode"] = "canary"
+    elif drift == "new_deploy":
+        saga.update(current_stage="none", runtime_action="deploy_new_binding")
+    elif drift == "pool":
+        child["capital_pool_id"] = "pool-other"
+    elif drift == "artifact":
+        child["artifact_version"] = "tampered"
+    elif drift == "lineage":
+        child["metadata"]["replacement_parent_binding_id"] = "rb-other"
+    elif drift == "authority":
+        child["metadata"]["authoritative_loader_attestation"]["status"] = "failed"
+    mismatch = validate_authoritative_readback(
+        saga=saga, binding=child, expected_binding_id="rb-new",
+        expected_source_binding_id="rb-old",
+    )
+    if drift is None:
+        assert mismatch is None
+    else:
+        assert mismatch
