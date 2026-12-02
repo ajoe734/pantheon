@@ -188,6 +188,50 @@ def test_unmanaged_connector_schedule_still_requires_bound_tenant(tmp_path, prep
     assert response.json()["detail"] == {"code": "TENANT_SCOPE_DENIED", "message": "Connector has no bound tenant"}
 
 
+@pytest.mark.parametrize("connector_id", sorted(FUNDAMENTALS))
+def test_historical_contract_without_source_class_is_refused_without_overwrite(tmp_path, prepared, connector_id) -> None:
+    from services.source_ingestion.connectors.base import SourceConnector
+
+    desired, payload = prepared[connector_id]
+    rt = SourceIngestionRuntime(data_dir=tmp_path)
+    _reconcile(rt, desired, connector_id)
+    config = rt.connector_store.get_config(connector_id)
+    historical = config.connector.to_dict()
+    historical["metadata"].pop("source_class")
+    rt.connector_store.upsert_config(SourceConnector.from_dict(historical), config.fetch)
+    rt = SourceIngestionRuntime(data_dir=tmp_path)
+    before = rt.CONNECTOR_STORE_PATH.read_bytes()
+    with _client(rt) as client:
+        headers = {"Authorization": f"Bearer {rt.controller_token}"}
+        response = client.post("/api/source-ingest/connectors", json=payload, headers=headers)
+        assert response.status_code == 400
+        assert "different contract" in response.text
+        assert rt.CONNECTOR_STORE_PATH.read_bytes() == before
+        assert _stored(rt, connector_id) == historical
+        response = client.put(
+            f"/api/source-ingest/connectors/{connector_id}/schedule",
+            json={"interval_seconds": 86400, "enabled": True}, headers=headers,
+        )
+        assert response.status_code == 200, response.text
+
+
+def test_cold_controller_owned_registration_still_requires_controller_authorization(tmp_path, prepared) -> None:
+    desired, payload = prepared["tw-finmind-valuation"]
+    rt = SourceIngestionRuntime(data_dir=tmp_path)
+    _reconcile(rt, desired, "tw-finmind-valuation")
+    rt = SourceIngestionRuntime(data_dir=tmp_path)
+    before = rt.CONNECTOR_STORE_PATH.read_bytes()
+    with _client(rt) as client:
+        response = client.post("/api/source-ingest/connectors", json=payload)
+        assert response.status_code == 401
+        response = client.put(
+            "/api/source-ingest/connectors/tw-finmind-valuation/schedule",
+            json={"interval_seconds": 86400, "enabled": True},
+        )
+        assert response.status_code == 401
+    assert rt.CONNECTOR_STORE_PATH.read_bytes() == before
+
+
 def _set(connector: dict[str, Any], path: str, value: Any) -> None:
     node = connector
     *parents, leaf = path.split(".")
