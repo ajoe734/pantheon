@@ -1094,6 +1094,75 @@ def test_the_run_is_registered_as_a_daily_cycle_before_dispatch_and_text_proposa
     assert "decisions" not in text_only["persona_cycle"] and state["turns"] == 2
 
 
+@pytest.mark.parametrize("elapsed", [20.0, 91.0])
+def test_slow_broker_registration_records_elapsed_and_keeps_timeout_reason(system, monkeypatch, elapsed):
+    from integrations.openclaw import persona_ooda_runtime as runtime
+    controller, state, owner, _ = system
+    original = controller._broker()
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    budgets = []
+
+    def post(url, body, headers, timeout):
+        budgets.append(timeout)
+        clock[0] += min(elapsed, timeout)
+        if elapsed > timeout:
+            raise TimeoutError("SECRET registration detail")
+        payload = json.loads(body)
+        registered = original.register_run(**payload)
+        return json.dumps({"run": registered}).encode()
+
+    controller.tool_broker = runtime.AdapterToolBrokerClient(
+        controller.owners.env["PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL"], "fixture-adapter-token", post=post)
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert budgets == [runtime.BROKER_REGISTER_TIMEOUT_SECONDS]
+    assert cycle["broker_register_elapsed_ms"] == int(min(elapsed, budgets[0]) * 1000)
+    assert "revision_broker_register_elapsed_ms" not in cycle
+    if elapsed < budgets[0]:
+        assert cycle["failure_reason"] is None
+        assert cycle["turn"]["status"] == "completed" and state["turns"] == 1
+    else:
+        assert cycle["failure_reason"] == "tool_broker_unavailable:broker_unreachable:TimeoutError"
+        assert state["turns"] == 0 and state["broker_runs"] == {}
+        assert "turn" not in cycle and cycle["tool_use"] == {}
+        assert not cycle.get("decisions")
+    assert "SECRET" not in json.dumps(packet)
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
+    assert controller.consume_run(persona, "job-1", run(1)) == packet
+    assert len(budgets) == 1  # no registration retry for an already-consumed run
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_revision_broker_registration_keeps_separate_elapsed_even_on_failure(system, monkeypatch, fails):
+    from integrations.openclaw.persona_ooda_runtime import ToolBrokerUnavailable
+    controller, state, owner, _ = system
+    broker = controller._broker()
+    original = broker.register_run
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def register(*args, **kwargs):
+        clock[0] += 24
+        if fails:
+            raise ToolBrokerUnavailable("broker_unreachable:TimeoutError")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "register_run", register)
+    cycle = {"broker_register_elapsed_ms": 20000}
+    if fails:
+        with pytest.raises(ToolBrokerUnavailable, match="^broker_unreachable:TimeoutError$"):
+            controller._brokered_turn(owner.list_json()[0], "revision", cycle=cycle, revision=True)
+        assert state["turns"] == 0
+    else:
+        controller._brokered_turn(owner.list_json()[0], 'revision {"harness_version": 1}',
+                                 cycle=cycle, revision=True)
+        assert state["turns"] == 1
+    assert cycle["broker_register_elapsed_ms"] == 20000
+    assert cycle["revision_broker_register_elapsed_ms"] == 24000
+
+
 def test_blocked_tools_and_auth_failure_are_named_with_the_backend_used(system):
     controller, state, owner, _ = system
     from types import SimpleNamespace as NS
@@ -1201,6 +1270,9 @@ def test_proposal_case_content_is_shown_before_finalising_and_citations_bind_to_
     cycle = packet["persona_cycle"]
     assert cycle["failure_reason"] is None and packet["status"] == "closed"
     assert len(prompts) == 2 and "REMOVAL-ONLY" in prompts[1]
+    for key in ("broker_register_elapsed_ms", "revision_broker_register_elapsed_ms"):
+        assert type(cycle[key]) is int and cycle[key] >= 0
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
     decision = cycle["decisions"][0]
     attached = cycle["case_files"][decision["case_file_id"]]
     assert attached["subject"]["decision_type"] == "member_removal"

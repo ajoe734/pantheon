@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -129,7 +130,7 @@ class AdapterToolBrokerClient:
                 req = urllib.request.Request(url, data=body, method=method, headers=headers)
                 # Registration gets one deadline across headers and body; reads
                 # retain their existing short transport timeout.
-                response = (_urlopen_with_deadline(req, time.monotonic() + timeout)
+                response = (_urlopen_with_deadline(req, timeout=timeout, deadline=monotonic() + timeout)
                             if method == "POST" else urllib.request.urlopen(req, timeout=timeout))
                 with response as resp:
                     raw = resp.read()
