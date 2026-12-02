@@ -1,0 +1,299 @@
+{
+  "schema_version": 1,
+  "task_id": "RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202",
+  "title": "Validate and update Numba 0.68.1 in the active Research image",
+  "generated_at": "2026-12-02T07:35:00Z",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "review_independence": "Antigravity (owner) -> Codex2 (cross-family independent reviewer)",
+  "base_branch": "dev",
+  "base_sha": "ef7bf60761772aa2b2f5e5fd30d1fb91c323c21c",
+  "branch": "task/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202",
+  "scoped_artifacts": [
+    "dependencies/locks/services-research.txt",
+    "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/evidence.json"
+  ],
+  "review_rework": {
+    "reopened_pr": 8243,
+    "reopened_head_sha": "1b56504e15d749b65ee5b5f90fbf4e5ceed67f3f",
+    "reopen_review_id": 6146390847,
+    "finding_resolved": "P1 diff_budget.py violation (previous evidence.json added 1517 lines vs 400-line cap; CI job 143290902401 in run 46831935803 failed). Replaced verbose inline manifests/health bodies/mismatch tables with this concise acceptance summary (<400 lines) referencing the retained raw receipt by immutable Git location and SHA-256 digest."
+  },
+  "retained_raw_receipts": {
+    "full_validation_receipt": {
+      "repository": "ajoe734/pantheon",
+      "pr_number": 8243,
+      "commit_sha": "1b56504e15d749b65ee5b5f90fbf4e5ceed67f3f",
+      "anchor_tag": "refs/tags/pantheon-review/reopen/1b56504e15d749b65ee5b5f90fbf4e5ceed67f3f",
+      "repo_path": "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/evidence.json",
+      "git_blob_sha1": "353d9cd43bdfa6e142b3720b62f9f14aa2ac8fb7",
+      "content_sha256": "sha256:759dbb197821ee0fe7f14705bef8024e53689d6951a03dbda0132d8d863cad12",
+      "lines": 1517,
+      "bytes": 56511,
+      "retrieve_git": "git show 1b56504e15d749b65ee5b5f90fbf4e5ceed67f3f:docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/evidence.json",
+      "retrieve_tag": "git show refs/tags/pantheon-review/reopen/1b56504e15d749b65ee5b5f90fbf4e5ceed67f3f:docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/evidence.json",
+      "retrieve_github_blob_api": "repos/ajoe734/pantheon/git/blobs/353d9cd43bdfa6e142b3720b62f9f14aa2ac8fb7",
+      "contents_covered": "Full 93-package baseline/candidate manifests, per-instrument metrics, 17 baseline PR-#10866 mismatch rows, full /health and /readyz JSON bodies across phases 1-3, and full per-phase strict-JWT auth matrices."
+    }
+  },
+  "delivery_states": {
+    "source": "ready_for_independent_review",
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "hosted_track_status": "pending",
+    "hosted_track_note": "Preserved pending per completion_tracks.hosted. Local isolated Docker baseline/candidate/rollback proofs validate the source change for independent review only; hosted Dev deployment and dated hosted same-input, canary, and rollback receipts remain separate under the normal dev release process coordinated with Research/Discovery owner 2dc972b7."
+  },
+  "related_links": {
+    "design_pr": "PERSONA-TOOL-AUTONOMY-DESIGN-20261201 (PR #8196, merged 2026-12-02T02:50:18Z, https://github.com/ajoe734/pantheon/pull/8196)",
+    "oss_a_inventory_pr": "PERSONA-TOOL-OSS-A-20261201 (PR #8239, head b137af006ac3aa07586d3523e1963d805acad91f, https://github.com/ajoe734/pantheon/pull/8239)",
+    "research_discovery_component_owner": "2dc972b7",
+    "rc2_chain": "docs/operations/problem-register.md (RC2 Research/Discovery chain)",
+    "upstream_pypi": "https://pypi.org/project/numba/0.68.1/",
+    "upstream_release_notes": "https://numba.readthedocs.io/en/stable/release/0.68.1-notes.html"
+  },
+  "lock_regeneration": {
+    "lockfile": "dependencies/locks/services-research.txt",
+    "input_requirements": "services/research/runtime-requirements.txt",
+    "dockerfile": "services/research/Dockerfile",
+    "dockerfile_modified": false,
+    "resolver_tool": "uv 0.12.9 (x86_64-unknown-linux-gnu)",
+    "resolver_command": "uv pip compile --python-version 3.11 --python-platform x86_64-unknown-linux-gnu --generate-hashes --upgrade-package numba==0.68.1 services/research/runtime-requirements.txt -o dependencies/locks/services-research.txt",
+    "baseline_lock_sha256": "sha256:b1208c3d11c47e01a44d89366a695b0752de7934c01b70f5b7ff5f684f15cd26",
+    "candidate_lock_sha256": "sha256:b18ee2f0eb889269db38ba2eee9bcced7e605a894f914b7d98ec84ebaf772f5e",
+    "diff_stats": "1 file changed, 33 insertions(+), 33 deletions(-); only numba==0.68.0 -> numba==0.68.1 and its 32 SHA-256 hashes changed",
+    "out_of_scope_locks_unchanged": [
+      "dependencies/locks/services-research-vectorbt.txt (Python 3.12 vectorbt framework lock)",
+      "dependencies/locks/services-training-session.txt (Python 3.12 training-session lock)"
+    ],
+    "recorded_incompatible_case": "numpy 2.5.x blocked on active Python 3.11.18 Research runner (requires Python >=3.12; numpy==2.4.6 preserved; re-evaluate only on Python >=3.12 base image upgrade)."
+  },
+  "upstream_provenance": {
+    "package": "numba",
+    "version_change": "0.68.0 -> 0.68.1",
+    "release_date": "2026-10-26",
+    "license": "BSD",
+    "requires_python": ">=3.10",
+    "requires_dist": ["llvmlite<0.51,>=0.50.0dev0", "numpy<2.6,>=1.22"],
+    "pypi_release_files_count": 32,
+    "cp311_manylinux_wheel_sha256": "58fe7a3810261cf13797d8aa94c018cfe91e1e8adf634df60eb60ef834f9367b",
+    "sdist_sha256": "9de461812470173a14eeb7e0bbd27c897dffe835402a33861166842fc5f6ea57",
+    "upstream_changes": [
+      "PR-#10850: np.sum ArrayIterator performance regression fix",
+      "PR-#10852: advanced array indexing performance regression fix",
+      "PR-#10866: align sum/prod/cumsum/cumprod/nansum/nanprod accumulator dtypes with NumPy (unsigned ints no longer coerced to signed intp)",
+      "PR-#10896: ZipCacheLocator Windows path separator fix"
+    ]
+  },
+  "image_provenance": {
+    "image_build_source_sha": "8ea0b06206e15587d92f1eac09f709f8b2298086",
+    "base_sha_diff_in_research_and_dependencies": "0 files changed between image_build_source_sha and base_sha ef7bf60761772aa2b2f5e5fd30d1fb91c323c21c",
+    "base_python_image": "docker.io/library/python:3.11-slim (digest prefix sha256:7032841967d07aa3; 5 shared base rootfs layers)",
+    "baseline_image": {
+      "tag": "pantheon-research-baseline:numba-0.68.0",
+      "image_id": "sha256:32256f627fb603c73d85267940ccc9936874ed247b21036e5abd673860267f5d",
+      "created_at": "2026-12-02T07:03:59.705151806Z",
+      "python_version": "3.11.18",
+      "platform": "Linux-7.0.0-1017-gcp-x86_64-with-glibc2.41",
+      "pip_check": "No broken requirements found.",
+      "installed_package_count": 93,
+      "numba": "0.68.0"
+    },
+    "candidate_image": {
+      "tag": "pantheon-research-candidate:numba-0.68.1",
+      "image_id": "sha256:c51ca9eecbf1ceb71c4b9dfaf9b9f44acf887515037ce2208195fe3ffeee22ba",
+      "created_at": "2026-12-02T07:07:14.256063168Z",
+      "python_version": "3.11.18",
+      "platform": "Linux-7.0.0-1017-gcp-x86_64-with-glibc2.41",
+      "pip_check": "No broken requirements found.",
+      "installed_package_count": 93,
+      "numba": "0.68.1"
+    },
+    "preserved_key_packages": {
+      "asyncpg": "0.31.0",
+      "cryptography": "50.0.1",
+      "fastapi": "0.142.2",
+      "jsonschema": "4.26.0",
+      "llvmlite": "0.50.0",
+      "numpy": "2.4.6",
+      "pandas": "3.0.6",
+      "psycopg": "3.3.6",
+      "pyarrow": "26.0.1",
+      "pydantic": "2.13.5",
+      "quantlib": "1.43",
+      "ruptures": "1.1.10",
+      "scikit-learn": "1.9.1",
+      "scipy": "1.17.1",
+      "statsmodels": "0.15.0",
+      "uvicorn": "0.54.0",
+      "vectorbt": "1.1.1"
+    },
+    "installed_package_diff": {
+      "added": [],
+      "removed": [],
+      "changed": {"numba": "0.68.0 -> 0.68.1"}
+    }
+  },
+  "pre_declared_tolerances": {
+    "declared_before_comparison": true,
+    "float_metrics_abs_tol": 1e-12,
+    "float_metrics_rel_tol": 1e-09,
+    "integer_counts_tol": 0,
+    "rows_signals_fills_lineage_schema_auth": "exact"
+  },
+  "fixed_input_specification": {
+    "authorization_posture": "authorized offline deterministic TWSE-calendar fixture (no external egress, no live capital)",
+    "dataset_id": "dataset:tw-oss-numba-0681-fixed-v1",
+    "dataset_digest": "sha256:c3d2b5bccea0e7a39a16024a31aa424e1f09d349fe1e2a956511cd1bf3c29d5b",
+    "seed": 20261202,
+    "calendar": "2025-01-02..2025-06-18; 240 rows (120 bars x 2330.TWSE, 0050.TWSE)",
+    "fees_and_fill": "init_cash=100000.0; taiwan_costs=true; commission=0.001425; equity_tax=0.003; etf_tax=0.001; fill=daily_decision_close_d_fills_open_d_plus_1",
+    "strategies": "ma_crossover_from_signals(short=5, long=20); canonical_momentum_from_orders(close_to_close_momentum, lookback=3, threshold=0.005, qty=10)"
+  },
+  "typed_api_abi_and_jit": {
+    "disable_jit": false,
+    "llvm_version_info": [22, 1, 0],
+    "njit_signature": "(Array(float64, 1, 'C', False, aligned=True), Array(float64, 1, 'C', False, aligned=True)) -> float64",
+    "njit_vs_py_func_result": "0.010014247078141601 (baseline == candidate; abs_diff 0.0)",
+    "vectorbt_jit_dispatchers_compiled_count": 48,
+    "vectorbt_jit_dispatchers_identical": true,
+    "abi_checks_identical": "cryptography 50.0.1 (sha256 prefix a4d63e70b6dfd8e2), pyarrow 26.0.1 (sum=6.0), quantlib 1.43 (2026-12-02), ruptures v1.1.10, statsmodels 0.15.0, vectorbt 1.1.1",
+    "outcome": "pass"
+  },
+  "same_input_comparison": {
+    "ma_crossover_from_signals": {
+      "backend": "vectorbt_portfolio",
+      "canonical_bundle_sha256": "sha256:18cf7fe9c60ef4400b9af0efc93de5c47a3ebebe9702f6275bec55b135e3033d",
+      "baseline_equals_candidate": true,
+      "max_abs_diff": 0.0,
+      "within_tolerances": true,
+      "rows_signals_fills": "0050.TWSE: 120 rows, 6 entry/6 exit, 12 fills; 2330.TWSE: 120 rows, 5 entry/4 exit, 9 fills",
+      "aggregate_metrics": "trades=11, round_trips=10, mean_total_return=-0.276265, mean_sharpe_ratio=-5.673369, mean_max_drawdown=0.311556, total_fees_paid=3975.35149 (commission 2496.816959, tax 1478.534531)",
+      "lineage_match": "exact (vectorbt_backtest, draft, direct_live_influence=false, lean_consumption=scoring_only_not_direct_action)"
+    },
+    "canonical_momentum_from_orders": {
+      "backend": "vectorbt_portfolio",
+      "strategy_artifact_checksum": "sha256:878e821a14edc1c5baed465b357e5126c5f212a68bd217aa31a4480fc968290d",
+      "canonical_bundle_sha256": "sha256:5143e02a17ba8d0f3d76b2f57348c44cb3411f380bf1b9db4ee40c6712064350",
+      "baseline_equals_candidate": true,
+      "max_abs_diff": 0.0,
+      "within_tolerances": true,
+      "aggregate_metrics": "trades=232, round_trips=114, mean_total_return=-0.060243, mean_sharpe_ratio=-2.722052, mean_max_drawdown=0.085962, total_fees_paid=4328.680853 (commission 2243.11279, tax 2085.568063)",
+      "lineage_match": "exact"
+    },
+    "research_http_stage_execute": {
+      "baseline_equals_candidate": true,
+      "max_abs_diff": 0.0,
+      "metrics": "mean_total_return=-0.276265, mean_sharpe_ratio=-5.673369, mean_max_drawdown=0.311556, total_trades=11.0"
+    }
+  },
+  "upstream_accumulator_dtype_behavior": {
+    "reference": "Numba 0.68.1 PR-#10866 (6 ops: np.sum, np.prod, np.cumsum, np.cumprod, np.nansum, np.nanprod x 11 dtypes = 66 cases vs eager NumPy 2.4.6)",
+    "baseline_numba_0_68_0": "49/66 matched, 17 mismatches (all unsigned int accumulators: uint8/16/32 across sum/cumsum/cumprod/nansum/nanprod and uint64 on nansum/nanprod; full 17-row table in retained raw receipt)",
+    "candidate_numba_0_68_1": "66/66 matched, 0 mismatches",
+    "float64_impact": "Zero drift on Research float64 workloads; unsigned-int reductions now align with NumPy 2.4.6."
+  },
+  "baseline_artifact_readback_on_candidate": {
+    "committed_repo_fixture": {
+      "fixture_path": "services/research/replication/fixtures/recorded_backtest_tw_2330.json",
+      "recorded_run_id": "bt-promo-gate-001",
+      "artifact_checksum": "sha256:c5e702b8bdb878fd085c7bfd9b1ef781718d0e90366220a7ae7d4612017f68c4",
+      "evaluation_digest": "sha256:4bbd964998cd1acf6edf769a33097e460997eebb8259880d8ada9a73bdfad6f4",
+      "exact_match": true
+    },
+    "live_persistent_volume_readback": {
+      "baseline_stage_artifact_id": "rart-6794d4c31571",
+      "sha256": "sha256:0944e5a145ee1ba8d3fa5855f3036529ba48adebd6fafc5ac4eda12d4aa4f684",
+      "http_status": 200,
+      "matches_baseline_exact": true,
+      "owner_bound_backtest_digest_matched": true,
+      "baseline_persona_demand_id": "rd-ed5f6b9e35cbea0d6865",
+      "baseline_persona_demand_present": true
+    }
+  },
+  "tenant_and_permission_outcomes": {
+    "auth_mode": "PANTHEON_RESEARCH_AUTH_MODE=strict (HS256 local test JWTs, no auth overrides)",
+    "identical_across_baseline_candidate_rollback": true,
+    "verified_outcomes": {
+      "unauthenticated": 401,
+      "forged_jwt": 401,
+      "header_claim_mismatch": 403,
+      "viewer_insufficient_role": 403,
+      "owner_binding_and_artifact_cross_tenant": 404,
+      "persona_demand_cross_tenant_or_wrong_principal": 403,
+      "same_tenant_writer": 200,
+      "production_adapter_run": "rejected (production_adapter_disabled; task/run HTTP 201)"
+    }
+  },
+  "isolated_research_canary_and_rollback": {
+    "scope": "Isolated local Docker containers built from real services/research/Dockerfile sharing an ephemeral volume; zero hosted dev mutation.",
+    "executed_at": "2026-12-02T07:16:36Z",
+    "hosted_dev_mutated": false,
+    "phase1_known_good_baseline": {
+      "container_id": "6c255f36d9a8941cb0d39183e46157aa98215a8108bea494cd2783942014fc6b",
+      "image_id": "sha256:32256f627fb603c73d85267940ccc9936874ed247b21036e5abd673860267f5d",
+      "live_numba": "0.68.0",
+      "health_and_readyz_status": 200,
+      "created_demand_id": "rd-ed5f6b9e35cbea0d6865",
+      "stage_run_id": "rrun-20261202-001",
+      "artifact_id": "rart-6794d4c31571",
+      "artifact_readback_sha256": "sha256:0944e5a145ee1ba8d3fa5855f3036529ba48adebd6fafc5ac4eda12d4aa4f684"
+    },
+    "phase2_candidate_canary": {
+      "container_id": "d3a37f6af6bec242ccc405df8fb1bfbaa6e0e6b25356b9b74f5640e218607216",
+      "image_id": "sha256:c51ca9eecbf1ceb71c4b9dfaf9b9f44acf887515037ce2208195fe3ffeee22ba",
+      "live_numba": "0.68.1",
+      "health_and_readyz_status": 200,
+      "baseline_artifact_readback_exact": true,
+      "baseline_persona_demand_present": true,
+      "stage_run_id": "rrun-20261202-003",
+      "artifact_id": "rart-254cdfac3d22",
+      "artifact_readback_sha256": "sha256:1adc5ed3e8200ac678bc7288e15fa35c0edb95960f89ec6d143d299dad906769",
+      "metric_diff_vs_phase1": 0.0
+    },
+    "phase3_rollback_restoration": {
+      "container_id": "8a30d0b677d412c212445044bad2771d56ff40fe59589e0f399016b808a648eb",
+      "image_id": "sha256:32256f627fb603c73d85267940ccc9936874ed247b21036e5abd673860267f5d",
+      "restored_image_matches_baseline_sha256": true,
+      "restored_live_numba": "0.68.0",
+      "health_and_readyz_status": 200,
+      "original_baseline_artifact_readback_exact": true,
+      "candidate_artifact_readable_after_rollback": true,
+      "original_persona_demand_present": true
+    }
+  },
+  "release_coordination_and_boundaries": {
+    "research_discovery_component_owner": "2dc972b7",
+    "release_path": "Scoped lock + evidence PR -> independent Codex2 review -> Branch CI Gate -> supervisor merge to dev -> normal dev release workflow -> dated hosted isolated Research same-input, canary, and rollback receipts before completion_tracks.hosted closes.",
+    "execution_and_capital_boundaries": {
+      "live_capital_or_broker_touched": false,
+      "runtime_binding_or_registry_approval_modified": false,
+      "production_adapters_enabled": false,
+      "external_egress_policy": "deny",
+      "new_persistent_writers_or_recurring_jobs_added": 0
+    }
+  },
+  "legacy_cleanup_report": {
+    "retired_files": [],
+    "deleted_lines_outside_lock_hashes": 0,
+    "zero_deletion_justification": "Single-package patch update (numba 0.68.0 -> 0.68.1) inside active Python 3.11 Research lockfile; no obsolete glue or duplicate lockfile exists in scope.",
+    "verified_active_consumers": [
+      "dependencies/locks/services-research.txt -> services/research/Dockerfile (active)",
+      "services/research/runtime-requirements.txt -> uv pip compile input & tests/deployment/test_production_release.py (active)",
+      "dependencies/locks/services-research-vectorbt.txt -> Python 3.12 vectorbt framework env (active, out of scope)",
+      "dependencies/locks/services-training-session.txt -> services/training-session/Dockerfile Python 3.12 (active, out of scope)"
+    ]
+  },
+  "validation_suite_results": [
+    "lock_shared_deps_guard_and_unit_tests: python3 scripts/check_service_lock_shared_deps.py && python3 -m unittest scripts/test_check_service_lock_shared_deps.py -> 8 tests OK (exit 0)",
+    "diff_budget_check: python3 scripts/git/diff_budget.py --base ef7bf60761772aa2b2f5e5fd30d1fb91c323c21c --head HEAD -> pass (<=400 evidence lines, exit 0)",
+    "image_pip_check_baseline_and_candidate: No broken requirements found in both images (exit 0)",
+    "candidate_container_real_vectorbt_adapter_suite: vectorbt/test_adapter.py 61 passed (5 subtests) + test_saved_model 5 passed, 0 skipped (exit 0)",
+    "host_research_and_compose_suites: auth/readback/compose 55 passed + http_service 33 passed + deployment_lock_crypto 1 passed + compose_contract/wiring/limits 25 passed + dependabot_reachability 5 OK (exit 0)"
+  ],
+  "limits_and_next_steps": [
+    "Validates active Python 3.11 Research lock update and isolated local Docker baseline/candidate/rollback behavior only; does not deploy to hosted Dev or close completion_tracks.hosted.",
+    "After Codex2 review, CI pass, and supervisor merge to dev, coordinate with Research/Discovery owner 2dc972b7 for normal dev release and dated hosted same-input, canary, and rollback receipts.",
+    "Temporary local Docker images and ephemeral test volumes were cleaned up after local validation."
+  ]
+}
