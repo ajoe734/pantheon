@@ -6,14 +6,15 @@ Reads GET /bff/version (build_time of the deployed BFF) and every page of GET /b
 (page_size=200). Every persona that is not retired or archived is read with GET /bff/personas/{id}; a
 persona is trading when its owner lifecycle (ownerLifecycleState, else lifecycle_state/state) is
 paper_running or paper_owner. Every current (not removed) member of a trading persona must have an ok
-data.strategyPool.memberVirtualBooks row whose book carries the official_open summary; an unavailable
-strategy_pool or member_virtual_books surface, a missing or unavailable member book, or a book without
-official_open is a failure, never a silent skip.
+data.strategyPool.memberVirtualBooks row whose book carries the official_open summary (with its
+unresolved and observations coverage lists); an unavailable strategy_pool or member_virtual_books
+surface, a missing or unavailable member book, or a book without official_open or its coverage lists
+is a failure, never a silent skip (even when no post-build official bar has arrived yet).
 
-The newest official_open.latest_official_bar across those books decides the stage. While it is not a
-session after the BFF build date (Asia/Taipei) the probe exits 77 (before the first official bar after
-deploy). After it, a book still on an older bar is pending (exit 77 unless something failed), and every
-other book is judged:
+The newest official_open.latest_official_bar across those books decides the stage. When no trading
+persona failed a structural check and the newest bar is not a session after the BFF build date
+(Asia/Taipei), the probe exits 77 (before the first official bar after deploy). After it, a book
+still on an older bar is pending (exit 77 unless something failed), and every other book is judged:
 
 * every fill whose session (fill_time, Asia/Taipei) is older than the book's latest_official_bar is
   filled, or is unfilled with a named no_official_open_reason (not traded or suspended).
@@ -37,8 +38,9 @@ The probe never rolls back a release and is not part of the pre-switch path.
 
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory
 and is never printed. GET only apart from that exchange.
-Exit 0 passed, 1 failed, 77 skipped (a required variable is missing, no official bar after the build yet,
-or books still pending that bar).
+Exit 0 passed, 1 failed (including any structural failure regardless of whether a post-build official
+bar exists), 77 skipped (a required variable is missing, or with zero failures no official bar after
+the build yet or books still pending that bar).
 """
 from __future__ import annotations
 
@@ -291,6 +293,9 @@ def member_books(detail):
             failures.append(f"member_book_unavailable:{ref}:{row.get('reason') or row.get('status')}")
         elif not isinstance(row["book"].get("official_open"), dict):
             failures.append(f"official_open_summary_missing:{ref}")
+        elif (not isinstance(row["book"]["official_open"].get("unresolved"), list)
+              or not isinstance(row["book"]["official_open"].get("observations"), list)):
+            failures.append(f"official_open_coverage_missing:{ref}")
         else:
             books.append((ref, row["book"]))
     return books, failures
@@ -351,13 +356,16 @@ def run(fetch) -> dict:
               "personas_listed": len(personas), "personas_read": read, "trading_personas": len(trading),
               "books_expected": expected, "books_checked": checked, "results": dict(sorted(results.items())),
               "failed": failed, "pending": pending, "open_mismatch": mismatches}
+    if failed:
+        report.update(skipped=False, passed=False)
+        return report
     if newest is None or newest <= build_day:
         report.update(skipped=True, passed=False, reason=NO_BOOK)
         return report
-    report["skipped"] = not failed and bool(pending)
+    report["skipped"] = bool(pending)
     if report["skipped"]:
         report["reason"] = PENDING
-    report["passed"] = checked > 0 and not failed and not pending
+    report["passed"] = checked > 0 and not pending
     return report
 
 
