@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+import contextlib
+import contextvars
 import math
 import re
 from typing import Any, Mapping, Sequence
@@ -403,8 +405,8 @@ def assert_governed_feature_observations(
                 )
             # Observations that are not yet available (or still inside the declared lag)
             # stay invisible: the evaluator drops them, and it raises when none remain.
-            _parse_timestamp_utc(obs["available_time"], is_decision_time=False)
-            _parse_timestamp_utc(obs["event_time"], is_decision_time=False)
+            _timestamp_utc(obs["available_time"], is_decision_time=False)
+            _timestamp_utc(obs["event_time"], is_decision_time=False)
 
 
 # Design §9.2 (22 operators) + Plan §3.4 (14 time-series operators) = 36 operators.
@@ -1122,6 +1124,31 @@ def _parse_timestamp_utc(value: Any, *, is_decision_time: bool = False) -> datet
     return dt.astimezone(timezone.utc)
 
 
+_TIMESTAMP_MEMO: contextvars.ContextVar[dict | None] = contextvars.ContextVar("factor_rule_timestamp_memo", default=None)
+
+
+@contextlib.contextmanager
+def timestamp_memo(memo: dict):
+    """Reuse parsed string timestamps for the duration of one screen replay (caller owns ``memo``)."""
+    token = _TIMESTAMP_MEMO.set(memo)
+    try:
+        yield
+    finally:
+        _TIMESTAMP_MEMO.reset(token)
+
+
+def _timestamp_utc(value: Any, *, is_decision_time: bool = False) -> datetime:
+    """``_parse_timestamp_utc`` that parses a given string once while a replay memo is active."""
+    memo = _TIMESTAMP_MEMO.get()
+    if memo is None or not isinstance(value, str):
+        return _parse_timestamp_utc(value, is_decision_time=is_decision_time)
+    key = (value, is_decision_time)
+    parsed = memo.get(key)
+    if parsed is None:
+        parsed = memo[key] = _parse_timestamp_utc(value, is_decision_time=is_decision_time)
+    return parsed
+
+
 _TAIPEI_TZ = timezone(timedelta(hours=8))
 
 
@@ -1188,9 +1215,9 @@ def _filter_point_in_time_series(
             effective_avail: datetime | None = None
             event_dt: datetime | None = None
             if avail_raw is not None:
-                effective_avail = _parse_timestamp_utc(avail_raw, is_decision_time=False)
+                effective_avail = _timestamp_utc(avail_raw, is_decision_time=False)
             if event_raw is not None:
-                event_dt = _parse_timestamp_utc(event_raw, is_decision_time=False)
+                event_dt = _timestamp_utc(event_raw, is_decision_time=False)
                 lagged_dt = event_dt + lag_delta
                 if effective_avail is None or lagged_dt > effective_avail:
                     effective_avail = lagged_dt
@@ -1211,7 +1238,7 @@ def _filter_point_in_time_series(
                 raise FactorRuleValidationError(
                     f"decision_time is required when evaluating point-in-time timestamped feature input '{input_name}'"
                 )
-            avail_dt = _parse_timestamp_utc(ts_raw, is_decision_time=False)
+            avail_dt = _timestamp_utc(ts_raw, is_decision_time=False)
             if avail_dt + lag_delta <= decision_dt:
                 visible_values.append(float(raw_val))
                 session_days.append(avail_dt.astimezone(_TAIPEI_TZ).date())
@@ -1335,8 +1362,8 @@ def _latest_visible_versions(
     decision_dt = _parse_timestamp_utc(decision_time, is_decision_time=True)
     latest: dict[tuple[Any, datetime], tuple[tuple[datetime, str], Mapping[str, Any]]] = {}
     for obs in raw_series:
-        event_dt = _parse_timestamp_utc(obs["event_time"])
-        avail_dt = _parse_timestamp_utc(obs["available_time"])
+        event_dt = _timestamp_utc(obs["event_time"])
+        avail_dt = _timestamp_utc(obs["available_time"])
         row_lag = obs.get("availability_lag_days")
         lag = max(
             int(availability_lag_days),

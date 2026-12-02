@@ -215,13 +215,15 @@ class _BarIndex:
     ``error`` holds the first malformed-row error exactly as ``_visible_bars``
     raises it, on every query regardless of cutoff. A *simple* symbol (unique
     event times whose visibility times never run backwards in event order)
-    answers each cutoff with a prefix found by bisection; any other symbol
-    (late revisions, out-of-order availability) keeps the full per-cutoff
-    keep-latest logic, still over pre-parsed timestamps.
+    answers each cutoff with a prefix found by bisection. Any other symbol
+    (late revisions, out-of-order availability) is answered by a forward
+    cursor per ``slot`` over the rows ordered by visibility time: bisection
+    finds how many rows are visible, and only the newly visible rows are
+    applied (keep-latest-version per event time), so no cutoff rescans history.
     """
 
     __slots__ = ("error", "rows", "triples", "keys", "simple", "event_days",
-                 "bad_close", "fields", "arrays", "bad_values")
+                 "bad_close", "fields", "arrays", "bad_values", "_order", "_order_keys", "_cursors")
 
     def __init__(self, payload: Mapping):
         self.error: fr.FactorRuleValidationError | None = None
@@ -234,6 +236,9 @@ class _BarIndex:
         self.fields: tuple[str, ...] | None = None
         self.arrays: dict[str, tuple[float, ...]] = {}
         self.bad_values: list[int] = [0]
+        self._order: list[int] = []
+        self._order_keys: list[datetime] = []
+        self._cursors: dict[int, _Cursor] = {}
         raw = payload.get("bars")
         try:
             if not isinstance(raw, list):
@@ -257,34 +262,128 @@ class _BarIndex:
             self.rows = [t[2] for t in ordered]
             self.event_days = [e.astimezone(fr._TAIPEI_TZ).date() for e in events]
             for row in self.rows:
-                ok = fr._is_number(row.get("close")) and row["close"] > 0
-                self.bad_close.append(self.bad_close[-1] + (0 if ok else 1))
-            names = [{f for f in fr.BUILT_IN_PRICE_VOLUME_FIELDS if f in row} for row in self.rows]
-            if names and all(n == names[0] for n in names):
-                self.fields = tuple(sorted(names[0]))
+                self.bad_close.append(self.bad_close[-1] + _close_bad(row))
+            self.fields = _uniform_fields(self.rows)
+            if self.fields is not None:
                 for row in self.rows:
-                    clean = all(fr._is_number(row[f]) for f in self.fields)
-                    self.bad_values.append(self.bad_values[-1] + (0 if clean else 1))
-                self.arrays = {f: tuple(float(r[f]) if fr._is_number(r[f]) else math.nan for r in self.rows)
-                               for f in self.fields}
+                    self.bad_values.append(self.bad_values[-1] + _values_bad(row, self.fields))
+                self.arrays = {f: tuple(_as_float(r[f]) for r in self.rows) for f in self.fields}
+        else:
+            rows = [t[2] for t in self.triples]
+            self.fields = _uniform_fields(rows)
+            visibility = [max(t[0], t[1]) for t in self.triples]
+            self._order = sorted(range(len(rows)), key=lambda i: (visibility[i], i))
+            self._order_keys = [visibility[i] for i in self._order]
 
     def check(self) -> None:
         if self.error is not None:
             raise self.error
 
-    def visible(self, cutoff: datetime) -> tuple[list[dict], int | None]:
-        """(bars, prefix length): for a simple symbol the first ``count`` of ``rows``, uncopied."""
+    def at(self, cutoff: datetime, slot: int = 0) -> "_Cursor | _Prefix":
+        """The visible state at ``cutoff``: rows, event days, price arrays, bad-row counts and size."""
         if self.error is not None:
             raise self.error
         if self.simple:
-            return self.rows, bisect.bisect_right(self.keys, cutoff)
-        latest: dict[datetime, tuple[datetime, dict]] = {}
-        for event, available, row in self.triples:
-            if max(event, available) > cutoff:
+            count = bisect.bisect_right(self.keys, cutoff)
+            return _Prefix(self.rows, self.event_days, self.arrays, self.bad_close[count],
+                           self.bad_values[count], count)
+        cursor = self._cursors.get(slot)
+        if cursor is None:
+            cursor = self._cursors[slot] = _Cursor(self)
+        return cursor.advance(bisect.bisect_right(self._order_keys, cutoff))
+
+    def visible(self, cutoff: datetime, slot: int = 0) -> list[dict]:
+        state = self.at(cutoff, slot)
+        return state.rows[:state.size]
+
+
+def _close_bad(row: Mapping) -> int:
+    return 0 if fr._is_number(row.get("close")) and row["close"] > 0 else 1
+
+
+def _uniform_fields(rows: list[dict]) -> tuple[str, ...] | None:
+    names = [{f for f in fr.BUILT_IN_PRICE_VOLUME_FIELDS if f in row} for row in rows]
+    return tuple(sorted(names[0])) if names and all(n == names[0] for n in names) else None
+
+
+def _values_bad(row: Mapping, fields: tuple[str, ...]) -> int:
+    return 0 if all(fr._is_number(row[f]) for f in fields) else 1
+
+
+def _as_float(value: Any) -> float:
+    return float(value) if fr._is_number(value) else math.nan
+
+
+class _Prefix:
+    __slots__ = ("rows", "event_days", "arrays", "bad_close", "bad_values", "size")
+
+    def __init__(self, rows, event_days, arrays, bad_close, bad_values, size):
+        self.rows, self.event_days, self.arrays = rows, event_days, arrays
+        self.bad_close, self.bad_values, self.size = bad_close, bad_values, size
+
+
+class _Cursor:
+    """Keep-latest-version view of one non-simple symbol, advanced forward by visibility time."""
+
+    __slots__ = ("index", "applied", "latest", "events", "rows", "event_days", "arrays",
+                 "bad_close", "bad_values", "size")
+
+    def __init__(self, index: _BarIndex):
+        self.index = index
+        self._reset()
+
+    def _reset(self) -> None:
+        self.applied = 0
+        self.latest: dict[datetime, datetime] = {}
+        self.events: list[datetime] = []
+        self.rows: list[dict] = []
+        self.event_days: list[date] = []
+        fields = self.index.fields
+        self.arrays: dict[str, list[float]] = {f: [] for f in fields} if fields is not None else {}
+        self.bad_close = 0
+        self.bad_values = 0
+        self.size = 0
+
+    def advance(self, target: int) -> "_Cursor":
+        if target < self.applied:
+            self._reset()
+        index, fields = self.index, self.index.fields
+        for position in range(self.applied, target):
+            event, available, row = index.triples[index._order[position]]
+            seen = self.latest.get(event)
+            if seen is not None and available < seen:
                 continue
-            if event not in latest or available >= latest[event][0]:
-                latest[event] = (available, row)
-        return [dict(latest[event][1]) for event in sorted(latest)], None
+            self.latest[event] = available
+            if seen is None:
+                if not self.events or event > self.events[-1]:
+                    at = len(self.events)
+                    self.events.append(event)
+                    self.rows.append(row)
+                    self.event_days.append(event.astimezone(fr._TAIPEI_TZ).date())
+                    for f in self.arrays:
+                        self.arrays[f].append(_as_float(row[f]))
+                else:
+                    at = bisect.bisect_left(self.events, event)
+                    self.events.insert(at, event)
+                    self.rows.insert(at, row)
+                    self.event_days.insert(at, event.astimezone(fr._TAIPEI_TZ).date())
+                    for f in self.arrays:
+                        self.arrays[f].insert(at, _as_float(row[f]))
+                self.bad_close += _close_bad(row)
+                if fields is not None:
+                    self.bad_values += _values_bad(row, fields)
+            else:
+                at = bisect.bisect_left(self.events, event)
+                old = self.rows[at]
+                self.bad_close += _close_bad(row) - _close_bad(old)
+                if fields is not None:
+                    self.bad_values += _values_bad(row, fields) - _values_bad(old, fields)
+                    for f in self.arrays:
+                        self.arrays[f][at] = _as_float(row[f])
+                self.rows[at] = row
+        self.applied = target
+        self.size = len(self.rows)
+        return self
 
 
 def _features(payload: Mapping, cutoff: datetime, bars: list[dict] | None = None) -> tuple[dict, list[float]]:
@@ -322,6 +421,19 @@ def _dated_input_features(inputs: list, features: Mapping, cutoff: datetime) -> 
     return result
 
 
+_MEMBER_SLOT = 1_000_000
+_VWAP_FEATURE_KEYS = frozenset({"TradeValue", "trade_value", "TradeVolume", "trade_volume", "volume", "high", "low"})
+
+
+def _feature_lookup_keys(inputs: list) -> set[str]:
+    """Every payload feature key the general path could read for these inputs (anything else is inert)."""
+    keys = set(fr.BUILT_IN_PRICE_VOLUME_FIELDS) | _VWAP_FEATURE_KEYS
+    for spec in inputs:
+        name, dataset, field = spec["name"], spec["dataset"], spec["field"]
+        keys.update((name, f"{dataset}.{field}", f"{dataset}:{field}", dataset, field))
+    return keys
+
+
 class ScreenReplay:
     """One market's screen over many decision days, indexed once.
 
@@ -344,6 +456,7 @@ class ScreenReplay:
         self._sessions: list[date] | None = None
         self._members: dict[str, tuple[dict, set[str]]] = {}
         self._lookbacks: dict[int, int | None] = {}
+        self._timestamps: dict[tuple[str, bool], datetime] = {}
 
     def parsed_market(self) -> tuple[dict, dict[str, dict]]:
         if self._market_parsed is None:
@@ -371,9 +484,8 @@ class ScreenReplay:
             found = self._indexes[key] = _BarIndex(payload)
         return found
 
-    def visible(self, payload: Mapping, cutoff: datetime) -> list[dict]:
-        bars, count = self.index(payload).visible(cutoff)
-        return bars if count is None else bars[:count]
+    def visible(self, payload: Mapping, cutoff: datetime, slot: int = 0) -> list[dict]:
+        return self.index(payload).visible(cutoff, slot)
 
     def member_lookback(self, member: Mapping) -> int | None:
         """Trailing bars that decide the member rules' latest value (None: use all history)."""
@@ -388,6 +500,10 @@ class ScreenReplay:
         return self._lookbacks[key]
 
     def views(self, decision_time: Any, *, positions: Mapping[str, Mapping] | None = None) -> dict[str, dict]:
+        with fr.timestamp_memo(self._timestamps):
+            return self._views(decision_time, positions)
+
+    def _views(self, decision_time: Any, positions: Mapping[str, Mapping] | None) -> dict[str, dict]:
         snapshot = build_candidate_pool_snapshot(self.artifact, self.market, decision_time, replay=self)
         _, symbols = self.parsed_market()
         positions = {canonical_symbol(s): p for s, p in (positions or {}).items()}
@@ -400,27 +516,34 @@ class ScreenReplay:
 
     def view(self, symbol: str, decision_time: Any, *, current_direction: str | None = None,
              holding_bars: int | None = None) -> dict:
+        with fr.timestamp_memo(self._timestamps):
+            return self._view(symbol, decision_time, current_direction, holding_bars)
+
+    def _view(self, symbol: str, decision_time: Any, current_direction: str | None,
+              holding_bars: int | None) -> dict:
         snapshot = build_candidate_pool_snapshot(self.artifact, self.market, decision_time, replay=self)
         _, symbols = self.parsed_market()
         return _member_view(self.artifact, symbols, snapshot, symbol, decision_time,
                             current_direction, holding_bars, replay=self)
 
     def step_env(self, payload: Mapping, inputs: list, cutoff: datetime,
-                 lookback: int | None = None) -> dict | None:
+                 lookback: int | None = None, slot: int = 0) -> dict | None:
         """The point-in-time input environment of one symbol, or None for the general path.
 
         Only plain daily-bar payloads whose visible history is a clean prefix qualify;
         everything else (extra features, revisions, malformed or sparse values, lagged or
         non-price inputs) takes the unchanged general path so errors read identically.
         """
-        if payload.get("features"):
+        extra = payload.get("features")
+        if extra and (not isinstance(extra, Mapping) or extra.keys() & _feature_lookup_keys(inputs)):
             return None
         index = self.index(payload)
-        if index.error is not None or not index.simple or index.fields is None:
+        if index.error is not None or index.fields is None:
             return None
-        count = bisect.bisect_right(index.keys, cutoff)
+        state = index.at(cutoff, slot)
+        count = state.size
         fields = index.fields
-        if count == 0 or "close" not in fields or index.bad_values[count]:
+        if count == 0 or "close" not in fields or state.bad_values:
             return None
         resolved: dict[str, str] = {}
         for spec in inputs:
@@ -441,7 +564,7 @@ class ScreenReplay:
                 return None
             resolved[name] = source
         first = 0 if lookback is None else max(0, count - lookback)
-        views = {f: fr.FloatSeries(index.arrays[f][first:count]) for f in fields}
+        views = {f: fr.FloatSeries(state.arrays[f][first:count]) for f in fields}
         # Names a spec declares shadow built-in feature keys, as in resolve_point_in_time_inputs.
         keyed = {**{f: f for f in fields}, **resolved}
         if keyed.keys() & {"TradeValue", "trade_value", "TradeVolume", "trade_volume"}:
@@ -463,12 +586,12 @@ class ScreenReplay:
         return env
 
 
-def _visible(payload: Mapping, cutoff: datetime, replay: ScreenReplay | None) -> list[dict]:
-    return _visible_bars(payload, cutoff) if replay is None else replay.visible(payload, cutoff)
+def _visible(payload: Mapping, cutoff: datetime, replay: ScreenReplay | None, slot: int = 0) -> list[dict]:
+    return _visible_bars(payload, cutoff) if replay is None else replay.visible(payload, cutoff, slot)
 
 
 def _step_value(step: Mapping, logic: Mapping, payload: Mapping, parameters: Mapping,
-                cutoff: datetime, replay: ScreenReplay | None = None) -> tuple[float, float | None]:
+                cutoff: datetime, replay: ScreenReplay | None = None, slot: int = 0) -> tuple[float, float | None]:
     refs, _ = fr.collect_expression_refs_and_params(step["expression"])
     group = (step.get("group_by") or {}).get("industry_input")
     needed = refs | ({group} if group else set())
@@ -480,9 +603,9 @@ def _step_value(step: Mapping, logic: Mapping, payload: Mapping, parameters: Map
     if replay is not None:
         replay.index(payload).check()
         env = replay.step_env(payload, inputs, cutoff,
-                              fr.trailing_bars_required(expression, parameters) if not group else None)
+                              fr.trailing_bars_required(expression, parameters) if not group else None, slot)
     if env is None:
-        features, closes = _features(payload, cutoff, _visible(payload, cutoff, replay))
+        features, closes = _features(payload, cutoff, _visible(payload, cutoff, replay, slot))
         features = _dated_input_features(inputs, features, cutoff)
         env = fr.resolve_point_in_time_inputs({"inputs": inputs}, closes, features=features, decision_time=cutoff)
     score = fr.evaluate_factor_expression(expression, env, parameters)
@@ -522,20 +645,19 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
         for symbol, payload in symbols.items():
             try:
                 if replay is None:
-                    all_bars[symbol] = (_visible_bars(payload, cutoff), None, None)
+                    bars = _visible_bars(payload, cutoff)
+                    all_bars[symbol] = (bars, len(bars), None)
                 else:
-                    index = replay.index(payload)
-                    bars, count = index.visible(cutoff)
-                    all_bars[symbol] = (bars, count, index)
+                    state = replay.index(payload).at(cutoff, 0)
+                    all_bars[symbol] = (state.rows, state.size, state)
             except fr.FactorRuleValidationError as exc:
                 reasons[symbol] = str(exc)
         latest_day = (replay.sessions_before(on) if replay is not None else
                       max((date.fromisoformat(s) for s in raw["trading_sessions"]
                            if date.fromisoformat(s) < on), default=None))
-        for symbol, (bars, count, index) in all_bars.items():
-            size = len(bars) if count is None else count
+        for symbol, (bars, size, state) in all_bars.items():
             last = bars[size - 1] if size else None
-            last_day = (None if not size else index.event_days[count - 1] if count is not None
+            last_day = (None if not size else state.event_days[size - 1] if state is not None
                         else _day(last["event_time"]))
             if not size or last_day != latest_day:
                 reasons[symbol] = "missing_prior_session"
@@ -547,7 +669,7 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
                 reasons[symbol] = "insufficient_history"
             else:
                 values = [row.get("traded_value") for row in bars[size - window:size]]
-                closes_ok = (index.bad_close[count] == 0 if count is not None else
+                closes_ok = (state.bad_close == 0 if state is not None else
                              all(fr._is_number(row.get("close")) and row["close"] > 0 for row in bars))
                 if not closes_ok:
                     reasons[symbol] = "invalid_price_history"
@@ -578,7 +700,7 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
         failed = False
         for symbol in sorted(members):
             try:
-                score, group = _step_value(step, validated, stage_symbols[symbol], parameters, _cutoff(anchor), replay)
+                score, group = _step_value(step, validated, stage_symbols[symbol], parameters, _cutoff(anchor), replay, index + 1)
                 groups.setdefault(group, []).append((symbol, score))
             except fr.FactorRuleValidationError as exc:
                 failed = True
@@ -687,9 +809,9 @@ def _member_view(artifact: Mapping, symbols: Mapping, snapshot: Mapping, symbol:
         env = None
         if replay is not None:
             replay.index(symbols[key]).check()
-            env = replay.step_env(symbols[key], logic["inputs"], cutoff, lookback)
+            env = replay.step_env(symbols[key], logic["inputs"], cutoff, lookback, _MEMBER_SLOT)
         features, closes = ({}, None) if env is not None else _features(
-            symbols[key], cutoff, _visible(symbols[key], cutoff, replay))
+            symbols[key], cutoff, _visible(symbols[key], cutoff, replay, _MEMBER_SLOT))
         try:
             if env is None:
                 features = _dated_input_features(logic["inputs"], features, cutoff)

@@ -441,3 +441,87 @@ def test_replay_parses_each_bar_once_so_parse_calls_do_not_grow_with_days_times_
     assert long <= 2.2 * short, (short, long)
     # A per-day reparse would cost days x bars (~10^5); one parse per bar and decision day is a few per bar.
     assert long < 12 * long_bars, (long, long_bars)
+
+
+def _revised_year_market(days):
+    market = recorded_year_market(days=days)
+    bars = market["symbols"]["2330.TW"]["bars"]
+    bars.append({**bars[10], "available_time": bars[100]["available_time"], "close": bars[10]["close"] * 1.01})
+    return market
+
+
+def _delayed_year_market(days):
+    market = recorded_year_market(days=days)
+    bars = market["symbols"]["2330.TW"]["bars"]
+    bars[20]["available_time"] = bars[60]["available_time"]
+    return market
+
+
+def _featured_year_market(days):
+    market = recorded_year_market(days=days)
+    payload = market["symbols"]["2883.TW"]
+    payload["features"] = {"unused_extra": [
+        {"event_time": b["event_time"], "available_time": b["available_time"], "value": 1.0}
+        for b in payload["bars"]]}
+    return market
+
+
+def _featured_read_year_market(days):
+    """A feature key the general path reads, so the unchanged fallback (memoised parses) serves it."""
+    market = recorded_year_market(days=days)
+    payload = market["symbols"]["2883.TW"]
+    payload["features"] = {"volume": [
+        {"event_time": b["event_time"], "available_time": b["available_time"], "value": b["volume"]}
+        for b in payload["bars"]]}
+    return market
+
+
+_BUILDS = [_revised_year_market, _delayed_year_market, _featured_year_market, _featured_read_year_market]
+
+
+@pytest.mark.parametrize("build", _BUILDS)
+def test_replay_parse_calls_stay_linear_for_revised_delayed_and_feature_bearing_payloads(monkeypatch, build):
+    artifact = screen_artifact()
+    artifact["parameters"].update(pool_history=60, pool_window=20, pool_liquidity=10_000_000, pool_count=2)
+    calls = {"n": 0}
+    original = fr._parse_timestamp_utc
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    def count(days):
+        market = build(days)
+        calls["n"] = 0
+        monkeypatch.setattr(fr, "_parse_timestamp_utc", counted)
+        positions = {}
+        replay_screened_views(artifact, market, market["trading_sessions"], positions)
+        monkeypatch.setattr(fr, "_parse_timestamp_utc", original)
+        return calls["n"]
+
+    short, long = count(240), count(480)
+    # Linear in bars plus linear in evaluated days (the first 60 days have no eligible members, so
+    # 480 days evaluate 420 vs 180): about 2.3x. A per-day reparse of history grows about 3.7x.
+    assert long <= 2.5 * short, (short, long)
+
+
+def _featured_read_year_market(days):
+    """A feature key the general path reads, so the unchanged fallback (memoised parses) serves it."""
+    market = recorded_year_market(days=days)
+    payload = market["symbols"]["2883.TW"]
+    payload["features"] = {"volume": [
+        {"event_time": b["event_time"], "available_time": b["available_time"], "value": b["volume"]}
+        for b in payload["bars"]]}
+    return market
+
+
+_BUILDS = [_revised_year_market, _delayed_year_market, _featured_year_market, _featured_read_year_market]
+
+
+@pytest.mark.parametrize("build", _BUILDS)
+def test_replay_matches_per_day_for_revised_delayed_and_feature_bearing_payloads(build):
+    artifact = screen_artifact()
+    artifact["parameters"].update(pool_history=60, pool_window=20, pool_liquidity=10_000_000, pool_count=2)
+    market = build(150)
+    seen = assert_replay_matches_per_day(artifact, market, market["trading_sessions"][50:])
+    assert seen["days"] == 100
