@@ -1718,9 +1718,15 @@ class SourceIngestionRuntime:
         instance = mgmt.get_instance_by_connector_id(connector_id)
         if instance is None:
             return None
-        prior = mgmt.get_latest_observed_snapshot(instance.data_source_id)
-        pointer = (prior.usage or {}).get("freshness_input") if prior is not None else None
-        if not isinstance(pointer, Mapping) or str(pointer.get("run_id") or "") != run_id:
+        # Bounded keyed read: at most the per-instance retention cap of snapshots, newest first. Command
+        # handlers (validate/canary) write snapshots without usage, so the pointer may sit behind them.
+        pointer = None
+        for snap in mgmt.list_observed_snapshots(instance.data_source_id, limit=int(getattr(mgmt, "max_observed_snapshots_per_instance", 100))):
+            candidate = (snap.usage or {}).get("freshness_input")
+            if isinstance(candidate, Mapping) and str(candidate.get("run_id") or "") == run_id:
+                pointer = candidate
+                break
+        if pointer is None:
             return None
         source_id = str(pointer.get("source_id") or "")
         record = self.evidence_repository.get_source_record(source_id) if source_id else None
@@ -1766,6 +1772,15 @@ class SourceIngestionRuntime:
                     # Restart / cold cache: the pointer persisted with the last run-derived snapshot is
                     # re-read by key (one lookup), only while it still names the latest completed run.
                     latest_record = self._persisted_run_winner(connector_id, str(latest_completed.ingest_run_id))
+                    if latest_record is None:
+                        # Legacy/imported instance with no pointer yet: one-time recovery through the existing
+                        # latest-record rule for this connector; the pointer persisted below ends the fallback.
+                        latest_record = self._latest_source_record_by_connector(
+                            receipts_by_connector={connector_id: receipts},
+                            runs_by_connector={connector_id: runs},
+                            connector_ids=(connector_id,),
+                            _precomputed_latest_run_by_connector={connector_id: str(latest_completed.ingest_run_id)},
+                        ).get(connector_id)
                     if latest_record is not None:
                         freshness_input = {"run_id": str(latest_completed.ingest_run_id), "source_id": latest_record.source_id}
             freshness = self._connector_freshness_summary_from_snapshot(

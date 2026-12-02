@@ -338,5 +338,14 @@
     "fix": "record_run_observed_state persists a receipt-bound pointer {run_id, source_id} in observed usage.freshness_input (rewritten with the single run-derived record, no extra rows); on a cold cache the pointer is re-read by key via evidence_repository.get_source_record, only while its run_id equals the latest completed receipt. No history scan.",
     "test": "test_source_observed_from_runs.py::test_failed_run_freshness_matches_full_rule_with_empty_winner_cache",
     "focused_suites": "317 passed"
+  },
+  "r6_pointer_and_credential_fix": {
+    "p1_ac2": "Cold-cache fallback now scans only the instance's bounded observed snapshots (cap per instance, keyed list) for the receipt-bound freshness_input pointer, so command snapshots that omit usage no longer hide it. Legacy/imported instances with no pointer recover the record once through the existing _latest_source_record_by_connector rule for that connector; the pointer written by the run-derived snapshot ends the fallback. No observed-history scan; one-time per instance bounded cost.",
+    "p2_ac5": "credential usage flags are booleans only: valid preserves last known validity, else False (not proven valid); not-required reports valid=True.",
+    "changed_assertions": [
+      "test_completed_run_proves_credential_and_records_booleans_only: not-required valid None -> True (boolean-only contract per AC5/R6 P2).",
+      "test_run_winner_ignored_when_its_run_is_not_the_latest_completed: None -> not the unaccepted cached winner; legacy no-pointer now recovers the receipt-bound record (R6 P1) while the unaccepted winner is still never used."
+    ],
+    "tests": "new test_r6_cold_cache_failed_run_recovers_receipt_bound_record (legacy_import, command_snapshot) and test_r6_credential_valid_flag_is_boolean_on_every_outcome; focused suites 320 passed (observed/import/contracts/commands/controller)."
   }
 }

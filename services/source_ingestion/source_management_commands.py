@@ -1653,7 +1653,10 @@ def build_run_derived_observed_state(
     )
     cred_required = prior_cred != CredentialState.NOT_REQUIRED
     cred_state = prior_cred
-    cred_valid: bool | None = None
+    prior_flags = (prior.usage or {}).get("credential") if prior is not None else None
+    prior_valid = prior_flags.get("valid") if isinstance(prior_flags, Mapping) else None
+    # Boolean-only contract: keep the last known validity, else False (not proven valid).
+    cred_valid: bool = bool(prior_valid) if cred_required else True
     if cred_required:
         if completed:
             # A completed run proves the credential it needs was present and accepted.

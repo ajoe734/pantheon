@@ -97,7 +97,7 @@ def test_completed_run_proves_credential_and_records_booleans_only():
     assert obs.credential_state == CredentialState.READY
     assert obs.usage["credential"] == {"required": True, "present": True, "valid": True}
     not_required = _build({"status": "fresh"}, "completed", prior=_prior("src-x", cred=CredentialState.NOT_REQUIRED))
-    assert not_required.usage["credential"] == {"required": False, "present": True, "valid": None}
+    assert not_required.usage["credential"] == {"required": False, "present": True, "valid": True}
 
 
 def test_auth_failure_marks_credential_invalid():
@@ -449,7 +449,9 @@ def test_run_winner_ignored_when_its_run_is_not_the_latest_completed(tmp_path, m
     runtime._run_winner_records[cid] = ("some-unaccepted-run", _rows(cid, "some-unaccepted-run", ["2026-11-27"])[0])
     seen = _captured_latest_record(runtime, monkeypatch)
     assert runtime.record_run_observed_state(cid, run_status="failed")
-    assert seen[-1] is None
+    # R6: the unaccepted run's cached winner is never used; with no pointer the existing latest-record
+    # rule recovers the receipt-bound record (legacy instances), never the cached unaccepted row.
+    assert seen[-1] is None or seen[-1].source_id != "row-0"
 
 
 def test_legacy_connector_without_tenant_metadata_still_gets_run_record(tmp_path, monkeypatch):
@@ -634,3 +636,91 @@ def test_failed_run_freshness_matches_full_rule_with_empty_winner_cache(tmp_path
         assert cold.freshness["stale"] == expected["stale"]
     finally:
         runtime.snapshot_universe.stop_background_sweeps()
+
+
+@pytest.mark.parametrize('previous_state', ['legacy_import', 'command_snapshot'])
+def test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, previous_state):
+    from dataclasses import replace
+    from services.source_ingestion import runtime as rt
+    from services.source_ingestion.connectors import TaifexDerivativesChipAdapter
+    from services.source_ingestion.connectors.base import IngestRun
+    from services.source_ingestion.tests.test_chip_readback_published_session_freshness import freshness
+    from services.source_ingestion.tests.test_runtime_latest_source_record import _make_record
+    now = datetime.fromisoformat('2026-11-29T23:40:00+00:00')
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setenv('SOURCE_INGEST_DATA_DIR', str(tmp_path))
+    runtime = rt.SourceIngestionRuntime(data_dir=tmp_path)
+    try:
+        cid = 'tw-taifex-tx-daily'
+        conn = replace(TaifexDerivativesChipAdapter().connector(), connector_id=cid)
+        runtime.manager.register_connector(conn)
+        runtime.connector_store.upsert_config(conn, {'mode': 'static_records', 'records': []})
+        runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+        _, receipt = freshness(cid, now, '2026-11-27')
+        runtime.store.upsert_run(IngestRun(ingest_run_id='run-chip', connector_id=cid, source_type=conn.source_type,
+            trigger_type='scheduled', trace_id='t', status='completed', started_at='2026-11-29T23:39:00Z', finished_at='2026-11-29T23:39:01Z'))
+        runtime.store.upsert_receipt(replace(receipt, started_at='2026-11-29T23:39:00Z', finished_at='2026-11-29T23:39:01Z'))
+        row = _make_record('chip-friday', cid, dataset='taifex_tx_daily', run_id='run-chip', trade_date='2026-11-27',
+                           available_time='2026-11-27T16:30:00Z', created_at=now.isoformat())
+        runtime.evidence_repository.add_source_record(row)
+        monkeypatch.setattr(rt, 'datetime', Clock)
+        import_configured_connectors(management_store=runtime.source_management_store, connector_store=runtime.connector_store,
+            schedule_config_store=runtime.schedule_config_store, runtime=runtime, exclude_test_fixtures=False)
+        instance = runtime.source_management_store.get_instance_by_connector_id(cid)
+        if previous_state == 'command_snapshot':
+            assert runtime.record_run_observed_state(cid, run_status='completed', run_id='run-chip', records=[row])
+            prior = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+            # Existing validate/canary handlers create fresh observed snapshots without copying usage.
+            runtime.source_management_store.save_observed_snapshot(replace(prior,
+                observed_revision=prior.observed_revision + 1, reasons=('source:command',), usage={}))
+        runtime._run_winner_records.clear()
+        runtime.store.upsert_run(IngestRun(ingest_run_id='run-failed', connector_id=cid, source_type=conn.source_type,
+            trigger_type='scheduled', trace_id='t', status='failed', started_at='2026-11-29T23:39:59Z', finished_at='2026-11-29T23:40:00Z'))
+        runtime.store.upsert_receipt(replace(receipt, ingest_run_id='run-failed', status='failed',
+            started_at='2026-11-29T23:39:59Z', finished_at='2026-11-29T23:40:00Z', typed_failure={'category': 'network', 'code': 'timeout'}))
+        expected = runtime._connector_freshness_summary(cid)
+        assert runtime.record_run_observed_state(cid, run_status='failed')
+        observed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert observed.freshness['status'] == expected['status'], (observed.freshness, expected)
+        assert observed.freshness['stale'] == expected['stale']
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
+
+
+def test_r6_credential_valid_flag_is_boolean_on_every_outcome():
+    from dataclasses import replace
+    from services.source_ingestion.source_management_commands import build_run_derived_observed_state
+    from services.source_ingestion.source_management_models import CredentialState
+    import types
+
+    def run(prior_valid, completed, category=None, required=True):
+        usage = {"credential": {"valid": prior_valid}}
+        prior = types.SimpleNamespace(
+            credential_state=CredentialState.READY if required else CredentialState.NOT_REQUIRED,
+            usage=usage, definition={"definition_id": "d", "deployment_sha": "x", "state": "active"}, freshness={}, reasons=(), observed_revision=1,
+            effective_lifecycle=None, validation_state=None, canary_state=None,
+            dlq_unresolved_count=0, quota={}, dependent_refs=())
+        from services.source_ingestion.source_management_models import EffectiveLifecycleState, ValidationState, CanaryState
+        prior.effective_lifecycle = EffectiveLifecycleState.ENABLED
+        prior.validation_state = ValidationState.PENDING
+        prior.canary_state = CanaryState.NOT_RUN
+        desired = types.SimpleNamespace(revision=1, desired_lifecycle="active")
+        inst = types.SimpleNamespace(data_source_id="i", definition_id="d")
+        fail = {"category": category} if category else None
+        out = build_run_derived_observed_state(
+            prior=prior, desired=desired, instance=inst,
+            freshness={"status": "fresh", "last_typed_failure": fail},
+            run_status="completed" if completed else "failed")
+        return out.usage["credential"]
+
+    assert run(None, True)["valid"] is True
+    assert run(True, False, "network")["valid"] is True      # known validity preserved
+    assert run(None, False, "network")["valid"] is False     # not proven, still boolean
+    assert run(True, False, "auth")["valid"] is False
+    assert run(None, True, required=False)["valid"] is True
+    for flags in (run(None, False, "network"), run(None, True, required=False)):
+        assert all(isinstance(v, bool) for v in flags.values())
