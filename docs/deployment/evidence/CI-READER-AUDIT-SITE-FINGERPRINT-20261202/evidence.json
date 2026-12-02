@@ -168,5 +168,10 @@
     "inventory": "8 fingerprint rows regenerated (fingerprints only; row counts unchanged)",
     "verification": "pytest scripts/test_auto_deploy_dev_pair.py on Python 3.12: 246 passed; git diff --check clean",
     "assertions_changed": "none; one test added"
+  },
+  "review_repair_merge_dev_20261202": {
+    "change": "Merged origin/dev; sole conflict was build-input-inventory.json (dev #8200 refreshed the old whole-audit digest). Kept the per-site inventory; no source change.",
+    "validation": "coverage guard passes; scripts/test_auto_deploy_dev_pair.py 246 passed; git diff --check clean",
+    "unchanged": "workflow advisory and selector fail-open rule"
   }
 }
