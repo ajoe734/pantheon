@@ -3211,6 +3211,29 @@ class PaperAccountCarryTest(unittest.TestCase):
                     self.assertEqual(candidate.performance_ledger()["positions"],
                                      [{"symbol": "2330.TW", "quantity": 6, "price": 100}])
 
+    def test_probe_reads_account_bytes_and_detects_a_reset(self):
+        import runpy
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+        probe = runpy.run_path(str(Path(__file__).resolve().parents[3]
+                                   / "acceptance/probes/paper-ledger-carry-across-bindings"))
+        bindings = self.bindings()
+        events = [self.fill("first", "old", 1, 6, 100, 1)]
+        history = {"complete": True, "initial_cash": 100000, "events": events}
+        snapshot = {"bindings": bindings, "histories": {"runtime-a": history}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / paper_account_state_filename(bindings[-1])
+            algo = PaperExecutionAlgorithm(initial_cash=100000, state_path=str(path))
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history=history))
+            before = {item.name: item.read_bytes() for item in Path(directory).iterdir()}
+            result = probe["audit"](snapshot, directory, ["runtime-a"])
+            self.assertEqual(result[0]["status"], "passed")
+            self.assertEqual(before, {item.name: item.read_bytes() for item in Path(directory).iterdir()})
+            payload = json.loads(path.read_text())
+            payload.update(fill_count=0, holdings={}, cash=100000)
+            path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "paper_account_probe_cash_mismatch"):
+                probe["audit"](snapshot, directory, ["runtime-a"])
+
 
 class PaperLedgerLoadHardeningTest(unittest.TestCase):
     @staticmethod

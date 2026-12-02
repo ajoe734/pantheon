@@ -1,0 +1,100 @@
+{
+  "task_id": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "register_class": "RC2",
+  "coordination_owner": "persona-loop owner 77b586b6",
+  "implementation_stage": "blocked_partial_anchor",
+  "delivery": {
+    "source": "Unreviewed account-core anchor; production path selection and drain integration are not implemented yet. Do not merge or deploy this partial delivery.",
+    "anchor": "4e1077f0d",
+    "merged": false,
+    "hosted": "not deployed; no hosted acceptance performed",
+    "no_hosted_mutation_performed": true
+  },
+  "implemented": [
+    "Tenant/runtime/capital-pool/paper account identity and a path-safe account filename independent of RuntimeBinding id.",
+    "An isolated BindPerformanceAccount API verifies both ends of every forward replacement edge, same tenant/runtime/pool/persona and a complete connected catalog. It records account identity and served binding lineage in optional v1 ledger fields.",
+    "Cash-share fill replay sorts committed events by event timestamp then event id, requires recorded starting cash and contiguous binding-local legacy or account-global fill sequence numbers, includes replacement fills, and records replay count/first/last ids.",
+    "Replay has no event sink or persistent state path until the full candidate validates. The recovered ledger is atomically written before exposing the recovered portfolio. Invalid history preserves existing bytes.",
+    "Adoption rekeys the instrument cost book so a successor SELL closes the original long and retains realized PnL instead of leaving a predecessor instrument position behind.",
+    "Retired binding cleanup preserves a legacy ledger until an account ledger proves adoption. It continues cleanup of drained per-binding lifecycle outbox/temp files and never targets account ledger paths.",
+    "Executable read-only probe verifies account identity, lineage, cash, realized PnL, costs, fill_count and holdings against a complete owner history export. Its synthetic test also verifies byte-for-byte read-only behavior and detection of a reset."
+  ],
+  "not_implemented": [
+    "Reconciler account-path selection and production drain calls to BindPerformanceAccount. Existing workers still use BindPerformanceBinding and the existing per-binding path; the root cause is NOT resolved in hosted runtime by this partial anchor.",
+    "A telemetry-owner complete paginated paper-fill HTTP read and runtime reader with bounded boot/adoption recovery, recorded initial-cash lookup and pending-publication ordering.",
+    "Storage-manifest registration and proven whole-runtime retirement cleanup.",
+    "The real producer settle_pending_intraday -> successor runtime -> predecessor-long-close integration test.",
+    "Hosted export transport, next-natural-replacement continuity and BFF trading-pulse/portfolio-book observations. The supplied probe covers ledger invariants only."
+  ],
+  "blocker": {
+    "kind": "artifact_contract_scope",
+    "required_actor": "Human/Ops",
+    "reason": "The task requires replay from all committed telemetry fills, but the current HTTP surface supports exact-event GET only. Existing lineage traversals are derived and bounded; they cannot prove a complete committed history. Canonical artifact-contract revision is restricted to Human/Ops in todo/blocked state.",
+    "required_artifacts": [
+      "services/telemetry/ingest_svc.py",
+      "services/telemetry/main.py",
+      "services/telemetry/test_main_routes.py",
+      "services/telemetry/test_ingest_svc_canonical_cost_recovery.py",
+      "docs/operations/storage-manifest.json"
+    ],
+    "resume": "Coordinator checks telemetry domain/live tasks, extends this existing task contract through the governed artifact-contract command while blocked, then reopens the same task for Codex2. Do not create a duplicate symptom task or impersonate Human/Ops."
+  },
+  "validation": [
+    {
+      "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/execution/lean_runtime/test_paper_signal_producer.py",
+      "exit_code": 0,
+      "result": "457 passed, 2 skipped, 47 warnings, 85 subtests passed in 88.35s; before adding the separately verified probe test"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k PaperAccountCarryTest",
+      "exit_code": 0,
+      "result": "4 passed, 159 deselected, 7 subtests passed in 2.51s; includes the probe read-only/reset test"
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_intraday_settlement.py",
+      "exit_code": 0,
+      "result": "12 passed in 1.26s"
+    },
+    {
+      "command": "python3 -m json.tool docs/deployment/evidence/PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202/evidence.json and git diff --check",
+      "exit_code": 0,
+      "result": "valid JSON and clean whitespace"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help",
+      "exit_code": 0,
+      "result": "CLI entry point works; not a hosted acceptance run"
+    }
+  ],
+  "runtime_budget": {
+    "status": "proposed; production activation and manifest registration blocked",
+    "cadence": "Existing ledger writes on committed fills and publication checkpoints; recovery must be called only at boot/adoption, never on every drain tick.",
+    "hosted_count": "Target one ledger per paper account: three trading-persona accounts today. Legacy migration temporarily retains one file per unadopted binding.",
+    "size": "Task brief estimates about 1 KiB/account plus existing instrument positions and bounded pending publications; actual hosted size after replay has not been measured.",
+    "growth_per_day": "Account file count stays at three absent new accounts. Ledger bytes are rewritten in place. Lineage grows by one binding id per replacement up to the explicit 4096-binding refusal cap; it is not truthful to claim zero byte growth while recording lineage.",
+    "cap": "Verified lineage refuses more than 4096 bindings. Probe reads each input up to 32 MiB. Production fill-reader/page and pending-publication bounds must be finalized before integration.",
+    "cleanup": "Per-binding empty outboxes/temp files use existing cleanup. Legacy ledgers are retained until adoption proof; shared account ledger deletion requires whole-runtime retirement evidence and is not implemented by binding cleanup.",
+    "new_jobs": 0,
+    "manifest": "docs/operations/storage-manifest.json update requires contract expansion"
+  },
+  "residual_findings": [
+    {
+      "finding": "The checked-in PaperSignalProducer._shared_successor checks replacement_binding_id and account/persona equality but does not require replacement_kind=forward and replacement_parent_binding_id. The new ledger helper deliberately requires both edge endpoints, so older lineage lacking these fields will refuse adoption.",
+      "disposition": "Return to persona-loop RC2 owner 77b586b6; catalog compatibility must be checked before production integration. Producer code is outside this task's declared artifacts."
+    },
+    {
+      "finding": "RuntimeSummaryProjectionStore explicitly clears metrics/positions/history when a runtime changes binding (runtime_summary.py around 1197). Account persistence alone therefore does not prove the BFF executed-trade count and portfolio views retain account history.",
+      "disposition": "Return to persona-loop RC2 owner 77b586b6 and cockpit owner fce0cde2 for class/task scope reconciliation before this chain closes. services/telemetry/runtime_summary.py and its tests may also need inclusion."
+    },
+    {
+      "finding": "A cash-share fill-only replay cannot reconstruct futures session settlements/margin changes. The core refuses stock_future recovery with paper_account_futures_recovery_requires_settlement_history rather than inventing a book.",
+      "disposition": "Preserve for RC2 owner review. Do not activate this API for a funded futures account without complete non-fill settlement history support."
+    }
+  ],
+  "review": {
+    "status": "not_requested",
+    "reason": "Draft preservation only; no complete immutable-head delivery is ready for independent Claude review."
+  }
+}
