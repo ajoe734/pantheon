@@ -367,5 +367,12 @@
     "tests": "test_r9_cold_recovery_survives_501_unaccepted_failed_run_rows, test_r9_local_cold_recovery_does_not_list_whole_evidence_population",
     "verification": "observed/import/contracts/commands/controller suites 324 passed exit 0",
     "residual": "true Postgres plan/index for the run-id predicate unproven (one-time legacy recovery only; pointer persists afterwards)"
+  },
+  "r10_fix": {
+    "p1_ac2": "No newest-500 correctness cutoff: cold recovery ranks every row of the latest completed run with the existing _source_record_rank_key. Local/JSONL owners read the runtime-maintained keyed index _source_ids_by_run[(tenant, connector, run id)] (installed on repository.add_source_record, the three Postgres-sync write sites, and built once from the already-resident map for non-Postgres owners). Postgres uses uncapped run-id keyset pages (500 rows/page) only when the index has nothing for the run.",
+    "p1_ac3": "Inspected rows = the run's own rows, independent of unrelated stored rows; no reversed(map) walk, no list_source_records. Legacy repair is a one-time path: the pointer persisted with the run-derived snapshot ends it.",
+    "tests": "test_r10_cold_recovery_keeps_winner_of_large_mixed_session_run (original 11/27 row + 501 later-appended 11/26 rows, same run), test_r10_cold_recovery_inspects_only_the_runs_rows (1000 unrelated rows; rank called only for the run's row); reviewer repro /tmp/test_codex2_src_r9_review.py passes.",
+    "verification": "observed/import/contracts/commands/controller 326 passed; cold_start_construction_stages + cold_start_stage_bounds pass (61 skipped, as before)",
+    "residual": "Postgres first-run-after-upgrade fallback still filters the run-id predicate over the connector page index (no dedicated run-id index added, to avoid new startup DDL on the hosted table); real Postgres plan, live pruning and hosted acceptance remain unproven."
   }
 }

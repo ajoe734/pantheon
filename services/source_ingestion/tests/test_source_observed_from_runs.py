@@ -841,3 +841,45 @@ def test_r9_local_cold_recovery_does_not_list_whole_evidence_population(tmp_path
     monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
     test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
     assert scanned == [], f'run hook lists all evidence before slicing: {scanned}'
+
+
+# R10: exact winner for an arbitrarily large mixed-session run; inspected rows = that run's rows only
+def test_r10_cold_recovery_keeps_winner_of_large_mixed_session_run(tmp_path, monkeypatch):
+    original = rt.SourceIngestionRuntime._recover_run_winner_bounded
+
+    def recover(self, cid, rid):
+        for i in range(501):
+            self.evidence_repository.add_source_record(_make_record(
+                f'older-accepted-{i}', cid, dataset='taifex_tx_daily', run_id=rid,
+                trade_date='2026-11-26', available_time='2026-11-26T16:30:00Z',
+                created_at='2026-11-29T23:39:01Z'))
+        return original(self, cid, rid)
+
+    monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
+    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
+
+
+def test_r10_cold_recovery_inspects_only_the_runs_rows(tmp_path, monkeypatch):
+    original = rt.SourceIngestionRuntime._recover_run_winner_bounded
+    inspected = []
+
+    def recover(self, cid, rid):
+        for i in range(1000):
+            self.evidence_repository.add_source_record(_make_record(
+                f'unrelated-{i}', 'unrelated-connector', dataset='taifex_tx_daily', run_id='unrelated-run',
+                trade_date='2026-11-27', available_time='2026-11-27T16:30:00Z', created_at='2026-11-29T23:39:01Z'))
+        orig_rank = self._source_record_rank_key
+
+        def rank(record, *a, **kw):
+            inspected.append(record.source_id)
+            return orig_rank(record, *a, **kw)
+
+        monkeypatch.setattr(self, '_source_record_rank_key', rank)
+        try:
+            return original(self, cid, rid)
+        finally:
+            monkeypatch.setattr(self, '_source_record_rank_key', orig_rank)
+
+    monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
+    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
+    assert inspected == ['chip-friday'], inspected  # only the run's rows, not the 1000 unrelated ones
