@@ -6,7 +6,7 @@
   "owner": "Antigravity2",
   "reviewer": "Claude2",
   "delivery_state": "in_review",
-  "generated_at": "2026-12-02T11:46:00Z",
+  "generated_at": "2026-12-02T12:18:00Z",
   "hosted_verification_status": "pending_deploy_and_operator_acceptance_task",
   "vm_or_ssh_accessed": false,
   "detailed_outputs_by_digest": {
@@ -228,17 +228,24 @@
     }
   ],
   "verification": {
+    "ci_red_repair": {
+      "pr_number": 8264,
+      "root_causes_fixed": [
+        "personas/service.py: guard trading_scope_only fast path with _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS so monkeypatched _pm12_persona_league_rows in test_bff_pm12_persona_league.py (32 tests) is not bypassed",
+        "personas/service.py: in _pm12_persona_league_rows_impl(trading_scope_only=True), only pre-skip non-admitted active personas when admitted_trading_ids is non-empty (always skipping retired personas), then filter by trading_scope_admitted at return, preserving fail-closed 503 PaperReconcilerUnavailableError in test_owner_unavailable_503_consistency.py (2 tests) while keeping hosted-scale _project_persona_league_row=3"
+      ]
+    },
     "suites": [
-      "pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py -> 8 passed",
-      "pytest -q services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py -> 12 passed",
-      "pytest -q services/control-plane/bff/tests/test_cockpit_fanout_cpu.py -> 10 passed",
-      "pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py test_trading_pulse_snapshot_freshness.py test_bff_b3_trading_pulse.py test_management_read_budget.py test_cockpit_fanout_cpu.py -> 139 passed",
-      "pytest -q services/control-plane/bff/tests/test_pm12_request_scoped_reads.py test_capital_router.py test_cockpit_trading_overview.py test_management_read_budget.py -> 27 passed",
-      "pytest -q services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py test_bff_b3_human_inbox.py test_human_inbox_truth.py test_bff_management_data_sources_contract.py test_management_data_sources_v2.py -> 139 passed",
-      "pytest -q services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py test_persona_league_concurrent_read.py -> 46 passed, 1 skipped",
+      "pytest -q services/control-plane/bff/tests/test_owner_unavailable_503_consistency.py test_bff_pm12_persona_league.py -> 79 passed",
+      "pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py test_cockpit_fanout_cpu.py test_cockpit_idle_and_routes_cpu.py -> 30 passed",
+      "pytest -q services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py test_persona_league_concurrent_read.py test_pm12_request_scoped_reads.py -> 50 passed, 1 skipped",
+      "pytest -q services/control-plane/bff/tests/test_ppl_alloc_009_paper_eligibility_proof.py test_trading_pulse_snapshot_freshness.py -> 48 passed",
+      "pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py test_management_read_budget.py test_event_loop_owner_reads_guard.py -> 42 passed",
+      "pytest -q services/control-plane/bff/tests/test_bff_b3_trading_pulse.py -> 85 passed",
+      "pytest -q services/control-plane/bff/tests/test_bff_b3_human_inbox.py test_human_inbox_truth.py test_bff_management_data_sources_contract.py test_management_data_sources_v2.py -> 134 passed",
+      "pytest -q services/control-plane/bff/tests/test_cockpit_trading_overview.py test_capital_router.py -> 20 passed",
       "pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py -k 'inventory or decoupled' -> 1 passed",
-      "python3 scripts/check_storage_manifest.py && pytest -q scripts/test_check_storage_manifest.py -> passed (11 passed)",
-      "python3 services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py --pid $$ --base-url http://127.0.0.1:1 --idle-only --idle-seconds 0 -> exit 0 (stdlib-only verified)",
+      "python3 scripts/check_storage_manifest.py -> passed (386 entries, 0 failures)",
       "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD -> exit 0 (evidence.json <= 400 lines)"
     ]
   }

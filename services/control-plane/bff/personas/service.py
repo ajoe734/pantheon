@@ -9783,7 +9783,8 @@ def _pm12_persona_league_rows_impl(
     for raw in raw_records:
         persona_id = str(raw.get("persona_id") or raw.get("id") or "").strip()
         if trading_scope_only and persona_id not in admitted_trading_ids:
-            continue
+            if _persona_record_projected_state(raw) == "retired" or admitted_trading_ids:
+                continue
         persona_bindings = bindings_by_persona.get(persona_id, [])
         persona_sessions = sessions_by_persona.get(persona_id, []) if sessions_by_persona is not None else None
         projected = _project_persona_league_row(
@@ -9847,6 +9848,8 @@ def _pm12_persona_league_rows_impl(
             if admitted_rb_id:
                 enriched_row["runtime_binding_id"] = admitted_rb_id
         enriched_rows.append(enriched_row)
+    if trading_scope_only:
+        enriched_rows = [row for row in enriched_rows if row.get("trading_scope_admitted", True)]
     rows = sorted(
         enriched_rows,
         key=lambda row: str(row.get("name") or row.get("id") or ""),
@@ -9888,6 +9891,9 @@ def _pm12_persona_league_rows(
         on_records_read=on_records_read,
         trading_scope_only=trading_scope_only,
     )
+
+
+_DEFAULT_PM12_PERSONA_LEAGUE_ROWS = _pm12_persona_league_rows
 
 
 # --- _pm12_persona_league_rows_shared ---
@@ -9943,9 +9949,12 @@ def _pm12_persona_league_rows_shared(
                     hashlib.sha256((owner_authorization.get() or "").encode()).digest())
         hash(full_key)
     except TypeError:
-        return compute_trading_scope() if trading_scope_only else compute_full()
+        if trading_scope_only and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS:
+            return compute_trading_scope()
+        rows = compute_full()
+        return _pm12_trading_scope_rows(rows) if trading_scope_only else rows
     _pm12_league_snapshots.ttl = min(_PM12_LEAGUE_ROWS_REUSE_SECONDS, 30.0)
-    if trading_scope_only:
+    if trading_scope_only and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS:
         # Join a live or in-flight full-population snapshot when one is already
         # active (e.g. concurrent persona-league + quarterly-ranking); otherwise
         # project only trading-scope admitted personas into a compact snapshot.
@@ -9961,6 +9970,8 @@ def _pm12_persona_league_rows_shared(
         rows = _pm12_league_snapshots.read(key, compute_trading_scope)
         return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
     rows = _pm12_league_snapshots.read(full_key, compute_full)
+    if trading_scope_only:
+        rows = _pm12_trading_scope_rows(rows)
     return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
 
 
@@ -19004,6 +19015,7 @@ class PersonaService:
             trading_scope_only
             and _pm12_borrowed_league_rows is _DEFAULT_PM12_BORROWED_LEAGUE_ROWS
             and _pm12_persona_league_rows_shared is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED
+            and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS
         ):
             rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id, trading_scope_only=True)
             all_rows = rows
