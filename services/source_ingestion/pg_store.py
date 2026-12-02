@@ -1350,6 +1350,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         connector_id: str,
         limit: int,
         before_append_id: int | None = None,
+        run_id: str | None = None,
     ) -> tuple[List[SourceRecord], int | None]:
         """One tenant's one connector, newest append first, at most ``limit`` rows.
 
@@ -1369,6 +1370,14 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         if before_append_id is not None:
             where += " AND append_id < %s"
             params += (int(before_append_id),)
+        if run_id:
+            # Receipt-bound: only rows the named run produced, so rows of other (e.g. failed) runs
+            # cannot crowd the accepted run's rows out of the page.
+            where += (
+                " AND (payload->'metadata'->>'source_ingest_run_id' = %s"
+                " OR payload->'metadata'->>'ingest_run_id' = %s)"
+            )
+            params += (str(run_id), str(run_id))
         try:
             with self._get_connection() as conn:
                 rows = conn.execute(
@@ -1662,6 +1671,45 @@ def read_source_records_page(
     start = max(0, int(cursor or 0))
     end = start + page
     return matching[start:end], (end if end < len(matching) else None)
+
+
+def read_run_source_records(
+    repository: Any,
+    tenant_id: str | None,
+    *,
+    connector_id: str,
+    run_id: str,
+    limit: int,
+) -> List[SourceRecord]:
+    """The rows one ingest run produced for one connector, newest first, at most ``limit``.
+
+    Postgres filters by run id inside the connector page query (needs an explicit tenant). In-memory /
+    JSONL owners walk their insertion-ordered map lazily from the newest row and stop at ``limit``
+    matches; no list of the whole population is built.
+    """
+    page = max(1, min(int(limit), SOURCE_RECORD_PAGE_MAX))
+    if isinstance(repository, PostgresSourceEvidenceRepository):
+        if not tenant_id:
+            return []
+        rows, _ = repository.list_source_records_page(
+            tenant_id, connector_id=connector_id, limit=page, run_id=run_id
+        )
+        return rows
+    mapping = repository._source_records_by_tenant if tenant_id else repository._source_records
+    out: List[SourceRecord] = []
+    for key in reversed(mapping):
+        source = mapping[key]
+        if tenant_id and key[0] != tenant_id:
+            continue
+        if source.connector_id != connector_id:
+            continue
+        meta = source.metadata or {}
+        if str(meta.get("source_ingest_run_id") or meta.get("ingest_run_id") or "") != run_id:
+            continue
+        out.append(source)
+        if len(out) >= page:
+            break
+    return out
 
 
 def read_source_records_for_tenant(

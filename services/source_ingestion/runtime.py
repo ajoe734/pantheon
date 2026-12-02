@@ -1745,36 +1745,27 @@ class SourceIngestionRuntime:
     RUN_WINNER_RECOVERY_PAGE = 500
 
     def _recover_run_winner_bounded(self, connector_id: str, run_id: str) -> SourceRecord | None:
-        """Rank the latest completed run's records from one bounded connector-scoped page (newest first).
+        """Rank the latest completed run's own records (receipt-bound: filtered by run id, newest first, capped).
 
         Used only when neither the in-process winner nor a persisted pointer exists.  Reads at most
         ``RUN_WINNER_RECOVERY_PAGE`` rows of this connector (keyset index on Postgres); a Postgres owner
         without a resolvable tenant is skipped rather than scanned.
         """
-        from .pg_store import PostgresSourceEvidenceRepository, read_source_records_page
+        from .pg_store import read_run_source_records
         from .pipeline import _resolve_connector_tenant
 
-        repo = self.evidence_repository
         try:
             config = self.connector_store.get_config(connector_id)
             tenant = _resolve_connector_tenant(config.connector if config is not None else None, self)
             if not tenant:
                 tenant = str(os.getenv("SOURCE_INGEST_DEFAULT_TENANT_ID") or os.getenv("PANTHEON_TENANT_ID") or "").strip() or None
-            if isinstance(repo, PostgresSourceEvidenceRepository):
-                if not tenant:
-                    return None
-                page, _ = read_source_records_page(
-                    repo, tenant, connector_id=connector_id, limit=self.RUN_WINNER_RECOVERY_PAGE
-                )
-            elif tenant:
-                page, _ = read_source_records_page(
-                    repo, tenant, connector_id=connector_id, limit=self.RUN_WINNER_RECOVERY_PAGE
-                )
-            else:
-                # Local/in-memory owner: newest-first slice of this connector, capped (no store read).
-                page = [r for r in reversed(tuple(repo.list_source_records())) if r.connector_id == connector_id][
-                    : self.RUN_WINNER_RECOVERY_PAGE
-                ]
+            page = read_run_source_records(
+                self.evidence_repository,
+                tenant,
+                connector_id=connector_id,
+                run_id=run_id,
+                limit=self.RUN_WINNER_RECOVERY_PAGE,
+            )
         except Exception:
             return None
         active_symbols = _active_contract_symbols()

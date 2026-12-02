@@ -799,3 +799,45 @@ def test_r7_run_hook_preserves_full_rule_receipt_tie_order(tmp_path, monkeypatch
         assert actual.freshness['status'] == expected['status'], (actual.freshness, expected)
     finally:
         runtime.snapshot_universe.stop_background_sweeps()
+
+
+# R9: receipt-bound bounded recovery (run-id filtered; no full-population listing)
+from services.source_ingestion import runtime as rt  # noqa: E402
+from services.source_ingestion.tests.test_runtime_latest_source_record import _make_record  # noqa: E402
+
+
+def test_r9_cold_recovery_survives_501_unaccepted_failed_run_rows(tmp_path, monkeypatch):
+    original = rt.SourceIngestionRuntime._recover_run_winner_bounded
+
+    def recover(self, cid, rid):
+        # A failed post-processing run may already have persisted its record batch.
+        for i in range(501):
+            self.evidence_repository.add_source_record(_make_record(
+                f'failed-row-{i}', cid, dataset='taifex_tx_daily', run_id='run-failed',
+                trade_date='2026-11-27', available_time='2026-11-27T16:30:00Z',
+                created_at='2026-11-29T23:40:00Z'))
+        return original(self, cid, rid)
+
+    monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
+    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
+
+
+def test_r9_local_cold_recovery_does_not_list_whole_evidence_population(tmp_path, monkeypatch):
+    original = rt.SourceIngestionRuntime._recover_run_winner_bounded
+    scanned = []
+
+    def recover(self, cid, rid):
+        original_list = self.evidence_repository.list_source_records
+        def list_all(*a, **kw):
+            rows = original_list(*a, **kw)
+            scanned.append(len(rows))
+            return rows
+        monkeypatch.setattr(self.evidence_repository, 'list_source_records', list_all)
+        try:
+            return original(self, cid, rid)
+        finally:
+            monkeypatch.setattr(self.evidence_repository, 'list_source_records', original_list)
+
+    monkeypatch.setattr(rt.SourceIngestionRuntime, '_recover_run_winner_bounded', recover)
+    test_r6_cold_cache_failed_run_recovers_receipt_bound_record(tmp_path, monkeypatch, 'legacy_import')
+    assert scanned == [], f'run hook lists all evidence before slicing: {scanned}'

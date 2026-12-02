@@ -360,5 +360,12 @@
     "tests": "test_r6_cold_cache_failed_run_recovers_receipt_bound_record reordered so expected = runtime._connector_freshness_summary(cid) is computed AFTER record_run_observed_state (legacy_import and command_snapshot both pass); test_r7_legacy_recovery_does_not_scan_all_source_records passes. Focused suites: observed_from_runs 38 passed; controller/import/contracts/commands/latest-record/chip-freshness 322 passed.",
     "changed_assertion": "Only ordering of one existing assertion (expected computed after the hook) - strengthens, does not weaken.",
     "residual": "AC3/AC4 bounds retained; no live Postgres pruning or hosted acceptance proved; recovery page is capped at 500 newest connector rows."
+  },
+  "r9_fix": {
+    "p1_ac2": "cold-cache recovery is receipt-bound: read_run_source_records filters by the completed run's id (PG: payload metadata run-id predicate inside the connector page query, LIMIT 500; local: lazy newest-first map walk, stop at 500 matches). Unaccepted/failed-run rows can no longer crowd out the winner.",
+    "p1_ac3": "local recovery no longer calls list_source_records; no full-population list is built.",
+    "tests": "test_r9_cold_recovery_survives_501_unaccepted_failed_run_rows, test_r9_local_cold_recovery_does_not_list_whole_evidence_population",
+    "verification": "observed/import/contracts/commands/controller suites 324 passed exit 0",
+    "residual": "true Postgres plan/index for the run-id predicate unproven (one-time legacy recovery only; pointer persists afterwards)"
   }
 }
