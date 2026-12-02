@@ -689,11 +689,11 @@ def _scope_definitions(scope, parents):
     for a class, ``self.attr = ...`` stores in its methods."""
     definitions = {}
 
-    def add(name, text, used, line=(0, 0), guards=()):
+    def add(name, text, used, line=(0, 0), guards=(), outer=0):
         # Control dependencies: the headers of enclosing if/for/while/with/try statements.
         text = "\n".join([*(g[0] for g in guards), text])
         used = set(used).union(*(g[1] for g in guards)) if guards else used
-        definitions.setdefault(name, []).append((line, text, used))
+        definitions.setdefault(name, []).append((line, text, used, outer))
 
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
         args = scope.args
@@ -703,7 +703,7 @@ def _scope_definitions(scope, parents):
         pairs += [(a, None) for a in (args.vararg, args.kwarg) if a]
         for arg, default in pairs:
             parts = [n for n in (arg.annotation, default) if n is not None]
-            add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts), _pos(scope))
+            add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts), _pos(scope), outer=1)
 
     def visit(node):
         for child in ast.iter_child_nodes(node):
@@ -717,7 +717,7 @@ def _scope_definitions(scope, parents):
                                 for t in ast.walk(top):
                                     if (isinstance(t, ast.Attribute) and isinstance(t.ctx, ast.Store)
                                             and isinstance(t.value, ast.Name) and t.value.id == "self"):
-                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), _pos(n))
+                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), _pos(n), outer=1)
                 continue
             if isinstance(child, ast.stmt):
                 if isinstance(child, (ast.Import, ast.ImportFrom)):
@@ -771,13 +771,15 @@ def _fingerprinter(tree, parents):
                 continue
             seen.add((name, start))
             for index in range(start, len(scopes)):
+                if index > start and isinstance(scopes[index], ast.ClassDef) and not name.startswith("self."):
+                    continue  # class locals are not visible to nested function bodies
                 found = defs_of(scopes[index]).get(name)
                 if found:
-                    for line, text, used in found:
+                    for line, text, used, outer in found:
                         # Same-scope definitions are tagged with their position relative to the reader.
                         place = ("before " if line < _pos(statement) else "after ") if index == 0 and line != (0, 0) else ""
                         texts.add((scopes[index].lineno if index < len(scopes) - 1 else 0, line, place + text))
-                        queue.extend((n, index) for n in used)
+                        queue.extend((n, min(index + outer, len(scopes) - 1)) for n in used)
                     break
         own = "\n".join(g[0] for g in _arm_guards(statement, parents))
         payload = own + "\n" + _header_dump(statement) + "\n--\n" + "\n".join(t[2] for t in sorted(texts, key=lambda t: (t[0], t[1], t[2])))
@@ -787,7 +789,7 @@ def _fingerprinter(tree, parents):
     return fingerprint
 
 
-def _line_fingerprint(text, lines):
+def _line_fingerprint(text, lines, at):
     """Configuration/shell site: the line plus the assignments of the variables it expands."""
     pending, seen, picked = set(re.findall(r"\$\{?(\w+)", text)), set(), {}
     while pending:
@@ -795,7 +797,7 @@ def _line_fingerprint(text, lines):
         seen.add(v)
         for number, l in enumerate(lines):
             if not l.lstrip().startswith("#") and re.match(rf"\s*(?:export\s+)?{re.escape(v)}\s*[=:]", l):
-                picked[number] = l.strip()
+                picked[number] = ("before " if number < at else "after ") + l.strip()
                 pending |= set(re.findall(r"\$\{?(\w+)", l)) - seen
     definitions = [picked[n] for n in sorted(picked)]  # source order is part of the fingerprint
     return sha256("\n".join([text.strip(), "--", *definitions]).encode()).hexdigest()
@@ -818,7 +820,7 @@ def _reader_sites(path, source):
             if _CANDIDATE_REF.search(text) or re.search(r"\bfind\s+[^\n]*-(?:name|type)|\b(?:rglob|glob|walk|iterdir|listdir|scandir)\(", text):
                 yield {"file": path, "line": line, "kind": "configuration_or_shell",
                        "expression": text.strip(),
-                       "fingerprint": _line_fingerprint(text, lines)}
+                       "fingerprint": _line_fingerprint(text, lines, line - 1)}
         return
     tree = ast.parse(source, filename=path)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -2281,3 +2283,33 @@ def test_site_fingerprint_keeps_statement_order_on_one_line():
     assert prints(ab) != prints(ba)
     # absolute source locations are not part of the fingerprint
     assert prints(ab) == prints(head + "\n\n" + ab[len(head):])
+
+
+def _keys(path, source):
+    return {_reader_site_key(s) for s in _reader_sites(path, source)}
+
+
+@pytest.mark.parametrize("before, after", [
+    # R1: an assignment moving across an unchanged shell reader changes the root it reads.
+    ("DIR=/data\nfind $DIR -name '*.py'\nDIR=/app/services\n",
+     "DIR=/data\nDIR=/app/services\nfind $DIR -name '*.py'\n"),
+])
+def test_shell_assignment_crossing_unchanged_reader_changes_fingerprint(before, after):
+    assert _keys("scripts/example.sh", before) != _keys("scripts/example.sh", after)
+
+
+def test_shell_unrelated_line_shift_keeps_fingerprint():
+    base = "DIR=/data\nfind $DIR -name '*.py'\n"
+    assert _keys("scripts/example.sh", base) == _keys("scripts/example.sh", "# x\necho hi\n" + base + "echo bye\n")
+
+
+@pytest.mark.parametrize("old, new", [
+    # R2: parameter defaults evaluate outside the function's own locals.
+    ("from pathlib import Path\nROOT=Path('/data')\ndef read(root=ROOT):\n    ROOT='unused'\n    return list(root.glob('*.py'))\n",
+     "from pathlib import Path\nROOT=Path('/app/services')\ndef read(root=ROOT):\n    ROOT='unused'\n    return list(root.glob('*.py'))\n"),
+    # R2: a bare name in a method skips class locals and reads the module global.
+    ("from pathlib import Path\nROOT=Path('/data')\nclass C:\n    ROOT='unused'\n    def read(self):\n        return list(ROOT.glob('*.py'))\n",
+     "from pathlib import Path\nROOT=Path('/app/services')\nclass C:\n    ROOT='unused'\n    def read(self):\n        return list(ROOT.glob('*.py'))\n"),
+])
+def test_definition_dependencies_resolve_in_python_lexical_environment(old, new):
+    assert _keys("scripts/example.py", old) != _keys("scripts/example.py", new)

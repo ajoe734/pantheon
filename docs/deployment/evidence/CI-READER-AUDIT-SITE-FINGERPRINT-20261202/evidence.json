@@ -120,7 +120,7 @@
   },
   "tests": {
     "before": "231 passed",
-    "after": "241 passed",
+    "after": "245 passed",
     "added": [
       "test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope (review R1 reader position vs definitions, R2 branch arm identity, R3 comprehension lexical scope)",
       "test_real_20261201_merges_no_longer_change_site_fingerprints[5 merges]",
@@ -150,5 +150,16 @@
     "fix": "definition ordering and before/after tagging now use (lineno, col_offset) via _pos(), so semicolon-separated statements on one line keep order; absolute positions are used only for ordering, never hashed into the key (test asserts a shifted file keeps the same fingerprint)",
     "inventory": "unchanged: no audited site in the repository has same-line ordering ambiguity, inventory test passes without regeneration",
     "residual_not_fixed": "class-level self.root = root closure does not resolve root defined locally in __init__ (class collector queues names in class scope, losing the method scope), so changing that local Path target leaves the self.root.glob fingerprint unchanged. Outside the declared same-function/module closure; routed to the problem-register owner class for a follow-up task, not silently dropped."
+  },
+  "review_repair_r1_r2_reader_relative": {
+    "R1": "shell/config fingerprints tag each expanded-variable assignment 'before' or 'after' the reader line (relative position only; absolute line numbers are not hashed), so an assignment crossing an unchanged reader changes the fingerprint while unrelated line shifts do not",
+    "R2": "definition dependencies resolve in Python's evaluation environment: parameter defaults/annotations and self.attr stores resolve from the scope enclosing the function (not its locals), and class-scope locals are skipped for bare names used inside nested function bodies",
+    "inventory": "fingerprints regenerated for only the rows whose fingerprint changed (24 of 323 lines); row counts unchanged (18 retained, 305 non-reader); inventory size unchanged at 119159 bytes",
+    "regressions": [
+      "test_shell_assignment_crossing_unchanged_reader_changes_fingerprint",
+      "test_shell_unrelated_line_shift_keeps_fingerprint",
+      "test_definition_dependencies_resolve_in_python_lexical_environment (default repro and method repro)"
+    ],
+    "residual_not_fixed": "reviewer residual: guard-header (if enabled:) name dependencies are not queued by the fingerprint; routed to the reader-audit register class owner alongside the self.root/__init__-local closure residual"
   }
 }
