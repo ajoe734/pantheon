@@ -75,6 +75,7 @@ from services.control_plane.bff.models import (
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FuturesTimeoutError, wait as _futures_wait
 from services.control_plane.bff.core.owner_reads import (
     authorization,
+    cached_owner_call,
     management_read_deadline,
     remaining_management_read_budget,
     request_read_scope,
@@ -85,11 +86,13 @@ from services.control_plane.bff.core.owner_reads import (
 )
 from services.control_plane.bff.governance.human_inbox import (
     _build_persona_readiness_items,
+    _human_inbox_cockpit_embed_item,
     _human_inbox_filter_items,
     _human_inbox_persona_blocking_reasons,
     _human_inbox_project_items,
     _human_inbox_summary,
     _management_prune_camel_aliases,
+    compact_cockpit_human_inbox_embed,
     read_decidable_governance_review_queue_items,
     read_open_incidents,
     read_pending_approval_queue_items,
@@ -177,6 +180,32 @@ _HEALTH_OWNER_READ_EXECUTOR = ThreadPoolExecutor(
 _MANAGEMENT_STORE_OVERRIDE: ContextVar[Optional[Any]] = ContextVar(
     "bff_management_store_override", default=None
 )
+
+
+def _cockpit_shared_runtime_bindings(store: Any) -> List[Dict[str, Any]]:
+    """Request-local single-flight reuse of store.list_runtime_bindings() for read-only cockpit sections.
+
+    Key is intentionally outside core/owner_reads.py's cross-request reusable set
+    so it never retains stale snapshots across requests.
+    """
+    raw = cached_owner_call(
+        ("cockpit_req_runtime_bindings", id(store), selected_tenant.get()),
+        lambda: store.list_runtime_bindings() or [],
+    )
+    return raw if isinstance(raw, list) else list(raw or [])
+
+
+def _cockpit_shared_telemetry_summaries(store: Any) -> Any:
+    """Request-local single-flight reuse of store.list_telemetry_summaries() for read-only cockpit sections.
+
+    Key is intentionally outside core/owner_reads.py's cross-request reusable set
+    so every request still reads fresh telemetry summaries from the owner
+    (preserving BFF-PULSE-SNAPSHOT-TELEMETRY-FRESH-20261130).
+    """
+    return cached_owner_call(
+        ("cockpit_req_telemetry_summaries", id(store), selected_tenant.get()),
+        lambda: store.list_telemetry_summaries(),
+    )
 
 
 class _HumanInboxContributorDegraded(Exception):
@@ -3971,12 +4000,12 @@ class ManagementService:
                 if hasattr(store, "list_runtime_bindings"):
                     supported_groups.add("runtime")
                     if not deadline_exhausted:
-                        group_futures["runtime"] = submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, lambda: store.list_runtime_bindings() or [])
+                        group_futures["runtime"] = submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, lambda: _cockpit_shared_runtime_bindings(store))
                 if hasattr(store, "list_telemetry_summaries"):
                     supported_groups.add("telemetry")
                     if not deadline_exhausted:
                         def _read_telemetry() -> List[Dict[str, Any]]:
-                            res = store.list_telemetry_summaries()
+                            res = _cockpit_shared_telemetry_summaries(store)
                             return list(res.values()) if isinstance(res, dict) else (res or [])
 
                         group_futures["telemetry"] = submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, _read_telemetry)
@@ -4472,11 +4501,13 @@ class ManagementService:
         monitoring_sessions: List[Dict[str, Any]] = []
 
         binding_read_ok = False
-        reads = _pulse_read_batch({
-            name: getattr(store, name)
-            for name in ("list_runtime_bindings", "list_paper_runtime_monitoring_sessions")
-            if store is not None and hasattr(store, name)
-        })
+        batch_readers: Dict[str, Any] = {}
+        if store is not None:
+            if hasattr(store, "list_runtime_bindings"):
+                batch_readers["list_runtime_bindings"] = lambda: _cockpit_shared_runtime_bindings(store)
+            if hasattr(store, "list_paper_runtime_monitoring_sessions"):
+                batch_readers["list_paper_runtime_monitoring_sessions"] = store.list_paper_runtime_monitoring_sessions
+        reads = _pulse_read_batch(batch_readers)
         binding_read_ok, bindings_result = reads.get("list_runtime_bindings", (False, None))
         runtime_bindings = bindings_result or []
         for name, target in (("list_paper_runtime_monitoring_sessions", monitoring_sessions),):
@@ -4547,7 +4578,7 @@ class ManagementService:
         # Keep telemetry concurrent with cold roster/monitoring reads. Source
         # enrichment stays on this thread because it submits its own batches.
         telemetry_future = (
-            submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, store.list_telemetry_summaries)
+            submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, lambda: _cockpit_shared_telemetry_summaries(store))
             if store is not None and hasattr(store, "list_telemetry_summaries") else None
         )
         try:
@@ -5092,7 +5123,7 @@ class ManagementService:
 
 
     def _bounded_persona_readiness_rows(
-        self, snapshot_at: str, store: Any
+        self, snapshot_at: str, store: Any, *, only_human_needed: bool = False
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """Bound the read in a copy of the caller authorization and tenant context.
 
@@ -5130,6 +5161,10 @@ class ManagementService:
                     ]
                     if warm_futs:
                         _futures_wait(warm_futs, timeout=timeout_budget)
+                if only_human_needed:
+                    return _build_persona_readiness_items(
+                        snapshot_at, read_store=store, only_human_needed=True
+                    )
                 return _build_persona_readiness_items(snapshot_at, read_store=store)
 
         if not capacity.acquire(blocking=False):
@@ -5160,6 +5195,7 @@ class ManagementService:
         identity: Optional[Any] = None,
         completed_contributors: Optional[Dict[str, Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = None,
         contributors: Optional[Sequence[str]] = None,
+        compact: bool = False,
     ) -> Dict[str, Any]:
         """Compose the human inbox from its contributors, read concurrently.
 
@@ -5182,6 +5218,7 @@ class ManagementService:
             snap,
             identity=identity,
             contributors=target_contributors,
+            only_human_needed=compact,
         )
         if not readers:
             return self.compose_human_inbox(
@@ -5194,6 +5231,7 @@ class ManagementService:
                 priority=priority,
                 page_token=page_token,
                 page_size=page_size,
+                compact=compact,
             )
 
         timeout_budget = human_inbox_surface_timeout_seconds()
@@ -5307,6 +5345,7 @@ class ManagementService:
             priority=priority,
             page_token=page_token,
             page_size=page_size,
+            compact=compact,
         )
 
     @staticmethod
@@ -5332,6 +5371,7 @@ class ManagementService:
         *,
         identity: Optional[Any] = None,
         contributors: Optional[Sequence[str]] = None,
+        only_human_needed: bool = False,
     ) -> Dict[str, Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]]:
         """One reader per contributor; each returns (records, surface) or raises."""
         readers: Dict[str, Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = {}
@@ -5388,7 +5428,9 @@ class ManagementService:
             return read_open_incidents(store), {"status": "ok", "source": "read_store", "snapshot_at": snap}
 
         def _personas() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-            rows, degradation_reason = self._bounded_persona_readiness_rows(snap, store)
+            rows, degradation_reason = self._bounded_persona_readiness_rows(
+                snap, store, only_human_needed=only_human_needed
+            )
             if degradation_reason is not None:
                 raise _HumanInboxContributorDegraded("persona_readiness", degradation_reason)
             return [r for r in rows if isinstance(r, dict)], {
@@ -5427,6 +5469,7 @@ class ManagementService:
         priority: Optional[str] = None,
         page_token: Optional[str] = None,
         page_size: int = 20,
+        compact: bool = False,
     ) -> Dict[str, Any]:
         """Project loaded contributors through the canonical inbox projection."""
         surfaces: Dict[str, Dict[str, Any]] = {}
@@ -5457,6 +5500,7 @@ class ManagementService:
             approval_records=_records("approval_queue"),
             incident_records=_records("incidents"),
             persona_rows=_records("persona_readiness"),
+            compact=compact,
         )
         meeting_records = _records("meetings")
         if meeting_records:
@@ -5497,10 +5541,15 @@ class ManagementService:
                 "reason": "one_or_more_human_inbox_contributors_incomplete",
                 "contributors": sorted(failure_surfaces.keys()),
             }
+        rendered_items = (
+            [_human_inbox_cockpit_embed_item(item) for item in page_items]
+            if compact
+            else _management_prune_camel_aliases(page_items)
+        )
         return {
             "data": {
                 "id": "management-human-inbox",
-                "items": _management_prune_camel_aliases(page_items),
+                "items": rendered_items,
                 "summary": summary,
             },
             "page_info": {"next_page_token": next_token, "total": len(filtered), "page_size": page_size},
@@ -5741,12 +5790,12 @@ class ManagementService:
         try:
             runtime_bindings = []
             if hasattr(store, "list_runtime_bindings"):
-                runtime_bindings = store.list_runtime_bindings() or []
+                runtime_bindings = _cockpit_shared_runtime_bindings(store)
             surfaces["runtime_roster"] = {"status": "ok", "source": "store"}
             surfaces["telemetry_summary"] = {"status": "ok", "source": "store"}
             telemetry_map = {}
             if hasattr(store, "list_telemetry_summaries"):
-                t_res = store.list_telemetry_summaries()
+                t_res = _cockpit_shared_telemetry_summaries(store)
                 if isinstance(t_res, dict):
                     telemetry_map = t_res
                 elif isinstance(t_res, list):
@@ -5829,7 +5878,7 @@ class ManagementService:
         # 1. Incidents
         try:
             if hasattr(store, "list_incidents"):
-                findings = store.list_incidents(open_only=True) or []
+                findings = read_open_incidents(store)
                 for f in findings:
                     if not isinstance(f, dict):
                         continue
@@ -5864,10 +5913,10 @@ class ManagementService:
         try:
             runtime_bindings = []
             if hasattr(store, "list_runtime_bindings"):
-                runtime_bindings = store.list_runtime_bindings() or []
+                runtime_bindings = _cockpit_shared_runtime_bindings(store)
             telemetry_map = {}
             if hasattr(store, "list_telemetry_summaries"):
-                t_res = store.list_telemetry_summaries()
+                t_res = _cockpit_shared_telemetry_summaries(store)
                 if isinstance(t_res, dict):
                     telemetry_map = t_res
                 elif isinstance(t_res, list):
@@ -6081,7 +6130,7 @@ class ManagementService:
                 incident_surface_status = "unavailable"
             try:
                 if hasattr(store, "list_runtime_bindings"):
-                    all_bindings = [b for b in (store.list_runtime_bindings() or []) if isinstance(b, dict)]
+                    all_bindings = [b for b in _cockpit_shared_runtime_bindings(store) if isinstance(b, dict)]
             except Exception:
                 all_bindings = []
             try:
@@ -6207,13 +6256,43 @@ class ManagementService:
                 )
                 trading_pulse = _section("trading_pulse", "management_trading_pulse", lambda: self.get_trading_pulse(snapshot_at=snap, include_outcomes=True))
                 _section("today", "today", lambda: self._build_cockpit_today_section(trading_pulse=trading_pulse, snapshot_at=snap))
-                _section("attention", "attention", lambda: self._build_cockpit_attention_section(runtime_health=runtime_health, trading_pulse=trading_pulse, snapshot_at=snap))
+                tail_tasks: List[Tuple[str, str, Callable[[], Dict[str, Any]]]] = [
+                    (
+                        "attention",
+                        "attention",
+                        lambda: self._build_cockpit_attention_section(
+                            runtime_health=runtime_health,
+                            trading_pulse=trading_pulse,
+                            snapshot_at=snap,
+                        ),
+                    ),
+                ]
                 if human_inbox is None:
-                    human_inbox = _section("human_inbox", "human_inbox", self.get_human_inbox)
+                    def _read_cockpit_human_inbox() -> Dict[str, Any]:
+                        fn = self.get_human_inbox
+                        try:
+                            params = inspect.signature(fn).parameters
+                        except (TypeError, ValueError):
+                            params = {}
+                        if "compact" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                            return fn(compact=True)
+                        return fn()
+                    tail_tasks.append(("human_inbox", "human_inbox", _read_cockpit_human_inbox))
                 else:
                     sections["human_inbox"] = human_inbox
-                alerts_payload = _section("alerts", "alerts", lambda: self.get_operator_alerts(snapshot_at=snap))
-                anomalies_payload = _section("anomalies", "management_anomalies", lambda: self.get_management_anomalies(snapshot_at=snap))
+                tail_tasks.append(("alerts", "alerts", lambda: self.get_operator_alerts(snapshot_at=snap)))
+                tail_tasks.append(("anomalies", "management_anomalies", lambda: self.get_management_anomalies(snapshot_at=snap)))
+                tail_futures = [
+                    _HEALTH_OWNER_READ_EXECUTOR.submit(
+                        copy_context().run,
+                        _section,
+                        name,
+                        surface_key,
+                        fn,
+                    )
+                    for name, surface_key, fn in tail_tasks
+                ]
+                _futures_wait(tail_futures)
                 return self.compose_management_cockpit_sections(sections, snapshot_at=snap)
             finally:
                 for wf in cockpit_warm_futures:
@@ -6247,7 +6326,7 @@ class ManagementService:
         trading_pulse = section("trading_pulse", "management_trading_pulse")
         today_section = section("today", "today")
         attention_section = section("attention", "attention")
-        human_inbox = section("human_inbox", "human_inbox")
+        human_inbox = compact_cockpit_human_inbox_embed(section("human_inbox", "human_inbox"))
         alerts_payload = section("alerts", "alerts")
         anomalies_payload = section("anomalies", "management_anomalies")
         alerts = {
