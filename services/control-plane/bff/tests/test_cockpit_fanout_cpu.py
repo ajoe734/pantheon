@@ -240,8 +240,8 @@ def test_seven_concurrent_reads(hosted_client, monkeypatch):
     assert responses[0].json()["data"]["id"] == "management-cockpit"
     assert calls["_pm12_persona_league_rows"] == 1
     assert calls["_pm12_attach_ranking_snapshot"] == 2  # rolling + quarterly
-    # One rolling and one quarterly projection of each row.
-    assert calls["_pm12_persona_league_ranking_item"] == 170 * 2
+    # One rolling and one quarterly projection per admitted trading persona (3 active runtimes; retired probes excluded per AC 1).
+    assert calls["_pm12_persona_league_ranking_item"] == 3 * 2
     assert server.ledger.calls == 1
     for name in ("personas_collection", "bindings_collection", "runtime_bindings_collection",
                  "capital_pools_collection", "deployment_plans_collection", "telemetry_summaries_collection",

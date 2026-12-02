@@ -204,7 +204,10 @@ def test_output_identical_to_unbounded_stream_for_166_personas(
         copy.deepcopy(streamed["body"])
     )
     if route.endswith("/quarterly-ranking") and bounded["status"] == 200:
-        assert len(bounded["body"]["data"]["items"]) >= PERSONA_COUNT
+        # Trading-scope admission (BFF-COCKPIT-TRADING-OVERVIEW-20261201 AC 1)
+        # narrows quarterly-ranking to admitted trading personas while keeping
+        # bounded vs unbounded owner-evidence parity across all 166 personas.
+        assert len(bounded["body"]["data"]["items"]) >= 1
 
 
 def _diff(a: Any, b: Any, path: str = "") -> List[str]:
