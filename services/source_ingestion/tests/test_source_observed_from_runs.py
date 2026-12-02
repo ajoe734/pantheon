@@ -983,3 +983,41 @@ def test_zero_record_completed_run_stays_run_derived(tmp_path, monkeypatch, cach
         assert set(reads) <= {'get_source_record'}, reads  # keyed lookup only, never a scan
     finally:
         runtime.snapshot_universe.stop_background_sweeps()
+
+
+from dataclasses import replace as _dc_replace
+from services.source_ingestion.connectors import SourceRecordStatus as _SRS
+from services.source_ingestion.tests.test_runtime_latest_source_record import _make_record as _mk_rec
+
+
+def test_mixed_accepted_rejected_batch_ranks_only_accepted_rows(tmp_path, monkeypatch):
+    runtime, cid, instance, _ = _legacy_chip_runtime(tmp_path, monkeypatch, 'legacy_import')
+    try:
+        facts = runtime.store.read_connector_latest_freshness_facts(cid)
+        run_id = 'mixed-completed'
+        runtime.store.upsert_run(_dc_replace(facts['runs'][-1], ingest_run_id=run_id,
+            started_at='2026-11-29T23:39:30Z', finished_at='2026-11-29T23:39:31Z',
+            raw_count=2, normalized_count=1, rejected_count=1))
+        runtime.store.upsert_receipt(_dc_replace(facts['receipts'][-1], ingest_run_id=run_id,
+            started_at='2026-11-29T23:39:30Z', finished_at='2026-11-29T23:39:31Z',
+            raw_count=2, normalized_count=1, rejected_count=1))
+        accepted = _mk_rec('accepted-thursday', cid, dataset='taifex_tx_daily',
+            run_id=run_id, trade_date='2026-11-26', available_time='2026-11-26T16:30:00Z')
+        rejected = _dc_replace(_mk_rec('rejected-friday', cid, dataset='taifex_tx_daily',
+            run_id=run_id, trade_date='2026-11-27', available_time='2026-11-27T16:30:00Z'),
+            status=_SRS.REJECTED)
+        # persist_source_evidence_refs persists only the accepted record from this completed batch.
+        runtime.evidence_repository.add_source_record(accepted)
+        assert runtime.record_run_observed_state(cid, run_status='completed', run_id=run_id,
+            records=[accepted, rejected])
+        observed = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        full = runtime._connector_freshness_summary(cid)
+        assert observed.usage['freshness_input']['source_id'] == 'accepted-thursday'
+        # Cold read: no in-process winner, the persisted pointer must name the accepted row.
+        runtime._run_winner_records.clear()
+        assert runtime._persisted_run_winner(cid, run_id).source_id == 'accepted-thursday'
+        assert observed.freshness['status'] == full['status'], {
+            'observed': observed.freshness, 'health': observed.health_state.value,
+            'pointer': observed.usage.get('freshness_input'), 'full': full}
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()

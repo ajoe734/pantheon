@@ -1707,6 +1707,9 @@ class SourceIngestionRuntime:
         """
         if not run_id:
             return
+        # Rejected rows are never persisted (pipeline keeps only non-rejected records), so they cannot
+        # be the receipt-bound freshness record; a run with only rejected rows delivered nothing new.
+        records = [record for record in records if not record.is_rejected]
         if not records:
             # A completed run that delivered nothing new (provider still serving the prior session, or
             # every row deduped) keeps the previous winner: carry it forward to this run, in process or
