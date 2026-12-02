@@ -17,7 +17,7 @@
     "3": "is_paper_population(): stage paper_running, or owner paper_owner with stage not_running, not retired binding, not probe, not outside_trading_scope. Used by paper_persona_ids and nomination_rule. Test: test_paper_population_keeps_paper_owner_traders_and_excludes_retired_probe_and_non_trading (three traders; retired, probe, non-trading, retired-binding, consultable excluded). Market-input pause counts as paper; operator pause counts as paper and is recorded as paper_population_basis operator_pause (owner statement). Stated assumption: the BFF row does not yet emit the pause reason on the quarterly row, so a not_running paper_owner row with no reason is basis paper_owner_binding_not_running.",
     "4": "test_hosted_three_paused_traders_persist_one_run_by_the_unchanged_table (fixed table unchanged: 78 -> increase_research_budget+grant_tool_access, 61 -> none, 52 -> reduce_capital_access+require_retraining) and the mounted test: one run_once on the real route payload, then GET /bff/management/quarterly-ranking/recommendations summary.recommendation_count equals persisted items, with persona_id, action_id and ranking_snapshot_id. Note the field is data.summary.recommendation_count. Lifecycle proposal and owner routing code untouched (route_paper_advice still requires stage paper_running, unchanged).",
     "5": "test_closed_quarter_with_all_three_bindings_market_input_paused_nominates_unique_rank_one; sample and threshold rules unchanged (test_closed_quarter_sample_threshold_is_unchanged_for_paused_paper_traders).",
-    "6": "No new writer, job or service. Existing state file, 900 s cadence, MAX_SNAPSHOTS_KEPT=20 per quarter and request TTL unchanged. Measured: one persisted snapshot with three personas and their advice is 4552 bytes (test_state_file_budget_...). Growth is bounded: at most 20 snapshots per quarter, so <= ~91 KB per quarter at steady state; growth per day beyond the retention cap is 0 bytes (oldest replaced). Worst case a new snapshot every 900 s is 96 per day, capped by retention."
+    "6": "No new writer, job or service. Existing state file, 900 s cadence, MAX_SNAPSHOTS_KEPT=20 per quarter and request TTL unchanged. Measured whole-file size (reviewer reproduction, three-persona fixture, unique snapshot every 900 s): 1 tick=4552 B (3 owner_routes); 20 ticks=82110 B (60 routes); 40 ticks=93590 B (120 routes); 96 ticks=125734 B (288 routes). The `results` map is capped at 20 snapshots per quarter, but `owner_routes` is not pruned by this writer, so the whole file keeps growing after the cap: ~574 B per snapshot, ~55104 B/day at 96 snapshots/day in this fixture, plus retained quarter history. Only `results` is bounded; the whole-file bound and 0 B/day claims previously recorded were wrong and are withdrawn. Pruning owner_routes is not done here (would widen this task): inherited unbounded routing history is recorded as residual RC3 WP3.1 (storage-manifest.json already lists this writer as unreviewed). This change adds no routing rows beyond what the existing mapping already produced; it only lets three hosted personas reach it."
   },
   "changed_assertions": [
     {
@@ -28,13 +28,23 @@
     }
   ],
   "tests": [
-    {"command": "pytest services/persona-evaluator-agent", "result": "98 passed, 1 skipped"},
-    {"command": "pytest services/control-plane/bff/tests/test_persona_evaluator_mounted_ranking.py -k hosted_shape", "result": "1 passed"},
-    {"command": "pytest services/control-plane/bff/tests/test_bff_test_architecture.py", "result": "39 passed (inventory unchanged: no new test file)"}
+    {
+      "command": "pytest services/persona-evaluator-agent",
+      "result": "98 passed, 1 skipped"
+    },
+    {
+      "command": "pytest services/control-plane/bff/tests/test_persona_evaluator_mounted_ranking.py -k hosted_shape",
+      "result": "1 passed"
+    },
+    {
+      "command": "pytest services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "result": "39 passed (inventory unchanged: no new test file)"
+    }
   ],
   "residual_findings": [
     "test_persona_evaluator_mounted_ranking.py::test_mounted_ranking_drives_lifecycle_proposal[both] and test_mounted_state_change_invalidates_snapshot_and_preserves_reuse_and_idempotency fail identically on the unmodified base (verified by running them against HEAD's evaluator): the shared promotion-review fixture persona scores 87.4, and the provider-requested freeze/retire is not in the fixed table. Not caused by this task and not weakened or edited.",
     "The cockpit fixture store does not wire the evidence_refs and knowledge_evidence read ports, so the real route reports those two surfaces unavailable; the evaluator's global unavailable-surface degrade is unchanged, so the hosted evaluator will still degrade whole-run if the hosted route reports either surface unavailable. The coordinator should check meta.surfaces on GET /bff/management/quarterly-ranking. The new mounted test marks only those two fixture gaps ok.",
-    "The BFF quarterly row does not emit the paper binding pause reason; operator pause versus market_input pause cannot be told apart from the row today (paper_population_basis falls back to paper_owner_binding_not_running)."
+    "The BFF quarterly row does not emit the paper binding pause reason; operator pause versus market_input pause cannot be told apart from the row today (paper_population_basis falls back to paper_owner_binding_not_running).",
+    "owner_routes in the evaluator state file is never pruned (inherited, not introduced here): ~574 B/snapshot, ~55 KB/day at 96 snapshots/day with three personas; tracked as RC3 WP3.1 residual."
   ]
 }

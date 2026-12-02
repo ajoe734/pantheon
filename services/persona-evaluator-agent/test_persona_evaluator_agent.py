@@ -1115,6 +1115,37 @@ def test_paper_population_keeps_paper_owner_traders_and_excludes_retired_probe_a
     assert pea.paper_population_basis({**traders[0], "stage": "paper_running"}) == "binding_running"
 
 
+@pytest.mark.parametrize("stage", ["paper_running", "not_running"])
+def test_exclusion_guards_apply_to_running_and_paused_paper_stages(stage):
+    base = _hosted("persona-hengyue", 1, 78.0, stage=stage)
+    assert pea.is_paper_population(base)
+    for over in ({"binding_state": "retired"}, {"name": "release acceptance probe", "persona_id": "persona-release-probe"},
+                 {"trading_scope_admitted": False, "exclusion_codes": ["outside_trading_scope"]}):
+        assert not pea.is_paper_population({**base, **over}), (stage, over)
+    assert not pea.is_paper_population({**base, "owner_lifecycle_state": "retired", "stage": "retired"})
+
+
+def test_all_rows_without_refs_persist_every_skipped_persona_and_reason(tmp_path):
+    rows = [_hosted(*h, evidence_refs=[]) for h in HOSTED]
+    fetch, _ = _fetch(rows, [])
+    out = _run(tmp_path, fetch)
+    assert out["status"] == "degraded"
+    expected = [{"persona_id": p, "reason": "no_evidence_refs"} for p, _, _ in HOSTED]
+    assert out["skipped_rows"] == expected
+    assert pea.Store(tmp_path / "state.json").load()["last_run"]["skipped_rows"] == expected
+
+
+def test_all_rows_with_invalid_components_persist_every_reason_in_admission_and_last_run(tmp_path):
+    rows = [_hosted(*h, components={}) for h in HOSTED]
+    fetch, _ = _fetch(rows, [])
+    out = _run(tmp_path, fetch)
+    assert out["status"] == "degraded"
+    expected = [{"persona_id": p, "reason": "missing_or_invalid_ranking_metrics"} for p, _, _ in HOSTED]
+    state = pea.Store(tmp_path / "state.json").load()
+    assert state["last_run"]["skipped_rows"] == expected
+    assert next(iter(state["results"].values()))["skipped_rows"] == expected
+
+
 def _closed_quarter_rows(**over):
     rows = []
     for pid, rank, _ in HOSTED:

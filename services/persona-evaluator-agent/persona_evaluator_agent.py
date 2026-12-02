@@ -143,11 +143,12 @@ def is_paper_population(row: dict[str, Any]) -> bool:
     recorded per row by ``paper_population_basis`` so the owner states it explicitly.
     """
     stage = str(row.get("stage") or "").strip().lower()
-    if stage == "paper_running":
-        return True
-    state = str(row.get("owner_lifecycle_state") or row.get("state") or "").strip().lower()
-    if state != "paper_owner" or stage != "not_running":
+    if stage not in {"paper_running", "not_running"}:
         return False
+    if stage == "not_running":
+        state = str(row.get("owner_lifecycle_state") or row.get("state") or "").strip().lower()
+        if state != "paper_owner":
+            return False
     if row.get("trading_scope_admitted") is False or "outside_trading_scope" in (row.get("exclusion_codes") or []):
         return False
     if any("retired" in str(row.get(k) or "").lower() for k in ("binding_state", "binding_resolution", "runtime_resolution")):
@@ -492,8 +493,9 @@ def run_once(
     """Admit evidence before evaluation; failed admission creates no recommendation or proposal."""
     moment = datetime.fromtimestamp(now(), timezone.utc)
     quarter = quarter_of(moment)
+    skipped_rows: list[dict[str, Any]] = []
+    snapshot_id = None
     try:
-        skipped_rows: list[dict[str, Any]] = []
         items, snapshot = collect_evidence(bff_url, quarter, {**bff_headers, "X-Tenant-Id": tenant}, fetch, skipped_rows)
         try:
             admitted = admit_snapshot(ranking_store if ranking_store is not None else build_rankings_store(), snapshot)
@@ -519,8 +521,15 @@ def run_once(
             ]
             reused = False
     except Degraded as exc:
-        record = {"status": "degraded", "reason": str(exc), "quarter": quarter, "created": 0, "at": moment.isoformat()}
-        store.update(lambda s: s.update(last_run=record))
+        record = {"status": "degraded", "reason": str(exc), "quarter": quarter, "created": 0, "at": moment.isoformat(),
+                  "skipped_rows": list(skipped_rows)}
+
+        def remember_degraded(state):
+            state["last_run"] = record
+            entry = state["results"].get(f"{quarter}|{snapshot_id}") if snapshot_id else None
+            if entry is not None and skipped_rows:  # admitted snapshot whose rows were all skipped keeps every reason
+                entry["skipped_rows"] = list(skipped_rows)
+        store.update(remember_degraded)
         return record
 
     run_id = f"persona-eval-{moment:%Y%m%dT%H%M%SZ}"
