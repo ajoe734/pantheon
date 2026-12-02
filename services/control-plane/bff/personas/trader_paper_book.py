@@ -14,11 +14,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import math
 import os
 import re
+import urllib.error
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from services.control_plane.bff.persona_provisioning import ProvisioningRecord
@@ -1011,7 +1013,13 @@ def _ensure_paper_book_risk_policy(
         require_limits=("gross_limit",),
         raise_on_error=False,
     )
-    if current_resolution.resolved and current_resolution.profile_mapping_approval_id:
+    pool_metadata = capital_pool.get("metadata")
+    bound_approval_id = pool_metadata.get("profile_mapping_approval_id") if isinstance(pool_metadata, Mapping) else None
+    if (
+        current_resolution.resolved
+        and current_resolution.profile_mapping_approval_id
+        and bound_approval_id == current_resolution.profile_mapping_approval_id
+    ):
         return deepcopy(dict(capital_pool)), current_resolution.to_dict()
 
     original_owner_provider = coordinator.persona_owner_provider
@@ -1082,6 +1090,25 @@ def _ensure_paper_book_risk_policy(
             if isinstance(after_res, Mapping)
             else "paper risk policy mapping unresolved"
         )
+        if isinstance(owner_req, Mapping):
+            refusal = owner_req.get("paper_gate_error") or owner_req.get("governance_proposal_error")
+            if isinstance(refusal, Mapping):
+                status = refusal.get("http_status")
+                if status is None and ("unavailable" in gate_status):
+                    status = 503
+                if isinstance(status, int):
+                    message = str(refusal.get("reason") or reason)[:500]
+                    try:
+                        body = json.loads(message)
+                    except ValueError:
+                        body = None
+                    if isinstance(body, Mapping) and isinstance(body.get("detail"), str):
+                        message = body["detail"][:500]
+                    raise PersonaProvisioningCoordinationError(
+                        f"Governance refused the trader paper book risk policy step: {message}",
+                        reason_code=_owner_refusal_code(status), owner="governance",
+                        owner_status=status, owner_message=message,
+                    )
         raise PersonaProvisioningCoordinationError(
             f"Trader paper book risk policy gate did not resolve for pool {ids.capital_pool_id}: "
             f"{reason} (gate_status={gate_status or 'unresolved'})",
@@ -1581,6 +1608,98 @@ def _finalize_trader_paper_book_ledger_record(
     return leased.state
 
 
+def _owner_refusal_code(status: int) -> str:
+    if status >= 500:
+        return "paper_book_owner_unavailable"
+    return {401: "paper_book_owner_refused", 403: "paper_book_owner_refused",
+            409: "paper_book_owner_conflict"}.get(status, "paper_book_owner_rejected")
+
+
+def _owner_refusal_error(exc: BaseException) -> Optional[PersonaProvisioningCoordinationError]:
+    """Type an owner HTTP refusal or an unreachable owner; ``None`` for anything else."""
+    if isinstance(exc, urllib.error.HTTPError):
+        status = int(exc.code)
+        message = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - the body is best-effort evidence only
+            raw = ""
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            detail = parsed.get("detail", parsed.get("message")) if isinstance(parsed, Mapping) else None
+            if isinstance(detail, Mapping):
+                detail = detail.get("message") or json.dumps(dict(detail), sort_keys=True)
+            message = str(detail if detail not in (None, "") else raw)
+        message = (message or str(exc.reason or exc.msg or "")).strip()[:500]
+        url = str(getattr(exc, "url", "") or getattr(exc, "filename", "") or "")
+        code = _owner_refusal_code(status)
+        return PersonaProvisioningCoordinationError(
+            f"Owner refused the trader paper book step with HTTP {status}"
+            f"{' at ' + url if url else ''}: {message or exc}",
+            reason_code=code,
+            owner_status=status,
+            owner_message=message,
+        )
+    if type(exc).__name__ == "RuntimeManagerClientError":
+        # The Runtime-Manager client already turned the owner's HTTPError or
+        # URLError into its own error; keep that owner status and message.
+        status = getattr(exc, "status_code", None)
+        unavailable = str(getattr(exc, "error_code", "") or "") == "RUNTIME_MANAGER_UNAVAILABLE"
+        if not isinstance(status, int) and not unavailable:
+            return None
+        status = status if isinstance(status, int) else 503
+        code = _owner_refusal_code(status)
+        return PersonaProvisioningCoordinationError(
+            f"Runtime-Manager refused the trader paper book step with HTTP {status}: {exc}",
+            reason_code=code,
+            owner_status=status,
+            owner_message=str(exc)[:500],
+            owner="runtime-manager",
+        )
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return PersonaProvisioningCoordinationError(
+            f"Owner unreachable during trader paper book provisioning: {exc}",
+            reason_code="paper_book_owner_unavailable",
+            owner_status=503,
+            owner_message=str(exc)[:500],
+        )
+    return None
+
+
+def _typed_owner_refusals(fn: Callable[..., Dict[str, Any]]) -> Callable[..., Dict[str, Any]]:
+    """Raise an owner HTTP refusal from ``fn`` as a typed PersonaProvisioningCoordinationError.
+
+    The ledger row keeps its in-flight generation, so a replay continues from
+    the existing owner ids.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except PersonaProvisioningCoordinationError as exc:
+            if exc.owner_status is not None:
+                raise
+            cause = exc.__cause__
+            while cause is not None:
+                typed = _owner_refusal_error(cause)
+                if typed is not None:
+                    raise typed from exc
+                cause = cause.__cause__
+            raise
+        except Exception as exc:
+            typed = _owner_refusal_error(exc)
+            if typed is None:
+                raise
+            raise typed from exc
+
+    return wrapper
+
+
+@_typed_owner_refusals
 def ensure_trader_paper_book(
     tenant_id: str,
     persona_id: str,
@@ -1782,6 +1901,9 @@ def _ensure_trader_paper_book_generation(
     except PersonaProvisioningCoordinationError:
         raise
     except Exception as exc:
+        typed = _owner_refusal_error(exc)
+        if typed is not None:
+            raise typed from exc
         raise PersonaProvisioningCoordinationError(
             f"Runtime-Manager owner read failed for pool {ids.capital_pool_id}: {exc}",
             reason_code="runtime_manager_unavailable",
@@ -1934,6 +2056,9 @@ def _ensure_trader_paper_book_generation(
                 deployed = after_bindings[0]
                 runtime_binding_existed = True
             else:
+                typed = _owner_refusal_error(exc)
+                if typed is not None:
+                    raise typed from exc
                 raise PersonaProvisioningCoordinationError(
                     f"Runtime-Manager failed to deploy paper RuntimeBinding for pool "
                     f"{ids.capital_pool_id}: {exc}",

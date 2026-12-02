@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-COORDINATOR-ASSIGN-REVIEW-EXCEPTION-20261201",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC4 WP4.3 / SUP-RECOVERY-CROSS-FAMILY-REVIEWER-20261120 residual",
+  "source_base": "4b634db9073f88075af8482aab29adcbcb50ba22",
+  "scope": [
+    "scripts/ai_status.py",
+    "scripts/test_ai_status.py",
+    "scripts/test_status_command_runtime_pin.py",
+    ".orchestrator/supervisor.py",
+    ".orchestrator/test_supervisor.py",
+    ".orchestrator/review_independence.py",
+    "docs/operations/reviewer-reassignment-and-done-gate.md",
+    "docs/deployment/evidence/SUP-COORDINATOR-ASSIGN-REVIEW-EXCEPTION-20261201/evidence.json"
+  ],
+  "delivery": {
+    "state": "pending independent review; not merged, deployed or accepted",
+    "runtime_promoted": false
+  },
+  "ci_repair": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8157",
+    "failed_head": "953b282fb810f67459682c20cac08e4d04932a1b",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/46591194132/job/142455506156",
+    "diagnosis": "The tooling smoke unittest batch ran 1188 tests and failed 12 assertions/subtests because the isolated runtime fixture omitted the newly imported review_independence module. Status commands failed at import before reaching runtime identity and lease assertions.",
+    "change": "Add .orchestrator/review_independence.py to StatusCommandRuntimePinTests._copy_full_status_tooling. Keep every runtime pin, lease, concurrency and no-write assertion unchanged; no live runtime promotion.",
+    "fixture_anchor": "a5bffc2f2",
+    "integration_base": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+    "base_refresh": "Merged current origin/dev, preserving the published task head and allowing a normal non-force push. Prior approval does not apply to the new head.",
+    "failed_job_local_log": "/tmp/sup-8157-smoke-failed.log",
+    "failed_job_log_sha256": "65ae075a0aeb0a458fe2e90fcb944c006362eea900b691ede7a7041ad8f593bf"
+  },
+  "implementation": {
+    "single_definition": "review_independence.py owns AGENT_FAMILIES, family mapping, exception record and per-family evidence computation. Supervisor retains a thin callback wrapper; coordinator lazily uses that same wrapper and existing supervisor health/task eligibility policy.",
+    "admission": "Both first assignment (including TASK_ASSIGN_CREATE_ONLY) and Human/Ops reassignment compute evidence before task mutation/audit append. Without stated evidence, available:<agent> in another family refuses and names that agent plus TASK_REVIEW_EXCEPTION_EVIDENCE instructions.",
+    "caller_evidence": "Existing family=reason;family=reason syntax. source=caller marks explicit evidence; stated_evidence preserves the entire environment value verbatim. Provided family reasons override runtime reasons; other family reasons remain computed. Automatic records use source=runtime_snapshot.",
+    "locking": "At most one lock-free load_runtime_state_snapshot for same-family evidence; no runtime_admission acquisition under task_state. Read exceptions become evidence_unavailable:<ErrorClass>. Cross-family pairs never read evidence.",
+    "preserved": "Supervisor terminal-only selection/reassignment, owner != reviewer, Human/Ops-only reassignment, expected owner/reviewer checks, generation/recovery/runtime admission and task repository/artifact admission remain unchanged."
+  },
+  "incident_replay": {
+    "task_id": "TRADING-PULSE-HOSTED-ACCEPTANCE-20261122",
+    "timestamp": "2026-11-23T14:45:50Z",
+    "assignment": "Claude/Codex -> Claude/Claude2 without stated evidence",
+    "method": "Scenario reconstruction from the task-scoped incident brief, not a byte-exact historical runtime dump. No global activity history was scanned.",
+    "result": "Refused with available codex/antigravity and evidence instructions; canonical task object and audit remain unchanged."
+  },
+  "verification": [
+    {
+      "name": "CI repair full tooling smoke unittest batch",
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.orchestrator timeout 240 \"$PANTHEON_DEPENDENCY_PYTHON\" -m unittest test_pi_worker test_adapter_delivery_policy test_supervisor test_runtime_state test_approval_queue rewrite.test_task_contract test_supervisor_recovery_process_e2e test_supervisor_watchdog scripts.test_ai_status scripts.test_status_command_runtime_pin scripts.test_check_config_drift scripts.test_component_boundary",
+      "interpreter": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/current/bin/python3",
+      "exit_code": 0,
+      "tests_passed": 1188,
+      "duration_seconds": 130.614,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-8157-tooling-smoke-dependency-python.log",
+      "log_sha256": "03f33a895fe2982b3a17c172ea8e0e4e481bc6cc05a7202796df0416f2a5d58e"
+    },
+    {
+      "name": "CI repair runtime-pin regressions",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout 90 python3 -m unittest scripts.test_status_command_runtime_pin -v",
+      "exit_code": 0,
+      "tests_passed": 9,
+      "duration_seconds": 7.982,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-8157-runtime-pin-fixed.log",
+      "log_sha256": "6f2130d1146db224da232d821c878801d2ca44fc33db3ad713007144a290bf04"
+    },
+    {
+      "name": "coordinator regressions",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout 90 python3 -m unittest discover -s scripts -p test_ai_status.py -k CoordinatorReviewExceptionTests -v",
+      "exit_code": 0,
+      "tests_passed": 11,
+      "duration_seconds": 0.438,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-coordinator-focused.log",
+      "log_sha256": "61301c2b28ba130da2b0b4eab88bdc8ddfbb439af5e34e375d5029d09e7f57bd"
+    },
+    {
+      "name": "ai_status full suite",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 -m unittest discover -s scripts -p test_ai_status.py -q",
+      "exit_code": 0,
+      "tests_passed": 548,
+      "duration_seconds": 46.941,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-coordinator-ai-status-suite.log",
+      "log_sha256": "c1531cd65d50add91a0edd6069db2f6f172d508e2e356bf6d953ead21454b46f"
+    },
+    {
+      "name": "supervisor full suite",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 -m unittest discover -s .orchestrator -p test_supervisor.py -q",
+      "exit_code": 0,
+      "tests_passed": 443,
+      "duration_seconds": 87.925,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-coordinator-supervisor-suite.log",
+      "log_sha256": "0c8d1e7885be90bcaa3dcbfa56d9573bd99fe56a597af8ec2e3548b29f3119ba"
+    },
+    {
+      "name": "bridge isolated recheck",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout 90 python3 -m unittest discover -s scripts -p test_ai_status.py -k test_partial_preexisting_packet_refuses_missing_suffix_with_zero_events -v",
+      "exit_code": 0,
+      "tests_passed": 1,
+      "duration_seconds": 0.651,
+      "terminal_result": "OK",
+      "local_log": "/tmp/sup-coordinator-bridge-recheck.log",
+      "log_sha256": "49e10f7db1ad3ab643a9761651f59f773cd845999ce32aa9ef76f92bf8376915"
+    }
+  ],
+  "verification_iterations": [
+    {
+      "result": "CI repair full tooling unittest batch under /usr/bin/python3 ran 1189 tests in 172.878 seconds and exited 1: the only error was importing test_check_config_drift because system Python lacks pytest. No runtime-pin assertion failed. This run is not counted as passed; rerun uses the supervisor-provided PANTHEON_DEPENDENCY_PYTHON, where pytest 9.2.0 is installed.",
+      "exit_code": 1,
+      "local_log": "/tmp/sup-8157-tooling-smoke.log",
+      "log_sha256": "8264ec512839ab6d14e6f7657c9c3bbbecf745ead3cb5a69bac8722b8a519a19"
+    },
+    {
+      "result": "Initial new-test run failed because the fixture runtime parent directory was missing; fixture now creates it. Final focused 11/11 passed."
+    },
+    {
+      "result": "Initial full ai_status run failed 11 status-root assertions because the copied CLI fixture omitted the new shared import. Fixture file list now includes review_independence.py."
+    },
+    {
+      "result": "Next full ai_status run had one intermittent dashboard temporary-path error (RF-1). Isolated recheck and final full rerun passed; no source workaround was added."
+    }
+  ],
+  "validation_notes": [
+    "Supervisor suite emitted ResourceWarnings from existing subprocess fixtures and deliberate failure-case diagnostic lines, but collected all 443 tests with terminal exit 0.",
+    "All required commands ran in bounded foreground batches; each yielded tool session was collected to terminal output and exit status."
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_retained_files_per_assignment": 0,
+    "cadence": "Only on coordinator same-family assignment; no polling, no idle work.",
+    "snapshot_reads_per_same_family_assignment_max": 1,
+    "snapshot_reads_per_cross_family_assignment": 0,
+    "count": "One exception record on the existing successful assign/task_reassigned activity event; refused assignments append none.",
+    "size": "At most four 120-character reason excerpts plus family/source metadata (<1 KiB for ordinary ASCII diagnostics), plus JSON-encoded exact caller evidence if supplied.",
+    "daily_growth": "Successful same-family assignment count multiplied by the above event size; zero at idle.",
+    "cap_and_cleanup": "No new storage or retention cap. Existing canonical activity audit rotates at the configured threshold (default 50 MiB); audit archives retain evidence under the existing policy. Static task evidence follows existing repository retention."
+  },
+  "activation_handoff": {
+    "required": "Coordinator promotes the immutable command runtime containing the merged change through the existing governed promotion flow. Do not edit current command runtimes in place.",
+    "current_command_runtime_sha": "0dd79e6417e9175c10392898d528a6331d2eb2b7",
+    "acceptance_pending": "Observe a genuine coordinator same-family assignment on the promoted runtime. Without explicit evidence, either the audit has concrete per-family reasons, or the command refuses and names an available other-family agent. Preserve the runtime SHA and actual audit/refusal evidence. No synthetic canonical task or reassignment was created for acceptance."
+  },
+  "residual_findings": [
+    {
+      "id": "RF-1",
+      "class": "RC4 development tooling; coordinator to attach to the owning test/projection work package",
+      "observation": "One full ai_status run failed test_partial_preexisting_packet_refuses_missing_suffix_with_zero_events: FileNotFoundError writing dashboard-bundle.json under a removed/different isolated test root. Isolated rerun passed 1/1 and final full rerun passed 548/548. Cause not established; do not claim a product/runtime defect or a fix.",
+      "disposition": "Hand off the observed intermittent test isolation/projection failure to the RC4 coordinator; no out-of-scope source change.",
+      "failed_run_exit_code": 1,
+      "local_log": "/tmp/sup-coordinator-ai-status-suite-transient.log"
+    },
+    {
+      "id": "RF-2",
+      "class": "RC4 WP4.3 existing SUP-REVIEWER-SAME-FAMILY-TERMINAL-20261128 residual",
+      "observation": "The shared record builder retains the existing 120-character per-family diagnostic excerpt cap. Long multi-lane family diagnostics can still truncate; the previous task evidence already records this residual. Explicit coordinator stated_evidence is preserved in full.",
+      "disposition": "Preserve existing registered residual; this task does not change supervisor record size/selection policy."
+    }
+  ]
+}

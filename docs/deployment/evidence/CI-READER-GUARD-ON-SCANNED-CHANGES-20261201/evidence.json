@@ -1,0 +1,85 @@
+{
+  "task_id": "CI-READER-GUARD-ON-SCANNED-CHANGES-20261201",
+  "status": "implemented_source_verified_hosted_acceptance_pending",
+  "delivery_state": "source change ready for independent review; chain reported as not yet merged",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "origin_dev_sha_at_start": "7a57baabf0aff55b20497953c446a96165a83a18",
+  "origin_dev_sha_merged": "8aefa698ab3f44779e9f9403fa3cc7f59809a8f3",
+  "constraints_kept": [
+    "no VM or SSH access; no operator keys read",
+    "scripts/auto_deploy_dev_pair.py, deploy workflows and the register are unchanged",
+    "no new job, no new required check name, no new recurring job or writer or file"
+  ],
+  "implementation": {
+    "workflow": {
+      "file": ".github/workflows/branch-ci.yml",
+      "job": "smoke (required check 'Smoke acceptance', no job condition, needs trailers and generated-files which have none)",
+      "new_step": "Build-input reader inventory guard, placed right after 'Verify workflow contract', no `if`, reads no boundary output",
+      "runs": [
+        "test_repository_readers_are_covered_by_build_input_inventory",
+        "test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+        "test_reader_guard_runs_unconditionally_on_every_pull_request"
+      ],
+      "continue_on_error": "${{ github.event_name == 'push' }}: blocking on pull_request, non-failing on push (see dev_push_behaviour)",
+      "delivery_diagnostics_step": "condition steps.boundary.outputs.delivery_touched == 'true' and file list unchanged; the two full-scan tests are --deselect-ed there so a delivery PR does not pay the ~40 s scan twice; they run in the unconditional step instead"
+    },
+    "tests": "scripts/test_auto_deploy_dev_pair.py: _live_repository_reader_sites (lru_cache, one scan per pytest process), _inventory_candidates, _reader_guard_placement_errors, test_reader_guard_runs_unconditionally_on_every_pull_request (+14 mutation cases), test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201"
+  },
+  "acceptance": {
+    "1_guard_on_every_pr": "Guard step is in the Smoke acceptance job with no step or job condition and no dependency on delivery_touched or any boundary output. The rest of the delivery diagnostics step keeps its condition. No new job or check name.",
+    "2_workflow_reading_case": "test_reader_guard_runs_unconditionally_on_every_pull_request loads branch-ci.yml and fails when: the pull_request trigger loses dev or gains paths/paths-ignore; the guard step or its job or any job it needs gains an `if` (path, boundary, event or docs-only form); the step reads steps.boundary/delivery_touched/product_touched/git diff/--name-only/exit 0 in run/env/with; continue-on-error is removed, true, or inverted; the step moves to a job other than Smoke acceptance; or the step is removed. 16 mutation cases are parametrised. The file runs in the delivery diagnostics step (a workflow file is a delivery path: component_boundary classifies .github/workflows/branch-ci.yml and scripts/test_auto_deploy_dev_pair.py delivery_touched=true) and the same test is also named in the unconditional guard step so it runs on every pull request.",
+    "3_dev_push_never_stops_pair_selection": {
+      "what_the_selector_reads": "scripts/auto_deploy_dev_pair.py reads the run-level conclusion of dev push runs of branch-ci.yml only: ci_passed (line 343) takes the highest-id dev push run for the sha and requires status completed and conclusion success (_green, line 351); newest_green_candidate (line 413) filters _green runs the same way; nonprod-deploy.yml (line 299 backend payload, line 397 frontend payload) reads the same run-level latest conclusion. Job and step conclusions of Branch CI are not read; only the deploy run's own steps are read by lost_lease_race (line 445).",
+      "why_the_guard_cannot_change_it": "On a push the guard step has continue-on-error true, so a failing guard leaves the job and therefore the run conclusion success and the selector input is identical to a run where the guard passed. test_reader_guard_runs_unconditionally_on_every_pull_request requires that exact continue-on-error expression, so removing it (which would turn every dev push run red and starve selection) fails a test. Previously a stale audit on a delivery-touching dev push failed the run; that blocking path is removed from the dev deploy path and no new gate is added.",
+      "where_a_dev_push_failure_stays_visible": "In the dev push Branch CI run: the Smoke acceptance step 'Build-input reader inventory guard' fails with an ::error annotation titled 'Build-input reader inventory guard' and a $GITHUB_STEP_SUMMARY line naming the inventory file. Because every pull request merges into dev and runs the guard blocking, the next pull request to dev also fails Smoke acceptance on the same reason, which is the intended signal. Hosted rendering of the annotation is left to the operator acceptance task."
+    },
+    "4_replay_from_real_rows": {
+      "test": "test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+      "rows_used": "the real inventory row services/trade_journey/lifecycle_projector_capacity.py line 94 managed-runs (retained_reader) and the real non_reader_audit site scripts/ai_status.py os.walk(directory) read from the live tree, no toy rows",
+      "selection": "component_boundary.classify_paths on those two files gives delivery_touched false (development_tooling and product touched), so the old delivery diagnostics step would not have run; the placement check asserts the guard step has no condition",
+      "guard_reports": "an AST-located edit inside the enclosing scope (the module for the module-level managed-runs constant; the enclosing function for os.walk) yields 'unaudited reader or changed reader scope: services/trade_journey/lifecycle_projector_capacity.py:94: docs/deployment/evidence/lifecycle-projector/LIFECYCLE-PROJ-CAPACITY-001/managed-runs' and 'reviewed non-reader set changed; rerun and review the inventory audit'; the unedited tree yields no errors"
+    },
+    "5_inventory_refresh": {
+      "dev_was_red": "yes: at start the guard failed on 7a57baabf with only 'reviewed non-reader set changed' (289 follow-on unaudited lines); still red when work started and no other change had refreshed the inventory (PR 8197 carries its own refresh to count 304 and is not merged; whichever merges second rebases the inventory rows and digest)",
+      "retained_reader_rows_updated_in_place": [
+        {"file": "services/control-plane/bff/personas/service.py", "line_old": 7690, "line_new": 7720, "scope_old": "b668438ab45d6a0012309f302fdabe652c7a901024b9d75601cfb1b101f16d50", "scope_new": "44424c63d4eaf8734593b9add2e67e01690116bbe0b6da88e4473b57c5d6a43f", "source_commit": "cc11f32d7 (PR 8161)", "disposition_holds": "the path expression docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md and candidate_roots are unchanged; only the enclosing module scope hash changed"},
+        {"file": "services/control-plane/bff/personas/service.py", "line_old": 15013, "line_new": 15043, "scope_old": "b668438ab45d6a0012309f302fdabe652c7a901024b9d75601cfb1b101f16d50", "scope_new": "44424c63d4eaf8734593b9add2e67e01690116bbe0b6da88e4473b57c5d6a43f", "source_commit": "cc11f32d7 (PR 8161)", "disposition_holds": "same expression and candidate_roots; still retained_reader"},
+        {"file": "services/trade_journey/lifecycle_projector_capacity.py", "line_old": 94, "line_new": 94, "scope_old": "824a36e97bb3198c1f1ed453f9cb1a28aeb5b4a0ff94c1d8db84aa1c8c936b0d", "scope_new": "03127d76c1c2f557f89a6e43d6cc7ba9165082ccce4a9bf8b1bc8b98399d3dee", "source_commit": "0967e75e8 (PR 8158)", "disposition_holds": "the MANAGED_RUNS_RELATIVE_ROOT path expression and candidate_roots are unchanged; line 94 is still a site (line 93 is the same key and was never a separate row); still retained_reader and never folded into non_reader_audit"}
+      ],
+      "non_reader_audit_sites_changed_in_scripts_ai_status_py": [
+        {"line_old": 1076, "line_new": 1082, "kind": "walk", "expression": "os.walk(directory)", "scope_old": "8eb62344a435fccf9bc3a19d96e031a9e9a84af5b8b650ec0eefb21e9a260977", "scope_new": "71f30076f24586bf367296e0d03d76386ad6b51abb75502b5ff0325627e13363"},
+        {"line_old": 5720, "line_new": 5727, "kind": "path_reference", "expression": "docs/deployment/evidence/.+/evidence\\.json$", "scope_old": "6a59eb839704eceedc2e7a4e0754d856e096ed680acab0462e50038fbd296753", "scope_new": "dcf3213000fe89533d949bbc3162ebe58af5221b5418aac89f3cbb54b415faca"},
+        {"line_old": 5727, "line_new": 5734, "kind": "path_reference", "expression": "docs/deployment/evidence/{task_id}/evidence.json", "scope_old": "c71f05d2b8cde4eda78ce8241a391b0733fef3350fa21f4963e0a7d7129b21fc", "scope_new": "d1ae0edf92e46e89f76b585d83b4c495cd4d12ea14ed6c94a92c0c280f254855"},
+        {"line_old": 7363, "line_new": 7332, "kind": "path_reference", "expression": "docs/deployment/evidence/{task_id}", "scope_old": "d421be366cc0f3ad8cbb65a43605e779e13ff6a01f880918020ada66a5a6ebdc", "scope_new": "a95fabc4439e4d6cf6cca6bacd898a291bd38b1412a23bf39f2e9d35a53e0fdc"}
+      ],
+      "non_reader_disposition_holds": "scripts/ai_status.py is status tooling reading the coordination root and its own task evidence by task id; the os.walk walks PANTHEON_STATUS_ROOT directories for symlinks. None enumerates the candidate test or evidence corpus that the Docker image's build input depends on. Source commit 78b64b095 (PR 8157). They stay in the compact non_reader_audit; only the digest changed.",
+      "non_reader_audit": {"count_old": 303, "sha256_old": "2a6bbe8e39850be2341f5facb60f5c748218bb2189449f0f5fc5b6e32c5cc333", "count_new": 303, "sha256_new": "2c621b60445526f67e468a940a8375922ba013882312eeb3e6e9960983ee31fb"},
+      "how_checked": "the new digest was computed from the live tree with the guard's own _reader_audit_digest after refreshing exactly the three retained_reader rows, and equals the digest named in the task brief; no audited row lacks a live site; the guard passes again after merging dev 8aefa698a, which changed services/consultation/meetings.py"
+    },
+    "6_runtime_budget": {
+      "no_new_recurring_job_writer_or_file": true,
+      "local_measurement": "guard step command (3 tests, one shared scan) took 38 s locally and 60 s on a loaded worker host; the old delivery path ran the same scan once only on delivery diffs, and the delivery step now deselects it so a delivery PR does not run it twice",
+      "hosted_measurement": "pending: added runner seconds per pull request must be read from at least three pull request runs after this change and compared with the CI-PR-RUNNER-LOAD-BUDGET-20261201 baseline; those runs do not exist yet and no figure is claimed here. Left to the operator acceptance task."
+    },
+    "7_hosted_acceptance": "pending: the guard step must appear in the Smoke acceptance log of three merged pull requests that touched no delivery path. Until then the chain is reported as merged only after merge, not accepted.",
+    "8_no_test_weakened": {
+      "deleted_tests": 0,
+      "changed_tests": "test_repository_readers_are_covered_by_build_input_inventory now takes its sites from _live_repository_reader_sites() (the same _repository_reader_sites(root), cached per process) and its candidates from _inventory_candidates(root) (the same git ls-files filter); every assertion is unchanged.",
+      "deselects": "the delivery diagnostics step deselects the guard test and the replay test because the unconditional step runs them; nothing is skipped on any pull request."
+    }
+  },
+  "validation": [
+    {"command": "python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory (before inventory refresh, origin/dev 7a57baabf)", "exit_status": 1, "result": "failed: reviewed non-reader set changed"},
+    {"command": "guard step command from branch-ci.yml (3 tests)", "exit_status": 0, "result": "3 passed"},
+    {"command": "delivery diagnostics slice: scripts/test_auto_deploy_dev_pair.py with both full-scan tests deselected + scripts/test_dev_green_commit_deploy_trigger.py", "exit_status": 0, "result": "209 passed, 2 deselected"},
+    {"command": "python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k 'reader_guard_placement or reader_guard_runs'", "exit_status": 0, "result": "17 passed"},
+    {"command": "python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision", "exit_status": 0, "result": "27 passed"},
+    {"command": "python3 -m pytest -q scripts/test_agora_workshop_restart_persistence_smoke.py -k branch_ci", "exit_status": 0, "result": "2 passed"},
+    {"command": "guard and replay tests after merging origin/dev 8aefa698a", "exit_status": 0, "result": "2 passed"}
+  ],
+  "residual_findings": [
+    "PR 8197 (CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201) adds a job-level docs-only `if` to the Smoke acceptance job. After either change merges the other will fail test_reader_guard_runs_unconditionally_on_every_pull_request by design. It may leave the guard out of a docs-only diff only if it shows from _reader_sites that no file such a diff can change yields reader sites (the guard also scans .py/.sh/.json/.yaml/.yml outside docs, and docs/**/*.py|sh); that decision is for its owner and this test must then be changed with that justification. 8197 also touches the same inventory rows (count 304); the later merge rebases the digest.",
+    "Hosted behaviour of continue-on-error, the annotation and step summary, runner-second deltas and the three-merged-PR acceptance are not verified here."
+  ]
+}

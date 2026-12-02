@@ -1,0 +1,164 @@
+{
+  "task_id": "BFF-RISK-RUNTIME-CAPABILITY-20261201",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "root_cause_class": "RC6 management readability (2026-12-01 runtime and capability catalog instances)",
+  "base_commit": "74719df6447ba6e379836ee811c2a47a78088df3",
+  "source_anchors": [
+    "6c17f13b6",
+    "2a9aab981",
+    "c1b728b89320ea325aa289e53c18b20daf518f6f"
+  ],
+  "ci_regression_repair": {
+    "pr": 8169,
+    "failed_head": "cd698de0f56db1af604ad41a9981c82ae2297eaf",
+    "refreshed_base_commit": "48e374547ffe7bbb77b4fcfeb8360894afd0b279",
+    "ci_run": "https://github.com/ajoe734/pantheon/actions/runs/46607089424",
+    "failed_jobs": {
+      "Test sweep (shard 2)": "test_mcp_tool_import.py collection failed with a partially initialized capability_catalog",
+      "Test sweep (shard 6)": "test_openclaw_ops_surface.py collection failed with the same partially initialized capability_catalog"
+    },
+    "root_cause": "Importing tools_integrations first imports capability_catalog, whose eager personas classifier import initializes personas.service, which imports the still-initializing catalog. Persona-first collection masked this cycle in the original focused batch.",
+    "repair": "Defer the classifier import until uses_persona_agent_profile is called, after catalog initialization. Add fresh-interpreter regression cases for integrations-first and personas-first imports; preserve the classifier and catalog behavior.",
+    "review": "The prior approval does not apply to this changed head; resubmit the committed repair and manifest to Claude for fresh exact-head review."
+  },
+  "reviewer_regression_repair": {
+    "rejected_pr": 8169,
+    "rejected_head": "5b35c294ff35b69494f520a1079bd5c0d0084d7f",
+    "refreshed_base_commit": "bc958f5c5f8361a37e5ae672a6b23443e686d91d",
+    "scope": "Only the existing privacy harness fixture changes: replace monkeypatches of deleted detail route helpers with empty capability_skill_catalog and capability_tool_catalog methods on the service double. All privacy assertions and production behavior remain unchanged.",
+    "artifact_authorization": "Human/Ops added test_persona_subroute_private_visibility.py to this task's canonical artifact contract on 2026-12-01 before redispatch."
+  },
+  "delivery_state": {
+    "source": "ready_for_independent_review",
+    "hosted": "not_deployed_or_accepted_by_this_task"
+  },
+  "changes": {
+    "runtime_list": "Add per-binding current/test/retired/unknown scope via existing persona metadata classifier; current/test/retired/all query filters before paging. Unknown only for unreadable persona directory. Default full view preserves metadata and adds list_scope.",
+    "runtime_summary": "view=summary removes metadata; only paused bindings expose session_admission reason_code/observed_at/source_event_time as pause_reason_code/paused_at/market_input_as_of. Non-paused bindings expose nulls.",
+    "catalog": "Shared tools_integrations/capability_catalog.py imports the persona agent allow/deny/exec profile and brokered tools, supplies four tools and four Agora skill packages. Existing owner-backed catalog metadata remains readable alongside code-owned records; process-local registries remain excluded. Code-owned IDs keep their runtime contracts.",
+    "catalog_usage": "usedBy counts current trading personas, never calls. It is null when the persona directory cannot be read, rather than reporting a false zero.",
+    "catalog_meta": {
+      "surfaces": {
+        "tool_list": {
+          "status": "ok",
+          "source": "code_catalog"
+        }
+      },
+      "denied_tools_shape": {
+        "deny": "PERSONA_AGENT_TOOL_PROFILE[deny]",
+        "exec": "PERSONA_AGENT_TOOL_PROFILE[exec]"
+      }
+    },
+    "skills": "trading_room_workspace is active, caller services/control-plane/bff/agora/trading_room/routes/common.py; expert_consult, result_synthesis and strategy_completeness are dormant with caller null. Drift test discovers packages and production AST imports; the strategy completeness implementation imported by the skill is not its caller.",
+    "persona_reads": "Remove undefined duplicate merged readers. Stored snapshots retain effective IDs and stored metadata. Without a snapshot, current trading personas receive the profile tools, no skills, source persona_agent_tool_profile; capabilities reports matching effectiveTools. Other existing personas retain empty effective lists. Visibility and authentication checks remain in place.",
+    "boundaries": "No changes to main.py MCP readers, MCP routes, broker calls, write authorization, recurring jobs or persistent writers."
+  },
+  "validation": [
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_persona_subroute_private_visibility.py",
+      "exit_code": 0,
+      "result": "221 passed, 3 dependency deprecation warnings in 102.81s on refreshed dev 48e374547; includes both fresh-process import-order regression cases and the original privacy assertions. Terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-resume-contracts.log"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_openclaw_ops_surface.py",
+      "exit_code": 0,
+      "result": "11 passed, 1 dependency deprecation warning in 5.48s; standalone process reproducing shard 6 import order; terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-resume-openclaw.log"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_mcp_tool_import.py",
+      "exit_code": 0,
+      "result": "6 passed, 1 dependency deprecation warning in 4.48s; standalone process reproducing shard 2 import order; terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-resume-mcp.log"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_subroute_private_visibility.py --maxfail=1",
+      "exit_code": 1,
+      "result": "Reproduced the reviewer regression before the fixture repair: setup AttributeError on deleted detail_routes._merged_skill_records; 1 error in 0.47s.",
+      "log": "/tmp/bff-risk-private-before-fix.log"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_subroute_private_visibility.py",
+      "exit_code": 0,
+      "result": "102 passed, 3 dependency deprecation warnings in 14.61s after the fixture repair on the refreshed dev base; terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-private-after-fix.log"
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "117 passed, 3 dependency deprecation warnings in 74.05s after the privacy fixture repair and base refresh; terminal output and exit status collected.",
+      "log": "/tmp/bff-risk-revision-contracts.log"
+    },
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped .venv-pantheon, supervisor dependency interpreter, imports verified from foreign cwd without PYTHONPATH."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/test_per002_bff_persona_skills_tools_capabilities_contract.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "117 passed, 3 pre-existing dependency deprecation warnings in 83.87s; terminal output collected after rebase.",
+      "log": "/tmp/bff-risk-canonical-validation.log"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "No whitespace errors."
+    },
+    {
+      "measurement": "Hosted-shaped fixture with 9.6 KB attestation in metadata",
+      "summary_row_sizes_bytes": [
+        243,
+        300,
+        269,
+        224,
+        245,
+        250
+      ],
+      "max_summary_row_bytes": 300,
+      "limit_bytes": 1024,
+      "scope": "Local fixture only; not a hosted measurement."
+    }
+  ],
+  "acceptance_coverage": {
+    "1-4": "test_runtime_binding_scope_is_per_binding_and_never_name_based; test_runtime_scope_filter_precedes_paging; test_runtime_unknown_only_on_unreadable_directory; test_runtime_summary_is_small_and_pause_reason_comes_from_admission",
+    "5-6": "test_code_catalog_profile_policy_usage_and_detail_records; test_gateway_plugin_tools_cannot_drift_from_profile",
+    "7-8": "test_agora_packages_and_production_callers_cannot_drift; test_code_catalog_profile_policy_usage_and_detail_records; existing MCP registry and integration suites",
+    "9": "test_every_existing_persona_has_200_capability_reads_and_profile_is_scoped plus PER-002 contracts without fake registry injection",
+    "10-11": "Read-only source catalog; all requested contract suites plus BFF architecture checks passed"
+  },
+  "runtime_budget": {
+    "cadence": "On read requests only; no recurring job/emitter/writer added",
+    "code_catalog_count": {
+      "tools": 4,
+      "skills": 4
+    },
+    "size": "Small request-local dictionaries; runtime summary fixture max 300 bytes per row",
+    "growth_per_day_bytes": 0,
+    "persistent_count_added": 0,
+    "cap": "No new persistent storage; runtime paging stays at <=200 rows; catalog count changes only with reviewed code",
+    "cleanup": "Request-local projections released with the response; no storage manifest registration needed"
+  },
+  "hosted_acceptance": {
+    "owner": "coordinator conversation 325b0fc1",
+    "status": "pending separate deploy and signed-in read-only acceptance",
+    "reads": [
+      "GET /bff/runtimes?page_size=200",
+      "GET /bff/runtimes?list_scope=current&view=summary&page_size=200",
+      "GET /bff/runtimes?list_scope=test&view=summary&page_size=200",
+      "GET /bff/runtimes?list_scope=retired&view=summary&page_size=200",
+      "GET /bff/tools",
+      "GET /bff/skills",
+      "GET /bff/mcp-servers",
+      "GET /bff/mcp-tools",
+      "GET /bff/personas/persona-6507750312870d03a241/tools",
+      "GET /bff/personas/persona-6507750312870d03a241/skills",
+      "GET /bff/personas/persona-6507750312870d03a241/capabilities"
+    ],
+    "checks": "Compare same signed-in operator reads with task brief: scope priority, filtered totals/pages, metadata absence in summary, stale-input pause fields, four code tools, four code skills, source meta, persona profile consistency and unchanged MCP truth."
+  },
+  "downstream_task": "FE-RISK-RUNTIME-CAPABILITY-TABS-20261201",
+  "residual_findings": []
+}

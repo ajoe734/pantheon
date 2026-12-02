@@ -2383,3 +2383,348 @@ def test_answer_shape_matches_json_error_code_and_fresh_claim_priority(tmp_path)
     assert queue.reattempt_model_answer_shape_records(requested_by="ctl", now=200) == [retry.job_id]
     fresh = queue.enqueue_source_record(_normalized_source("fresh-shape"), enqueued_at=201)
     assert [j.job_id for j in queue.claim_due(worker_id="w", now=202, limit=2)] == [fresh.job_id, retry.job_id]
+
+
+# L2-COMPILER-NULL-ABSTENTION-EMPTY-NODES-MARKET-20261201
+NULL_COMPILE_FAILURE = (
+    "hypothesis_compiler_failed: proposer_failed:SemanticExtractionClientError: invalid_schema: "
+    "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH: tool call argument 'parameters' expected type 'object'"
+)
+
+
+@pytest.mark.parametrize("state", ["skipped", "deferred", "exhausted", "dead_letter"])
+def test_null_compile_failure_reopens_once_only_with_retained_card_and_budget(tmp_path, state):
+    from services.source_ingestion.hypothesis_card import (
+        ExtractionLedger, COMPILER_NULL_EMPTY_MARKET_DEFECT, RESERVED, fixed_defect_for_skip_reason,
+    )
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    job = _closed_compile_job(queue, ledger, "null-refusal", NULL_COMPILE_FAILURE)
+    assert ledger.reserve_attempt(job.source_id, step="compile") == RESERVED
+    ledger.note_call_failure(job.source_id, job.source_digest, "invalid_schema", NULL_COMPILE_FAILURE)
+    if state == "deferred":
+        with sqlite3.connect(queue.path) as c:
+            c.execute("""UPDATE distillation_outbox SET status='retry_wait',deferred_since=100,
+                      last_error='attempts_deferred',skip_reason='attempts_deferred: deferred' WHERE job_id=?""",
+                      (job.job_id,))
+    elif state == "exhausted":
+        with sqlite3.connect(queue.path) as c:
+            c.execute("UPDATE distillation_outbox SET skip_reason='l2_extraction_attempts_exhausted: 6 calls' WHERE job_id=?",
+                      (job.job_id,))
+    elif state == "dead_letter":
+        _force_dead_letter(queue, queue.get(job.source_id), reason=NULL_COMPILE_FAILURE)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET priority_reason=? WHERE job_id=?",
+                  ("fixed_defect_reattempt:compiler_contract_shape:ctl", job.job_id))
+    assert fixed_defect_for_skip_reason(NULL_COMPILE_FAILURE).code == COMPILER_NULL_EMPTY_MARKET_DEFECT
+    def reopen():
+        if state == "dead_letter":
+            return queue.redrive_extraction_unavailable_dead_letters(requested_by="ctl", ledger=ledger, now=200)["redriven"]
+        return queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200)
+    assert reopen() == [job.job_id]
+    assert next(reversed(queue.get(job.source_id).defect_reattempts)) == COMPILER_NULL_EMPTY_MARKET_DEFECT
+    assert ledger.record_attempts(job.source_id)["total"] == 1  # selection spends no call
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                  (NULL_COMPILE_FAILURE, job.job_id))
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=201) == []
+
+
+def test_new_compile_fix_respects_cap_limits_and_excludes_content_needs_data_and_missing_card(tmp_path, monkeypatch):
+    from services.source_ingestion import hypothesis_card as hc
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "l.sqlite", daily_cap=400)
+    reasons = [*hc.COMPILER_EMPTY_MARKET_PREFIXES, NULL_COMPILE_FAILURE]
+    for i, reason in enumerate(reasons):
+        _closed_compile_job(queue, ledger, f"eligible-{i}", reason)
+    for sid in ("daily-limit", "total-limit"):
+        _closed_compile_job(queue, ledger, sid, NULL_COMPILE_FAILURE)
+    _closed_compile_job(queue, ledger, "missing-card", reasons[0], card=False)
+    for i, reason in enumerate((
+        "hypothesis_needs_data: " + reasons[0],
+        "hypothesis_not_expressible: model_declared_not_expressible; reason=" + reasons[0],
+        "hypothesis_not_expressible: event trigger missing",
+        "hypothesis_extraction_failed: OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH: tool call argument 'parameters' expected type 'object'",
+        "hypothesis_not_expressible: narrative mentions screen market must be TW",
+    )):
+        _closed_compile_job(queue, ledger, f"excluded-{i}", reason)
+        assert hc.fixed_defect_for_skip_reason(reason) is None
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-30")
+    for _ in range(3): assert ledger.reserve_attempt("total-limit", step="compile") == hc.RESERVED
+    monkeypatch.setattr(hc, "_today", lambda: "2026-12-01")
+    for _ in range(3):
+        assert ledger.reserve_attempt("daily-limit", step="compile") == hc.RESERVED
+        assert ledger.reserve_attempt("total-limit", step="compile") == hc.RESERVED
+    for i in range(393): assert ledger.reserve_attempt(f"other-{i}", step="compile") == hc.RESERVED
+    assert ledger.remaining_daily_calls() == 1
+    reopened = queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200)
+    assert reopened == [queue.get("eligible-0").job_id]
+    assert ledger.reserve_attempt("final", step="compile") == hc.RESERVED
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200) == []
+    assert queue.get("daily-limit").status == queue.get("total-limit").status == "skipped"
+    assert queue.get("missing-card").status == "skipped"
+    assert all(queue.get(f"excluded-{i}").status == "skipped" for i in range(5))
+
+
+@pytest.mark.parametrize("reason", [
+    "hypothesis_not_expressible: invalid_factor_rule:factor expression node must have keys {'op', 'args'}",
+    "hypothesis_not_expressible: invalid_factor_rule:screen market must be TW",
+    NULL_COMPILE_FAILURE,
+])
+def test_new_compile_fix_reuses_card_retires_only_old_cache_and_writes_matching_seed(tmp_path, reason):
+    from services.source_ingestion.hypothesis_card import ExtractionLedger, HypothesisExtractor, COMPILER_NULL_EMPTY_MARKET_DEFECT
+    from services.source_ingestion.hypothesis_compiler import CompilerStore, HypothesisCompiler, card_key, NOT_EXPRESSIBLE
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClient
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    seeds = StrategySpecSeedStore(tmp_path / "s.jsonl")
+    job = _closed_compile_job(queue, ledger, "compile-new-fix", reason)
+    card = ledger.get_card(job.source_id, job.source_digest)
+    store = CompilerStore()
+    if reason.startswith("hypothesis_not_expressible:"):
+        store.record_outcome(card_key(card), NOT_EXPRESSIBLE, reason.split(": ", 1)[1])
+    calls = []
+    def propose(*_):
+        calls.append(1)
+        return _proposal()
+    def card_transport(_): pytest.fail("compiler-only retry must reuse the retained card")
+    worker = DistillationWorker(queue, seeds,
+        hypothesis_extractor=HypothesisExtractor(SemanticExtractionClient(transport_fn=card_transport), ledger),
+        hypothesis_compiler=HypothesisCompiler(propose, store, ledger))
+    result = worker.run_pending()
+    assert result.defect_reattempted == 1 and len(calls) == ledger.calls_today() == 1
+    assert len(seeds.list_all()) == 1
+    draft = store.drafts()[0]
+    seed = seeds.list_all()[0].to_dict()
+    assert draft["fingerprint"] in json.dumps(seed)
+    assert ledger.get_card(job.source_id, job.source_digest) == card
+    assert store.get_outcome(card_key(card))["status"] == "compiled"
+    assert next(reversed(queue.get(job.source_id).defect_reattempts)) == COMPILER_NULL_EMPTY_MARKET_DEFECT
+    assert worker.run_pending().processed == 0 and len(calls) == 1
+
+
+# L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201
+
+def _fixed_number_reason(key="neg_one", legacy=False):
+    machine = f"invalid_factor_rule:factor_rule_v1 numeric constant '{key}' must be a mutable control, not in immutable_parameters"
+    return "hypothesis_not_expressible: " + (machine[:90] if legacy else machine) + "; dataset=tw_price_daily; reason=model text"
+
+
+def test_fixed_numeric_selector_uses_machine_reason_not_model_context():
+    from services.source_ingestion import hypothesis_card as hc
+    for key in ("neg_one", "liquidity_window", "entry_threshold", "reclaim_threshold"):
+        for legacy in (False, True):
+            d = hc.fixed_defect_for_skip_reason(_fixed_number_reason(key, legacy))
+            assert d.code == hc.COMPILER_FIXED_NUMBERS_DEFECT
+            assert d.fix == "L2-COMPILER-FIXED-NUMBERS-AS-POINT-RANGE-CONTROLS-20261201"
+    for reason in (
+        "hypothesis_not_expressible: model_declared_not_expressible; dataset=; reason=" + _fixed_number_reason(),
+        "hypothesis_needs_data: " + _fixed_number_reason(),
+        "hypothesis_not_expressible: unknown_field; dataset=; reason=" + _fixed_number_reason(),
+        _fixed_number_reason().replace("must be a mutable control, not in immutable_parameters", "must be declared in mutation_surface.controls"),
+        _fixed_number_reason(legacy=True).replace("must be", "might be"),
+    ):
+        assert hc.fixed_defect_for_skip_reason(reason) is None
+
+
+def test_fixed_numeric_reopen_once_preserves_other_fix_history_and_limits(tmp_path, monkeypatch):
+    from services.source_ingestion import hypothesis_card as hc
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "l.sqlite", daily_cap=400)
+    jobs = [_closed_compile_job(queue, ledger, k, _fixed_number_reason(k, legacy=True))
+            for k in ("eligible", "daily", "total", "missing-card")]
+    # Existing card and compile attempts are shared with the new retry, never reset.
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-30")
+    for _ in range(3): assert ledger.reserve_attempt("total", step="compile") == hc.RESERVED
+    monkeypatch.setattr(hc, "_today", lambda: "2026-12-01")
+    for _ in range(3):
+        assert ledger.reserve_attempt("daily", step="compile") == hc.RESERVED
+        assert ledger.reserve_attempt("total", step="compile") == hc.RESERVED
+    with sqlite3.connect(tmp_path / "l.sqlite") as c:
+        c.execute("DELETE FROM cards WHERE source_id='missing-card'")
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET priority_reason=? WHERE job_id=?",
+                  ('fixed_defect_reattempt:compiler_contract_shape:ctl', jobs[0].job_id))
+    for i in range(393): assert ledger.reserve_attempt(f"other-{i}", step="compile") == hc.RESERVED
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200) == [jobs[0].job_id]
+    assert list(queue.get("eligible").defect_reattempts) == ["compiler_contract_shape", hc.COMPILER_FIXED_NUMBERS_DEFECT]
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                  (_fixed_number_reason("eligible"), jobs[0].job_id))
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=201) == []
+    assert all(queue.get(k).status == "skipped" for k in ("daily", "total", "missing-card"))
+    assert ledger.reserve_attempt("last", step="compile") == hc.RESERVED
+    _closed_compile_job(queue, ledger, "cap-blocked", _fixed_number_reason())
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=202) == []
+
+
+def test_fixed_numeric_worker_reuses_card_retires_cache_and_compiles_seed_once(tmp_path):
+    from services.source_ingestion.hypothesis_card import ExtractionLedger, HypothesisExtractor, COMPILER_FIXED_NUMBERS_DEFECT
+    from services.source_ingestion.hypothesis_compiler import CompilerStore, HypothesisCompiler, card_key, NOT_EXPRESSIBLE
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClient
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    seeds = StrategySpecSeedStore(tmp_path / "s.jsonl")
+    reason = _fixed_number_reason("z", legacy=True)
+    job = _closed_compile_job(queue, ledger, "fixed-number", reason)
+    card = ledger.get_card(job.source_id, job.source_digest)
+    store = CompilerStore()
+    store.record_outcome(card_key(card), NOT_EXPRESSIBLE, reason.split(": ", 1)[1])
+    calls = []
+    def propose(*_):
+        calls.append(1)
+        p = _proposal()
+        p["mutation_surface"]["controls"] = [c for c in p["mutation_surface"]["controls"] if c["parameter_key"] != "z"]
+        p["mutation_surface"]["immutable_parameters"] = ["z"]
+        return p
+    def card_transport(_): pytest.fail("fixed number retry must reuse retained card")
+    worker = DistillationWorker(queue, seeds,
+        hypothesis_extractor=HypothesisExtractor(SemanticExtractionClient(transport_fn=card_transport), ledger),
+        hypothesis_compiler=HypothesisCompiler(propose, store, ledger))
+    result = worker.run_pending()
+    assert result.defect_reattempted == 1 and len(calls) == ledger.calls_today() == 1
+    assert ledger.get_card(job.source_id, job.source_digest) == card
+    draft = store.drafts()[0]
+    assert draft["artifact"]["converted_one_point_controls"] == 1
+    assert draft["fingerprint"] in json.dumps(seeds.list_all()[0].to_dict())
+    assert store.get_outcome(card_key(card))["status"] == "compiled"
+    assert next(reversed(queue.get(job.source_id).defect_reattempts)) == COMPILER_FIXED_NUMBERS_DEFECT
+    assert worker.run_pending().processed == 0 and len(calls) == 1
+
+
+# L2-COMPILER-GOVERNED-INPUT-LAG-OWNED-20261201
+
+def _governed_lag_reason(idx=0, dataset="tw_monthly_revenue", field="yoy", lag=0, minimum=10, unit="days", legacy=False):
+    if unit == "minutes":
+        machine = f"invalid_factor_rule:inputs[{idx}] ({dataset}.{field}) availability_lag_minutes={lag} is below governed minimum {minimum} minutes"
+    else:
+        machine = f"invalid_factor_rule:inputs[{idx}] ({dataset}.{field}) availability_lag_days={lag} is below governed minimum {minimum}"
+    return "hypothesis_not_expressible: " + (machine[:90] if legacy else machine) + f"; dataset={dataset}; reason=model text"
+
+
+def test_governed_lag_selector_matches_all_forms_and_excludes_non_lag():
+    from services.source_ingestion import hypothesis_card as hc
+    matching = (
+        # Exact 90-char historical forms observed on hosted (gross_margin cuts right at availability_lag_days).
+        _governed_lag_reason(0, "tw_quarterly_statements", "gross_margin", 0, 45, legacy=True),
+        _governed_lag_reason(0, "tw_monthly_revenue", "yoy", 0, 10, legacy=True),
+        _governed_lag_reason(2, "tw_monthly_revenue", "yoy", 0, 10, legacy=True),
+        _governed_lag_reason(0, "tw_quarterly_statements", "operating_margin", 0, 45, legacy=True),
+        _governed_lag_reason(0, "tw_macro_cbc", "m1b_yoy", 0, 25, legacy=True),
+        # Bare stable prefix form.
+        "hypothesis_not_expressible: invalid_factor_rule:inputs[1] (tw_monthly_revenue.yoy) availability_lag_days; dataset=tw_monthly_revenue; reason=ok",
+        # Full day-unit and minute-unit forms (and 90-char truncated minute-unit form).
+        _governed_lag_reason(0, "tw_monthly_revenue", "yoy", 0, 10, legacy=False),
+        _governed_lag_reason(1, "tw_quarterly_statements", "gross_margin", 10, 45, legacy=False),
+        _governed_lag_reason(0, "tw_price_1m", "close", 0, 5, unit="minutes", legacy=False),
+        _governed_lag_reason(0, "tw_price_1m", "close", 0, 5, unit="minutes", legacy=True),
+    )
+    for reason in matching:
+        d = hc.fixed_defect_for_skip_reason(reason)
+        assert d is not None, reason
+        assert d.code == hc.COMPILER_GOVERNED_INPUT_LAG_DEFECT
+        assert d.fix == "L2-COMPILER-GOVERNED-INPUT-LAG-OWNED-20261201"
+        assert d.code in hc.COMPILER_ONLY_DEFECTS
+
+    excluded = (
+        "hypothesis_not_expressible: model_declared_not_expressible; dataset=; reason=" + _governed_lag_reason(),
+        "hypothesis_needs_data: " + _governed_lag_reason(),
+        "hypothesis_not_expressible: unknown_field:tw_price_daily.foo; dataset=; reason=" + _governed_lag_reason(),
+        "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_price_1m.close) is minute-unit; availability_lag_days must be 0; dataset=tw_price_1m; reason=ok",
+        "hypothesis_not_expressible: invalid_factor_rule:inputs[0].availability_lag_days must be a non-negative integer; dataset=tw_monthly_revenue; reason=ok",
+        "hypothesis_not_expressible: invalid_factor_rule:inputs[0].availability_lag_minutes must be a non-negative integer on a minute-unit feature; dataset=tw_monthly_revenue; reason=ok",
+        "hypothesis_not_expressible: invalid_factor_rule:inputs[0] (tw_monthly_revenue.yoy) availability_lag_days=0 is wrong; dataset=tw_monthly_revenue; reason=ok",
+    )
+    for reason in excluded:
+        assert hc.fixed_defect_for_skip_reason(reason) is None, reason
+
+
+def test_governed_lag_reopen_once_preserves_history_and_respects_limits(tmp_path, monkeypatch):
+    from services.source_ingestion import hypothesis_card as hc
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "l.sqlite", daily_cap=400)
+    jobs = [
+        _closed_compile_job(queue, ledger, "eligible", _governed_lag_reason(0, "tw_quarterly_statements", "gross_margin", 0, 45, legacy=True)),
+        _closed_compile_job(queue, ledger, "daily", _governed_lag_reason(0, "tw_monthly_revenue", "yoy", 0, 10, legacy=True)),
+        _closed_compile_job(queue, ledger, "total", _governed_lag_reason(0, "tw_monthly_revenue", "yoy", 0, 10, legacy=False)),
+        _closed_compile_job(queue, ledger, "missing-card", _governed_lag_reason(0, "tw_price_1m", "close", 0, 5, unit="minutes")),
+        _closed_compile_job(queue, ledger, "declared", "hypothesis_not_expressible: model_declared_not_expressible; dataset=; reason=narrative"),
+        _closed_compile_job(queue, ledger, "needs-data", "hypothesis_needs_data: missing_ds"),
+    ]
+    monkeypatch.setattr(hc, "_today", lambda: "2026-11-30")
+    for _ in range(3):
+        assert ledger.reserve_attempt("total", step="compile") == hc.RESERVED
+    monkeypatch.setattr(hc, "_today", lambda: "2026-12-01")
+    for _ in range(3):
+        assert ledger.reserve_attempt("daily", step="compile") == hc.RESERVED
+        assert ledger.reserve_attempt("total", step="compile") == hc.RESERVED
+    with sqlite3.connect(tmp_path / "l.sqlite") as c:
+        c.execute("DELETE FROM cards WHERE source_id='missing-card'")
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET priority_reason=? WHERE job_id=?",
+                  ("fixed_defect_reattempt:compiler_contract_shape:ctl", jobs[0].job_id))
+    for i in range(393):
+        assert ledger.reserve_attempt(f"other-{i}", step="compile") == hc.RESERVED
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200) == [jobs[0].job_id]
+    assert list(queue.get("eligible").defect_reattempts) == [
+        "compiler_contract_shape", hc.COMPILER_GOVERNED_INPUT_LAG_DEFECT,
+    ]
+    # Once closed again with the same reason, it must never reopen a second time for this defect.
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=? WHERE job_id=?",
+                  (_governed_lag_reason(0, "tw_monthly_revenue", "yoy", 0, 10), jobs[0].job_id))
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=201) == []
+    assert all(queue.get(k).status == "skipped" for k in ("daily", "total", "missing-card", "declared", "needs-data"))
+    # Exhaust the 400-call daily cap: a fresh eligible row cannot reopen today.
+    assert ledger.reserve_attempt("last", step="compile") == hc.RESERVED
+    _closed_compile_job(queue, ledger, "cap-blocked", _governed_lag_reason())
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=202) == []
+
+
+def test_governed_lag_worker_reuses_card_retires_cache_and_compiles_seed_once(tmp_path):
+    from services.source_ingestion.hypothesis_card import (
+        COMPILER_GOVERNED_INPUT_LAG_DEFECT, ExtractionLedger, HypothesisExtractor,
+    )
+    from services.source_ingestion.hypothesis_compiler import (
+        CompilerStore, HypothesisCompiler, NOT_EXPRESSIBLE, card_key,
+    )
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClient
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    seeds = StrategySpecSeedStore(tmp_path / "s.jsonl")
+    reason = _governed_lag_reason(0, "tw_monthly_revenue", "yoy", 0, 10, legacy=True)
+    job = _closed_compile_job(queue, ledger, "lag-reopen", reason)
+    card = ledger.get_card(job.source_id, job.source_digest)
+    store = CompilerStore()
+    store.record_outcome(card_key(card), NOT_EXPRESSIBLE, reason.split(": ", 1)[1])
+    calls = []
+
+    def propose(*_):
+        calls.append(1)
+        p = _proposal(dataset="tw_monthly_revenue", field="yoy")
+        p["strategy_logic"]["inputs"][0]["availability_lag_days"] = 0
+        return p
+
+    def card_transport(_):
+        pytest.fail("governed lag retry must reuse retained card without a card call")
+
+    worker = DistillationWorker(
+        queue, seeds,
+        hypothesis_extractor=HypothesisExtractor(SemanticExtractionClient(transport_fn=card_transport), ledger),
+        hypothesis_compiler=HypothesisCompiler(propose, store, ledger),
+    )
+    result = worker.run_pending()
+    assert result.defect_reattempted == 1 and len(calls) == ledger.calls_today() == 1
+    assert ledger.get_card(job.source_id, job.source_digest) == card
+    draft = store.drafts()[0]
+    assert draft["artifact"]["raised_governed_input_lags"] == 1
+    by_name = {i["name"]: i["availability_lag_days"] for i in draft["artifact"]["strategy_logic"]["inputs"]}
+    assert by_name["x"] == 10
+    assert draft["fingerprint"] in json.dumps(seeds.list_all()[0].to_dict())
+    assert store.get_outcome(card_key(card))["status"] == "compiled"
+    assert next(reversed(queue.get(job.source_id).defect_reattempts)) == COMPILER_GOVERNED_INPUT_LAG_DEFECT
+    assert worker.run_pending().processed == 0 and len(calls) == 1

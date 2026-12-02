@@ -6,6 +6,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -27,15 +28,18 @@ from services.source_ingestion.connectors.finmind_taiwan import (
 
 
 @pytest.fixture(autouse=True)
-def _allow_guarded_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+def _allow_guarded_urls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Exercise the FinMind endpoints through the egress guard.
 
     Every request in this module goes to a mocked ``urlopen``, so nothing
     leaves the process; the guard would otherwise deny the real FinMind host
-    the way it does in dev.
+    the way it does in dev. Isolate the shared FinMind request budget root per
+    test so a shard-wide ``SOURCE_INGEST_DATA_DIR`` does not leak HTTP 402
+    quota blocks across tests.
     """
     monkeypatch.setenv("PANTHEON_EXTERNAL_EGRESS", "allowlist")
     monkeypatch.setenv("PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "api.finmindtrade.com")
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "market_data_store"))
 
 
 BROKER_DAILY_REPORT_PAYLOAD = {

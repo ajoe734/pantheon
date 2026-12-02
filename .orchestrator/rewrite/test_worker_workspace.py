@@ -1350,6 +1350,19 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         self.assertEqual(self._git(self.worktree, "rev-parse", "HEAD"), self.source_head)
         self.assertEqual(self._git(self.repo, "rev-parse", "dev"), self.current_dev_sha)
 
+    def _cycle_base_snapshots(self) -> dict[str, dict[str, str]]:
+        # Reuse the cycle-pinned base snapshot against the local fixture repo so
+        # these worktree-recovery tests do not perform a live HTTPS git fetch.
+        return {
+            "pantheon": {
+                "repository_id": "pantheon",
+                "source_root": str(self.repo.resolve()),
+                "base_ref": "origin/dev",
+                "base_sha": self.current_dev_sha,
+                "fetched_at": worker_workspace.utc_now(),
+            }
+        }
+
     def test_prepare_worker_workspace_adopts_versioned_branch(self) -> None:
         config = {
             "paths": {
@@ -1372,7 +1385,12 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             metadata={"workspace_path": str(self.worktree)},
         )
         ok, error = worker_workspace.prepare_worker_workspace(
-            config, state, request, queue_event_id="evt-1", target_agent="Antigravity2",
+            config,
+            state,
+            request,
+            queue_event_id="evt-1",
+            target_agent="Antigravity2",
+            worker_base_snapshots=self._cycle_base_snapshots(),
         )
         self.assertTrue(ok, error)
         self.assertEqual(request.metadata["workspace_branch"], target_branch)
@@ -1404,7 +1422,12 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             metadata={},
         )
         ok, error = worker_workspace.prepare_worker_workspace(
-            config, state, request, queue_event_id="evt-1", target_agent="Antigravity",
+            config,
+            state,
+            request,
+            queue_event_id="evt-1",
+            target_agent="Antigravity",
+            worker_base_snapshots=self._cycle_base_snapshots(),
         )
         self.assertTrue(ok, error)
         new_path = Path(request.metadata["workspace_path"])

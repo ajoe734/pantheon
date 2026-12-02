@@ -433,5 +433,158 @@ class ImportSmokeTests(unittest.TestCase):
         self.assertIn("down", down.call_args.args[0])
 
 
+def _parse_workflow_yaml_stdlib(text: str) -> dict:
+    """Parse the subset of GitHub Actions workflow YAML needed by trigger/job contract guards.
+
+    Uses PyYAML when installed; falls back to a deterministic stdlib parser so
+    `python3 -m unittest scripts/test_ci_stage0.py` works without extra packages.
+    """
+    try:
+        import yaml  # type: ignore
+
+        doc = yaml.safe_load(text)
+        return doc if isinstance(doc, dict) else {}
+    except ImportError:
+        pass
+
+    on_block: dict = {}
+    jobs_block: dict = {}
+    section: str | None = None
+    on_sub: str | None = None
+    in_pr_branches = False
+    cur_job: str | None = None
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_pr_branches = False
+            on_sub = None
+            cur_job = None
+            if stripped.startswith("on:"):
+                section = "on"
+            elif stripped.startswith("jobs:"):
+                section = "jobs"
+            else:
+                section = None
+            continue
+        if section == "on":
+            if indent == 2 and stripped.endswith(":"):
+                on_sub = stripped[:-1].strip()
+                in_pr_branches = False
+                if on_sub == "pull_request":
+                    on_block.setdefault("pull_request", {"branches": []})
+                elif on_sub == "push":
+                    on_block.setdefault("push", {"branches": []})
+                elif on_sub == "schedule":
+                    on_block.setdefault("schedule", [])
+                elif on_sub == "workflow_dispatch":
+                    on_block.setdefault("workflow_dispatch", {})
+            elif on_sub in ("pull_request", "push") and indent == 4 and stripped == "branches:":
+                in_pr_branches = True
+            elif on_sub in ("pull_request", "push") and in_pr_branches and indent == 6 and stripped.startswith("- "):
+                val = stripped[2:].strip().strip("'\"")
+                on_block[on_sub]["branches"].append(val)
+            elif on_sub == "schedule" and indent == 4 and stripped.startswith("- cron:"):
+                val = stripped.split(":", 1)[1].strip().strip("'\"")
+                on_block["schedule"].append({"cron": val})
+        elif section == "jobs":
+            if indent == 2 and stripped.endswith(":"):
+                cur_job = stripped[:-1].strip()
+                jobs_block[cur_job] = {}
+            elif cur_job and indent == 4:
+                for key in ("name", "runs-on", "if"):
+                    if stripped.startswith(f"{key}:"):
+                        val = stripped.split(":", 1)[1].strip().strip("'\"")
+                        jobs_block[cur_job][key] = val
+                        break
+    return {"on": on_block, "jobs": jobs_block}
+
+
+def _workflow_triggers(doc: dict) -> dict:
+    # PyYAML 1.1 parses bare `on:` as boolean True.
+    triggers = doc.get("on")
+    if triggers is None:
+        triggers = doc.get(True)
+    return triggers if isinstance(triggers, dict) else {}
+
+
+def _assert_stage0_workflow_contract(doc: dict) -> None:
+    triggers = _workflow_triggers(doc)
+    pr_branches = list((triggers.get("pull_request") or {}).get("branches") or [])
+    if "dev" in pr_branches:
+        raise AssertionError("stage-0-ci.yml must not run on dev pull_request pushes")
+    for branch in ("backend-dev-publish-20260429", "master", "main"):
+        if branch not in pr_branches:
+            raise AssertionError(f"stage-0-ci.yml lost non-dev pull_request branch: {branch}")
+
+    schedules = list(triggers.get("schedule") or [])
+    push_branches = list((triggers.get("push") or {}).get("branches") or [])
+    if not schedules and "dev" not in push_branches:
+        raise AssertionError(
+            "stage-0-ci.yml jobs moved off dev pull requests must retain a schedule or dev push trigger"
+        )
+    if "workflow_dispatch" not in triggers:
+        raise AssertionError("stage-0-ci.yml must keep workflow_dispatch for promote PRs and probes")
+
+    jobs = doc.get("jobs") or {}
+    for job_id in ("discover", "baseline", "import-smoke-plan", "image-import-smoke"):
+        if job_id not in jobs:
+            raise AssertionError(f"stage-0-ci.yml missing job {job_id}")
+        job = jobs[job_id]
+        cond = str(job.get("if") or "")
+        if "github.event_name == 'pull_request'" in cond and "schedule" not in cond:
+            raise AssertionError(f"stage-0-ci.yml job {job_id} excludes schedule trigger: {cond}")
+    for job_id, job in jobs.items():
+        runs_on = str(job.get("runs-on") or "")
+        if "self-hosted" in runs_on:
+            raise AssertionError(f"stage-0-ci.yml job {job_id} must not use self-hosted runner")
+
+
+class Stage0WorkflowTriggerContractTests(unittest.TestCase):
+    STAGE0_WORKFLOW = ci_stage0.ROOT / ".github" / "workflows" / "stage-0-ci.yml"
+    BRANCH_CI_WORKFLOW = ci_stage0.ROOT / ".github" / "workflows" / "branch-ci.yml"
+
+    def test_stage0_workflow_moved_off_dev_pr_and_keeps_schedule_and_dispatch(self) -> None:
+        doc = _parse_workflow_yaml_stdlib(self.STAGE0_WORKFLOW.read_text(encoding="utf-8"))
+        _assert_stage0_workflow_contract(doc)
+        triggers = _workflow_triggers(doc)
+        crons = [entry.get("cron") for entry in triggers.get("schedule") or []]
+        self.assertEqual(crons, ["17 3 * * *"])
+
+    def test_stage0_contract_fails_when_schedule_and_dev_push_both_removed(self) -> None:
+        doc = _parse_workflow_yaml_stdlib(self.STAGE0_WORKFLOW.read_text(encoding="utf-8"))
+        triggers = _workflow_triggers(doc)
+        mutated = {
+            "on": {k: v for k, v in triggers.items() if k != "schedule"},
+            "jobs": dict(doc["jobs"]),
+        }
+        with self.assertRaisesRegex(AssertionError, "schedule or dev push"):
+            _assert_stage0_workflow_contract(mutated)
+
+    def test_stage0_contract_fails_when_job_excludes_schedule(self) -> None:
+        doc = _parse_workflow_yaml_stdlib(self.STAGE0_WORKFLOW.read_text(encoding="utf-8"))
+        triggers = _workflow_triggers(doc)
+        jobs = {k: dict(v) for k, v in doc["jobs"].items()}
+        jobs["import-smoke-plan"]["if"] = "github.event_name == 'pull_request'"
+        with self.assertRaisesRegex(AssertionError, "excludes schedule"):
+            _assert_stage0_workflow_contract({"on": triggers, "jobs": jobs})
+
+    def test_branch_ci_keeps_all_required_dev_checks_on_dev_pull_requests(self) -> None:
+        doc = _parse_workflow_yaml_stdlib(self.BRANCH_CI_WORKFLOW.read_text(encoding="utf-8"))
+        triggers = _workflow_triggers(doc)
+        self.assertIn("dev", (triggers.get("pull_request") or {}).get("branches") or [])
+        self.assertIn("dev", (triggers.get("push") or {}).get("branches") or [])
+        names_by_id = {jid: str(job.get("name") or "") for jid, job in (doc.get("jobs") or {}).items()}
+        required_check_names = {
+            "Commit trailers",
+            "Runtime mirror guard",
+            "Smoke acceptance",
+            "Service suites",
+        }
+        self.assertTrue(required_check_names.issubset(set(names_by_id.values())))
+
+
 if __name__ == "__main__":
     unittest.main()

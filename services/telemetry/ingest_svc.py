@@ -1687,12 +1687,31 @@ class TelemetryIngestService:
             effective_at = getattr(binding, "effective_at", None)
             retired_at = getattr(binding, "retired_at", None)
 
-            if event_ts and effective_at and event_ts < effective_at:
+            # Use the canonical writer's UTC rules without changing raw rows
+            # or the diagnostic values below. Only an absent retirement is open.
+            instants = {}
+            for field_name, raw_stamp in (
+                ("created_at", event_ts),
+                ("effective_at", effective_at),
+                ("retired_at", retired_at),
+            ):
+                if field_name == "retired_at" and raw_stamp is None:
+                    instants[field_name] = None
+                    continue
+                try:
+                    instants[field_name] = _coerce_postgres_created_at(raw_stamp)
+                except (ValueError, TypeError, OverflowError):
+                    return False, (
+                        f"Invalid temporal timestamp {field_name} {raw_stamp!r} "
+                        f"(Evidence E-4)"
+                    ), None
+
+            if instants["created_at"] < instants["effective_at"]:
                 return False, (
                     f"Event created_at {event_ts!r} precedes binding effective_at "
                     f"{effective_at!r} — temporal violation (Evidence E-4)"
                 ), None
-            if event_ts and retired_at and event_ts > retired_at:
+            if instants["retired_at"] is not None and instants["created_at"] > instants["retired_at"]:
                 return False, (
                     f"Event created_at {event_ts!r} is after binding retired_at "
                     f"{retired_at!r} — temporal violation (Evidence E-4)"

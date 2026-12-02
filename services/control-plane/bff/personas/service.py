@@ -59,6 +59,7 @@ from services.control_plane.bff.core.owner_reads import (
     request_read_scope, selected_tenant, shared_persona_directory_list, submit_owner_read,
     reusable_read_snapshot, read_model_snapshot, cockpit_read_reuse,
 )
+from ..tools_integrations.capability_catalog import tool_records, skill_records
 
 from ..models import (
     ActionCommandStatus,
@@ -3593,10 +3594,11 @@ def _resolve_active_runtime_binding_overlay(
     *,
     all_runtime_bindings: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Resolve active replacement RuntimeBinding (e.g. after publish_pool_envelope) for a persona DTO."""
+    """Resolve the current binding and paper pause from one runtime-manager read."""
+    unavailable = {"paperRuntime": None, "paperRuntimeUnavailableReason": "no_paper_binding"}
     persona_id = str(raw_persona.get("persona_id") or raw_persona.get("id") or "").strip()
     if not persona_id:
-        return {}
+        return unavailable
     raw_meta = raw_persona.get("metadata") if isinstance(raw_persona.get("metadata"), Mapping) else {}
     recorded_rb_id = str(raw_meta.get("runtime_binding_id") or "").strip()
     expected_tenant = str(raw_persona.get("tenant_id") or raw_meta.get("tenant_id") or "").strip()
@@ -3630,8 +3632,16 @@ def _resolve_active_runtime_binding_overlay(
             if all_runtime_bindings is not None
             else list(_fleet_runtime_bindings() or [])
         )
+        if all_runtime_bindings is None:
+            # RuntimePort preserves an owner failure as an empty list plus a
+            # cached source status. Reading it reuses the same request read.
+            store = _get_active_read_store()
+            if hasattr(store, "dataset_source"):
+                source = store.dataset_source("runtime_bindings")
+                if source in {"missing", "unavailable"}:
+                    return {"paperRuntime": None, "paperRuntimeUnavailableReason": "runtime_manager_read_failed"}
     except Exception:
-        return {}
+        return {"paperRuntime": None, "paperRuntimeUnavailableReason": "runtime_manager_read_failed"}
 
     matching: List[Dict[str, Any]] = []
     for rb in candidates:
@@ -3656,15 +3666,21 @@ def _resolve_active_runtime_binding_overlay(
             matching.append(rb)
 
     if not matching:
-        return {}
+        return unavailable
 
     active_matches = [
         rb
         for rb in matching
-        if str(rb.get("state") or rb.get("status") or "").strip().lower() in {"active", "running", "ok"}
+        if str(rb.get("status") or rb.get("state") or "").strip().lower() in {"active", "running", "ok"}
+        or (
+            rb.get("status") == "paused"
+            and rb.get("deployment_mode") == "paper"
+            and ((rb.get("metadata") or {}).get("session_admission") or {}).get("reason_code")
+            == "operator_requested_pause"
+        )
     ]
     if not active_matches:
-        return {}
+        return unavailable
 
     # Prefer an active binding that explicitly replaces the recorded binding or is the latest active binding.
     chosen: Optional[Dict[str, Any]] = None
@@ -3693,13 +3709,28 @@ def _resolve_active_runtime_binding_overlay(
 
     chosen_rb_id = str(chosen.get("binding_id") or chosen.get("runtime_binding_id") or chosen.get("id") or "").strip()
     if not chosen_rb_id:
-        return {}
+        return unavailable
     chosen_rt_id = str(chosen.get("runtime_id") or "").strip() or chosen_rb_id
     chosen_plan_id = str(chosen.get("plan_id") or chosen.get("deployment_plan_id") or "").strip()
     overlay: Dict[str, Any] = {
+        **unavailable,
         "runtimeBindingId": chosen_rb_id,
         "runtimeId": chosen_rt_id,
     }
+    if chosen.get("deployment_mode") == "paper":
+        admission = (chosen.get("metadata") or {}).get("session_admission") or {}
+        paused = chosen.get("status") == "paused"
+        overlay["paperRuntime"] = {
+            "runtimeId": chosen_rt_id,
+            "runtimeBindingId": chosen_rb_id,
+            "status": str(chosen.get("status") or chosen.get("state") or "unknown"),
+            "pauseReason": admission.get("reason_code") if paused else None,
+            "pausedAt": admission.get("paused_at") if paused else None,
+            "pausedBy": admission.get("paused_by") if paused else None,
+            "pauseExpiresAt": admission.get("pause_expires_at") if paused else None,
+            "pausePolicy": admission.get("pause_policy", "until_resume") if paused else None,
+        }
+        overlay["paperRuntimeUnavailableReason"] = None
     if chosen_plan_id:
         overlay["deploymentPlanId"] = chosen_plan_id
     return overlay
@@ -10394,24 +10425,6 @@ _ADVANCE_LIFECYCLE_VALID_TARGETS = frozenset({"paper_owner", "live_owner", "reti
 
 # --- _ADVANCE_LIFECYCLE_LIVE_ROLES ---
 _ADVANCE_LIFECYCLE_LIVE_ROLES = frozenset({"approver", "admin"})
-
-
-# --- _merged_tool_records ---
-def _merged_tool_records() -> List[Dict[str, Any]]:
-    return _merge_registry_records(
-        _tool_fixture_records(),
-        [dict(record) for record in _TOOL_REGISTRY.values()],
-        ("tool_id", "id"),
-    )
-
-
-# --- _merged_skill_records ---
-def _merged_skill_records() -> List[Dict[str, Any]]:
-    return _merge_registry_records(
-        _skill_fixture_records(),
-        [dict(record) for record in _SKILL_REGISTRY.values()],
-        ("skill_id", "id"),
-    )
 
 
 # --- _persona_id ---
@@ -18313,6 +18326,16 @@ class PersonaService:
     def get_capability_snapshot_for_persona(self, persona_id: str) -> Optional[Dict[str, Any]]:
         read_store = self.get_read_store()
         return read_store.get_capability_snapshot_for_persona(persona_id)
+
+    def capability_tool_catalog(self, *, include_stored: bool = False) -> List[Dict[str, Any]]:
+        """Resolve catalog metadata without exposing the read store to routes."""
+        return tool_records(
+            self.get_read_store(),
+            stored_records=_tool_fixture_records() if include_stored else (),
+        )
+
+    def capability_skill_catalog(self) -> List[Dict[str, Any]]:
+        return skill_records(stored_records=_skill_fixture_records())
 
     def get_capital_pool(self, capital_pool_id: Optional[str]) -> Optional[Dict[str, Any]]:
         read_store = self.get_read_store()

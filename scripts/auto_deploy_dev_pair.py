@@ -43,19 +43,56 @@ CLOSEOUT_REPORT_PATHS = frozenset({
 # The one rule for "this path is not a release build input". Conservative on purpose:
 # every Dockerfile does `COPY . ...` (build context is the repo root), so a path only
 # qualifies when it is in .dockerignore or when no runtime code, compose file or deploy
-# script reads it. docs/ as a whole does NOT qualify: services read docs/contracts,
+# script reads it. The inventoried test/evidence exceptions below retain real readers.
+# docs/ as a whole does NOT qualify: services read docs/contracts,
 # docs/deployment/loop-catalog.registry.json, docs/deployment/evidence/**, docs/04,
 # docs/research/notes and more. See docs/deployment/evidence/DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117.
 NON_BUILD_INPUT_PREFIXES = (".orchestrator/", "ai-task-archive/")  # both in .dockerignore
 NON_BUILD_INPUT_MARKDOWN_PREFIXES = ("docs/operations/", "docs/reviews/")  # referenced as strings only
 
+# Actual reader coverage, inventoried before adding the test/evidence exclusions:
+# docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json.
+# A trailing slash is a package/evidence prefix; other entries are exact files.
+# Source Ingest hashes its Python test files at runtime. Registry's smoke utility
+# imports a Governance test. Keep both, plus runtime/configuration-named evidence.
+RETAINED_BUILD_INPUTS = (
+    "services/source_ingestion/",
+    "services/governance/test_approval_authority.py",
+    "docs/deployment/evidence/ep5-broker-tw-002/",
+    "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/",
+    "docs/deployment/evidence/lifecycle-projector/LIFECYCLE-PROJ-CAPACITY-001/managed-runs/",
+    "docs/deployment/evidence/ep5-human-gate-input/",
+    "docs/deployment/evidence/execution-sandbox-canary-activation-ready/",
+    "docs/deployment/evidence/PAPER-DRAWDOWN-CURRENT0040-CONFIG-20261021/",
+    "docs/deployment/evidence/H12-DRAWDOWN-POLICY-CONFIG-20261025/",
+    "docs/deployment/evidence/H12-4923-DRAWDOWN-POLICY-CONFIG-20261101/",
+    "docs/deployment/evidence/PAPER-PERSONA-BASELINES-20261105/",
+    "docs/deployment/evidence/PAPER-DRAWDOWN-REBASELINE-INSTRUMENT-CLASS-20261107/",
+    "docs/deployment/evidence/PAPER-SUCCESSOR-BASELINES-20261108/",
+    "docs/deployment/evidence/mgmt-ops-003-gap/gap-002/",
+)
+
 
 def is_non_build_input(path):
-    if not isinstance(path, str) or not path or path.startswith("/") or ".." in path.split("/"):
+    if (not isinstance(path, str) or not path or path.startswith("/") or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))):
+        return False
+    if any(path.startswith(item) if item.endswith("/") else path == item
+           for item in RETAINED_BUILD_INPUTS):
         return False
     if path in CLOSEOUT_REPORT_PATHS or path.startswith(NON_BUILD_INPUT_PREFIXES):
         return True
     if path.endswith(".md") and ("/" not in path or path.startswith(NON_BUILD_INPUT_MARKDOWN_PREFIXES)):
+        return True
+    parts = path.split("/")
+    if path.startswith("docs/deployment/evidence/"):
+        return True
+    if len(parts) == 2 and parts[0] == "acceptance" and parts[-1].startswith("test_") and path.endswith(".py"):
+        return True
+    if parts[0] == "services" and len(parts) > 1 and (
+        "tests" in parts[1:-1] or parts[-1] == "conftest.py"
+        or (parts[-1].startswith("test_") and path.endswith(".py"))
+    ):
         return True
     return False
 
