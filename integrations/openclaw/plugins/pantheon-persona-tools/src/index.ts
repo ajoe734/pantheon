@@ -26,6 +26,8 @@ export const TOOL_CAPABILITY_SNAPSHOT = "persona_capability_snapshot";
 export const TOOL_PROPOSAL = "persona_proposal_submit";
 export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL] as const;
 export type PantheonTool = (typeof PANTHEON_TOOLS)[number];
+// Mirrored with broker MAX_CAPABILITY_CURSOR_CHARS (constant-length HMAC-bound cursor <= ~240 ASCII chars).
+export const MAX_CAPABILITY_CURSOR_CHARS = 512;
 
 const DEFAULT_AUTHORIZE_TIMEOUT_MS = 5_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -130,7 +132,7 @@ const capabilitySnapshotParameters = {
     },
     cursor: {
       type: "string",
-      maxLength: 512,
+      maxLength: MAX_CAPABILITY_CURSOR_CHARS,
       description: "Opaque pagination cursor returned by a prior call for this exact session and snapshot.",
     },
     limit: {

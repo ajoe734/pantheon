@@ -2382,16 +2382,395 @@ def test_p0b_store_prunes_expired_runs_and_calls_and_enforces_hard_caps(tmp_path
     assert evicted_auth.status_code == 403 and evicted_auth.body["reason"] == "run_not_registered"
     assert broker.run_record(refs[-1]) is not None
 
-    # 4. Verify hard row cap MAX_CALLS (4): recording 6 calls retains only the newest 4 calls (oldest evicted).
+    # 4. Verify hard row cap MAX_CALLS (4): recording 4 calls fills the single remaining live run;
+    #    calls 5-6 fail closed with 429 call_store_cap_reached without deleting any live call rows.
     latest_session = "agent:persona-alpha:openai-user:s-cap-6"
-    digests = []
-    for i in range(6):
-        params = {"query": f"q-{i}"}
-        r = call(broker, "persona_memory_recall", params, agent=ALPHA, run_id="r-cap-6",
+    for i in range(4):
+        r = call(broker, "persona_memory_recall", {"query": f"q-{i}"}, agent=ALPHA, run_id="r-cap-6",
                  session_key=latest_session)
         assert r.status_code == 200
-        digests.append(r.body["result"])
+    for i in range(4, 6):
+        r = call(broker, "persona_memory_recall", {"query": f"q-{i}"}, agent=ALPHA, run_id="r-cap-6",
+                 session_key=latest_session)
+        assert r.status_code == 429 and r.body["reason"] == "call_store_cap_reached"
     _, calls_n = _counts()
     assert calls_n == 4
     rec = broker.run_record(refs[-1])
     assert rec is not None and len(rec["calls"]) == 4
+
+
+def test_p0b_calls_cap_pressure_preserves_quota_recall_state_and_proposals_fail_closed(tmp_path):
+    """P1 regression: MAX_CALLS pressure never resets per-run quota or silently drops own-recall/proposals."""
+    import sqlite3
+
+    now = [2000.0]
+    db_path = tmp_path / "cap_pressure_broker.sqlite3"
+    registry, memory = Registry(), Memory()
+
+    def _counts(path) -> tuple[int, int]:
+        con = sqlite3.connect(str(path))
+        try:
+            runs_n = con.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+            calls_n = con.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
+            return int(runs_n), int(calls_n)
+        finally:
+            con.close()
+
+    # 1. Exact Codex P1 repro: max_calls=4, recall limit=2, 1 run, 7 authenticated hook+call recalls.
+    broker_quota = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token=TOKEN,
+            registry_ttl_seconds=0.0,
+            state_path=str(db_path),
+            max_runs=10,
+            max_calls=4,
+            limits={"persona_memory_recall": 2, "persona_proposal_submit": 5},
+        ),
+        agent_lookup=registry,
+        memory_get=memory,
+        clock=lambda: now[0],
+    )
+    reg_q = broker_quota.register_run(ALPHA, "daily_cycle", "s-quota-1")
+    statuses = []
+    reasons = []
+    for idx in range(7):
+        resp = call(
+            broker_quota,
+            "persona_memory_recall",
+            {"query": f"momentum-{idx}", "bank": "own"},
+            agent=ALPHA,
+            run_id="r-quota-1",
+            session_key="agent:persona-alpha:openai-user:s-quota-1",
+        )
+        statuses.append(resp.status_code)
+        reasons.append(resp.body.get("reason"))
+    assert statuses == [200, 200, 429, 429, 429, 429, 429]
+    assert reasons[2:] == ["run_call_limit_exceeded"] * 5
+    assert _counts(db_path) == (1, 4)
+    assert broker_quota._store.count(reg_q["run_ref"], "persona_memory_recall") == 2
+    assert broker_quota._store.own_recall_state(reg_q["run_ref"], ALPHA) == (True, None)
+
+    # 2. Single-run proposal & own-recall integrity under cap pressure (no silent disappearance).
+    db_prop = tmp_path / "cap_pressure_proposal.sqlite3"
+    broker_prop = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token=TOKEN,
+            registry_ttl_seconds=0.0,
+            state_path=str(db_prop),
+            max_runs=10,
+            max_calls=4,
+            limits={"persona_memory_recall": 2, "persona_proposal_submit": 5},
+        ),
+        agent_lookup=registry,
+        memory_get=memory,
+        clock=lambda: now[0],
+    )
+    reg_p = broker_prop.register_run(ALPHA, "daily_cycle", "s-prop-1")
+    s_prop = "agent:persona-alpha:openai-user:s-prop-1"
+    proposal_body = {
+        "kind": "no_action",
+        "reason": "Evidence confirms hold posture.",
+        "evidence_refs": ["persona_memory:pm-1"],
+        "case_file_item_ids": ["cf-1"],
+    }
+    assert call(broker_prop, "persona_memory_recall", {"query": "own-1", "bank": "own"},
+                agent=ALPHA, run_id="r-prop-1", session_key=s_prop).status_code == 200
+    p_ok = call(broker_prop, "persona_proposal_submit", proposal_body,
+                agent=ALPHA, run_id="r-prop-1", session_key=s_prop)
+    assert p_ok.status_code == 200 and p_ok.body["result"]["recorded"] is True
+    assert call(broker_prop, "persona_memory_recall", {"query": "own-2", "bank": "own"},
+                agent=ALPHA, run_id="r-prop-1", session_key=s_prop).status_code == 200
+    # 4th call fills calls=4 with 429; 5th/6th overflow 429s must not evict prior rows.
+    for _ in range(3):
+        over = call(broker_prop, "persona_memory_recall", {"query": "over", "bank": "own"},
+                    agent=ALPHA, run_id="r-prop-1", session_key=s_prop)
+        assert over.status_code == 429 and over.body["reason"] == "run_call_limit_exceeded"
+    # Even a second proposal (per-tool limit=5) fails closed when the run fills max_calls=4.
+    p_cap = call(broker_prop, "persona_proposal_submit", proposal_body,
+                 agent=ALPHA, run_id="r-prop-1", session_key=s_prop)
+    assert p_cap.status_code == 429 and p_cap.body["reason"] == "call_store_cap_reached"
+    assert _counts(db_prop) == (1, 4)
+    rec_p = broker_prop.run_record(reg_p["run_ref"])
+    assert rec_p is not None
+    assert len(rec_p["proposals"]) == 1
+    assert rec_p["proposals"][0]["reason"] == "Evidence confirms hold posture."
+    assert broker_prop._store.own_recall_state(reg_p["run_ref"], ALPHA) == (True, None)
+
+    # 3. Multi-run cap pressure: refused calls on a newer run never evict an older live run;
+    #    an admitted call on a newer run atomically evicts the older run as a whole (runs + calls).
+    db_multi = tmp_path / "cap_pressure_multi.sqlite3"
+    broker_multi = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token=TOKEN,
+            registry_ttl_seconds=0.0,
+            state_path=str(db_multi),
+            max_runs=10,
+            max_calls=4,
+            limits={"persona_memory_recall": 2, "persona_proposal_submit": 5},
+        ),
+        agent_lookup=registry,
+        memory_get=memory,
+        clock=lambda: now[0],
+    )
+    reg_a = broker_multi.register_run(ALPHA, "daily_cycle", "s-multi-a")
+    s_a = "agent:persona-alpha:openai-user:s-multi-a"
+    assert call(broker_multi, "persona_memory_recall", {"query": "a-1", "bank": "own"},
+                agent=ALPHA, run_id="r-a", session_key=s_a).status_code == 200
+    assert call(broker_multi, "persona_proposal_submit", proposal_body,
+                agent=ALPHA, run_id="r-a", session_key=s_a).status_code == 200
+    now[0] += 5.0
+    reg_b = broker_multi.register_run(BETA, "daily_cycle", "s-multi-b")
+    s_b = "agent:persona-beta:openai-user:s-multi-b"
+    assert call(broker_multi, "persona_memory_recall", {"query": "b-1", "bank": "own"},
+                agent=BETA, run_id="r-b", session_key=s_b).status_code == 200
+    assert call(broker_multi, "persona_memory_recall", {"query": "b-2", "bank": "own"},
+                agent=BETA, run_id="r-b", session_key=s_b).status_code == 200
+    assert _counts(db_multi) == (2, 4)
+
+    # A 429 refusal on Run B must NOT evict Run A or drop Run A's proposal.
+    b_refused = call(broker_multi, "persona_memory_recall", {"query": "b-over", "bank": "own"},
+                     agent=BETA, run_id="r-b", session_key=s_b)
+    assert b_refused.status_code == 429 and b_refused.body["reason"] == "run_call_limit_exceeded"
+    assert _counts(db_multi) == (2, 4)
+    rec_a_before = broker_multi.run_record(reg_a["run_ref"])
+    assert rec_a_before is not None and len(rec_a_before["proposals"]) == 1
+
+    # An admitted proposal on newer Run B atomically evicts older Run A (both runs + calls deleted).
+    b_prop = call(broker_multi, "persona_proposal_submit", proposal_body,
+                  agent=BETA, run_id="r-b", session_key=s_b)
+    assert b_prop.status_code == 200 and b_prop.body["result"]["recorded"] is True
+    assert _counts(db_multi) == (1, 3)
+    # Evicted Run A returns run_record=None (never a partial record missing proposals) and fails closed 403.
+    assert broker_multi.run_record(reg_a["run_ref"]) is None
+    a_after = call(broker_multi, "persona_memory_recall", {"query": "a-after", "bank": "own"},
+                   agent=ALPHA, run_id="r-a", session_key=s_a)
+    assert a_after.status_code == 403 and a_after.body["reason"] == "run_not_registered"
+    rec_b = broker_multi.run_record(reg_b["run_ref"])
+    assert rec_b is not None and len(rec_b["proposals"]) == 1 and len(rec_b["calls"]) == 3
+
+
+def test_p0b_capability_cursor_bounded_round_trip_with_worst_case_ids_and_unicode(tmp_path, monkeypatch):
+    """P2 regression: capability snapshot cursors stay within plugin+broker maxLength for worst-case IDs & Unicode."""
+    from persona_tool_broker import MAX_CAPABILITY_CURSOR_CHARS, MAX_CAPABILITY_QUERY_CHARS
+
+    _, _, _, upsert_snap, capability_get, _ = _seed_persona_owner_app(tmp_path, monkeypatch)
+
+    # 1. Exact Codex P2 repro against genuine Persona owner TestClient:
+    #    legal 160-char snapshot_id ("snapshot-" + 151 "a"), tenant-alpha / persona-alpha, limit=1.
+    codex_snapshot_id = "snapshot-" + ("a" * 151)
+    assert len(codex_snapshot_id) == 160
+    upsert_snap(
+        snapshot_id=codex_snapshot_id,
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        metadata={"profile_revision": "rev-" + ("r" * 156)},
+    )
+
+    # 2. Worst-case max-length identity + 200-char 4-byte Unicode query (matches main.py max_length bounds).
+    max_tenant = "tenant-" + ("t" * 113)
+    max_persona = "persona-" + ("p" * 112)
+    max_snapshot = "snapshot-" + ("s" * 151)
+    max_revision = "revision-" + ("v" * 151)
+    unicode_query = ("台股查詢🔍" * 40)[:MAX_CAPABILITY_QUERY_CHARS]
+    assert len(max_tenant) == 120
+    assert len(max_persona) == 120
+    assert len(max_snapshot) == 160
+    assert len(max_revision) == 160
+    assert len(unicode_query) == MAX_CAPABILITY_QUERY_CHARS
+    assert len(unicode_query.encode("utf-8")) > 512
+
+    # Seed max-length persona/tenant snapshot with 3 requestable items matching the 200-char Unicode query.
+    from services.persona.write_owner import CreatePersonaRequest
+
+    # Reuse the same owner app seeded above by registering max_persona directly in persona_owner.
+    _, persona_owner, _, upsert_snap_u, capability_get_u, _ = _seed_persona_owner_app(tmp_path / "unicode", monkeypatch)
+    persona_owner.create(
+        CreatePersonaRequest(
+            persona_id=max_persona,
+            name="Max Length Unicode Persona",
+            tenant_id=max_tenant,
+            mandate="Unicode pagination regression",
+            strategy_family="momentum",
+            actor_id="seed-owner",
+        )
+    )
+    rec = persona_owner._records.get(max_persona)
+    persona_owner._records.compare_and_set(
+        max_persona,
+        rec,
+        dict(
+            rec,
+            lifecycle_state="paper_owner",
+            status="active",
+            metadata={
+                **(rec.get("metadata") or {}),
+                "persona_harness": _harness_metadata(max_persona),
+                "profile_revision": max_revision,
+            },
+        ),
+    )
+    upsert_snap_u(
+        snapshot_id=max_snapshot,
+        persona_id=max_persona,
+        tenant_id=max_tenant,
+        metadata={
+            "profile_revision": max_revision,
+            "requestable_capabilities": [
+                {
+                    "capability_id": f"unicode_cap_{idx}",
+                    "name": f"Unicode Cap {idx}",
+                    "applicable_questions": f"{unicode_query} #{idx}",
+                    "disclosable": True,
+                    "tenant_id": max_tenant,
+                }
+                for idx in range(3)
+            ],
+        },
+    )
+
+    now = [3000.0]
+    registry, memory = Registry(), Memory()
+    registry.agents[max_persona] = {"id": max_persona, "tools": _profile()}
+    high_limits = {
+        "persona_memory_recall": 50,
+        "persona_mental_model_read": 50,
+        "persona_capability_snapshot": 50,
+        "persona_proposal_submit": 50,
+    }
+
+    # Walk EVERY page of Codex's exact repro (limit=1, 160-char snapshot_id, 160-char revision).
+    broker_a = PersonaToolBroker(
+        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0, limits=high_limits),
+        agent_lookup=registry,
+        memory_get=memory,
+        capability_get=capability_get,
+        gateway_catalog_get=_ok_gateway_catalog(),
+        clock=lambda: now[0],
+    )
+    broker_a.register_run(
+        ALPHA,
+        "daily_cycle",
+        "s-long-snap",
+        tenant_id="tenant-alpha",
+        snapshot_id=codex_snapshot_id,
+        profile_revision="rev-" + ("r" * 156),
+    )
+    seen_ids = []
+    cursor = None
+    first_cursor = None
+    for page_num in range(10):
+        params = {"limit": 1} if cursor is None else {"limit": 1, "cursor": cursor}
+        resp = call(
+            broker_a,
+            "persona_capability_snapshot",
+            params,
+            agent=ALPHA,
+            run_id="r-long-snap",
+            session_key="agent:persona-alpha:openai-user:s-long-snap",
+        )
+        assert resp.status_code == 200, f"page {page_num} failed: {resp.body}"
+        res = resp.body["result"]
+        page_items = res["effective"] + res["requestable"] + res["unknown_or_degraded"]
+        assert len(page_items) == 1
+        seen_ids.append(page_items[0]["capability_id"])
+        cursor = res["pagination"]["next_cursor"]
+        if cursor is not None:
+            assert len(cursor) <= MAX_CAPABILITY_CURSOR_CHARS
+            if first_cursor is None:
+                first_cursor = cursor
+        else:
+            assert res["pagination"]["has_more"] is False
+            break
+    assert len(seen_ids) == len(set(seen_ids)) == len(PERSONA_AGENT_TOOL_PROFILE["allow"])
+    assert first_cursor is not None
+
+    # Reusing first_cursor on a different session fails closed with 422 invalid_cursor.
+    broker_a.register_run(
+        ALPHA,
+        "daily_cycle",
+        "s-other-session",
+        tenant_id="tenant-alpha",
+        snapshot_id=codex_snapshot_id,
+        profile_revision="rev-" + ("r" * 156),
+    )
+    cross_sess = call(
+        broker_a,
+        "persona_capability_snapshot",
+        {"limit": 1, "cursor": first_cursor},
+        agent=ALPHA,
+        run_id="r-other-session",
+        session_key="agent:persona-alpha:openai-user:s-other-session",
+    )
+    assert cross_sess.status_code == 422 and cross_sess.body["reason"] == "invalid_cursor"
+
+    # Overlong cursor (> MAX_CAPABILITY_CURSOR_CHARS) is rejected with 422 invalid_parameters.
+    overlong = call(
+        broker_a,
+        "persona_capability_snapshot",
+        {"cursor": "a" * (MAX_CAPABILITY_CURSOR_CHARS + 1)},
+        agent=ALPHA,
+        run_id="r-long-snap",
+        session_key="agent:persona-alpha:openai-user:s-long-snap",
+    )
+    assert overlong.status_code == 422 and overlong.body["reason"] == "invalid_parameters"
+
+    # Walk EVERY page with worst-case 120/120/160/160 IDs + 200-char 4-byte Unicode query.
+    broker_u = PersonaToolBroker(
+        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0, limits=high_limits),
+        agent_lookup=registry,
+        memory_get=memory,
+        capability_get=capability_get_u,
+        gateway_catalog_get=_ok_gateway_catalog(),
+        clock=lambda: now[0],
+    )
+    broker_u.register_run(
+        max_persona,
+        "daily_cycle",
+        "s-unicode-max",
+        tenant_id=max_tenant,
+        snapshot_id=max_snapshot,
+        profile_revision=max_revision,
+    )
+    u_seen = []
+    u_cursor = None
+    u_first_cursor = None
+    for page_num in range(5):
+        params = {"limit": 1, "query": unicode_query}
+        if u_cursor is not None:
+            params["cursor"] = u_cursor
+        resp = call(
+            broker_u,
+            "persona_capability_snapshot",
+            params,
+            agent=max_persona,
+            run_id="r-unicode-max",
+            session_key=f"agent:{max_persona}:openai-user:s-unicode-max",
+        )
+        assert resp.status_code == 200, f"unicode page {page_num} failed: {resp.body}"
+        res = resp.body["result"]
+        assert len(res["requestable"]) == 1
+        u_seen.append(res["requestable"][0]["capability_id"])
+        u_cursor = res["pagination"]["next_cursor"]
+        if u_cursor is not None:
+            assert len(u_cursor) <= MAX_CAPABILITY_CURSOR_CHARS
+            if u_first_cursor is None:
+                u_first_cursor = u_cursor
+        else:
+            assert res["pagination"]["has_more"] is False
+            break
+    assert u_seen == ["unicode_cap_0", "unicode_cap_1", "unicode_cap_2"]
+    assert u_first_cursor is not None
+
+    # Query binding mismatch (different Unicode query) -> 422 invalid_cursor.
+    wrong_q = call(
+        broker_u,
+        "persona_capability_snapshot",
+        {"limit": 1, "query": unicode_query[:-1] + "X", "cursor": u_first_cursor},
+        agent=max_persona,
+        run_id="r-unicode-max",
+        session_key=f"agent:{max_persona}:openai-user:s-unicode-max",
+    )
+    assert wrong_q.status_code == 422 and wrong_q.body["reason"] == "invalid_cursor"

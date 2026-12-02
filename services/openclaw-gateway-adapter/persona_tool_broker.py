@@ -85,6 +85,7 @@ MAX_QUERY_CHARS = 1000
 DEFAULT_CAPABILITY_PAGE_LIMIT = 20
 MAX_CAPABILITY_PAGE_LIMIT = 50
 MAX_CAPABILITY_QUERY_CHARS = 200
+MAX_CAPABILITY_CURSOR_CHARS = 512
 CAPABILITY_CURSOR_TTL_SECONDS = 300.0
 CAPABILITY_SNAPSHOT_SCHEMA_VERSION = "persona_capability_snapshot.v1"
 
@@ -151,7 +152,8 @@ MAX_AUTHORIZATIONS = 2000
 
 # Registered runs and per-run tool call records: ~3-10 runs/day at hosted scale, <=44 calls/run.
 # Expired runs (and their calls) are deleted on registration, session lookup, and run-record readback;
-# hard row caps evict oldest rows first so the broker SQLite store stays strictly bounded.
+# hard row caps atomically evict whole oldest runs (never deleting individual calls from a still-live
+# run) and refuse fail-closed when active runs fill MAX_CALLS.
 MAX_RUNS = 500
 MAX_CALLS = 10000
 
@@ -320,7 +322,7 @@ class _CapabilitySnapshotInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     query: Optional[str] = Field(default=None, max_length=MAX_CAPABILITY_QUERY_CHARS)
-    cursor: Optional[str] = Field(default=None, max_length=512)
+    cursor: Optional[str] = Field(default=None, max_length=MAX_CAPABILITY_CURSOR_CHARS)
     limit: int = Field(default=DEFAULT_CAPABILITY_PAGE_LIMIT, ge=1, le=MAX_CAPABILITY_PAGE_LIMIT)
     include_schema_ref: Optional[str] = Field(default=None, max_length=200)
 
@@ -387,12 +389,54 @@ class _Store:
         self._db.execute(f"DELETE FROM calls WHERE run_ref IN ({placeholders})", run_refs)
         self._db.execute(f"DELETE FROM runs WHERE run_ref IN ({placeholders})", run_refs)
 
-    def _enforce_calls_cap_locked(self) -> None:
-        self._db.execute(
-            "DELETE FROM calls WHERE id IN (SELECT id FROM calls ORDER BY id ASC "
-            "LIMIT max(0, (SELECT count(*) FROM calls) - ?))",
-            (self._max_calls,),
-        )
+    def _evict_oldest_runs_for_calls_cap_locked(
+        self,
+        *,
+        target_calls: int,
+        older_than_run_ref: Optional[str] = None,
+    ) -> int:
+        """Atomically evict whole oldest runs (runs + their calls) until calls <= target_calls.
+
+        Never deletes individual call rows from a still-live run, so quota counters,
+        own_recall_state, and recorded proposals cannot silently reset or disappear.
+        """
+        current_calls = int(self._db.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
+        if current_calls <= target_calls:
+            return 0
+        if older_than_run_ref is not None:
+            cur = self._db.execute(
+                "SELECT expires_at, registered_at, rowid FROM runs WHERE run_ref=?",
+                (older_than_run_ref,),
+            ).fetchone()
+            if cur is None:
+                return 0
+            candidates = self._db.execute(
+                "SELECT run_ref FROM runs WHERE run_ref!=? AND ("
+                "  expires_at < ? OR "
+                "  (expires_at = ? AND registered_at < ?) OR "
+                "  (expires_at = ? AND registered_at = ? AND rowid < ?)"
+                ") ORDER BY expires_at ASC, registered_at ASC, rowid ASC",
+                (
+                    older_than_run_ref,
+                    cur["expires_at"],
+                    cur["expires_at"], cur["registered_at"],
+                    cur["expires_at"], cur["registered_at"], cur["rowid"],
+                ),
+            ).fetchall()
+        else:
+            candidates = self._db.execute(
+                "SELECT run_ref FROM runs ORDER BY expires_at ASC, registered_at ASC, rowid ASC"
+            ).fetchall()
+        evicted = 0
+        for row in candidates:
+            if current_calls <= target_calls:
+                break
+            ref = row["run_ref"]
+            ref_calls = int(self._db.execute("SELECT COUNT(*) FROM calls WHERE run_ref=?", (ref,)).fetchone()[0])
+            self._delete_runs_locked([ref])
+            evicted += 1
+            current_calls -= ref_calls
+        return evicted
 
     def _prune_locked(self, now: float) -> int:
         expired_refs = [
@@ -410,8 +454,8 @@ class _Store:
         ]
         self._delete_runs_locked(over_refs)
         self._db.execute("DELETE FROM calls WHERE run_ref NOT IN (SELECT run_ref FROM runs)")
-        self._enforce_calls_cap_locked()
-        return len(expired_refs) + len(over_refs)
+        cap_evicted = self._evict_oldest_runs_for_calls_cap_locked(target_calls=self._max_calls)
+        return len(expired_refs) + len(over_refs) + cap_evicted
 
     def prune_expired(self, now: float) -> int:
         """Delete expired runs/calls and evict oldest rows over MAX_RUNS / MAX_CALLS."""
@@ -526,17 +570,54 @@ class _Store:
         unavailable = [r["reason"] or "memory_unavailable" for r in rows if r["outcome"] == "unavailable"]
         return False, (unavailable[-1] if unavailable else None)
 
+    def ensure_call_capacity(self, run_ref: str, now: float) -> Optional[str]:
+        """Ensure room for one more call row without deleting individual calls from any live run.
+
+        Prunes expired/excess runs, then atomically evicts strictly older runs if needed.
+        Returns None when capacity is available, 'run_not_registered' if the run expired/disappeared,
+        or 'call_store_cap_reached' when active runs already fill MAX_CALLS.
+        """
+        with self._lock, self._db:
+            self._prune_locked(now)
+            if self._db.execute("SELECT 1 FROM runs WHERE run_ref=?", (run_ref,)).fetchone() is None:
+                return "run_not_registered"
+            current_calls = int(self._db.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
+            if current_calls >= self._max_calls:
+                self._evict_oldest_runs_for_calls_cap_locked(
+                    target_calls=self._max_calls - 1,
+                    older_than_run_ref=run_ref,
+                )
+                current_calls = int(self._db.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
+                if current_calls >= self._max_calls:
+                    return "call_store_cap_reached"
+            return None
+
     def record(self, run_ref: str, run_id: str, tool: str, persona_id: str, digest: str,
                canonical_ids: List[str], outcome: str, reason: str, proposal: Optional[Dict[str, Any]],
-               bank: str = "") -> None:
+               bank: str = "") -> bool:
         with self._lock, self._db:
+            if self._db.execute("SELECT 1 FROM runs WHERE run_ref=?", (run_ref,)).fetchone() is None:
+                return False
+            current_calls = int(self._db.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
+            if current_calls >= self._max_calls:
+                # Never delete individual rows from a still-live run, and never let refused calls
+                # evict other live runs to make space for refusal rows.
+                if outcome == "refused":
+                    return False
+                self._evict_oldest_runs_for_calls_cap_locked(
+                    target_calls=self._max_calls - 1,
+                    older_than_run_ref=run_ref,
+                )
+                current_calls = int(self._db.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
+                if current_calls >= self._max_calls:
+                    return False
             self._db.execute(
                 "INSERT INTO calls(run_ref, run_id, tool, persona_id, param_digest, canonical_ids, outcome, reason, proposal, at, bank) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (run_ref, run_id, tool, persona_id, digest, json.dumps(canonical_ids), outcome, reason,
                  json.dumps(proposal, ensure_ascii=False, sort_keys=True) if proposal is not None else None, _utc_now(), bank),
             )
-            self._enforce_calls_cap_locked()
+            return True
 
     def run_record(self, run_ref: str, *, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
         with self._lock, self._db:
@@ -783,6 +864,11 @@ class PersonaToolBroker:
                                                               and (t != PERSONA_CAPABILITY_SNAPSHOT_TOOL or run["purpose"] == PURPOSE_DAILY_CYCLE)]})
             if self._store.count(run["run_ref"], tool) >= self.config.limit_for(tool):
                 raise BrokerRefusal(429, "run_call_limit_exceeded")
+            cap_error = self._store.ensure_call_capacity(run["run_ref"], self._clock())
+            if cap_error == "run_not_registered":
+                raise BrokerRefusal(403, "run_not_registered")
+            if cap_error == "call_store_cap_reached":
+                raise BrokerRefusal(429, "call_store_cap_reached", "broker call store cap reached")
             result, canonical_ids, proposal = self._execute(tool, params, persona_id, run, agent=agent, session_key=session_key)
         except BrokerRefusal as refusal:
             self._finish(run, run_id, tool, persona_id, digest, [], "refused", refusal.reason, None)
@@ -795,20 +881,26 @@ class PersonaToolBroker:
                                   {"error": "unavailable", "reason": exc.reason})
         reason = f"recall_unavailable:{result['recall_failure']}" if isinstance(result, dict) and result.get("recall_failure") else ""
         bank = str(result.get("bank") or "") if tool == PERSONA_MEMORY_RECALL_TOOL and isinstance(result, dict) else ""
-        self._finish(run, run_id, tool, persona_id, digest, canonical_ids,
-                     "recorded" if tool == PERSONA_PROPOSAL_TOOL else "ok", reason, proposal, bank=bank)
+        recorded = self._finish(
+            run, run_id, tool, persona_id, digest, canonical_ids,
+            "recorded" if tool == PERSONA_PROPOSAL_TOOL else "ok", reason, proposal, bank=bank,
+        )
+        if not recorded:
+            return BrokerResponse(429, {"error": "refused", "reason": "call_store_cap_reached",
+                                        "message": "broker call store cap reached"})
         return BrokerResponse(200, {"status": "ok", "tool": tool, "persona_id": persona_id,
                                     "run_ref": run["run_ref"], "result": result})
 
     def _finish(self, run: Optional[Dict[str, Any]], run_id: str, tool: str, persona_id: str, digest: str,
                 canonical_ids: List[str], outcome: str, reason: str, proposal: Optional[Dict[str, Any]],
-                bank: str = "") -> None:
+                bank: str = "") -> bool:
         self._telemetry(persona_id=persona_id, run_id=run_id, tool=tool, param_digest=digest,
                         canonical_ids=canonical_ids, outcome=outcome, reason=reason,
                         run_ref=(run or {}).get("run_ref"))
         if run is not None:  # a call outside any registered run has no per-run record, only telemetry
-            self._store.record(run["run_ref"], run_id, tool, persona_id, digest, canonical_ids, outcome, reason, proposal,
-                               bank=bank)
+            return self._store.record(run["run_ref"], run_id, tool, persona_id, digest, canonical_ids, outcome, reason, proposal,
+                                      bank=bank)
+        return False
 
     # -- tools --
     def _execute(
@@ -834,11 +926,64 @@ class PersonaToolBroker:
     def _cursor_key(self) -> bytes:
         return (self.config.token or "persona-tool-broker-cursor").encode("utf-8")
 
-    def _encode_capability_cursor(self, payload: Mapping[str, Any]) -> str:
-        raw = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    @staticmethod
+    def _capability_cursor_binding_digest(
+        *,
+        tenant_id: str,
+        persona_id: str,
+        run_ref: str,
+        snapshot_id: str,
+        profile_revision: str,
+        query: str,
+    ) -> str:
+        """Fixed-length SHA-256 digest binding all session/snapshot/query fields so cursors stay bounded."""
+        canonical = json.dumps(
+            {
+                "tenant_id": tenant_id,
+                "persona_id": persona_id,
+                "run_ref": run_ref,
+                "snapshot_id": snapshot_id,
+                "profile_revision": profile_revision,
+                "query": query,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def _encode_capability_cursor(
+        self,
+        *,
+        tenant_id: str,
+        persona_id: str,
+        run_ref: str,
+        snapshot_id: str,
+        profile_revision: str,
+        query: str,
+        offset: int,
+        exp: float,
+    ) -> str:
+        payload = {
+            "v": 1,
+            "bind": self._capability_cursor_binding_digest(
+                tenant_id=tenant_id,
+                persona_id=persona_id,
+                run_ref=run_ref,
+                snapshot_id=snapshot_id,
+                profile_revision=profile_revision,
+                query=query,
+            ),
+            "offset": int(offset),
+            "exp": round(float(exp), 3),
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         sig = hmac.new(self._cursor_key(), raw, hashlib.sha256).hexdigest()
         b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-        return f"{b64}.{sig}"
+        token = f"{b64}.{sig}"
+        if len(token) > MAX_CAPABILITY_CURSOR_CHARS:
+            raise BrokerRefusal(500, "cursor_encoding_overflow", "encoded pagination cursor exceeded max length")
+        return token
 
     def _decode_capability_cursor(
         self,
@@ -869,21 +1014,21 @@ class PersonaToolBroker:
         if not isinstance(data, dict) or data.get("v") != 1:
             raise BrokerRefusal(422, "invalid_cursor", "cursor version is unsupported")
         exp = data.get("exp")
-        if not isinstance(exp, (int, float)) or float(exp) < self._clock():
+        if not isinstance(exp, (int, float)) or isinstance(exp, bool) or float(exp) < self._clock():
             raise BrokerRefusal(422, "expired_cursor", "pagination cursor has expired")
-        checks = (
-            ("tenant_id", expected_tenant),
-            ("persona_id", expected_persona),
-            ("run_ref", expected_run_ref),
-            ("snapshot_id", expected_snapshot_id),
-            ("profile_revision", expected_revision),
-            ("query", expected_query),
+        expected_bind = self._capability_cursor_binding_digest(
+            tenant_id=expected_tenant,
+            persona_id=expected_persona,
+            run_ref=expected_run_ref,
+            snapshot_id=expected_snapshot_id,
+            profile_revision=expected_revision,
+            query=expected_query,
         )
-        for field, expected in checks:
-            if str(data.get(field) or "") != expected:
-                raise BrokerRefusal(422, "invalid_cursor", f"cursor binding mismatch on {field}")
+        actual_bind = data.get("bind")
+        if not isinstance(actual_bind, str) or not hmac.compare_digest(actual_bind, expected_bind):
+            raise BrokerRefusal(422, "invalid_cursor", "cursor binding mismatch")
         offset = data.get("offset")
-        if not isinstance(offset, int) or offset < 0:
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise BrokerRefusal(422, "invalid_cursor", "cursor offset is invalid")
         return offset
 
@@ -1348,17 +1493,14 @@ class PersonaToolBroker:
         has_more = next_offset < total_visible
         next_cursor = (
             self._encode_capability_cursor(
-                {
-                    "v": 1,
-                    "tenant_id": bound_tenant,
-                    "persona_id": persona_id,
-                    "run_ref": str(run["run_ref"]),
-                    "snapshot_id": bound_snapshot,
-                    "profile_revision": bound_revision,
-                    "query": query_norm,
-                    "offset": next_offset,
-                    "exp": self._clock() + CAPABILITY_CURSOR_TTL_SECONDS,
-                }
+                tenant_id=bound_tenant,
+                persona_id=persona_id,
+                run_ref=str(run["run_ref"]),
+                snapshot_id=bound_snapshot,
+                profile_revision=bound_revision,
+                query=query_norm,
+                offset=next_offset,
+                exp=self._clock() + CAPABILITY_CURSOR_TTL_SECONDS,
             )
             if has_more
             else None
@@ -1632,6 +1774,7 @@ __all__ = [
     "BrokerConfig", "BrokerResponse", "BrokerRefusal", "MemoryCallError",
     "CapabilityCallError", "GatewayCatalogError", "PersonaToolBroker",
     "MAX_RUNS", "MAX_CALLS", "MAX_AUTHORIZATIONS", "AUTHORIZATION_TTL_SECONDS",
+    "MAX_CAPABILITY_CURSOR_CHARS", "MAX_CAPABILITY_QUERY_CHARS",
     "PURPOSES", "PURPOSE_DAILY_CYCLE", "PURPOSE_PANEL_INTERPRETATION", "PERSONA_AGENT_TOOL_PROFILE",
     "PERSONA_CAPABILITY_SNAPSHOT_TOOL", "CAPABILITY_SNAPSHOT_SCHEMA_VERSION",
     "RECALL_REQUIRED_BEFORE_PROPOSAL", "RECALL_REQUIRED_MESSAGE",
