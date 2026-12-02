@@ -82,29 +82,51 @@
       "command": "PYTHONPATH=. /tmp/finmind-marker-venv/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py -q",
       "revision": "39acda89b (regression anchor; runtime identical to source_baseline)",
       "exit_code": 1,
-      "result": "34 failed, 46 passed in 22.39s; six cold/stale ownership regressions plus 28 cold contract-difference regressions"
+      "result": "34 failed, 46 passed in 22.39s; six cold/stale ownership regressions plus 28 cold contract-difference regressions",
+      "environment": "preliminary isolated venv (superseded by provisioned checks)"
     },
     "focused": {
       "command": "PYTHONPATH=. /tmp/finmind-marker-venv/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py -q",
       "exit_code": 0,
-      "result": "84 passed in 25.15s"
+      "result": "84 passed in 25.15s",
+      "environment": "preliminary isolated venv (superseded by provisioned checks)"
     },
     "regression": {
       "command": "PYTHONPATH=. /tmp/finmind-marker-venv/bin/python -m pytest services/source_ingestion/tests/test_persona_source_reconciler.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_external_source_connectors.py -q",
       "exit_code": 0,
-      "result": "102 passed in 31.61s"
+      "result": "102 passed in 31.61s",
+      "environment": "preliminary isolated venv (superseded by provisioned checks)"
     },
     "service": {
       "command": "PYTHONPATH=. /tmp/finmind-marker-venv/bin/python -m pytest services/source_ingestion/test_service.py services/source_ingestion/tests/test_multi_process_source_reconciliation.py -q",
       "exit_code": 0,
-      "result": "42 passed, 2 skipped in 24.36s"
+      "result": "42 passed, 2 skipped in 24.36s",
+      "environment": "preliminary isolated venv (superseded by provisioned checks)"
+    },
+    "environment": {
+      "provision": "python3 scripts/dev/provision_python_distribution.py",
+      "dependency_python": "supervisor-provided PANTHEON_DEPENDENCY_PYTHON",
+      "interpreter": ".venv-pantheon/bin/python",
+      "check": "python3 scripts/dev/provision_python_distribution.py --check-only (exit 0; imports verified from foreign cwd with no PYTHONPATH)",
+      "note": "Earlier isolated-venv checks below are preliminary; authoritative verification uses repository provisioning and no PYTHONPATH."
+    },
+    "provisioned_baseline": {
+      "command": "env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python /tmp/finmind-marker-baseline-provisioned.py",
+      "method": "Extract _register_or_validate_connector verbatim from source_baseline using ast; bind it to SourceIngestionRuntime in an isolated Python process; pytest.main([services/source_ingestion/tests/test_refresh_connector_reregistration.py, -q, --tb=no]). No checkout changes. Final 84-case test file used.",
+      "exit_code": 1,
+      "result": "37 failed, 47 passed in 26.30s: six cold/stale ownership failures, three historical source_class overwrite failures, 28 cold strict-contract refusals skipped by baseline."
+    },
+    "provisioned_source": {
+      "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_persona_source_reconciler.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_external_source_connectors.py services/source_ingestion/test_service.py services/source_ingestion/tests/test_multi_process_source_reconciliation.py -q",
+      "exit_code": 0,
+      "result": "228 passed, 2 skipped in 90.21s"
     }
   },
   "runtime_budget": {
     "new_writers": 0,
     "new_jobs_or_timers": 0,
     "cadence_and_hosted_count": "Existing daily 10:50Z Taiwan refresh; three FinMind fundamentals connectors; no cadence change. Prepare uses at most one connector_config row per connector when its fetch changes, zero for an identical retry. No additional rows added by this fix.",
-    "measurement": "Real reconciler + real three-symbol prepare payload; cold runtime before each registration, two runs; baseline method extracted verbatim from source_baseline. Counts include connector_config records only, not pre-existing fetch-state records. Each first run appends one row before and after; second run appends zero. Marker retained only after fix.",
+    "measurement": "Real reconciler + real three-symbol prepare payload; cold runtime before each registration, two runs; baseline method extracted verbatim from source_baseline. Counts include connector_config records only, not pre-existing fetch-state records. Each first run appends one row before and after; second run appends zero. Marker retained only after fix. Repeated under the repository-provisioned interpreter with no PYTHONPATH; identical measured counts and bytes, exit 0.",
     "measured_rows": {
       "before": {
         "tw-finmind-monthly-revenue": [
