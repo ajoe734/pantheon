@@ -50,7 +50,7 @@
       ]
     },
     "executor_boundary": "Composite sections run only in bff-cockpit-section; nested leaf submissions use the existing bff-health-owner-read executor. No section waits inside the leaf executor.",
-    "deadline": "Context copies share request cache and caller/tenant/deadline. Pending sections are cancelled on exit; expired queued sections skip reads and late nonmandatory publications are discarded. Synchronous transports must cooperate with their existing deadline; Python threads cannot forcibly stop arbitrary noncooperating code.",
+    "deadline": "Context copies share request cache and caller/tenant/deadline. Pending sections are cancelled on exit; expired queued sections skip reads and late nonmandatory publications are discarded. Synchronous transports must cooperate with their existing deadline; Python threads cannot forcibly stop arbitrary noncooperating code. Pulse source-batch and telemetry joins use remaining deadline and cancel queued futures; batches after expiry are not submitted. Inbox contributor grace is capped by the enclosing request deadline without changing its default.",
     "timeout_classification": "A coordinator TimeoutError is read_timeout, preserving partial_composition and completed-section surfaces, rather than read_error."
   },
   "runtime_budget": {
@@ -61,9 +61,9 @@
     "existing_owner_executor_max_threads": 16,
     "executor_lifetime": "one lazy process-wide pool, reused until interpreter shutdown; no polling or per-request pools",
     "local_idle_thread_measurement": {
-      "before_first_eight_request_batch": 5,
+      "before_first_eight_request_batch": 4,
       "after": 41,
-      "explanation": "The order test had already started four section workers. The eight-request barrier grows the section pool to 40; the separate test leaf pool is joined and shut down before the after sample. These are local pytest process counts, not hosted BFF counts."
+      "explanation": "Final core run: the order test had already started three section workers. Eight-request barriers grow the pool to 40; after the test leaf pool is joined there are 40 section threads plus the main thread. These are local pytest counts, not hosted BFF counts."
     },
     "hosted_idle_thread_count_before": 71,
     "hosted_idle_thread_count_after": null,
@@ -75,13 +75,20 @@
     "persistent_growth_per_day_bytes": 0,
     "persistent_size_and_count": 0,
     "persistent_cap_bytes": 0,
-    "cleanup": "Request futures/progress are released after the request; no retained writer requiring storage-manifest registration."
+    "cleanup": "Request futures/progress are released after the request; no retained writer requiring storage-manifest registration.",
+    "new_composite_futures_per_request_max": 8
   },
-  "validation": [],
+  "validation": [
+    {
+      "command": "timeout 90s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_management_read_budget.py",
+      "result": "135 passed, 12 warnings, 77.92 s",
+      "exit_code": 0
+    }
+  ],
   "test_changes": {
     "existing_assertions": "No existing assertion weakened or removed; cockpit failure classification adds builtin TimeoutError; probe assertions explicitly require all six exact paths.",
-    "fixture_transport": "HostedScaleOwnerServer used ThreadingHTTPServer with the Python 3.12 default five-slot TCP listen backlog, despite its docstring claiming no five-slot bottleneck. Concurrent cold sections caused connection timeouts and variable inbox counts (4/7/9). A test-only subclass sets request_queue_size=128 on the single socket that emulates all owners; production budgets and owners are unchanged.",
-    "new_tests": "Event recorder runs before in explicit serial baseline mode and after by default. Eight-request full/deadline barriers exercise real health fanout and pulse batch/telemetry nesting on 16 blocked leaf workers, context propagation, queued deadline skips and cleanup. Full HTTP body parity includes the inbox on 173 personas, 172 bindings, 4 large incidents, 3 approvals and 2 reviews; existing stable timestamp/snapshot-id normalization only."
+    "fixture_transport": "HostedScaleOwnerServer used ThreadingHTTPServer with the Python 3.12 default five-slot TCP listen backlog, despite its docstring claiming no five-slot bottleneck. Concurrent cold sections caused connection timeouts and variable inbox counts (4/7/9). A test-only subclass sets request_queue_size=128 on the single socket that emulates all owners; production budgets and owners are unchanged. The older fanout/idle fixture also represented every owner with serial HTTPServer handlers and a five-slot backlog; its fixture now uses ThreadingHTTPServer with backlog 128. Neither fixture changes row shapes or production code/timeout defaults.",
+    "new_tests": "Event recorder runs before in explicit serial baseline mode and after by default. Eight-request full/deadline barriers exercise real health fanout and pulse batch/telemetry nesting on 16 blocked leaf workers, context propagation, queued deadline skips and cleanup. Full HTTP body parity includes the inbox on 173 personas, 172 bindings, 4 large incidents, 3 approvals and 2 reviews; existing stable timestamp/snapshot-id normalization only. A deterministic queued-Future test proves batch/telemetry joins receive remaining deadline, cancel queued futures and do not submit later batches after expiry."
   },
   "hosted_acceptance": {
     "status": "pending_operator_acceptance",
@@ -131,6 +138,17 @@
       "finding": "Consultation list_proposals read_timeout residual (RC1 WP1.2) is unchanged.",
       "owner": "RC1 WP1.2 owning work package",
       "disposition": "Record in review handoff and retain owner follow-up if it blocks hosted bound."
+    }
+  ],
+  "review_base_commit": "a7ce775cd",
+  "intermediate_validation": [
+    {
+      "result": "1 failed, 148 passed in 218.17 s",
+      "failure": "Hosted-shape inbox returned 7 instead of 9 rows before correcting the fixture TCP backlog."
+    },
+    {
+      "result": "1 failed, 29 passed in 183.62 s",
+      "failure": "Old serial fanout fixture complete-body parity diverged under parallel owner connections. Rerun pending after fixture correction."
     }
   ]
 }

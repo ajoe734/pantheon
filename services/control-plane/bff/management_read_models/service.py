@@ -2752,18 +2752,23 @@ def _pulse_read_batch(reads: Mapping[Any, Callable[[], Any]]) -> Dict[Any, Tuple
     """Overlap independent reads in the existing bounded owner pool.
 
     Keep at most 16 futures per batch, propagate caller/tenant/cache/deadline
-    context, and join every submitted read before projection. Failures retain
-    the same per-source fallbacks as the sequential pulse composer.
+    context, and join within the request deadline before projection. Failures
+    retain the same per-source fallbacks as the sequential pulse composer.
     """
     results = {}
     items = list(reads.items())
     for offset in range(0, len(items), 16):
+        remaining = remaining_management_read_budget()
+        if remaining is not None and remaining <= 0.0:
+            results.update((key, (False, None)) for key, _ in items[offset:])
+            break
         futures = {key: submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, read)
                    for key, read in items[offset:offset + 16]}
         for key, future in futures.items():
             try:
-                results[key] = (True, future.result())
+                results[key] = (True, future.result(timeout=remaining_management_read_budget()))
             except Exception:
+                future.cancel()
                 results[key] = (False, None)
     return results
 
@@ -4595,8 +4600,12 @@ class ManagementService:
         finally:
             # Join the telemetry read even if source enrichment fails.
             try:
-                telemetry_summaries = telemetry_future.result() if telemetry_future else []
+                telemetry_summaries = telemetry_future.result(
+                    timeout=remaining_management_read_budget(),
+                ) if telemetry_future else []
             except Exception:
+                if telemetry_future is not None:
+                    telemetry_future.cancel()
                 telemetry_summaries = []
         runtime_bindings = sources["runtime_bindings"]
         personas = sources["personas"]
@@ -5249,6 +5258,8 @@ class ManagementService:
         # The persona contributor carries its own bound of the same length;
         # the grace lets it report its own reason before the shared wait does.
         wait_budget = timeout_budget + 0.15
+        if outer_remaining is not None:
+            wait_budget = min(wait_budget, outer_remaining)
 
         scope = request_read_scope()
         scope.__enter__()

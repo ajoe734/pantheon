@@ -99,7 +99,7 @@ def test_eight_requests_never_wait_inside_the_leaf_executor(monkeypatch, expire)
     all_leaf_workers = threading.Event()
     all_finished = threading.Event()
     lock = threading.Lock()
-    starts, finishes, active_owners, violations = [], [], set(), []
+    starts, finishes, active_owners, violations, owner_starts = [], [], set(), [], []
     before_threads = len(threading.enumerate())
     original_result, original_wait = Future.result, management._futures_wait
 
@@ -129,6 +129,7 @@ def test_eight_requests_never_wait_inside_the_leaf_executor(monkeypatch, expire)
         assert reads.remaining_management_read_budget() > 0
         with lock:
             active_owners.add(threading.get_ident())
+            owner_starts.append((caller, threading.get_ident()))
             if len(active_owners) == 16:
                 all_leaf_workers.set()
         try:
@@ -246,6 +247,8 @@ def test_eight_requests_never_wait_inside_the_leaf_executor(monkeypatch, expire)
     assert not violations
     assert not active_owners
     assert sorted(starts) == sorted(finishes)
+    if expire:
+        assert len(owner_starts) == 16, "queued owner reads must skip after the logical deadline"
     for body in bodies:
         assert body["data"]["id"] == "management-cockpit"
         if expire:
@@ -306,3 +309,47 @@ def test_full_hosted_shape_body_matches_sequential_reference(hosted_scale_client
         import json
         print(json.dumps(diffs, indent=2))
     assert not diffs
+
+
+def test_pulse_joins_cancel_queued_reads_at_the_request_deadline(monkeypatch):
+    """An abandoned section must not wait behind other requests in the leaf queue."""
+    clock, submitted, joins = [0.0], [], []
+    monkeypatch.setattr(reads, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    deadline = reads.management_read_deadline.set(100.0)
+
+    class QueuedRead(Future):
+        def result(self, timeout=None):
+            joins.append(timeout)
+            clock[0] = 100.0
+            raise TimeoutError("still queued at deadline")
+
+    def submit(*args, **kwargs):
+        future = QueuedRead()
+        submitted.append(future)
+        return future
+
+    monkeypatch.setattr(management, "submit_owner_read", submit)
+    try:
+        result = management._pulse_read_batch({i: lambda: None for i in range(33)})
+        assert result == {i: (False, None) for i in range(33)}
+        assert len(submitted) == 16, "do not enqueue later batches after expiry"
+        assert joins == [100.0] + [0.0] * 15
+        assert all(future.cancelled() for future in submitted)
+
+        clock[0] = 0.0
+        svc = ManagementService(read_store=SimpleNamespace(list_telemetry_summaries=lambda: []))
+
+        class SourceFailed(Exception):
+            pass
+
+        def fail_sources(**kwargs):
+            clock[0] = 100.0
+            raise SourceFailed()
+
+        monkeypatch.setattr(svc, "_get_trading_pulse_sources", fail_sources)
+        with pytest.raises(SourceFailed):
+            svc.get_trading_pulse()
+        assert joins[-1] == 0.0
+        assert submitted[-1].cancelled(), "telemetry cleanup must not await a queued read indefinitely"
+    finally:
+        reads.management_read_deadline.reset(deadline)
