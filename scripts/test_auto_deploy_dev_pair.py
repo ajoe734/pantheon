@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -1250,10 +1251,28 @@ def test_real_20261201_merges_no_longer_change_site_fingerprints(name, merge, fi
         pytest.skip(f"{merge} is not in this checkout's history")
     assert before != after
     for path, old, new in zip(files, before, after):
-        old_keys = {_reader_site_key(s) for s in _reader_sites(path, old)}
-        new_keys = {_reader_site_key(s) for s in _reader_sites(path, new)}
+        old_keys, new_keys = _site_keys_in_fresh_process(path, old), _site_keys_in_fresh_process(path, new)
         assert old_keys, "the file carries audited sites"
         assert new_keys - old_keys == set(), f"{name} added or retargeted a site in {path}"
+
+
+# Parsing an 800 KB module peaks at tens of MiB. Done in this pytest process the high-water
+# mark is inherited by every later forked child and breaks the memory bound that
+# test_dev_release_artifacts measures through resource.RUSAGE_CHILDREN, so each parse runs in
+# its own short-lived interpreter.
+_SITE_KEYS_CHILD = (
+    "import importlib.util, json, sys\n"
+    "spec = importlib.util.spec_from_file_location('_site_keys_child', sys.argv[1])\n"
+    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+    "src = sys.stdin.read()\n"
+    "print(json.dumps(sorted(m._reader_site_key(x) for x in m._reader_sites(sys.argv[2], src))))\n"
+)
+
+
+def _site_keys_in_fresh_process(path, source):
+    done = subprocess.run([sys.executable, "-c", _SITE_KEYS_CHILD, str(Path(__file__).resolve()), path],
+                          input=source, capture_output=True, text=True, check=True)
+    return {tuple(k) for k in json.loads(done.stdout.strip().splitlines()[-1])}
 
 
 def test_site_fingerprint_binds_statement_and_names_it_uses_only():
