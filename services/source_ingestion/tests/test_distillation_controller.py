@@ -2292,3 +2292,63 @@ def test_answer_shape_hosted_probe_counts_outcomes_and_fails_duplicate(tmp_path,
     assert result["accepted"] is not duplicate
     assert result["retry_outcomes"] == {"card:needs_data": 2 if duplicate else 1}
     assert bool(result["rows_retried_twice"]) is duplicate
+
+
+def test_controller_confirms_admission_cache_only_after_catch_up(tmp_path, monkeypatch):
+    from services.source_ingestion import distillation_controller as ctl
+    from services.source_ingestion.distillation_worker import RegistrySyncResult
+
+    config = DistillationControllerConfig(
+        database_url="postgresql://unused/test", registry_url="http://unused", interval_seconds=60,
+        max_ticks=1, state_path=tmp_path / "state.json", alive_path=tmp_path / "alive",
+        job_queue_path=tmp_path / "queue.sqlite3", seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused", source_dirs=[],
+    )
+    source = _normalized_source("new-source", tenant_id="test")
+    reads = []
+
+    def read(**kwargs):
+        cache = kwargs["admission_cache"]
+        assert cache is config.source_admission_cache
+        reads.append(dict(cache.checked))
+        if cache.checked:
+            return []
+        cache.pending = {7: "fingerprint"}
+        return [source]
+
+    monkeypatch.setattr(ctl, "read_source_records_for_tenant", read)
+    monkeypatch.setattr(ctl, "_make_registry_sync", lambda _: lambda request: RegistrySyncResult(
+        registry_id=f"reg-{request.source.source_id}", status="synced"))
+    factory = ctl.make_distillation_worker
+    fail = True
+
+    def make_worker(**kwargs):
+        nonlocal fail
+        if fail:
+            fail = False
+
+            class FailedWorker:
+                def catch_up(self, *_args, **_kwargs):
+                    raise RuntimeError("admission failed before commit")
+
+            return FailedWorker()
+        return factory(**kwargs)
+
+    monkeypatch.setattr(ctl, "make_distillation_worker", make_worker)
+    state = ControllerState(controller_id="test-controller", controller_name="distillation",
+                            environment="test", tenant_id="test", deployment={"git_sha": "test"})
+    queue = DistillationJobQueue(config.job_queue_path)
+
+    def tick():
+        return run_controller_tick(config=config, state=state, store=ControllerStateStore(config.state_path),
+                                   writer=DummyLoopWriter(), queue=queue)
+
+    with pytest.raises(DistillationControllerError, match="admission failed before commit"):
+        tick()
+    assert config.source_admission_cache.checked == {}
+    assert tick()["status"] == "success"
+    assert config.source_admission_cache.checked == {7: "fingerprint"}
+    assert tick()["status"] == "success"
+    assert reads == [{}, {}, {7: "fingerprint"}]
+    # A separately constructed controller config (process restart) starts cold.
+    assert ctl.config_from_env().source_admission_cache.checked == {}
