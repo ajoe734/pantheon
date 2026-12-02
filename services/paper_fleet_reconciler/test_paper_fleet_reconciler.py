@@ -463,7 +463,10 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
         self.assertEqual(state_path.suffix, ".json")
 
     def test_retired_binding_state_removed_only_when_nothing_pending(self) -> None:
-        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+        from paper_fleet_reconciler import (
+            PaperFleetReconciler, _binding_state_filename,
+            paper_account_identity, paper_account_state_filename,
+        )
 
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -491,12 +494,19 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 _make_binding("retired-pending", status="retired"),
                 _make_binding("paused-one", status="paused"),
             ]
+            account_path = root / paper_account_state_filename(excluded[0])
+            account_path.write_text(json.dumps({
+                "schema_version": "paper_performance_ledger.v1",
+                "paper_account": paper_account_identity(excluded[0]),
+                "binding_lineage": ["retired-clean", "active-one"],
+            }))
             removed = recon._cleanup_retired_state_files(
                 excluded, desired_ids={"active-one"}, active_ids=set()
             )
             self.assertEqual(removed, ["retired-clean"])
             self.assertFalse(any(p.exists() for p in (retired[0], retired[1], retired[3])))
             self.assertTrue(retired[2].exists())
+            self.assertTrue(account_path.exists())
             self.assertTrue(all(p.exists() for p in retired_pending))
             self.assertTrue(all(p.exists() for p in active))
             self.assertTrue(all(p.exists() for p in paused))
@@ -509,6 +519,21 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 [],
             )
             self.assertTrue(all(p.exists() for p in again))
+
+    def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            reconciler = PaperFleetReconciler(performance_state_root=d)
+            binding = _make_binding("old", status="retired")
+            state = root / _binding_state_filename("old")
+            state.write_text(json.dumps({"cash": 98765, "pending_fill_publications": []}))
+            outbox = state.with_name(state.name + ".lifecycle-outbox.json")
+            outbox.write_text(json.dumps({"pending": []}))
+            reconciler._cleanup_retired_state_files([binding], desired_ids={"new"}, active_ids=set())
+            self.assertTrue(state.exists())
+            self.assertFalse(outbox.exists())
 
     def test_binding_id_cannot_escape_performance_state_root(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler

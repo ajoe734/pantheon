@@ -110,6 +110,75 @@ from services.trade_journey.correlation_envelope import (
 log = logging.getLogger(__name__)
 
 
+def paper_account_identity(binding: Mapping[str, Any]) -> dict[str, str]:
+    """The paper book belongs to a tenant/runtime/pool, never a publication."""
+    metadata = binding.get("metadata") or {}
+    if not isinstance(metadata, Mapping):
+        raise ValueError("paper_account_binding_metadata_invalid")
+    identity = {
+        field: str(binding.get(field) or metadata.get(field) or "").strip()
+        for field in ("tenant_id", "runtime_id", "capital_pool_id", "deployment_mode")
+    }
+    # Runtime-manager's default tenant is explicit in the worker environment.
+    identity["tenant_id"] = identity["tenant_id"] or os.getenv("PANTHEON_TENANT_ID", "default")
+    if not all(identity.values()) or identity["deployment_mode"] != "paper":
+        raise ValueError("paper_account_identity_invalid")
+    return identity
+
+
+def paper_account_state_filename(binding: Mapping[str, Any]) -> str:
+    identity = paper_account_identity(binding)
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return f"paper-account-{digest}.json"
+
+
+def verified_paper_account_lineage(
+    binding: Mapping[str, Any], bindings: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Require both ends of every forward edge from the authoritative catalog.
+
+    Matching a pool or runtime alone does not confer permission to adopt a book.
+    A truncated catalog, rollback, cycle, or disconnected account fails closed.
+    """
+    identity = paper_account_identity(binding)
+    by_id = {str(item["binding_id"]): dict(item) for item in bindings}
+    current = by_id.get(str(binding.get("binding_id") or ""))
+    if current is None or paper_account_identity(current) != identity:
+        raise ValueError("paper_account_binding_catalog_missing")
+    lineage: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    while current is not None:
+        bid = current["binding_id"]
+        if bid in seen or len(seen) >= 4096:
+            raise ValueError("paper_account_lineage_cycle_or_limit")
+        seen.add(bid)
+        if paper_account_identity(current) != identity:
+            raise ValueError("paper_account_lineage_identity_mismatch")
+        lineage.append(current)
+        metadata = current.get("metadata") or {}
+        parent_id = metadata.get("replacement_parent_binding_id")
+        if not parent_id:
+            break
+        parent = by_id.get(str(parent_id))
+        if (metadata.get("replacement_kind") != "forward" or parent is None
+                or parent.get("status") != "retired"
+                or parent.get("replacement_binding_id") != bid):
+            raise ValueError("paper_account_forward_lineage_unverified")
+        old_persona = parent.get("persona_id") or (parent.get("metadata") or {}).get("persona_id")
+        new_persona = current.get("persona_id") or metadata.get("persona_id")
+        if old_persona != new_persona:
+            raise ValueError("paper_account_lineage_persona_mismatch")
+        current = parent
+    for item in by_id.values():
+        try:
+            same_account = paper_account_identity(item) == identity
+        except ValueError:
+            continue
+        if same_account and item["binding_id"] not in seen:
+            raise ValueError("paper_account_disconnected_binding")
+    return list(reversed(lineage))
+
+
 _HALT_BINDING_STATUSES = frozenset({"paused", "pending_pause", "failed", "retired"})
 _CANONICAL_LIFECYCLE_EVENT_TYPES = frozenset(
     {
@@ -516,6 +585,9 @@ class PaperExecutionAlgorithm:
         self._performance_window_state: dict[str, Any] = {}
         self._pending_performance_pair: dict[str, Any] | None = None
         self._performance_binding_id: str | None = None
+        self._paper_account: dict[str, str] | None = None
+        self._binding_lineage: list[str] = []
+        self._fill_replay: dict[str, Any] | None = None
         self._default_persona_binding_id: str | None = (
             str(persona_binding_id).strip() if persona_binding_id else None
         )
@@ -1091,6 +1163,8 @@ class PaperExecutionAlgorithm:
         return tuple(governed_twse_holidays())
 
     def _resolve_persona_binding_id(self, explicit_binding_id: str | None = None) -> str:
+        if self._paper_account is not None and self._performance_binding_id:
+            return self._performance_binding_id
         for candidate in (
             explicit_binding_id,
             self._current_signal_metadata.get("persona_capital_binding_id"),
@@ -5231,6 +5305,9 @@ class PaperExecutionAlgorithm:
                 float(self._holding(str(symbol)).Quantity),
             )
             event_metadata["ledger_cash"] = float(self._cash)
+            if self._paper_account is not None:
+                event_metadata["paper_account"] = dict(self._paper_account)
+                event_metadata["ledger_initial_cash"] = float(self._initial_cash)
             if self._reversal_info:
                 rev = self._reversal_info
                 self._reversal_info = None
@@ -5755,7 +5832,181 @@ class PaperExecutionAlgorithm:
             "state_error": self._state_error,
             "state_load_error": self._state_load_error,
             "state_binding_error": self._state_binding_error,
+            "paper_account": self._paper_account,
+            "binding_lineage": list(self._binding_lineage),
+            "fill_replay": self._fill_replay,
         }
+
+    def BindPerformanceAccount(  # noqa: N802
+        self, binding: Mapping[str, Any], bindings: Iterable[Mapping[str, Any]],
+        *, history: Mapping[str, Any],
+    ) -> bool:
+        """Adopt/recover an account only from a complete committed fill history.
+
+        The caller reads the history before queue consumption. Replay uses an
+        isolated algorithm with no event sink and publishes one atomic ledger;
+        malformed history cannot expose a partially replayed portfolio.
+        """
+        try:
+            identity = paper_account_identity(binding)
+            lineage = verified_paper_account_lineage(binding, bindings)
+            ids = [item["binding_id"] for item in lineage]
+            if self._state_load_error:
+                raise ValueError("paper_account_existing_ledger_unreadable")
+            if self._paper_account is not None and self._paper_account != identity:
+                raise ValueError("paper_account_ledger_identity_mismatch")
+            if self._performance_binding_id and self._performance_binding_id not in ids:
+                raise ValueError("paper_account_ledger_binding_not_in_lineage")
+            if self._binding_lineage and ids[:len(self._binding_lineage)] != self._binding_lineage:
+                raise ValueError("paper_account_ledger_lineage_mismatch")
+            if history.get("complete") is not True:
+                raise ValueError("paper_account_fill_history_incomplete")
+            events = history.get("events")
+            if not isinstance(events, list):
+                raise ValueError("paper_account_fill_history_unreadable")
+            replay = self._replay_account_fills(identity, ids, events, history.get("initial_cash"))
+            if self._starting_cash_resolved and not math.isclose(
+                self._initial_cash, replay._initial_cash, abs_tol=1e-9, rel_tol=0.0
+            ):
+                raise ValueError("paper_account_recorded_starting_cash_mismatch")
+            if self._fill_count > replay._fill_count:
+                # A fill may be durable locally and waiting in the lifecycle
+                # outbox. Never overwrite it with a shorter remote history.
+                raise ValueError("paper_account_committed_fill_history_gap")
+            missing = self._state_path is None or not self._state_path.exists()
+            recover = missing or self._fill_count < replay._fill_count
+            if recover and (self._pending_fill_publications or self._pending_performance_pair):
+                raise ValueError("paper_account_recovery_has_pending_publications")
+            if recover:
+                # Persist the recovered object before exposing any of its book.
+                replay._state_path = self._state_path
+                replay._paper_account = identity
+                replay._binding_lineage = ids
+                replay._performance_binding_id = ids[-1]
+                replay._fill_replay = {
+                    "event_count": len(events),
+                    "first_event_id": replay._replay_event_ids[0] if events else None,
+                    "last_event_id": replay._replay_event_ids[-1] if events else None,
+                }
+                if not replay._persist_state():
+                    raise ValueError("paper_account_replay_persistence_failed")
+                # Copy only durable book fields; retain runtime dependencies,
+                # event sink, risk policy and execution configuration.
+                for field in (
+                    "_initial_cash", "_cash", "_starting_cash_resolved", "Portfolio", "Securities",
+                    "_instrument_positions", "_realized_pnl", "_total_costs", "_fill_count",
+                    "_first_fill_at", "_last_fill_at", "_ledger_started_at", "_active_episodes",
+                    "_paper_account", "_binding_lineage", "_performance_binding_id", "_fill_replay",
+                    "_performance_window_state",
+                ):
+                    setattr(self, field, getattr(replay, field))
+            else:
+                # Keep the live cash/PnL/marks and outboxes. Adoption only
+                # changes ownership after validating forward lineage.
+                if ids[-1] != self._performance_binding_id and self._pending_performance_pair:
+                    raise ValueError("paper_account_adoption_has_pending_performance_pair")
+                checkpoint = (self._paper_account, self._binding_lineage,
+                              self._performance_binding_id, self._instrument_positions)
+                rekeyed = {}
+                for (_old, underlying, instrument), position in self._instrument_positions.items():
+                    key = (ids[-1], underlying, instrument)
+                    if key in rekeyed:
+                        raise ValueError("paper_account_instrument_position_collision")
+                    rekeyed[key] = dict(position, persona_binding_id=ids[-1])
+                self._paper_account = identity
+                self._binding_lineage = ids
+                self._performance_binding_id = ids[-1]
+                self._instrument_positions = rekeyed
+                if not self._persist_state():
+                    (self._paper_account, self._binding_lineage,
+                     self._performance_binding_id, self._instrument_positions) = checkpoint
+                    raise ValueError("paper_account_adoption_persistence_failed")
+            self._state_binding_error = None
+            return True
+        except (ValueError, TypeError, KeyError) as exc:
+            self._state_binding_error = str(exc)
+            return False
+
+    @classmethod
+    def _replay_account_fills(
+        cls, identity: dict[str, str], binding_ids: list[str],
+        events: list[Any], initial_cash: Any,
+    ) -> PaperExecutionAlgorithm:
+        starting_cash = _finite_float(initial_cash, field="paper_account_recorded_starting_cash", positive=True)
+        replay = cls(initial_cash=starting_cash)
+        ordered: list[tuple[datetime, str, dict[str, Any]]] = []
+        seen: set[str] = set()
+        for event in events:
+            if not isinstance(event, dict) or event.get("event_type") != "paper_fill_simulated":
+                raise ValueError("paper_account_unreadable_fill_event")
+            metadata = event.get("metadata")
+            if not isinstance(metadata, dict) or not isinstance(event.get("metrics"), dict):
+                raise ValueError("paper_account_unreadable_fill_event")
+            bid = event.get("binding_id") or event.get("runtime_binding_id")
+            if bid not in binding_ids or any(
+                event.get(key) != value for key, value in identity.items() if key != "deployment_mode"
+            ) or event.get("deployment_stage") != "paper":
+                raise ValueError("paper_account_fill_identity_mismatch")
+            if event.get("runtime_binding_id", bid) != bid or metadata.get("ledger_committed") is not True:
+                raise ValueError("paper_account_uncommitted_or_conflicting_fill")
+            eid = event.get("event_id")
+            if not isinstance(eid, str) or not eid.strip() or eid in seen:
+                raise ValueError("paper_account_duplicate_or_missing_fill_event_id")
+            seen.add(eid)
+            _, stamp = _parse_ledger_timestamp(event.get("created_at"), field="paper_account_fill_time")
+            ordered.append((stamp, eid, event))
+        ordered.sort(key=lambda item: (item[0], item[1]))
+        local_counts: dict[str, int] = {}
+        replay._replay_event_ids = []
+        if ordered:
+            replay._ledger_started_at = ordered[0][2]["created_at"]
+        for _at, eid, event in ordered:
+            metadata, metrics = event["metadata"], event.get("metrics") or {}
+            bid = event.get("binding_id") or event.get("runtime_binding_id")
+            local_counts[bid] = local_counts.get(bid, 0) + 1
+            expected = replay._fill_count + 1 if metadata.get("paper_account") else local_counts[bid]
+            count = metadata.get("ledger_fill_count")
+            if isinstance(count, bool) or not isinstance(count, int) or count != expected:
+                raise ValueError("paper_account_committed_fill_sequence_gap")
+            if metadata.get("paper_account") not in (None, identity):
+                raise ValueError("paper_account_fill_account_mismatch")
+            # Futures need settlement/margin events too: refusing them is safer
+            # than inventing a cash-share book from a derivative fill.
+            if metadata.get("kind") == "stock_future":
+                raise ValueError("paper_account_futures_recovery_requires_settlement_history")
+            symbol = metadata.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError("paper_account_fill_symbol_missing")
+            quantity = _finite_float(metrics.get("fill_quantity"), field="paper_account_fill_quantity")
+            price = _finite_float(metrics.get("fill_price"), field="paper_account_fill_price", positive=True)
+            if quantity == 0:
+                raise ValueError("paper_account_zero_fill_quantity")
+            if replay._taiwan_underlying_key(symbol) is not None and any(
+                key not in metadata for key in ("fee", "tax")
+            ):
+                raise ValueError("paper_account_fill_costs_missing")
+            costs = 0.0
+            for key in ("fee", "tax"):
+                value = _finite_float(metadata.get(key, 0.0), field=f"paper_account_fill_{key}")
+                if value < 0:
+                    raise ValueError("paper_account_negative_fill_cost")
+                costs += value
+            replay._performance_binding_id = binding_ids[-1]
+            replay._paper_account = identity
+            replay._current_signal_metadata = dict(metadata)
+            # Instrument positions are account positions after adoption.
+            replay._current_signal_metadata["persona_binding_id"] = binding_ids[-1]
+            previous = replay._holding(replay._resolve_holding_symbol(symbol)).Quantity
+            replay._commit_fill(
+                symbol, next_quantity=previous + quantity,
+                next_cash=replay._cash - quantity * price - costs,
+                cost_delta=costs, execution_price=price,
+                price_as_of=event["created_at"], price_source="committed_paper_fill_replay",
+            )
+            replay._first_fill_at = ordered[0][2]["created_at"]
+            replay._last_fill_at = event["created_at"]
+            replay._replay_event_ids.append(eid)
+        return replay
 
     def _rekey_default_instrument_positions(self, binding_id: str) -> None:
         if not binding_id or binding_id == "default":
@@ -6542,6 +6793,18 @@ class PaperExecutionAlgorithm:
             self._pending_performance_pair = pending_performance_pair
             self._pending_fill_publications = restored_publications
             self._performance_binding_id = normalized_binding_id or None
+            if "paper_account" in payload:
+                account = payload["paper_account"]
+                lineage = payload.get("binding_lineage")
+                if (not isinstance(account, dict) or paper_account_identity(account) != account
+                        or not isinstance(lineage, list) or not lineage or len(lineage) > 4096
+                        or not all(isinstance(item, str) and item for item in lineage)
+                        or len(set(lineage)) != len(lineage)
+                        or lineage[-1] != normalized_binding_id):
+                    raise ValueError("paper_account_ledger_metadata_invalid")
+                self._paper_account = dict(account)
+                self._binding_lineage = list(lineage)
+                self._fill_replay = payload.get("fill_replay")
             if self._performance_binding_id is None:
                 self._loaded_state_missing_binding_id = True
                 self._state_binding_error = (
@@ -6613,6 +6876,9 @@ class PaperExecutionAlgorithm:
             "futures_mark_diagnostic": self._last_futures_mark_diagnostic,
             "settled_futures_contracts": sorted(self._settled_futures_contracts),
         }
+        if self._paper_account is not None:
+            payload.update(paper_account=self._paper_account, binding_lineage=self._binding_lineage,
+                           fill_replay=self._fill_replay)
         try:
             serialized = json.dumps(payload, sort_keys=True, allow_nan=False)
             atomic_write_text(self._state_path, serialized)

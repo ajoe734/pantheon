@@ -70,7 +70,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import fcntl
 
-from services.execution.lean_runtime.paper_runtime import _extract_verified_bridge
+from services.execution.lean_runtime.paper_runtime import (
+    _extract_verified_bridge, paper_account_identity, paper_account_state_filename,
+)
 from services.foundation.reliable_delivery import atomic_write_text, sweep_stale_temp_siblings
 from services.runtime_auth import RuntimeManagerAuthConfig, resolve_runtime_manager_auth
 
@@ -1349,7 +1351,25 @@ class PaperFleetReconciler:
             # are intentionally kept so MemberVirtualBooks can lazily carry in
             # recorded marks after a binding replacement; new books live under
             # member-books/ so no new per-binding book file is written.
-            targets = [state, outbox]
+            # A retired publication is not a retired account. In particular,
+            # protect the legacy ledger until the account file proves it has
+            # adopted this binding. A live successor may not have started yet.
+            # The shared account file is never a per-binding cleanup target.
+            adopted = False
+            try:
+                account_state = root / paper_account_state_filename(binding)
+                account = json.loads(account_state.read_text(encoding="utf-8"))
+                adopted = (
+                    isinstance(account, dict)
+                    and account.get("schema_version") == "paper_performance_ledger.v1"
+                    and account.get("paper_account") == paper_account_identity(binding)
+                    and binding_id in account.get("binding_lineage", [])
+                )
+            except (OSError, ValueError, TypeError):
+                pass
+            targets = [outbox]
+            if adopted:
+                targets.append(state)
             for target in targets:
                 sweep_stale_temp_siblings(target)
                 for extra in (

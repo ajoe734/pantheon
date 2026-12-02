@@ -3104,6 +3104,114 @@ class PaperExecutionInputHardeningTest(unittest.TestCase):
             )
 
 
+class PaperAccountCarryTest(unittest.TestCase):
+    @staticmethod
+    def bindings():
+        identity = {"tenant_id": "tenant-a", "runtime_id": "runtime-a",
+                    "capital_pool_id": "pool-a", "deployment_mode": "paper"}
+        return [
+            dict(identity, binding_id="old", status="retired", replacement_binding_id="new"),
+            dict(identity, binding_id="new", status="active", metadata={
+                "replacement_kind": "forward", "replacement_parent_binding_id": "old"}),
+        ]
+
+    @classmethod
+    def fill(cls, eid, bid, number, quantity, price, minute):
+        identity = cls.bindings()[0]
+        return {
+            "event_id": eid, "event_type": "paper_fill_simulated", "binding_id": bid,
+            "tenant_id": identity["tenant_id"], "runtime_id": identity["runtime_id"],
+            "capital_pool_id": identity["capital_pool_id"], "deployment_stage": "paper",
+            "created_at": f"2026-12-01T10:{minute:02d}:00Z",
+            "metadata": {"symbol": "2330.TW", "ledger_committed": True,
+                         "ledger_fill_count": number, "fee": 0, "tax": 0},
+            "metrics": {"fill_quantity": quantity, "fill_price": price},
+        }
+
+    def test_forward_replacement_carries_book_and_sell_closes_long(self):
+        bindings = self.bindings()
+        first = self.fill("first", "old", 1, 6, 100, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "account.json")
+            old = PaperExecutionAlgorithm(initial_cash=100000, state_path=path)
+            self.assertTrue(old.BindPerformanceAccount(bindings[0], [bindings[0]], history={
+                "complete": True, "events": [first], "initial_cash": 100000}))
+            before = old.performance_ledger()
+            successor = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(successor.BindPerformanceAccount(bindings[1], bindings, history={
+                "complete": True, "events": [first], "initial_cash": 100000}),
+                successor.performance_ledger()["state_binding_error"])
+            after = successor.performance_ledger()
+            for key in ("cash", "positions", "realized_pnl", "total_costs", "fill_count"):
+                self.assertEqual(after[key], before[key])
+            self.assertEqual(after["binding_lineage"], ["old", "new"])
+            successor._commit_fill("2330.TW", next_quantity=0, next_cash=100060,
+                                   execution_price=110)
+            ledger = successor.performance_ledger()
+            self.assertEqual(ledger["positions"], [])
+            self.assertEqual(ledger["fill_count"], 2)
+            self.assertEqual(ledger["realized_pnl"], 60)
+            self.assertFalse(successor.instrument_positions)
+            self.assertEqual(len(successor._instrument_positions), 1)
+            reloaded = PaperExecutionAlgorithm(state_path=path)
+            self.assertIsNone(reloaded.performance_ledger()["state_load_error"])
+            self.assertEqual(reloaded.performance_ledger()["binding_lineage"], ["old", "new"])
+
+    def test_missing_and_short_ledger_replay_all_bindings_including_new_fill(self):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        bindings = self.bindings()
+        events = [self.fill("first", "old", 1, 6, 100, 1),
+                  self.fill("close", "new", 2, -6, 110, 2),
+                  self.fill("reopen", "new", 3, 6, 105, 3)]
+        account = paper_account_identity(bindings[-1])
+        for event in events[1:]:
+            event["metadata"]["paper_account"] = account
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "account.json")
+            algo = PaperExecutionAlgorithm(initial_cash=100000, state_path=path)
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history={
+                "complete": True, "events": list(reversed(events[:2])), "initial_cash": 100000}))
+            self.assertEqual(algo.performance_ledger()["cash"], 100060)
+            short = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(short.BindPerformanceAccount(bindings[-1], bindings, history={
+                "complete": True, "events": list(reversed(events)), "initial_cash": 100000}),
+                short.performance_ledger()["state_binding_error"])
+            ledger = short.performance_ledger()
+            self.assertEqual(ledger["cash"], 99430)
+            self.assertEqual({item["symbol"]: item["quantity"] for item in ledger["positions"]},
+                             {"2330.TW": 6})
+            self.assertEqual(ledger["realized_pnl"], 60)
+            self.assertEqual(ledger["fill_count"], 3)
+            self.assertEqual(ledger["fill_replay"], {
+                "event_count": 3, "first_event_id": "first", "last_event_id": "reopen"})
+
+    def test_gap_unreadable_and_unverified_identity_leave_original_bytes(self):
+        bindings = self.bindings()
+        fill = self.fill("first", "old", 1, 6, 100, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "account.json"
+            algo = PaperExecutionAlgorithm(initial_cash=100000, state_path=str(path))
+            self.assertTrue(algo.BindPerformanceAccount(bindings[0], [bindings[0]], history={
+                "complete": True, "events": [fill], "initial_cash": 100000}))
+            original = path.read_bytes()
+            cases = []
+            for field, value in (("runtime_id", "other"), ("capital_pool_id", "other"),
+                                 ("tenant_id", "other"), ("deployment_mode", "live")):
+                cases.append(([bindings[0], dict(bindings[1], **{field: value})], [fill]))
+            cases.append(([bindings[0], dict(bindings[1], metadata={})], [fill]))
+            cases.append((bindings, [dict(fill, metrics=[])]))
+            cases.append((bindings, [dict(fill, metadata=dict(fill["metadata"], ledger_fill_count=2))]))
+            for catalog, events in cases:
+                with self.subTest(catalog=catalog, events=events):
+                    candidate = PaperExecutionAlgorithm(state_path=str(path))
+                    self.assertFalse(candidate.BindPerformanceAccount(catalog[-1], catalog, history={
+                        "complete": True, "events": events, "initial_cash": 100000}))
+                    self.assertTrue(candidate.performance_ledger()["state_binding_error"])
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(candidate.performance_ledger()["positions"],
+                                     [{"symbol": "2330.TW", "quantity": 6, "price": 100}])
+
+
 class PaperLedgerLoadHardeningTest(unittest.TestCase):
     @staticmethod
     def _valid_payload() -> dict:
