@@ -13,7 +13,7 @@
     "write_call": "PREPARE_DATASET_PY in scripts/deploy_nonprod_vm.sh: POST /api/source-ingest/connectors -> configure_connector -> runtime._configure_connector -> _register_or_validate_connector -> connector_store.upsert_config",
     "cold_runtime": "SourceIngestionRuntime initializes an empty IngestManager and separately loads JsonlConfiguredConnectorStore. Before this fix registration only checked manager.get_connector; if empty it registered the incoming bare adapter without comparing the persisted marked connector. _configure_connector then persisted that bare object. The API authorization fence had correctly read the persisted controller marker before the write; the next schedule PUT read the overwritten record and took the unchanged tenant guard, which rejects its absent tenant.",
     "source_class": "The prepare adapter inherits metadata.source_class=research_grade from FinMindTaiwanDatasetAdapter. It is a fingerprint of the bare adapter write, not an authorization fix. No descriptive fields are ignored by the strict comparison. A genuinely different stored source_class (including absent versus present) is refused without a write.",
-    "december_1": "Run 46630518286 used ordinary bounded source-ingest-scheduler ticks before fundamentals (scheduler tick 1 log at 11:16:38Z, broker prepare at 11:17:19Z and broker accepted at 11:17:53Z). controller_worker.run_controller_once reconciles the full desired persona snapshot before applying exclusive pull selection; the reconciler loads existing connectors into manager. Thus the later bare fundamentals POST found the marked connector in the warm manager and returned it. Monthly prepare succeeded at 11:19:52Z, quarterly at 11:21:06Z, valuation at 11:21:55Z; all three were accepted. This was incidental cache warming, not durable protection.",
+    "december_1": "Code-based inference from the observed execution order (manager contents were not instrumented on hosted): Run 46630518286 used ordinary bounded source-ingest-scheduler ticks before fundamentals (scheduler tick 1 log at 11:16:38Z, broker prepare at 11:17:19Z and broker accepted at 11:17:53Z). controller_worker.run_controller_once reconciles the full desired persona snapshot before applying exclusive pull selection; the reconciler loads existing connectors into manager. Thus the later bare fundamentals POST found the marked connector in the warm manager and returned it. Monthly prepare succeeded at 11:19:52Z, quarterly at 11:21:06Z, valuation at 11:21:55Z; all three were accepted. This was incidental cache warming, not durable protection.",
     "december_2": "Run 46865160572 entered a newly recreated bounded runtime at 10:56:28Z. Other profiles were already_fresh; the new broker whole_market_per_symbol branch returns before prepare and the one-shot source-ingest-scheduler. No earlier normal tick warmed fundamentals in manager. The fundamentals POSTs therefore hit the empty-manager path, overwrote ownership, then schedule PUT failed at 11:06:00Z (monthly), 11:06:32Z (quarterly), 11:07:02Z (valuation)."
   },
   "evidence_sources": [
@@ -78,48 +78,45 @@
     ]
   },
   "validation": {
-    "baseline": {
-      "command": "PYTHONPATH=. /tmp/finmind-marker-venv/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py -q",
-      "revision": "39acda89b (regression anchor; runtime identical to source_baseline)",
-      "exit_code": 1,
-      "result": "34 failed, 46 passed in 22.39s; six cold/stale ownership regressions plus 28 cold contract-difference regressions",
-      "environment": "preliminary isolated venv (superseded by provisioned checks)"
-    },
-    "focused": {
-      "command": "PYTHONPATH=. /tmp/finmind-marker-venv/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py -q",
-      "exit_code": 0,
-      "result": "84 passed in 25.15s",
-      "environment": "preliminary isolated venv (superseded by provisioned checks)"
-    },
-    "regression": {
-      "command": "PYTHONPATH=. /tmp/finmind-marker-venv/bin/python -m pytest services/source_ingestion/tests/test_persona_source_reconciler.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_external_source_connectors.py -q",
-      "exit_code": 0,
-      "result": "102 passed in 31.61s",
-      "environment": "preliminary isolated venv (superseded by provisioned checks)"
-    },
-    "service": {
-      "command": "PYTHONPATH=. /tmp/finmind-marker-venv/bin/python -m pytest services/source_ingestion/test_service.py services/source_ingestion/tests/test_multi_process_source_reconciliation.py -q",
-      "exit_code": 0,
-      "result": "42 passed, 2 skipped in 24.36s",
-      "environment": "preliminary isolated venv (superseded by provisioned checks)"
-    },
     "environment": {
       "provision": "python3 scripts/dev/provision_python_distribution.py",
       "dependency_python": "supervisor-provided PANTHEON_DEPENDENCY_PYTHON",
       "interpreter": ".venv-pantheon/bin/python",
-      "check": "python3 scripts/dev/provision_python_distribution.py --check-only (exit 0; imports verified from foreign cwd with no PYTHONPATH)",
-      "note": "Earlier isolated-venv checks below are preliminary; authoritative verification uses repository provisioning and no PYTHONPATH."
+      "check": "python3 scripts/dev/provision_python_distribution.py --check-only (exit 0; imports verified from foreign cwd with no PYTHONPATH)"
     },
     "provisioned_baseline": {
       "command": "env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python /tmp/finmind-marker-baseline-provisioned.py",
       "method": "Extract _register_or_validate_connector verbatim from source_baseline using ast; bind it to SourceIngestionRuntime in an isolated Python process; pytest.main([services/source_ingestion/tests/test_refresh_connector_reregistration.py, -q, --tb=no]). No checkout changes. Final 84-case test file used.",
       "exit_code": 1,
-      "result": "37 failed, 47 passed in 26.30s: six cold/stale ownership failures, three historical source_class overwrite failures, 28 cold strict-contract refusals skipped by baseline."
+      "result": "37 failed, 47 passed in 26.30s: six cold/stale ownership failures, three historical source_class overwrite failures, 28 cold strict-contract refusals skipped by baseline.",
+      "integration_note": "The baseline registration method is AST-identical on integration_base; restoring it in the isolated baseline process also reproduces the current dev registration defect."
     },
     "provisioned_source": {
       "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_persona_source_reconciler.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_external_source_connectors.py services/source_ingestion/test_service.py services/source_ingestion/tests/test_multi_process_source_reconciliation.py -q",
       "exit_code": 0,
       "result": "228 passed, 2 skipped in 90.21s"
+    },
+    "provisioned_deploy": {
+      "command": "env -u PYTHONPATH timeout 1200 .venv-pantheon/bin/python -m pytest scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py -q",
+      "exit_code": 0,
+      "result": "484 passed, 2 skipped in 767.21s",
+      "tested_base": "cd44cd5a1f3b17584f82145e2de076ab26edb95b",
+      "integration_note": "scripts/deploy_nonprod_vm.sh, scripts/test_deploy_nonprod_vm.py and scripts/test_dev_tw_market_refresh.py are byte-identical between source_baseline and integration_base."
+    },
+    "integrated_source": {
+      "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_persona_source_reconciler.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_external_source_connectors.py services/source_ingestion/test_service.py services/source_ingestion/tests/test_multi_process_source_reconciliation.py services/source_ingestion/tests/test_source_observed_from_runs.py -q",
+      "exit_code": 0,
+      "result": "276 passed, 2 skipped in 95.73s",
+      "tested_base": "8196220a026d4f81bf67b625d9b238d421ad485c",
+      "composition": "Includes the newly merged source observed-state runtime tests after rebasing onto current dev; coordinator incident record retained in the resolved RC2 register row."
+    },
+    "static": {
+      "commands": [
+        "git diff --check origin/dev..HEAD",
+        "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id TW-FINMIND-FUNDAMENTALS-BARE-REGISTRATION-DROPS-MARKER-20261202",
+        "python3 -m json.tool docs/deployment/evidence/TW-FINMIND-FUNDAMENTALS-BARE-REGISTRATION-DROPS-MARKER-20261202/evidence.json"
+      ],
+      "exit_code": 0
     }
   },
   "runtime_budget": {
@@ -249,5 +246,6 @@
       "class": "existing connector_config.jsonl storage-manifest entries",
       "finding": "Existing config journal total cap/cleanup and hosted growth remain unverified; no new writer or larger write count from this fix."
     }
-  ]
+  ],
+  "integration_base": "8196220a026d4f81bf67b625d9b238d421ad485c"
 }
