@@ -80,6 +80,26 @@ class InventoryTests(unittest.TestCase):
             p.write_text(json.dumps({"generated_on": "2026-12-01", "week": "x"}))
             self.assertEqual(inv.staleness(p, TODAY)["status"], "fresh")
 
+    def test_deployed_receipt_readback(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertEqual(inv.deployed_readback(None, root, TODAY)["reason"], "no_receipt_given")
+            self.assertEqual(inv.deployed_readback(Path("x.json"), root, TODAY)["reason"], "receipt_missing")
+            (root / "bad.json").write_text("{}")
+            self.assertTrue(inv.deployed_readback(Path("bad.json"), root, TODAY)["reason"]
+                            .startswith("receipt_unparseable"))
+            rec = {"observed_at": "2026-12-01T03:23:08+00:00", "probe_status": "ok",
+                   "deployed_versions": {"pantheon_sha": "a" * 40, "gateway_image_id": "sha256:f",
+                                         "gateway_openclaw_version": "OpenClaw 2026.7.1"}}
+            (root / "r.json").write_text(json.dumps(rec))
+            out = inv.deployed_readback(Path("r.json"), root, TODAY)
+            self.assertEqual(out["status"], "receipt_derived")
+            self.assertEqual(out["gateway_image_id"], "sha256:f")
+            self.assertIsNone(out["adapter_image_id"])  # absent stays explicit None
+            rec["observed_at"] = "2026-11-01T00:00:00+00:00"
+            (root / "r.json").write_text(json.dumps(rec))
+            self.assertEqual(inv.deployed_readback(Path("r.json"), root, TODAY)["status"], "stale")
+
 
 class PaginationTests(unittest.TestCase):
     def test_flatten_101_plus_alerts_across_pages(self) -> None:

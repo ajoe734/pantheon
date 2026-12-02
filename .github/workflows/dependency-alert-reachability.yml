@@ -96,6 +96,7 @@ jobs:
             --repo-root "$GITHUB_WORKSPACE" \
             --head-sha "$GITHUB_SHA" \
             --online \
+            --deployed-receipt docs/deployment/evidence/PERSONA-TOOL-P0-A-20261201/live_probe_summary.json \
             --json-output "$RUNNER_TEMP/oss-weekly-inventory.json" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           test "$(stat -c %s "$RUNNER_TEMP/oss-weekly-inventory.json")" -le 10485760

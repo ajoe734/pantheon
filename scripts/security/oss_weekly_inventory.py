@@ -177,7 +177,8 @@ def decide(comp: dict) -> str:
 
 
 def build_report(root: Path, today: dt.date, fetch: Fetcher | None, head_sha: str,
-                 max_lookups: int, owners_hint: str = "see OSS_INTEGRATION_CHECKLIST.md") -> dict:
+                 max_lookups: int, owners_hint: str = "see OSS_INTEGRATION_CHECKLIST.md",
+                 receipt: Path | None = None) -> dict:
     files, comps = scan_python(root)
     images, actions = scan_images(root), scan_actions(root)
     # one lookup per distinct package; constraints are the shared baseline
@@ -213,13 +214,46 @@ def build_report(root: Path, today: dt.date, fetch: Fetcher | None, head_sha: st
         "lock_files": files,
         "counts": {"python_components": len(comps), "images": len(images),
                    "actions": len(actions), "lock_files": len(files)},
-        "unavailable": ["deployed_digest_readback (needs P0-A receipt)",
-                        "frontend npm lock (execute-plans repo owner)",
+        "unavailable": ["frontend npm lock (execute-plans repo owner)",
                         "inline pip installs not enumerated"],
+        "deployed": deployed_readback(receipt, root, today),
         "truncated": False,
         "components": comps, "images": images, "actions": actions,
     }
     return enforce_cap(report)
+
+
+RECEIPT_KEYS = ("pantheon_sha", "deployment_id", "gateway_image_id", "adapter_image_id",
+                "gateway_openclaw_version", "adapter_openclaw_cli_version",
+                "gateway_upstream_commit_label", "gateway_config_image")
+
+
+def deployed_readback(receipt: Path | None, root: Path, today: dt.date) -> dict:
+    """Receipt-derived deployed runner/digest readback (P0-A live probe summary).
+
+    This is a committed receipt, not a live query: age is reported and anything
+    older than the staleness window is marked stale rather than trusted.
+    """
+    if receipt is None:
+        return {"status": "unavailable", "reason": "no_receipt_given"}
+    path = receipt if receipt.is_absolute() else root / receipt
+    if not path.is_file():
+        return {"status": "unavailable", "reason": "receipt_missing", "source": str(receipt)}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        dv = data["deployed_versions"]
+        observed = dt.datetime.fromisoformat(data["observed_at"]).date()
+    except (ValueError, KeyError, TypeError) as exc:
+        return {"status": "unavailable", "reason": f"receipt_unparseable:{type(exc).__name__}",
+                "source": str(receipt)}
+    age = (today - observed).days
+    out = {"status": "stale" if age > STALE_AFTER_DAYS else "receipt_derived",
+           "source": str(receipt), "schema": data.get("schema_version"),
+           "observed_at": data["observed_at"], "age_days": age,
+           "probe_status": data.get("probe_status"),
+           "pin_checks": data.get("pin_checks", {})}
+    out.update({k: dv.get(k) for k in RECEIPT_KEYS})
+    return out
 
 
 def enforce_cap(report: dict, cap: int = MAX_BYTES) -> dict:
@@ -258,6 +292,11 @@ def to_markdown(report: dict) -> str:
              f"- truncated: {report['truncated']}",
              "- dispositions: " + ", ".join(f"{k}={v}" for k, v in sorted(disp.items())),
              "- unavailable: " + "; ".join(report["unavailable"])]
+    d = report.get("deployed", {})
+    lines.append(f"- deployed readback: {d.get('status')} "
+                 + (f"(sha `{str(d.get('pantheon_sha'))[:12]}`, gateway {d.get('gateway_openclaw_version')}, "
+                    f"age {d.get('age_days')}d, source {d.get('source')})" if d.get("source") and "age_days" in d
+                    else f"({d.get('reason')})"))
     return "\n".join(lines)
 
 
@@ -269,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--online", action="store_true", help="query allowlisted registries")
     p.add_argument("--max-lookups", type=int, default=400)
     p.add_argument("--json-output", type=Path)
+    p.add_argument("--deployed-receipt", type=Path,
+                   help="P0-A live_probe_summary.json (repo-relative) for deployed runner/digest readback")
     p.add_argument("--check-staleness", type=Path, help="previous report path; exit 3 if missing/stale")
     a = p.parse_args(argv)
     today = dt.date.fromisoformat(a.today) if a.today else dt.datetime.now(dt.timezone.utc).date()
@@ -277,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(s))
         return 0 if s["status"] == "fresh" else 3
     report = build_report(a.repo_root.resolve(), today, http_json if a.online else None,
-                          a.head_sha, a.max_lookups)
+                          a.head_sha, a.max_lookups, receipt=a.deployed_receipt)
     print(to_markdown(report))
     if a.json_output:
         a.json_output.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
