@@ -104,11 +104,17 @@ class ReadSnapshots:
                 self.bytes -= size
 
     def lookup(self, key):
-        """Nonblocking last-good lookup; neither TTL nor FIFO order is extended."""
+        """Last-good lookup without joining in-flight reads or extending TTL/FIFO."""
         with self.lock:
             self._prune(self.clock())
             entry = self.entries.get(key)
             return entry[1] if entry is not None else None
+
+    def discard(self, key):
+        with self.lock:
+            old = self.entries.pop(key, None)
+            if old is not None:
+                self.bytes -= old[2]
 
     def remember(self, key, value):
         """Retain an explicitly successful read without suppressing fresh reads.

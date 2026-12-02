@@ -101,9 +101,10 @@ def _auth_headers(tenant: str = "tenant-a") -> Dict[str, str]:
 def inbox_meetings_stack(monkeypatch: pytest.MonkeyPatch):
     # Each application fixture starts with the empty process memory of a new
     # BFF instance; tests must not inherit a previous caller's successful read.
-    monkeypatch.setattr(meetings_client, "_INBOX_MEETING_SNAPSHOTS", meetings_client.ReadSnapshots(
-        entries=64, bytes_limit=8 * 1024 * 1024, ttl=600.0, ttl_limit=600.0,
-    ))
+    if hasattr(meetings_client, "_INBOX_MEETING_SNAPSHOTS"):
+        monkeypatch.setattr(meetings_client, "_INBOX_MEETING_SNAPSHOTS", meetings_client.ReadSnapshots(
+            entries=64, bytes_limit=8 * 1024 * 1024, ttl=600.0, ttl_limit=600.0,
+        ))
     monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
     monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", SECRET)
     monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", "")
@@ -886,3 +887,202 @@ def test_late_research_retains_slot_until_finished_then_reuses_it(parallel_owner
     assert third.status_code == 200, third.text
     assert third.json()["meta"]["surfaces"]["meetings"]["surfaces"]["research"]["status"] == "ok"
     _assert_owner_items(third)
+
+
+def _meeting_surface(response):
+    assert response.status_code == 200, response.text
+    return response.json()["meta"]["surfaces"]["meetings"]
+
+
+def _force_contributor_timeout(service, monkeypatch):
+    def readers(*args, **kwargs):
+        def timed_out():
+            raise TimeoutError("meetings contributor timed out")
+        return {"meetings": timed_out}
+    monkeypatch.setattr(service, "_human_inbox_contributor_readers", readers)
+
+
+def test_last_good_complete_read_then_contributor_timeout(parallel_owners_stack, monkeypatch):
+    client, service, _, _ = parallel_owners_stack
+    first = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+    _assert_owner_items(first)
+    first_surface = _meeting_surface(first)
+    _force_contributor_timeout(service, monkeypatch)
+    response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+    # Real incident REVIEW row plus full owner-contract Research ticket survive.
+    _assert_owner_items(response)
+    surface = _meeting_surface(response)
+    assert surface["status"] == "degraded"
+    assert surface["reason"] == "read_timeout"
+    assert surface["staleness"]["served_from"] == "cache"
+    for owner in ("consultation", "research"):
+        assert surface["surfaces"][owner]["staleness"] == {
+            "served_from": "cache", "last_known_at": first_surface["surfaces"][owner]["snapshot_at"]}
+    assert surface["staleness"]["last_known_at"] == min(
+        first_surface["surfaces"][owner]["snapshot_at"] for owner in ("consultation", "research"))
+    assert response.json()["meta"]["partial"] is True
+
+
+def test_last_good_research_timeout_keeps_fresh_consultation(parallel_owners_stack, monkeypatch):
+    client, _, state, controls = parallel_owners_stack
+    first = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+    _assert_owner_items(first)
+    first_surface = _meeting_surface(first)
+    # A resolved consultation row must disappear on a successful fresh read,
+    # while only the slow Research owner borrows its prior complete read.
+    state["meetings"][0]["operator_review"] = {
+        "status": "reviewed", "note": "Acknowledged", "reviewed_by": "op-inbox",
+        "reviewed_at": "2026-12-02T23:00:00Z"}
+    controls["blocked_owners"] = {"research"}
+    monkeypatch.setenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", "0.3")
+    response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+    _assert_owner_items(response, review=False)
+    surface = _meeting_surface(response)
+    assert surface["status"] == "degraded"
+    assert surface["surfaces"]["consultation"]["status"] == "ok"
+    assert "staleness" not in surface["surfaces"]["consultation"]
+    assert surface["surfaces"]["research"]["reason"] == "read_timeout:list_research_ticket_page"
+    assert surface["staleness"] == {
+        "served_from": "cache", "last_known_at": first_surface["surfaces"]["research"]["snapshot_at"]}
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_last_good_window_and_empty_timeout_metadata(parallel_owners_stack, monkeypatch, expired):
+    client, service, _, _ = parallel_owners_stack
+    clock = [1000.0]
+    pool = meetings_client._INBOX_MEETING_SNAPSHOTS
+    monkeypatch.setattr(pool, "clock", lambda: clock[0])
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()))
+    clock[0] += 601 if expired else 599
+    _force_contributor_timeout(service, monkeypatch)
+    response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+    _assert_owner_items(response, review=not expired, action=not expired)
+    surface = _meeting_surface(response)
+    assert surface["staleness"]["served_from"] == ("unavailable" if expired else "cache")
+    if expired:
+        assert surface["staleness"]["last_known_at"] is None
+        assert len(pool.entries) == 0
+
+
+@pytest.mark.parametrize("changed", ["tenant", "actor", "roles", "credential"])
+def test_last_good_scope_isolation(parallel_owners_stack, monkeypatch, changed):
+    client, service, _, _ = parallel_owners_stack
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()))
+    _force_contributor_timeout(service, monkeypatch)
+    claims = {"sub": "op-inbox", "roles": ["operator"], "tenant_id": "tenant-a", "exp": 4102444800}
+    if changed == "tenant":
+        claims["tenant_id"] = "tenant-b"
+    elif changed == "actor":
+        claims["sub"] = "another-operator"
+    elif changed == "roles":
+        claims["roles"] = ["viewer"]
+    else:
+        claims["exp"] -= 1
+    headers = {"Authorization": "Bearer " + encode_jwt_hs256(claims, secret=SECRET),
+               "X-Tenant-Id": claims["tenant_id"]}
+    response = client.get("/bff/management/human-inbox?source_type=meeting", headers=headers)
+    # Consultation is tenant-only; Research is caller/role/credential scoped.
+    _assert_owner_items(response, review=changed != "tenant", action=False)
+
+
+def test_last_good_consultation_failed_collection_reuses_complete_owner(budget_stack, monkeypatch):
+    import urllib.request
+    client, _, _ = budget_stack
+    first = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+    stamp = _consultation_surface(first.json())["snapshot_at"]
+    transport = urllib.request.urlopen
+    def failed(req, timeout):
+        if urlsplit(req.full_url).path == READ_PATHS["list_proposals"]:
+            raise URLError(TimeoutError("list_proposals"))
+        return transport(req, timeout=timeout)
+    monkeypatch.setattr(urllib.request, "urlopen", failed)
+    response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+    _assert_owner_items(response, action=False)
+    surface = _consultation_surface(response.json())
+    assert surface["reason"] == "read_timeout:list_proposals"
+    assert surface["staleness"] == {"served_from": "cache", "last_known_at": stamp}
+
+
+def test_last_good_snapshot_fifo_cap_bytes_and_existing_ttl(parallel_owners_stack, record_property):
+    client, _, _, _ = parallel_owners_stack
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()))
+    pool = meetings_client._INBOX_MEETING_SNAPSHOTS
+    samples = {key[1]: deepcopy(value) for key, (_, value, _) in pool.entries.items()}
+    one_meeting = samples["consultation"]
+    # Measure 100 complete projected rows per owner using real row shapes.
+    from services.control_plane.bff.core.owner_reads import _snapshot_size
+    samples = {owner: {**value, "items": [dict(deepcopy(value["items"][0]),
+        id=f"{owner}:{index}") for index in range(100)]} for owner, value in samples.items()}
+    measurements = {owner: {"json_bytes": len(json.dumps(value).encode()),
+                           "charged_bytes": _snapshot_size((("tenant-a", owner, None), value))}
+                    for owner, value in samples.items()}
+    record_property("snapshot_sizes_json", json.dumps(measurements))
+    pool.clear()
+    for index in range(64):
+        pool.remember((f"tenant-{index}", "consultation", None), deepcopy(one_meeting))
+    oldest = ("tenant-0", "consultation", None)
+    assert len(pool.entries) == 64
+    assert pool.lookup(oldest) is not None  # Hit must not change oldest-first eviction.
+    pool.remember(("tenant-64", "consultation", None), deepcopy(one_meeting))
+    assert pool.lookup(oldest) is None
+    assert len(pool.entries) == 64
+    assert pool.bytes <= pool.bytes_limit == 8 * 1024 * 1024
+    small = meetings_client.ReadSnapshots(entries=64, bytes_limit=1024, ttl=600, ttl_limit=600)
+    small.remember(oldest, samples["consultation"])
+    assert small.lookup(oldest) is None  # Oversized entry is never retained.
+    # At full row size the byte cap may evict before the count cap.
+    pool.clear()
+    for index in range(65):
+        pool.remember((f"tenant-{index}", "consultation", None), deepcopy(samples["consultation"]))
+    assert 0 < len(pool.entries) <= 64
+    assert pool.bytes <= pool.bytes_limit
+    assert meetings_client.ReadSnapshots(ttl=600).ttl == 30
+    assert meetings_client.ReadSnapshots().ttl == 10
+
+
+def test_pending_contributor_uses_cache_without_waiting_for_late_result(parallel_owners_stack, monkeypatch):
+    client, service, _, _ = parallel_owners_stack
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()))
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    def readers(*args, **kwargs):
+        def pending():
+            entered.set()
+            try:
+                assert release.wait(timeout=10)
+                return [], {"status": "ok"}
+            finally:
+                finished.set()
+        return {"meetings": pending}
+    monkeypatch.setattr(service, "_human_inbox_contributor_readers", readers)
+    monkeypatch.setenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", "0.2")
+    try:
+        response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+        assert entered.is_set() and not finished.is_set()
+        _assert_owner_items(response)
+        assert _meeting_surface(response)["reason"] == "read_timeout"
+        frozen = response.json()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10)
+    assert response.json() == frozen
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_research_denial_invalidates_last_good_scope(parallel_owners_stack, monkeypatch, status):
+    client, service, _, controls = parallel_owners_stack
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()))
+    controls["research_status"] = status
+    response = client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers())
+    _assert_owner_items(response, action=False)
+    assert _meeting_surface(response)["surfaces"]["research"]["status"] == "denied"
+    _force_contributor_timeout(service, monkeypatch)
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()), action=False)
+
+
+def test_successful_empty_owner_read_replaces_old_pending_rows(parallel_owners_stack, monkeypatch):
+    client, service, state, _ = parallel_owners_stack
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()))
+    state.update(meetings=[], proposals=[], catalogue={"types": [], "schedule": [], "refusals": []})
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()), review=False)
+    _force_contributor_timeout(service, monkeypatch)
+    _assert_owner_items(client.get("/bff/management/human-inbox?source_type=meeting", headers=_auth_headers()), review=False)

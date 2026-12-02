@@ -358,7 +358,7 @@ INBOX_MEETINGS_SURFACE_FIXTURE = {
 }
 
 
-def _check_with_meetings_surface(surface: dict) -> dict:
+def _check_with_meetings_surface(surface: dict, *, include_item: bool = True) -> dict:
     """Keep the recorded REVIEW meeting valid, varying only inbox metadata."""
     detail = copy.deepcopy(LEGACY_CHENGCHUAN_MT1_FIXTURE)
     detail.update(operator_review=None, synthesis_unreadable_reason="unknown", evidence_refs=[])
@@ -380,7 +380,7 @@ def _check_with_meetings_surface(surface: dict) -> dict:
         if path == probe.MEETINGS_PATH:
             return {"status": "ok", "items": [copy.deepcopy(LEGACY_CHENGCHUAN_MT1_FIXTURE)]}
         if path == probe.INBOX_MEETINGS_PATH:
-            return {"data": {"items": [inbox_item]}, "meta": {"surfaces": {"meetings": surface}}}
+            return {"data": {"items": [inbox_item] if include_item else []}, "meta": {"surfaces": {"meetings": surface}}}
         if path == f"/bff/management/meetings/{LEGACY_USER_MEETING_ID}":
             return {"status": "ok", "data": detail}
         raise AssertionError(f"Unexpected path: {path}")
@@ -668,3 +668,57 @@ def test_isolated_dev_acceptance_write_and_readback_leaves_legacy_user_meeting_u
     assert [i["id"] for i in inbox_after] == [f"meeting_review:{LEGACY_USER_MEETING_ID}"]
     # Two probe reads and the final reload each perform one bounded owner read.
     assert len(research_calls) == 3
+
+
+@pytest.mark.parametrize("failed_owner", ["consultation", "research", "contributor"])
+def test_probe_accepts_listed_last_good_meetings_and_reports_failed_read(failed_owner):
+    from datetime import datetime, timezone
+    stamp = datetime.now(timezone.utc).isoformat()
+    stale = {"served_from": "cache", "last_known_at": stamp}
+    surface = copy.deepcopy(INBOX_MEETINGS_SURFACE_FIXTURE)
+    surface.update(status="degraded", staleness=stale)
+    surface["surfaces"] = {"consultation": {"status": "ok"}, "research": {"status": "ok"}}
+    if failed_owner == "contributor":
+        surface.update(reason="read_timeout")
+        for owner in surface["surfaces"]:
+            surface["surfaces"][owner] = {"status": "degraded", "reason": "read_timeout", "staleness": stale}
+    else:
+        reason = "read_timeout:list_proposals" if failed_owner == "consultation" else "read_timeout:list_research_ticket_page"
+        surface["surfaces"][failed_owner] = {"status": "degraded", "reason": reason, "staleness": stale}
+    report = _check_with_meetings_surface(surface)
+    assert report["passed"] is True
+    assert report["results"] == {LEGACY_USER_MEETING_ID: "pending_review"}
+    assert report["inbox_meetings"]["served_from"] == "cache"
+    assert report["inbox_meetings"]["last_known_at"] == stamp
+    assert "read_timeout" in report["inbox_meetings"]["failed_read"]
+
+
+@pytest.mark.parametrize("invalid", ["expired", "future", "malformed", "missing", "uncached_owner"])
+def test_probe_rejects_invalid_cache_windows_and_uncached_failures(invalid):
+    from datetime import datetime, timezone, timedelta
+    stamp = datetime.now(timezone.utc)
+    if invalid == "expired":
+        stamp -= timedelta(seconds=601)
+    elif invalid == "future":
+        stamp += timedelta(seconds=60)
+    stale = {"served_from": "cache", "last_known_at": stamp.isoformat()}
+    if invalid == "malformed":
+        stale["last_known_at"] = "unknown"
+    elif invalid == "missing":
+        stale.pop("last_known_at")
+    surface = copy.deepcopy(INBOX_MEETINGS_SURFACE_FIXTURE)
+    surface["staleness"] = stale
+    surface["surfaces"]["consultation"].update(status="degraded", staleness=stale)
+    if invalid == "uncached_owner":
+        surface["surfaces"]["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
+    assert _check_with_meetings_surface(surface)["passed"] is False
+
+
+def test_probe_cached_surface_still_rejects_missing_pending_meeting():
+    from datetime import datetime, timezone
+    surface = {"status": "degraded", "reason": "read_timeout",
+               "staleness": {"served_from": "cache", "last_known_at": datetime.now(timezone.utc).isoformat()}}
+    # Reuse the real recorded meeting/detail, but remove the cached inbox row.
+    report = _check_with_meetings_surface(surface, include_item=False)
+    assert report["passed"] is False
+    assert f"unreviewed_meeting_missing_from_inbox:{LEGACY_USER_MEETING_ID}" in report["failed"]

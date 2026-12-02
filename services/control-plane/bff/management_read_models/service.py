@@ -5337,7 +5337,8 @@ class ManagementService:
             scope.__exit__(None, None, None)
 
         completed_snapshot = dict(completed)
-        if "meetings" in failures and not hasattr(store, "list_meetings"):
+        if (failures.get("meetings", {}).get("reason") == "read_timeout"
+                and not hasattr(store, "list_meetings")):
             from services.control_plane.bff.meetings.client import cached_human_inbox_meeting_items
             cached_items, cached_surface = cached_human_inbox_meeting_items(
                 snap, identity=identity, reason=failures["meetings"]["reason"],

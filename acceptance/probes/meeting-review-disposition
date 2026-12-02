@@ -28,6 +28,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
 MEETINGS_PATH = "/bff/management/meetings?page_size=200"
@@ -35,6 +36,27 @@ INBOX_MEETINGS_PATH = "/bff/management/human-inbox?source_type=meeting&page_size
 MAX_PAGES = 20
 MAX_MEETING_SUBSURFACES = 4
 MAX_SUBSURFACE_REASON_CHARS = 120
+
+
+def _usable_cached_surface(surface: dict) -> bool:
+    stale = surface.get("staleness") or {}
+    if surface.get("status") != "degraded" or stale.get("served_from") != "cache":
+        return False
+    try:
+        stamp = datetime.fromisoformat(stale["last_known_at"].replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - stamp).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return False
+    return 0 <= age <= 600
+
+
+def _usable_cached_meetings(surface: dict) -> bool:
+    if not _usable_cached_surface(surface):
+        return False
+    nested = surface.get("surfaces") or {}
+    return isinstance(nested, dict) and all(isinstance(owner, dict) and (
+        owner.get("status") == "ok" or _usable_cached_surface(owner)
+    ) for owner in nested.values())
 
 
 def _meeting_surface_failure(surface: dict) -> str:
@@ -204,8 +226,12 @@ def check(fetch) -> dict:
     inbox_body = fetch(INBOX_MEETINGS_PATH)
     inbox_meta = inbox_body.get("meta") if isinstance(inbox_body, dict) and isinstance(inbox_body.get("meta"), dict) else {}
     meetings_surface = (inbox_meta.get("surfaces") or {}).get("meetings") if isinstance(inbox_meta.get("surfaces"), dict) else {}
+    meetings_surface = meetings_surface if isinstance(meetings_surface, dict) else {}
+    surface_failure = None
     if isinstance(meetings_surface, dict) and str(meetings_surface.get("status") or "").lower() in {"degraded", "unavailable"}:
-        failures.append(_meeting_surface_failure(meetings_surface))
+        surface_failure = _meeting_surface_failure(meetings_surface)
+        if not _usable_cached_meetings(meetings_surface):
+            failures.append(surface_failure)
 
     inbox_items = _rows(inbox_body)
     inbox_by_meeting: dict[str, dict] = {}
@@ -245,6 +271,12 @@ def check(fetch) -> dict:
         "review_meetings_checked": len(checked),
         "pending_review_count": pending_count,
         "reviewed_count": reviewed_count,
+        "inbox_meetings": {
+            "served_from": (meetings_surface.get("staleness") or {}).get(
+                "served_from", "fresh" if meetings_surface.get("status") == "ok" else "unavailable"),
+            "last_known_at": (meetings_surface.get("staleness") or {}).get("last_known_at"),
+            "failed_read": surface_failure,
+        },
         "results": dict(sorted(checked.items())),
         "failed": failures,
         "passed": bool(checked) and not failures,

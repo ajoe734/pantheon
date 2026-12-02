@@ -6848,6 +6848,24 @@
    }
   },
   {
+   "name": "BFF inbox meeting last-good owner snapshots (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF human inbox",
+   "task": "BFF-INBOX-MEETINGS-LAST-GOOD-20261202",
+   "register_class": "RC1 / WP1.2 crawl-load instance",
+   "bound_status": "bounded",
+   "writer": "meetings.client._inbox_owner_last_good uses existing core.owner_reads.ReadSnapshots.remember; retains projected read DTOs only",
+   "cadence": "Once per successful complete owner read on an inbox GET; no timer or recurring job. Fresh owner reads always run; failures and cache hits never refresh the snapshot.",
+   "count_at_hosted_scale": "One entry per tenant/owner/visibility scope, <=64 total per BFF process. Consultation is tenant scoped; Research also partitions by bearer digest, operator id and roles. Existing owner calls request <=100 meetings and <=100 tickets; no new owner calls.",
+   "size": "Functional real-row fixture: 100 incident-shaped projected meeting rows serialize to 169949 B and charge 135297 B; 100 full owner-contract projected ticket rows serialize to 214749 B and charge 218312 B (key and snapshot timestamp included). Functional Python graph charges, not hosted RSS; repeated retained subtrees are conservatively charged by the existing helper.",
+   "growth_driver": "Successful reads replace a scope entry; additional tenant/caller scopes consume bounded entries and bytes.",
+   "growth_per_day": "0 persistent bytes/records per day. In-memory net growth stops at 64 entries or 8 MiB charged key/value bytes, whichever comes first.",
+   "cap": "64 entries and 8 MiB per process; oldest successful write evicted first. Inbox-only TTL 600 s from successful snapshot completion; hits never extend it. Existing ReadSnapshots users retain 10 s defaults and 30 s TTL ceiling. Oversized snapshots are not retained. Existing unpaged proposal/catalogue auxiliary rows share the same byte cap.",
+   "cleanup": "Expired entries are unusable and pruned on lookup/write; overflow evicts oldest writes; successful empty reads replace old pending rows; denied reads discard the scope; BFF restart releases all entries. No file, table, queue, image or temporary-directory writer.",
+   "readers": ["services/control-plane/bff/meetings/client.py", "services/control-plane/bff/management_read_models/service.py"],
+   "bound_proof": {"file": "services/control-plane/bff/meetings/client.py", "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("}
+  },
+  {
    "name": "BFF cockpit read snapshots (process memory)",
    "kind": "in_process_cache",
    "owner": "control-plane BFF read path",

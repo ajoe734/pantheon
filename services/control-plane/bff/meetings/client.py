@@ -1,6 +1,6 @@
 """Consultation-owner client and console projections for deliberative persona meetings.
 
-The BFF keeps no meeting store: all reads and the operator convene action
+The BFF keeps no durable meeting store: fresh reads and the operator convene action
 forward to the consultation service (`services/consultation`).
 """
 from __future__ import annotations
@@ -74,7 +74,10 @@ def _inbox_owner_last_good(owner, tenant_id, identity, items, surface):
             "items": deepcopy(items), "last_known_at": last_known_at,
         })
         surface["snapshot_at"] = last_known_at
-    elif surface["status"] != "denied" and not str(surface.get("reason", "")).endswith("unconfigured"):
+    elif surface["status"] == "denied":
+        _INBOX_MEETING_SNAPSHOTS.discard(key)
+    elif (surface.get("reason") != "owner_page_has_more"
+          and not str(surface.get("reason", "")).endswith("unconfigured")):
         cached = _INBOX_MEETING_SNAPSHOTS.lookup(key)
         if cached is not None:
             items = deepcopy(cached["items"])
