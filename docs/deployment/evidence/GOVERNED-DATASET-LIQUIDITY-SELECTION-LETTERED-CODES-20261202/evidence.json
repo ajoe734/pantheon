@@ -3,7 +3,7 @@
   "owner": "Codex2",
   "reviewer": "Claude2",
   "register_class": "RC2 discovery",
-  "status": "source_ready_for_independent_review; hosted_acceptance_pending",
+  "status": "source_validated_and_published; review_admission_blocked_by_missing_artifact_contract; hosted_acceptance_pending",
   "recorded_at": "2026-12-02T09:05:24.641141+00:00",
   "source_base": "41a8cfb0e730ca8c4314888b09a90d5f3f074233",
   "behavior": {
@@ -269,5 +269,18 @@
       "finding": "Registry whole-table retention remains uncapped in the existing storage manifest.",
       "disposition": "Existing RC3 WP3.1; no new writer and no retention-policy change in this task."
     }
-  ]
+  ],
+  "review_admission": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8255",
+    "rejected_head": "ea7e23ba0f90f59e222d2f823557969308ad31a9",
+    "reason": "changed file services/research/strategy_spec/conversion.py is outside the task artifact contract for repository pantheon",
+    "required_artifact_contract_additions": [
+      "pantheon:services/research/strategy_spec/conversion.py",
+      "pantheon:services/research/tests/test_hypothesis_card_gate_candidate.py"
+    ],
+    "necessity": "Conversion must preserve symbols/scope/market_boundary before StrategySpec checksumming; the existing compiled-card integration test must stop assuming code order and must verify the persisted rule/counts/symbols. Both changes are required by acceptance, and the original artifact list omitted them.",
+    "required_actor": "Human/Ops",
+    "authority": "scripts/ai_status.py command_artifact_contract: Only Human/Ops can revise task artifact contracts; only todo/blocked rows may be revised.",
+    "recovery": "Use the existing artifact-contract add command for both files while blocked, then reopen the existing task for Codex2 and re-handoff this PR at its current exact head to Claude2. No replacement task, forged actor, guard patch or fabricated approval."
+  }
 }
