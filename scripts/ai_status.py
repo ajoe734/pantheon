@@ -296,9 +296,24 @@ _TASK_STATE_TRANSACTION_LOCAL = local()
 _STATUS_COMMAND_LEASE_LOCAL = local()
 _EXTERNAL_MUTATION_PREFLIGHT_LOCAL = local()
 LOCAL_HUMAN_OPS_ENV = "PANTHEON_LOCAL_HUMAN_OPS"
+TASK_BRIEF_MAX_BYTES = 16 * 1024
+DEFAULT_ASSIGNMENT_NEXT = "Assignment created"
+NON_CREATION_NEXT_EXACT = frozenset(
+    {
+        DEFAULT_ASSIGNMENT_NEXT,
+        "Ownership updated",
+    }
+)
+NON_CREATION_NEXT_PREFIXES = (
+    "Supervisor auto-started ",
+    "Supervisor resumed ",
+    "Supervisor re-dispatched ",
+)
 LOCAL_HUMAN_OPS_ACTIONS = frozenset(
     {
         "assign",
+        "set-brief",
+        "recover-briefs",
         "milestone",
         "dependency-track",
         "dependency-contract",
@@ -667,6 +682,7 @@ def status_command_metadata() -> dict[str, Any] | None:
 
 TASK_ID_COMMAND_ARG_INDEX: dict[str, int] = {
     "assign": 0,
+    "set-brief": 0,
     "milestone": 0,
     "dependency-track": 0,
     "execution-resource": 0,
@@ -4648,6 +4664,25 @@ def validate_reassignment_runtime_admission(task_id: str) -> None:
                 reject(f"unsettled {key}")
 
 
+def validate_task_brief(value: Any, *, allow_empty: bool = False) -> str:
+    """Validate task brief text and enforce the 16 KB UTF-8 size budget."""
+
+    if not isinstance(value, str):
+        raise SystemExit("Task brief must be a string")
+    text = value.strip()
+    if not text:
+        if allow_empty:
+            return ""
+        raise SystemExit("Task brief cannot be empty")
+    byte_len = len(text.encode("utf-8"))
+    if byte_len > TASK_BRIEF_MAX_BYTES:
+        raise SystemExit(
+            f"Task brief exceeds {TASK_BRIEF_MAX_BYTES} bytes "
+            f"(16 KB cap; got {byte_len} bytes)"
+        )
+    return text
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
     if len(args) < 3:
         raise SystemExit("Usage: assign <task-id> <owner> <reviewer> [title]")
@@ -4655,6 +4690,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
     title = args[3] if len(args) > 3 else os.environ.get("TASK_TITLE")
     summary_zh = os.environ.get("TASK_SUMMARY_ZH")
     assignment_next = os.environ.get("TASK_NEXT", "").strip()
+    assignment_brief_env = os.environ.get("TASK_BRIEF", "").strip()
     metadata = task_metadata_from_env()
     if "dev_bridge" in metadata and not bool(
         getattr(_DEV_BRIDGE_MATERIALIZATION_LOCAL, "active", False)
@@ -4832,6 +4868,10 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             raise SystemExit(
                 f"Task {task_id} is terminal. Create a new follow-up task instead of reusing the terminal task id."
             )
+        raw_initial_brief = assignment_brief_env or assignment_next
+        initial_brief = (
+            validate_task_brief(raw_initial_brief) if raw_initial_brief else ""
+        )
         task = {
             "id": task_id,
             "generation": 1,
@@ -4846,15 +4886,22 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             "execution_resources": execution_resources,
             "artifacts": artifacts,
             "acceptance": acceptance,
-            "next": assignment_next or "Assignment created",
+            "next": assignment_next or DEFAULT_ASSIGNMENT_NEXT,
             "last_update": timestamp,
         }
+        if initial_brief:
+            task["brief"] = initial_brief
         if target_repo:
             task["target_repo"] = str(target_repo).strip()
         task.update(metadata)
         review_exception = _coordinator_review_independence_exception(owner, reviewer, task)
         state["tasks"].append(task)
     else:
+        if assignment_brief_env and assignment_brief_env != task.get("brief"):
+            raise SystemExit(
+                f"Task {task_id} brief cannot be replaced via assign; "
+                "use the explicit set-brief command."
+            )
         if bridge is not None:
             existing_bridge = task.get("dev_bridge")
             if not isinstance(existing_bridge, dict):
@@ -5056,6 +5103,469 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
             **local_human_ops_audit_fields(),
         }
     )
+
+
+def command_set_brief(state: dict[str, Any], args: list[str]) -> None:
+    """Explicitly replace a task's immutable creation brief under coordinator authority."""
+
+    if len(args) >= 2:
+        task_id = args[0]
+        raw_brief = args[1]
+        reason = args[2].strip() if len(args) > 2 else os.environ.get("TASK_BRIEF_REASON", "").strip()
+    elif len(args) == 1 and os.environ.get("TASK_BRIEF") is not None:
+        task_id = args[0]
+        raw_brief = os.environ.get("TASK_BRIEF", "")
+        reason = os.environ.get("TASK_BRIEF_REASON", "").strip()
+    else:
+        raise SystemExit("Usage: set-brief <task-id> <brief> [reason]")
+
+    if current_actor() != "Human/Ops":
+        raise SystemExit("Only Human/Ops can replace a task brief")
+
+    task = get_task(state, task_id)
+    if task is None:
+        raise SystemExit(f"Unknown task: {task_id}")
+    if (
+        is_terminal_task(task)
+        or has_terminal_fact(state, task_id)
+        or load_archived_snapshot(task_id) is not None
+    ):
+        raise SystemExit(
+            f"Cannot replace brief for task {task_id}: task is already terminal/archived"
+        )
+
+    new_brief = validate_task_brief(raw_brief)
+    previous_brief = task.get("brief")
+    timestamp = iso_now()
+    task["brief"] = new_brief
+    task["last_update"] = timestamp
+    append_log(
+        {
+            "ts": timestamp,
+            "agent": "Human/Ops",
+            "type": "brief_replaced",
+            "task_id": task_id,
+            "message": reason or f"Replaced brief for {task_id}",
+            "previous_brief_sha256": (
+                hashlib.sha256(previous_brief.encode("utf-8")).hexdigest()
+                if isinstance(previous_brief, str) and previous_brief
+                else None
+            ),
+            "brief_sha256": hashlib.sha256(new_brief.encode("utf-8")).hexdigest(),
+            "previous_brief_bytes": (
+                len(previous_brief.encode("utf-8"))
+                if isinstance(previous_brief, str)
+                else 0
+            ),
+            "brief_bytes": len(new_brief.encode("utf-8")),
+            **local_human_ops_audit_fields(),
+        }
+    )
+
+
+def _is_open_task_row(task: Any) -> bool:
+    if not isinstance(task, Mapping):
+        return False
+    status = str(task.get("status") or "").strip().lower()
+    return status not in {"done", "superseded", "supersede", "cancelled", "canceled"}
+
+
+def _compile_task_id_scan_regex(task_ids: set[str]) -> re.Pattern[bytes]:
+    encoded = [
+        re.escape(json.dumps(tid, ensure_ascii=False).encode("utf-8"))
+        for tid in sorted(task_ids)
+    ]
+    return re.compile(b'"id"\\s*:\\s*(' + b"|".join(encoded) + b")")
+
+
+def _extract_event_task_rows(event: Mapping[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    delta = event.get("delta")
+    if isinstance(delta, Mapping):
+        tasks_delta = delta.get("tasks")
+        if isinstance(tasks_delta, Mapping):
+            upserts = tasks_delta.get("upsert")
+            if isinstance(upserts, list):
+                rows.extend(row for row in upserts if isinstance(row, dict))
+        ops = delta.get("ops")
+        if isinstance(ops, list):
+            for op in ops:
+                if (
+                    isinstance(op, Mapping)
+                    and op.get("op") == "set"
+                    and op.get("path") == ["tasks"]
+                    and isinstance(op.get("value"), list)
+                ):
+                    rows.extend(row for row in op["value"] if isinstance(row, dict))
+    if not rows:
+        embedded_state = event.get("state")
+        if isinstance(embedded_state, Mapping) and isinstance(embedded_state.get("tasks"), list):
+            rows.extend(row for row in embedded_state["tasks"] if isinstance(row, dict))
+    return rows
+
+
+def _scan_event_log_for_first_task_rows(
+    event_path: Path,
+    target_ids: set[str],
+    *,
+    start_offset: int = 0,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Stream the V2 task-state event log to find each target task's first recorded row."""
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(event_path, flags)
+    except OSError as exc:
+        raise SystemExit(f"Unable to read task-state event log {event_path}: {exc}") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"Task-state event log must be a regular file: {event_path}")
+        file_size = int(info.st_size)
+        if not target_ids or start_offset >= file_size:
+            return {}, file_size
+        remaining = set(target_ids)
+        pattern = _compile_task_id_scan_regex(remaining)
+        first_seen: dict[str, dict[str, Any]] = {}
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            if start_offset > 0:
+                stream.seek(start_offset)
+            for raw_line in stream:
+                if not remaining:
+                    break
+                if not raw_line.strip():
+                    continue
+                hits: set[str] = set()
+                for match in pattern.finditer(raw_line):
+                    try:
+                        matched_id = json.loads(match.group(1).decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if matched_id in remaining:
+                        hits.add(matched_id)
+                if not hits:
+                    continue
+                try:
+                    event = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise SystemExit(
+                        f"Task-state event log contains malformed JSON: {exc}"
+                    ) from exc
+                if not isinstance(event, Mapping):
+                    continue
+                found_here = False
+                for row in _extract_event_task_rows(event):
+                    row_id = str(row.get("id") or "").strip()
+                    if row_id in remaining:
+                        first_seen[row_id] = {
+                            "sequence": event.get("sequence"),
+                            "committed_at": event.get("committed_at"),
+                            "source": event.get("source"),
+                            "status": row.get("status"),
+                            "generation": row.get("generation"),
+                            "next": row.get("next"),
+                        }
+                        remaining.remove(row_id)
+                        found_here = True
+                if found_here and remaining:
+                    pattern = _compile_task_id_scan_regex(remaining)
+        return first_seen, file_size
+    finally:
+        os.close(descriptor)
+
+
+def _evaluate_brief_recovery_for_state(
+    state: Mapping[str, Any],
+    first_seen: Mapping[str, Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    """Classify every open task for brief recovery without mutating state."""
+
+    recoverable: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    recovered_texts: dict[str, str] = {}
+
+    open_tasks = [
+        task
+        for task in (state.get("tasks") or [])
+        if _is_open_task_row(task) and str(task.get("id") or "").strip()
+    ]
+    for task in sorted(open_tasks, key=lambda row: str(row.get("id") or "")):
+        task_id = str(task.get("id") or "").strip()
+        existing_brief = task.get("brief")
+        if isinstance(existing_brief, str) and existing_brief.strip():
+            skipped.append({"task_id": task_id, "reason": "already_has_brief"})
+            continue
+        if pending_review_decision_intent(task) is not None:
+            skipped.append(
+                {"task_id": task_id, "reason": "pending_review_decision_intent"}
+            )
+            continue
+        if task.get("archive_collision_disposition") is not None:
+            skipped.append({"task_id": task_id, "reason": "archive_collision_fence"})
+            continue
+
+        record = first_seen.get(task_id)
+        if record is None:
+            skipped.append({"task_id": task_id, "reason": "not_found_in_event_log"})
+            continue
+
+        first_status = str(record.get("status") or "").strip().lower()
+        first_generation = record.get("generation")
+        raw_next = record.get("next")
+        next_text = raw_next.strip() if isinstance(raw_next, str) else ""
+
+        if first_status != "todo" or first_generation not in (None, 1):
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": "first_event_not_creation",
+                    "creation_sequence": record.get("sequence"),
+                }
+            )
+            continue
+        if not next_text or next_text == DEFAULT_ASSIGNMENT_NEXT:
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": "default_placeholder",
+                    "creation_sequence": record.get("sequence"),
+                }
+            )
+            continue
+        if next_text in NON_CREATION_NEXT_EXACT or next_text.startswith(
+            NON_CREATION_NEXT_PREFIXES
+        ):
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": "first_event_not_creation",
+                    "creation_sequence": record.get("sequence"),
+                }
+            )
+            continue
+        byte_len = len(next_text.encode("utf-8"))
+        if byte_len > TASK_BRIEF_MAX_BYTES:
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": "exceeds_brief_size_cap",
+                    "creation_sequence": record.get("sequence"),
+                    "brief_bytes": byte_len,
+                }
+            )
+            continue
+
+        current_next = str(task.get("next") or "").strip()
+        recovered_texts[task_id] = next_text
+        recoverable.append(
+            {
+                "task_id": task_id,
+                "creation_sequence": record.get("sequence"),
+                "creation_committed_at": record.get("committed_at"),
+                "brief_bytes": byte_len,
+                "brief_sha256": hashlib.sha256(next_text.encode("utf-8")).hexdigest(),
+                "next_changed": current_next != next_text,
+            }
+        )
+
+    return recoverable, skipped, recovered_texts
+
+
+def _brief_recovery_report(
+    *,
+    mode: str,
+    event_path: Path,
+    recoverable: list[dict[str, Any]],
+    skipped: list[dict[str, Any]],
+    applied_count: int,
+    committed: bool,
+) -> dict[str, Any]:
+    skipped_by_reason: dict[str, int] = {}
+    for item in skipped:
+        reason = str(item.get("reason") or "unknown")
+        skipped_by_reason[reason] = skipped_by_reason.get(reason, 0) + 1
+    return {
+        "mode": mode,
+        "event_log": str(event_path),
+        "open_task_count": len(recoverable) + len(skipped),
+        "recoverable_count": len(recoverable),
+        "applied_count": applied_count,
+        "committed": committed,
+        "skipped_count": len(skipped),
+        "skipped_by_reason": dict(sorted(skipped_by_reason.items())),
+        "recoverable": recoverable,
+        "skipped": skipped,
+    }
+
+
+def run_recover_briefs(args: list[str]) -> int:
+    """Restore open tasks' `brief` from their first creation `next` in the TaskStore journal."""
+
+    if args == []:
+        apply_changes = False
+    elif args == ["--apply"]:
+        apply_changes = True
+    else:
+        raise SystemExit("Usage: recover-briefs [--apply]")
+
+    store_mode = str(os.environ.get(TASK_STATE_STORE_MODE_ENV) or "").strip().lower()
+    if apply_changes:
+        if (
+            current_actor() != "Human/Ops"
+            or not local_human_ops_requested()
+            or any(str(os.environ.get(key) or "").strip() for key in AUTO_WORKER_ENV_MARKERS)
+        ):
+            raise SystemExit(
+                "recover-briefs --apply requires explicit local Human/Ops, never a worker"
+            )
+        if store_mode != "authoritative":
+            raise SystemExit("recover-briefs --apply requires authoritative TaskStore mode")
+
+    event_path = _task_state_event_path(store_mode or "authoritative")
+
+    if not apply_changes:
+        try:
+            with canonical_task_state_lock(shared=True, nonblocking=True):
+                state = load_state()
+                pending_planes = [
+                    key
+                    for key in (
+                        STATUS_ARCHIVE_OUTBOX_KEY,
+                        STATUS_ACTIVITY_OUTBOX_KEY,
+                    )
+                    if state.get(key) not in (None, {}, [])
+                ]
+                if pending_planes:
+                    raise ActivityAuditInvariantError(
+                        "canonical status recovery is pending",
+                        invariant="status_recovery_pending",
+                        evidence={"pending_planes": pending_planes},
+                    )
+                snapshot_state = deepcopy(state)
+        except BlockingIOError:
+            _emit_fail_closed(
+                ActivityAuditInvariantError(
+                    "canonical task-state lock is busy",
+                    invariant="status_task_lock_busy",
+                    evidence={
+                        "command": "recover-briefs",
+                        "lock_path": str(canonical_task_state_lock_path(STATUS_FILE)),
+                    },
+                )
+            )
+            return 75
+        except ActivityAuditInvariantError as exc:
+            _emit_fail_closed(exc)
+            return 2
+
+        target_ids = {
+            str(task.get("id") or "").strip()
+            for task in (snapshot_state.get("tasks") or [])
+            if _is_open_task_row(task)
+            and str(task.get("id") or "").strip()
+            and not (isinstance(task.get("brief"), str) and task["brief"].strip())
+            and pending_review_decision_intent(task) is None
+            and task.get("archive_collision_disposition") is None
+        }
+        first_seen, _ = _scan_event_log_for_first_task_rows(event_path, target_ids)
+        recoverable, skipped, _ = _evaluate_brief_recovery_for_state(
+            snapshot_state, first_seen
+        )
+        report = _brief_recovery_report(
+            mode="dry_run",
+            event_path=event_path,
+            recoverable=recoverable,
+            skipped=skipped,
+            applied_count=0,
+            committed=False,
+        )
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    # Pre-scan the immutable journal prefix outside the exclusive write lock so
+    # multi-gigabyte journals do not stall active workers during recovery.
+    with canonical_task_state_lock(shared=True):
+        prescan_state = load_state()
+        prescan_targets = {
+            str(task.get("id") or "").strip()
+            for task in (prescan_state.get("tasks") or [])
+            if _is_open_task_row(task)
+            and str(task.get("id") or "").strip()
+            and not (isinstance(task.get("brief"), str) and task["brief"].strip())
+            and pending_review_decision_intent(task) is None
+            and task.get("archive_collision_disposition") is None
+        }
+    first_seen, scanned_bytes = _scan_event_log_for_first_task_rows(
+        event_path, prescan_targets
+    )
+
+    config = load_config()
+    committed_state: dict[str, Any] | None = None
+    applied_ids: list[str] = []
+    with runtime_state_lock(config, shared=True):
+        with canonical_task_state_lock(shared=False):
+            validate_active_status_command_lease("recover-briefs", args)
+            with authoritative_task_state_transaction():
+                state = load_state()
+                recover_status_archive_outbox(state)
+                recover_status_activity_outbox(state)
+                missing_targets = {
+                    str(task.get("id") or "").strip()
+                    for task in (state.get("tasks") or [])
+                    if _is_open_task_row(task)
+                    and str(task.get("id") or "").strip()
+                    and not (isinstance(task.get("brief"), str) and task["brief"].strip())
+                    and pending_review_decision_intent(task) is None
+                    and task.get("archive_collision_disposition") is None
+                    and str(task.get("id") or "").strip() not in first_seen
+                }
+                if missing_targets:
+                    tail_seen, _ = _scan_event_log_for_first_task_rows(
+                        event_path, missing_targets, start_offset=scanned_bytes
+                    )
+                    first_seen.update(tail_seen)
+                recoverable, skipped, recovered_texts = _evaluate_brief_recovery_for_state(
+                    state, first_seen
+                )
+                if recovered_texts:
+                    timestamp = iso_now()
+                    with buffer_activity_events():
+                        for task in state.get("tasks", []):
+                            task_id = str(task.get("id") or "").strip()
+                            if task_id in recovered_texts:
+                                task["brief"] = recovered_texts[task_id]
+                                task["last_update"] = timestamp
+                                applied_ids.append(task_id)
+                        applied_ids.sort()
+                        append_log(
+                            {
+                                "ts": timestamp,
+                                "agent": "Human/Ops",
+                                "type": "briefs_recovered",
+                                "task_ids": applied_ids,
+                                "applied_count": len(applied_ids),
+                                "message": (
+                                    f"Recovered creation brief for {len(applied_ids)} "
+                                    "open task(s) from task-state event log"
+                                ),
+                                **local_human_ops_audit_fields(),
+                            }
+                        )
+                        sync_all(state, refresh_views=False)
+                    committed_state = deepcopy(state)
+
+    if committed_state is not None:
+        refresh_derived_status_views_if_current(committed_state)
+    report = _brief_recovery_report(
+        mode="applied",
+        event_path=event_path,
+        recoverable=recoverable,
+        skipped=skipped,
+        applied_count=len(applied_ids),
+        committed=committed_state is not None,
+    )
+    print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+    return 0
 
 
 def command_milestone(state: dict[str, Any], args: list[str]) -> None:
@@ -11115,6 +11625,9 @@ def main(argv: list[str]) -> int:
     if command == "dependency-contract":
         return run_dependency_contract_batch(args)
 
+    if command == "recover-briefs":
+        return run_recover_briefs(args)
+
     read_only_commands = {
         "prompt": command_prompt,
         "show": command_show,
@@ -11122,6 +11635,7 @@ def main(argv: list[str]) -> int:
 
     commands = {
         "assign": command_assign,
+        "set-brief": command_set_brief,
         "start": command_start,
         "progress": command_progress,
         "note": command_note,

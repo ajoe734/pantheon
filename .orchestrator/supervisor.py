@@ -2483,8 +2483,8 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                     continue
                 timestamp = utc_now()
                 detail = str(valid["detail"])
-                status.setdefault("tasks", []).append(
-                {
+                unblock_next = f"{detail}\n\n{AUTO_INTEGRATOR_UNBLOCK_DELIVERY_RULE}"
+                unblock_task: dict[str, Any] = {
                     "id": task_id,
                     "title": f"Unblock integration for {valid['source_task_id']}: {valid['reason']}",
                     "phase": "Auto-integrator unblock",
@@ -2509,7 +2509,7 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         "scripts/git/auto_integrator.py",
                         f"docs/deployment/evidence/{task_id}/evidence.json",
                     ],
-                    "next": f"{detail}\n\n{AUTO_INTEGRATOR_UNBLOCK_DELIVERY_RULE}",
+                    "next": unblock_next,
                     "last_update": timestamp,
                     "auto_created_by": "supervisor:auto_integrator_unblock_request",
                     "auto_generated": True,
@@ -2523,7 +2523,9 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         "command_runtime_sha": valid["command_runtime_sha"],
                     },
                 }
-                )
+                if len(unblock_next.encode("utf-8")) <= 16 * 1024:
+                    unblock_task["brief"] = unblock_next
+                status.setdefault("tasks", []).append(unblock_task)
                 event = {
                 "event_id": f"auto-integrator-unblock-{path.stem}",
                 "ts": timestamp,
@@ -3064,6 +3066,7 @@ def _generated_worker_task_brief(
                 f"- Next: {task.get('next') or '-'}",
             ]
         )
+    brief_text = str(task.get("brief") or "").strip()
     acceptance_lines = _generated_task_brief_bullets(task, "acceptance")
     artifact_lines = _generated_task_brief_bullets(task, "artifacts")
     dependency_lines = _generated_task_brief_bullets(task, "depends_on")
@@ -3075,6 +3078,9 @@ def _generated_worker_task_brief(
             "",
             "## Task",
             *task_lines,
+            "",
+            "## Brief",
+            brief_text or "-",
             "",
             "## Summary",
             str(task.get("summary_zh") or "-"),
@@ -16115,6 +16121,7 @@ def build_dispatch_event(
         "owner": task.get("owner"),
         "reviewer": task.get("reviewer"),
         "artifacts": list(task.get("artifacts", []) or []),
+        "brief": task.get("brief"),
         "next": (
             replay_next_override
             if replay_next_override is not None

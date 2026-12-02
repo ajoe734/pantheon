@@ -22733,5 +22733,149 @@ class ClaudeQuotaResetEnvelopeTests(unittest.TestCase):
             self.assertIsNone(supervisor.detect_worker_failure(unstructured))
 
 
+class TaskBriefDispatchPersistenceTests(unittest.TestCase):
+    """Verify worker brief and dispatch payload keep `brief` next to `next` across dispatches."""
+
+    def test_creation_start_note_second_dispatch_and_review_keep_brief(self) -> None:
+        import scripts.ai_status as ai_status_mod
+
+        creation_brief = (
+            "Operator decision 2026-12-02: keep this creation brief visible on every "
+            "owner dispatch, re-dispatch, and reviewer dispatch even after start and notes."
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status_root = root / "status"
+            (status_root / ".orchestrator").mkdir(parents=True)
+            config = config_fixture(status_root)
+            journal = root / "runtime" / "task-state-events-v2.jsonl"
+            config["task_state_store"] = {
+                "mode": "authoritative",
+                "event_log": str(journal),
+            }
+
+            # Create task via ai_status.command_assign using TASK_NEXT (real coordinator path).
+            state = ai_status_mod.default_state()
+            state["tasks"] = []
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AI_NAME": "Human/Ops",
+                    "TASK_NEXT": creation_brief,
+                    "TASK_PHASE": "Implementation",
+                    "TASK_ARTIFACTS": "scripts/ai_status.py,.orchestrator/supervisor.py",
+                    "TASK_ACCEPTANCE": "brief survives every dispatch",
+                },
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_config", return_value={}
+            ), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_assign(
+                    state,
+                    [
+                        "BRIEF-DISPATCH-001",
+                        "Antigravity2",
+                        "Codex2",
+                        "Brief survives dispatch",
+                    ],
+                )
+            task = state["tasks"][0]
+            self.assertEqual(task.get("brief"), creation_brief)
+            self.assertEqual(task.get("next"), creation_brief)
+
+            # Commit status to authoritative TaskStore for supervisor._generated_worker_task_brief.
+            def commit_state(source: str) -> None:
+                ai_status_mod.append_state_commit(journal, state, source=source)
+                Path(config["paths"]["status_file"]).write_text(
+                    json.dumps(state), encoding="utf-8"
+                )
+
+            commit_state("Human/Ops")
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("PANTHEON_", "ORCH_"))
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # First dispatch (owner, status=todo).
+                first_event = supervisor.build_dispatch_event(
+                    task,
+                    "Antigravity2",
+                    supervisor.REASON_OWNED_READY,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(first_event["task"].get("brief"), creation_brief)
+                self.assertEqual(first_event["task"].get("next"), creation_brief)
+                first_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", first_brief_md)
+                self.assertIn(creation_brief, first_brief_md)
+
+                # Supervisor auto-start + coordinator note overwrite `next`.
+                start_note = (
+                    "Supervisor auto-started BRIEF-DISPATCH-001 after successful dispatch."
+                )
+                followup_note = (
+                    "Second dispatch after worker retry; inspect failing assertion."
+                )
+                with mock.patch.dict(
+                    os.environ, {"AI_NAME": "Antigravity2"}, clear=False
+                ), mock.patch.object(ai_status_mod, "append_log"):
+                    ai_status_mod.command_start(
+                        state, ["BRIEF-DISPATCH-001", start_note]
+                    )
+                    ai_status_mod.command_note(
+                        state, ["BRIEF-DISPATCH-001", followup_note]
+                    )
+                commit_state("Antigravity2")
+
+                # Second dispatch (owner, status=in_progress): both payload and worker brief carry `brief` next to `next`.
+                second_event = supervisor.build_dispatch_event(
+                    task,
+                    "Antigravity2",
+                    supervisor.REASON_OWNED_IN_PROGRESS,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(second_event["task"].get("brief"), creation_brief)
+                self.assertEqual(second_event["task"].get("next"), followup_note)
+                second_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", second_brief_md)
+                self.assertIn(creation_brief, second_brief_md)
+                self.assertIn(f"- Next: {followup_note}", second_brief_md)
+
+                # Reviewer dispatch (reviewer, status=review): both payload and worker brief carry `brief` next to `next`.
+                task["status"] = "review"
+                task["next"] = "PR #9999 ready for independent review"
+                commit_state("Antigravity2")
+                review_event = supervisor.build_dispatch_event(
+                    task,
+                    "Codex2",
+                    supervisor.REASON_REVIEW_READY,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(review_event["task"].get("brief"), creation_brief)
+                self.assertEqual(
+                    review_event["task"].get("next"),
+                    "PR #9999 ready for independent review",
+                )
+                review_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", review_brief_md)
+                self.assertIn(creation_brief, review_brief_md)
+                self.assertIn(
+                    "- Next: PR #9999 ready for independent review", review_brief_md
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

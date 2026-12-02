@@ -20458,3 +20458,454 @@ class EntrypointModuleIdentityTests(unittest.TestCase):
                 timeout=120,
             )
         self.assertIn("entrypoint-identity-ok", result.stdout, result.stderr[-2000:])
+
+
+class TaskBriefLifecycleAndRecoveryTests(unittest.TestCase):
+    """Verify creation briefs survive lifecycle writes, enforce 16 KB cap, and recover from TaskStore journal."""
+
+    def setUp(self) -> None:
+        _setup_test_isolation(self)
+        self._journal = (
+            self._test_root.parent
+            / f"{self._test_root.name}-runtime"
+            / "task-state-events-v2.jsonl"
+        )
+        self.addCleanup(shutil.rmtree, self._journal.parent, True)
+        self._identity = _canonical_state_identity_json(
+            self._test_root,
+            self._journal,
+        )
+
+    def tearDown(self) -> None:
+        _teardown_test_isolation(self)
+
+    def _base_env(self, *, actor: str = "Human/Ops", human_ops: bool = True) -> dict[str, str]:
+        env = {
+            ai_status.TASK_STATE_STORE_MODE_ENV: "authoritative",
+            ai_status.TASK_STATE_EVENT_LOG_ENV: str(self._journal),
+            common.CANONICAL_TASK_STATE_IDENTITY_ENV: self._identity,
+            "AI_NAME": actor,
+        }
+        if human_ops:
+            env[ai_status.LOCAL_HUMAN_OPS_ENV] = "1"
+        return env
+
+    def _seed_authoritative_board(self, tasks: list[dict[str, object]] | None = None) -> None:
+        import runtime_state
+
+        state = ai_status.default_state()
+        state["tasks"] = list(tasks or [])
+        ai_status.append_state_commit(
+            self._journal,
+            state,
+            source="genesis-test-seed",
+        )
+        self._test_status_file.write_text(
+            json.dumps(state, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        runtime_file = self._test_root / ".orchestrator" / "worker-runtime" / "state.json"
+        runtime_file.parent.mkdir(parents=True, exist_ok=True)
+        runtime_state.save_runtime_state(
+            {"paths": {"state_file": str(runtime_file)}},
+            runtime_state.default_state(),
+        )
+
+    def _run_cli(
+        self,
+        argv: list[str],
+        *,
+        env_overrides: dict[str, str] | None = None,
+    ) -> str:
+        merged = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("PANTHEON_", "ORCH_", "TASK_"))
+        }
+        merged.update(self._base_env())
+        if env_overrides:
+            merged.update(env_overrides)
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, merged, clear=True),
+            mock.patch.object(ai_status, "validate_status_command_runtime_binding"),
+            mock.patch.object(ai_status, "validate_status_root_binding"),
+            mock.patch.object(ai_status, "refresh_derived_status_views_if_current"),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = ai_status.main(["ai_status.py", *argv])
+        self.assertEqual(rc, 0)
+        return buf.getvalue()
+
+    def test_assign_stores_brief_and_lifecycle_transitions_preserve_it(self) -> None:
+        self._seed_authoritative_board()
+        creation_brief = (
+            "Operator decision 2026-12-02: keep the creation brief in its own field "
+            "across auto-start, notes, handoff, blockers, reassignment, show, and archive."
+        )
+        self._run_cli(
+            [
+                "assign",
+                "BRIEF-SURVIVE-001",
+                "Antigravity2",
+                "Codex2",
+                "Preserve task creation brief",
+            ],
+            env_overrides={
+                "TASK_NEXT": creation_brief,
+                "TASK_PHASE": "Implementation",
+                "TASK_ARTIFACTS": "scripts/ai_status.py",
+                "TASK_ACCEPTANCE": "brief survives lifecycle transitions",
+            },
+        )
+
+        show_initial = json.loads(self._run_cli(["show", "BRIEF-SURVIVE-001"]))
+        self.assertEqual(show_initial["task"]["brief"], creation_brief)
+        self.assertEqual(show_initial["task"]["next"], creation_brief)
+
+        # Simulate start, note, progress, blocker, reopen, and reassignment.
+        state = ai_status.load_state() if False else None
+        with mock.patch.dict(os.environ, self._base_env(actor="Antigravity2", human_ops=False)):
+            state = ai_status.load_state()
+            ai_status.command_start(
+                state,
+                [
+                    "BRIEF-SURVIVE-001",
+                    "Supervisor auto-started BRIEF-SURVIVE-001 after successful dispatch.",
+                ],
+            )
+            ai_status.command_note(state, ["BRIEF-SURVIVE-001", "Coordinator follow-up note"])
+            ai_status.command_progress(state, ["BRIEF-SURVIVE-001", "Implemented initial patch"])
+            ai_status.command_blocker(
+                state, ["BRIEF-SURVIVE-001", "Waiting on external check", "Human/Ops"]
+            )
+            ai_status.save_state(state)
+
+        self._run_cli(
+            ["reopen", "BRIEF-SURVIVE-001", "External check cleared; resume work"],
+        )
+        self._run_cli(
+            ["assign", "BRIEF-SURVIVE-001", "Claude2", "Codex2"],
+            env_overrides={"TASK_NEXT": "Reassigned to Claude2 for continuation"},
+        )
+
+        show_after = json.loads(self._run_cli(["show", "BRIEF-SURVIVE-001"]))
+        self.assertEqual(show_after["task"]["brief"], creation_brief)
+        self.assertEqual(
+            show_after["task"]["next"],
+            "Reassigned to Claude2 for continuation",
+        )
+
+        # Verify archive snapshot preserves brief and show prints it from archive.
+        with mock.patch.dict(os.environ, self._base_env(actor="Human/Ops", human_ops=True)):
+            state = ai_status.load_state()
+            task = ai_status.get_task(state, "BRIEF-SURVIVE-001")
+            assert task is not None
+            task["status"] = "done"
+            task["terminal_outcome"] = "completed"
+            task["next"] = "Owner finalized and merged delivery"
+            ai_status.archive_terminal_task_from_state(state, task)
+            ai_status.save_state(state)
+            ai_status.recover_status_archive_outbox(state)
+
+        show_archived = json.loads(self._run_cli(["show", "BRIEF-SURVIVE-001"]))
+        self.assertEqual(show_archived["source"], "archive")
+        self.assertEqual(show_archived["snapshot"]["task"]["brief"], creation_brief)
+        self.assertEqual(
+            show_archived["snapshot"]["task"]["next"],
+            "Owner finalized and merged delivery",
+        )
+
+        # Assigning without TASK_NEXT does not store the default placeholder as brief.
+        self._run_cli(
+            ["assign", "BRIEF-EMPTY-002", "Antigravity2", "Codex2", "No brief task"],
+            env_overrides={"TASK_ARTIFACTS": "scripts/test_ai_status.py"},
+        )
+        show_empty = json.loads(self._run_cli(["show", "BRIEF-EMPTY-002"]))
+        self.assertEqual(show_empty["task"]["next"], "Assignment created")
+        self.assertNotIn("brief", show_empty["task"])
+
+    def test_set_brief_explicit_command_replaces_brief_and_records_event(self) -> None:
+        self._seed_authoritative_board()
+        original_brief = "Initial brief text recorded at creation."
+        self._run_cli(
+            ["assign", "BRIEF-SET-001", "Antigravity2", "Codex2", "Set brief test"],
+            env_overrides={
+                "TASK_NEXT": original_brief,
+                "TASK_ARTIFACTS": "scripts/ai_status.py",
+            },
+        )
+        self._run_cli(["note", "BRIEF-SET-001", "Latest lifecycle note stays untouched"])
+
+        replacement_brief = "Replaced brief with clarified coordinator constraints."
+        self._run_cli(
+            [
+                "set-brief",
+                "BRIEF-SET-001",
+                replacement_brief,
+                "Operator clarified scope",
+            ]
+        )
+
+        shown = json.loads(self._run_cli(["show", "BRIEF-SET-001"]))
+        self.assertEqual(shown["task"]["brief"], replacement_brief)
+        self.assertEqual(shown["task"]["next"], "Latest lifecycle note stays untouched")
+
+        events = ai_status.load_logs()
+        replaced_events = [
+            ev for ev in events if ev.get("type") == "brief_replaced" and ev.get("task_id") == "BRIEF-SET-001"
+        ]
+        self.assertEqual(len(replaced_events), 1)
+        self.assertEqual(replaced_events[0]["agent"], "Human/Ops")
+        self.assertEqual(replaced_events[0]["message"], "Operator clarified scope")
+        self.assertEqual(
+            replaced_events[0]["brief_bytes"],
+            len(replacement_brief.encode("utf-8")),
+        )
+        self.assertEqual(
+            replaced_events[0]["previous_brief_bytes"],
+            len(original_brief.encode("utf-8")),
+        )
+
+        # Non-coordinator actor cannot replace brief.
+        with mock.patch.dict(os.environ, self._base_env(actor="Antigravity2", human_ops=False)):
+            state = ai_status.load_state()
+            with self.assertRaisesRegex(SystemExit, "Human/Ops"):
+                ai_status.command_set_brief(state, ["BRIEF-SET-001", "Unauthorized edit"])
+
+    def test_brief_size_cap_16kb_refuses_oversized_text(self) -> None:
+        self._seed_authoritative_board()
+        exact_16kb = "a" * (16 * 1024)
+        over_16kb = "b" * (16 * 1024 + 1)
+        multibyte_over_16kb = "中" * 5462  # 5462 * 3 = 16386 bytes > 16384
+
+        # Creation with > 16 KB fails with clear error.
+        with self.assertRaisesRegex(SystemExit, r"16\s*KB|16384"):
+            self._run_cli(
+                ["assign", "BRIEF-CAP-OVER-001", "Antigravity2", "Codex2", "Too large"],
+                env_overrides={
+                    "TASK_NEXT": over_16kb,
+                    "TASK_ARTIFACTS": "scripts/ai_status.py",
+                },
+            )
+
+        with self.assertRaisesRegex(SystemExit, r"16\s*KB|16384"):
+            self._run_cli(
+                ["assign", "BRIEF-CAP-MB-001", "Antigravity2", "Codex2", "Too large UTF-8"],
+                env_overrides={
+                    "TASK_NEXT": multibyte_over_16kb,
+                    "TASK_ARTIFACTS": "scripts/ai_status.py",
+                },
+            )
+
+        # Exact 16 KB is allowed at creation.
+        self._run_cli(
+            ["assign", "BRIEF-CAP-OK-001", "Antigravity2", "Codex2", "Exact 16KB"],
+            env_overrides={
+                "TASK_NEXT": exact_16kb,
+                "TASK_ARTIFACTS": "scripts/ai_status.py",
+            },
+        )
+        shown = json.loads(self._run_cli(["show", "BRIEF-CAP-OK-001"]))
+        self.assertEqual(len(shown["task"]["brief"].encode("utf-8")), 16 * 1024)
+
+        # Replacing brief with > 16 KB is refused and preserves existing brief.
+        with self.assertRaisesRegex(SystemExit, r"16\s*KB|16384"):
+            self._run_cli(["set-brief", "BRIEF-CAP-OK-001", over_16kb])
+        shown_after = json.loads(self._run_cli(["show", "BRIEF-CAP-OK-001"]))
+        self.assertEqual(shown_after["task"]["brief"], exact_16kb)
+
+    def test_recover_briefs_dry_run_and_apply_from_task_state_event_log(self) -> None:
+        # Build a realistic pre-feature V2 journal where tasks were created without `brief`
+        # and then overwritten by supervisor auto-start and lifecycle notes.
+        genesis_state = ai_status.default_state()
+        genesis_state["tasks"] = [
+            {
+                "id": "MIGRATED-IN-PROGRESS-001",
+                "generation": 2,
+                "title": "Already active before V2 genesis",
+                "phase": "Implementation",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "status": "in_progress",
+                "depends_on": [],
+                "artifacts": ["scripts/old.py"],
+                "acceptance": [],
+                "next": "Supervisor auto-started MIGRATED-IN-PROGRESS-001 after successful dispatch.",
+                "last_update": "2026-11-01T00:00:00Z",
+            },
+            {
+                "id": "FINISHED-TASK-001",
+                "generation": 1,
+                "title": "Already closed",
+                "phase": "Implementation",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "status": "done",
+                "depends_on": [],
+                "artifacts": ["scripts/done.py"],
+                "acceptance": [],
+                "next": "Done",
+                "last_update": "2026-11-01T00:00:00Z",
+            },
+        ]
+        ai_status.append_state_commit(
+            self._journal, genesis_state, source="genesis-migration-test"
+        )
+
+        # Event 2: Coordinator creates real task A (with 4KB brief in `next`, no `brief` field yet)
+        # and bridge task C (with default "Assignment created").
+        original_a_brief = (
+            "Third round of the control-room work. " + ("detail-line " * 300)
+        ).strip()
+        original_b_brief = "Untouched todo task created with real coordinator brief."
+        state2 = deepcopy(genesis_state)
+        state2["tasks"].extend(
+            [
+                {
+                    "id": "BFF-COCKPIT-SCALE-SIM-20261201",
+                    "generation": 1,
+                    "title": "Scale cockpit routes",
+                    "phase": "Implementation",
+                    "owner": "Antigravity2",
+                    "reviewer": "Codex2",
+                    "status": "todo",
+                    "depends_on": [],
+                    "artifacts": ["services/bff/app.py"],
+                    "acceptance": ["bounded reads"],
+                    "next": original_a_brief,
+                    "last_update": "2026-12-01T10:22:37Z",
+                },
+                {
+                    "id": "TODO-UNTOUCHED-20261202",
+                    "generation": 1,
+                    "title": "Still waiting for dispatch",
+                    "phase": "Implementation",
+                    "owner": "Claude2",
+                    "reviewer": "Codex2",
+                    "status": "todo",
+                    "depends_on": [],
+                    "artifacts": ["scripts/other.py"],
+                    "acceptance": [],
+                    "next": original_b_brief,
+                    "last_update": "2026-12-02T10:00:00Z",
+                },
+                {
+                    "id": "BRIDGE-PLACEHOLDER-20261202",
+                    "generation": 1,
+                    "title": "Bridge task without TASK_NEXT",
+                    "phase": "Implementation",
+                    "owner": "Codex",
+                    "reviewer": "Claude",
+                    "status": "todo",
+                    "depends_on": [],
+                    "artifacts": ["scripts/bridge.py"],
+                    "acceptance": [],
+                    "next": "Assignment created",
+                    "last_update": "2026-12-02T10:01:00Z",
+                },
+                {
+                    "id": "ALREADY-HAS-BRIEF-20261202",
+                    "generation": 1,
+                    "title": "Already populated",
+                    "phase": "Implementation",
+                    "owner": "Codex",
+                    "reviewer": "Claude",
+                    "status": "in_progress",
+                    "depends_on": [],
+                    "artifacts": ["scripts/has_brief.py"],
+                    "acceptance": [],
+                    "brief": "Existing preserved brief.",
+                    "next": "Supervisor auto-started ALREADY-HAS-BRIEF-20261202 after successful dispatch.",
+                    "last_update": "2026-12-02T10:02:00Z",
+                },
+            ]
+        )
+        ai_status.append_state_commit(self._journal, state2, source="Human/Ops")
+
+        # Event 3: Supervisor overwrites Task A's `next` 3 seconds later.
+        state3 = deepcopy(state2)
+        for row in state3["tasks"]:
+            if row["id"] == "BFF-COCKPIT-SCALE-SIM-20261201":
+                row["status"] = "in_progress"
+                row["next"] = "Supervisor auto-started BFF-COCKPIT-SCALE-SIM-20261201 after successful dispatch."
+                row["last_update"] = "2026-12-01T10:22:40Z"
+        ai_status.append_state_commit(self._journal, state3, source="antigravity2-run-1")
+        self._test_status_file.write_text(
+            json.dumps(state3, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        before_snapshot = ai_status.load_snapshot(self._journal)
+
+        # Dry run (default): reports counts and writes nothing.
+        dry_report = json.loads(self._run_cli(["recover-briefs"]))
+        self.assertEqual(dry_report["mode"], "dry_run")
+        self.assertEqual(dry_report["open_task_count"], 5)
+        self.assertEqual(dry_report["recoverable_count"], 2)
+        self.assertEqual(dry_report["applied_count"], 0)
+        self.assertEqual(dry_report["skipped_count"], 3)
+        self.assertEqual(
+            dry_report["skipped_by_reason"],
+            {
+                "already_has_brief": 1,
+                "default_placeholder": 1,
+                "first_event_not_creation": 1,
+            },
+        )
+        recoverable_by_id = {row["task_id"]: row for row in dry_report["recoverable"]}
+        self.assertEqual(
+            set(recoverable_by_id),
+            {"BFF-COCKPIT-SCALE-SIM-20261201", "TODO-UNTOUCHED-20261202"},
+        )
+        self.assertTrue(recoverable_by_id["BFF-COCKPIT-SCALE-SIM-20261201"]["next_changed"])
+        self.assertFalse(recoverable_by_id["TODO-UNTOUCHED-20261202"]["next_changed"])
+
+        after_dry_snapshot = ai_status.load_snapshot(self._journal)
+        self.assertEqual(after_dry_snapshot["event_count"], before_snapshot["event_count"])
+        self.assertEqual(after_dry_snapshot["state_sha256"], before_snapshot["state_sha256"])
+
+        # Apply through the TaskStore command path.
+        apply_report = json.loads(self._run_cli(["recover-briefs", "--apply"]))
+        self.assertEqual(apply_report["mode"], "applied")
+        self.assertEqual(apply_report["applied_count"], 2)
+        self.assertTrue(apply_report["committed"])
+
+        after_apply_snapshot = ai_status.load_snapshot(self._journal)
+        self.assertGreater(
+            after_apply_snapshot["event_count"], before_snapshot["event_count"]
+        )
+        self.assertEqual(
+            after_apply_snapshot["state_sha256"],
+            ai_status.load_snapshot(self._journal)["state_sha256"],
+        )
+        recovered_logs = [
+            ev for ev in ai_status.load_logs() if ev.get("type") == "briefs_recovered"
+        ]
+        self.assertEqual(len(recovered_logs), 1)
+        self.assertEqual(recovered_logs[0]["applied_count"], 2)
+        restored_a = json.loads(
+            self._run_cli(["show", "BFF-COCKPIT-SCALE-SIM-20261201"])
+        )["task"]
+        self.assertEqual(restored_a["brief"], original_a_brief)
+        self.assertEqual(
+            restored_a["next"],
+            "Supervisor auto-started BFF-COCKPIT-SCALE-SIM-20261201 after successful dispatch.",
+        )
+        restored_b = json.loads(
+            self._run_cli(["show", "TODO-UNTOUCHED-20261202"])
+        )["task"]
+        self.assertEqual(restored_b["brief"], original_b_brief)
+        skipped_c = json.loads(
+            self._run_cli(["show", "BRIDGE-PLACEHOLDER-20261202"])
+        )["task"]
+        self.assertNotIn("brief", skipped_c)
+
+        # Second --apply is idempotent (no new TaskStore commit).
+        second_apply = json.loads(self._run_cli(["recover-briefs", "--apply"]))
+        self.assertEqual(second_apply["applied_count"], 0)
+        self.assertFalse(second_apply["committed"])
+        self.assertEqual(
+            ai_status.load_snapshot(self._journal)["event_count"],
+            after_apply_snapshot["event_count"],
+        )
