@@ -1,0 +1,52 @@
+{
+  "source": {
+    "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/natural-originals-20261201T101550Z.json",
+    "sha256": "a4b406d230aeaf3fb23303ee6957591c4bf3c4ae1e4d9fae585de7aff5cad590"
+  },
+  "persona_id": "persona-6507750312870d03a241",
+  "tickets": [
+    {
+      "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+      "action_state": "open",
+      "revision": 0,
+      "required_actor": "persona-6507750312870d03a241",
+      "updated_at": "2026-11-25T10:09:25Z",
+      "submitted_at": null,
+      "reviewed_at": null,
+      "notes_count": 0
+    },
+    {
+      "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910",
+      "action_state": "open",
+      "revision": 0,
+      "required_actor": "persona-6507750312870d03a241",
+      "updated_at": "2026-11-24T10:08:37Z",
+      "submitted_at": null,
+      "reviewed_at": null,
+      "notes_count": 0
+    }
+  ],
+  "packets": [
+    {
+      "packet_id": "ooda-persona-774b342caefe38054b1f35e0c702c2c9acec7f1c8cbd7853681f7d297883c62c",
+      "stage": "observing",
+      "updated_at": "2026-12-01T10:07:23Z",
+      "phase": "terminal",
+      "failure_reason": "agent_turn_or_schema_unavailable:ValueError",
+      "count": 0,
+      "action_decisions": [],
+      "runnable": [
+        {
+          "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+          "action_id": "rt-action-2062525f1f69efb40a3dee02571203bc"
+        },
+        {
+          "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910",
+          "action_id": "rt-action-ac71eba28b4007b1941a4c4adceab910"
+        }
+      ],
+      "verified": [],
+      "attempts": []
+    }
+  ]
+}

@@ -1,0 +1,212 @@
+"""Independent raw-ledger facts shared by the two existing release QA paths.
+
+Stdlib only. No Pulse response, requests, files, cache or runtime policy.
+Keep this helper outside probes/: release discovery treats every direct,
+non-hidden regular file there as a probe declaration.
+"""
+from __future__ import annotations
+
+import math
+import re
+from datetime import datetime
+
+
+def number(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (ValueError, TypeError):
+        return None
+
+
+_NOT_A_CURRENCY = {"NULL", "NONE", "UNKNOWN", "MIXED", "NA", "N/A", "UNAVAILABLE", "UNSET"}
+
+
+def iso(value):
+    code = value.strip().upper() if isinstance(value, str) else ""
+    return code if code.isalpha() and 3 <= len(code) <= 5 and code not in _NOT_A_CURRENCY else None
+
+
+def ledger_currency(raw, binding_id):
+    """PnL currency from the runtime's own ledger/position facts (#7872 rule).
+
+    Read from the raw telemetry summary, never from the pulse. Returns
+    (currency, raw_claim_conflicts): currency is None for mixed or unknown,
+    exactly where #7872 keeps pnl_currency null. raw_claim_conflicts is True
+    when raw pnl_currency is present but the ledger facts disagree with it.
+    """
+    def first(*values):
+        return next((v for v in values if v), None)
+    def own(record):
+        bid = str(record.get("binding_id") or "").strip()
+        return not (binding_id and bid and bid != str(binding_id))
+    metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
+    account = raw.get("account_facts") if isinstance(raw.get("account_facts"), dict) else {}
+    claim = iso(first(raw.get("pnl_currency"), metrics.get("pnl_currency")))
+    declared = iso(first(raw.get("currency"), raw.get("ledger_currency"), account.get("currency")))
+    facts, by_symbol, mixed, unlabelled_position = set(), {}, False, False
+    for symbol, value in (raw.get("_currency_by_symbol") or {}).items():
+        if iso(value):
+            facts.add(iso(value))
+            by_symbol[str(symbol).strip()] = iso(value)
+    for symbol, mark in (raw.get("_marks_by_symbol") or {}).items():
+        if isinstance(mark, dict) and own(mark) and iso(first(mark.get("quote_currency"), mark.get("currency"))):
+            facts.add(iso(first(mark.get("quote_currency"), mark.get("currency"))))
+            by_symbol.setdefault(str(symbol).strip(), iso(first(mark.get("quote_currency"), mark.get("currency"))))
+    for position in raw.get("positions") or []:
+        if not isinstance(position, dict):
+            continue
+        quantity = number(position.get("quantity"))
+        code = iso(first(position.get("currency"), position.get("pnl_currency"), position.get("quote_currency"))) or by_symbol.get(
+            str(first(position.get("instrument_id"), position.get("symbol")) or "").strip()) or by_symbol.get(str(position.get("symbol") or "").strip())
+        if code:
+            facts.add(code)
+        elif quantity is None or abs(quantity) > 1e-12:
+            unlabelled_position = True
+    for group in (raw.get("positions_by_underlying") or {}).values():
+        for instrument in (group.get("instruments") or []) if isinstance(group, dict) else []:
+            if isinstance(instrument, dict) and iso(first(instrument.get("currency"), instrument.get("quote_currency"))):
+                facts.add(iso(first(instrument.get("currency"), instrument.get("quote_currency"))))
+    for key in ("ledgers", "constituent_ledgers", "member_virtual_books"):
+        for ledger in raw.get(key) or []:
+            if not isinstance(ledger, dict):
+                continue
+            mixed = mixed or str(ledger.get("pnl_currency_status") or "").strip().lower() == "mixed"
+            if iso(first(ledger.get("pnl_currency"), ledger.get("currency"), ledger.get("quote_currency"))):
+                facts.add(iso(first(ledger.get("pnl_currency"), ledger.get("currency"), ledger.get("quote_currency"))))
+    refs = list(raw.get("mark_refs") or [])
+    for observation in raw.get("quarter_equity_observations") or []:
+        if not isinstance(observation, dict) or observation.get("status") != "known" or not own(observation):
+            continue
+        if raw.get("pnl_at") and observation.get("as_of") and observation.get("as_of") != raw.get("pnl_at"):
+            continue
+        if iso(first(observation.get("currency"), observation.get("pnl_currency"))):
+            facts.add(iso(first(observation.get("currency"), observation.get("pnl_currency"))))
+        refs += observation.get("mark_refs") or []
+    for ref in refs:
+        if isinstance(ref, dict) and iso(first(ref.get("quote_currency"), ref.get("currency"))):
+            facts.add(iso(first(ref.get("quote_currency"), ref.get("currency"))))
+    if isinstance(raw.get("last_fill"), dict) and iso(raw["last_fill"].get("currency")):
+        facts.add(iso(raw["last_fill"].get("currency")))
+    if declared:
+        facts.add(declared)
+    conflict = bool(claim and (mixed or facts - {claim}))
+    every = facts | ({claim} if claim else set())
+    if mixed or len(every) != 1 or str(raw.get("pnl_currency_status") or "").strip().lower() == "mixed":
+        return None, conflict
+    if unlabelled_position and not (claim or declared):
+        return None, conflict
+    return next(iter(every)), conflict
+
+
+def pnl_definition(raw):
+    if raw.get("pnl_definition"):
+        return raw["pnl_definition"]
+    for observation in raw.get("quarter_equity_observations") or []:
+        if (isinstance(observation, dict) and observation.get("status") == "known"
+                and observation.get("binding_id") == (raw.get("binding_id") or raw.get("runtime_binding_id"))
+                and observation.get("as_of") == raw.get("pnl_at")):
+            return observation.get("valuation_method")
+    return None
+
+
+def source_stale(raw):
+    stale = raw.get("staleness") or {}
+    age, threshold = number(stale.get("age_seconds")), number(stale.get("threshold_seconds"))
+    return bool(raw.get("_valuation_failure") or stale.get("is_stale")
+                or stale.get("status") == "stale"
+                or (age is not None and threshold is not None and age > threshold))
+
+
+def _time(value):
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return result if result.tzinfo is not None else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def pnl_scope(raw, stage, binding_id):
+    currency, conflict = ledger_currency(raw, binding_id)
+    start, end = raw.get("pnl_period_start_at"), raw.get("pnl_at")
+    definition = pnl_definition(raw)
+    first, last = _time(start), _time(end)
+    if (conflict or source_stale(raw) or not all((stage, currency, definition))
+            or first is None or last is None or last < first):
+        return None
+    return stage, currency, start, end, definition
+
+
+def pnl_groups(facts):
+    """Exact economic scope; coverage denominator is every operator in the stage.
+
+    facts is independently read registry identity + raw telemetry, never Pulse.
+    Historical row PnL stays numeric even when its source is no longer current.
+    """
+    groups = {}
+    for fact in facts:
+        raw = fact["raw"]
+        key = pnl_scope(raw, fact["stage"], fact["binding_id"])
+        if key is None:
+            continue
+        group = groups.setdefault(key, {"value": None, "covered": set()})
+        value = number(raw.get("pnl"))
+        if value is not None:
+            group["value"] = (group["value"] or 0) + value
+            group["covered"].add(fact["persona_id"])
+    return [{"stage": k[0], "currency": k[1], "period": k[2], "period_start_at": k[2],
+             "period_end_at": k[3], "as_of": k[3], "pnl_definition": k[4], "value": g["value"],
+             "covered_persona_count": len(g["covered"]),
+             "eligible_persona_count": len({f["persona_id"] for f in facts if f["stage"] == k[0]})}
+            for k, g in sorted(groups.items())]
+
+
+def _quantity_unit(unit, symbol):
+    if not isinstance(unit, str):
+        return unit
+    code = unit.strip().lower()
+    labels = {
+        "shares": {"zh-TW": "股", "en-US": "shares"},
+        "lots": {"zh-TW": "張", "en-US": "lots"},
+        "contracts": {"zh-TW": "口", "en-US": "contracts"},
+    }
+    aliases = {"share": "shares", "股": "shares", "lot": "lots", "張": "lots",
+               "contract": "contracts", "口": "contracts"}
+    if code in {"absolute_order_quantity", "order_quantity", "quantity"}:
+        # Same established unit semantics as the page. Symbol is from the
+        # independent strategy-spec owner read, never a Pulse label.
+        return labels["shares"] if re.fullmatch(r"[A-Za-z0-9]+\.(TWSE|TPEX)", symbol, re.I) else {
+            "zh-TW": "單位", "en-US": "units"}
+    return labels.get(aliases.get(code, code), unit)
+
+
+def fill_rate_facts(raw, symbol=""):
+    """Availability of source quantity evidence, preserving its values and window.
+
+    An absent status retains the old known-ratio interpretation only when both
+    quantities are established. Unit localization needs a source unit; a generic
+    quantity becomes shares only for independently verified TW equity symbols.
+    """
+    details = raw.get("fill_rate_details")
+    details = details if isinstance(details, dict) else {}
+    numerator, denominator = number(details.get("numerator")), number(details.get("denominator"))
+    status = raw.get("fill_rate_status") or details.get("status")
+    reason = raw.get("fill_rate_unavailable_reason") or raw.get("fill_rate_reason") or details.get("reason")
+    if status == "unavailable" or reason in {"source_unavailable", "telemetry_unavailable"}:
+        state = "unavailable"
+    elif source_stale(raw) or status == "stale" or reason in {"stale", "telemetry_stale"}:
+        state = "stale"
+    elif (reason == "no_submitted_orders" or status == "no_orders"
+          or (status == "known" and denominator == 0 and numerator in (None, 0))):
+        state = "no_orders"
+    elif (status in (None, "known") and numerator is not None and numerator >= 0
+          and denominator is not None and denominator > 0 and numerator <= denominator):
+        state = "known"
+    else:
+        state = "unknown"
+    unit = raw.get("quantity_unit") or details.get("quantity_unit") or details.get("unit")
+    return {"filled_quantity": numerator, "requested_quantity": denominator,
+            "fill_rate_state": state, "fill_rate_window": details.get("window"),
+            **({"quantity_unit": _quantity_unit(unit, symbol)} if unit else {})}

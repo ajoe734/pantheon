@@ -1,0 +1,309 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-SUBMISSION-NO-TRADE-ORDER-STATUS-20261202",
+  "prepared_on": "2026-12-02",
+  "owner": "Antigravity",
+  "previous_owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC6",
+  "work_package": "WP6.1/WP6.3 trade journey abnormal/no-trade reasons",
+  "coordinator": "fb22ff9f",
+  "runtime_domain": "77b586b6",
+  "base_dev_commit": "b509b59f5d030f9ee6cbdf4563322965c42cc790",
+  "source_status": "validated_locally_pending_ci_and_independent_review",
+  "review_decision": "pending_assigned_reviewer",
+  "delivery_claim": "Source implementation only; not merged, deployed or accepted at manifest preparation. Hosted acceptance stays waiting until a natural post-release event exists.",
+  "implementation": {
+    "runtime_delta": "Exactly six added lines: metadata.order_status=not_submitted and metadata.decision_status=no_order in three submission-time noop_meta dictionaries. No other production source changed.",
+    "publishers": [
+      "cash-share sell close leg with effective holdings <= 0",
+      "stock-future close leg with removable holdings <= 0",
+      "zero-permitted sizing: already_at_target, position_already_closed, target_notional, existing_holdings_target_notional, or no_trade_on_zero_permitted=True"
+    ],
+    "unchanged": [
+      "broker_submission_status values",
+      "existing metadata/reasons/sizing payloads",
+      "risk gate, fill/ledger, resized/rejected orders",
+      "completed outcome status=no_trade and replay",
+      "signal no-ops, filtered signals, upstream parks",
+      "existing telemetry risk-status rule",
+      "PR #8194 projector fallback and bounded reason detail"
+    ],
+    "anchors": [
+      "a0797cac3: runtime status metadata",
+      "2eeb18a11: publisher/telemetry differential and PostgreSQL/BFF tests",
+      "62217388f: deterministic datetime dependency for retained OrderEvent default factory"
+    ]
+  },
+  "acceptance_coverage": {
+    "1": "Seven parametrized submission cases exercise the actual runtime publisher. Full OrderEvent equality to the method without precisely the six additions, excluding only those additions, proves every other field unchanged. Cash/future/real at-target gate paths run; rare sizing labels and zero-permitted flag use injected risk-gate results, never hand-built OrderEvents.",
+    "2": "All seven canonical telemetry events have risk_status=skipped via the unchanged handler. Whole telemetry payload equality to baseline excluding the two new keys and derived risk_status is asserted.",
+    "3": "Six neighbouring paths compare full published OrderEvents and emitted telemetry against the pre-addition submission method: fill, rejection, resize, signal no-op, filtered signal, and upstream parked decision. Uses existing RecordSignalNoop/RecordSignalProcessed publishers for the last three; does not simulate scheduler parking. Existing full runtime suite also passes.",
+    "4": "reader_impact_inventory below covers all literal status readers and paper_order_simulated consumers found by scoped rg searches. Intended no-trade classification effects are explicitly distinguished from unaffected execution/settlement behavior.",
+    "5": "Seven cases feed canonical telemetry actually emitted from SubmitTaiwanBrokerOrder -> _publish -> PaperRuntimeService handler -> RuntimeTelemetryEmitter/outbox to RelationalLifecycleProjector + real disposable PostgreSQL. TradeJourneyProjectionStore and actual BFF HTTP list/detail/timeline return no_order/no_trade with original reason, skipped order_submission, no succeeded stage derived from the no-trade event. Restarted replay is deduplicated. Tests deliberately project the submission event itself, not upstream successful signal/decision stages.",
+    "6": "Real already_at_target sizing preserves target_notional=10000, existing_same_direction_exposure=10125, existing_same_direction_weight=0.100938, also_zero_caps=[max_single_name_weight], requested_quantity=45 in list/detail/timeline.",
+    "7": "Required runtime and projector suites passed. No pre-existing assertion changed. The task fixture additionally asserts every produced OrderEvent.created_at equals the fixed NOW, covering both original default_factory and current module clock calls for AC3 differential equality. New tests assert no elapsed wall-clock bounds; timings are measurements only.",
+    "8": "Waiting for coordinator read-only hosted verification after a release containing this fix. None observed in prior 45 days per task brief, not remeasured by worker. Executable SELECT/GET-only probe embedded below exits 77 while no natural post-release event exists; no synthetic hosted writes authorized.",
+    "9": "No new writer/table/column/job/runtime file; two short strings per affected event, a few events/day across the three hosted personas, under 1 KB/day incremental payload. Existing storage/retention owners apply; details below."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Worktree-scoped interpreter provisioned; foreign-cwd imports verified."
+    },
+    {
+      "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py --tb=short",
+      "exit_code": 0,
+      "result": "171 passed; 50 subtests passed; 44 existing deprecation warnings; 25.59s."
+    },
+    {
+      "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_submission_no_trade_projection.py services/trade_journey/test_canonical_paper_lifecycle_integration.py services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_materializer.py services/trade_journey/test_telemetry_bridge.py --tb=short",
+      "exit_code": 0,
+      "result": "204 passed; 1 existing deprecation warning; 31.79s; PostgreSQL tests executed, none skipped."
+    },
+    {
+      "command": "timeout 150s .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py --tb=short",
+      "exit_code": 0,
+      "result": "206 passed; 42.16s; full reader inventory guard and deploy selector suite."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_submission_no_trade_status.py services/trade_journey/test_submission_no_trade_projection.py --tb=short",
+      "exit_code": 0,
+      "result": "Final focused verification after stronger telemetry differential assertion: 20 passed; 1 existing deprecation warning; 10.87s."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "No whitespace errors."
+    }
+  ],
+  "ci_return_20261202": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8214",
+    "returned_head": "18b9d770664f681fb9b7bf55b138739adf03d0a2",
+    "failed_check": "Service suites (misc)",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/46778890650/job/143116043839",
+    "terminal_result": "1 failed, 1051 passed, 14 skipped, 111 subtests passed. The sole failure was the existing PaperRuntimeServiceTest.test_dedicated_heartbeat_continues_while_replay_is_blocked at replay_started.wait(timeout=1). No new no-trade assertion failed in that job.",
+    "local_diagnostic_command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py::PaperRuntimeServiceTest::test_dedicated_heartbeat_continues_while_replay_is_blocked services/execution/lean_runtime/test_paper_submission_no_trade_status.py --tb=short",
+    "local_diagnostic_exit_code": 1,
+    "local_diagnostic_result": "13 passed, 1 failed. The heartbeat test passed; test_other_publish_paths_match_before_fix[filtered] failed on a created_at second boundary, revealing an independent flaw in this task's differential fixture.",
+    "repair": "OrderEvent.created_at retains the original _iso_now function as its dataclass default_factory. Replacing the runtime module's _iso_now name did not freeze that retained function. Freeze runtime.datetime instead, so the retained factory and all runtime clock calls return NOW, and assert exact created_at on every produced event. Keep full event/telemetry comparisons without dropping timestamp fields or adding sleeps.",
+    "production_delta": "Still exactly six added metadata lines in the same three dictionaries. No heartbeat code, old test or CI workflow changed.",
+    "validation": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
+        "exit_code": 0,
+        "result": "Existing worktree-scoped interpreter verified from foreign cwd without PYTHONPATH."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution --tb=short",
+        "exit_code": 0,
+        "result": "1053 passed, 13 skipped, 103 existing warnings, 117 subtests passed in 243.03s. Includes the full required test_paper_runtime.py, all 13 task differential cases and the previously failing heartbeat test."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_submission_no_trade_projection.py services/trade_journey/test_canonical_paper_lifecycle_integration.py services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_materializer.py services/trade_journey/test_telemetry_bridge.py --tb=short",
+        "exit_code": 0,
+        "result": "204 passed, 1 existing warning in 32.21s. Real PostgreSQL and BFF roundtrips ran for all seven submission cases; none skipped."
+      },
+      {
+        "command": "git diff --check; python3 -m json.tool docs/deployment/evidence/PAPER-SUBMISSION-NO-TRADE-ORDER-STATUS-20261202/evidence.json",
+        "exit_code": 0,
+        "result": "No whitespace errors; evidence manifest parses as JSON."
+      }
+    ],
+    "review": "Fresh head requires a new handoff and Claude2 exact-head approval; earlier review proof is not reused. New CI results remain required."
+  },
+  "ci_return_smoke_20261202": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8214",
+    "returned_head": "c271e48be8a6ffed48a4c9a8aef96d49a0235cfe",
+    "failed_check": "Smoke acceptance",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/46782650959/job/143126862746",
+    "terminal_result": "Source ingestion 4-shard run: 3510 collected; shards 0, 2, 3 exited 0; shard 1 exited 1 with 2 failed, 773 passed: test_hypothesis_compiler.py::test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_metric and test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry_and_metric. All other required checks (Commit trailers, Runtime mirror guard, Service suites, Test inventory guard, Test sweep) passed.",
+    "root_cause": "Stale base commit 03152507e pre-dated PR #8211 (CI-L2-HOSTED-PROBE-FIXTURE-CLOCK-20261202, commit 8ae0f93f6, merged to dev at b509b59f5 on 2026-12-02T01:05:20Z), which pinned ledger.utc_day in those two tests after the UTC day rollover to 2026-12-02.",
+    "repair": "Merged origin/dev (b509b59f5d030f9ee6cbdf4563322965c42cc790) into task/PAPER-SUBMISSION-NO-TRADE-ORDER-STATUS-20261202 at 9dd9e31e4. Production and task test diffs against origin/dev remain unchanged (+6 production lines in 3 noop_meta dicts, +262 test lines).",
+    "validation": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py",
+        "exit_code": 0,
+        "result": "Worktree-scoped .venv-pantheon provisioned and verified from foreign cwd without PYTHONPATH."
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_hypothesis_compiler.py -k \"test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_metric or test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry_and_metric\" --tb=short",
+        "exit_code": 0,
+        "result": "2 passed, 56 deselected in 3.22s."
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_hypothesis_compiler.py --tb=short",
+        "exit_code": 0,
+        "result": "58 passed, 2 existing warnings in 6.92s."
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --tb=short",
+        "exit_code": 0,
+        "result": "1 passed in 60.33s; build-input-inventory.json unchanged."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py --tb=short",
+        "exit_code": 0,
+        "result": "171 passed, 44 existing warnings, 50 subtests passed in 35.91s."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/trade_journey/test_lifecycle_projector.py services/trade_journey/test_submission_no_trade_projection.py services/trade_journey/test_canonical_paper_lifecycle_integration.py services/trade_journey/test_lifecycle_noop_order.py services/trade_journey/test_materializer.py services/trade_journey/test_telemetry_bridge.py --tb=short",
+        "exit_code": 0,
+        "result": "204 passed, 1 existing warning in 37.36s; real PostgreSQL and BFF roundtrips executed."
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev && git diff --check origin/dev..HEAD",
+        "exit_code": 0,
+        "result": "production +6/-0, test +262/-0, docs/evidence +261/-0 before this manifest update; no whitespace errors."
+      }
+    ],
+    "review": "Fresh head after origin/dev sync requires a new owner handoff and Claude2 exact-head approval; hosted AC8 remains waiting."
+  },
+  "verification_iterations": [
+    "Initial focused run exposed a test risk-gate fixture missing decision_id; fixture corrected.",
+    "Initial PostgreSQL run incorrectly expected an inferred risk stage when projecting only the order event; removed that new assertion. Source telemetry still explicitly asserts risk_status=skipped and order stage assertions retained. No existing assertion or production code was changed for these test corrections.",
+    "CI source-owned return: diagnosed existing heartbeat replay-start timing failure; local rerun exposed the task fixture's retained dataclass clock, repaired in 62217388f. See ci_return_20261202 for both failures rather than treating either diagnostic run as passed."
+  ],
+  "reader_inventory_guard": {
+    "recomputed": true,
+    "source_scan_exit_code": 0,
+    "count": 320,
+    "sha256": "9fc64cbf542575256834cc7d0350d6dc34c32ab5acf4a66f0773cad82fe1774f",
+    "inventory_path": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "disposition": "No file change required: recomputation equals current-dev non_reader_audit. Per-file scanner expressions and all scanned scope digests are unchanged; SubmitTaiwanBrokerOrder contains no discovered reader site. Complete repository guard passed; no added reader was blessed.",
+    "reproduction": "Use _repository_reader_sites(Path.cwd()), remove _reader_site_key rows from directory_walks_and_references and scripts/auto_deploy_dev_pair.py path_reference policy rows, then _reader_audit_digest(remaining), _reader_guard_errors(sites, inventory, _inventory_candidates(root)). Executable guard: pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory"
+  },
+  "reader_impact_inventory": [
+    {
+      "reader": "services/execution/lean_runtime/paper_runtime.py:reserve_order/_record_completed_submission/SubmitTaiwanBrokerOrder/last_submission_outcome",
+      "effect": "Unchanged. Completed-submission replay and duplicate reservation checks use the separate stored outcome.status=no_trade, not published event order_status/decision_status. Differential tests and actual retry assertions cover this."
+    },
+    {
+      "reader": "services/execution/lean_runtime/paper_runtime.py:SubmitTaiwanBrokerOrder broker response order_status_raw",
+      "effect": "Unchanged. Reads the broker response map after submission; all three no-trade branches return before this point."
+    },
+    {
+      "reader": "services/execution/lean_runtime/paper_runtime.py:_import_parked_decision",
+      "effect": "Unchanged. Only imports an upstream trade_decision with pending_settlement, sequence 1 and matching identity. These additions are in downstream paper_order_simulated metadata. Parked signal/decision telemetry matches before/after."
+    },
+    {
+      "reader": "services/execution/lean_runtime/paper_runtime.py:_handle_order_event",
+      "effect": "Intended classification change only: the existing no-op rule sets risk_status=skipped from either new field. The rule is untouched. Full telemetry comparison removes only the two new fields and this derived risk_status and matches baseline."
+    },
+    {
+      "reader": "services/execution/lean_runtime/paper_signal_producer.py:retired pending-decision acceptance readback (outcomes)",
+      "effect": "Unchanged. Matches event type, signal/decision/journey identity, quantity, resized flags and settled fill; it does not read the new statuses. Separate pre-existing no-trade limitation is recorded under residual_findings."
+    },
+    {
+      "reader": "services/trade_journey/lifecycle_projector.py:_stage_specs/_journey_events/_stage_status",
+      "effect": "Intended change: not_submitted maps to skipped; no_order/not_submitted enables existing explicit no-trade path, preserving reason_code. PR #8194 fallback for old at-target events and five reason_detail keys remains intact. PostgreSQL roundtrip and projector suite pass."
+    },
+    {
+      "reader": "services/trade_journey/materializer.py:JourneyMaterializer no-order outcome and inferred risk stage",
+      "effect": "Existing semantics now apply consistently: skipped no-order submission closes the journey as no_order and avoids fictional successful execution. No materializer edits or changed old assertions."
+    },
+    {
+      "reader": "services/trade_journey/cause_repair.py:derive repaired contract fields",
+      "effect": "Uses the existing projector and copies order_status/risk_status/reason fields; naturally derives the same corrected no-trade classification if explicitly run. No repair, replay or historical rewrite was performed by this task."
+    },
+    {
+      "reader": "services/control-plane/bff/trade_journeys.py:_outcome, stage/timeline serialization and projection read adapters",
+      "effect": "Intended outcome change through existing rules: no_trade with original reason_code, skipped order stage and at-target reason_detail. New statuses pass through existing optional fields. Relational list/detail/timeline tested via TradeJourneyProjectionStore and HTTP router."
+    },
+    {
+      "reader": "services/trade_journey/telemetry_bridge.py:_order_events",
+      "effect": "Library-only legacy bridge: decision stage changes from unknown to no_order and adds not_submitted order stage when explicitly used. This is the existing signal-noop contract and intended classification, not a new live writer; canonical runtime does not invoke the bridge."
+    },
+    {
+      "reader": "services/trade_journey/lifecycle_noop_order.py:is_noop_order; projection_store.py canonical event registry",
+      "effect": "Unchanged. No-fill/no-submission recognition uses event type, fill identifiers, submission flags and quantity. Store persists existing contract fields and deduplicates receipts."
+    },
+    {
+      "reader": "services/trade_journey/hosted_lifecycle_probe.py:no_trade_evidence; hosted_lifecycle_stimulus.py:_is_nonfill_terminal_identity and SQL",
+      "effect": "Existing read-only diagnostics now recognize these real no-trades via decision_status=no_order. This is intended parity with signal no-ops. No write/emitter behavior changed."
+    },
+    {
+      "reader": "services/persona/agent_usability_validation.py:_classify_paper_execution_events",
+      "effect": "Existing validation now counts these events as no_trades via decision_status=no_order; no change to fills, gate rejections, trading decisions or memory writer logic."
+    },
+    {
+      "reader": "services/telemetry/feedback_adapter.py:METADATA_KEYS status fields",
+      "effect": "Allowlisted pass-through of the two existing keys; no new schema/key registration, job or row count. Downstream consumers receive explicit no-order facts."
+    },
+    {
+      "reader": "services/telemetry/runtime_summary.py:canonical event types/_order_execution_observations",
+      "effect": "Unchanged. Runtime summary ignores paper_order_simulated for executed-order/fill-rate observations; these statuses do not affect positions, cash or fill counts."
+    },
+    {
+      "reader": "services/telemetry/trade_episode_projection.py:_build_base and paper_order_simulated branch",
+      "effect": "Unchanged. Does not read these metadata statuses; episode correlation/initial submitted state depend on event type, trade_episode_id and existing fill/position evidence. No new episode identifiers introduced."
+    },
+    {
+      "reader": "services/reconciliation-drift/main.py:_is_terminal_prebroker_paper_rejection/_NON_FILL_EVENT_TYPES",
+      "effect": "Unchanged. order_status validator applies only to event_type=order_rejection; new events remain paper_order_simulated and are already classified as terminal non-fill by type."
+    },
+    {
+      "reader": "services/telemetry/lineage_read/service.py:order status copying, broker lifecycle filtering and status counts",
+      "effect": "Passes existing order_status through where present. Optional display now says not_submitted rather than missing; no broker order/fill identifiers added and no execution side effects."
+    },
+    {
+      "reader": "services/telemetry/heartbeat_retention.py; services/telemetry/backpressure.py",
+      "effect": "Unchanged. Lifecycle event classification, protected identities and no-submission retention conditions do not inspect the added statuses; retention/cadence and critical-event priority remain as before."
+    },
+    {
+      "reader": "scripts/probe_dev_runtime_paper_lifecycle.py:classify_lifecycle_terminal",
+      "effect": "Unchanged. Requires both recorded_no_trade and not_submitted broker-status prefix. Preserved submission broker values remain outside this older classifier; the task-specific hosted read-only probe below accepts the two original broker statuses. Residual recorded."
+    }
+  ],
+  "reader_search_commands": [
+    "rg -n 'order_status|decision_status' services --glob '*.py' --glob '!test_*.py' --glob '!**/tests/**'",
+    "rg -n 'paper_order_simulated' services --glob '*.py' --glob '!test_*.py' --glob '!**/tests/**'",
+    "rg -n 'order_status|decision_status' acceptance scripts integrations --glob '*.py' --glob '!test_*.py' --glob '!**/tests/**'",
+    "rg -n 'completed_signal_submissions|_record_completed_submission|_last_submission_outcome' services/execution/lean_runtime/paper_runtime.py"
+  ],
+  "search_exclusions": "Broker adapter Shioaji raw status fields, unrelated governance/persona/PM12 decision DTOs, live-order CLI statuses and oss_runtime gateway-turn status do not consume submission no-trade metadata. They were inspected as same-name matches, not changed.",
+  "runtime_budget": {
+    "new_writer": false,
+    "new_rows_or_jobs": 0,
+    "cadence": "Only when an existing submission path decides not to trade; no polling/schedule change.",
+    "count_at_hosted_scale": "0 to a few affected events per trading day across 3 enrolled personas; 0 found in previous 45-day coordinator read per brief.",
+    "size": "Two fixed short JSON string fields: 60 compact ASCII bytes per metadata object; derived telemetry risk_status=skipped adds 24 compact ASCII bytes. Existing projection uses its fixed passthrough contract; no new row.",
+    "growth_per_day": "Under 1 KB/day incremental event payload at expected hosted scale; event count unchanged.",
+    "cap": "Fixed 2 fields per affected runtime event (plus existing derived risk status); inherited telemetry storage budget 5 GB and <=100 MB/day. Journey-stage whole-table retention has no verified cap (existing RC3 WP3.1 item).",
+    "cleanup": "Existing HeartbeatRetentionJob every 300s, <=20 x 5000-row batches/class, 15s statement timeout; eligible unreferenced non-permanent telemetry rows expire after 14 days, respecting watermarks/references/canonical exemptions. Projection row retention remains existing RC3 policy; this task adds no cleanup process.",
+    "manifest": "Already registered writers: docs/operations/storage-manifest.json public.telemetry_events and trade_journey_projection.journey_stages; docs/operations/storage-manifest.md canonical telemetry retention. No writer registration added because no writer introduced."
+  },
+  "hosted_acceptance": {
+    "status": "waiting",
+    "owner": "coordinator fb22ff9f",
+    "precondition": "Verify hosted manifest/release includes the merged fix, all expected services healthy at expected identities. Set PAPER_STATUS_RELEASE_TIME to the actual switch UTC time. Source review/merge/local tests do not count as hosted acceptance.",
+    "required_environment": [
+      "PAPER_STATUS_RELEASE_TIME",
+      "PAPER_STATUS_DATABASE_DSN (read-only telemetry role)",
+      "PAPER_STATUS_BFF_BASE_URL",
+      "PAPER_STATUS_BFF_TOKEN (read role)"
+    ],
+    "command": "python3 -c 'import json; p=\"docs/deployment/evidence/PAPER-SUBMISSION-NO-TRADE-ORDER-STATUS-20261202/evidence.json\"; exec(compile(json.load(open(p))[\"hosted_acceptance\"][\"probe_python\"], \"<read-only-probe>\", \"exec\"))'",
+    "probe_python": "import json, os, urllib.parse, urllib.request\nimport psycopg\nrelease_time = os.environ[\"PAPER_STATUS_RELEASE_TIME\"]\n# Coordinator verifies the hosted manifest includes the merged fix before running.\nwith psycopg.connect(os.environ[\"PAPER_STATUS_DATABASE_DSN\"]) as conn:\n    conn.execute(\"SET TRANSACTION READ ONLY\")\n    conn.execute(\"SET LOCAL statement_timeout = '15s'\")\n    row = conn.execute(\"\"\"\n        SELECT payload::jsonb FROM public.telemetry_events\n        WHERE event_type = 'paper_order_simulated' AND created_at >= %s::timestamptz\n          AND payload::jsonb->'metadata'->>'no_trade_at_submission' = 'true'\n          AND payload::jsonb->'metadata'->>'broker_submission_status'\n              IN ('no_trade_at_submission', 'position_already_closed')\n        ORDER BY created_at, event_id LIMIT 1\n    \"\"\", (release_time,)).fetchone()\nif row is None:\n    print(json.dumps({\"status\": \"waiting\", \"reason\": \"no_post_release_submission_no_trade_event\"}))\n    raise SystemExit(77)\nevent = row[0]\nmetadata = event[\"metadata\"]\nassert metadata[\"order_status\"] == \"not_submitted\"\nassert metadata[\"decision_status\"] == \"no_order\"\nassert metadata[\"risk_status\"] == \"skipped\"\njid = event.get(\"journey_id\") or metadata[\"journey_id\"]\nquery = urllib.parse.urlencode({\"tenant_id\": event[\"tenant_id\"], \"environment\": \"paper\"})\nbase = os.environ[\"PAPER_STATUS_BFF_BASE_URL\"].rstrip(\"/\")\nurl = base + \"/bff/management/trade-journeys/\" + urllib.parse.quote(jid, safe=\"\") + \"?\" + query\nrequest = urllib.request.Request(url, method=\"GET\", headers={\n    \"Authorization\": \"Bearer \" + os.environ[\"PAPER_STATUS_BFF_TOKEN\"]})\nwith urllib.request.urlopen(request, timeout=20) as response:\n    journey = json.load(response)[\"data\"]\nassert journey[\"outcome\"][\"kind\"] == \"no_trade\"\nassert journey[\"outcome\"][\"reason_code\"] == metadata[\"reason_code\"]\nassert journey[\"stages\"][\"order_submission\"][\"status\"] == \"skipped\"\nprint(json.dumps({\"status\": \"passed\", \"event_id\": event[\"event_id\"],\n                  \"journey_id\": jid, \"reason_code\": metadata[\"reason_code\"]}))\n",
+    "probe_validation": "Syntax compiled locally; SELECT-only transaction, bounded statement and HTTP timeouts, GET-only BFF. Not executed on hosted by worker. Exit 77 is waiting, never passed; assertion/HTTP/query failure is failure. Capture terminal output and release identities in coordinator hosted evidence."
+  },
+  "residual_findings": [
+    {
+      "finding": "PR #8214 Service suites (misc) failed the pre-existing heartbeat/replay test on its 1-second replay-start deadline; the local targeted diagnostic passed that test. The existing test also uses time.sleep(1.2), a 3-second replay release timeout, and lacks a finally release/stop on an early assertion failure. This task's six metadata additions do not touch those paths.",
+      "disposition": "Report to coordinator fb22ff9f and runtime domain 77b586b6; attach to RC1 required-check failures under CI load with remediation coordinator f4c32790 before closing the chain. No separate symptom task opened and no undeclared test_paper_runtime.py or workflow changes made. Fresh-head misc CI must still pass; local success does not establish that the timing defect is repaired."
+    },
+    {
+      "finding": "Retired parked-decision readback in paper_signal_producer.py treats a paper_order_simulated as execution proof only with resized_quantity=0 and resized_at_submission=True, not these no_trade_at_submission outcomes.",
+      "disposition": "Pre-existing and unchanged by status keys. Coordinator runtime domain 77b586b6 should attach this instance to existing PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130 / RC6 owning chain rather than open a duplicate symptom task."
+    },
+    {
+      "finding": "Generic scripts/probe_dev_runtime_paper_lifecycle.py no-trade classifier additionally requires broker_submission_status to start with not_submitted, so it still excludes original no_trade_at_submission and position_already_closed values even after the decision_status fix.",
+      "disposition": "Pre-existing; preserve broker statuses per AC1. Report to RC6 coordinator fb22ff9f for probe-class ownership. Embedded task-specific hosted SELECT/GET probe verifies this repair without widening that generic classifier."
+    },
+    {
+      "finding": "trade_journey_projection.journey_stages has no verified whole-table retention cap/cleanup.",
+      "disposition": "Existing registered RC3 WP3.1 storage item; no new rows/writer introduced by this task."
+    }
+  ]
+}

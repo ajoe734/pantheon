@@ -86,6 +86,76 @@ def good_board():
     }
 
 
+def hosted_shape_template_rows(symbol_count=65):
+    """Synthetic 182/171 hosted-shape fixture; >31 KB per evaluated row at 65 symbols.
+
+    Reconstructs the evaluator's real fields, not padded strings. Values are
+    synthetic measurements, never hosted evidence. Also used by route/BFF tests.
+    """
+    from services.registry.alpha_template import alpha_template_registry_id, load_library_templates
+
+    ic = {"1d": 0.123456, "5d": 0.234567, "20d": 0.345678}
+    observations = {"1d": 150, "5d": 146, "20d": 131}
+    insufficient = dict.fromkeys(ic, False)
+    per_symbol = {
+        f"{2300 + i}.TWSE": {
+            "ic": ic, "hit_rate": 0.54321, "hit_rate_by_horizon": ic,
+            "turnover": 0.45678, "turnover_by_horizon": ic,
+            "autocorrelation_1d": 0.654321, "valid_bars": 151,
+            "observations_by_horizon": observations, "insufficient_by_horizon": insufficient,
+        } for i in range(symbol_count)
+    }
+    decay = {**ic, "ic_change_1d_to_5d": 0.111111, "ic_change_1d_to_20d": 0.222222,
+             "abs_ic_decay_1d_to_20d": -0.222222, "decay_ratio_20d_over_1d": 2.8,
+             "slope_per_day": 0.011696, "half_life_days": None}
+    rows = []
+    for template in load_library_templates():
+        evaluated = template["scope"] == "time_series"
+        row = {k: template.get(k) for k in ("template_id", "name", "family", "scope", "duplicate_of")}
+        row.update(registry_id=alpha_template_registry_id(template["template_id"]),
+                   status="evaluated" if evaluated else "draft",
+                   evaluation_ref="rrun-hosted-shape" if evaluated else None, evaluation=None)
+        if evaluated:
+            row["evaluation"] = {
+                **{k: row[k] for k in ("template_id", "name", "family", "scope", "status", "duplicate_of", "evaluation_ref")},
+                "horizons": [1, 5, 20], "per_symbol": per_symbol,
+                "per_symbol_ic": dict.fromkeys(per_symbol, ic), "pooled_ic": ic, "mean_symbol_ic": ic,
+                "ic_1d": ic["1d"], "ic_5d": ic["5d"], "ic_20d": ic["20d"],
+                "hit_rate": 0.54321, "hit_rate_by_horizon": ic,
+                "turnover": 0.45678, "turnover_by_horizon": ic, "autocorrelation_1d": 0.654321,
+                "valid_observations": 151 * symbol_count,
+                "observations_by_horizon": {k: n * symbol_count for k, n in observations.items()},
+                "insufficient_by_horizon": insufficient, "min_ic_observations": 30,
+                "active_correlations": {}, "max_active_correlation": None,
+                "decay": decay, "ic_decay": decay,
+                "evaluation_context": {
+                    "governed_snapshot_id": "gmd-hosted-shape", "window_start": "2026-05-01",
+                    "window_end": "2026-11-27", "symbol_count": symbol_count, "history_depth": 151,
+                    "symbol_selection": {"rule": "most_liquid_by_median_traded_value_of_newest_days",
+                                         "boundary_symbol_count": 2000, "limit": symbol_count,
+                                         "selected_count": symbol_count, "bounded": True},
+                    "skipped_cross_sectional_count": 11, "bars_not_usable": 0,
+                    "bars_not_point_in_time": 0, "horizons_without_enough_observations": [],
+                },
+            }
+        rows.append(copy.deepcopy(row))
+    assert len(rows) == 182 and sum(r["evaluation"] is not None for r in rows) == 171
+    return rows
+
+
+def test_discovery_stages_accept_hosted_shape_summary_templates():
+    from services.research.alpha_templates import summarize_alpha_template_evaluation
+
+    rows = hosted_shape_template_rows()
+    for row in rows:
+        row["evaluation"] = summarize_alpha_template_evaluation(row["evaluation"])
+        row["evaluation_detail"] = "summary"
+    board = good_board()
+    board["data"]["templates"] = rows
+    for check in (dpd.stage_governed_market_dataset, dpd.stage_templates_evaluated):
+        assert check(board, NOW)["status"] == "passed"
+
+
 def good_health():
     return {"data": {"last_success": {"at": "2026-11-28T11:30:00Z"}, "last_failure": None,
                      "downstream_actual_state": {"status": "ready", "authoritative": True,

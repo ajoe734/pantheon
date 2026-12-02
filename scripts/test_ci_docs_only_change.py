@@ -24,6 +24,10 @@ TEST_JOBS_AFTER_GATES = {
     "service-suites-misc", "test-sweep", "research-suite",
 }
 TEST_JOBS_WITHOUT_GATES = {"packaging", "test-inventory-guard"}
+# CI-PR-RUNNER-LOAD-BUDGET-20261201: only these two non-required jobs also skip
+# pull requests targeting dev; they still run on dev push, non-docs-only master
+# PRs, and workflow_dispatch, and skip docs-only master PRs.
+OPTIONAL_DEV_PR_SKIPPED_JOBS = {"packaging", "research-suite"}
 # Smoke always starts (the reader guard must run on every pull request); on a
 # docs-only answer only these of its steps run.
 SMOKE_DOCS_ONLY_STEPS = ["actions/checkout@v6", "actions/setup-python@v6", "Classify docs-only change",
@@ -172,6 +176,18 @@ def test_reviewed_data_only_mention_applies_to_its_file_pair_only(repo):
         "docs_only"] is False
 
 
+def test_the_classifier_and_its_tests_do_not_count_as_readers(repo):
+    """Both name the register as an example; neither opens repository files."""
+    root, classify = repo
+    for rel in ("scripts/ci_docs_only_change.py", "scripts/test_ci_docs_only_change.py"):
+        write(root, rel, (ROOT / rel).read_text(encoding="utf-8"))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "classifier")
+    assert "docs/operations/problem-register.md" in (root / "scripts/ci_docs_only_change.py").read_text()
+    result = classify(lambda r: write(r, "docs/operations/problem-register.md", "| j | k | l |\n"))
+    assert result["docs_only"] is True, result
+
+
 def test_more_than_the_file_limit_is_not_docs_only(repo):
     _, classify = repo
     result = classify(lambda r: [write(r, f"docs/bulk/{i}.md") for i in range(docs.MAX_FILES + 1)])
@@ -187,16 +203,33 @@ def test_main_appends_the_github_output(tmp_path):
 
 # ---- workflow contract -------------------------------------------------------------
 
-def evaluate(expr: str, results: dict[str, str], docs_only: str) -> bool:
-    """Evaluate the condition subset these jobs use: !cancelled(), ==, !=, &&."""
+def evaluate(
+    expr: str,
+    results: dict[str, str],
+    docs_only: str,
+    *,
+    event_name: str | None = None,
+    base_ref: str | None = None,
+    allow_or: bool = False,
+) -> bool:
+    """Evaluate the condition subset these jobs use: !cancelled(), ==, !=, && (and ||/event context when allowed)."""
     body = expr.strip()
     body = body[3:-2].strip() if body.startswith("${{") else body
     assert set(re.findall(r"[a-z]+\(\)", body)) <= {"cancelled()"}, body
     body = body.replace("!cancelled()", "True")
     body = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(results[m.group(1)]), body)
     body = body.replace("needs.docs-only.outputs.docs_only", repr(docs_only))
-    assert "needs." not in body and "||" not in body and "!(" not in body, body
-    return bool(eval(body.replace("&&", " and ")))  # noqa: S307 - our own workflow file
+    if event_name is not None:
+        body = body.replace("github.event_name", repr(event_name))
+    if base_ref is not None:
+        body = body.replace("github.base_ref", repr(base_ref))
+    assert "needs." not in body and "github." not in body and "!(" not in body, body
+    if not allow_or:
+        assert "||" not in body, body
+    py_expr = body.replace("&&", " and ")
+    if allow_or:
+        py_expr = py_expr.replace("||", " or ")
+    return bool(eval(py_expr))  # noqa: S307 - our own workflow file
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -243,6 +276,39 @@ def test_test_jobs_skip_only_on_a_docs_only_answer(branch_jobs, job):
     gates = sorted(REQUIRED_UNGUARDED) if job in TEST_JOBS_AFTER_GATES else []
     assert sorted(n for n in spec["needs"] if n != "docs-only") == gates
     passed = {"trailers": "success", "generated-files": "success"}
+    if job in OPTIONAL_DEV_PR_SKIPPED_JOBS:
+        # Neither optional dev-PR-skipped job may be a dependency of any Branch CI job.
+        assert all(job not in (other.get("needs") or []) for other in branch_jobs.values())
+        for classifier in ("success", "skipped", "failure"):
+            results = dict(passed, **{"docs-only": classifier})
+            # dev PRs (product or docs-only) skip these two optional jobs
+            assert evaluate(spec["if"], results, "", event_name="pull_request", base_ref="dev", allow_or=True) is False
+            assert evaluate(spec["if"], results, "false", event_name="pull_request", base_ref="dev", allow_or=True) is False
+            # non-docs-only master PR, dev push, and explicit dispatch still run them
+            for event_name, base_ref in (
+                ("pull_request", "master"),
+                ("push", ""),
+                ("workflow_dispatch", ""),
+            ):
+                assert evaluate(spec["if"], results, "", event_name=event_name, base_ref=base_ref, allow_or=True) is True
+                assert evaluate(spec["if"], results, "false", event_name=event_name, base_ref=base_ref, allow_or=True) is True
+        # docs-only PRs skip on both dev and master
+        for base_ref in ("dev", "master"):
+            assert evaluate(
+                spec["if"], dict(passed, **{"docs-only": "success"}), "true",
+                event_name="pull_request", base_ref=base_ref, allow_or=True,
+            ) is False
+        for gate in gates:  # unchanged: a failed gate still skips the tests
+            for event_name, base_ref in (
+                ("pull_request", "master"),
+                ("push", ""),
+                ("workflow_dispatch", ""),
+            ):
+                assert evaluate(
+                    spec["if"], dict(passed, **{gate: "failure", "docs-only": "success"}), "false",
+                    event_name=event_name, base_ref=base_ref, allow_or=True,
+                ) is False
+        return
     for classifier in ("success", "skipped", "failure"):
         results = dict(passed, **{"docs-only": classifier})
         # an empty output (push, skipped or failed classifier) runs the job

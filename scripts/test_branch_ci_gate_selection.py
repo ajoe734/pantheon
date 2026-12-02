@@ -7,7 +7,9 @@ tooling gates *and* product smoke instead of skipping one.
 """
 from __future__ import annotations
 
+import json
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -321,6 +323,345 @@ class BranchCiGateSelectionTests(unittest.TestCase):
         self.assertFalse(
             _evaluate_condition(self.conditions["Run product or mixed smoke gate"], result)
         )
+
+
+STAGE0_WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "stage-0-ci.yml"
+REQUIRED_DEV_BRANCH_CI_CHECKS = (
+    "Commit trailers",
+    "Runtime mirror guard",
+    "Smoke acceptance",
+    "Service suites",
+)
+REQUIRED_SERVICE_SUITE_LEGS = (
+    "service-suites-postgres",
+    "service-suites-heavy",
+    "service-suites-runtime",
+    "service-suites-misc",
+    "test-inventory-guard",
+    "test-sweep",
+)
+
+
+def _workflow_on(workflow: dict) -> dict:
+    # PyYAML 1.1 loads bare `on:` as boolean True.
+    triggers = workflow.get("on")
+    if triggers is None:
+        triggers = workflow.get(True)
+    return triggers if isinstance(triggers, dict) else {}
+
+
+def _evaluate_job_event_if(
+    expr: str | None,
+    *,
+    event_name: str,
+    base_ref: str = "",
+    docs_only: str = "false",
+    needs_results: dict[str, str] | None = None,
+) -> bool:
+    """Evaluate a job-level GitHub Actions event/base_ref/docs-only condition."""
+    if not expr:
+        return True
+    cleaned = expr.strip()
+    if cleaned.startswith("${{") and cleaned.endswith("}}"):
+        cleaned = cleaned[3:-2].strip()
+    if cleaned == "always()":
+        return True
+    results = {"trailers": "success", "generated-files": "success"}
+    if needs_results:
+        results.update(needs_results)
+    py_expr = cleaned
+    py_expr = py_expr.replace("!cancelled()", "True")
+    py_expr = py_expr.replace("github.event_name", repr(event_name))
+    py_expr = py_expr.replace("github.base_ref", repr(base_ref))
+    py_expr = py_expr.replace("needs.docs-only.outputs.docs_only", repr(docs_only))
+    py_expr = re.sub(
+        r"needs\.([\w-]+)\.result",
+        lambda m: repr(results.get(m.group(1), "success")),
+        py_expr,
+    )
+    py_expr = py_expr.replace("||", " or ").replace("&&", " and ")
+    if "github." in py_expr or "inputs." in py_expr or "needs." in py_expr:
+        raise AssertionError(f"unsupported expression token in job condition: {expr!r}")
+    return bool(eval(py_expr))  # noqa: S307 - controlled workflow file expression
+
+
+def _assert_dev_pr_and_moved_job_contract(branch_ci: dict, stage0_ci: dict) -> None:
+    """Fail when a required dev check disappears/skips dev PRs or a moved job loses dev push/schedule."""
+    b_on = _workflow_on(branch_ci)
+    b_pr_branches = list((b_on.get("pull_request") or {}).get("branches") or [])
+    b_push_branches = list((b_on.get("push") or {}).get("branches") or [])
+    if "dev" not in b_pr_branches:
+        raise AssertionError("branch-ci.yml must trigger on pull_request to dev")
+    if "dev" not in b_push_branches:
+        raise AssertionError("branch-ci.yml must keep push trigger on dev")
+
+    b_jobs = branch_ci.get("jobs") or {}
+    by_name = {job.get("name"): (jid, job) for jid, job in b_jobs.items() if job.get("name")}
+    for check_name in REQUIRED_DEV_BRANCH_CI_CHECKS:
+        if check_name not in by_name:
+            raise AssertionError(f"Required dev check disappeared from branch-ci.yml: {check_name}")
+        _jid, job = by_name[check_name]
+        if not _evaluate_job_event_if(job.get("if"), event_name="pull_request", base_ref="dev"):
+            raise AssertionError(f"Required dev check {check_name!r} stopped running on dev pull requests")
+
+    service_suites = b_jobs.get("service-suites") or {}
+    needs = list(service_suites.get("needs") or [])
+    for leg in REQUIRED_SERVICE_SUITE_LEGS:
+        if leg not in needs:
+            raise AssertionError(f"Service suites aggregator missing required leg: {leg}")
+        if leg not in b_jobs:
+            raise AssertionError(f"branch-ci.yml missing required Service suites leg job: {leg}")
+        if not _evaluate_job_event_if(b_jobs[leg].get("if"), event_name="pull_request", base_ref="dev"):
+            raise AssertionError(f"Required Service suites leg {leg!r} stopped running on dev pull requests")
+
+    # Any branch-ci job moved off dev pull requests must retain dev push (or schedule) coverage.
+    b_has_schedule = bool(b_on.get("schedule"))
+    for jid, job in b_jobs.items():
+        runs_on = str(job.get("runs-on") or "")
+        if "self-hosted" in runs_on:
+            raise AssertionError(f"branch-ci.yml job {jid} must not use self-hosted runner")
+        if not _evaluate_job_event_if(job.get("if"), event_name="pull_request", base_ref="dev"):
+            runs_on_dev_push = "dev" in b_push_branches and _evaluate_job_event_if(
+                job.get("if"), event_name="push", base_ref=""
+            )
+            if not (runs_on_dev_push or b_has_schedule):
+                raise AssertionError(
+                    f"branch-ci.yml job {jid!r} moved off dev PRs has no remaining dev push or schedule trigger"
+                )
+
+    # Stage 0 jobs moved off dev PRs must retain a schedule or dev push trigger.
+    s_on = _workflow_on(stage0_ci)
+    s_pr_branches = list((s_on.get("pull_request") or {}).get("branches") or [])
+    s_push_branches = list((s_on.get("push") or {}).get("branches") or [])
+    s_has_schedule = bool(s_on.get("schedule"))
+    if "dev" not in s_pr_branches and not (s_has_schedule or "dev" in s_push_branches):
+        raise AssertionError("stage-0-ci.yml moved off dev PRs has no remaining dev push or schedule trigger")
+    for jid, job in (stage0_ci.get("jobs") or {}).items():
+        if "self-hosted" in str(job.get("runs-on") or ""):
+            raise AssertionError(f"stage-0-ci.yml job {jid} must not use self-hosted runner")
+
+
+class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.branch_ci = _load_workflow()
+        cls.stage0_ci = yaml.safe_load(STAGE0_WORKFLOW_PATH.read_text(encoding="utf-8"))
+
+    def test_real_workflows_satisfy_required_checks_and_moved_job_coverage_contract(self) -> None:
+        _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci)
+
+    def test_non_required_branch_ci_jobs_skip_dev_pr_but_run_on_dev_push_and_non_dev_pr(self) -> None:
+        for job_id in ("packaging", "research-suite"):
+            job = self.branch_ci["jobs"][job_id]
+            cond = job.get("if")
+            with self.subTest(job_id=job_id):
+                self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="dev"))
+                self.assertFalse(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master", docs_only="true"))
+                self.assertTrue(_evaluate_job_event_if(cond, event_name="push", base_ref="", docs_only=""))
+                self.assertTrue(_evaluate_job_event_if(cond, event_name="pull_request", base_ref="master", docs_only="false"))
+                self.assertTrue(_evaluate_job_event_if(cond, event_name="workflow_dispatch", base_ref="", docs_only=""))
+
+    def test_dev_push_trigger_and_cancel_policy_remain_unchanged(self) -> None:
+        triggers = _workflow_on(self.branch_ci)
+        self.assertEqual(
+            triggers["push"]["branches"],
+            ["hotfix/**", "dev", "publish/**", "master"],
+        )
+        self.assertEqual(
+            self.branch_ci["concurrency"]["cancel-in-progress"],
+            "${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') }}",
+        )
+
+    def test_contract_fails_when_required_check_name_disappears(self) -> None:
+        mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        mutated["jobs"]["smoke"]["name"] = "Renamed smoke"
+        with self.assertRaisesRegex(AssertionError, "Required dev check disappeared.*Smoke acceptance"):
+            _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
+
+    def test_contract_fails_when_required_check_skips_dev_pull_requests(self) -> None:
+        mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        mutated["jobs"]["trailers"]["if"] = "${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}"
+        with self.assertRaisesRegex(AssertionError, "stopped running on dev pull requests"):
+            _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
+
+    def test_contract_fails_when_moved_job_has_no_dev_push_or_schedule(self) -> None:
+        mutated_branch = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        mutated_branch["jobs"]["research-suite"]["if"] = "${{ github.event_name == 'workflow_dispatch' }}"
+        with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
+            _assert_dev_pr_and_moved_job_contract(mutated_branch, self.stage0_ci)
+
+        mutated_stage0 = yaml.safe_load(STAGE0_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        _workflow_on(mutated_stage0).pop("schedule", None)
+        with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
+            _assert_dev_pr_and_moved_job_contract(self.branch_ci, mutated_stage0)
+
+    def test_parallel_service_suites_isolate_shared_stores_and_databases(self) -> None:
+        # Heavy leg: incidents and postmortems share /tmp/pantheon/incidents by default,
+        # so they must have distinct data dirs and must not launch concurrently.
+        heavy_steps = self.branch_ci["jobs"]["service-suites-heavy"]["steps"]
+        heavy_run = next(
+            s["run"] for s in heavy_steps
+            if "pytest" in s.get("run", "") and "services/incidents" in s.get("run", "")
+        )
+        self.assertIn("INCIDENTS_DATA_DIR=\"$RUNNER_TEMP/heavy-data/incidents/data\"", heavy_run)
+        self.assertIn("POSTMORTEMS_DATA_DIR=\"$RUNNER_TEMP/heavy-data/postmortems/data\"", heavy_run)
+        for line in heavy_run.splitlines():
+            if "services/incidents" in line or "services/postmortems" in line:
+                self.assertNotIn("& ", line, f"incidents/postmortems must not run concurrently: {line}")
+
+        # Misc leg: persona and evolution both read EVOLUTION_DATA_DIR and INCIDENT_DATA_DIR.
+        misc_steps = self.branch_ci["jobs"]["service-suites-misc"]["steps"]
+        misc_run = next(s["run"] for s in misc_steps if "services/persona" in s.get("run", ""))
+        self.assertIn("EVOLUTION_DATA_DIR=\"$RUNNER_TEMP/misc-data/persona/evo\"", misc_run)
+        self.assertIn("EVOLUTION_DATA_DIR=\"$RUNNER_TEMP/misc-data/evolution/evo\"", misc_run)
+        self.assertIn("INCIDENT_DATA_DIR=\"$RUNNER_TEMP/misc-data/persona/inc\"", misc_run)
+        self.assertIn("INCIDENT_DATA_DIR=\"$RUNNER_TEMP/misc-data/evolution/inc\"", misc_run)
+
+        # Postgres leg: dedicated DBs per concurrent slot while keeping gov_approval_test
+        # for deployment and governance (sequential in one slot).
+        pg_steps = self.branch_ci["jobs"]["service-suites-postgres"]["steps"]
+        pg_create = next(s["run"] for s in pg_steps if "CREATE DATABASE consultation_test" in s.get("run", ""))
+        pg_run = next(s["run"] for s in pg_steps if "services/governance" in s.get("run", ""))
+        self.assertIn("CREATE DATABASE trade_journey_test", pg_create)
+        self.assertIn("CREATE DATABASE trade_journey_rankings_test", pg_create)
+        self.assertIn("GOV_APPROVAL_TEST_DSN=postgresql://postgres@127.0.0.1:5432/gov_approval_test", pg_run)
+        self.assertIn("TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_test", pg_run)
+        self.assertIn("DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_rankings_test", pg_run)
+        for line in pg_run.splitlines():
+            if "services/deployment" in line or "services/governance" in line:
+                self.assertNotIn("& ", line, f"deployment/governance share gov_approval_test: {line}")
+
+    def test_tooling_smoke_gate_keeps_tmpdir_inside_bwrap_writable_boundary(self) -> None:
+        smoke_steps = self.branch_ci["jobs"]["smoke"]["steps"]
+        tooling_step = next(s for s in smoke_steps if s.get("name") == "Run tooling smoke gate")
+        run_script = tooling_step["run"]
+        # Regression guard for CI_RUNNER_LOAD_SMOKE_EROFS_8198: bwrap worker sandboxes mount
+        # "/" read-only and expose /tmp and /var/tmp as writable. Pointing TMPDIR at
+        # $RUNNER_TEMP (/home/runner/work/_temp) makes sandboxed fake workers fail with EROFS.
+        self.assertNotIn('TMPDIR="$RUNNER_TEMP', run_script)
+        self.assertIn('mktemp -d /tmp/pantheon-tooling-smoke.XXXXXX', run_script)
+        self.assertIn('TMPDIR="$tooling_tmp/unittest"', run_script)
+        self.assertIn('TMPDIR="$tooling_tmp/pytest"', run_script)
+        self.assertIn("::group::tooling-smoke/unittest", run_script)
+        self.assertIn("::group::tooling-smoke/pytest", run_script)
+
+
+class CiTestInventoryBatchingParityTests(unittest.TestCase):
+    """Prove ci_test_inventory batching keeps selection, failure/timeout, and isolation parity."""
+
+    def test_plan_batches_preserves_exact_sweep_selection_and_directory_isolation(self) -> None:
+        from scripts import ci_test_inventory as inv
+
+        all_sweep = inv.sweep_files()
+        self.assertTrue(all_sweep)
+        shards_n = 2
+        seen: list[str] = []
+        for s in range(shards_n):
+            shard_files = [f for f in all_sweep if inv.shard_of(f, shards_n) == s]
+            batches = inv.plan_batches(shard_files, batch_size=inv.DEFAULT_BATCH_SIZE)
+            for batch in batches:
+                self.assertTrue(batch)
+                self.assertLessEqual(len(batch), inv.DEFAULT_BATCH_SIZE)
+                if len(batch) > 1:
+                    # Every multi-file batch shares one parent directory (same conftest chain, unique basenames)
+                    parents = {Path(f).parent.as_posix() for f in batch}
+                    self.assertEqual(len(parents), 1, f"batch crossed directories: {batch}")
+                    self.assertEqual(len({Path(f).name for f in batch}), len(batch))
+                    for f in batch:
+                        self.assertNotIn(f, inv.ISOLATED_FILES)
+                seen.extend(batch)
+            # batch_size=1 disables batching cleanly
+            unbatched = inv.plan_batches(shard_files, batch_size=1)
+            self.assertEqual([b[0] for b in unbatched], shard_files)
+            self.assertTrue(all(len(b) == 1 for b in unbatched))
+        self.assertEqual(sorted(seen), sorted(all_sweep))
+        self.assertEqual(len(seen), len(set(seen)))
+
+        # Every declared isolated file exists in the repository (or sweep set) and stays solo
+        for iso in inv.ISOLATED_STATE_FILES:
+            self.assertTrue((inv.REPO_ROOT / iso).is_file(), f"missing isolated file: {iso}")
+
+    def test_batch_failure_and_collection_error_reporting_matches_unbatched(self) -> None:
+        from scripts import ci_test_inventory as inv
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pkg = root / "pkg"
+            pkg.mkdir()
+            (pkg / "test_pass_a.py").write_text("def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+            (pkg / "test_fail_b.py").write_text("def test_boom():\n    assert False, 'expected_boom'\n", encoding="utf-8")
+            (pkg / "test_empty_c.py").write_text("HELPER = 42\n", encoding="utf-8")
+            (pkg / "test_syntax_d.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            files = ["pkg/test_empty_c.py", "pkg/test_fail_b.py", "pkg/test_pass_a.py", "pkg/test_syntax_d.py"]
+
+            res_unbatched = root / "unbatched.json"
+            res_batched = root / "batched.json"
+            rc_unbatched = inv.run_shard(0, 1, 2, 30.0, str(res_unbatched), only=files, batch_size=1, root=root)
+            rc_batched = inv.run_shard(0, 1, 2, 30.0, str(res_batched), only=files, batch_size=10, root=root)
+
+            self.assertEqual(rc_unbatched, 1)
+            self.assertEqual(rc_batched, 1)
+            u_by_file = {r["file"]: r for r in json.loads(res_unbatched.read_text(encoding="utf-8"))}
+            b_by_file = {r["file"]: r for r in json.loads(res_batched.read_text(encoding="utf-8"))}
+            self.assertEqual(set(u_by_file), set(b_by_file))
+            for f in files:
+                self.assertEqual(u_by_file[f]["ok"], b_by_file[f]["ok"], f)
+                self.assertEqual(u_by_file[f]["rc"], b_by_file[f]["rc"], f)
+                self.assertEqual(u_by_file[f]["failed"], b_by_file[f]["failed"], f)
+            self.assertTrue(b_by_file["pkg/test_pass_a.py"]["ok"])
+            self.assertTrue(b_by_file["pkg/test_empty_c.py"]["ok"])
+            self.assertFalse(b_by_file["pkg/test_fail_b.py"]["ok"])
+            self.assertFalse(b_by_file["pkg/test_syntax_d.py"]["ok"])
+            self.assertIn("pkg/test_fail_b.py::test_boom", b_by_file["pkg/test_fail_b.py"]["failed"])
+
+    def test_batch_timeout_reporting_matches_unbatched(self) -> None:
+        from scripts import ci_test_inventory as inv
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pkg = root / "pkg"
+            pkg.mkdir()
+            (pkg / "test_fast.py").write_text("def test_fast():\n    assert True\n", encoding="utf-8")
+            (pkg / "test_hang.py").write_text("import time\ndef test_hang():\n    time.sleep(10)\n", encoding="utf-8")
+            files = ["pkg/test_fast.py", "pkg/test_hang.py"]
+
+            res_batched = root / "timeout.json"
+            rc = inv.run_shard(0, 1, 1, 1.5, str(res_batched), only=files, batch_size=10, root=root)
+            self.assertEqual(rc, 1)
+            by_file = {r["file"]: r for r in json.loads(res_batched.read_text(encoding="utf-8"))}
+            self.assertTrue(by_file["pkg/test_fast.py"]["ok"])
+            self.assertFalse(by_file["pkg/test_hang.py"]["ok"])
+            self.assertEqual(by_file["pkg/test_hang.py"]["rc"], -9)
+            self.assertIn("TIMEOUT", by_file["pkg/test_hang.py"]["summary"])
+
+    def test_shared_state_collision_is_isolated_both_proactively_and_by_fallback(self) -> None:
+        from scripts import ci_test_inventory as inv
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pkg = root / "pkg"
+            pkg.mkdir()
+            (pkg / "test_a_mutator.py").write_text(
+                "import os\ndef test_mutate():\n    os.environ['SWEEP_COLLISION_PROBE'] = 'dirty'\n",
+                encoding="utf-8",
+            )
+            (pkg / "test_b_clean.py").write_text(
+                "import os\ndef test_needs_clean_env():\n    assert 'SWEEP_COLLISION_PROBE' not in os.environ\n",
+                encoding="utf-8",
+            )
+            files = ["pkg/test_a_mutator.py", "pkg/test_b_clean.py"]
+
+            # Automatic fallback isolates the batch and passes both files just like unbatched mode.
+            res_fb = root / "fallback.json"
+            rc_fb = inv.run_shard(0, 1, 1, 30.0, str(res_fb), only=files, batch_size=10, root=root)
+            self.assertEqual(rc_fb, 0)
+            by_file = {r["file"]: r for r in json.loads(res_fb.read_text(encoding="utf-8"))}
+            self.assertTrue(by_file["pkg/test_a_mutator.py"]["ok"])
+            self.assertTrue(by_file["pkg/test_b_clean.py"]["ok"])
+
+            # Proactive isolation splits the stateful file into its own 1-file batch.
+            planned = inv.plan_batches(files, batch_size=10, isolated={"pkg/test_b_clean.py"})
+            self.assertEqual(planned, [["pkg/test_b_clean.py"], ["pkg/test_a_mutator.py"]])
 
 
 if __name__ == "__main__":

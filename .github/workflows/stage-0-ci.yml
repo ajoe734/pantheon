@@ -1,9 +1,12 @@
 name: Pantheon Stage 0 CI
 
 on:
+  # Pull requests targeting dev run Branch CI Gate (including stage-0 validate
+  # and baseline in Smoke acceptance). Stage 0 CI stays on the nightly schedule
+  # (17 3 * * * on dev), promote/manual workflow_dispatch, and non-dev PRs so
+  # its non-required 41-image import-smoke matrix does not starve Root runners.
   pull_request:
     branches:
-      - dev
       - backend-dev-publish-20260429
       - master
       - main
