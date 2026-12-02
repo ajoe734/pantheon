@@ -3735,3 +3735,427 @@ def test_14d_recheck_and_window_deletion_share_single_max_batches_budget(
             await conn.close()
 
     asyncio.run(_verify_shared_budget())
+
+
+def test_14d_concurrent_sync_reset_and_prune_preserve_protected_rows(
+    pg_cluster: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC 1 & AC 7: deterministic two-connection regressions proving stale verification cannot falsely wipe anchors and both recheck (4b), normal prune (4c), and resolve callers revalidate anchor readiness/epoch/checkpoint."""
+    import asyncpg  # type: ignore[import]
+    import services.telemetry.heartbeat_retention as hr_mod
+    from services.telemetry.heartbeat_retention import (
+        resolve_protected_telemetry_anchor_event_ids,
+        run_heartbeat_retention_on_connection,
+        sync_protected_telemetry_anchors,
+    )
+
+    now = datetime(2026, 12, 2, 8, 0, 0, tzinfo=timezone.utc)
+    old_ts = now - timedelta(days=30)
+
+    async def _seed_five_row_fixture(conn: Any, prefix: str, *, include_e5: bool) -> list[str]:
+        await conn.execute("TRUNCATE public.telemetry_events RESTART IDENTITY")
+        await sync_protected_telemetry_anchors(conn, chunk_size=10)
+        events = [
+            _build_hosted_event(
+                "signal_generation",
+                runtime_id="rt-conc-1",
+                created_at=old_ts + timedelta(minutes=1),
+                event_id=f"{prefix}-e1",
+            ),
+            _build_hosted_event(
+                "signal_generation",
+                runtime_id="rt-conc-1",
+                created_at=old_ts + timedelta(minutes=2),
+                event_id=f"{prefix}-e2",
+            ),
+            _build_hosted_event(
+                "pnl_snapshot",
+                runtime_id="rt-conc-1",
+                created_at=old_ts + timedelta(minutes=3),
+                event_id=f"{prefix}-e3",
+                metrics={"pnl": 123.45, "portfolio_value": 100123.45},
+                pnl_as_of=(old_ts + timedelta(minutes=3)).isoformat().replace("+00:00", "Z"),
+            ),
+            _build_hosted_event(
+                "signal_generation",
+                runtime_id="rt-conc-1",
+                created_at=old_ts + timedelta(minutes=4),
+                event_id=f"{prefix}-e4",
+            ),
+        ]
+        if include_e5:
+            events.append(
+                _build_hosted_event(
+                    "signal_generation",
+                    runtime_id="rt-conc-1",
+                    created_at=old_ts + timedelta(minutes=5),
+                    event_id=f"{prefix}-e5",
+                )
+            )
+        await conn.executemany(
+            "INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload) VALUES ($1, $2, $3, $4::jsonb)",
+            [
+                (ev["event_id"], ev["event_type"], datetime.fromisoformat(ev["created_at"].replace("Z", "+00:00")), json.dumps(ev))
+                for ev in events
+            ],
+        )
+        return [ev["event_id"] for ev in events]
+
+    class _PreQueryHookConn:
+        """Transparent asyncpg connection wrapper that runs an async hook before matching fetchrow queries."""
+
+        def __init__(self, inner: Any, *, predicate: Any, hook: Any) -> None:
+            self._inner = inner
+            self._predicate = predicate
+            self._hook = hook
+            self._triggered = False
+
+        async def fetchrow(self, query: str, *args: Any, **kwargs: Any) -> Any:
+            if not self._triggered and self._predicate(query):
+                self._triggered = True
+                await self._hook()
+            return await self._inner.fetchrow(query, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    async def _run_all_concurrency_scenarios() -> None:
+        db_dsn = await _create_migrated_db(
+            pg_cluster, "test_14d_concurrency_reg", with_trade_journey=False
+        )
+        conn_a = await asyncpg.connect(db_dsn)
+        conn_b = await asyncpg.connect(db_dsn)
+        try:
+            # ------------------------------------------------------------------
+            # Scenario 1: Exact review reproducer — sync A reads checkpoint=4
+            # and pauses before verification; retention B syncs e5 to
+            # checkpoint=5 (complete=True) and pauses before phase 4b; A resumes
+            # with bounded chunk_size=1, max_chunks=1; B resumes into phase 4b/4c.
+            # A must detect generation change (no false rebuild) and B must keep
+            # all protected rows {e1, e3, e5}.
+            # ------------------------------------------------------------------
+            await _seed_five_row_fixture(conn_a, "s1", include_e5=False)
+            pre_sync = await sync_protected_telemetry_anchors(conn_a, chunk_size=10)
+            assert pre_sync["complete"] is True
+            assert pre_sync["anchor_checkpoint_seq"] == 4
+
+            e5 = _build_hosted_event(
+                "signal_generation",
+                runtime_id="rt-conc-1",
+                created_at=old_ts + timedelta(minutes=5),
+                event_id="s1-e5",
+            )
+            await conn_a.execute(
+                "INSERT INTO public.telemetry_events (event_id, event_type, created_at, payload) VALUES ($1, $2, $3, $4::jsonb)",
+                e5["event_id"],
+                e5["event_type"],
+                old_ts + timedelta(minutes=5),
+                json.dumps(e5),
+            )
+            ref_s1 = await _reference_protected_telemetry_anchor_event_ids(conn_a)
+            assert ref_s1 == {"s1-e1", "s1-e3", "s1-e5"}
+
+            orig_verify = hr_mod._verify_stored_anchors_integrity
+            orig_resolve_protected = hr_mod.resolve_protected_telemetry_event_ids
+
+            a_paused_before_verify = asyncio.Event()
+            b_paused_before_4b = asyncio.Event()
+            a_finished = asyncio.Event()
+            a_verify_calls = 0
+
+            async def _wrapped_verify(conn: Any, *args: Any, **kwargs: Any) -> bool:
+                nonlocal a_verify_calls
+                if conn is conn_a:
+                    a_verify_calls += 1
+                    if a_verify_calls == 1:
+                        a_paused_before_verify.set()
+                        await asyncio.wait_for(b_paused_before_4b.wait(), timeout=10.0)
+                return await orig_verify(conn, *args, **kwargs)
+
+            b_resolve_hits = 0
+
+            async def _wrapped_resolve_protected(conn: Any, *args: Any, **kwargs: Any) -> set[str]:
+                nonlocal b_resolve_hits
+                res = await orig_resolve_protected(conn, *args, **kwargs)
+                if conn is conn_b:
+                    b_resolve_hits += 1
+                    # Phase 4 calls resolve_protected_telemetry_event_ids right after 4a sync completes.
+                    if b_resolve_hits == 1:
+                        b_paused_before_4b.set()
+                        await asyncio.wait_for(a_finished.wait(), timeout=10.0)
+                return res
+
+            with monkeypatch.context() as mp:
+                mp.setattr(hr_mod, "_verify_stored_anchors_integrity", _wrapped_verify)
+                mp.setattr(hr_mod, "resolve_protected_telemetry_event_ids", _wrapped_resolve_protected)
+
+                async def _task_a() -> dict[str, Any]:
+                    try:
+                        return await sync_protected_telemetry_anchors(
+                            conn_a,
+                            chunk_size=1,
+                            max_chunks=1,
+                        )
+                    finally:
+                        a_finished.set()
+
+                task_a = asyncio.create_task(_task_a())
+                await asyncio.wait_for(a_paused_before_verify.wait(), timeout=10.0)
+
+                task_b = asyncio.create_task(
+                    run_heartbeat_retention_on_connection(
+                        conn_b,
+                        now=now,
+                        batch_size=5,
+                        max_batches=5,
+                        anchor_chunk_size=5,
+                    )
+                )
+                res_a, res_b = await asyncio.wait_for(
+                    asyncio.gather(task_a, task_b), timeout=15.0
+                )
+
+            assert a_verify_calls == 2, f"Expected stale verify + generation-refreshed retry, got {a_verify_calls}"
+            assert b_resolve_hits == 1
+            assert res_a["rebuilt"] is False
+            assert res_a["complete"] is True
+            assert res_a["anchor_checkpoint_seq"] == 5
+            assert res_b.status == "ok"
+            assert res_b.telemetry_events_rows_deleted == 2
+            remaining_s1 = {
+                str(r["event_id"])
+                for r in await conn_a.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_s1 == ref_s1
+
+            # ------------------------------------------------------------------
+            # Scenario 2a: Genuine reset + partial bounded rebuild interleaving
+            # right BEFORE Phase 4b (recheck DELETE). Even with a protected row
+            # (e3) placed in pending_recheck_event_ids, Phase 4b must revalidate
+            # current anchor_ready/checkpoint/epoch under FOR UPDATE and abort
+            # with 0 deletions.
+            # ------------------------------------------------------------------
+            await _seed_five_row_fixture(conn_a, "s2a", include_e5=True)
+            assert (await sync_protected_telemetry_anchors(conn_a, chunk_size=10))["complete"] is True
+            ref_s2a = await _reference_protected_telemetry_anchor_event_ids(conn_a)
+            assert ref_s2a == {"s2a-e1", "s2a-e3", "s2a-e5"}
+            await conn_a.execute(
+                """
+                UPDATE public.telemetry_retention_14d_state
+                SET pending_recheck_event_ids = $1::text[]
+                WHERE state_id = 'default'
+                """,
+                ["s2a-e3", "s2a-e4"],
+            )
+
+            b2a_before_4b = asyncio.Event()
+            a2a_partial_done = asyncio.Event()
+            b2a_resolve_hits = 0
+
+            async def _wrapped_resolve_2a(conn: Any, *args: Any, **kwargs: Any) -> set[str]:
+                nonlocal b2a_resolve_hits
+                res = await orig_resolve_protected(conn, *args, **kwargs)
+                if conn is conn_b:
+                    b2a_resolve_hits += 1
+                    if b2a_resolve_hits == 1:
+                        b2a_before_4b.set()
+                        await asyncio.wait_for(a2a_partial_done.wait(), timeout=10.0)
+                return res
+
+            with monkeypatch.context() as mp:
+                mp.setattr(hr_mod, "resolve_protected_telemetry_event_ids", _wrapped_resolve_2a)
+                task_b2a = asyncio.create_task(
+                    run_heartbeat_retention_on_connection(
+                        conn_b,
+                        now=now,
+                        batch_size=5,
+                        max_batches=5,
+                        anchor_chunk_size=5,
+                    )
+                )
+                await asyncio.wait_for(b2a_before_4b.wait(), timeout=10.0)
+                try:
+                    await conn_a.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+                    partial_a = await sync_protected_telemetry_anchors(
+                        conn_a, chunk_size=1, max_chunks=1
+                    )
+                    assert partial_a["rebuilt"] is True
+                    assert partial_a["complete"] is False
+                    assert partial_a["anchor_checkpoint_seq"] == 1
+                finally:
+                    a2a_partial_done.set()
+
+                res_b2a = await asyncio.wait_for(task_b2a, timeout=15.0)
+
+            assert b2a_resolve_hits == 1
+            assert res_b2a.status == "ok"
+            assert res_b2a.telemetry_events_rows_deleted == 0
+            assert res_b2a.phases["telemetry_events_14d"]["anchor_sync_complete"] is False
+            assert res_b2a.phases["telemetry_events_14d"]["recheck_batches_executed"] == 0
+            assert res_b2a.phases["telemetry_events_14d"]["prune_windows_scanned"] == 0
+            remaining_s2a_mid = {
+                str(r["event_id"])
+                for r in await conn_a.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_s2a_mid == {"s2a-e1", "s2a-e2", "s2a-e3", "s2a-e4", "s2a-e5"}
+
+            # Follow-up pass finishes rebuild and deletes only non-protected rows.
+            res_s2a_clean = await run_heartbeat_retention_on_connection(
+                conn_b, now=now, batch_size=5, max_batches=5, anchor_chunk_size=5
+            )
+            assert res_s2a_clean.status == "ok"
+            assert res_s2a_clean.telemetry_events_rows_deleted == 2
+            remaining_s2a_final = {
+                str(r["event_id"])
+                for r in await conn_a.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_s2a_final == ref_s2a
+
+            # ------------------------------------------------------------------
+            # Scenario 2b: Genuine reset + partial bounded rebuild interleaving
+            # AFTER Phase 4b prep and right BEFORE Phase 4b's per-batch recheck
+            # DELETE transaction (with protected e3 in pending_recheck).
+            # Phase 4b's DELETE transaction must revalidate under FOR UPDATE and
+            # abort with 0 deletions, skipping Phase 4c as well.
+            # ------------------------------------------------------------------
+            await _seed_five_row_fixture(conn_a, "s2b_recheck", include_e5=True)
+            assert (await sync_protected_telemetry_anchors(conn_a, chunk_size=10))["complete"] is True
+            await conn_a.execute(
+                """
+                UPDATE public.telemetry_retention_14d_state
+                SET pending_recheck_event_ids = $1::text[]
+                WHERE state_id = 'default'
+                """,
+                ["s2b_recheck-e3", "s2b_recheck-e4"],
+            )
+
+            async def _corrupt_before_4b_delete() -> None:
+                await conn_a.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+                partial = await sync_protected_telemetry_anchors(
+                    conn_a, chunk_size=1, max_chunks=1
+                )
+                assert partial["rebuilt"] is True
+                assert partial["complete"] is False
+                assert partial["anchor_checkpoint_seq"] == 1
+
+            hooked_conn_b_4b = _PreQueryHookConn(
+                conn_b,
+                predicate=lambda q: (
+                    "pending_recheck_event_ids" in q
+                    and "last_protected_event_ids" not in q
+                    and "FOR UPDATE" in q
+                ),
+                hook=_corrupt_before_4b_delete,
+            )
+            res_b2b_recheck = await run_heartbeat_retention_on_connection(
+                hooked_conn_b_4b,
+                now=now,
+                batch_size=5,
+                max_batches=5,
+                anchor_chunk_size=5,
+            )
+            assert hooked_conn_b_4b._triggered is True
+            assert res_b2b_recheck.status == "ok"
+            assert res_b2b_recheck.telemetry_events_rows_deleted == 0
+            assert res_b2b_recheck.phases["telemetry_events_14d"]["anchor_sync_complete"] is False
+            assert res_b2b_recheck.phases["telemetry_events_14d"]["recheck_batches_executed"] == 0
+            assert res_b2b_recheck.phases["telemetry_events_14d"]["prune_windows_scanned"] == 0
+            remaining_s2b_recheck = {
+                str(r["event_id"])
+                for r in await conn_a.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_s2b_recheck == {
+                "s2b_recheck-e1",
+                "s2b_recheck-e2",
+                "s2b_recheck-e3",
+                "s2b_recheck-e4",
+                "s2b_recheck-e5",
+            }
+
+            # ------------------------------------------------------------------
+            # Scenario 2c: Genuine reset + partial bounded rebuild interleaving
+            # AFTER Phase 4b finishes and right BEFORE Phase 4c normal DELETE.
+            # Phase 4c must revalidate under FOR UPDATE and abort with 0 window
+            # deletions, preserving e3 and e5.
+            # ------------------------------------------------------------------
+            await _seed_five_row_fixture(conn_a, "s2b", include_e5=True)
+            assert (await sync_protected_telemetry_anchors(conn_a, chunk_size=10))["complete"] is True
+            ref_s2b = await _reference_protected_telemetry_anchor_event_ids(conn_a)
+            assert ref_s2b == {"s2b-e1", "s2b-e3", "s2b-e5"}
+
+            async def _corrupt_and_partial_rebuild_before_4c() -> None:
+                await conn_a.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+                partial = await sync_protected_telemetry_anchors(
+                    conn_a, chunk_size=1, max_chunks=1
+                )
+                assert partial["rebuilt"] is True
+                assert partial["complete"] is False
+                assert partial["anchor_checkpoint_seq"] == 1
+
+            hooked_conn_b = _PreQueryHookConn(
+                conn_b,
+                predicate=lambda q: "prune_first_young_seq" in q and "FOR UPDATE" in q,
+                hook=_corrupt_and_partial_rebuild_before_4c,
+            )
+            res_b2b = await run_heartbeat_retention_on_connection(
+                hooked_conn_b,
+                now=now,
+                batch_size=5,
+                max_batches=5,
+                anchor_chunk_size=5,
+            )
+            assert hooked_conn_b._triggered is True
+            assert res_b2b.status == "ok"
+            assert res_b2b.telemetry_events_rows_deleted == 0
+            assert res_b2b.phases["telemetry_events_14d"]["anchor_sync_complete"] is False
+            assert res_b2b.phases["telemetry_events_14d"]["prune_windows_scanned"] == 0
+            remaining_s2b = {
+                str(r["event_id"])
+                for r in await conn_a.fetch("SELECT event_id FROM public.telemetry_events")
+            }
+            assert remaining_s2b == {"s2b-e1", "s2b-e2", "s2b-e3", "s2b-e4", "s2b-e5"}
+
+            # ------------------------------------------------------------------
+            # Scenario 3: Shared-code caller resolve_protected_telemetry_anchor_event_ids
+            # (used by scripts/telemetry_heartbeat_reclaim.py and
+            # rebuild_runtime_summaries_from_db) vs concurrent truncation +
+            # partial bounded rebuild right before reading the anchor table.
+            # Must revalidate under FOR SHARE, retry sync, and return full keep set.
+            # ------------------------------------------------------------------
+            await _seed_five_row_fixture(conn_a, "s3", include_e5=True)
+            assert (await sync_protected_telemetry_anchors(conn_a, chunk_size=10))["complete"] is True
+            ref_s3 = await _reference_protected_telemetry_anchor_event_ids(conn_a)
+            assert ref_s3 == {"s3-e1", "s3-e3", "s3-e5"}
+
+            orig_sync = hr_mod.sync_protected_telemetry_anchors
+            sync_calls_s3 = 0
+
+            async def _wrapped_sync_s3(conn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                nonlocal sync_calls_s3
+                result = await orig_sync(conn, *args, **kwargs)
+                if conn is conn_a:
+                    sync_calls_s3 += 1
+                    if sync_calls_s3 == 1:
+                        # Interleave a genuine truncation + partial rebuild on conn_b
+                        # right before resolve reads telemetry_retention_14d_anchors.
+                        await conn_b.execute("TRUNCATE public.telemetry_retention_14d_anchors")
+                        partial_b = await orig_sync(conn_b, chunk_size=1, max_chunks=1)
+                        assert partial_b["rebuilt"] is True
+                        assert partial_b["complete"] is False
+                        assert partial_b["anchor_checkpoint_seq"] == 1
+                return result
+
+            with monkeypatch.context() as mp:
+                mp.setattr(hr_mod, "sync_protected_telemetry_anchors", _wrapped_sync_s3)
+                resolved_s3 = await resolve_protected_telemetry_anchor_event_ids(
+                    conn_a, chunk_size=2
+                )
+
+            assert sync_calls_s3 == 2
+            assert resolved_s3 == ref_s3
+        finally:
+            await conn_b.close()
+            await conn_a.close()
+
+    asyncio.run(_run_all_concurrency_scenarios())

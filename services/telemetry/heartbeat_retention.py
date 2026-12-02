@@ -224,6 +224,8 @@ CREATE TABLE IF NOT EXISTS telemetry_retention_14d_state (
     anchor_row_count          BIGINT      DEFAULT 0,
     anchor_digest_lo          BIGINT      DEFAULT 0,
     anchor_digest_hi          BIGINT      DEFAULT 0,
+    anchor_generation         BIGINT      NOT NULL DEFAULT 0,
+    anchor_rebuild_epoch      BIGINT      NOT NULL DEFAULT 0,
     prune_cursor_seq          BIGINT      NOT NULL DEFAULT 0,
     prune_first_young_seq     BIGINT,
     prune_cursor_cutoff       TIMESTAMPTZ,
@@ -981,7 +983,14 @@ async def ensure_retention_14d_schema(conn: Any) -> None:
     """Idempotently ensure the bounded 14-day keep-set anchor and state tables exist."""
     anchors_reg = await conn.fetchval("SELECT to_regclass($1)", RETENTION_14D_ANCHORS_TABLE)
     state_reg = await conn.fetchval("SELECT to_regclass($1)", RETENTION_14D_STATE_TABLE)
-    has_integrity_cols = False
+    expected_state_cols = [
+        "anchor_row_count",
+        "anchor_digest_lo",
+        "anchor_digest_hi",
+        "anchor_generation",
+        "anchor_rebuild_epoch",
+    ]
+    has_state_cols = False
     if state_reg is not None:
         col_count = int(
             await conn.fetchval(
@@ -993,12 +1002,12 @@ async def ensure_retention_14d_schema(conn: Any) -> None:
                   AND NOT attisdropped
                 """,
                 RETENTION_14D_STATE_TABLE,
-                ["anchor_row_count", "anchor_digest_lo", "anchor_digest_hi"],
+                expected_state_cols,
             )
             or 0
         )
-        has_integrity_cols = col_count == 3
-    if anchors_reg is not None and state_reg is not None and has_integrity_cols:
+        has_state_cols = col_count == len(expected_state_cols)
+    if anchors_reg is not None and state_reg is not None and has_state_cols:
         await conn.execute(
             """
             INSERT INTO public.telemetry_retention_14d_state (state_id)
@@ -1014,13 +1023,15 @@ async def ensure_retention_14d_schema(conn: Any) -> None:
         await conn.execute(CREATE_RETENTION_14D_ANCHORS_TABLE_SQL)
         await conn.execute(CREATE_RETENTION_14D_ANCHORS_EVENT_ID_INDEX_SQL)
         await conn.execute(CREATE_RETENTION_14D_STATE_TABLE_SQL)
-        if state_reg is not None and not has_integrity_cols:
+        if state_reg is not None and not has_state_cols:
             await conn.execute(
                 """
                 ALTER TABLE public.telemetry_retention_14d_state
                     ADD COLUMN IF NOT EXISTS anchor_row_count BIGINT,
                     ADD COLUMN IF NOT EXISTS anchor_digest_lo BIGINT,
-                    ADD COLUMN IF NOT EXISTS anchor_digest_hi BIGINT
+                    ADD COLUMN IF NOT EXISTS anchor_digest_hi BIGINT,
+                    ADD COLUMN IF NOT EXISTS anchor_generation BIGINT NOT NULL DEFAULT 0,
+                    ADD COLUMN IF NOT EXISTS anchor_rebuild_epoch BIGINT NOT NULL DEFAULT 0
                 """
             )
         await conn.execute(
@@ -1513,6 +1524,24 @@ async def _verify_stored_anchors_integrity(
         last_group = str(row["last_group_key"])
 
 
+def _anchor_state_valid_for_prune(
+    state_row: Mapping[str, Any] | None,
+    *,
+    expected_rebuild_epoch: int,
+    required_checkpoint_seq: int,
+) -> bool:
+    """Return True iff the locked 14-day state row is ready and unbroken for pruning/reading."""
+    if state_row is None:
+        return False
+    if not bool(state_row["anchor_ready"]):
+        return False
+    if int(state_row["anchor_rebuild_epoch"] or 0) != int(expected_rebuild_epoch):
+        return False
+    if int(state_row["anchor_checkpoint_seq"] or 0) < int(required_checkpoint_seq):
+        return False
+    return True
+
+
 async def _load_stored_anchors_map(
     conn: Any,
     *,
@@ -1563,6 +1592,76 @@ async def _load_stored_anchors_map(
         last_rule = str(rows[-1]["rule_name"])
         last_group = str(rows[-1]["group_key"])
     return anchors
+
+
+async def _load_stored_anchors_map_if_valid(
+    conn: Any,
+    *,
+    expected_rebuild_epoch: int,
+    required_checkpoint_seq: int,
+    chunk_size: int,
+    statement_timeout_ms: int | None = None,
+    timeout: float | None = None,
+) -> tuple[int, dict[tuple[str, str], tuple[str, datetime, int, str]]] | None:
+    """Load stored anchors in bounded slices under FOR SHARE on state iff state is still valid."""
+    anchors: dict[tuple[str, str], tuple[str, datetime, int, str]] = {}
+    last_rule = ""
+    last_group = ""
+    eff_chunk = max(1, int(chunk_size))
+    async with conn.transaction():
+        if statement_timeout_ms is not None:
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true)",
+                f"{int(statement_timeout_ms)}ms",
+                timeout=timeout,
+            )
+        st_row = await conn.fetchrow(
+            """
+            SELECT anchor_ready, anchor_checkpoint_seq, anchor_rebuild_epoch
+            FROM public.telemetry_retention_14d_state
+            WHERE state_id = 'default'
+            FOR SHARE
+            """,
+            timeout=timeout,
+        )
+        if not _anchor_state_valid_for_prune(
+            st_row,
+            expected_rebuild_epoch=expected_rebuild_epoch,
+            required_checkpoint_seq=required_checkpoint_seq,
+        ):
+            return None
+        loaded_checkpoint = int(st_row["anchor_checkpoint_seq"] or 0)
+        while True:
+            rows = await conn.fetch(
+                """
+                SELECT rule_name, group_key, event_id, created_at, ingested_seq, metric_as_of_key
+                FROM public.telemetry_retention_14d_anchors
+                WHERE ($1::text = '' AND $2::text = '')
+                   OR (rule_name, group_key) > ($1::text, $2::text)
+                ORDER BY rule_name ASC, group_key ASC
+                LIMIT $3
+                """,
+                last_rule,
+                last_group,
+                eff_chunk,
+                timeout=timeout,
+            )
+            if not rows:
+                break
+            for r in rows:
+                rule_name = str(r["rule_name"])
+                group_key = str(r["group_key"])
+                anchors[(rule_name, group_key)] = (
+                    str(r["event_id"]),
+                    _coerce_utc(r["created_at"]),
+                    int(r["ingested_seq"]),
+                    str(r["metric_as_of_key"] or ""),
+                )
+            if len(rows) < eff_chunk:
+                break
+            last_rule = str(rows[-1]["rule_name"])
+            last_group = str(rows[-1]["group_key"])
+    return loaded_checkpoint, anchors
 
 
 async def _probe_settled_telemetry_bounds(
@@ -1817,6 +1916,8 @@ async def sync_protected_telemetry_anchors(
                    anchor_row_count,
                    anchor_digest_lo,
                    anchor_digest_hi,
+                   anchor_generation,
+                   anchor_rebuild_epoch,
                    prune_cursor_seq
             FROM public.telemetry_retention_14d_state
             WHERE state_id = 'default'
@@ -1842,9 +1943,24 @@ async def sync_protected_telemetry_anchors(
             if state_row and state_row["anchor_digest_hi"] is not None
             else None
         )
+        anchor_generation = int(state_row["anchor_generation"] or 0) if state_row else 0
+        anchor_rebuild_epoch = int(state_row["anchor_rebuild_epoch"] or 0) if state_row else 0
 
-        if max_source_seq == 0:
-            if not settled:
+        # Re-read O(1) index bounds under the state lock so concurrent inserts/syncs
+        # between Step 1 and Step 2 cannot trigger a stale empty/reset wipe.
+        live_bounds = await conn.fetchrow(
+            """
+            SELECT COALESCE(MIN(ingested_seq), 0)::bigint AS min_seq,
+                   COALESCE(MAX(ingested_seq), 0)::bigint AS max_seq
+            FROM public.telemetry_events
+            """,
+            timeout=timeout,
+        )
+        live_min_seq = int(live_bounds["min_seq"] or 0) if live_bounds else 0
+        live_max_seq = int(live_bounds["max_seq"] or 0) if live_bounds else 0
+
+        if live_max_seq == 0:
+            if not settled or max_source_seq != 0:
                 return {
                     "complete": False,
                     "settled": False,
@@ -1852,11 +1968,13 @@ async def sync_protected_telemetry_anchors(
                     "chunks_executed": 0,
                     "rows_scanned": 0,
                     "anchor_checkpoint_seq": checkpoint_seq,
-                    "target_max_seq": 0,
+                    "anchor_generation": anchor_generation,
+                    "anchor_rebuild_epoch": anchor_rebuild_epoch,
+                    "target_max_seq": max(max_source_seq, live_max_seq),
                     "tail_anchor_ids": set(),
                 }
             await conn.execute("DELETE FROM public.telemetry_retention_14d_anchors", timeout=timeout)
-            await conn.execute(
+            empty_row = await conn.fetchrow(
                 """
                 UPDATE public.telemetry_retention_14d_state
                 SET anchor_checkpoint_seq     = 0,
@@ -1865,13 +1983,22 @@ async def sync_protected_telemetry_anchors(
                     anchor_row_count          = 0,
                     anchor_digest_lo          = 0,
                     anchor_digest_hi          = 0,
+                    anchor_generation         = anchor_generation + 1,
+                    anchor_rebuild_epoch      = anchor_rebuild_epoch + 1,
                     prune_cursor_seq          = 0,
                     prune_first_young_seq     = NULL,
                     pending_recheck_event_ids = ARRAY[]::text[],
                     updated_at                = clock_timestamp()
                 WHERE state_id = 'default'
+                RETURNING anchor_generation, anchor_rebuild_epoch
                 """,
                 timeout=timeout,
+            )
+            anchor_generation = (
+                int(empty_row["anchor_generation"]) if empty_row else anchor_generation + 1
+            )
+            anchor_rebuild_epoch = (
+                int(empty_row["anchor_rebuild_epoch"]) if empty_row else anchor_rebuild_epoch + 1
             )
             return {
                 "complete": True,
@@ -1880,12 +2007,14 @@ async def sync_protected_telemetry_anchors(
                 "chunks_executed": 0,
                 "rows_scanned": 0,
                 "anchor_checkpoint_seq": 0,
+                "anchor_generation": anchor_generation,
+                "anchor_rebuild_epoch": anchor_rebuild_epoch,
                 "target_max_seq": 0,
                 "tail_anchor_ids": set(),
             }
 
         has_orphan_anchors = False
-        if checkpoint_seq == 0 and not anchor_ready:
+        if checkpoint_seq == 0:
             has_orphan_anchors = bool(
                 await conn.fetchval(
                     "SELECT EXISTS (SELECT 1 FROM public.telemetry_retention_14d_anchors LIMIT 1)",
@@ -1894,11 +2023,10 @@ async def sync_protected_telemetry_anchors(
             )
 
         needs_reset = (
-            checkpoint_seq > max_source_seq
-            or (checkpoint_seq > 0 and recorded_min_seq > 0 and min_source_seq < recorded_min_seq)
+            checkpoint_seq > live_max_seq
+            or (checkpoint_seq > 0 and recorded_min_seq > 0 and live_min_seq < recorded_min_seq)
             or (
                 checkpoint_seq == 0
-                and not anchor_ready
                 and (
                     recorded_row_count != 0
                     or recorded_digest_lo != 0
@@ -1909,7 +2037,7 @@ async def sync_protected_telemetry_anchors(
         )
         if needs_reset:
             await conn.execute("DELETE FROM public.telemetry_retention_14d_anchors", timeout=timeout)
-            await conn.execute(
+            reset_row = await conn.fetchrow(
                 """
                 UPDATE public.telemetry_retention_14d_state
                 SET anchor_checkpoint_seq     = 0,
@@ -1918,11 +2046,14 @@ async def sync_protected_telemetry_anchors(
                     anchor_row_count          = 0,
                     anchor_digest_lo          = 0,
                     anchor_digest_hi          = 0,
+                    anchor_generation         = anchor_generation + 1,
+                    anchor_rebuild_epoch      = anchor_rebuild_epoch + 1,
                     prune_cursor_seq          = 0,
                     prune_first_young_seq     = NULL,
                     pending_recheck_event_ids = ARRAY[]::text[],
                     updated_at                = clock_timestamp()
                 WHERE state_id = 'default'
+                RETURNING anchor_generation, anchor_rebuild_epoch
                 """,
                 timeout=timeout,
             )
@@ -1932,11 +2063,24 @@ async def sync_protected_telemetry_anchors(
             recorded_row_count = 0
             recorded_digest_lo = 0
             recorded_digest_hi = 0
+            anchor_generation = (
+                int(reset_row["anchor_generation"]) if reset_row else anchor_generation + 1
+            )
+            anchor_rebuild_epoch = (
+                int(reset_row["anchor_rebuild_epoch"]) if reset_row else anchor_rebuild_epoch + 1
+            )
 
     rebuilt = bool(needs_reset)
 
     # 3. Verify stored anchors are intact (row count, 128-bit digest, and source existence).
-    if verify_stored_anchors and checkpoint_seq > 0:
+    # Generation-bound: if a mismatch is observed because another caller legitimately
+    # updated or reset state after Step 2, adopt the current snapshot and retry instead
+    # of falsely wiping anchors.
+    max_verify_attempts = 4
+    verify_attempts = 0
+    verify_contended = False
+    while verify_stored_anchors and checkpoint_seq > 0:
+        verify_attempts += 1
         anchors_intact = await _verify_stored_anchors_integrity(
             conn,
             expected_row_count=recorded_row_count,
@@ -1946,16 +2090,65 @@ async def sync_protected_telemetry_anchors(
             statement_timeout_ms=statement_timeout_ms,
             timeout=timeout,
         )
-        if not anchors_intact:
-            async with conn.transaction():
-                if statement_timeout_ms is not None:
-                    await conn.execute(
-                        "SELECT set_config('statement_timeout', $1, true)",
-                        f"{int(statement_timeout_ms)}ms",
-                        timeout=timeout,
-                    )
-                await conn.execute("DELETE FROM public.telemetry_retention_14d_anchors", timeout=timeout)
+        if anchors_intact:
+            break
+
+        retry_verify = False
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
                 await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            cur_row = await conn.fetchrow(
+                """
+                SELECT anchor_checkpoint_seq,
+                       anchor_min_source_seq,
+                       anchor_ready,
+                       anchor_row_count,
+                       anchor_digest_lo,
+                       anchor_digest_hi,
+                       anchor_generation,
+                       anchor_rebuild_epoch
+                FROM public.telemetry_retention_14d_state
+                WHERE state_id = 'default'
+                FOR UPDATE
+                """,
+                timeout=timeout,
+            )
+            cur_checkpoint_seq = int(cur_row["anchor_checkpoint_seq"] or 0) if cur_row else 0
+            cur_min_seq = int(cur_row["anchor_min_source_seq"] or 0) if cur_row else 0
+            cur_ready = bool(cur_row["anchor_ready"]) if cur_row else False
+            cur_row_count = (
+                int(cur_row["anchor_row_count"])
+                if cur_row and cur_row["anchor_row_count"] is not None
+                else None
+            )
+            cur_digest_lo = (
+                int(cur_row["anchor_digest_lo"])
+                if cur_row and cur_row["anchor_digest_lo"] is not None
+                else None
+            )
+            cur_digest_hi = (
+                int(cur_row["anchor_digest_hi"])
+                if cur_row and cur_row["anchor_digest_hi"] is not None
+                else None
+            )
+            cur_generation = int(cur_row["anchor_generation"] or 0) if cur_row else 0
+            cur_rebuild_epoch = int(cur_row["anchor_rebuild_epoch"] or 0) if cur_row else 0
+
+            state_unchanged = (
+                cur_generation == anchor_generation
+                and cur_rebuild_epoch == anchor_rebuild_epoch
+                and cur_checkpoint_seq == checkpoint_seq
+                and cur_row_count == recorded_row_count
+                and cur_digest_lo == recorded_digest_lo
+                and cur_digest_hi == recorded_digest_hi
+            )
+            if state_unchanged:
+                await conn.execute("DELETE FROM public.telemetry_retention_14d_anchors", timeout=timeout)
+                reset_row = await conn.fetchrow(
                     """
                     UPDATE public.telemetry_retention_14d_state
                     SET anchor_checkpoint_seq     = 0,
@@ -1964,21 +2157,64 @@ async def sync_protected_telemetry_anchors(
                         anchor_row_count          = 0,
                         anchor_digest_lo          = 0,
                         anchor_digest_hi          = 0,
+                        anchor_generation         = anchor_generation + 1,
+                        anchor_rebuild_epoch      = anchor_rebuild_epoch + 1,
                         prune_cursor_seq          = 0,
                         prune_first_young_seq     = NULL,
                         pending_recheck_event_ids = ARRAY[]::text[],
                         updated_at                = clock_timestamp()
                     WHERE state_id = 'default'
+                    RETURNING anchor_generation, anchor_rebuild_epoch
                     """,
                     timeout=timeout,
                 )
-            checkpoint_seq = 0
-            recorded_min_seq = 0
-            anchor_ready = False
-            recorded_row_count = 0
-            recorded_digest_lo = 0
-            recorded_digest_hi = 0
-            rebuilt = True
+                checkpoint_seq = 0
+                recorded_min_seq = 0
+                anchor_ready = False
+                recorded_row_count = 0
+                recorded_digest_lo = 0
+                recorded_digest_hi = 0
+                anchor_generation = (
+                    int(reset_row["anchor_generation"]) if reset_row else cur_generation + 1
+                )
+                anchor_rebuild_epoch = (
+                    int(reset_row["anchor_rebuild_epoch"])
+                    if reset_row
+                    else cur_rebuild_epoch + 1
+                )
+                rebuilt = True
+            else:
+                # Concurrent sync/reset moved state while verifying; adopt current
+                # snapshot and re-verify instead of falsely wiping valid anchors.
+                checkpoint_seq = cur_checkpoint_seq
+                recorded_min_seq = cur_min_seq
+                anchor_ready = cur_ready
+                recorded_row_count = cur_row_count
+                recorded_digest_lo = cur_digest_lo
+                recorded_digest_hi = cur_digest_hi
+                anchor_generation = cur_generation
+                anchor_rebuild_epoch = cur_rebuild_epoch
+                retry_verify = checkpoint_seq > 0
+
+        if not retry_verify:
+            break
+        if verify_attempts >= max_verify_attempts:
+            verify_contended = True
+            break
+
+    if verify_contended:
+        return {
+            "complete": False,
+            "settled": bool(settled),
+            "rebuilt": rebuilt,
+            "chunks_executed": 0,
+            "rows_scanned": 0,
+            "anchor_checkpoint_seq": checkpoint_seq,
+            "anchor_generation": anchor_generation,
+            "anchor_rebuild_epoch": anchor_rebuild_epoch,
+            "target_max_seq": max_source_seq,
+            "tail_anchor_ids": set(),
+        }
 
     # 4. Advance persisted anchor table in bounded chunks ONLY up to the proven settled ceiling.
     chunks_executed = 0
@@ -1999,9 +2235,12 @@ async def sync_protected_telemetry_anchors(
                 """
                 SELECT anchor_checkpoint_seq,
                        anchor_min_source_seq,
+                       anchor_ready,
                        anchor_row_count,
                        anchor_digest_lo,
                        anchor_digest_hi,
+                       anchor_generation,
+                       anchor_rebuild_epoch,
                        prune_cursor_seq
                 FROM public.telemetry_retention_14d_state
                 WHERE state_id = 'default'
@@ -2011,22 +2250,47 @@ async def sync_protected_telemetry_anchors(
             )
             checkpoint_seq = int(state_row["anchor_checkpoint_seq"] or 0)
             recorded_min_seq = int(state_row["anchor_min_source_seq"] or 0)
+            cur_ready = bool(state_row["anchor_ready"])
             cur_row_count = int(state_row["anchor_row_count"] or 0)
             cur_digest_lo = int(state_row["anchor_digest_lo"] or 0)
             cur_digest_hi = int(state_row["anchor_digest_hi"] or 0)
+            anchor_generation = int(state_row["anchor_generation"] or 0)
+            anchor_rebuild_epoch = int(state_row["anchor_rebuild_epoch"] or 0)
             prune_cursor_seq = int(state_row["prune_cursor_seq"] or 0)
             if checkpoint_seq >= persist_ceiling_seq:
-                await conn.execute(
-                    """
-                    UPDATE public.telemetry_retention_14d_state
-                    SET anchor_ready = TRUE,
-                        updated_at   = clock_timestamp()
-                    WHERE state_id = 'default'
-                    """,
-                    timeout=timeout,
+                if cur_ready:
+                    anchor_ready = True
+                    complete = True
+                    break
+                cur_live_max = int(
+                    await conn.fetchval(
+                        "SELECT COALESCE(MAX(ingested_seq), 0)::bigint FROM public.telemetry_events",
+                        timeout=timeout,
+                    )
+                    or 0
                 )
-                anchor_ready = True
-                complete = True
+                if checkpoint_seq >= cur_live_max and (checkpoint_seq > 0 or cur_live_max == 0):
+                    promo_row = await conn.fetchrow(
+                        """
+                        UPDATE public.telemetry_retention_14d_state
+                        SET anchor_ready      = TRUE,
+                            anchor_generation = anchor_generation + 1,
+                            updated_at        = clock_timestamp()
+                        WHERE state_id = 'default'
+                        RETURNING anchor_generation
+                        """,
+                        timeout=timeout,
+                    )
+                    anchor_generation = (
+                        int(promo_row["anchor_generation"])
+                        if promo_row
+                        else anchor_generation + 1
+                    )
+                    anchor_ready = True
+                    complete = True
+                else:
+                    anchor_ready = False
+                    complete = False
                 break
 
             res = await conn.fetchrow(
@@ -2064,7 +2328,7 @@ async def sync_protected_telemetry_anchors(
             if reached_target:
                 new_checkpoint_seq = max(new_checkpoint_seq, persist_ceiling_seq)
 
-            await conn.execute(
+            upd_row = await conn.fetchrow(
                 """
                 UPDATE public.telemetry_retention_14d_state
                 SET anchor_checkpoint_seq     = $1,
@@ -2073,6 +2337,7 @@ async def sync_protected_telemetry_anchors(
                     anchor_row_count          = $4,
                     anchor_digest_lo          = $5,
                     anchor_digest_hi          = $6,
+                    anchor_generation         = anchor_generation + 1,
                     pending_recheck_event_ids = CASE
                         WHEN cardinality($7::text[]) = 0 THEN pending_recheck_event_ids
                         ELSE ARRAY(
@@ -2083,6 +2348,7 @@ async def sync_protected_telemetry_anchors(
                     END,
                     updated_at                = clock_timestamp()
                 WHERE state_id = 'default'
+                RETURNING anchor_ready, anchor_generation, anchor_rebuild_epoch
                 """,
                 new_checkpoint_seq,
                 new_min_seq,
@@ -2093,6 +2359,12 @@ async def sync_protected_telemetry_anchors(
                 superseded_ids,
                 timeout=timeout,
             )
+            if upd_row:
+                anchor_ready = bool(upd_row["anchor_ready"])
+                anchor_generation = int(upd_row["anchor_generation"])
+                anchor_rebuild_epoch = int(upd_row["anchor_rebuild_epoch"])
+            else:
+                anchor_generation += 1
 
         chunks_executed += 1
         rows_scanned += scanned
@@ -2110,23 +2382,85 @@ async def sync_protected_telemetry_anchors(
                     f"{int(statement_timeout_ms)}ms",
                     timeout=timeout,
                 )
-            await conn.execute(
+            st_row = await conn.fetchrow(
                 """
-                UPDATE public.telemetry_retention_14d_state
-                SET anchor_ready = TRUE,
-                    updated_at   = clock_timestamp()
+                SELECT anchor_checkpoint_seq, anchor_ready, anchor_generation, anchor_rebuild_epoch
+                FROM public.telemetry_retention_14d_state
                 WHERE state_id = 'default'
+                FOR UPDATE
                 """,
                 timeout=timeout,
             )
-        anchor_ready = True
-        complete = True
+            cur_ckpt = int(st_row["anchor_checkpoint_seq"] or 0) if st_row else 0
+            cur_ready = bool(st_row["anchor_ready"]) if st_row else False
+            cur_gen = int(st_row["anchor_generation"] or 0) if st_row else anchor_generation
+            cur_epoch = (
+                int(st_row["anchor_rebuild_epoch"] or 0) if st_row else anchor_rebuild_epoch
+            )
+            cur_live_max = int(
+                await conn.fetchval(
+                    "SELECT COALESCE(MAX(ingested_seq), 0)::bigint FROM public.telemetry_events",
+                    timeout=timeout,
+                )
+                or 0
+            )
+            checkpoint_seq = cur_ckpt
+            anchor_generation = cur_gen
+            anchor_rebuild_epoch = cur_epoch
+            if cur_ready and cur_ckpt >= persist_ceiling_seq:
+                anchor_ready = True
+                complete = True
+            elif cur_ckpt >= persist_ceiling_seq and cur_ckpt >= cur_live_max and (
+                cur_ckpt > 0 or cur_live_max == 0
+            ):
+                promo_row = await conn.fetchrow(
+                    """
+                    UPDATE public.telemetry_retention_14d_state
+                    SET anchor_ready      = TRUE,
+                        anchor_generation = anchor_generation + 1,
+                        updated_at        = clock_timestamp()
+                    WHERE state_id = 'default'
+                    RETURNING anchor_generation
+                    """,
+                    timeout=timeout,
+                )
+                anchor_generation = (
+                    int(promo_row["anchor_generation"]) if promo_row else cur_gen + 1
+                )
+                anchor_ready = True
+                complete = True
+            else:
+                anchor_ready = cur_ready
+                complete = False
 
     # When a concurrent writer holds a write lock on public.telemetry_events, we NEVER
     # advance persisted anchor_checkpoint_seq past the pre-existing settled checkpoint.
-    # If stored anchors are already ready (anchor_ready=True), fold any visible tail in
+    # If stored anchors are currently ready (anchor_ready=True), fold any visible tail in
     # memory as defense-in-depth and allow pruning strictly up to anchor_checkpoint_seq.
     if not settled:
+        async with conn.transaction():
+            if statement_timeout_ms is not None:
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)",
+                    f"{int(statement_timeout_ms)}ms",
+                    timeout=timeout,
+                )
+            st_row = await conn.fetchrow(
+                """
+                SELECT anchor_checkpoint_seq, anchor_ready, anchor_generation, anchor_rebuild_epoch
+                FROM public.telemetry_retention_14d_state
+                WHERE state_id = 'default'
+                FOR SHARE
+                """,
+                timeout=timeout,
+            )
+            if st_row:
+                checkpoint_seq = int(st_row["anchor_checkpoint_seq"] or 0)
+                anchor_ready = bool(st_row["anchor_ready"])
+                anchor_generation = int(st_row["anchor_generation"] or 0)
+                anchor_rebuild_epoch = int(st_row["anchor_rebuild_epoch"] or 0)
+            else:
+                anchor_ready = False
         if anchor_ready:
             if max_source_seq > checkpoint_seq:
                 remaining_chunks = (
@@ -2154,6 +2488,8 @@ async def sync_protected_telemetry_anchors(
         "chunks_executed": chunks_executed,
         "rows_scanned": rows_scanned,
         "anchor_checkpoint_seq": checkpoint_seq,
+        "anchor_generation": anchor_generation,
+        "anchor_rebuild_epoch": anchor_rebuild_epoch,
         "target_max_seq": max_source_seq,
         "tail_anchor_ids": tail_anchor_ids,
     }
@@ -2208,45 +2544,104 @@ async def resolve_protected_telemetry_anchor_event_ids(
             timeout=timeout,
         )
 
-    sync_info = await sync_protected_telemetry_anchors(
-        conn,
-        chunk_size=chunk_size,
-        max_chunks=None,
-        statement_timeout_ms=statement_timeout_ms,
-        timeout=timeout,
-        verify_stored_anchors=True,
-    )
-    checkpoint_seq = int(sync_info["anchor_checkpoint_seq"])
-    target_max_seq = int(sync_info["target_max_seq"])
-    if not sync_info.get("settled") and checkpoint_seq < target_max_seq:
-        # A concurrent writer prevented advancing persisted checkpoint_seq.
-        # Merge visible rows in (checkpoint_seq, target_max_seq] over the stored
-        # anchors in memory so the returned keep set is exact without advancing state.
-        initial_anchors = (
-            await _load_stored_anchors_map(
+    max_read_attempts = 4
+    for _ in range(max_read_attempts):
+        sync_info = await sync_protected_telemetry_anchors(
+            conn,
+            chunk_size=chunk_size,
+            max_chunks=None,
+            statement_timeout_ms=statement_timeout_ms,
+            timeout=timeout,
+            verify_stored_anchors=True,
+        )
+        checkpoint_seq = int(sync_info["anchor_checkpoint_seq"])
+        target_max_seq = int(sync_info["target_max_seq"])
+        expected_rebuild_epoch = int(sync_info.get("anchor_rebuild_epoch") or 0)
+
+        if sync_info.get("complete") and (
+            sync_info.get("settled") or checkpoint_seq >= target_max_seq
+        ):
+            async with conn.transaction():
+                if statement_timeout_ms is not None:
+                    await conn.execute(
+                        "SELECT set_config('statement_timeout', $1, true)",
+                        f"{int(statement_timeout_ms)}ms",
+                        timeout=timeout,
+                    )
+                st_row = await conn.fetchrow(
+                    """
+                    SELECT anchor_ready, anchor_checkpoint_seq, anchor_rebuild_epoch
+                    FROM public.telemetry_retention_14d_state
+                    WHERE state_id = 'default'
+                    FOR SHARE
+                    """,
+                    timeout=timeout,
+                )
+                if _anchor_state_valid_for_prune(
+                    st_row,
+                    expected_rebuild_epoch=expected_rebuild_epoch,
+                    required_checkpoint_seq=target_max_seq,
+                ):
+                    rows = await conn.fetch(
+                        "SELECT DISTINCT event_id FROM public.telemetry_retention_14d_anchors",
+                        timeout=timeout,
+                    )
+                    return {str(r["event_id"]) for r in rows if r["event_id"]}
+            # Anchors were concurrently reset/invalidated before FOR SHARE; retry sync.
+            continue
+
+        if not sync_info.get("settled"):
+            if sync_info.get("complete") and checkpoint_seq > 0:
+                loaded = await _load_stored_anchors_map_if_valid(
+                    conn,
+                    expected_rebuild_epoch=expected_rebuild_epoch,
+                    required_checkpoint_seq=checkpoint_seq,
+                    chunk_size=chunk_size,
+                    statement_timeout_ms=statement_timeout_ms,
+                    timeout=timeout,
+                )
+                if loaded is not None:
+                    loaded_ckpt, initial_anchors = loaded
+                    if loaded_ckpt >= target_max_seq:
+                        return {entry[0] for entry in initial_anchors.values() if entry[0]}
+                    return await _fold_anchors_readonly_chunks(
+                        conn,
+                        start_seq=loaded_ckpt,
+                        target_max_seq=target_max_seq,
+                        chunk_size=chunk_size,
+                        initial_anchors=initial_anchors,
+                        statement_timeout_ms=statement_timeout_ms,
+                        timeout=timeout,
+                    )
+            if target_max_seq == 0:
+                return set()
+            return await _fold_anchors_readonly_chunks(
                 conn,
+                start_seq=0,
+                target_max_seq=target_max_seq,
                 chunk_size=chunk_size,
                 statement_timeout_ms=statement_timeout_ms,
                 timeout=timeout,
             )
-            if checkpoint_seq > 0
-            else {}
-        )
-        return await _fold_anchors_readonly_chunks(
-            conn,
-            start_seq=checkpoint_seq,
-            target_max_seq=target_max_seq,
-            chunk_size=chunk_size,
-            initial_anchors=initial_anchors,
-            statement_timeout_ms=statement_timeout_ms,
+
+    # Bounded retries exhausted under concurrent churn; compute exact keep set read-only.
+    max_source_seq = int(
+        await conn.fetchval(
+            "SELECT COALESCE(MAX(ingested_seq), 0)::bigint FROM public.telemetry_events",
             timeout=timeout,
         )
-
-    rows = await conn.fetch(
-        "SELECT DISTINCT event_id FROM public.telemetry_retention_14d_anchors",
+        or 0
+    )
+    if max_source_seq == 0:
+        return set()
+    return await _fold_anchors_readonly_chunks(
+        conn,
+        start_seq=0,
+        target_max_seq=max_source_seq,
+        chunk_size=chunk_size,
+        statement_timeout_ms=statement_timeout_ms,
         timeout=timeout,
     )
-    return {str(r["event_id"]) for r in rows if r["event_id"]}
 
 
 def _telemetry_events_14d_json_prunable_where_sql(
@@ -3409,6 +3804,7 @@ async def run_heartbeat_retention_on_connection(
         anchor_sync_chunks_executed = int(sync_info["chunks_executed"])
         anchor_sync_rows_scanned = int(sync_info["rows_scanned"])
         anchor_checkpoint_seq = int(sync_info["anchor_checkpoint_seq"])
+        anchor_rebuild_epoch = int(sync_info.get("anchor_rebuild_epoch") or 0)
         tail_anchor_ids: set[str] = set(sync_info.get("tail_anchor_ids") or set())
         effective_prune_safe_seq = min(safe_seq, anchor_checkpoint_seq)
 
@@ -3444,7 +3840,9 @@ async def run_heartbeat_retention_on_connection(
                 tail_new_count = 0
             anchor_count = stored_anchor_count + tail_new_count
 
-        # Safety invariant: never delete 14-day rows while the anchor keep set is incomplete.
+        # Safety invariant: never delete 14-day rows while the anchor keep set is incomplete,
+        # and revalidate current anchor_ready/checkpoint/rebuild_epoch under the state FOR UPDATE
+        # lock before both recheck (4b) and normal windowed (4c) DELETEs.
         if anchor_sync_complete:
             protected_ids = sorted(
                 await resolve_protected_telemetry_event_ids(
@@ -3458,6 +3856,8 @@ async def run_heartbeat_retention_on_connection(
             )
             phase_protected_ids = sorted(set(protected_ids) | tail_anchor_ids)
             phase_14d_batches_used = 0
+            state_invalidated = False
+            all_recheck: list[str] = []
 
             # 4b. Check any previously-superseded anchors or newly-unprotected incident IDs
             # behind the cursor via PK, sharing the same max_batches deletion budget with 4c.
@@ -3469,7 +3869,10 @@ async def run_heartbeat_retention_on_connection(
                 )
                 st_row = await conn.fetchrow(
                     """
-                    SELECT prune_cursor_seq,
+                    SELECT anchor_ready,
+                           anchor_checkpoint_seq,
+                           anchor_rebuild_epoch,
+                           prune_cursor_seq,
                            pending_recheck_event_ids,
                            last_protected_event_ids
                     FROM public.telemetry_retention_14d_state
@@ -3478,29 +3881,42 @@ async def run_heartbeat_retention_on_connection(
                     """,
                     timeout=query_timeout,
                 )
-                prune_cursor_seq = int(st_row["prune_cursor_seq"] or 0) if st_row else 0
-                pending_recheck = list(st_row["pending_recheck_event_ids"] or []) if st_row else []
-                prev_protected = set(st_row["last_protected_event_ids"] or []) if st_row else set()
-                newly_unprotected = sorted(prev_protected - set(protected_ids))
-                all_recheck = sorted(set(pending_recheck) | set(newly_unprotected))
-                if newly_unprotected or prev_protected != set(protected_ids):
-                    await conn.execute(
-                        """
-                        UPDATE public.telemetry_retention_14d_state
-                        SET pending_recheck_event_ids = $1::text[],
-                            last_protected_event_ids  = $2::text[],
-                            updated_at                = clock_timestamp()
-                        WHERE state_id = 'default'
-                        """,
-                        all_recheck,
-                        protected_ids,
-                        timeout=query_timeout,
+                if not _anchor_state_valid_for_prune(
+                    st_row,
+                    expected_rebuild_epoch=anchor_rebuild_epoch,
+                    required_checkpoint_seq=effective_prune_safe_seq,
+                ):
+                    anchor_sync_complete = False
+                    anchor_checkpoint_seq = (
+                        int(st_row["anchor_checkpoint_seq"] or 0) if st_row else 0
                     )
+                    prune_cursor_seq = int(st_row["prune_cursor_seq"] or 0) if st_row else 0
+                    state_invalidated = True
+                else:
+                    prune_cursor_seq = int(st_row["prune_cursor_seq"] or 0)
+                    pending_recheck = list(st_row["pending_recheck_event_ids"] or [])
+                    prev_protected = set(st_row["last_protected_event_ids"] or [])
+                    newly_unprotected = sorted(prev_protected - set(protected_ids))
+                    all_recheck = sorted(set(pending_recheck) | set(newly_unprotected))
+                    if newly_unprotected or prev_protected != set(protected_ids):
+                        await conn.execute(
+                            """
+                            UPDATE public.telemetry_retention_14d_state
+                            SET pending_recheck_event_ids = $1::text[],
+                                last_protected_event_ids  = $2::text[],
+                                updated_at                = clock_timestamp()
+                            WHERE state_id = 'default'
+                            """,
+                            all_recheck,
+                            protected_ids,
+                            timeout=query_timeout,
+                        )
 
             remaining_recheck = list(all_recheck)
-            deferred_still_waiting: set[str] = set()
-            while remaining_recheck and (
-                max_batches is None or phase_14d_batches_used < max_batches
+            while (
+                not state_invalidated
+                and remaining_recheck
+                and (max_batches is None or phase_14d_batches_used < max_batches)
             ):
                 recheck_batch = remaining_recheck[:effective_batch_size]
                 remaining_recheck = remaining_recheck[effective_batch_size:]
@@ -3511,15 +3927,33 @@ async def run_heartbeat_retention_on_connection(
                         f"{effective_timeout_ms}ms",
                         timeout=query_timeout,
                     )
-                    await conn.fetchrow(
+                    st_row = await conn.fetchrow(
                         """
-                        SELECT state_id
+                        SELECT anchor_ready,
+                               anchor_checkpoint_seq,
+                               anchor_rebuild_epoch,
+                               prune_cursor_seq,
+                               pending_recheck_event_ids
                         FROM public.telemetry_retention_14d_state
                         WHERE state_id = 'default'
                         FOR UPDATE
                         """,
                         timeout=query_timeout,
                     )
+                    if not _anchor_state_valid_for_prune(
+                        st_row,
+                        expected_rebuild_epoch=anchor_rebuild_epoch,
+                        required_checkpoint_seq=effective_prune_safe_seq,
+                    ):
+                        anchor_sync_complete = False
+                        anchor_checkpoint_seq = (
+                            int(st_row["anchor_checkpoint_seq"] or 0) if st_row else 0
+                        )
+                        prune_cursor_seq = (
+                            int(st_row["prune_cursor_seq"] or 0) if st_row else prune_cursor_seq
+                        )
+                        state_invalidated = True
+                        break
                     recheck_rows = await conn.fetch(
                         delete_14d_sql,
                         telemetry_cutoff_dt,
@@ -3544,11 +3978,12 @@ async def run_heartbeat_retention_on_connection(
                         effective_prune_safe_seq,
                         timeout=query_timeout,
                     )
-                    deferred_still_waiting.update(
+                    cur_pending = set(st_row["pending_recheck_event_ids"] or [])
+                    batch_still_waiting = {
                         str(r["event_id"]) for r in still_waiting_rows if r["event_id"]
-                    )
+                    }
                     next_pending_recheck = sorted(
-                        set(remaining_recheck) | deferred_still_waiting
+                        (cur_pending - set(recheck_batch)) | batch_still_waiting
                     )
                     await conn.execute(
                         """
@@ -3562,6 +3997,8 @@ async def run_heartbeat_retention_on_connection(
                         protected_ids,
                         timeout=query_timeout,
                     )
+                if state_invalidated:
+                    break
                 phase_14d_batches_used += 1
                 recheck_batches_executed += 1
                 if recheck_deleted > 0:
@@ -3570,7 +4007,9 @@ async def run_heartbeat_retention_on_connection(
 
             # 4c. Scan and delete in bounded ingested_seq windows without rescanning exempt rows,
             # sharing the same max_batches budget with recheck deletion in 4b.
-            while max_batches is None or phase_14d_batches_used < max_batches:
+            while not state_invalidated and (
+                max_batches is None or phase_14d_batches_used < max_batches
+            ):
                 async with conn.transaction():
                     await conn.execute(
                         "SELECT set_config('statement_timeout', $1, true)",
@@ -3579,17 +4018,35 @@ async def run_heartbeat_retention_on_connection(
                     )
                     st_row = await conn.fetchrow(
                         """
-                        SELECT prune_cursor_seq, prune_first_young_seq
+                        SELECT anchor_ready,
+                               anchor_checkpoint_seq,
+                               anchor_rebuild_epoch,
+                               prune_cursor_seq,
+                               prune_first_young_seq
                         FROM public.telemetry_retention_14d_state
                         WHERE state_id = 'default'
                         FOR UPDATE
                         """,
                         timeout=query_timeout,
                     )
-                    cursor_seq = int(st_row["prune_cursor_seq"] or 0) if st_row else 0
+                    if not _anchor_state_valid_for_prune(
+                        st_row,
+                        expected_rebuild_epoch=anchor_rebuild_epoch,
+                        required_checkpoint_seq=effective_prune_safe_seq,
+                    ):
+                        anchor_sync_complete = False
+                        anchor_checkpoint_seq = (
+                            int(st_row["anchor_checkpoint_seq"] or 0) if st_row else 0
+                        )
+                        prune_cursor_seq = (
+                            int(st_row["prune_cursor_seq"] or 0) if st_row else prune_cursor_seq
+                        )
+                        state_invalidated = True
+                        break
+                    cursor_seq = int(st_row["prune_cursor_seq"] or 0)
                     state_first_young = (
                         int(st_row["prune_first_young_seq"])
-                        if st_row and st_row["prune_first_young_seq"] is not None
+                        if st_row["prune_first_young_seq"] is not None
                         else None
                     )
                     if cursor_seq >= effective_prune_safe_seq:
@@ -3698,6 +4155,8 @@ async def run_heartbeat_retention_on_connection(
                     )
                     prune_cursor_seq = next_cursor_seq
 
+                if state_invalidated:
+                    break
                 phase_14d_batches_used += 1
                 prune_windows_scanned += 1
                 if deleted_telemetry_in_batch > 0:
