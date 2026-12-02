@@ -50,250 +50,35 @@
         "not_required": 7
       },
       "credential_unavailable_instances": [
-        {
-          "connector_id": "agora-platform-source",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": [
-            "secret_ref_id"
-          ]
-        },
-        {
-          "connector_id": "collector-gdelt",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-library-books",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-macro-dbnomics",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-news-rss",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-paper-arxiv",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-paper-nber-rss",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-paper-openalex",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-cmoney-forum",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-instagram-popular",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-macro-cbc",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-macro-dgbas",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-macro-ndc",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-ptt-stock",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-threads",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-tpex-price-history",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-trading-holidays",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-trading-suspension",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-twse-index-breadth",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-twse-price-history",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-twse-t86",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-tw-twse-taiex-history",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "collector-youtube-finance",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        },
-        {
-          "connector_id": "conn-dev-product-20261110t102427z",
-          "requires_credential": true,
-          "auth_modes": [
-            "api_key"
-          ],
-          "secret_fields": [
-            "secret_ref_id"
-          ]
-        },
-        {
-          "connector_id": "conn-dev-product-20261110t105239z",
-          "requires_credential": true,
-          "auth_modes": [
-            "api_key"
-          ],
-          "secret_fields": [
-            "secret_ref_id"
-          ]
-        },
-        {
-          "connector_id": "dev-paper-us-equity-simulation",
-          "requires_credential": true,
-          "auth_modes": [
-            "api_key"
-          ],
-          "secret_fields": [
-            "secret_ref_id"
-          ]
-        },
-        {
-          "connector_id": "hosted-all12-20261108t034716z",
-          "requires_credential": true,
-          "auth_modes": [
-            "api_key"
-          ],
-          "secret_fields": [
-            "secret_ref_id"
-          ]
-        },
-        {
-          "connector_id": "hosted-all12-20261108t035428z",
-          "requires_credential": true,
-          "auth_modes": [
-            "api_key"
-          ],
-          "secret_fields": [
-            "secret_ref_id"
-          ]
-        },
-        {
-          "connector_id": "strategy-seed-paper-corpus",
-          "requires_credential": true,
-          "auth_modes": [
-            "bearer_token"
-          ],
-          "secret_fields": []
-        }
+        "agora-platform-source|requires=True|auth=bearer_token|secret_fields=secret_ref_id",
+        "collector-gdelt|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-library-books|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-macro-dbnomics|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-news-rss|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-paper-arxiv|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-paper-nber-rss|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-paper-openalex|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-cmoney-forum|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-instagram-popular|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-macro-cbc|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-macro-dgbas|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-macro-ndc|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-ptt-stock|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-threads|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-tpex-price-history|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-trading-holidays|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-trading-suspension|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-twse-index-breadth|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-twse-price-history|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-twse-t86|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-tw-twse-taiex-history|requires=True|auth=bearer_token|secret_fields=-",
+        "collector-youtube-finance|requires=True|auth=bearer_token|secret_fields=-",
+        "conn-dev-product-20261110t102427z|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "conn-dev-product-20261110t105239z|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "dev-paper-us-equity-simulation|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "hosted-all12-20261108t034716z|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "hosted-all12-20261108t035428z|requires=True|auth=api_key|secret_fields=secret_ref_id",
+        "strategy-seed-paper-corpus|requires=True|auth=bearer_token|secret_fields=-"
       ],
       "finding": "22 collector-* connectors need only the host-level PANTHEON_COLLECTOR_BUNDLE_TOKEN. source_management_import.py is in the canonical artifact contract; _resolve_credential_state now reads presence only (boolean) of that env for collector-bundle adapters: present -> ready, absent -> credential_unavailable. No token value is read into logs/evidence. Tests: test_import_collector_bundle_token_present_projects_ready_without_leaking (22 collector rows ready, token string absent from stored jsonl) and test_import_collector_bundle_token_absent_projects_credential_unavailable.",
       "remaining_unavailable": "agora/conn-dev/hosted-all12/dev-paper/strategy-seed rows use secret_ref_id or inline secrets: unavailable is truthful unless a secret ref is resolved"
