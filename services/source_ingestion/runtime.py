@@ -1407,14 +1407,33 @@ class SourceIngestionRuntime:
         if not _preordered_receipts:
             receipts = _ordered_run_receipts(receipts, runs)
         latest_receipt = receipts[-1] if receipts else None
-        latest_success_receipt = next(
-            (receipt for receipt in reversed(receipts) if receipt.status == "completed"),
-            None,
+        latest_success_receipt = None
+        last_failed_receipt = None
+        newest_source_receipt = None
+        newest_source_dt = None
+        future_limit = now + timedelta(seconds=self.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS)
+        # Publication-based connectors keep their existing latest-receipt contract.
+        publication_based = (
+            connector_id in CHIP_PUBLICATION_SCHEDULES
+            or connector_id in FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS
         )
-        last_failed_receipt = next(
-            (receipt for receipt in reversed(receipts) if receipt.typed_failure is not None),
-            None,
-        )
+        # Completion order describes job health, not data recency: a backfill
+        # can finish after today's collection. Select both in one receipt pass.
+        for receipt in reversed(receipts):
+            if last_failed_receipt is None and receipt.typed_failure is not None:
+                last_failed_receipt = receipt
+            if receipt.status != "completed":
+                continue
+            if latest_success_receipt is None:
+                latest_success_receipt = receipt
+            if publication_based:
+                continue
+            candidate_dt = _parse_utc_datetime(receipt.source_timestamp)
+            if candidate_dt is not None and candidate_dt <= future_limit and (
+                newest_source_dt is None or candidate_dt > newest_source_dt
+            ):
+                newest_source_receipt = receipt
+                newest_source_dt = candidate_dt
 
         schedule_enabled = bool(schedule and schedule.enabled and schedule.interval_seconds > 0)
         last_success_at = (
@@ -1423,11 +1442,13 @@ class SourceIngestionRuntime:
             else (watermark.updated_at if watermark is not None and not receipts else None)
         )
         last_success_dt = _parse_utc_datetime(last_success_at)
-        source_timestamp = latest_success_receipt.source_timestamp if latest_success_receipt is not None else None
+        # Retain the latest completed receipt's diagnostics if none is valid.
+        source_receipt = newest_source_receipt or latest_success_receipt
+        source_timestamp = source_receipt.source_timestamp if source_receipt is not None else None
         source_timestamp_dt = _parse_utc_datetime(source_timestamp)
         source_timestamp_status = (
-            latest_success_receipt.source_timestamp_status
-            if latest_success_receipt is not None
+            source_receipt.source_timestamp_status
+            if source_receipt is not None
             else "missing"
         )
         if source_timestamp:
