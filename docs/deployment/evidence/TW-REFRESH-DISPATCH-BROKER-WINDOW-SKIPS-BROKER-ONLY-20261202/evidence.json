@@ -1,15 +1,27 @@
 {
   "schema_version": "task_evidence.v1",
   "task_id": "TW-REFRESH-DISPATCH-BROKER-WINDOW-SKIPS-BROKER-ONLY-20261202",
-  "owner": "Codex2",
+  "owner": "Antigravity",
+  "previous_owner": "Codex2",
   "reviewer": "Claude",
   "independent_review": {
     "status": "pending",
-    "authority": "Canonical exact-head handoff and assigned Claude review; this owner manifest is not approval."
+    "authority": "Canonical exact-head handoff and assigned Claude review; this owner manifest is not approval. Prior approval at 2e3573fb118d54bd837ff37282f10d380accb34d does not carry to the refreshed head."
   },
   "problem_class": "RC3 / WP3.1 / WP3.3 tw_broker_top whole-market, market-data owner cb4f6795",
-  "base_commit": "03152507ee1dc5082545de37e78b81cfd108f933",
+  "base_commit": "b509b59f5d030f9ee6cbdf4563322965c42cc790",
+  "prior_base_commit": "03152507ee1dc5082545de37e78b81cfd108f933",
   "anchor_commit": "9ff54f00d",
+  "prior_approved_head": "2e3573fb118d54bd837ff37282f10d380accb34d",
+  "base_sync_merge_commit": "13f25d93e",
+  "ci_return_remediation": {
+    "pr_number": 8219,
+    "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/46782632020",
+    "smoke_acceptance_job": "https://github.com/ajoe734/pantheon/actions/runs/46782632020/job/143126686357",
+    "smoke_acceptance_cause": "Two fixture-clock failures in services/source_ingestion/tests/test_hypothesis_compiler.py (test_fixed_numeric_hosted_probe_is_read_only_and_requires_draft_seed_and_metric, test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry_and_metric), already fixed on origin/dev by PR #8211 (b509b59f5, CI-L2-HOSTED-PROBE-FIXTURE-CLOCK-20261202). Resolved by merging origin/dev b509b59f5 into this task branch.",
+    "service_suites_misc_job": "https://github.com/ajoe734/pantheon/actions/runs/46782632020/job/143126686355",
+    "service_suites_misc_cause": "Single unrelated load-sensitive CPU-ratio failure in services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families (got 67.5% vs >= 70%, legacy=664.31ms, bounded=215.71ms); file is outside task scope and unchanged by PR #8219. Passed locally (1 passed in 6.62s) and recorded as a residual finding for RC1 required-check timing-flake disposition."
+  },
   "incident": {
     "failed_timer_run": "https://github.com/ajoe734/pantheon/actions/runs/46770364252",
     "observed_at": "2026-12-01T23:30:07Z",
@@ -77,6 +89,31 @@
       "command": "timeout 600 /tmp/source-survivorship-window-venv/bin/python -m pytest scripts/test_dev_tw_market_refresh.py -q --disable-warnings",
       "result": "175 passed, 1 warning in 315.46s; supplemental full refresh suite.",
       "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py -q --disable-warnings",
+      "result": "77 passed in 69.67s on merged origin/dev b509b59f5 (commit 13f25d93e).",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'broker or finmind or dispatch' --disable-warnings",
+      "result": "36 passed, 139 deselected in 9.39s on merged origin/dev b509b59f5 (commit 13f25d93e).",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_hypothesis_compiler.py -q --disable-warnings",
+      "result": "58 passed, 2 warnings in 6.56s on merged origin/dev b509b59f5 (commit 13f25d93e); confirms PR #8211 Smoke acceptance fix.",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest services/registry/test_strategy_summary_page_bounded.py -q -k test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families --disable-warnings",
+      "result": "1 passed, 30 deselected, 1 warning in 6.62s; confirms Service suites (misc) CI failure is an unrelated load-sensitive flake on unchanged dev code.",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py && git diff origin/dev --check && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto && bash -n on all 14 workflow shell bodies",
+      "result": "passed=true (382 entries), no whitespace errors, trailers valid, 14 shell bodies passed.",
+      "exit_code": 0
     }
   ],
   "runtime_storage_acceptance": {
@@ -110,7 +147,16 @@
     "timer_run": null,
     "broker_schedule_run": null
   },
-  "residual_findings": [],
+  "residual_findings": [
+    {
+      "id": "CI-REGISTRY-STRATEGY-SUMMARY-CPU-RATIO-FLAKE-20261202",
+      "suggested_class": "RC1 required-check timing/CPU-ratio flake (sibling of CI-PERSONA-LIST-CPU-RATIO-20261128)",
+      "location": "services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "observed_in": "PR #8219 Branch CI Gate run 46782632020, job 143126686355 (Service suites (misc)) on head 2e3573fb1",
+      "failure_detail": "AssertionError: Expected >= 70% CPU reduction for default first page, got 67.5% (legacy=664.31ms, bounded=215.71ms). File is untouched by this task and passed locally (1 passed in 6.62s).",
+      "disposition_required": "Coordinator to attach this instance to the RC1 required-check CPU-ratio timing-flake class in docs/operations/problem-register.md and track a deterministic test-only fix."
+    }
+  ],
   "handoff_obligations": [
     "Assigned independent Claude review and canonical supervisor merge remain required.",
     "Hosted acceptance remains pending both real scheduled observations; source tests are not hosted proof.",
