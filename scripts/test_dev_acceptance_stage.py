@@ -146,7 +146,8 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     # identity passed; the persona-day daily probe is not a release probe, so it is not run at all.
     results = stage.run_stage(checks=[], probes=stage.discover_probes(
         Path(__file__).resolve().parent.parent / "acceptance" / "probes"), identity=IDENT,
-        base_env={k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_")},
+        base_env={k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_") and k not in {
+            "PANTHEON_PERFORMANCE_STATE_ROOT", "PANTHEON_RUNTIME_MANAGER_URL", "PANTHEON_TELEMETRY_URL"}},
         lease_held=False, identity_fn=OK)
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
     assert [r["id"] for r in results] == [
@@ -158,6 +159,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:mgmt-evolution-pages-readable",
         "probe:mgmt-registry-pages-readable",
         "probe:mgmt-strategy-meeting-research-readable",
+        "probe:paper-ledger-carry-across-bindings",
         "probe:paper-parked-decision-superseded",
         "probe:paper-producer-functional",
         "probe:paper-risk-journey",
@@ -171,13 +173,17 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:trade-journey-readable",
         "probe:trading-pulse-operator",
     ]
-    for probe_id in ("probe:paper-parked-decision-superseded", "probe:paper-producer-functional",
+    for probe_id in ("probe:paper-ledger-carry-across-bindings",
+                     "probe:paper-parked-decision-superseded", "probe:paper-producer-functional",
                      "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
                      "probe:persona-member-book-official-open",
                      "probe:persona-risk-profile-change", "probe:trade-journey-parked-expired",
                      "probe:trade-journey-quantity-adjustment"):
         risk_probe = next(r for r in results if r["id"] == probe_id)
         assert risk_probe["status"] == "skipped" and risk_probe["exit_code"] == 77
+    ledger_probe = next(r for r in results if r["id"] == "probe:paper-ledger-carry-across-bindings")
+    assert ledger_probe["owner"] == "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202"
+    assert "paper_account_read_only_inputs_unavailable" in ledger_probe["detail"]
     assert "probe:persona-day" not in {r["id"] for r in results}
     assert stage.verdict_status(results) == "passed"
 
