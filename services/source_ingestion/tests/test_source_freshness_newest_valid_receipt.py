@@ -120,6 +120,22 @@ def test_no_valid_receipt_keeps_diagnostic_and_does_not_claim_fresh(timestamp, s
     assert result["age_seconds"] is None and result["stale"] is True
 
 
+@pytest.mark.parametrize("timestamp", [None, ""])
+@pytest.mark.parametrize("receipt_status,expected_status", [
+    ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+    ("missing", "missing"), ("valid", "missing"),
+])
+def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+    # The ingestion pipeline clears an unparseable timestamp but keeps its
+    # invalid diagnostic. Readback must not relabel that failure as missing.
+    item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                   source_timestamp_status=receipt_status)
+    result = summary([item])
+    assert result["source_timestamp_status"] == expected_status
+    assert result["source_timestamp"] == timestamp
+    assert result["age_seconds"] is None and result["stale"] is True
+
+
 def test_future_tolerance_boundary_is_inclusive_and_age_is_clamped():
     timestamp = (NOW + timedelta(seconds=300)).isoformat()
     result = summary([receipt("boundary", timestamp, "2026-12-02T16:05:00Z")])
