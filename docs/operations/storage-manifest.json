@@ -5000,6 +5000,16 @@
     "growth_per_day": "0-16 new journeys/day observed over 14 days; about 0-14.4 KiB/day combined at the 139 MiB / 158131 row estimate, excluding page splits/bloat",
     "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
     "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
+   },
+   "created_event_order_indexes": {
+    "task": "TRADE-JOURNEY-CREATED-SORT-INDEX-20261202",
+    "migration": "services/trade_journey/migrations/005_add_journeys_first_occurred_indexes.sql",
+    "cadence": "two one-time concurrent index builds; maintained on every journey insert/update",
+    "count_at_hosted_scale": "2 indexes, each one entry per journey; hosted 158142 journeys in tenant-dev/paper",
+    "size": "estimated 14 MiB + 16 MiB at 158142 journeys, using the hosted 004 last_occurred_at indexes as analogues; new hosted sizes pending release",
+    "growth_per_day": "0-16 new journeys/day; about 0-3.2 KiB/day combined at the 30 MiB / 158142 row estimate, excluding page splits/bloat",
+    "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
+    "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
    }
   },
   {
