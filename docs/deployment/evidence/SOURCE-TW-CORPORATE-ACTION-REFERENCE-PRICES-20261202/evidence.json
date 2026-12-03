@@ -1,7 +1,16 @@
 {
   "task_id": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
-  "source_status": "implementation_in_progress",
-  "hosted_status": "operator_install_and_backfill_pending",
+  "updated_at": "2026-12-03T00:07:30.046236+00:00",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "source_status": "partial_draft_blocked_do_not_merge_or_activate",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "review_requested": false
+  },
+  "owned_boundary": "Official collector source, normalized collector bundle intake, bounded indexed event reader, fixtures and source evidence. No consumer price adjustment, paper quantity application, generic storage writer or host deployment.",
   "reports": [
     {
       "url": "https://www.twse.com.tw/rwd/zh/split/TWTCAU?response=json&startDate=20241111&endDate=20261202",
@@ -24,15 +33,38 @@
         "X-Cache": "MISS, MISS, MISS",
         "x-request-id": "f9d2afaf468b88f9bee88bc8347a2b29"
       },
+      "path": "twse-etf.json",
+      "sha256": "958805e9372d72917d990ba09f4f48e0b34181af2bfbed19536f540bde2825c7",
       "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-etf.json",
       "response_sha256": "958805e9372d72917d990ba09f4f48e0b34181af2bfbed19536f540bde2825c7",
-      "bytes": 1798
+      "bytes": 1798,
+      "venue": "TWSE",
+      "report": "etf_reference",
+      "query_form": "startDate=YYYYMMDD&endDate=YYYYMMDD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2024",
+      "row_count": 12,
+      "fields": [
+        "恢復買賣日期",
+        "ETF代號",
+        "名稱",
+        "分割(反分割)",
+        "停止買賣前收盤價格",
+        "恢復買賣參考價",
+        "漲停價格",
+        "跌停價格",
+        "開盤競價基準"
+      ]
     },
     {
       "url": "https://www.twse.com.tw/rwd/zh/split/TWTC9U?response=json&startDate=20241111&endDate=20261202",
       "status": 200,
       "fetched_at": "2026-12-02T23:32:07.428155+00:00",
       "sha256": "e15019146eb8a6b03b71acab5221382138fef25143b5ca9f902ee5d62111c3ed",
+      "path": "twse-etf-ann.json",
       "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-etf-ann.json",
       "response_sha256": "e15019146eb8a6b03b71acab5221382138fef25143b5ca9f902ee5d62111c3ed",
       "bytes": 459
@@ -42,34 +74,674 @@
       "status": 200,
       "fetched_at": "2026-12-02T23:32:12.494420+00:00",
       "sha256": "6dbce226a4111a0895af1945b20672dd922aa7cdf0ab1a35099d3b2676e42650",
+      "path": "twse-par-ref.json",
       "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-par-ref.json",
       "response_sha256": "6dbce226a4111a0895af1945b20672dd922aa7cdf0ab1a35099d3b2676e42650",
-      "bytes": 1184
+      "bytes": 1184,
+      "venue": "TWSE",
+      "report": "par_reference",
+      "query_form": "startDate=YYYYMMDD&endDate=YYYYMMDD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2019",
+      "row_count": 7,
+      "fields": [
+        "恢復買賣日期",
+        "股票代號",
+        "名稱",
+        "停止買賣前收盤價格",
+        "恢復買賣參考價",
+        "漲停價格",
+        "跌停價格",
+        "開盤競價基準",
+        "詳細資料"
+      ]
     },
     {
       "url": "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU?response=json&startDate=20241111&endDate=20261202",
       "status": 200,
       "fetched_at": "2026-12-02T23:33:28.545957+00:00",
       "sha256": "62f039e47c001fa5a32adb14a58c45fce1b78f678aab0e56fa9b635a76007bbc",
+      "path": "twse-reduction-ref.json",
       "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-reduction-ref.json",
       "response_sha256": "62f039e47c001fa5a32adb14a58c45fce1b78f678aab0e56fa9b635a76007bbc",
-      "bytes": 5532
+      "bytes": 5532,
+      "venue": "TWSE",
+      "report": "reduction_reference",
+      "query_form": "startDate=YYYYMMDD&endDate=YYYYMMDD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2011",
+      "row_count": 39,
+      "fields": [
+        "恢復買賣日期",
+        "股票代號",
+        "名稱",
+        "停止買賣前收盤價格",
+        "恢復買賣參考價",
+        "漲停價格",
+        "跌停價格",
+        "開盤競價基準",
+        "除權參考價",
+        "減資原因",
+        "詳細資料"
+      ]
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49U?response=json&startDate=20260902&endDate=20260902",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:35:29.718398+00:00",
+      "sha256": "0a38e02f2c0a4fd5e2f2f3f5a6de1b0325f7f1ba5e4f4950c9d549af2a030219",
+      "path": "twse-dividend.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-dividend.json",
+      "response_sha256": "0a38e02f2c0a4fd5e2f2f3f5a6de1b0325f7f1ba5e4f4950c9d549af2a030219",
+      "bytes": 4446
     },
     {
       "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/etfSplitRslt?startDate=2024/11/11&endDate=2026/12/02&response=json",
       "status": 200,
       "fetched_at": "2026-12-02T23:32:23.127952+00:00",
       "sha256": "47195375ba320d2460c2f5a0cdf9d58ca23680bce28dedd1b709bbd0d34bf0b4",
+      "path": "tpex-etf-ref.json",
       "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-etf-ref.json",
       "response_sha256": "47195375ba320d2460c2f5a0cdf9d58ca23680bce28dedd1b709bbd0d34bf0b4",
-      "bytes": 296
+      "bytes": 296,
+      "venue": "TPEx",
+      "report": "etf_split_reference",
+      "query_form": "startDate=YYYY/MM/DD&endDate=YYYY/MM/DD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2021-06-01",
+      "row_count": 0,
+      "fields": [
+        "恢復買賣日期",
+        "證券代號",
+        "證券名稱",
+        "最後交易日之收盤價格",
+        "恢復買賣開始參考價",
+        "漲停價格",
+        "跌停價格",
+        "開始交易基準價",
+        "詳細資料"
+      ]
+    },
+    {
+      "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/etfRvsRslt?startDate=2024/11/11&endDate=2026/12/02&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:35:45.577876+00:00",
+      "sha256": "c18385524fc48cd8765578742f50c007d77630aafa53bba80e45b1976141d8ca",
+      "path": "tpex-rev-ref.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-rev-ref.json",
+      "response_sha256": "c18385524fc48cd8765578742f50c007d77630aafa53bba80e45b1976141d8ca",
+      "bytes": 342,
+      "venue": "TPEx",
+      "report": "etf_reverse_reference",
+      "query_form": "startDate=YYYY/MM/DD&endDate=YYYY/MM/DD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2021-06-01",
+      "row_count": 0,
+      "fields": [
+        "恢復買賣日期",
+        "證券代號",
+        "證券名稱",
+        "最後交易日之收盤價格",
+        "恢復買賣開始參考價",
+        "漲停價格",
+        "跌停價格",
+        "開始交易基準價",
+        "詳細資料"
+      ]
+    },
+    {
+      "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/pvChgRslt?startDate=2024/11/11&endDate=2026/12/02&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:35:34.818311+00:00",
+      "sha256": "c57891870ac73f68df017b3d7c2c5bee00ca0f0186c464ab54fb9bb932b49701",
+      "path": "tpex-par-ref.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-par-ref.json",
+      "response_sha256": "c57891870ac73f68df017b3d7c2c5bee00ca0f0186c464ab54fb9bb932b49701",
+      "bytes": 4156,
+      "venue": "TPEx",
+      "report": "par_reference",
+      "query_form": "startDate=YYYY/MM/DD&endDate=YYYY/MM/DD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2019-09-09",
+      "row_count": 7,
+      "fields": [
+        "恢復買賣日期",
+        "證券代號",
+        "證券名稱",
+        "最後交易日之收盤價格",
+        "恢復買賣開始參考價",
+        "漲停價格",
+        "跌停價格",
+        "開始交易基準價",
+        "詳細資料"
+      ]
+    },
+    {
+      "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/revivt?startDate=2024/11/11&endDate=2026/12/02&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:35:40.542009+00:00",
+      "sha256": "e25a9610f539ba42ba96496a78d1392bd0c6c16b46c9209b9996e7b46295e391",
+      "path": "tpex-reduction-ref.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-reduction-ref.json",
+      "response_sha256": "e25a9610f539ba42ba96496a78d1392bd0c6c16b46c9209b9996e7b46295e391",
+      "bytes": 25391,
+      "venue": "TPEx",
+      "report": "reduction_reference",
+      "query_form": "startDate=YYYY/MM/DD&endDate=YYYY/MM/DD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2013-01-01",
+      "row_count": 35,
+      "fields": [
+        "恢復買賣日期",
+        "股票代號",
+        "名稱",
+        "最後交易日之收盤價格",
+        "減資恢復買賣開始日參考價格",
+        "漲停價格",
+        "跌停價格",
+        "開始交易基準價",
+        "除權參考價",
+        "減資原因",
+        "詳細資料"
+      ]
+    },
+    {
+      "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ?startDate=2026/09/02&endDate=2026/09/02&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:40:25.348170+00:00",
+      "sha256": "2773111cf03c7b52d6fa1141bef339866f90e8a4ed648ff9842ff919720635b2",
+      "path": "tpex-dividend.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-dividend.json",
+      "response_sha256": "2773111cf03c7b52d6fa1141bef339866f90e8a4ed648ff9842ff919720635b2",
+      "bytes": 1723
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/reducation/TWTAVUDetail?STK_NO=3041&FILE_DATE=20241030&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:35:24.530070+00:00",
+      "sha256": "6e88b485539ce97173c3129d15d08975a4289221b64c586cd2db2ec0e782f8fd",
+      "path": "twse-reduction-detail-json.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-reduction-detail-json.json",
+      "response_sha256": "6e88b485539ce97173c3129d15d08975a4289221b64c586cd2db2ec0e782f8fd",
+      "bytes": 487
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=6669&T1=20260902&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:37:26.830150+00:00",
+      "sha256": "143d4098839ac3f0144a2f58e9f085e64c2ba38d1e7a42f552a1f09867d0921c",
+      "path": "twse-6669-detail.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-6669-detail.json",
+      "response_sha256": "143d4098839ac3f0144a2f58e9f085e64c2ba38d1e7a42f552a1f09867d0921c",
+      "bytes": 485
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/change/TWTB7U?response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:37:42.018028+00:00",
+      "sha256": "6b1a2ed56dd7006aa93aec3551820093df64b9576a00970c53d1dbdd63c35b21",
+      "path": "twse-par-preview.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-par-preview.json",
+      "response_sha256": "6b1a2ed56dd7006aa93aec3551820093df64b9576a00970c53d1dbdd63c35b21",
+      "bytes": 651
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/change/TWTB7UDetail?STK_NO=6949&FILE_DATE=20260826&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:40:30.411589+00:00",
+      "sha256": "633b67730b048e4fefee1c99c1804275c5dd3df29aed083714adf61b069adcd9",
+      "path": "twse-par-current-detail.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-par-current-detail.json",
+      "response_sha256": "633b67730b048e4fefee1c99c1804275c5dd3df29aed083714adf61b069adcd9",
+      "bytes": 244
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/change/TWTB7UDetail?STK_NO=4763&FILE_DATE=20250619&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:36:06.305397+00:00",
+      "sha256": "6010cbf4a4017df6d94ea7056ff90952ee682eee30e5b9fc54a3a8f48890a92e",
+      "path": "twse-par-ann-detail.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-par-ann-detail.json",
+      "response_sha256": "6010cbf4a4017df6d94ea7056ff90952ee682eee30e5b9fc54a3a8f48890a92e",
+      "bytes": 156
+    },
+    {
+      "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20250617&fund=0050&seq=1&type=other",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:36:27.606758+00:00",
+      "sha256": "f4de1fb6598ec234b38e34dcbd45d2ec753c93aafaee68e8c8dccb2525216521",
+      "path": "twse-0050-ann.html",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-0050-ann.html",
+      "response_sha256": "f4de1fb6598ec234b38e34dcbd45d2ec753c93aafaee68e8c8dccb2525216521",
+      "bytes": 26126
+    },
+    {
+      "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20260330&fund=00631L&seq=1&type=other",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:36:32.696372+00:00",
+      "sha256": "e68df0c10f8b4cbb26e80918324ecac9b9ecb27d6dd2c5f6a2324e6d00d5a439",
+      "path": "twse-00631L-ann.html",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-00631L-ann.html",
+      "response_sha256": "e68df0c10f8b4cbb26e80918324ecac9b9ecb27d6dd2c5f6a2324e6d00d5a439",
+      "bytes": 25858
+    },
+    {
+      "url": "https://www.twse.com.tw/zh/ETFortune/announcementList?type=other&max=10&offset=180",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:37:53.781616+00:00",
+      "sha256": "1d0c64c186aca4173e0f2fe4d73b4c2c5fc14ab65a939650613da3f5e418ea38",
+      "path": "twse-etf-list-target.html",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-etf-list-target.html",
+      "response_sha256": "1d0c64c186aca4173e0f2fe4d73b4c2c5fc14ab65a939650613da3f5e418ea38",
+      "bytes": 31550
+    },
+    {
+      "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/etfSplit?response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:37:47.053478+00:00",
+      "sha256": "1e0c55cc6d2c6393f6abe283f4ac367bbb75d8f39f3c68690e57bfd39b60c00b",
+      "path": "tpex-etf-preview.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-etf-preview.json",
+      "response_sha256": "1e0c55cc6d2c6393f6abe283f4ac367bbb75d8f39f3c68690e57bfd39b60c00b",
+      "bytes": 275
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/change/TWTB7U?date=20250619&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:45:23.354103+00:00",
+      "sha256": "9f355b5cf830586e4fd6ab7a81c6137320295ef3a1e1cde18c2da110cfcd0119",
+      "path": "twse-par-dated-preview.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-par-dated-preview.json",
+      "response_sha256": "9f355b5cf830586e4fd6ab7a81c6137320295ef3a1e1cde18c2da110cfcd0119",
+      "bytes": 669
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/change/TWTB7UDetail?STK_NO=4763&FILE_DATE=20250619&STOP_DATE=20250620&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:45:28.421258+00:00",
+      "sha256": "6010cbf4a4017df6d94ea7056ff90952ee682eee30e5b9fc54a3a8f48890a92e",
+      "path": "twse-par-historical-detail-stop.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-par-historical-detail-stop.json",
+      "response_sha256": "6010cbf4a4017df6d94ea7056ff90952ee682eee30e5b9fc54a3a8f48890a92e",
+      "bytes": 156
+    },
+    {
+      "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49U?response=json&startDate=20241111&endDate=20261202",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:50:35.937240+00:00",
+      "sha256": "e583fd9280edd46a98e9737055d17b0cf995dd7822a0da26ab31f7db953c08a0",
+      "path": "twse-dividend-full.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-dividend-full.json",
+      "response_sha256": "e583fd9280edd46a98e9737055d17b0cf995dd7822a0da26ab31f7db953c08a0",
+      "bytes": 564041,
+      "venue": "TWSE",
+      "report": "dividend_results",
+      "query_form": "startDate=YYYYMMDD&endDate=YYYYMMDD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2003-05-05",
+      "row_count": 2888,
+      "fields": [
+        "資料日期",
+        "股票代號",
+        "股票名稱",
+        "除權息前收盤價",
+        "除權息參考價",
+        "權值+息值",
+        "權/息",
+        "漲停價格",
+        "跌停價格",
+        "開盤競價基準",
+        "減除股利參考價",
+        "詳細資料",
+        "最近一次申報資料 季別/日期",
+        "最近一次申報每股 (單位)淨值",
+        "最近一次申報每股 (單位)盈餘"
+      ]
+    },
+    {
+      "url": "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ?startDate=2024/11/11&endDate=2026/12/02&response=json",
+      "status": 200,
+      "fetched_at": "2026-12-02T23:50:41.721754+00:00",
+      "sha256": "e3ed340892dc290fc70a8567fb955e2f6568cac25a86f61d26718316f3e2f31d",
+      "path": "tpex-dividend-full.json",
+      "fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-dividend-full.json",
+      "response_sha256": "e3ed340892dc290fc70a8567fb955e2f6568cac25a86f61d26718316f3e2f31d",
+      "bytes": 536252,
+      "venue": "TPEx",
+      "report": "dividend_results",
+      "query_form": "startDate=YYYY/MM/DD&endDate=YYYY/MM/DD&response=json",
+      "validated_requested_range": [
+        "2024-11-11",
+        "2026-12-02"
+      ],
+      "advertised_ui_or_notes_start": "2008-01-02",
+      "row_count": 2633,
+      "fields": [
+        "除權息日期",
+        "代號",
+        "名稱",
+        "除權息前收盤價",
+        "除權息參考價",
+        "權值",
+        "息值",
+        "權值+息值",
+        "權/息",
+        "漲停價",
+        "跌停價",
+        "開始交易基準價",
+        "減除股利參考價",
+        "現金股利",
+        "每仟股無償配股",
+        "現金增資股數",
+        "現金增資認購價",
+        "公開承銷股數",
+        "員工認購股數",
+        "原股東認購股數",
+        "按持股比例仟股認購"
+      ]
     }
   ],
-  "findings": [
-    "TWTC9U is an upcoming-only preview: supplied startDate/endDate are ignored; it does not prove historical ETF halt windows or published ratios.",
-    "TWTCAU records 0050 2025-06-18 previous close 188.65 / reference 47.16; 00631L 2026-03-31 previous close 443.15 / reference 20.14. Its 00631L action-type cell is blank; never infer action type or quantity ratio from rounded prices.",
-    "TWSE capital-reduction controller is reducation (official spelling), not reduction or afterTrading.",
-    "A proposed market_data_storage.py artifact extension was rejected by the governed command (Only Human/Ops can revise task artifact contracts). That file is unchanged; persistence will stay inside the assigned collector adapter boundary."
+  "implementation": {
+    "source_id": "collector-tw-corporate-actions",
+    "policy_enabled": false,
+    "primary_dataset": "tw_corporate_action",
+    "companion_dataset": "tw_corporate_action_capture",
+    "bundle_schema": "collector_bundle.v1",
+    "cadence": "Intended daily after 18:30 Asia/Taipei; seven calendar days lookback. No timer installed.",
+    "bounds": {
+      "requests_per_run": 1024,
+      "connections_per_host": 1,
+      "minimum_interval_seconds": 5,
+      "response_bytes_per_run": 67108864,
+      "response_bytes_per_page": 8388608,
+      "action_rows_per_run": 12000,
+      "etf_archive_pages": 400,
+      "backfill_floor": "2024-11-11",
+      "backfill_max_calendar_days": 800
+    },
+    "refusal": "First refusal aborts collection; no retry or next page; partial/paused/exhausted bound cannot be a successful backfill.",
+    "backfill_command": "python -m collector_stack.backfill --root <collector-root> --policy <installed-enabled-policy> --salt-file <existing-hmac-file> --start-date 2024-11-11 --end-date YYYY-MM-DD",
+    "backfill_executed": false
+  },
+  "reader_contract": {
+    "module": "services.source_ingestion.corporate_action_reader",
+    "signature": "read_corporate_actions(root, symbols, start_session, end_session, *, as_of=None) -> dict[str, Any]",
+    "result": [
+      "actions",
+      "halt_windows",
+      "coverage"
+    ],
+    "identity": [
+      "venue",
+      "symbol",
+      "action_type",
+      "effective_date"
+    ],
+    "range": "inclusive session endpoints; overlapping halt windows [halt_start,resume_date)",
+    "cost": "<=4 indexed range probes per bare code (two venues, effective-date and halt indexes), <=2 per venue-qualified code, plus one indexed latest-revision lookup per matched action. No HTTP, directory enumeration, full-store scan or persisted read cache.",
+    "limits": {
+      "symbols": 10000,
+      "calendar_days": 800,
+      "database_bytes": 134217728,
+      "revisions": 100000,
+      "row_bytes": 16384
+    },
+    "availability": "as_of is timezone-aware; latest correction already observed is selected. Missing store raises CorporateActionUnavailable; empty result does not prove complete official coverage.",
+    "persistence": "Verified adapter raw-persistence boundary populates index before returning; generic normalized run-file writer remains in place. Raw hashes and SourceRecords are validated first; failed index transaction prevents cursor acknowledgement.",
+    "history": "Business corrections retain superseded revisions; repeated observations and old replays do not replace a newer correction. History capacity refuses writes rather than evicting old corrections.",
+    "consumers": [
+      "2dc972b7: governed dataset/pool market",
+      "77b586b6: paper quantities"
+    ],
+    "notification": "Contract published in canonical task note and collector README for coordinator relay; recipient receipt is pending and required before merge. Correct cost is four range probes per bare symbol; earlier progress note said two."
+  },
+  "known_instances": [
+    {
+      "symbol": "0050",
+      "effective_date": "2025-06-18",
+      "action_type": "split",
+      "previous_close": 188.65,
+      "reference_price": 47.16,
+      "quantity_factor": 4,
+      "halt_start": "2025-06-11",
+      "halt_end_inclusive": "2025-06-17",
+      "resume_date": "2025-06-18",
+      "price_factor": "47.16/188.65",
+      "proof": [
+        "twse-etf.json",
+        "twse-0050-ann.html"
+      ],
+      "proof_level": "recorded official responses and offline tests; not hosted"
+    },
+    {
+      "symbol": "00631L",
+      "effective_date": "2026-03-31",
+      "action_type": "split",
+      "previous_close": 443.15,
+      "reference_price": 20.14,
+      "quantity_factor": 22,
+      "halt_start": "2026-03-25",
+      "halt_end_inclusive": "2026-03-30",
+      "resume_date": "2026-03-31",
+      "price_factor": "20.14/443.15",
+      "proof": [
+        "twse-etf.json",
+        "twse-00631L-ann.html"
+      ],
+      "note": "Reference report has a blank action-type cell; archived official notice supplies split type and explicit ratio. Never infer the ratio from rounded prices."
+    },
+    {
+      "symbol": "6669",
+      "effective_date": "2026-09-02",
+      "action_type": "stock_dividend",
+      "previous_close": 7800,
+      "reference_price": 2614.99,
+      "ratio_as_published": "1,982.8 股 per 1000 existing shares",
+      "quantity_factor": 2.9828,
+      "cash_dividend": 0,
+      "price_factor": "2614.99/7800",
+      "proof": [
+        "twse-dividend.json",
+        "twse-6669-detail.json"
+      ]
+    },
+    {
+      "symbol": "2317",
+      "halt_date": "2025-07-30",
+      "capital_adjustment": false,
+      "proof": "Existing recorded deploy/collector/tests/fixtures/tw_suspension_holidays/twse_twtawu_2024_2026.json plus full corporate-reference inventories"
+    },
+    {
+      "symbol": "3665",
+      "halt_date": "2026-06-10",
+      "capital_adjustment": false,
+      "proof": "Existing recorded TWTAWU plus full corporate-reference inventories"
+    }
   ],
-  "residual_findings": []
+  "adjustment_rules": {
+    "price": "Published reference / published previous close; for combined stock/cash events add back cash per new share before dividing, so cash dividends remain unadjusted.",
+    "quantity": "Explicit official ratio/share count only; rounded price-factor reciprocals are prohibited.",
+    "ineligible": [
+      "cash-only event (unit factors)",
+      "rights subscription",
+      "unclassified action",
+      "missing quantity/reference evidence"
+    ]
+  },
+  "acceptance_status": {
+    "1_inventory": "partial: nine reference tables, TWSE detail/preview/archive routes recorded; full all-preview coverage remains outstanding",
+    "2_collector": "implemented disabled draft and bounded backfill CLI; no installed daily timer or actual history run",
+    "3_intake": "local normalized and correction index tests pass; historical TWSE par details and generic run-file cap/cleanup unresolved",
+    "4_reader": "local implementation and documented contract; coordinator delivery/recipient receipt pending",
+    "5_instances": "recorded official response proofs and offline tests, no hosted claim",
+    "6_tests": "terminal passing bounded batches below; red baseline verified",
+    "7_runtime_budget": "index bounded; collector run bounds implemented; hosted cache/run-file budget explicitly unreviewed and blocks activation",
+    "8_operator_gate": "not crossed; worker never touched collector host or hosted",
+    "9_hosted": "pending owner installation, approved backfill, first serving Root, read-only probe and three trading days without dead letters",
+    "10_register": "owning RC2 raw-price row updated with verified 6669 explanation and blockers"
+  },
+  "runtime_budget": {
+    "manifest": "docs/operations/storage-manifest.json",
+    "offline_measurement": {
+      "counts": {
+        "twse-dividend-full": 2888,
+        "tpex-dividend-full": 2633,
+        "twse-etf": 12,
+        "twse-par-ref": 7,
+        "tpex-par-ref": 7,
+        "twse-reduction-ref": 39,
+        "tpex-reduction-ref": 35
+      },
+      "total_rows": 5621,
+      "row_json_bytes_median": 719,
+      "row_json_bytes_max": 779,
+      "sqlite_bytes": 6561792,
+      "sqlite_bytes_per_input_row": 1167.37,
+      "measurement_kind": "offline base reference rows; missing per-security details remain null; not a hosted measurement or actual backfill"
+    },
+    "source_working_set": "<=64 MiB response bodies plus parsed structures and <=12000 event rows; not measured on hosted.",
+    "new_events_budget_per_year": 6000,
+    "two_year_recovery_event_budget": 12000,
+    "index_growth_estimate": "About 33 KiB/calendar day at 6000 events/year and 2 KiB/event; extra corrections add revisions, bounded by 100000/128 MiB.",
+    "collector_retention": "Existing 90-day pruner; at proposed daily cadence <=90 daily runs plus approved recovery; existing aggregate bundle/index byte-cap residual is not claimed fixed.",
+    "hosted_run_files": "No verified cap/cleanup; prohibited activation until storage-writer artifact extension and implementation."
+  },
+  "validation": [
+    {
+      "name": "final focused parsers/intake/index/probe",
+      "command": "PYTHONPATH=deploy/collector timeout 90 .venv-pantheon/bin/python -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py -q",
+      "exit_code": 0,
+      "terminal_output": "...........................                                              [100%]\n27 passed in 2.36s\n"
+    },
+    {
+      "name": "final complete collector suite",
+      "command": "PYTHONPATH=deploy/collector timeout 120 .venv-pantheon/bin/python -m pytest deploy/collector/tests -q",
+      "exit_code": 0,
+      "terminal_output": "....................................ssss................................ [ 19%]\n........................................................................ [ 38%]\n........................................................................ [ 58%]\n................s.s..................................................... [ 77%]\n........................................................................ [ 97%]\n...........                                                              [100%]\n365 passed, 6 skipped in 33.97s\n"
+    },
+    {
+      "name": "base collector contracts / existing survivorship / source bundle / partial resolution / index events",
+      "command": "PYTHONPATH=deploy/collector timeout 240 .venv-pantheon/bin/python -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py deploy/collector/tests/test_config_and_startup_guards.py deploy/collector/tests/test_bundle_and_manifest.py deploy/collector/tests/test_backfill.py deploy/collector/tests/test_tw_suspension_holidays.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_index_row_event_time.py -q",
+      "exit_code": 0,
+      "terminal_output": "........................................................................ [ 19%]\n........................................................................ [ 39%]\n........................................................................ [ 58%]\n.......................s................................................ [ 78%]\n........................................................................ [ 98%]\n.......                                                                  [100%]\n=============================== warnings summary ===============================\nservices/source_ingestion/tests/test_collector_bundle_connector.py::test_newest_price_precedes_recollection_even_with_later_fetch_timestamp\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n366 passed, 1 skipped, 1 warning in 121.60s (0:02:01)\n",
+      "note": "Earlier intermediate head; latest added tests are revalidated in final focused batch."
+    },
+    {
+      "name": "remaining source collector shard A",
+      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_whole_market_day.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_held_symbols_live.py services/source_ingestion/tests/test_collector_market_early_fetch_pit.py services/source_ingestion/tests/test_collector_market_provenance_bound.py -q",
+      "exit_code": 0,
+      "terminal_output": "...............................................................sss       [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n63 passed, 3 skipped, 1 warning in 85.05s (0:01:25)\n"
+    },
+    {
+      "name": "remaining source collector shard B",
+      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py services/source_ingestion/tests/test_collector_newest_session_progress.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_priority_metadata_reads.py services/source_ingestion/tests/test_collector_raw_reads_pooled.py services/source_ingestion/tests/test_collector_source_alignment_contract.py -q",
+      "exit_code": 0,
+      "terminal_output": "........................................................................ [ 43%]\n........................................................................ [ 87%]\n....................                                                     [100%]\n=============================== warnings summary ===============================\n../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n164 passed, 1 warning in 111.15s (0:01:51)\n"
+    },
+    {
+      "name": "origin/dev red baseline",
+      "command": "git archive origin/dev deploy/collector into isolated temporary tree; copy only new test_tw_corporate_action_reports.py; run its pytest with baseline collector_stack first in PYTHONPATH",
+      "exit_code": 2,
+      "expected_failure": true,
+      "terminal_output": "\n==================================== ERRORS ====================================\n_ ERROR collecting deploy/collector/tests/test_tw_corporate_action_reports.py __\nImportError while importing test module '/tmp/tw-ca-origin-dev-0z2dexiu/deploy/collector/tests/test_tw_corporate_action_reports.py'.\nHint: make sure your test modules/packages have valid Python names.\nTraceback:\n/usr/lib/python3.12/importlib/__init__.py:90: in import_module\n    return _bootstrap._gcd_import(name[level:], package, level)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\ndeploy/collector/tests/test_tw_corporate_action_reports.py:10: in <module>\n    from collector_stack.real_parsers import (\nE   ImportError: cannot import name 'CorporateActionParseError' from 'collector_stack.real_parsers' (/tmp/tw-ca-origin-dev-0z2dexiu/deploy/collector/collector_stack/real_parsers.py)\n=========================== short test summary info ============================\nERROR deploy/collector/tests/test_tw_corporate_action_reports.py\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.15s\n",
+      "note": "Fails importing the new CorporateActionParseError from unmodified origin/dev, not a missing test dependency."
+    },
+    {
+      "name": "oversized source batch (not passed)",
+      "command": "PYTHONPATH=deploy/collector timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_*.py services/source_ingestion/tests/test_tw_corporate_action_intake.py -q",
+      "exit_code": 124,
+      "passed": false,
+      "terminal_output": "........................................................................ [ 15%]\n.................s...................................................... [ 31%]\n........................................................................ [ 47%]\n..............sss....................................................... [ 63%]\n...................................................",
+      "resolution": "Replaced with terminal, successful smaller batches covering every selected file."
+    }
+  ],
+  "hosted_acceptance": {
+    "executed": false,
+    "responsible_owner": "market-data owner cb4f6795",
+    "read_only_probe": "python -m services.source_ingestion.corporate_action_reader --root <existing-market-data-store>",
+    "requirements": [
+      "Explicit operator approval for collector installation and bounded history run",
+      "Exact collector and serving Root identities",
+      "Known instances pass through in-process reader on hosted",
+      "Three trading days daily intake, no dead letters"
+    ],
+    "probe_test": "Offline test requires all three positive events, proves fail before 6669 evidence and success after, and verifies database mtime/size unchanged. Not hosted evidence."
+  },
+  "blockers": [
+    {
+      "id": "B1",
+      "owner": "market-data owner cb4f6795 / Human/Ops",
+      "kind": "official_source_gap",
+      "evidence": [
+        "twse-par-ref.json",
+        "twse-par-ann-detail.json",
+        "twse-par-historical-detail-stop.json",
+        "twse-par-current-detail.json",
+        "twse-par-dated-preview.json"
+      ],
+      "detail": "TWSE historical par result gives only prices and a link keyed by last pre-halt trade date. Historical TWTB7UDetail query returns []; latest notice 6949 returns a ratio/halt. Dated TWTB7U still returns latest 6949. Cannot invent past halt starts or quantity ratios. Need an official historical endpoint/notice inventory or scoped source decision."
+    },
+    {
+      "id": "B2",
+      "owner": "Human/Ops with market-data owner cb4f6795",
+      "kind": "artifact_contract_and_runtime_budget",
+      "command": "AI_NAME=Codex $PANTHEON_COMMAND_ROOT/scripts/ai-status.sh artifact-contract SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 add services/source_ingestion/market_data_storage.py <reason>",
+      "exit_code": 1,
+      "response": "Only Human/Ops can revise task artifact contracts",
+      "detail": "Existing generic raw/normalized run files grow with re-observations and have no verified source-specific cap/cleanup. Required storage-writer/retention scope must be declared through governance before implementation. The file was not changed. Keep source disabled and draft unmerged."
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "R1",
+      "register_class": "RC3",
+      "owner": "market-data owner cb4f6795",
+      "finding": "Existing hosted collector raw caches and generic raw/normalized run files do not have a verified retained cap for these datasets. Existing collector bundle/index has cadence/90-day retention but no aggregate byte cap.",
+      "disposition": "Registered explicitly as an unreviewed runtime budget and blocker B2 in the owning RC2 register row; coordinator must attach remaining cache/bundle work to its existing RC3 storage chain."
+    },
+    {
+      "id": "R2",
+      "register_class": "RC2",
+      "owner": "source-ingestion owner cb4f6795",
+      "finding": "Existing requirement_state._point_from_record raises UnboundLocalError for StrategyArtifactValidationError when jsonschema import fails under an incomplete Python environment.",
+      "evidence": "Initial test run with /tmp/collector-venue-gate-venv failed one pre-existing test due to missing jsonschema; correctly provisioned worker environment passes.",
+      "disposition": "Environment corrected through scripts/dev/provision_python_distribution.py; underlying partial-import error handling is outside this task and remains for coordinator disposition, not changed."
+    },
+    {
+      "id": "R3",
+      "register_class": "RC2",
+      "owner": "market-data owner cb4f6795",
+      "finding": "TPEx ETF reference tables are empty throughout the recorded task range; archived TWSE issuer prose parser is verified for 0050/00631L formats. Other issuer wording/future TPEx positive records and all preview-page inventory need validation before full coverage acceptance.",
+      "disposition": "Explicit partial inventory; no complete-coverage claim and no consumer price/quantity switch authorized."
+    }
+  ],
+  "next_steps": [
+    "Human/Ops must unblock and extend the necessary storage artifact contract before redispatch; do not impersonate Human/Ops.",
+    "Market-data owner supplies verified official historical par-value ratio/halt source; complete remaining preview/notice coverage.",
+    "Implement hosted writer cap/cleanup, rebase on current dev and re-run focused tests.",
+    "Coordinator relays reader contract to both consumers and records receipt.",
+    "Only then publish ready PR and hand off exact head/evidence to Claude2; canonical integrator merges after independent review and checks.",
+    "Host installation/backfill and hosted proof remain operator-gated owner work."
+  ]
 }

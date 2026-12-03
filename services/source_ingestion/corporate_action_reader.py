@@ -116,8 +116,9 @@ def read_corporate_actions(
     Bare codes query both venues; canonical ``0050.TWSE`` / ``5278.TPEx``
     restrict the venue. Range endpoints are inclusive. ``as_of`` excludes
     observations not yet available and selects the latest known correction.
-    Cost: <=2 indexed symbol probes per requested code, plus that symbol's
-    matching revisions; never a filesystem scan, HTTP call, or whole-store read.
+    Cost: <=4 indexed range probes per bare code (<=2 for a venue-qualified
+    code), plus one indexed revision lookup per matched action; never a
+    filesystem scan, HTTP call, or whole-store read.
     Empty actions mean no *stored* event, not proven complete venue coverage.
     """
     if isinstance(symbols, (str, bytes)) or not 1 <= len(symbols) <= MAX_SYMBOLS:

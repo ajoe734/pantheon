@@ -895,8 +895,8 @@ Consumer contract for dataset owner `2dc972b7` and paper owner `77b586b6`:
 symbols, start_session, end_session, *, as_of=None)` returns `actions`, overlapping
 `halt_windows` (`[halt_start,resume_date)`) and an explicit stored-events-only
 coverage warning. Bare codes query both venues; canonical codes accept `.TWSE`
-or `.TPEx`. Cost is <=2 indexed venue/symbol probes per bare code plus matching
-revisions, with no HTTP or filesystem/store scan. Limits: 10,000 symbols and
+or `.TPEx`. Cost is <=4 indexed range probes per bare code (<=2 per qualified
+code), plus one indexed revision lookup per matched action. No HTTP or filesystem/store scan. Limits: 10,000 symbols and
 800 calendar days. A missing index raises `CorporateActionUnavailable`; absence
 does not prove complete coverage. `as_of` selects the latest correction already
 observed at that time; a backfill is never made available retroactively.

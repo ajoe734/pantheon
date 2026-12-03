@@ -156,3 +156,25 @@ def test_index_capacity_refusal_is_atomic(tmp_path,monkeypatch):
     with pytest.raises(CorporateActionUnavailable,match="cap reached"):
         persist_verified_actions(root,[changed])
     assert read_corporate_actions(root,["0050"],"2025-06-11","2025-06-18")["actions"][0]["reference_price"] == 47.16
+
+
+def test_read_only_probe_requires_all_positive_instances(tmp_path,capsys):
+    from services.source_ingestion.corporate_action_reader import main
+
+    root,_ = write_and_pull(tmp_path,official_items())
+    assert main(["--root",str(root)]) == 1  # no 6669 evidence yet
+    rows = parse_corporate_action_report(json.loads((FIXTURES/"twse-dividend.json").read_bytes()),venue="TWSE",report="dividend")
+    row = next(r for r in rows if r["symbol"] == "6669")
+    detail = json.loads((FIXTURES/"twse-6669-detail.json").read_bytes())
+    assert detail["data"][0][4] == "1,982.8 股"
+    row.update(quantity_factor=2.9828,cash_dividend=0,ratio_as_published=detail["data"][0][4],
+               action_id="TWSE:6669:stock_dividend:2026-09-02",available_time="2026-12-02T12:00:00Z",
+               bundle_run_id="offline-probe-fixture",response_sha256=hashlib.sha256((FIXTURES/"twse-dividend.json").read_bytes()).hexdigest())
+    finalize_corporate_action(row)
+    persist_verified_actions(root,[row])
+    path = root/"normalized/tw_corporate_action/actions.sqlite3"
+    before = (path.stat().st_mtime_ns,path.stat().st_size)
+    assert main(["--root",str(root)]) == 0
+    assert before == (path.stat().st_mtime_ns,path.stat().st_size)
+    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["passed"] for r in output] == [False,True]

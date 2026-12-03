@@ -79,6 +79,18 @@ def test_cash_only_never_adjusts_and_mixed_cash_leg_is_neutralized():
     assert mixed["price_factor"] == pytest.approx(1/1.1)
 
 
+def test_recorded_ordinary_full_day_halts_are_not_capital_events():
+    suspension = json.loads((Path(__file__).parent / "fixtures/tw_suspension_holidays/twse_twtawu_2024_2026.json").read_bytes())
+    assert any(str(r[1]).strip() == "2317" and r[3] == "114/07/30" for r in suspension["data"])
+    assert any(str(r[1]).strip() == "3665" and r[3] == "115/06/10" for r in suspension["data"])
+    actions = []
+    for name,report in (("twse-dividend-full","dividend"),("twse-par-ref","par"),
+                        ("twse-reduction-ref","reduction"),("twse-etf","etf")):
+        actions.extend(parse_corporate_action_report(json.loads((FIXTURES/f"{name}.json").read_bytes()),venue="TWSE",report=report))
+    assert not any((r["symbol"],r["effective_date"]) in {("2317","2025-07-30"),("3665","2026-06-10")}
+                   and r["action_type"] != "cash_dividend" for r in actions)
+
+
 def test_changed_or_truncated_tables_fail_closed():
     data = json.loads((FIXTURES / "tpex-par-ref.json").read_bytes())
     data["tables"][0]["totalCount"] += 1
