@@ -491,3 +491,39 @@ def test_legacy_revision_one_recovery_returns_same_work_to_normal_persona_cycle(
         assert submitted["human_input"]["provided_by"] == "staffed-operator"
     params = {"meeting_linked": True, "human_actionable": True}
     assert advance(world[1].get(URL, params=params, headers=headers("staffed-operator", ("operator",))))["data"] == []
+
+
+def test_chair_subject_is_first_dispatch_ticket_title_and_replays_frozen(world, tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    transport, calls = _bridge(world[1])
+    ledger = tmp_path / "dispatch.json"
+    subject = "重新檢視清河的集中度限制"
+    with_subject = {**_adopted("s1", "persona-1", "persona"), "subject": subject}
+    legacy = _adopted("s2", "persona-1", "persona")
+    meeting = {"tenant_id": TENANT, "meeting_id": "mtg-subject", "meeting_series": dict(SERIES),
+               "meeting_type": SERIES["meeting_type"], "series_subject_ref": SERIES["subject_ref"],
+               "case_file_items": [{"item_id": "facts:source", "kind": "strategy_pool",
+                                    "status": "resolved", "excerpt": "Frozen pool alternatives A and B"}],
+               "synthesis": {"actions": [with_subject, legacy]}}
+    first = mo.dispatch_meeting_actions(meeting, transport=transport, store_path=ledger)
+    assert all(a.get("ticket_id") and not a.get("dispatch_error") for a in first), first
+    titles = {a["source_action_id"]: world[1].get(f"{URL}/{a['ticket_id']}", headers=headers()) for a in first}
+    t1, t2 = (advance(titles[k]) for k in ("s1", "s2"))
+    assert t1["title"] == subject
+    assert t1["meeting_action"]["deliverable"] == with_subject["deliverable"]
+    assert t1["meeting_action"]["acceptance_criterion"] == with_subject["acceptance_criterion"]
+    assert t2["title"] == legacy["deliverable"][:256]
+    posts = len([c for c in calls if c[0] == "POST"])
+    again = mo.dispatch_meeting_actions(copy.deepcopy(meeting), transport=transport, store_path=ledger)
+    assert [a["ticket_id"] for a in again] == [a["ticket_id"] for a in first]
+    assert len([c for c in calls if c[0] == "POST"]) == posts
+
+
+def test_chair_subject_validation_is_bounded_and_optional():
+    from services.consultation import meetings as meetings_mod
+    meeting = {"tenant_id": TENANT, "meeting_series": dict(SERIES)}
+    base = {**_adopted("v1", "operator", "human", human_requirement="Supply excerpt")}
+    for raw, expected in (("  Specific\n subject ", "Specific subject"), ("x" * 121, None), ("   ", None), (7, None)):
+        actions, _r, _x = meetings_mod._validate_adopted_actions(
+            {"actions": [{**base, "subject": raw}]}, meeting, set(base["source_refs"]))
+        assert len(actions) == 1 and actions[0].get("subject") == expected

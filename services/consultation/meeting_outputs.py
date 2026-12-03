@@ -1544,7 +1544,10 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
         # structured origin fields; no separate human-task store is involved.
         description = (action["human_requirement"] if action["assignee_kind"] == "human"
                        else action["acceptance_criterion"])
-        body = {"title": action["deliverable"][:256], "description": description,
+        subject = action.get("subject")
+        title = (subject.strip() if isinstance(subject, str) and subject.strip() and len(subject) <= 120
+                 else action["deliverable"][:256])
+        body = {"title": title, "description": description,
                 "priority": "normal", "owner": action["assignee"], "meeting_action": origin}
         # Keep the original request even after a process restart; divergent replay must fail at the owner.
         if saved.get("request") is not None and saved["request"] != body:

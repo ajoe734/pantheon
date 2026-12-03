@@ -2454,6 +2454,13 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
         # Normalize before identity/capability checks and decision freezing so
         # every dispatch attempt carries exactly the same canonical origin.
         action = {k: v.strip() for k, v in action.items()}
+        # Optional chair-authored ticket subject: bounded single-line text.
+        # Absent/invalid falls back to the legacy deliverable-derived title.
+        subject = item.get("subject")
+        if isinstance(subject, str) and " ".join(subject.split()):
+            subject = " ".join(subject.split())
+            if len(subject) <= 120:
+                action["subject"] = subject
         from .meeting_outputs import action_source_identity_error
         identity_error = action_source_identity_error(action["source_action_id"], meeting)
         if identity_error:
