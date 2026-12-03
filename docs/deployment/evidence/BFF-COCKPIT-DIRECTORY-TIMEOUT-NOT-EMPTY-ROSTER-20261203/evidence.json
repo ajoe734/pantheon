@@ -1,0 +1,36 @@
+{
+  "task_id": "BFF-COCKPIT-DIRECTORY-TIMEOUT-NOT-EMPTY-ROSTER-20261203",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "root_cause_before_runtime_changes": {
+    "path": [
+      "ReadSurfacePorts.list_personas -> PersonaCapitalRuntimeDomainPort.list_personas -> PersonaFleetPort.list_personas",
+      "PersonaFleetPort._get_raw_records -> _cached_port_records -> _cached_port_records_with_error: source exception retained as (unavailable, [], exc) under pcr_personas request key",
+      "_cached_port_records discards exception; PersonaFleetPort.list_personas discards source and returns []",
+      "shared_persona_directory_list -> cached_owner_call: retains this [] as a successful persona_directory_list_shared result, shared by concurrent sections",
+      "_pulse_operator_scope only rejects exceptions/non-lists; [] becomes partial binding_identity_unverified",
+      "_build_cockpit_today_section derives no persona rows and leaves cycle surface ok",
+      "get_operator_health_status sets has_persona_runtime_scope False when [] and uses every runtime binding"
+    ],
+    "budget_path": "cached_owner_call enforces management_read_deadline on lock and source admission; _cached_port_records also catches those TimeoutErrors as unavailable/[]; shared request cache shares the value/failure. No budget or scheduling changes planned.",
+    "scope_guard_caveat": "_pulse_operator_scope prechecks narrow port state only for an unpatched canonical facade. Empty-success owner responses and injected/wrapped list methods bypass that protection; the reproduction explicitly uses the real narrow port through an injected facade, and establishes the unsafe downstream empty-list contract. Hosted incident provenance is supplied by the task; no hosted calls made by worker."
+  },
+  "validation": [],
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "cockpit chain coordinator fce0cde2",
+    "required": "After deploy: ten concurrent six-GET rounds 20 seconds apart plus browser ranking or explicit unavailable state. No VM/SSH access by worker."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "growth_bytes_per_day": 0
+  },
+  "residual_findings": [],
+  "baseline": {
+    "runtime_head": "54e829e323fc662a79f5e9fab3ed66d98a81e946",
+    "command": "COCKPIT_EXPECT_DIRECTORY_BUG=1 timeout 90 /tmp/pulse-roc-venv/bin/python -m pytest -q -s -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+    "exit_code": 0,
+    "result": "4 passed; empty, TimeoutError and RuntimeError each produced partial/verified_runtime_count 0, today ok/persona_count 0, runtime ok/total_runtimes 175, system_health ok. Genuine empty tenant also ok. No runtime changes made before this run."
+  }
+}
