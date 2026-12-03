@@ -185,6 +185,77 @@ class TestPaperAccountSummaryCarry(unittest.TestCase):
                     case["expected_holdings"],
                 )
                 self.assertNotIn("positions_status", summary)
+                total_summary_costs = sum(
+                    float(entry.get("costs") or 0.0)
+                    for entry in (summary.get("_cost_by_symbol") or {}).values()
+                )
+                total_summary_realized = sum(
+                    float(entry.get("realized_pnl") or 0.0)
+                    for entry in (summary.get("_cost_by_symbol") or {}).values()
+                )
+                self.assertAlmostEqual(total_summary_costs, case["expected_total_costs"], places=6)
+                self.assertAlmostEqual(total_summary_realized, case["expected_realized_pnl"], places=6)
+
+    def test_closed_ancestor_segment_known_cost_agrees_with_runtime_ledger(self):
+        import copy
+        from unittest.mock import Mock
+        from services.execution.lean_runtime.paper_runtime import (
+            PaperExecutionAlgorithm, paper_account_identity,
+        )
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+        qh = self.fixture.hosted_closed_segment_fixtures()["rt-ad81501b"]
+        bindings = copy.deepcopy(qh["bindings"])
+        fills = copy.deepcopy(qh["fills"])
+        snap = copy.deepcopy(qh["snapshot"])
+        for i in range(4):
+            fills[i]["metadata"]["fee"] = 0.0
+            fills[i]["metadata"]["tax"] = 0.0
+            fills[i]["metadata"]["ledger_cash"] -= 7.0
+        fills[0]["metadata"]["fee"] = 7.0
+        del fills[1]["metadata"]["fee"]
+        del fills[1]["metadata"]["tax"]
+        snap["metrics"]["cash"] -= 7.0
+        snap["metrics"]["pnl"] -= 7.0
+        rows = list(fills) + [snap]
+
+        owner = Mock()
+        owner.get_binding.side_effect = lambda bid: next(x for x in bindings if x["binding_id"] == bid)
+        owner.list_by_pool.side_effect = lambda _pool: bindings
+        source = Mock()
+        source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": rows}
+        reader = CanonicalFillHistoryReader(None, source)
+        history = reader.complete_paper_account_history(bindings[-1], bindings)
+        self.assertTrue(history["complete"], history)
+        replay = PaperExecutionAlgorithm._replay_account_fills(
+            paper_account_identity(bindings[-1]),
+            history["binding_lineage"],
+            history["events"],
+            history["initial_cash"],
+            pnl_snapshots=history.get("pnl_snapshots"),
+        )
+        store = RuntimeSummaryProjectionStore()
+        store.set_paper_account_history_source(owner, reader)
+        active = bindings[-1]
+        summary = store.project_event({
+            "event_id": "hb-known-cost",
+            "event_type": "heartbeat",
+            "binding_id": active["binding_id"],
+            "tenant_id": "tenant-dev",
+            "runtime_id": "rt-ad81501b",
+            "capital_pool_id": active["capital_pool_id"],
+            "deployment_stage": "paper",
+            "created_at": "2026-12-03T08:00:00Z",
+            "metrics": {"heartbeat": 1},
+            "metadata": {},
+        })
+        entry = summary["_cost_by_symbol"]["2330.TWSE"]
+        self.assertAlmostEqual(summary["ledger_cash"], 88667.09, places=6)
+        self.assertAlmostEqual(entry["costs"], 84.91, places=6)
+        self.assertAlmostEqual(entry["realized_pnl"], 1730.0, places=6)
+        self.assertAlmostEqual(replay._total_costs, entry["costs"], places=6)
+        self.assertAlmostEqual(replay._realized_pnl, entry["realized_pnl"], places=6)
+        self.assertAlmostEqual(replay._cash, summary["ledger_cash"], places=6)
 
     def test_closed_ancestor_segment_mismatch_withholds_summary_positions(self):
         from unittest.mock import Mock

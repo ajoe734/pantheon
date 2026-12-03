@@ -5988,15 +5988,18 @@ class PaperExecutionAlgorithm:
         seg_events: list[tuple[datetime, str, dict[str, Any]]],
         starting_cash: float,
         pnl_snapshots: Mapping[str, Any] | None,
-    ) -> float:
+    ) -> tuple[float, float]:
         """Verify a retired ancestor segment ended flat with matching terminal snapshot.
 
         Covers legacy Taiwan cash-share fills lacking fee/tax keys and
-        stock-future round trips without settlement rows. Fails closed on any
-        open position, sequence gap, missing/mismatched snapshot, or cash drift.
+        stock-future round trips without settlement rows. Retains explicitly
+        recorded non-negative fee/tax components without inventing missing
+        costs, and fails closed on any open position, sequence gap,
+        missing/mismatched snapshot, or cash drift.
         """
         net_by_instrument: dict[tuple[str, Any], float] = {}
         last_fill_ledger_cash: float | None = None
+        known_costs = 0.0
         for idx, (_at, _eid, event) in enumerate(seg_events, 1):
             metadata, metrics = event["metadata"], event["metrics"]
             if metadata.get("paper_account") not in (None, identity):
@@ -6034,6 +6037,7 @@ class PaperExecutionAlgorithm:
                     cost_val = _finite_float(raw_cost, field=f"paper_account_fill_{key}")
                     if cost_val < 0:
                         raise ValueError("paper_account_negative_fill_cost")
+                    known_costs += cost_val
             if cls._is_futures_fill_metadata(metadata):
                 inst_id = str(metadata.get("instrument_id") or "").strip()
                 if not inst_id:
@@ -6116,7 +6120,10 @@ class PaperExecutionAlgorithm:
             snap_cash, last_fill_ledger_cash, rel_tol=1e-12, abs_tol=1e-8,
         ):
             raise ValueError("paper_account_closed_segment_ledger_cash_mismatch")
-        return float(snap_cash)
+        total_known_costs = _finite_float(
+            known_costs, field="paper_account_closed_segment_known_costs",
+        )
+        return float(snap_cash), float(total_known_costs)
 
     @classmethod
     def _replay_account_fills(
@@ -6187,14 +6194,18 @@ class PaperExecutionAlgorithm:
             ]
             if ordered[:len(seg_events)] != seg_events:
                 raise ValueError("paper_account_closed_segment_not_initial")
-            snap_cash = cls._verify_closed_ancestor_segment(
+            snap_cash, known_costs = cls._verify_closed_ancestor_segment(
                 identity, closed_bid, seg_events, starting_cash, pnl_snapshots,
+            )
+            gross_segment_pnl = _finite_float(
+                (float(snap_cash) - float(starting_cash)) + float(known_costs),
+                field="paper_account_closed_segment_realized_pnl",
             )
             replay._performance_binding_id = binding_ids[-1]
             replay._paper_account = identity
             replay._cash = float(snap_cash)
-            replay._realized_pnl = float(snap_cash) - float(starting_cash)
-            replay._total_costs = 0.0
+            replay._realized_pnl = gross_segment_pnl
+            replay._total_costs = float(known_costs)
             replay._fill_count = len(seg_events)
             replay._first_fill_at = seg_events[0][2]["created_at"]
             replay._last_fill_at = seg_events[-1][2]["created_at"]
