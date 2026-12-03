@@ -2922,7 +2922,7 @@ def _all_rejected(files):
     return files
 
 
-def _gdelt_scheduled(tmp_path, monkeypatch, *, all_rejected=False):
+def _gdelt_scheduled(tmp_path, monkeypatch, *, all_rejected=False, max_records=100):
     # Real provider adapter -> ConfiguredConnectorFetcher -> scheduler, as deployed.
     import services.source_ingestion.connectors.collector_bundle as module
     from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
@@ -2942,7 +2942,7 @@ def _gdelt_scheduled(tmp_path, monkeypatch, *, all_rejected=False):
     store.upsert_config(adapter.connector(), {
         "mode": "provider_owned_adapter", "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
         "adapter_config": {"source_id": "collector-gdelt", "source_type": "news", "publisher": "gdelt",
-                           "host": adapter.host, "raw_root": adapter.raw_root}, "max_records": 100})
+                           "host": adapter.host, "raw_root": adapter.raw_root}, "max_records": max_records})
     return adapter, store
 
 
@@ -2961,6 +2961,25 @@ def test_nonmarket_rejection_scheduler_ticks_never_dead_letter(tmp_path, monkeyp
             assert outcome["no_new_data"] is all_rejected
         else:
             assert outcome["no_new_data"] is True and outcome["observed"]["health_state"] == "healthy"
+
+
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_nonmarket_rejection_prefix_cut_by_output_cap_progresses_across_ticks(tmp_path, monkeypatch, all_rejected):
+    # Review P1: max_records=1 cuts the complete bundle after rejected "a" (no deadline, no
+    # rejection bound). The rejected prefix is acknowledged; each rejection is recorded once.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    _, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=all_rejected, max_records=1)
+    seen, delivered = [], []
+    for _ in range(3):
+        run = run_scheduler(tmp_path, store)
+        assert run.run.status.value == "completed" and not run.dlq_entries
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        seen.extend(r["item_id"] for r in outcome["observed"].get("rejected_items", ()))
+        delivered.extend(r.source_id.split(":")[2] for r in run.records)
+    assert seen == (["a", "b"] if all_rejected else ["a"])
+    assert delivered == ([] if all_rejected else ["b"])
+    assert run.watermark.value.endswith("#run-g")
+    assert outcome["no_new_data"] is True
 
 
 def test_nonmarket_rejected_item_raw_is_still_hash_verified_and_never_stored(tmp_path):

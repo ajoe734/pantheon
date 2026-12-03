@@ -1924,18 +1924,19 @@ class CollectorBundleAdapter:
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not feature_records and not feature_rejected
                            and observed["health_state"] == "healthy")
-        if (unverified_pending and verified and any(b.rejected_ids for b in verified)
+        if ((unverified_pending or not complete) and verified and any(b.rejected_ids for b in verified)
                 and not records and not feature_records and not feature_rejected
                 and all(b.cursor in acknowledged_only_keys or b.rejected_ids for b in verified)
                 and next_cursor != cursor and _split_cursor(next_cursor)[0] == verified[-1].cursor):
             # A verified prefix (whole bundles or the manifest-ordered rows of one) holding only
-            # rejected items was consumed before the per-pull rejection bound or the read
-            # deadline stopped the pull: it holds no deliverable data, so it is acknowledged and
-            # the unverified rest continues next pull. Health stays as observed.
+            # rejected items was consumed before the per-pull rejection bound, the read deadline
+            # or the output cap (max_records) stopped the pull: it holds no deliverable data, so
+            # it is acknowledged and the rest continues next pull. Health stays as observed.
             no_new_data = True
-            observed = {**observed, "continuation_pending": True,
-                        "reasons": (*observed["reasons"], "collector_rejection_bound_continuation"
-                                    if rejection_bound_hit else "collector_rejection_deadline_continuation")}
+            reason = ("collector_rejection_bound_continuation" if rejection_bound_hit
+                      else "collector_rejection_deadline_continuation" if unverified_pending
+                      else "collector_rejection_output_cap_continuation")
+            observed = {**observed, "continuation_pending": True, "reasons": (*observed["reasons"], reason)}
         if not records and not feature_records and not verified and source_entries and cursor and not partial_cursor:
             # Revalidate the exact consumed boundary over the guarded transport. No raw
             # rows are fetched here: the acknowledged cursor represents their previous
