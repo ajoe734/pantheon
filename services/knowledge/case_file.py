@@ -959,6 +959,161 @@ def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -
 
 
 _MAX_SOURCE_EVENT_CHARS = 256
+CASE_FILE_SEARCH_PURPOSE = "decision_case_file"
+CASE_FILE_SEARCH_SOURCE_TYPES = ("news", "social", "paper", "filing", "macro", "internal_note")
+CASE_FILE_SEARCH_ENVIRONMENT = "paper"
+CASE_FILE_SEARCH_ACCESS_SCOPES = ("operator", "research", "public")
+CASE_FILE_SEARCH_LICENSE_SCOPES = ("internal", "open")
+CASE_FILE_SEARCH_SENSITIVITY_SCOPES = ("public", "internal")
+CITATION_RESOLVE_PATH = "/api/search/v2/citations/resolve"
+CITATION_RESOLVE_MAX_REPLY_BYTES = 65536
+_CITATION_REASON_MAP = {
+    "test_origin": "test_source_forbidden",
+    "bundle_mismatch": "search_source_bundle_mismatch",
+    "citation_not_accessible": "search_source_not_accessible",
+    "source_type": "search_source_type_ineligible",
+    "missing_citation": "search_source_missing_citation",
+}
+
+
+def search_owner_from_env(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    persona_reader: bool = False,
+) -> Optional[OwnerEndpoint]:
+    """Resolve the existing CaseFile Search endpoint using configured credentials only."""
+    token_keys = {"search": "PERSONA_SEARCH_SERVICE_TOKEN"} if persona_reader else None
+    return Owners.from_env(env, token_keys=token_keys).search
+
+
+def resolve_search_citation(
+    endpoint: Optional[OwnerEndpoint],
+    *,
+    knowledge_object_id: str,
+    evidence_bundle_id: str,
+    tenant_id: str,
+    persona_id: str = "committee",
+    timeout: Optional[float] = None,
+    max_reply_bytes: int = CITATION_RESOLVE_MAX_REPLY_BYTES,
+    env: Optional[Mapping[str, str]] = None,
+) -> dict[str, Any]:
+    """Bounded exact-identity citation eligibility check via authenticated Search.
+
+    Reuses the CaseFile Search endpoint, principal identity, purpose, source
+    types and shared visibility rules. Never returns raw source text, URLs or
+    upstream exception bodies.
+    """
+    ko_id = str(knowledge_object_id or "").strip()
+    bundle_id = str(evidence_bundle_id or "").strip()
+    tenant = str(tenant_id or "").strip()
+    effective_persona = str(persona_id or "").strip() or "committee"
+    if not ko_id or len(ko_id) > 256 or not bundle_id or len(bundle_id) > 256 or not tenant:
+        raise ValueError("search_source_identity_unavailable")
+    if endpoint is None or not endpoint.base_url or not endpoint.token:
+        raise ValueError("search_source_owner_unconfigured")
+
+    effective_timeout = search_timeout_seconds(env) if timeout is None else float(timeout)
+    if effective_timeout <= 0 or effective_timeout != effective_timeout:
+        raise ValueError("search_source_read_budget_exceeded")
+    effective_timeout = min(effective_timeout, SEARCH_TIMEOUT_BOUNDS[1])
+
+    request_id = f"cite-{hashlib.sha256(f'{tenant}:{ko_id}:{bundle_id}'.encode('utf-8')).hexdigest()[:16]}"
+    actor_ref, role_refs = _search_caller_identity(
+        endpoint,
+        Caller(actor_id="case-file-citation-reader", actor_roles=("researcher",), session_id=request_id),
+    )
+    body = {
+        "schema_version": "governed_search_citation_request.v1",
+        "request_id": request_id,
+        "trace_id": request_id,
+        "knowledge_object_id": ko_id,
+        "evidence_bundle_id": bundle_id,
+        "actor_ref": actor_ref,
+        "role_refs": role_refs,
+        "purpose": CASE_FILE_SEARCH_PURPOSE,
+        "persona_id": effective_persona,
+        "workspace_id": tenant,
+        "source_types": list(CASE_FILE_SEARCH_SOURCE_TYPES),
+        "environment": CASE_FILE_SEARCH_ENVIRONMENT,
+        "require_citations": True,
+        "shared_visibility_only": True,
+        "access_context": {
+            "actor_ref": actor_ref,
+            "persona_id": effective_persona,
+            "workspace_id": tenant,
+            "role_refs": role_refs,
+            "environment": CASE_FILE_SEARCH_ENVIRONMENT,
+            "access_scopes": list(CASE_FILE_SEARCH_ACCESS_SCOPES),
+            "license_scopes": list(CASE_FILE_SEARCH_LICENSE_SCOPES),
+            "sensitivity_scopes": list(CASE_FILE_SEARCH_SENSITIVITY_SCOPES),
+            "tenant_id": tenant,
+        },
+    }
+    raw_token = endpoint.token.strip()
+    auth_header = raw_token if raw_token.lower().startswith("bearer ") else f"Bearer {raw_token}"
+    data = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    headers = {
+        "Authorization": auth_header,
+        "X-Tenant-Id": tenant,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    request = urllib.request.Request(
+        endpoint.base_url.rstrip("/") + CITATION_RESOLVE_PATH,
+        data=data,
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=effective_timeout) as response:
+            raw = response.read(max_reply_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"search_source_owner_http_{exc.code}") from None
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        if _is_timeout(exc):
+            raise ValueError("search_source_read_budget_exceeded") from None
+        raise ValueError("search_source_owner_unavailable") from None
+
+    if len(raw) > max_reply_bytes:
+        raise ValueError("search_source_response_budget_exceeded")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise ValueError("search_source_owner_invalid_response") from None
+    if not isinstance(payload, Mapping):
+        raise ValueError("search_source_owner_invalid_response")
+    if (
+        payload.get("knowledge_object_id") != ko_id
+        or payload.get("evidence_bundle_id") != bundle_id
+        or payload.get("shared_visibility") is not True
+        or not isinstance(payload.get("eligible"), bool)
+    ):
+        raise ValueError("search_source_owner_invalid_response")
+
+    if payload["eligible"] is True:
+        if payload.get("reason") is not None:
+            raise ValueError("search_source_owner_invalid_response")
+        source_type = payload.get("source_type")
+        if source_type not in CASE_FILE_SEARCH_SOURCE_TYPES:
+            raise ValueError("search_source_owner_invalid_response")
+        return {
+            "eligible": True,
+            "knowledge_object_id": ko_id,
+            "evidence_bundle_id": bundle_id,
+            "source_type": source_type,
+        }
+
+    mapped_reason = _CITATION_REASON_MAP.get(str(payload.get("reason") or "").strip())
+    if not mapped_reason:
+        raise ValueError("search_source_owner_invalid_response")
+    return {
+        "eligible": False,
+        "knowledge_object_id": ko_id,
+        "evidence_bundle_id": bundle_id,
+        "reason": mapped_reason,
+    }
 
 
 def source_event_ref(value: Any) -> Optional[str]:
@@ -979,11 +1134,11 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
     query = evidence_query(subject)
     actor_ref, role_refs = _search_caller_identity(owners.search, caller)
     body = {"query": query, "retrieval_mode": "hybrid", "actor_ref": actor_ref,
-            "role_refs": role_refs, "purpose": "decision_case_file",
+            "role_refs": role_refs, "purpose": CASE_FILE_SEARCH_PURPOSE,
             "persona_id": subject.persona_id, "workspace_id": subject.tenant_id,
             "request_id": f"case-file-{caller.session_id}", "trace_id": f"case-file-{caller.session_id}",
             "top_k": budgets.max_items_per_group, "require_citations": True,
-            "source_types": ["news", "social", "paper", "filing", "macro", "internal_note"],
+            "source_types": list(CASE_FILE_SEARCH_SOURCE_TYPES),
             # Existing nullable Search query-log attribution fields.
             "caller_decision_type": subject.decision_type,
             "source_event_id": source_event_ref(caller.source_event_id)}

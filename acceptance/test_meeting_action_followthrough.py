@@ -850,3 +850,205 @@ def test_in_round_return_bff_projection_negatives(meeting, verdict):
 def test_in_round_check_without_meeting_is_pending_and_unreadable_is_unavailable():
     assert maf.check_in_round_evidence(fetch({}), None, expected_scope=SCOPE)["verdict"] == "pending"
     assert maf.check_in_round_evidence(fetch({}), "mtg-x", expected_scope=SCOPE)["verdict"] == "unavailable"
+
+
+def return_source_chain():
+    data = returned_chain()
+    row = data[PP]['data']['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]
+    ref = {'kind':'meeting_case_item','artifact_id':'facts:pool@14','checksum':'review-case-digest',
+           'meeting_id':row['review_decision']['review_source'],'case_file_id':'case-review'}
+    row['evidence_refs']=[ref]
+    row['reviewer_sources']={'status':'ok','meeting_id':ref['meeting_id'],'checksum':ref['checksum'],
+        'case_file_id':ref['case_file_id'],'submission_revision':row['review_decision']['submission_revision']}
+    return data, ref
+
+
+def test_return_source_availability_never_counts_as_natural_resubmission():
+    d, ref = return_source_chain()
+    r = run(d,M2)
+    assert r['passed'] and r['return_feedback'][0]['status']=='resubmitted'
+    assert r['return_sources'][0]['status']=='accessible_in_observe'
+    assert r['return_sources'][0]['resubmitted_packets']==[]
+    # Legacy resubmission stays a valid event with unknown source accessibility.
+    legacy = run(returned_chain(),M2)
+    assert legacy['passed'] and legacy['return_sources'][0]['status']=='legacy_unrecorded'
+
+
+def test_return_source_natural_note_requires_exact_owner_readback():
+    d, ref = return_source_chain()
+    p = d[PP]['data']
+    plan = p['persona_cycle']['meeting_action_attempts'][0]
+    t = d[TP]
+    saved = next(n for n in t['evidence_notes'] if n['note_id']=='note-corrected')
+    saved.update(title='Corrected snapshot comparison',body='Use exact reviewing evidence.',source_refs=[ref])
+    plan['note']={k:saved[k] for k in ('title','body','source_refs')}
+    # Recompute the ordinary Research digest with the same writer's fields.
+    payload = {'note_id':saved['note_id'],'id':saved['note_id'],
+        **plan['note'],'_meeting_binding':{k:saved[k] for k in ('tenant_id','ticket_id','actor_id')}}
+    previous = saved['checksum']
+    saved['checksum']=maf._digest(payload)
+    def replace_refs(value):
+        if isinstance(value,dict):
+            if value.get('artifact_id')==saved['note_id'] and value.get('checksum')==previous:
+                value['checksum']=saved['checksum']
+            for child in value.values(): replace_refs(child)
+        elif isinstance(value,list):
+            for child in value: replace_refs(child)
+    replace_refs(d)
+    r=run(d,M2)
+    assert r['passed'],r
+    assert r['return_sources'][0]['status']=='resubmitted_with_review_sources'
+    plan['note']['source_refs']=[{**ref,'checksum':'swapped'}]
+    r=run(d,M2)
+    assert any(f.startswith('return_source_note_unbound:') for f in r['failed'])
+
+
+def test_return_source_snapshot_mismatch_fails_and_explicit_unavailability_stays_visible():
+    d,ref=return_source_chain()
+    row=d[PP]['data']['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]
+    row['reviewer_sources']['checksum']='swapped'
+    assert any(f.startswith('return_source_snapshot_unbound:') for f in run(d,M2)['failed'])
+    row['reviewer_sources'].update(status='unavailable',reason='owner_http_503')
+    row['evidence_refs']=[]
+    r=run(d,M2)
+    assert r['passed'] and r['return_sources'][0]['status']=='unavailable_in_observe'
+
+
+def retired_duplicate_chain():
+    d = submission_review_chain()
+    m1, m2, original = d[MP]["data"], d[maf.MEETING_PATH.format(M2)]["data"], d[TP]
+    original["action_state"] = "returned"
+    original["review_decision"]["decision"] = "return"
+    original["lifecycle_history"][-1].update(action="return", review_decision=copy.deepcopy(original["review_decision"]))
+    m2["prior_action_reviews"][0]["decision"] = "return"
+    m2["case_file_items"] = copy.deepcopy(m1["case_file_items"])
+    aid = "rt-action-" + maf._digest([SCOPE[0], M2, TID])[:32]
+    action = {**copy.deepcopy(m1["actions"][0]), "source_action_id": TID, "action_id": aid, "ticket_id": aid}
+    disposition = {"original_ticket_id": TID, "original_revision": 4, "original_meeting_id": M1,
+                   "duplicate_meeting_id": M2, "reason": "Historical duplicate of returned work",
+                   "recorded_by": "operator", "recorded_at": "2026-12-03T12:00:00Z"}
+    t = {**copy.deepcopy(original), "ticket_id": aid, "action_id": aid, "action_state": "superseded",
+         "status": "closed", "revision": 1, "required_actor": None, "closed_at": disposition["recorded_at"],
+         "submitted_at": None, "reviewed_at": None, "review_decision": None, "human_input": None,
+         "input_request": None, "evidence_refs": [], "evidence_notes": [], "linked_artifacts": [], "linked_experiments": [],
+         "duplicate_disposition": disposition,
+         "meeting_action": {**original["meeting_action"], "meeting_id": M2, "source_action_id": TID},
+         "lifecycle_history": [{"from_status": None, "to_status": "open"}, {
+             "action": "retire_duplicate", "from_action_state": "open", "to_action_state": "superseded",
+             "to_status": "closed", "revision": 1, "transitioned_by": "operator",
+             "transitioned_at": disposition["recorded_at"], "idempotency_key": "disposition", "command_digest": "owner-digest",
+             "duplicate_disposition": copy.deepcopy(disposition)}]}
+    d[maf.TICKET_PATH.format(aid)] = t
+    m2["actions"] = [action]
+    return d, original, t
+
+
+def test_terminal_duplicate_disposition_preserves_historical_minutes_and_original_obligation():
+    d, original, duplicate = retired_duplicate_chain()
+    m1, m2 = d[MP]["data"], d[maf.MEETING_PATH.format(M2)]["data"]
+    before = copy.deepcopy((m2, original))
+    result, fails = maf.check_next_meeting([original], m1, m2, [], fetch(d))
+    assert fails == []
+    assert result["new_work"][0]["status"] == "retired_duplicate"
+    assert (m2, original) == before
+    assert original["action_state"] == "returned" and not maf._retired_duplicate(original, [duplicate], M2)
+    assert duplicate["review_decision"] is None and duplicate["evidence_refs"] == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda t: t.update(action_state="open", status="open"),
+    lambda t: t.update(status="in_progress"),
+    lambda t: t.update(required_actor="persona-1"),
+    lambda t: t.update(revision=2),
+    lambda t: t.update(tenant_id="foreign"),
+    lambda t: t.update(owner="another-persona"),
+    lambda t: t.update(submitted_at="2026-12-03T10:00:00Z"),
+    lambda t: t.update(evidence_refs=[{"kind": "research_note", "artifact_id": "work"}]),
+    lambda t: t.update(duplicate_disposition={}),
+    lambda t: t["duplicate_disposition"].update(original_ticket_id="another-original"),
+    lambda t: t["duplicate_disposition"].update(original_revision=True),
+    lambda t: t["duplicate_disposition"].update(original_revision=3),
+    lambda t: t["duplicate_disposition"].update(duplicate_meeting_id="another-meeting"),
+    lambda t: t["duplicate_disposition"].update(original_meeting_id="another-meeting"),
+    lambda t: t["meeting_action"].update(source_action_id="independent"),
+    lambda t: t["meeting_action"].update(subject_ref="foreign-pool"),
+    lambda t: t["lifecycle_history"].pop(),
+    lambda t: t["lifecycle_history"][-1].update(action="accept"),
+    lambda t: t["lifecycle_history"][-1].update(duplicate_disposition={}),
+    lambda t: t["lifecycle_history"][-1].update(transitioned_by="another-actor"),
+])
+def test_probe_rejects_open_or_unbound_duplicate_despite_retirement_claim(change):
+    d, original, duplicate = retired_duplicate_chain()
+    change(duplicate)
+    assert not maf._retired_duplicate(duplicate, [original], M2)
+    fails = maf.check_next_meeting([original], d[MP]["data"], d[maf.MEETING_PATH.format(M2)]["data"], [], fetch(d))[1]
+    assert any(f.startswith("m2_new_action_reuses_original_ticket:") for f in fails)
+
+
+def _archived_cases_fixture():
+    provenance = json.loads(
+        (ROOT / "docs/deployment/evidence/PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203/archived-search-provenance.json").read_text()
+    )
+    bundle_by_id = {r["source_id"]: r["archived_bundle"] for r in provenance["owner_receipt"]["rows"]}
+    cases = []
+    for case in provenance["prior_replay"]["cases"]:
+        cases.append({
+            "meeting_id": case["meeting"],
+            "citations": [
+                {"source_id": c["record"], "evidence_bundle_id": bundle_by_id[c["record"]]}
+                for c in case["checked"]
+            ],
+        })
+    return cases
+
+
+def test_archived_search_readback_verifies_six_negatives_and_honest_ordinary_source():
+    cases = _archived_cases_fixture()
+
+    def evaluate(reader, source_id, bundle_id):
+        if source_id == "ko-ordinary-news":
+            return {"eligible": True, "knowledge_object_id": source_id, "evidence_bundle_id": bundle_id, "source_type": "news"}
+        return {"eligible": False, "reason": "test_source_forbidden"}
+
+    # With a legitimately eligible ordinary business source
+    with_ordinary = maf.check_archived_search_readback(
+        evaluate,
+        cases,
+        ordinary_candidate={"source_id": "ko-ordinary-news", "evidence_bundle_id": "evbundle-ordinary-news"},
+    )
+    assert with_ordinary["passed"] and with_ordinary["verdict"] == "passed"
+    assert with_ordinary["archived_negative_count"] == 6
+    assert with_ordinary["ordinary_source"]["status"] == "eligible"
+    assert with_ordinary["ordinary_source"]["verified"] is True
+
+    # Without an available ordinary business source: honestly labeled none_available
+    no_ordinary = maf.check_archived_search_readback(evaluate, cases, ordinary_candidate=None)
+    assert no_ordinary["passed"] and no_ordinary["verdict"] == "passed"
+    assert no_ordinary["archived_negative_count"] == 6
+    assert no_ordinary["ordinary_source"] == {"status": "none_available", "verified": False, "readers": {}}
+
+
+def test_archived_search_readback_distinguishes_outage_denial_and_admitted_fixture_without_leaks():
+    cases = _archived_cases_fixture()
+
+    def admitted(reader, source_id, bundle_id):
+        return {"eligible": True, "knowledge_object_id": source_id, "evidence_bundle_id": bundle_id, "source_type": "internal_note"}
+
+    bad = maf.check_archived_search_readback(admitted, cases)
+    assert not bad["passed"] and bad["verdict"] == "violation"
+    assert len(bad["failed"]) == 12  # 6 archived citations x 2 readers
+
+    def denied(reader, source_id, bundle_id):
+        raise ValueError("search_source_owner_http_403")
+
+    refused = maf.check_archived_search_readback(denied, cases)
+    assert not refused["passed"] and refused["verdict"] == "denied"
+    assert len(refused["denied"]) == 12
+
+    def leaky_error(reader, source_id, bundle_id):
+        raise RuntimeError("http://internal-secret/token=abc raw body text")
+
+    unavail = maf.check_archived_search_readback(leaky_error, cases)
+    assert not unavail["passed"] and unavail["verdict"] == "unavailable"
+    serialized = json.dumps(unavail)
+    assert "internal-secret" not in serialized and "token=abc" not in serialized
