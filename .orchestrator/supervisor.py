@@ -2483,8 +2483,8 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                     continue
                 timestamp = utc_now()
                 detail = str(valid["detail"])
-                status.setdefault("tasks", []).append(
-                {
+                unblock_next = f"{detail}\n\n{AUTO_INTEGRATOR_UNBLOCK_DELIVERY_RULE}"
+                unblock_task: dict[str, Any] = {
                     "id": task_id,
                     "title": f"Unblock integration for {valid['source_task_id']}: {valid['reason']}",
                     "phase": "Auto-integrator unblock",
@@ -2509,7 +2509,7 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         "scripts/git/auto_integrator.py",
                         f"docs/deployment/evidence/{task_id}/evidence.json",
                     ],
-                    "next": f"{detail}\n\n{AUTO_INTEGRATOR_UNBLOCK_DELIVERY_RULE}",
+                    "next": unblock_next,
                     "last_update": timestamp,
                     "auto_created_by": "supervisor:auto_integrator_unblock_request",
                     "auto_generated": True,
@@ -2523,7 +2523,9 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         "command_runtime_sha": valid["command_runtime_sha"],
                     },
                 }
-                )
+                if len(unblock_next.encode("utf-8")) <= 16 * 1024:
+                    unblock_task["brief"] = unblock_next
+                status.setdefault("tasks", []).append(unblock_task)
                 event = {
                 "event_id": f"auto-integrator-unblock-{path.stem}",
                 "ts": timestamp,
@@ -3025,13 +3027,100 @@ def _replace_request_context_path(
     )
 
 
+def _append_request_context_path(
+    request: DeliveryRequest,
+    after_path: str,
+    extra_path: str,
+) -> None:
+    if not extra_path or f"- {extra_path}" in request.message:
+        return
+    anchor = f"- {after_path}"
+    if anchor in request.message:
+        request.message = request.message.replace(
+            anchor,
+            f"{anchor}\n- {extra_path}",
+            1,
+        )
+    else:
+        request.message = request.message.rstrip() + f"\n- {extra_path}\n"
+
+
+def _canonical_task_for_worker_context(
+    config: dict[str, Any],
+    task_id: str | None,
+    request: DeliveryRequest | None = None,
+) -> Mapping[str, Any] | None:
+    normalized_id = str(task_id or "").strip()
+    if normalized_id:
+        task = task_index_from_status(config, load_status(config)).get(normalized_id)
+        if isinstance(task, Mapping):
+            return task
+    if request is not None:
+        meta_task = request.metadata.get("task")
+        if isinstance(meta_task, Mapping):
+            meta_id = str(meta_task.get("id") or "").strip()
+            if not normalized_id or not meta_id or meta_id == normalized_id:
+                return meta_task
+    return None
+
+
+def _task_canonical_brief_text(task: Mapping[str, Any] | None) -> str:
+    if not isinstance(task, Mapping):
+        return ""
+    raw = task.get("brief")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _render_static_brief_with_canonical_context(
+    source_text: str,
+    task: Mapping[str, Any],
+    *,
+    finalization_context: bool = False,
+) -> str:
+    brief_text = _task_canonical_brief_text(task)
+    if not brief_text:
+        return source_text
+    if finalization_context:
+        status_line = (
+            "- Status: query the governed `ai-status.sh show` command; "
+            "do not transcribe it into this file."
+        )
+        next_line = (
+            "- Next: close out only the already-reviewed delivery; "
+            "do not commit this generated brief as an approval record."
+        )
+    else:
+        status_line = f"- Status: {task.get('status') or '-'}"
+        next_line = f"- Next: {task.get('next') or '-'}"
+    canonical_block = "\n".join(
+        [
+            "## Canonical Task Context",
+            status_line,
+            next_line,
+            "",
+            "## Brief",
+            brief_text,
+            "",
+        ]
+    )
+    prefix = source_text.rstrip()
+    if not prefix:
+        return canonical_block
+    return f"{prefix}\n\n{canonical_block}"
+
+
 def _generated_worker_task_brief(
     config: dict[str, Any],
     task_id: str | None,
     *,
     finalization_context: bool = False,
+    task_override: Mapping[str, Any] | None = None,
 ) -> str:
-    task = task_index_from_status(config, load_status(config)).get(str(task_id or ""))
+    task = (
+        task_override
+        if isinstance(task_override, Mapping)
+        else task_index_from_status(config, load_status(config)).get(str(task_id or ""))
+    )
     if not task:
         return "\n".join(
             [
@@ -3064,6 +3153,7 @@ def _generated_worker_task_brief(
                 f"- Next: {task.get('next') or '-'}",
             ]
         )
+    brief_text = str(task.get("brief") or "").strip()
     acceptance_lines = _generated_task_brief_bullets(task, "acceptance")
     artifact_lines = _generated_task_brief_bullets(task, "artifacts")
     dependency_lines = _generated_task_brief_bullets(task, "depends_on")
@@ -3075,6 +3165,9 @@ def _generated_worker_task_brief(
             "",
             "## Task",
             *task_lines,
+            "",
+            "## Brief",
+            brief_text or "-",
             "",
             "## Summary",
             str(task.get("summary_zh") or "-"),
@@ -3114,6 +3207,19 @@ def materialize_worker_context_files(
     materialized: list[str] = []
     generated: list[str] = []
     effective_context_files: list[str] = []
+    is_finalize = request.reason == "owned_finalize_dispatch"
+    canonical_task: Mapping[str, Any] | None = None
+    canonical_task_loaded = False
+
+    def _load_canonical_task() -> Mapping[str, Any] | None:
+        nonlocal canonical_task, canonical_task_loaded
+        if not canonical_task_loaded:
+            canonical_task = _canonical_task_for_worker_context(
+                config, request.task_id, request
+            )
+            canonical_task_loaded = True
+        return canonical_task
+
     for rel_context_path in request.context_files:
         rel_value = str(rel_context_path or "").strip().replace("\\", "/")
         if not rel_value:
@@ -3131,12 +3237,36 @@ def materialize_worker_context_files(
             effective_context_files.append(tracked_context)
             materialized.append(tracked_context)
             _replace_request_context_path(request, rel_value, tracked_context)
+            task = _load_canonical_task()
+            if _task_canonical_brief_text(task):
+                # Never mutate a git-tracked reviewed brief. Emit an ignored
+                # runtime companion so every owner/reviewer/finalize dispatch
+                # carries the current canonical `brief` next to `next`.
+                generated_context = _generated_worker_task_brief_path(request.task_id)
+                destination = workspace_path / generated_context
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        finalization_context=is_finalize,
+                        task_override=task,
+                    ),
+                    encoding="utf-8",
+                )
+                effective_context_files.append(generated_context)
+                materialized.append(generated_context)
+                generated.append(generated_context)
+                _append_request_context_path(
+                    request, tracked_context, generated_context
+                )
             continue
 
         generated_context = _generated_worker_task_brief_path(request.task_id)
         destination = workspace_path / generated_context
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if request.reason == "owned_finalize_dispatch":
+        task = _load_canonical_task()
+        if is_finalize:
             # A fresh finalize worktree still needs task context, but the
             # ignored fallback must not transcribe the just-recorded approval.
             # Canonical status remains available through governed `show`.
@@ -3145,6 +3275,7 @@ def materialize_worker_context_files(
                     config,
                     request.task_id,
                     finalization_context=True,
+                    task_override=task,
                 ),
                 encoding="utf-8",
             )
@@ -3154,12 +3285,26 @@ def materialize_worker_context_files(
                 source = status_root / candidate
                 if not source.exists() or not source.is_file():
                     continue
-                shutil.copy2(source, destination)
+                if task is not None and _task_canonical_brief_text(task):
+                    destination.write_text(
+                        _render_static_brief_with_canonical_context(
+                            source.read_text(encoding="utf-8"),
+                            task,
+                            finalization_context=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                else:
+                    shutil.copy2(source, destination)
                 copied = True
                 break
             if not copied:
                 destination.write_text(
-                    _generated_worker_task_brief(config, request.task_id),
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        task_override=task,
+                    ),
                     encoding="utf-8",
                 )
         effective_context_files.append(generated_context)
@@ -3191,6 +3336,19 @@ def bind_external_worker_context(
     bound_context: list[str] = []
     missing_context: list[str] = []
     inline_task_briefs: list[tuple[str, str]] = []
+    is_finalize = request.reason == "owned_finalize_dispatch"
+    canonical_task: Mapping[str, Any] | None = None
+    canonical_task_loaded = False
+
+    def _load_canonical_task() -> Mapping[str, Any] | None:
+        nonlocal canonical_task, canonical_task_loaded
+        if not canonical_task_loaded:
+            canonical_task = _canonical_task_for_worker_context(
+                config, request.task_id, request
+            )
+            canonical_task_loaded = True
+        return canonical_task
+
     for raw_path in request.context_files:
         raw_value = str(raw_path or "").strip()
         if not raw_value:
@@ -3221,11 +3379,34 @@ def bind_external_worker_context(
                 found = True
                 break
         if found:
+            if ".orchestrator/task-briefs/" in raw_value and request.task_id:
+                task = _load_canonical_task()
+                if _task_canonical_brief_text(task):
+                    inline_task_briefs.append(
+                        (
+                            f"{raw_value} (canonical task context)",
+                            _generated_worker_task_brief(
+                                config,
+                                request.task_id,
+                                finalization_context=is_finalize,
+                                task_override=task,
+                            ),
+                        )
+                    )
             continue
         missing_context.append(raw_value)
         if ".orchestrator/task-briefs/" in raw_value and request.task_id:
+            task = _load_canonical_task()
             inline_task_briefs.append(
-                (raw_value, _generated_worker_task_brief(config, request.task_id))
+                (
+                    raw_value,
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        finalization_context=is_finalize,
+                        task_override=task,
+                    ),
+                )
             )
 
     # Keep the delivery checkout pristine.  A generated Pantheon task brief in
@@ -16115,6 +16296,7 @@ def build_dispatch_event(
         "owner": task.get("owner"),
         "reviewer": task.get("reviewer"),
         "artifacts": list(task.get("artifacts", []) or []),
+        "brief": task.get("brief"),
         "next": (
             replay_next_override
             if replay_next_override is not None

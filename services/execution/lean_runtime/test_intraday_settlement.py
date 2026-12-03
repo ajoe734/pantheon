@@ -137,3 +137,17 @@ def test_publication_keeps_existing_settlement_and_ignores_missing_pending():
     assert supersede_pending_decision(store, "unknown", binding_id="old",
                                       retired_at="2026-11-16T10:00:00Z") is None
     assert store.records == {"d1#intraday-settlement": existing}
+
+
+@pytest.mark.parametrize("target_offset,expires", [(0, True), (1, False)])
+def test_operator_window_is_start_inclusive_end_exclusive(target_offset, expires):
+    plan = _plan()
+    record = pending_record(plan, decision_id="d-window", symbol="2330.TW", direction="LONG")
+    target = plan.execution_target_bar_start
+    window = {"reason_code": "operator_requested_pause", "paused_at": target,
+              "resumed_at": "2026-11-17T09:00:00+08:00" if target_offset == 0 else target}
+    outcome = settle(record, [_bar("2026-11-16", 104, "2026-11-16T16:00:00+08:00")],
+                     now="2026-11-17T10:00:00+08:00", operator_pause_window=window)
+    assert outcome["status"] == ("expired_no_price" if expires else "settled")
+    if expires:
+        assert outcome["reason"] == "operator_paused" and outcome["fill"] is None
