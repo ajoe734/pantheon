@@ -631,7 +631,7 @@ def test_return_reviewer_snapshot_correction_and_independent_readback_pg(
     assert conflict.status_code==409
 
 
-@pytest.mark.parametrize('source_fault', [None,403,503,'unconfigured'])
+@pytest.mark.parametrize('source_fault', [None,401,403,503,'unconfigured'])
 def test_independent_archived_search_readback_rechecks_owner(action_system, archived_search_owner, monkeypatch, source_fault):
     from services.persona.test_meeting_action_execution import returned_ticket, local_review_sources
     controller,gateway,owner,cap,research=action_system
@@ -650,7 +650,7 @@ def test_independent_archived_search_readback_rechecks_owner(action_system, arch
         'evidence_refs':[{'artifact_id':saved['note_id'],'checksum':saved['_meeting_digest']}]}]
     monkeypatch.setattr(mo,'_source_meeting',lambda mid,tenant,cache:research['meetings'][mid])
     if isinstance(source_fault,int): source.faults['http']=source_fault
-    if source_fault=='unconfigured': monkeypatch.delenv('PANTHEON_SOURCE_INGEST_SERVICE_TOKEN')
+    if source_fault=='unconfigured': monkeypatch.delenv('PANTHEON_SEARCH_SERVICE_TOKEN')
     cache={}
     results=mo._note_meeting_sources(saved,raw,TENANT,cache)
     assert [r['status'] for r in results[:3]]==['unavailable']*3
@@ -664,6 +664,65 @@ def test_independent_archived_search_readback_rechecks_owner(action_system, arch
     count=len(source.calls)
     assert mo._note_meeting_sources(saved,raw,TENANT,cache)==results
     assert len(source.calls)==count==(0 if source_fault=='unconfigured' else 4)
+    assert not source.index_path.exists() or not source.index_path.read_text().strip()
+
+
+def test_six_archived_citations_rejected_across_chair_and_ordinary_readers_while_ordinary_source_passes(
+    archived_search_owner,
+):
+    """Replay the six retained Nov-30 citations (3 Qinghe + 3 Chengchuan, 0 reopen) across both readers."""
+    provenance = archived_search_owner.provenance
+    bundle_by_id = {r['source_id']: r['archived_bundle'] for r in provenance['owner_receipt']['rows']}
+    ordinary = copy.deepcopy(archived_search_owner.items[-1])
+    meetings = []
+    total_archived = 0
+    for case in provenance['prior_replay']['cases']:
+        items = [
+            {
+                'item_id': 'evidence:search_excerpt:' + c['record'],
+                'kind': 'search_excerpt',
+                'source_owner': 'search',
+                'source_id': c['record'],
+                'evidence_bundle_id': bundle_by_id[c['record']],
+                'excerpt': 'Frozen archived excerpt text from meeting minutes.',
+                'subject_fields': {},
+            }
+            for c in case['checked']
+        ]
+        total_archived += len(items)
+        meetings.append({
+            'meeting_id': case['meeting'],
+            'tenant_id': TENANT,
+            'case_file': {
+                'case_file_id': 'cf-' + case['meeting'],
+                'digest': case['checked'][0]['case_checksum'] if case['checked'] else 'empty-reopen-digest',
+                'subject': {'tenant_id': TENANT, 'persona_id': 'persona-1'},
+                'groups': {'evidence': {'items': [*items, copy.deepcopy(ordinary)]}},
+            },
+        })
+    assert total_archived == 6
+    before = copy.deepcopy(meetings)
+    for persona_reader in (False, True):
+        cache = {}
+        rejected = 0
+        for m in meetings:
+            for item in m['case_file']['groups']['evidence']['items']:
+                if item['source_id'] == ordinary['source_id']:
+                    resolved = mo.public_meeting_source(
+                        m, item['item_id'], TENANT, source_cache=cache,
+                        env=archived_search_owner.env, persona_reader=persona_reader,
+                    )
+                    assert resolved['artifact_id'] == ordinary['item_id']
+                else:
+                    with pytest.raises(ValueError, match='^test_source_forbidden$'):
+                        mo.public_meeting_source(
+                            m, item['item_id'], TENANT, source_cache=cache,
+                            env=archived_search_owner.env, persona_reader=persona_reader,
+                        )
+                    rejected += 1
+        assert rejected == 6
+    assert meetings == before  # immutable history stays unchanged
+    assert not archived_search_owner.index_path.exists() or not archived_search_owner.index_path.read_text().strip()
 
 
 @pytest.mark.parametrize('fault', [None,'swap','ambiguous','legacy','issuer_down','private','test','other_meeting','later_review'])

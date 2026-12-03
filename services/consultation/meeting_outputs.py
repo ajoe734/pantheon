@@ -1332,69 +1332,79 @@ def select_action_source(ref: Mapping[str, Any], available: Sequence[Mapping[str
 
 
 def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
-                            env: Mapping[str, str], *, persona_reader: bool) -> None:
-    """Check frozen Search provenance at its existing tenant-scoped Source owner.
+                            env: Mapping[str, str], *, persona_reader: bool,
+                            persona_id: str | None = None) -> None:
+    """Check frozen Search provenance at the existing authenticated Search owner.
 
     Minutes remain immutable. Neither an excerpt's wording nor absence of test
-    flags in an old case proves that its upstream record is eligible.
+    flags in an old case proves that its upstream record is eligible. Both the
+    formal chair backend and the ordinary Persona reader share this exact
+    Search citation read through the common CaseFile client.
     """
-    from services.knowledge.evidence.models import KnowledgeObject
-    from services.search.filters import is_test_origin_record
+    from services.knowledge.case_file import (
+        resolve_search_citation,
+        search_owner_from_env,
+        search_timeout_seconds,
+    )
 
     sid = item.get("source_id")
     bundle_id = item.get("evidence_bundle_id")
     if (not isinstance(sid, str) or not 0 < len(sid) <= 256
             or not isinstance(bundle_id, str) or not 0 < len(bundle_id) <= 256):
         raise ValueError("search_source_identity_unavailable")
-    key = ("search_source", tenant, sid)
+    effective_persona = str(persona_id or "").strip() or "committee"
+    endpoint = search_owner_from_env(env, persona_reader=persona_reader)
+    endpoint_base = endpoint.base_url if endpoint is not None else ""
+    raw_token = endpoint.token.strip() if endpoint is not None and endpoint.token else ""
+    if raw_token.lower().startswith("bearer "):
+        raw_token = raw_token[7:].strip()
+    principal_fp = hashlib.sha256(
+        f"{int(bool(persona_reader))}\x00{endpoint_base}\x00{raw_token}".encode("utf-8")
+    ).hexdigest()
+    key = (
+        "search_source",
+        tenant,
+        sid,
+        bundle_id,
+        effective_persona,
+        bool(persona_reader),
+        principal_fp,
+    )
     if key not in cache:
         if sum(isinstance(k, tuple) and k[0] == "search_source" for k in cache) >= 64:
             raise ValueError("search_source_read_budget_exceeded")
         try:
-            deadline = cache.setdefault(("search_deadline", tenant), time.monotonic() + 10)
+            budget_seconds = min(10.0, search_timeout_seconds(env))
+            deadline = cache.setdefault(("search_deadline", tenant), time.monotonic() + budget_seconds)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ValueError("search_source_read_budget_exceeded")
-            base = next((env[k].strip() for k in ("PANTHEON_SOURCE_INGEST_API_URL",
-                "PANTHEON_SOURCE_INGEST_URL", "SOURCE_INGEST_URL") if env.get(k, "").strip()), "")
-            keys = (("PERSONA_SOURCE_INGEST_SERVICE_TOKEN", "PERSONA_POOL_SOURCE_READ_TOKEN")
-                    if persona_reader else ("PANTHEON_SOURCE_INGEST_SERVICE_TOKEN", "SOURCE_INGEST_SERVICE_TOKEN"))
-            token = next((configured_service_token(k, env) for k in keys
-                          if env.get(k, "").strip() or env.get(k + "_FILE", "").strip()), "")
-            if not base or not token:
-                raise ValueError("search_source_owner_unconfigured")
-            request = urllib.request.Request(base.rstrip("/") + "/api/source-ingest/evidence/knowledge-objects/"
-                + urllib.parse.quote(sid, safe=""), headers={"Authorization": "Bearer " + token,
-                "X-Tenant-Id": tenant, "Accept": "application/json"}, method="GET")
-            with urllib.request.urlopen(request, timeout=min(10, remaining)) as response:
-                raw = response.read(1048577)
-            if len(raw) > 1048576:
-                raise ValueError("search_source_response_budget_exceeded")
-            saved = KnowledgeObject.from_dict(json.loads(raw)["knowledge_object"])
-            if saved.knowledge_object_id != sid or saved.tenant_id != tenant:
-                raise ValueError("search_source_scope_mismatch")
-            if len(saved.evidence_bundle_id) > 256:
-                raise ValueError("search_source_owner_invalid_response")
+            receipt = resolve_search_citation(
+                endpoint,
+                knowledge_object_id=sid,
+                evidence_bundle_id=bundle_id,
+                tenant_id=tenant,
+                persona_id=effective_persona,
+                timeout=remaining,
+                env=env,
+            )
             # Cache only the eligibility receipt, never another copy of Source text.
-            cache[key] = {"bundle_id": saved.evidence_bundle_id, "test_origin": is_test_origin_record(saved),
-                          "public": "public" in saved.access_scope and not saved.persona_scope and not saved.workspace_scope}
-        except urllib.error.HTTPError as exc:
-            cache[key] = ValueError(f"search_source_owner_http_{exc.code}")
+            if receipt.get("eligible") is True:
+                cache[key] = {"eligible": True}
+            else:
+                cache[key] = ValueError(str(receipt.get("reason") or "search_source_owner_invalid_response"))
         except ValueError as exc:
             # Only our fixed reasons may reach the public case, never JSON/error bodies.
-            cache[key] = ValueError(str(exc) if str(exc).startswith("search_source_")
-                                    else "search_source_owner_invalid_response")
+            reason = str(exc)
+            if reason.startswith("search_source_") or reason in {"test_source_forbidden", "private_source_forbidden"}:
+                cache[key] = ValueError(reason)
+            else:
+                cache[key] = ValueError("search_source_owner_invalid_response")
         except Exception:
             cache[key] = ValueError("search_source_owner_unavailable")
     saved = cache[key]
     if isinstance(saved, Exception):
         raise saved
-    if saved["bundle_id"] != bundle_id:
-        raise ValueError("search_source_bundle_mismatch")
-    if saved["test_origin"]:
-        raise ValueError("test_source_forbidden")
-    if not saved["public"]:
-        raise ValueError("private_source_forbidden")
 
 
 def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str, *,
@@ -1428,8 +1438,21 @@ def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str,
     if not excerpt or excerpt in {item_id, item.get("source_id")}:
         raise ValueError("meeting_source_content_missing")
     if item.get("source_owner") == "search" or item.get("kind") == "search_excerpt":
-        _archived_search_source(item, tenant, {} if source_cache is None else source_cache,
-                                os.environ if env is None else env, persona_reader=persona_reader)
+        subject = case.get("subject") if isinstance(case.get("subject"), Mapping) else {}
+        effective_persona_id = str(
+            subject.get("persona_id")
+            or meeting.get("chair_persona_id")
+            or meeting.get("persona_id")
+            or "committee"
+        ).strip() or "committee"
+        _archived_search_source(
+            item,
+            tenant,
+            {} if source_cache is None else source_cache,
+            os.environ if env is None else env,
+            persona_reader=persona_reader,
+            persona_id=effective_persona_id,
+        )
     ref = {"kind": "meeting_case_item", "artifact_id": item_id, "checksum": case["digest"],
            "meeting_id": meeting["meeting_id"], "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
     if case.get("case_file_id"):
