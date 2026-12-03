@@ -121,7 +121,23 @@
     },
     "runtime_binding": "paper-fleet-reconciler /api/fleet/state at 00:20Z: rb-23c9d71a91c5420dae77ca14eea9f988 is no longer a worker (workers rb-95ca4efd, rb-4da67abc, rb-8d0d3156, rb-d2ad01c5); its monitoring session prmon-rb-23c9d71a91c5420dae77ca14eea9f988-3ec5bb43 status ended at 2026-12-03T00:18:17Z, ended_reason 'binding excluded from fleet (paused or retired)'",
     "first_evaluation_job": "PersonaCronRegistrar().get_first_evaluation_registration('persona-d64835a203ce276b8fbb') inside operator-bff returned None at 00:20Z",
-    "signal_producer": "tick 00:17:51Z (during the retire) still parked the pending D=12/2 decision for rb-23c9d71a; ticks from 00:18:52Z process only the three trading bindings (rb-4da67abc, rb-d2ad01c5, rb-8d0d3156); producer health ok and functional ok at 00:19Z. Next-trading-day check (no new decision for rb-23c9d71a after 2026-12-03 close): pending, follows in this file",
+    "signal_producer": {
+      "at_retire": "tick 00:17:51Z (during the retire) still parked the pending D=12/2 decision for rb-23c9d71a; ticks from 00:18:52Z process only the three trading bindings (rb-4da67abc, rb-d2ad01c5, rb-8d0d3156); producer health ok and functional ok at 00:19Z.",
+      "next_trading_day_check": {
+        "read_at": "2026-12-03T08:23Z to 08:35Z",
+        "method": "read-only on hosted: redis-cli SCAN and GET on pantheon-signal-store-1 (the producer's durable decision store); runtime binding file read in pantheon-runtime-manager-1; producer log of the current container",
+        "retired_binding_decision_index_days": "the last intraday-pending-index day for rb-23c9d71a91c5420dae77ca14eea9f988 is 2026-12-02 (slot 0, decision dec-rb-23c9d71a91c5420dae77ca14eea9f988-0bf05216826eaede4338f5e0, parked 2026-12-02T07:43:51Z, before the retire); no index slot for 2026-12-03",
+        "trading_bindings_decision_index_2026_12_03": {
+          "rb-4da67abc": 1,
+          "rb-8d0d3156": 1,
+          "rb-d2ad01c5": 1
+        },
+        "runtime_binding": "runtime_bindings.json (mtime 06:57:41Z) holds rb-23c9d71a91c5420dae77ca14eea9f988 with status retired, retired_at 2026-12-03T00:18:13Z, runtime rt-49c1c3d1; no file under /data/runtime names the binding or runtime",
+        "producer_log": "the producer container was recreated by Root 47058752143 at about 08:20Z, so its log covers only its own lifetime; in it every tick parks the D=12/3 decisions of the three trading bindings and nothing names rb-23c9d71a; the decision store above is the durable record for 00:18Z to 08:35Z",
+        "persona": "BFF re-read at 08:3xZ as admintest: persona-d64835a203ce276b8fbb state retired; the three trading personas, Agora Servant, Risk Officer and Red Team unchanged",
+        "result": "passed: no decision for rb-23c9d71a after the retire, and the three trading bindings have their D=12/3 decisions"
+      }
+    },
     "other_personas_unchanged": {
       "before_and_after": [
         "persona-2448c7053e33ea48da47 青禾 paper_owner",
