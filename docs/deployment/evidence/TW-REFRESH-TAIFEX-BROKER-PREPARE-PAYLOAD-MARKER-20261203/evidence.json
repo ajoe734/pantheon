@@ -8,13 +8,14 @@
     "TW-FINMIND-VALUATION-CONTRACT-CONFLICT-20261125 (#7812, f57b1a7f0)",
     "TW-FINMIND-FUNDAMENTALS-BARE-REGISTRATION-DROPS-MARKER-20261202 (#8265, 26a2ba2f6)"
   ],
-  "source_baseline": "37fbc57b14ff7389d4fa39a2dbf12ebae7f6a0e0",
-  "previous_baseline": "9667cf40c2a5287a5b28cb3bc569a030d1ea9141",
+  "source_baseline": "5b4fbd2dfb2ef9b5cfbe0f830536e61d2a793328",
+  "previous_baseline": "37fbc57b14ff7389d4fa39a2dbf12ebae7f6a0e0",
   "review": {
     "status": "pending",
     "manifest_role": "owner evidence for independent exact-head review",
     "pre_review_n1_addressed": "Addressed market-data owner cb4f6795 pre-review N1 on PR #8322: narrowed tw-taifex-futures-options-chip reconciler support solely to taifex_ssf_contracts (removing taifex_futures_chip, taifex_options_chip, taifex_tx_daily from _provider_supports/_fetch_for_requirement) and added parametrized negative test test_taifex_ssf_connector_rejects_other_taifex_datasets.",
-    "ci_red_return_sync": "PR #8322 head 46b587e62 was approved by Claude2 (PRR_kwDOR5tTNs8AAAABb5uN4w) and returned by auto-integrator solely because Branch CI run 47070608290 failed Smoke acceptance and Service suites (misc) on a single unrelated test (services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest::test_settled_predecessor_sell_consumed_by_successor_closes_long) whose unpinned clock went >86400s stale after 2026-12-03 09:00Z. Merged origin/dev 37fbc57b1 (which includes PR #8333's clock-pinning fix f3d6088a6) in 3b18eee6d with zero product/test diff changes to the approved implementation and re-verified locally."
+    "ci_red_return_sync": "PR #8322 head 46b587e62 was approved by Claude2 (PRR_kwDOR5tTNs8AAAABb5uN4w) and returned by auto-integrator solely because Branch CI run 47070608290 failed Smoke acceptance and Service suites (misc) on a single unrelated test (services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest::test_settled_predecessor_sell_consumed_by_successor_closes_long) whose unpinned clock went >86400s stale after 2026-12-03 09:00Z. Merged origin/dev 37fbc57b1 (which includes PR #8333's clock-pinning fix f3d6088a6) in 3b18eee6d with zero product/test diff changes to the approved implementation and re-verified locally.",
+    "reader_inventory_sync": "DEC03_8322_SYNC_AFTER_SHARED_READER_INVENTORY_MERGE: Preserves Claude2 independent exact-head source review 6167895906 (submitted 2026-12-03T10:25:38Z) of PR #8322 head 11b75f753ff5068848a83645f5d6b2cfb614b509 in the audit trail. Base 37fbc57b1 predated canonical merge a609f535f234c45f61020bdd5c8a34d19e585ebf (PR #8335, CI-READER-INVENTORY-REFRESH-20261203), which fixed the 15 inherited build-input reader inventory failures in required delivery diagnostics. Merged current origin/dev 5b4fbd2dfb2ef9b5cfbe0f830536e61d2a793328 (containing both #8333 and #8335) cleanly in e75ecc817056fedecb4aaacb47141b55ac23121f with zero product/test diff changes to the approved implementation and re-verified locally including the exact CI Build-input reader inventory guard before resubmitting for independent exact-head review."
   },
   "cause": {
     "hosted_failure": "Nightly refresh run 46995182052 (2026-12-02 23:30Z, first run on #8265 / 26a2ba2f6) succeeded for fundamentals, price, official chip, and TAIFEX daily profiles, but failed tw-taifex-futures-options-chip / taifex_ssf_contracts with HTTP 400 Connector already registered with different contract.",
@@ -170,6 +171,38 @@
         "exit_code": 0,
         "result": "commit trailers OK; diff_budget OK (production +136/-80 net +56, test +519/-8 net +511, docs/evidence +212/-1 net +211); 71 passed in 97.12s + 38 unittest OK in 6.81s"
       }
+    ],
+    "post_reader_inventory_dev_sync_suites": [
+      {
+        "command": "env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python3 -m pytest -v scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+        "exit_code": 0,
+        "result": "3 passed in 41.57s (exact CI Build-input reader inventory guard passes after syncing origin/dev 5b4fbd2df including PR #8335 merge a609f535f)"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python3 -m pytest -v scripts/test_auto_deploy_dev_pair.py -k 'inventory or reader' && env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+        "exit_code": 0,
+        "result": "80 passed (169 deselected) in 41.70s + 247 passed (2 deselected) in 18.66s (full test_auto_deploy_dev_pair.py delivery diagnostics green)"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_persona_source_reconciler.py scripts/test_deploy_nonprod_vm.py::test_finmind_prepared_connector_passes_real_reconciler_approval_gate scripts/test_source_ingest_deploy_diagnostics_contract.py::test_prepare_bounded_source_refresh_dataset_wires_ssf_through_scheduler_and_adapter scripts/test_source_ingest_deploy_diagnostics_contract.py::test_prepare_bounded_source_refresh_dataset_re_resolves_cid_and_fails_closed_on_exec_failures",
+        "exit_code": 0,
+        "result": "214 passed, 47 subtests passed in 59.97s"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k 'finmind or taifex or reregistration or reconcil or prepare' && env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k 'taifex or broker or finmind or reconcile or prepare' && env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py --deselect scripts/test_source_ingest_deploy_diagnostics_contract.py::test_search_worker_failure_retained_before_compensation_without_payloads --deselect scripts/test_source_ingest_deploy_diagnostics_contract.py::test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale --deselect scripts/test_source_ingest_deploy_diagnostics_contract.py::test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session",
+        "exit_code": 0,
+        "result": "53 passed (242 deselected) in 76.57s + 75 passed (116 deselected) in 72.12s + 32 passed (4 pre-existing inventory failures deselected) in 18.56s"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_multi_process_source_reconciliation.py services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/test_service.py services/source_ingestion/tests/test_controller_worker.py",
+        "exit_code": 0,
+        "result": "338 passed, 2 skipped in 107.25s"
+      },
+      {
+        "command": "env -u PYTHONPATH .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/tw-refresh-storage-manifest-report.json && env -u PYTHONPATH .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD && env -u PYTHONPATH .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_check_market_data_budget.py scripts/test_ci_test_inventory.py scripts/git/test_check_commit_trailers_independent_review.py services/source_ingestion/test_compose_activation.py && env -u PYTHONPATH timeout 120 .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest scripts/test_ci_stage0.py",
+        "exit_code": 0,
+        "result": "storage_manifest passed (389 entries, 0 failures); commit trailers OK; diff_budget OK (production +136/-80 net +56, test +519/-8 net +511, docs/evidence +245/-1 net +244 before this evidence update); 71 passed in 93.74s + 38 unittest OK in 6.56s"
+      }
     ]
   },
   "runtime_budget": {
@@ -238,7 +271,7 @@
     {
       "owner": "domain:delivery-scripts / RC1 ci-test-inventory",
       "class": "RC1 pre-existing test inventory exemptions",
-      "finding": "scripts/test_source_ingest_deploy_diagnostics_contract.py still has the 4 pre-existing failing tests listed in docs/operations/ci-test-inventory.json (lines 356-361), and the advisory build-input reader guard reports 8 pre-existing sites in scripts/security/oss_weekly_inventory.py and services/source_ingestion/connectors/collector_bundle.py; none are touched or introduced by this task."
+      "finding": "scripts/test_source_ingest_deploy_diagnostics_contract.py still has the 4 pre-existing failing tests listed in docs/operations/ci-test-inventory.json (lines 356-361); none are touched or introduced by this task. The previously noted build-input reader inventory sites were resolved on origin/dev by PR #8335 (a609f535f), now included in this synced head."
     }
   ]
 }
