@@ -93,5 +93,12 @@
       "owner": "RC2 Consultation reader / RC3 owner-read budget",
       "finding": "Existing meeting detail GET can additionally refresh live status of recorded actions; frozen source proofs do not use that live projection."
     }
-  ]
+  ],
+  "base_refresh": {
+    "included_base": "3c70c5bdb",
+    "reason": "Review admission observed newer dev after the initial PR was published. Normal merge preserves the published task branch; no force push.",
+    "scoped_product_and_test_diff": "git diff --quiet 075f217e7d54d812eb35874d59b5d23b1197d9cc HEAD -- <all nine scoped product/test paths>: exit 0; incoming changes do not alter this task code/tests.",
+    "register_composition": "Both WP2.3 instance and incoming runtime-hang register update are retained.",
+    "validation_base_sha": "ad5e76a3053783ca0cf081de3ef4dcb193d18420"
+  }
 }
