@@ -191,6 +191,81 @@
     "base_dev_commit": "d012459b8f2b0b0d46b680382360f60269603fe4",
     "reason": "Auto-integrator returned PR #8380 for a real problem-register conflict.",
     "resolution": "Keep dev incident wording and all unrelated dev entries; retain task implementation classification, explicit opt-in and pending review status. Checker, tests and workflow merge without conflict.",
-    "approval": "New head requires fresh independent Claude exact-head review; prior approval is not reused."
+    "approval": "New head requires fresh independent Claude exact-head review; prior approval is not reused.",
+    "anchor_commit": "98377109449a48f3f8211cd987d7218828233218",
+    "validation": [
+      {
+        "command": "timeout 300 /tmp/codex2-src-observed-review-venv/bin/python -m pytest -q scripts/test_check_market_data_budget.py",
+        "exit_code": 0,
+        "result": ".....................                                                  [100%]\n21 passed, 2 subtests passed in 76.11s (0:01:16)",
+        "log_sha256": "971e61d3999f9ce0996329daefeb282b3fad4cc751281802742e09531d50bd6c"
+      },
+      {
+        "command": "timeout 300 /tmp/codex2-src-observed-review-venv/bin/python scripts/check_market_data_budget.py --output /tmp/market-data-budget-refresh-report.json",
+        "exit_code": 0,
+        "summary": {
+          "ok": true,
+          "checks": 46,
+          "passed": 35,
+          "measured": 3,
+          "waived": 8,
+          "failed": 0,
+          "elapsed_seconds": 72.4,
+          "timing_enforced": false
+        },
+        "timings": [
+          {
+            "blocking": false,
+            "limit": 500.0,
+            "measured": 128.425,
+            "metric": "writer_txn_ms_max",
+            "op": "<=",
+            "reason": null,
+            "source": "sec6 alarm",
+            "status": "measured",
+            "store": "market_snapshot_current",
+            "unit": "ms",
+            "within_bound": true
+          },
+          {
+            "blocking": false,
+            "limit": 100.0,
+            "measured": 22.445,
+            "metric": "reader_call_ms_max",
+            "op": "<=",
+            "reason": null,
+            "source": "sec6 alarm",
+            "status": "measured",
+            "store": "market_snapshot_current",
+            "unit": "ms",
+            "within_bound": true
+          },
+          {
+            "blocking": false,
+            "limit": 120,
+            "measured": 72.448,
+            "metric": "elapsed_seconds",
+            "op": "<",
+            "reason": null,
+            "source": "historical hosted-shaped test budget",
+            "status": "measured",
+            "store": "budget_check",
+            "unit": "s",
+            "within_bound": true
+          }
+        ],
+        "report_sha256": "faa9ebe43d4d32cded8763a849bad957c190102c1e29e3f727e2c92cd8b4a7c9"
+      },
+      {
+        "command": "timeout 60 /tmp/market-data-budget-20261203-venv/bin/python -m pytest -q scripts/test_branch_ci_gate_selection.py",
+        "exit_code": 0,
+        "result": "............................                                        [100%]\n28 passed, 5 subtests passed in 7.32s",
+        "log_sha256": "de696727a77a88b9c8cdfe8dec9d07864c5d91316ff1fc52c6dcdbf263e4f77f"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0
+      }
+    ]
   }
 }
