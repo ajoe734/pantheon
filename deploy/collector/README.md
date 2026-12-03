@@ -846,8 +846,11 @@ the probe output. Broader hosted intake acceptance stays with
 
 SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 adds the disabled source
 `collector-tw-corporate-actions`. **Do not activate or merge this draft.**
-Historical TWSE par-value ratios/halt starts and hosted run-file capacity/cleanup
-remain unresolved. Exact responses, hashes, query forms, runtime budget and
+Historical TWSE par-value ratios/halt starts, hosted run-file capacity/cleanup
+and accepted-ingest index publication remain unresolved. The production index
+hook is deliberately unwired: raw verification, run files and delivery ack do
+not publish consumer-visible actions. Pipeline work after ack can still fail.
+Exact responses, hashes, query forms, runtime budget and
 remaining acceptance are in the task's `docs/deployment/evidence/.../evidence.json`.
 The worker has not installed anything on the collector host or hosted.
 
@@ -932,5 +935,6 @@ requires an owner-approved archive/rebuild. Collector bundles reuse the existing
 90-day pruner (<=90 daily runs plus approved recovery at the intended cadence,
 <=64 MiB raw responses/run). Hosted raw caches and raw/normalized JSONL run files
 still need a verified per-source cap/cleanup. The governed artifact extension
-for the necessary storage-writer integration was rejected; keep this source
+for the necessary storage-writer integration was rejected. The accepted-ingest
+publication hook also needs the existing pipeline owner's artifact scope; keep this source
 disabled until that contract is extended and the integration is reviewed.

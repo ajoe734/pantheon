@@ -2798,14 +2798,11 @@ class CollectorBundleAdapter:
                 tmp = manifest_path.with_name(f".manifest.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(bundle.manifest, sort_keys=True), encoding="utf-8")
                 os.replace(tmp, manifest_path)
-        if self.dataset == CORPORATE_ACTION_DATASET:
-            from ..corporate_action_reader import persist_verified_actions
-
-            # All raw hashes and all SourceRecords were validated before this
-            # boundary. A failed index transaction leaves the cursor pending.
-            rows = [r.metadata["normalized_row"] for r in records
-                    if r.metadata.get("dataset") == CORPORATE_ACTION_DATASET]
-            persist_verified_actions(self._raw_root(), rows)
+        # Verification/raw caching is not accepted-ingest authority. In
+        # particular, do not publish corporate actions here or from the delivery
+        # acknowledgement: the pipeline can still fail receipt/watermark work.
+        # The source remains disabled pending an admitted post-commit index hook
+        # in the existing pipeline owner (outside this task's artifact contract).
 
 
 @dataclass(frozen=True)

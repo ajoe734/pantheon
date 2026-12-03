@@ -1,7 +1,9 @@
 """Indexed, in-process Taiwan capital events. No network or run-file enumeration.
 
-The collector adapter writes this projection only after response verification.
-The existing normalized run files remain evidence; SQLite retains business
+The accepted ingest owner must publish this projection after durable commit.
+Adapter verification and acknowledgement alone never publish it. That production
+hook is withheld pending the task's artifact-contract extension; no timer or
+second commit authority is introduced here. Normalized run files remain evidence; SQLite retains business
 corrections under a stable event id. A missing projection is unavailable, never
 evidence that a symbol had no corporate action.
 """
@@ -54,7 +56,10 @@ def _timestamp(value: str) -> str:
 
 
 def persist_verified_actions(root: str | Path, rows: Sequence[Mapping[str, Any]]) -> None:
-    """One transaction per verified intake prefix; replay does not add revisions.
+    """Publish accepted rows in one transaction; replay does not add revisions.
+
+    Internal index writer, not a receipt/commit authority. The production
+    pipeline hook is deliberately not wired until its artifact scope is admitted.
 
     Retains all distinct corrections; no history eviction. Capacity refuses a
     write so the controller cannot acknowledge it. No writer timer or thread.

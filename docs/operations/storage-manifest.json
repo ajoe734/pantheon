@@ -6862,8 +6862,14 @@
    "growth_per_day": "0 persistent bytes/records per day. In-memory net growth stops at 64 entries or 8 MiB charged key/value bytes, whichever comes first.",
    "cap": "64 entries and 8 MiB per process; oldest successful write evicted first. Inbox-only TTL 600 s from successful snapshot completion; hits never extend it. Existing ReadSnapshots users retain 10 s defaults and 30 s TTL ceiling. Oversized snapshots are not retained. Existing unpaged proposal/catalogue auxiliary rows share the same byte cap.",
    "cleanup": "Expired entries are unusable and pruned on lookup/write; overflow evicts oldest writes; successful empty reads replace old pending rows; denied reads discard the scope; BFF restart releases all entries. No file, table, queue, image or temporary-directory writer.",
-   "readers": ["services/control-plane/bff/meetings/client.py", "services/control-plane/bff/management_read_models/service.py"],
-   "bound_proof": {"file": "services/control-plane/bff/meetings/client.py", "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("}
+   "readers": [
+    "services/control-plane/bff/meetings/client.py",
+    "services/control-plane/bff/management_read_models/service.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/meetings/client.py",
+    "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("
+   }
   },
   {
    "name": "BFF cockpit read snapshots (process memory)",
@@ -7133,8 +7139,8 @@
    "kind": "sqlite",
    "register_class": "RC2 / RC3",
    "bound_status": "bounded",
-   "writer": "CollectorBundleAdapter._write_raw -> persist_verified_actions; normalized/tw_corporate_action/actions.sqlite3",
-   "cadence": "Per verified intake prefix; proposed daily source after 18:30 Asia/Taipei. No new index job or emitter. Source remains disabled.",
+   "writer": "corporate_action_reader.persist_verified_actions library API; production accepted-ingest hook intentionally unwired pending pipeline.py artifact scope",
+   "cadence": "Zero production index publication from adapter. Proposed per accepted ingest prefix only after existing Source receipt/commit authority; no new index job/emitter.",
    "count_at_hosted_scale": "One database; <=100000 distinct revisions. Budget 6000 new events/year, 12000/fixed-start two-year recovery; recorded base inventory 5621 events.",
    "size": "Offline base-only: 6561792 B / 5621 rows = 1167.37 B/input row including indexes; median base JSON 719 B, max 779 B. Detail/provenance expansion excluded. Plan <=24 MiB/two-year index; no hosted measurement.",
    "growth_per_day": "At 6000 events/year and 2 KiB/event including indexes: about 33 KiB/calendar day plus corrections. Identical/old replays add zero revisions.",

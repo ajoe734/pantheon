@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from services.source_ingestion.connector_definitions import get_connector_definition
-from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter, LocalDirectoryBundleTransport
+from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter, LocalDirectoryBundleTransport, deferred_collector_acknowledgement
 from services.source_ingestion.corporate_action_reader import (
     CorporateActionUnavailable, persist_verified_actions, read_corporate_actions,
 )
@@ -49,7 +49,7 @@ def official_items(stamp="2026-12-02T12:00:00Z"):
     return items
 
 
-def write_and_pull(tmp_path, items, *, run_id="capital-official"):
+def write_and_pull(tmp_path, items, *, run_id="capital-official", seed_projection=True):
     host = tmp_path / "collector"
     config = load_collector_config(env={})
     BundleWriter(host).write_bundle(policy=config.get_source(SOURCE),run_id=run_id,items=items,
@@ -59,6 +59,11 @@ def write_and_pull(tmp_path, items, *, run_id="capital-official"):
                                      attribution_required=True,transport=LocalDirectoryBundleTransport(host),raw_root=root)
     result = adapter.pull(trace_id="corporate-intake")
     MarketDataStorageWriter(root).write_run(result=SimpleNamespace(records=result.records,run=SimpleNamespace(ingest_run_id=run_id)),connector=adapter.connector())
+    if seed_projection:
+        # Explicit offline fixture seeding only. This does not stand in for the
+        # production Source receipt/watermark commit hook, which is not wired.
+        persist_verified_actions(root,[r.metadata["normalized_row"] for r in result.records
+                                      if r.metadata["dataset"] == "tw_corporate_action"])
     return root,result
 
 
@@ -146,7 +151,37 @@ def test_real_collector_valid_empty_day_is_a_complete_observation(tmp_path,monke
     pulled = adapter.pull()
     MarketDataStorageWriter(root).write_run(result=SimpleNamespace(records=pulled.records,run=SimpleNamespace(ingest_run_id="empty-intake")),connector=adapter.connector())
     assert sum(r.metadata["dataset"] == "tw_corporate_action_capture" for r in pulled.records) == 3
+    persist_verified_actions(root,[])  # explicit empty accepted-index fixture
     assert read_corporate_actions(root,["0050"],"2026-12-02","2026-12-02")["actions"] == []
+
+
+def test_raw_verification_writer_and_ack_do_not_publish_before_accepted_commit(tmp_path):
+    # Reproduce the independent finding: the collector can verify/cache rows
+    # before any Source receipt, market writer, acknowledgement or watermark.
+    host = tmp_path/"collector"
+    root = tmp_path/"market_data_store"
+    BundleWriter(host).write_bundle(policy=load_collector_config(env={}).get_source(SOURCE),run_id="precommit",
+                                   items=official_items(),started_at="2026-12-02T12:00:00Z",finished_at="2026-12-02T12:05:00Z")
+    adapter = CollectorBundleAdapter(connector_id=SOURCE,source_id=SOURCE,source_type="market",dataset="tw_corporate_action",
+                                     attribution_required=True,transport=LocalDirectoryBundleTransport(tmp_path/"collector"),raw_root=root)
+    with deferred_collector_acknowledgement():
+        batch = adapter.pull()
+    assert len(batch.records) == 2 and batch.delivery is not None
+    assert not list(root.glob("normalized/*/date=*/*.jsonl"))
+    def invisible():
+        with pytest.raises(CorporateActionUnavailable):
+            read_corporate_actions(root,["0050","00631L"],"2025-06-11","2026-03-31")
+    invisible()  # uncommitted attempt / failure before acknowledgement
+    MarketDataStorageWriter(root).write_run(result=SimpleNamespace(records=batch.records,run=SimpleNamespace(ingest_run_id="precommit")),connector=adapter.connector())
+    invisible()  # successful run files still do not prove a completed receipt
+    batch.delivery.acknowledge()
+    invisible()  # acknowledgement still precedes the durable watermark/observed write
+    # The admitted production hook will supply accepted rows here. Exercise the
+    # existing index writer explicitly as a fixture, including replay behavior.
+    rows = [r.metadata["normalized_row"] for r in batch.records]
+    persist_verified_actions(root,rows)
+    persist_verified_actions(root,rows)
+    assert len(read_corporate_actions(root,["0050","00631L"],"2025-06-11","2026-03-31")["actions"]) == 2
 
 
 def test_index_capacity_refusal_is_atomic(tmp_path,monkeypatch):
