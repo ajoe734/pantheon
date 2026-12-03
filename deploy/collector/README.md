@@ -588,6 +588,35 @@ done
 docker compose run --rm collector-worker --policy-file /app/fetch-policy.json validate-config
 ```
 
+### 3b. Same-Day Suspension Coverage After the 15:00 Taipei Publish Rule
+
+The generic `pantheon-collector@collector-tw-trading-suspension` timer (00/06/12/18:15Z) asks TWTAWU only
+through `latest_published_trading_date`, which is the previous weekday before 15:00 Taipei (07:00Z). The
+first bundle that named session D was therefore D's 12:15Z run, and hosted only pulled it the next UTC day.
+
+`capture-close` (the existing `pantheon-collector-close.timer`, Mon-Fri 14:40-23:00 Taipei) now also runs
+`capture_post_close_suspension` after the price close in the same process:
+
+- From 15:00 Taipei, on a trading day, once the publish rule names D: one TWSE TWTAWU request with
+  `startDate=20240101&endDate=<D>` and one TPEx `sprcHis?date=<D's year>` request, each its own bundle
+  (`postclose-twse-<D>-HHMM`, `postclose-tpex-<D>-HHMM`). Each request goes through the source's fetcher: allowed
+  hosts only, one connection, the shared per-host gate and `min_interval_seconds` (5 s) spacing.
+- Hard cap: at most 2 post-close requests per trading day in total, failures included (each venue run is one
+  request, counted before it is made). A venue that failed is retried on a later tick only while the daily total is
+  below 2; otherwise the 6-hourly runs remain the fallback. State lives in the existing close-capture state entry
+  (`close_capture["collector-tw-trading-suspension"]` in the collector state store, published to `status.json` by the
+  existing close-capture status writer); there is no separate ledger file.
+- Disabled while `collector-tw-trading-suspension` is `"enabled": false`; no request is made before 15:00 Taipei,
+  on weekends or on listed closures. The 6-hourly runs and the 15:00 publish rule are unchanged.
+- Extra requests per day: at most 2, also on a degraded day (about 181 KB TWSE + about 2.4 KB TPEx, the sizes of the recorded responses).
+
+Hosted: `collector-tw-trading-suspension` keeps its persisted `interval_seconds` 86400 (due at
+`last_success + 86400`, about 00:16Z each UTC day, then continuations while the bundle cursor is behind) and is
+additionally due at 15:30 Taipei (07:30Z) on session days, defined in
+`services/source_ingestion/chip_publication_schedule.py` (`COLLECTOR_PUBLICATION_DUE_SCHEDULES`) and applied in the
+runtime freshness readback. No hosted state edit is needed. No operator step beyond deploying this directory to
+`/opt/pantheon-collector` and `systemctl daemon-reload` is required; the timer file is unchanged.
+
 ### 4. Two-Year History Recovery Analysis and Bounded Re-Collection Plan
 
 Nothing is re-collected by `COLLECTOR-TW-SUSPENSION-HOLIDAYS-20261115`:

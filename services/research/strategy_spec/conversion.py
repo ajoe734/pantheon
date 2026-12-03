@@ -413,7 +413,7 @@ def _apply_hypothesis_card(
     # Keep the governed choice with the compiled reference, before the StrategySpec checksum is built.
     # Legacy callers without this evidence retain their existing binding shape.
     if "market_boundary" in dataset_binding:
-        for key in ("symbols", "scope", "market_boundary"):
+        for key in ("symbols", "scope", "market_boundary", "price_adjustment"):
             if key in dataset_binding:
                 metadata["backtest_dataset"][key] = copy.deepcopy(dataset_binding[key])
     metadata[CARD_WIRING_KEY] = {"status": CARD_STATUS_GATE_READY, "reason": "compiled_rule_bound"}

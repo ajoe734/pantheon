@@ -1365,6 +1365,7 @@ def _settled_market(root, last: str, *, count: int = 70, holidays: tuple = ()) -
     """A fixture daily_bars store of ``count`` weekday sessions ending at ``last`` (minus ``holidays``); each
     session's bars are available at 08:00Z of that day, so the newest session is stored and readable by 10:00Z."""
     from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
     from services.source_ingestion.daily_bars_store import DailyBarsStore
 
     store, days, day = DailyBarsStore(root), [], date.fromisoformat(last)
@@ -1376,6 +1377,7 @@ def _settled_market(root, last: str, *, count: int = 70, holidays: tuple = ()) -
     for i, d in enumerate(days):
         store.write_day(d, [row(s, d, 100.0 + i, available=datetime.fromisoformat(d + 'T08:00:00+00:00'))
                             for s in ('2330.TW', '2317.TW')], ingest_run_id='r-' + d)
+    persist_verified_actions(root, [])
     return days
 
 
@@ -1621,6 +1623,7 @@ def test_template_search_keeps_default_symbol_read_cap_without_pit_rescan(tmp_pa
     pytest.importorskip('pyarrow')
     from services.research import governed_market_dataset as gmd
     from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
     from services.source_ingestion.daily_bars_store import DailyBarsStore
 
     as_of = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
@@ -1642,6 +1645,7 @@ def test_template_search_keeps_default_symbol_read_cap_without_pit_rescan(tmp_pa
              for idx, sym in enumerate(symbols)],
             ingest_run_id='r-' + day,
         )
+    persist_verified_actions(tmp_path / 'store', [])
 
     dataset_read_batch_sizes = []
     orig_reader = gmd._reader
@@ -1665,3 +1669,31 @@ def test_template_search_keeps_default_symbol_read_cap_without_pit_rescan(tmp_pa
     assert dataset['market_boundary']['policy'] == gmd.MarketPolicy().as_dict()
     assert sum(dataset_read_batch_sizes) == gmd.MAX_DATASET_SYMBOLS == 60
     assert dataset_read_batch_sizes == [20, 20, 20]
+
+
+def test_market_from_dataset_carries_split_adjusted_records_and_adjustment_block(tmp_path):
+    """Acceptance 2: governed dataset feeds split-adjusted records into market_from_dataset without
+    extra adjustment passes, preserving continuity and the price_adjustment block."""
+    pytest.importorskip("pyarrow")
+    import math
+    from datetime import datetime, timezone
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import store_from_records
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "price_adjustment" / "recorded_tw_events.json").read_text(encoding="utf-8")
+    )
+    store_from_records(tmp_path, fixture["bars"], seed_corporate_actions=True)
+    persist_verified_actions(tmp_path, fixture["actions"])
+    policy = gmd.MarketPolicy(
+        window_days=800, min_history_days=1, liquidity_days=5, min_liquidity_observations=1,
+        min_median_traded_value=0.0, max_stale_calendar_days=400,
+    )
+    boundary = gmd.build_market_boundary(tmp_path, policy=policy, now=datetime(2026, 12, 3, tzinfo=timezone.utc))
+    dataset = gmd.dataset_for(boundary, ["0050.TW", "2330.TW"], root=tmp_path)
+    market = market_from_dataset(dataset, root=tmp_path)
+    bars_0050 = {b["event_time"][:10]: b for b in market["symbols"]["0050.TW"]["bars"]}
+    assert math.isclose(bars_0050["2025-06-10"]["close"], 47.16, rel_tol=1e-9)
+    assert math.isclose(bars_0050["2025-06-18"]["close"], 47.57, rel_tol=1e-9)
+    assert market["price_adjustment"] == dataset["price_adjustment"]
