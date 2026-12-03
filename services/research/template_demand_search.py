@@ -35,26 +35,41 @@ from services.source_ingestion.survivorship_attestation import attest_daily_bars
 
 FAMILY_TRIAL_BUDGET = 500
 RUN_BUDGET = 50
-# Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125):
-# 1. Memory guard: peak RSS of evaluate_template_candidate is not driven by symbols x days alone. Measured in a
-#    standalone Python 3.12 process on the dev VM over recorded TWSE series (KMID): the interpreter baseline before
-#    evaluation is 118 MiB (123,731,968 B), 2x680 peaked at 364 MiB (381,681,664 B, +246 MiB) and 10x520 peaked at
-#    316 MiB (+198 MiB). One evaluation therefore adds up to 246 MiB (257,949,696 B) over the process baseline.
+# Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125, re-derived by
+# TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
+# 1. Memory guard: peak RSS of evaluate_template_candidate includes cold library/JIT import overhead (vectorbt/numba/
+#    pandas) on the first evaluation plus working-set growth with symbols x days. Measured in fresh Python 3.12
+#    processes on the dev VM over the recorded two-year TWSE export (qlib_alpha158:KMID / KLEN compiled by
+#    compile_template with whole_governed_tw_boundary.v1 and real SharedReplicationGate), excluding only the four
+#    symbols with official non-traded sessions in the window (0050, 00631L, 2317, 3665 -> 58x487 = 28,246 symbol-days):
+#    - Post-compile scaling (3 complete runs each at 20x487, 40x487, 50x487, 58x487, load1 3.69-6.41, zero protocol
+#      errors): OLS slope +2.65 KiB/symbol-day (+4.69 MiB to hosted 60x501 = 30,060; +7.64 MiB to 60x520 = 31,200);
+#      back-to-back screened + entry-only control diagnostic at 58x487 added +10.27 MiB (+10,764,288 B) over screened.
+#    - Cold-service full-gate runs loading services/research/main.py (consecutive_eval.py --mode service at 58x487):
+#      Eval 1 cold-import peak minus idle was +417.46..+421.39 MiB (437.7-441.9 MB); Eval 2 reused retained arenas
+#      (+24.28 MiB above Eval 1 resting, +433.54 MiB total over idle). Adding the OLS delta to 60x520 (+7.64 MiB) and
+#      screened+control delta (+10.27 MiB) onto the 421.39 MiB cold-service Eval 1 delta gives 439.30 MiB (Eval 2 total
+#      over idle at 60x520: 441.18 MiB); rounding up with margin gives 448 MiB (469,762,048 B).
 #    Before evaluating, we read process RSS (/proc/self/statm) and the container memory limit (/sys/fs/cgroup/memory.max,
-#    falling back to RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the 1024 MiB compose limit of research-orchestrator-svc)
-#    and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 246 MiB exceeds 90% of the limit
-#    (or when RSS or the limit is unreadable).
-# 2. Symbol-day guard (second bound): the registry replays the screen once per trading day over the whole market
-#    (43.6 s for 2x520, 161.6 s for 5x520, 286.6 s for 10x520 at ~90 MiB). 10x520 = 5200 symbol-days remains the second
-#    bound; a boundary above either guard is refused before compiling or spending a family trial, never truncated.
-# Service cap measured with the governed dataset loaded and one 60x485 real backtest; see task evidence.
+#    which is 1536 MiB in Dev docker-compose.yml and 1024 MiB in docker-compose.staging-full.yml; falling back to
+#    RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the conservative 1024 MiB non-Dev default when cgroup is unreadable
+#    or unbounded) and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 448 MiB exceeds
+#    90% of the limit (or when RSS or the limit is unreadable).
+# 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
+#    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
+#    45.2-46.7 s at 50x487, and 52.6-54.1 s at 58x487 (OLS 3.28 s + 1.757 ms/symbol-day -> 56.10 s at hosted 60x501
+#    and 58.10 s at 60x520; screened+control diagnostic 157.6 s at 58x487 under load 5.9-9.6), well within the 287 s at
+#    which the former 10x520 bound (5,200 symbol-days) was measured. MAX_EVALUATION_SYMBOL_DAYS is set to 31,200
+#    (60x520, +10.5% above measured 58x487), admitting hosted 60x500 and observed 60x501 (30,060) plus 2-year calendar
+#    variance; any boundary above either guard is refused before compiling or spending a trial, never truncated.
+# Service cap evidence: docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json.
 # The source-attestation preflight runs before either resource guard.
-EVALUATION_MEMORY_INCREMENT_BYTES = 246 * 1024 * 1024
+EVALUATION_MEMORY_INCREMENT_BYTES = 448 * 1024 * 1024
 DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
-MAX_EVALUATION_SYMBOL_DAYS = 5200
+MAX_EVALUATION_SYMBOL_DAYS = 31200
 _UNSET = object()
 # Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
 # hosted combined cold read took 64.399 s; allow 25.601 s margin (39.8%). No

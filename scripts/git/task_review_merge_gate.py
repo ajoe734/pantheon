@@ -659,10 +659,13 @@ def load_approval_record(
 
     ``events`` lets fixtures inject an ordered audit slice; production callers
     read the bound status root's activity audit (active tail plus rotated
-    archives) so a rotation cannot silently erase an approval. With
-    ``not_before`` (the PR head's commit time; an older approval is rejected as
-    predating the head anyway) only activity since then is read, so the
-    integrator does not revalidate the whole audit history per candidate.
+    archives) so a rotation cannot silently erase an approval. Without
+    ``not_before``, replay uses the full validated activity-snapshot pipeline
+    scoped to ``task_id`` so all sources are validated while only that task's
+    payloads are spooled. With ``not_before`` (the PR head's commit time; an
+    older approval is rejected as predating the head anyway) only activity
+    since then is read, so the integrator does not revalidate the whole audit
+    history per candidate.
     """
 
     task_id = str(task_id or "").strip()
@@ -676,7 +679,10 @@ def load_approval_record(
             return ApprovalRecord(task_id=task_id, scan_error="activity audit is unavailable")
         try:
             rows = (
-                orchestrator_common.stream_logical_activity(log_path)
+                orchestrator_common.stream_logical_activity(
+                    log_path,
+                    task_id=task_id,
+                )
                 if not_before is None
                 else orchestrator_common.recent_logical_activity(
                     log_path,

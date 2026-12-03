@@ -1345,6 +1345,339 @@ class RotatedActivityChronologyTests(unittest.TestCase):
         self.assertTrue(record.present)
         self.assertFalse(record.scan_error)
 
+    def test_task_scoped_approval_lookup_agrees_with_full_replay_across_rotations(
+        self,
+    ) -> None:
+        scenarios = (
+            "approved_across_many_later_events",
+            "rejected_by_reopen",
+            "revoked_by_do_not_merge_note",
+            "revoked_by_blocker_then_resumed",
+            "revoked_by_unresumed_blocker",
+            "reapproved_after_rejection",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log_path = root / "ai-activity-log.jsonl"
+                task_id = "ABC-001"
+                unrelated_pad = "UNRELATED-NOISE-" + ("Z" * 1024)
+
+                def rotate_batch(batch: list[dict[str, object]]) -> None:
+                    with orchestrator_common.activity_audit_lock_file(
+                        log_path, shared=False
+                    ):
+                        orchestrator_common.append_activity_log_entries_unlocked(
+                            log_path, batch
+                        )
+                        archive = orchestrator_common.rotate_activity_log_unlocked(
+                            log_path, max_bytes=1
+                        )
+                    self.assertIsNotNone(archive)
+
+                # Rotation 1: early assign + initial approval + unrelated noise.
+                rotate_batch(
+                    [
+                        {
+                            "ts": "2026-09-04T13:00:00Z",
+                            "agent": "Human/Ops",
+                            "type": "assign",
+                            "task_id": task_id,
+                            "message": "Initial assignment.",
+                            "event_id": f"{scenario}-assign-1",
+                        },
+                        approval_event(
+                            ts="2026-09-04T14:00:00Z",
+                            event_id=f"{scenario}-approve-1",
+                        ),
+                        {
+                            "ts": "2026-09-04T14:01:00Z",
+                            "agent": "Codex",
+                            "type": "progress",
+                            "task_id": "UNRELATED-TASK-1",
+                            "message": unrelated_pad,
+                            "event_id": f"{scenario}-other-1",
+                        },
+                    ]
+                )
+
+                # Rotation 2: scenario-specific transition + unrelated noise.
+                mid_batch: list[dict[str, object]] = [
+                    {
+                        "ts": "2026-09-04T14:10:00Z",
+                        "agent": "Codex2",
+                        "type": "progress",
+                        "task_id": "UNRELATED-TASK-2",
+                        "message": unrelated_pad,
+                        "event_id": f"{scenario}-other-2",
+                    }
+                ]
+                if scenario == "rejected_by_reopen":
+                    mid_batch.append(
+                        {
+                            "ts": "2026-09-04T14:20:00Z",
+                            "agent": "Claude",
+                            "type": "reopen",
+                            "task_id": task_id,
+                            "message": "Defect found; returning to owner.",
+                            "event_id": f"{scenario}-reopen-1",
+                        }
+                    )
+                elif scenario == "revoked_by_do_not_merge_note":
+                    mid_batch.append(
+                        {
+                            "ts": "2026-09-04T14:20:00Z",
+                            "agent": "Human/Ops",
+                            "type": "note",
+                            "task_id": task_id,
+                            "message": "Hold: do not merge this head.",
+                            "event_id": f"{scenario}-dnm-1",
+                        }
+                    )
+                elif scenario in (
+                    "revoked_by_blocker_then_resumed",
+                    "revoked_by_unresumed_blocker",
+                ):
+                    mid_batch.append(
+                        {
+                            "ts": "2026-09-04T14:20:00Z",
+                            "agent": "Codex",
+                            "type": "blocker",
+                            "task_id": task_id,
+                            "message": "Temporary CI lock error.",
+                            "event_id": f"{scenario}-blocker-1",
+                        }
+                    )
+                elif scenario == "reapproved_after_rejection":
+                    mid_batch.append(
+                        {
+                            "ts": "2026-09-04T14:20:00Z",
+                            "agent": "Claude",
+                            "type": "reopen",
+                            "task_id": task_id,
+                            "message": "First review rejected.",
+                            "event_id": f"{scenario}-reopen-1",
+                        }
+                    )
+                rotate_batch(mid_batch)
+
+                # Rotation 3 + active tail: 15 benign progress events (proving no
+                # recent-event cap hides the rotated approval/revocation) plus
+                # scenario resolution events.
+                tail_events: list[dict[str, object]] = [
+                    {
+                        "ts": f"2026-09-04T15:{idx:02d}:00Z",
+                        "agent": "Codex",
+                        "type": "progress",
+                        "task_id": task_id,
+                        "message": f"Benign follow-up note {idx}",
+                        "event_id": f"{scenario}-progress-{idx}",
+                    }
+                    for idx in range(15)
+                ]
+                if scenario == "revoked_by_do_not_merge_note":
+                    tail_events.append(
+                        integration_resume_event(
+                            ts="2026-09-04T15:30:00Z",
+                            event_id=f"{scenario}-resume-ignored",
+                        )
+                    )
+                elif scenario == "revoked_by_blocker_then_resumed":
+                    tail_events.append(
+                        integration_resume_event(
+                            ts="2026-09-04T15:30:00Z",
+                            event_id=f"{scenario}-resume-ok",
+                        )
+                    )
+                elif scenario == "reapproved_after_rejection":
+                    tail_events.append(
+                        approval_event(
+                            ts="2026-09-04T15:30:00Z",
+                            head_sha="b" * 40,
+                            event_id=f"{scenario}-approve-2",
+                        )
+                    )
+                rotate_batch(tail_events[:8])
+                with orchestrator_common.activity_audit_lock_file(
+                    log_path, shared=False
+                ):
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path, tail_events[8:]
+                    )
+
+                full_events = [
+                    entry
+                    for entry, _src, _ln in orchestrator_common.stream_logical_activity(
+                        log_path
+                    )
+                ]
+                full_record = gate.load_approval_record(task_id, events=full_events)
+                scoped_record = gate.load_approval_record(task_id, status_root=root)
+
+                self.assertEqual(scoped_record, full_record)
+                self.assertTrue(scoped_record.present)
+                self.assertFalse(scoped_record.scan_error)
+                if scenario == "approved_across_many_later_events":
+                    self.assertFalse(scoped_record.revoked)
+                    self.assertEqual(scoped_record.approved_at_text, "2026-09-04T14:00:00Z")
+                elif scenario == "rejected_by_reopen":
+                    self.assertTrue(scoped_record.revoked)
+                    self.assertEqual(scoped_record.revocation_type, "reopen")
+                    self.assertTrue(scoped_record.non_resumable_revocation)
+                elif scenario == "revoked_by_do_not_merge_note":
+                    self.assertTrue(scoped_record.revoked)
+                    self.assertEqual(scoped_record.revocation_type, "note:do_not_merge")
+                    self.assertTrue(scoped_record.non_resumable_revocation)
+                elif scenario == "revoked_by_blocker_then_resumed":
+                    self.assertFalse(scoped_record.revoked)
+                elif scenario == "revoked_by_unresumed_blocker":
+                    self.assertTrue(scoped_record.revoked)
+                    self.assertEqual(scoped_record.revocation_type, "blocker")
+                    self.assertFalse(scoped_record.non_resumable_revocation)
+                elif scenario == "reapproved_after_rejection":
+                    self.assertFalse(scoped_record.revoked)
+                    self.assertEqual(scoped_record.approved_head_sha, "b" * 40)
+                    self.assertEqual(scoped_record.approved_at_text, "2026-09-04T15:30:00Z")
+
+    def test_task_scoped_approval_lookup_fails_closed_on_malformed_unrelated_data(
+        self,
+    ) -> None:
+        for fault in ("malformed_json", "conflicting_event_id"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log_path = root / "ai-activity-log.jsonl"
+                with orchestrator_common.activity_audit_lock_file(
+                    log_path, shared=False
+                ):
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path,
+                        [
+                            approval_event(
+                                ts="2026-09-04T14:00:00Z",
+                                event_id="abc-approved-1",
+                            ),
+                            {
+                                "ts": "2026-09-04T14:01:00Z",
+                                "agent": "Codex",
+                                "type": "progress",
+                                "task_id": "UNRELATED-001",
+                                "message": "original unrelated payload",
+                                "event_id": "unrelated-ev-1",
+                            },
+                        ],
+                    )
+                    archive = orchestrator_common.rotate_activity_log_unlocked(
+                        log_path, max_bytes=1
+                    )
+                self.assertIsNotNone(archive)
+                if fault == "malformed_json":
+                    with log_path.open("ab") as handle:
+                        handle.write(b'{"task_id":"UNRELATED-999","bad":\n')
+                else:
+                    with orchestrator_common.activity_audit_lock_file(
+                        log_path, shared=False
+                    ):
+                        orchestrator_common.append_activity_log_entries_unlocked(
+                            log_path,
+                            [
+                                {
+                                    "ts": "2026-09-04T14:05:00Z",
+                                    "agent": "Codex",
+                                    "type": "progress",
+                                    "task_id": "UNRELATED-001",
+                                    "message": "tampered unrelated payload",
+                                    "event_id": "unrelated-ev-1",
+                                }
+                            ],
+                        )
+
+                record = gate.load_approval_record("ABC-001", status_root=root)
+
+                self.assertFalse(record.present)
+                self.assertTrue(record.scan_error)
+
+    def test_task_scoped_approval_lookup_omits_unrelated_payloads_from_sqlite_spool(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "ai-activity-log.jsonl"
+            large_unrelated = "UNRELATED-SPOOL-SENTINEL-" + ("Q" * 4096)
+
+            for batch_idx in range(3):
+                batch: list[dict[str, object]] = [
+                    {
+                        "ts": f"2026-09-04T14:{batch_idx:02d}:{row_idx:02d}Z",
+                        "agent": "Codex",
+                        "type": "progress",
+                        "task_id": f"UNRELATED-{batch_idx}",
+                        "message": large_unrelated,
+                        "event_id": f"unrelated-{batch_idx}-{row_idx}",
+                    }
+                    for row_idx in range(25)
+                ]
+                if batch_idx == 1:
+                    batch.append(
+                        approval_event(
+                            ts="2026-09-04T14:01:59Z",
+                            event_id="abc-approval-target",
+                        )
+                    )
+                with orchestrator_common.activity_audit_lock_file(
+                    log_path, shared=False
+                ):
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path, batch
+                    )
+                    if batch_idx < 2:
+                        orchestrator_common.rotate_activity_log_unlocked(
+                            log_path, max_bytes=1
+                        )
+
+            spool_stats: list[dict[str, object]] = []
+            original_replay = orchestrator_common._replay_logical_activity_snapshot
+
+            def spy_replay(conn, on_collapse):
+                payloads = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT payload FROM logical_entries ORDER BY sequence"
+                    )
+                ]
+                seen_count = conn.execute(
+                    "SELECT COUNT(*) FROM seen_events"
+                ).fetchone()[0]
+                db_bytes = (
+                    conn.execute("PRAGMA page_count").fetchone()[0]
+                    * conn.execute("PRAGMA page_size").fetchone()[0]
+                )
+                spool_stats.append(
+                    {
+                        "payloads": payloads,
+                        "seen_count": seen_count,
+                        "db_bytes": db_bytes,
+                    }
+                )
+                yield from original_replay(conn, on_collapse)
+
+            with mock.patch.object(
+                orchestrator_common,
+                "_replay_logical_activity_snapshot",
+                side_effect=spy_replay,
+            ):
+                list(orchestrator_common.stream_logical_activity(log_path))
+                record = gate.load_approval_record("ABC-001", status_root=root)
+
+            self.assertTrue(record.present)
+            self.assertFalse(record.revoked)
+            self.assertEqual(len(spool_stats), 2)
+            full_spool, scoped_spool = spool_stats
+            self.assertEqual(len(full_spool["payloads"]), 76)
+            self.assertEqual(len(scoped_spool["payloads"]), 1)
+            self.assertEqual(scoped_spool["seen_count"], 76)
+            self.assertLess(scoped_spool["db_bytes"], full_spool["db_bytes"])
+            self.assertNotIn("UNRELATED-SPOOL-SENTINEL", scoped_spool["payloads"][0])
+
 
 class PrematureMergeRegressionTests(unittest.TestCase):
     """Recorded state from the three premature 2026-07-26 auto-merges.
