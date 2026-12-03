@@ -415,40 +415,40 @@ class MeetingTriggers:
             return True
         return bool(self._convened_entries(snapshots, persona, key))
 
-    def _resolve_key(self, ctx: dict[str, Any], key: str) -> tuple[str | None, list[str]]:
-        """The idempotency key to open under, or None when the meeting counts as held.
+    def _resolve_key(self, ctx: dict[str, Any], key: str) -> tuple[str | None, list[str], bool]:
+        """The idempotency key to open under, or None when the meeting counts as held or exhausted.
 
-        Returns ``(key, earlier_not_held_meeting_ids)``.
+        Returns ``(key, earlier_not_held_meeting_ids, already_held)``.
         """
         persona, snapshots = ctx["persona"], ctx["snapshots"]
         not_held: list[str] = []
         for attempt in range(MAX_MEETING_REPLACEMENTS + 1):
             candidate = key if attempt == 0 else f"{key}:retry-{attempt}"
             if (str(persona.get("tenant_id") or ""), candidate) in self._convened_keys:
-                return None, not_held
+                return None, not_held, True
             entries = self._convened_entries(snapshots, persona, candidate)
             for old in (ctx.get("key_aliases") or {}).get(key, ()):
                 entries += self._convened_entries(snapshots, persona, old if attempt == 0 else f"{old}:retry-{attempt}")
             if not entries:
-                return candidate, not_held
+                return candidate, not_held, False
             failed = self._not_held(persona, entries)
             if not failed:
-                return None, not_held
+                return None, not_held, True
             not_held.extend(failed)
-        return None, not_held
+        return None, not_held, False
 
     def _convene(self, ctx: dict[str, Any], meeting_type: str, trigger: str, topic: str, key: str, **body: Any) -> dict | None:
         """Open one meeting inside the budgets; a refusal is recorded with its reason, never raised."""
         persona, record, cfg = ctx["persona"], ctx["record"], self.config
         label = {"meeting_type": meeting_type, "trigger": trigger, "idempotency_key": key}
-        resolved, not_held = self._resolve_key(ctx, key)
+        resolved, not_held, already_held = self._resolve_key(ctx, key)
         released = ctx.setdefault("released_meetings", set())
         released.update(not_held)  # a meeting that never ran does not spend the weekly budget
         for meeting_id in not_held:
             record.setdefault("not_held", []).append(
                 {**label, "meeting_id": meeting_id, "reason": "execution_failed_recovery_exhausted"})
         if resolved is None:
-            record["not_fired"].append({**label, "reason": "already_convened" if not not_held else "replacement_budget_spent"})
+            record["not_fired"].append({**label, "reason": "already_convened" if already_held else "replacement_budget_spent"})
             return None
         key = label["idempotency_key"] = resolved
         today = ctx["today"].isoformat()
@@ -987,19 +987,61 @@ class MeetingTriggers:
         proposals = (cycle.get("output") or {}).get("proposals") or []
         decisions = cycle.get("decisions") or []
         tenant_id = str(ctx["persona"].get("tenant_id") or "")
-        seen_in_cycle: set[tuple[str, str | None, str]] = set()
+        pid = ctx["persona"]["persona_id"]
+        packet_id = ctx["packet"]["packet_id"]
+
+        resolved_items: list[tuple[
+            int,
+            Mapping[str, Any],
+            Mapping[str, Any],
+            str,
+            list[str],
+            str,
+            str | None,
+            str | None,
+            Any,
+            str | None,
+            tuple[str, str | None, str] | None,
+        ]] = []
+        sig_counts: dict[tuple[str, str | None, str], int] = {}
         for index, proposal in enumerate(proposals):
             if proposal.get("kind") != "consult_request":
                 continue
             params = proposal.get("parameters") or {}
-            pid = ctx["persona"]["persona_id"]
-            key = _key("request", tenant_id, ctx["packet"]["packet_id"], index)
+            key = _key("request", tenant_id, packet_id, index)
             refs = _permitted_refs(proposal, cycle, tenant_id=tenant_id)
             action, mtype, subject_ref, detail = _resolve_request_target(
                 params, refs, cycle, observe or {}, tenant_id
             )
             if action == "skip":
                 continue  # a gate-panel consult request (e.g. harness patch) stays with its own loop
+            if action == "open" and mtype is not None:
+                question = params.get("question") if isinstance(params.get("question"), str) else ""
+                topic = (" ".join(question.split()) or str(params.get("topic") or proposal.get("reason") or ""))[:500] \
+                    or f"{mtype} requested by {pid}"
+                norm_subject = subject_ref.strip() if isinstance(subject_ref, str) and subject_ref.strip() else None
+                dedupe_sig: tuple[str, str | None, str] | None = (mtype, norm_subject, topic)
+                sig_counts[dedupe_sig] = sig_counts.get(dedupe_sig, 0) + 1
+            else:
+                topic = None
+                dedupe_sig = None
+            resolved_items.append((index, proposal, params, key, refs, action, mtype, subject_ref, detail, topic, dedupe_sig))
+
+        # When identical proposals appear more than once in the same packet, check whether any
+        # duplicate index is already held (in-memory or in retained snapshots) so replaying the
+        # packet never opens a second meeting under a different proposal-index idempotency key.
+        held_sig_index: dict[tuple[str, str | None, str], int] = {}
+        for index, _, _, key, _, action, _, _, _, _, dedupe_sig in resolved_items:
+            if action != "open" or dedupe_sig is None or sig_counts.get(dedupe_sig, 0) < 2:
+                continue
+            if dedupe_sig in held_sig_index:
+                continue
+            resolved_key, _, already_held = self._resolve_key(ctx, key)
+            if resolved_key is None and already_held:
+                held_sig_index[dedupe_sig] = index
+
+        seen_in_cycle: set[tuple[str, str | None, str]] = set()
+        for index, proposal, params, key, refs, action, mtype, subject_ref, detail, topic, dedupe_sig in resolved_items:
             if action == "refuse":
                 reason = str(detail)
                 ctx["record"]["refused"].append({
@@ -1017,11 +1059,8 @@ class MeetingTriggers:
                 if index < len(decisions):
                     decisions[index].update(status="meeting_refused", reason=reason)
                 continue
-            question = params.get("question") if isinstance(params.get("question"), str) else ""
-            topic = (" ".join(question.split()) or str(params.get("topic") or proposal.get("reason") or ""))[:500] \
-                or f"{mtype} requested by {pid}"
-            dedupe_sig = (mtype, subject_ref, topic)
-            if dedupe_sig in seen_in_cycle:
+            assert dedupe_sig is not None and topic is not None and mtype is not None
+            if dedupe_sig in seen_in_cycle or (dedupe_sig in held_sig_index and held_sig_index[dedupe_sig] != index):
                 ctx["record"]["refused"].append({
                     "meeting_type": mtype,
                     "trigger": "persona_consult_request",
@@ -1065,6 +1104,8 @@ class MeetingTriggers:
                     fail_reason = ctx["record"]["not_fired"][-1]["reason"]
                 else:
                     fail_reason = "already_convened"
+                if fail_reason in {"already_convened", "replacement_budget_spent"}:
+                    seen_in_cycle.add(dedupe_sig)
                 if fail_reason == "already_convened" and mtype == "MT-2":
                     _record_covered_mt2_targets(ctx, proposal, subject_ref, refs)
                 outcome = {

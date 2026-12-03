@@ -1408,6 +1408,238 @@ def test_consult_request_patch_and_window_coverage_persists_across_days_restarts
     assert any(r["trigger"] == "harness_patch:p-1" for r in rec_ref["refused"])
 
 
+def test_duplicate_consult_request_replay_is_idempotent_across_same_instance_restart_redrive_and_distinct():
+    def _dup_packet(packet_id="p-dup", extra_proposals=()):
+        props = [
+            {"kind": "consult_request", "reason": "r", "parameters": {"meeting_type": "MT-2", "question": "Same Q?"}},
+            {"kind": "consult_request", "reason": "r", "parameters": {"meeting_type": "MT-2", "question": "Same Q?"}},
+            *extra_proposals,
+        ]
+        return {
+            "packet_id": packet_id,
+            "persona_cycle": {
+                "output": {"proposals": props},
+                "decisions": [{"kind": "consult_request", "status": "requires_owner_gate"} for _ in props],
+            },
+        }
+
+    def _snap(pkt, rec, snap_id=None):
+        return {
+            snap_id or pkt["packet_id"]: {
+                "packet_id": pkt["packet_id"],
+                "tenant_id": "t1",
+                "persona_ids": ["persona-b"],
+                "persona_cycle": {"output": pkt["persona_cycle"]["output"], "meetings": rec},
+            }
+        }
+
+    # 1. Exact R3 reproducer: duplicate MT-2 consult_request replayed same-instance and after restart/snapshot.
+    pkt = _dup_packet("p-dup")
+    op1 = Opener()
+    t1 = triggers(op1, day=at_weekday(6))
+    rec1 = run(t1, packet=pkt)
+    assert len(op1.calls) == 1
+    assert [(r["status"], r.get("reason")) for r in rec1["requests"]] == [
+        ("meeting_opened", None),
+        ("meeting_refused", "duplicate_consult_request"),
+    ]
+
+    # Same-instance replay: 0 additional opener calls, index 0 already_convened, index 1 duplicate_consult_request.
+    rec_same = run(t1, packet=_dup_packet("p-dup"))
+    assert len(op1.calls) == 1 and rec_same["convened"] == []
+    assert [(r["status"], r.get("reason")) for r in rec_same["requests"]] == [
+        ("meeting_refused", "already_convened"),
+        ("meeting_refused", "duplicate_consult_request"),
+    ]
+
+    # Fresh instance + retained snapshot replay: 0 opener calls.
+    snaps = _snap(pkt, rec1)
+    op_restart = Opener()
+    rec_restart = run(triggers(op_restart, day=at_weekday(6)), packet=_dup_packet("p-dup"), snapshots=snaps)
+    assert len(op_restart.calls) == 0 and rec_restart["convened"] == []
+    assert [(r["status"], r.get("reason")) for r in rec_restart["requests"]] == [
+        ("meeting_refused", "already_convened"),
+        ("meeting_refused", "duplicate_consult_request"),
+    ]
+
+    # 2. Out-of-order held duplicate (index 0 transiently failed on run 1, index 1 opened):
+    #    replaying (same-instance and after restart) must NOT open index 0 under a second idempotency key.
+    class _FailFirstOpener:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, **kw):
+            self.calls.append(kw)
+            if len(self.calls) == 1:
+                err = RuntimeError("transient")
+                err.status_code = 500
+                raise err
+            return {"meeting_id": f"m-ooo-{len(self.calls)}", "status": "convened"}
+
+    op_ooo = _FailFirstOpener()
+    t_ooo = triggers(op_ooo, day=at_weekday(6))
+    pkt_ooo = _dup_packet("p-dup-ooo")
+    rec_ooo = run(t_ooo, packet=pkt_ooo)
+    assert len(op_ooo.calls) == 2 and len(rec_ooo["convened"]) == 1
+    assert [(r["status"], r.get("reason")) for r in rec_ooo["requests"]] == [
+        ("meeting_refused", "owner_http_500"),
+        ("meeting_opened", None),
+    ]
+    rec_ooo_same = run(t_ooo, packet=_dup_packet("p-dup-ooo"))
+    assert len(op_ooo.calls) == 2 and rec_ooo_same["convened"] == []
+    assert [(r["status"], r.get("reason")) for r in rec_ooo_same["requests"]] == [
+        ("meeting_refused", "duplicate_consult_request"),
+        ("meeting_refused", "already_convened"),
+    ]
+    op_ooo_restart = Opener()
+    rec_ooo_restart = run(
+        triggers(op_ooo_restart, day=at_weekday(6)),
+        packet=_dup_packet("p-dup-ooo"),
+        snapshots=_snap(pkt_ooo, rec_ooo),
+    )
+    assert len(op_ooo_restart.calls) == 0 and rec_ooo_restart["convened"] == []
+    assert [(r["status"], r.get("reason")) for r in rec_ooo_restart["requests"]] == [
+        ("meeting_refused", "duplicate_consult_request"),
+        ("meeting_refused", "already_convened"),
+    ]
+
+    # 3. Dead-letter redrive works once on index 0 without letting index 1 open a second meeting,
+    #    post-redrive replay stays idempotent (already_convened), and replacement_budget_spent blocks index 1 too.
+    class _PrefixedOpener:
+        def __init__(self, prefix):
+            self.prefix, self.calls = prefix, []
+
+        def __call__(self, **kw):
+            self.calls.append(kw)
+            return {"meeting_id": f"{self.prefix}-{len(self.calls)}", "status": "convened"}
+
+    m1_id = rec1["convened"][0]["meeting_id"]
+    m1_key = rec1["convened"][0]["idempotency_key"]
+    op_dl = _PrefixedOpener("m-r1")
+    t_dl = MeetingTriggers(
+        config=MeetingTriggerConfig(),
+        opener=op_dl,
+        reader=_reader({m1_id: {"status": "dead_letter", "recovery_exhausted": True}}),
+        now=lambda: at_weekday(6),
+    )
+    rec_dl = run(t_dl, packet=_dup_packet("p-dup"), snapshots=snaps)
+    assert len(op_dl.calls) == 1
+    assert op_dl.calls[0]["idempotency_key"] == f"{m1_key}:retry-1"
+    assert [(r["status"], r.get("reason")) for r in rec_dl["requests"]] == [
+        ("meeting_opened", None),
+        ("meeting_refused", "duplicate_consult_request"),
+    ]
+
+    # Replay after healthy retry-1 (both dead-lettered run 1 and healthy run 2 in snapshots): 0 opener calls.
+    snaps_after_redrive = {**snaps, **_snap(pkt, rec_dl, snap_id="p-dup-r1")}
+    m2_id = rec_dl["convened"][0]["meeting_id"]
+    op_after_redrive = Opener()
+    t_after_redrive = MeetingTriggers(
+        config=MeetingTriggerConfig(),
+        opener=op_after_redrive,
+        reader=_reader({
+            m1_id: {"status": "dead_letter", "recovery_exhausted": True},
+            m2_id: {"status": "completed"},
+        }),
+        now=lambda: at_weekday(6),
+    )
+    rec_after_redrive = run(t_after_redrive, packet=_dup_packet("p-dup"), snapshots=snaps_after_redrive)
+    assert len(op_after_redrive.calls) == 0 and rec_after_redrive["convened"] == []
+    assert [(r["status"], r.get("reason")) for r in rec_after_redrive["requests"]] == [
+        ("meeting_refused", "already_convened"),
+        ("meeting_refused", "duplicate_consult_request"),
+    ]
+
+    # Exhausting MAX_MEETING_REPLACEMENTS on index 0 must NOT allow duplicate index 1 to bypass the cap.
+    snaps_exhausted = dict(snaps_after_redrive)
+    op_r2 = _PrefixedOpener("m-r2")
+    t_r2 = MeetingTriggers(
+        config=MeetingTriggerConfig(),
+        opener=op_r2,
+        reader=_reader({
+            m1_id: {"status": "dead_letter", "recovery_exhausted": True},
+            m2_id: {"status": "dead_letter", "recovery_exhausted": True},
+        }),
+        now=lambda: at_weekday(6),
+    )
+    rec_r2 = run(t_r2, packet=_dup_packet("p-dup"), snapshots=snaps_exhausted)
+    assert len(op_r2.calls) == 1 and op_r2.calls[0]["idempotency_key"] == f"{m1_key}:retry-2"
+    m3_id = rec_r2["convened"][0]["meeting_id"]
+    snaps_exhausted.update(_snap(pkt, rec_r2, snap_id="p-dup-r2"))
+    op_cap = Opener()
+    t_cap = MeetingTriggers(
+        config=MeetingTriggerConfig(),
+        opener=op_cap,
+        reader=_reader({
+            m1_id: {"status": "dead_letter", "recovery_exhausted": True},
+            m2_id: {"status": "dead_letter", "recovery_exhausted": True},
+            m3_id: {"status": "dead_letter", "recovery_exhausted": True},
+        }),
+        now=lambda: at_weekday(6),
+    )
+    rec_cap = run(t_cap, packet=_dup_packet("p-dup"), snapshots=snaps_exhausted)
+    assert len(op_cap.calls) == 0 and rec_cap["convened"] == []
+    assert [(r["status"], r.get("reason")) for r in rec_cap["requests"]] == [
+        ("meeting_refused", "replacement_budget_spent"),
+        ("meeting_refused", "duplicate_consult_request"),
+    ]
+
+    # 4. Legitimately refused request (never opened) retries cleanly once budget recovers, still opening only once.
+    pkt_ref = _dup_packet("p-dup-ref")
+    op_fail = Opener(refuse="meeting_budget_exhausted")
+    rec_fail = run(triggers(op_fail, day=at_weekday(6)), packet=pkt_ref)
+    assert rec_fail["convened"] == []
+    op_recover = Opener()
+    rec_recover = run(
+        triggers(op_recover, day=at_weekday(6)),
+        packet=_dup_packet("p-dup-ref"),
+        snapshots=_snap(pkt_ref, rec_fail),
+    )
+    assert len(op_recover.calls) == 1
+    assert [(r["status"], r.get("reason")) for r in rec_recover["requests"]] == [
+        ("meeting_opened", None),
+        ("meeting_refused", "duplicate_consult_request"),
+    ]
+
+    # 5. Distinct request in the same packet is NOT suppressed on replay when earlier duplicate is already_convened.
+    extra = ({"kind": "consult_request", "reason": "r2", "parameters": {"meeting_type": "MT-2", "question": "Different Q?"}},)
+    pkt_mix = _dup_packet("p-dup-distinct", extra_proposals=extra)
+    op_m1 = Opener()
+    rec_m1 = run(triggers(op_m1, day=at_weekday(6), max_meetings_per_cycle=1), packet=pkt_mix)
+    assert len(op_m1.calls) == 1
+    assert [(r["status"], r.get("reason")) for r in rec_m1["requests"]] == [
+        ("meeting_opened", None),
+        ("meeting_refused", "duplicate_consult_request"),
+        ("meeting_refused", "cycle_meeting_budget_spent"),
+    ]
+    snaps_m = _snap(pkt_mix, rec_m1, snap_id="p-dup-distinct-1")
+    op_m2 = Opener()
+    rec_m2 = run(
+        triggers(op_m2, day=at_weekday(6), max_meetings_per_cycle=1),
+        packet=_dup_packet("p-dup-distinct", extra_proposals=extra),
+        snapshots=snaps_m,
+    )
+    assert len(op_m2.calls) == 1 and op_m2.calls[0]["topic"] == "Different Q?"
+    assert [(r["status"], r.get("reason")) for r in rec_m2["requests"]] == [
+        ("meeting_refused", "already_convened"),
+        ("meeting_refused", "duplicate_consult_request"),
+        ("meeting_opened", None),
+    ]
+    snaps_m.update(_snap(pkt_mix, rec_m2, snap_id="p-dup-distinct-2"))
+    op_m3 = Opener()
+    rec_m3 = run(
+        triggers(op_m3, day=at_weekday(6), max_meetings_per_cycle=1),
+        packet=_dup_packet("p-dup-distinct", extra_proposals=extra),
+        snapshots=snaps_m,
+    )
+    assert len(op_m3.calls) == 0 and rec_m3["convened"] == []
+    assert [(r["status"], r.get("reason")) for r in rec_m3["requests"]] == [
+        ("meeting_refused", "already_convened"),
+        ("meeting_refused", "duplicate_consult_request"),
+        ("meeting_refused", "already_convened"),
+    ]
+
+
 @pytest.mark.parametrize("params_extra", [
     {"continue_ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910"},
     {"continue_series": True},
