@@ -3166,8 +3166,13 @@ def test_prior_governed_lessons_are_a_bounded_id_only_readback_with_a_human_next
     results.append({"lesson_candidate_id": "lc-done", "status": "merged"})
     waiting = c.lesson_endorsement_waiting({"status": "completed", "results": results}, "p-prior")
     assert waiting["pending_count"] == 12 and waiting["human_endorsement_required_count"] == 12
+    assert waiting["non_human_pending_count"] == 0 and waiting["truncated"] is True
     assert len(waiting["candidate_ids"]) == c.MAX_WAITING_LESSON_IDS and "lc-x" not in waiting["candidate_ids"]
-    assert "request_input" in waiting["next_action"] and waiting["source_packet_id"] == "p-prior"
+    assert len(waiting["candidates"]) == c.MAX_WAITING_LESSON_IDS
+    assert all(set(row) == {"lesson_candidate_id", "status", "reason"} for row in waiting["candidates"])
+    assert "Trade Journal review" in waiting["next_action"]
+    assert "never use meeting_action.request_input" in waiting["next_action"]
+    assert waiting["source_packet_id"] == "p-prior"
     assert c.lesson_endorsement_waiting({"status": "unavailable", "results": []}, "p") is None
     assert c.lesson_endorsement_waiting({"status": "completed", "results": [{"lesson_candidate_id": "a", "status": "merged"}]}, "p") is None
     observe = {}
@@ -3176,6 +3181,132 @@ def test_prior_governed_lessons_are_a_bounded_id_only_readback_with_a_human_next
                          "persona_cycle": {"lesson_governance": {"status": "completed", "results": results[:2]}}}}
     c.PersonaCycleController._observe_prior_lessons(persona, observe, snaps)
     assert observe["lesson_endorsement_waiting"]["candidate_ids"] == ["lc-0", "lc-1"]
+    assert observe["lesson_endorsement_waiting"]["source_recorded_at"] == "2026-12-02"
     other = {}
     c.PersonaCycleController._observe_prior_lessons({"tenant_id": "t2", "persona_id": "persona-a"}, other, snaps)
     assert other == {}
+
+
+def test_prior_governed_lessons_handles_mixed_identical_absent_and_stale_unavailable_faithfully():
+    from services.persona import persona_cycle_controller as c
+    persona = {"tenant_id": "t1", "persona_id": "persona-a"}
+
+    # Absent prior governance -> omitted, nothing fabricated.
+    obs_absent = {}
+    c.PersonaCycleController._observe_prior_lessons(persona, obs_absent, {})
+    assert obs_absent == {}
+
+    # Mixed backlog (human-only + researchable/non-human) surfaces both counts, reasons and Trade Journal guidance.
+    mixed_results = [
+        {"lesson_candidate_id": "lc-h1", "status": "skipped", "reason": "human_endorsement_required"},
+        {"lesson_candidate_id": "lc-h2", "status": "skipped", "reason": "human_endorsement_required"},
+        {"lesson_candidate_id": "lc-r1", "status": "deferred", "reason": "insufficient_supporting_episodes"},
+    ]
+    snap1 = {"packet_id": "p-day1", "tenant_id": "t1", "persona_ids": ["persona-a"], "created_at": "2026-12-01T10:00:00Z",
+             "persona_cycle": {"phase": "terminal", "lesson_governance": {"status": "completed", "results": mixed_results}}}
+    snap2 = {"packet_id": "p-day2", "tenant_id": "t1", "persona_ids": ["persona-a"], "created_at": "2026-12-02T10:00:00Z",
+             "persona_cycle": {"phase": "terminal", "lesson_governance": {"status": "completed", "results": mixed_results}}}
+    obs_mixed = {}
+    c.PersonaCycleController._observe_prior_lessons(persona, obs_mixed, {"p-day1": snap1, "p-day2": snap2})
+    w = obs_mixed["lesson_endorsement_waiting"]
+    assert w["pending_count"] == 3 and w["human_endorsement_required_count"] == 2 and w["non_human_pending_count"] == 1
+    assert w["human_endorsement_candidate_ids"] == ["lc-h1", "lc-h2"]
+    assert w["identical_to_previous"] is True and w["source_packet_id"] == "p-day2"
+    assert "Trade Journal" in w["next_action"] and "mixed:" in w["next_action"]
+
+    # CaseFile anchors expose IDs/reasons/routes without private content, plus submitted-vs-adopted work fields.
+    obs_mixed["meeting_actions"] = {
+        "runnable": [],
+        "verified_results": [{
+            "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910",
+            "revision": 1,
+            "state": "submitted",
+            "review_status": "submitted",
+            "accepted": False,
+            "owner": "persona-a",
+            "assignee": "persona-a",
+            "assignee_kind": "persona",
+            "meeting_id": "mtg-e585f6a827ede4d4",
+            "meeting_type": "MT-2",
+            "subject_ref": "persona:persona-a",
+            "deliverable": "Baseline lookup note",
+            "next_review": "Next MT-2 optimisation review for persona-a",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1", "checksum": "c1", "excerpt": "Measured window"}],
+        }],
+    }
+    case = c._action_case_file({"groups": {"facts": {"items": [], "status": "empty"}}, "budgets": {}}, obs_mixed)
+    items = {i["item_id"]: i for i in case["groups"]["facts"]["items"]}
+    assert "facts:lesson_candidate_status:lc-h1" in items
+    assert items["facts:lesson_candidate_status:lc-h1"]["subject_fields"]["next_owner_route"] == "operator_trade_journal_review"
+    assert items["facts:lesson_candidate_status:lc-r1"]["subject_fields"]["next_owner_route"] == "persona_research_or_owner_followup"
+    assert "private content not shared" in items["facts:lesson_candidate_status:lc-h1"]["excerpt"]
+    work_item = items["facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910"]
+    assert work_item["subject_fields"]["meeting_type"] == "MT-2"
+    assert work_item["subject_fields"]["subject_ref"] == "persona:persona-a"
+    assert work_item["subject_fields"]["awaiting_chair_review"] is True
+    assert "[awaiting_chair_review; not_adopted]" in work_item["excerpt"]
+
+    # Latest unavailable governance does NOT silently serve stale older candidates or fabricate IDs.
+    snap3_unavail = {"packet_id": "p-day3", "tenant_id": "t1", "persona_ids": ["persona-a"], "created_at": "2026-12-03T10:00:00Z",
+                     "persona_cycle": {"phase": "terminal", "lesson_governance": {"status": "unavailable", "reason": "memory_timeout", "results": []}}}
+    obs_stale = {}
+    c.PersonaCycleController._observe_prior_lessons(persona, obs_stale, {"p-day2": snap2, "p-day3": snap3_unavail})
+    assert obs_stale["lesson_endorsement_waiting"]["status"] == "unavailable"
+    assert obs_stale["lesson_endorsement_waiting"]["source_packet_id"] == "p-day3"
+    assert "candidate_ids" not in obs_stale["lesson_endorsement_waiting"]
+
+
+def test_lesson_candidate_cannot_use_meeting_action_request_input_and_today_govern_reaches_next_turn(system):
+    from services.persona.meeting_triggers import MeetingTriggerConfig, MeetingTriggers
+    controller, state, owner, _ = system
+    persona = next(p for p in owner.list_json() if p["persona_id"] == "persona-cycle-test")
+    opened = []
+
+    class _FourHumanLessons:
+        def stage(self, *_a, **_kw):
+            return {"status": "completed", "staged": []}
+
+        def convert(self, *_a, **_kw):
+            return []
+
+        def govern(self, *_a, **_kw):
+            return {
+                "status": "completed",
+                "results": [
+                    {"lesson_candidate_id": f"lc-human-{i}", "status": "skipped", "reason": "human_endorsement_required"}
+                    for i in range(4)
+                ],
+            }
+
+    controller.lesson_cycle = _FourHumanLessons()
+    controller.meeting_triggers = MeetingTriggers(
+        config=MeetingTriggerConfig(),
+        opener=lambda **kw: opened.append(kw) or {"meeting_id": f"m-{len(opened)}", "status": "convened"},
+        now=lambda: datetime(2026, 11, 22, 10, tzinfo=timezone.utc),  # Sunday: no MT-1/MT-3
+    )
+    # Day 1: post-turn govern produces 4 human-only pending lessons -> NO MT-2 auto-opened today.
+    p1 = controller.consume_run(persona, "job-1", run(101))
+    assert p1["persona_cycle"]["failure_reason"] is None
+    assert not [c for c in opened if c.get("meeting_type") == "MT-2"]
+    assert any(n.get("meeting_type") == "MT-2" and n.get("reason") == "lesson_backlog_for_persona_prompt"
+               for n in p1["persona_cycle"]["meetings"]["not_fired"])
+
+    # Day 2: yesterday's govern result reaches today's Observe/CaseFile prompt before the model turn.
+    # Also prove a bogus meeting_action.request_input targeting a lesson candidate ID is REJECTED (Research tickets only).
+    state["answer"] = {
+        "orient": "Four human-only lesson candidates await review.",
+        "proposals": [{
+            "kind": "meeting_action",
+            "reason": "Ask human to endorse lesson lc-human-0",
+            "evidence_refs": [],
+            "case_file_item_ids": ["facts:lesson_candidate_status:lc-human-0"],
+            "parameters": {"ticket_id": "lc-human-0", "action": "request_input", "missing_requirement": "Endorse lesson"},
+        }],
+    }
+    p2 = controller.consume_run(persona, "job-1", run(102))
+    prompt2 = state["prompts"][persona["persona_id"]]
+    assert "lesson_endorsement_waiting" in prompt2 and "lc-human-0" in prompt2
+    assert "facts:lesson_candidate_status:lc-human-0" in prompt2
+    assert p2["persona_cycle"]["decisions"][0]["status"] == "rejected"
+    assert p2["persona_cycle"]["decisions"][0]["reason"] == "assigned_ticket_and_citation_required"
+    assert not [c for c in opened if c.get("meeting_type") == "MT-2"]

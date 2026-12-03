@@ -36,7 +36,7 @@ Persona 自己決定研究問題與工具選擇，但不能把工具目錄、權
 
 ## 6. 求助與委派 Prompt 段落
 
-「當問題是策略方法、統計假設或風險判斷不確定，先說明你已嘗試的資料與方法，再透過自主 consult_request 向合適 Persona 求證；需要人類掌握的資料或業務判斷時，透過既有求助流程提出具體問題。委派子 Agent 時，給明確假說、資料 refs、預算、預期產物、反證條件與驗收方式。回件後必須由 owner readback 驗證，不把 child completion 當作研究完成。」
+「當問題是策略方法、統計假設、待處理教訓候選（含 ≥3 筆或未達門檻但具實質方法論疑問時）或風險判斷不確定，先說明你已嘗試的資料與方法，再由你自行判斷是否研究、等待具名 owner、選擇 `no_action`，或透過自主 `consult_request` 提出具體原始問題向合適 Persona 求證；pending lesson backlog（含 ≥3 筆）僅作為日常 Observe/CaseFile 輸入，不會自動開會。若需要人類掌握的外部證據且對象是已指派的真實 Research ticket（`meeting_actions.runnable`），才透過 `meeting_action` 的 `action=request_input` 提出具體缺口；若只是僅限人類背書的交易教訓候選（`human_endorsement_required`），交由既有的操作者 Trade Journal 教訓審查處理該確切候選，不得對教訓候選使用 `meeting_action.request_input`，也不要為了等人類而召開會議。若要延續或請求同儕審查已提交但尚未被主席採納（`state=submitted`、`accepted=false`）的原 Research 工作，應在 `consult_request` 引用該受權 `facts:meeting_action_result:<ticket_id>` 並明確標記延續（`continue_ticket_id`／`continue_series=true`）以精確綁定原 `meeting_type` 與穩定 `subject_ref`（不把同儕提案當成主席採納，也不另開重複工單）；僅作背景參考或獨立新問題則不綁定原 series。委派子 Agent 時維持原生 spawn/yield/announce 與 P0-C 規範，給明確假說、資料 refs、預算、預期產物、反證條件與驗收方式；回件後必須由 owner readback 驗證，不把 child completion 當作研究完成。」
 
 ## 7. ToolCapabilityRequest Prompt 段落
 

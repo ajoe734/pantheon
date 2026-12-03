@@ -89,28 +89,72 @@ def _action_case_file(case, observe):
             assignee = row.get("assignee") or row.get("owner") or ""
             ev_text = "; ".join(r["excerpt"] for r in row.get("evidence_refs", []) if r.get("excerpt"))
             if key == "verified_results":
-                excerpt = f"[{review_status}; {assignee_kind}:{assignee}] {row['deliverable']}"
+                excerpt = f"[{review_status}; {assignee_kind}:{assignee}]"
+                if not row.get("accepted"):
+                    excerpt += " [awaiting_chair_review; not_adopted]"
+                excerpt += f" {row['deliverable']}"
                 if ev_text:
                     excerpt += f" — {ev_text}"
             else:
                 excerpt = row["deliverable"] + (f" — {ev_text}" if ev_text else "")
                 if row["state"] == "returned" or row.get("prior_submission"):
                     excerpt = "[returned; prior work requires correction] " + excerpt
+            sf = {
+                k: row[k] for k in (
+                    "ticket_id", "revision", "state", "review_status", "accepted",
+                    "owner", "assignee", "assignee_kind", "accountable_persona_id",
+                    "reviewer_id", "review_decision",
+                    "acceptance_criterion", "prior_submission", "return_feedback_unavailable",
+                    "reviewer_sources",
+                    "meeting_id", "meeting_type", "subject_ref", "next_review",
+                    "human_input", "source_unavailable",
+                    "original_source_unavailable", "missing_sources",
+                ) if k in row}
+            if key == "verified_results":
+                sf["awaiting_chair_review"] = bool(row.get("state") == "submitted" and not row.get("accepted"))
             items.append({"item_id": f"facts:{kind}:{row['ticket_id']}", "group": "facts",
                 "kind": kind, "source_owner": "research-svc", "source_id": row["ticket_id"],
                 "excerpt": excerpt[:400], "retrieval_score": None,
-                "retrieval_mode": "owner_link", "subject_fields": {
-                    k: row[k] for k in (
-                        "ticket_id", "revision", "state", "review_status", "accepted",
-                        "owner", "assignee", "assignee_kind", "accountable_persona_id",
-                        "reviewer_id", "review_decision",
-                        "acceptance_criterion", "prior_submission", "return_feedback_unavailable",
-                        "reviewer_sources",
-                        "meeting_id", "subject_ref", "human_input", "source_unavailable",
-                        "original_source_unavailable", "missing_sources",
-                    ) if k in row},
+                "retrieval_mode": "owner_link", "subject_fields": sf,
                 "evidence_refs": [{k: r[k] for k in ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id") if k in r}
                                   for r in row["evidence_refs"]]})
+    waiting = observe.get("lesson_endorsement_waiting")
+    if isinstance(waiting, Mapping) and isinstance(waiting.get("candidates"), list):
+        source_pkt = str(waiting.get("source_packet_id") or "")
+        recorded_at = waiting.get("source_recorded_at")
+        for cand in waiting["candidates"][:MAX_WAITING_LESSON_IDS]:
+            if not isinstance(cand, Mapping) or not cand.get("lesson_candidate_id"):
+                continue
+            cid = str(cand["lesson_candidate_id"])
+            status = str(cand.get("status") or "")
+            reason = str(cand.get("reason") or "")
+            human_only = reason == "human_endorsement_required"
+            route = ("operator Trade Journal review" if human_only
+                     else "persona research or owner follow-up")
+            excerpt = (f"Pending lesson candidate {cid}: {status}"
+                       + (f" ({reason})" if reason else "")
+                       + f"; next={route}; private content not shared.")
+            sf = {
+                "lesson_candidate_id": cid,
+                "status": status,
+                "reason": reason,
+                "human_endorsement_required": human_only,
+                "next_owner_route": "operator_trade_journal_review" if human_only else "persona_research_or_owner_followup",
+                "source_packet_id": source_pkt,
+            }
+            if recorded_at:
+                sf["source_recorded_at"] = recorded_at
+            items.append({
+                "item_id": f"facts:lesson_candidate_status:{cid}",
+                "group": "facts",
+                "kind": "lesson_candidate_status",
+                "source_owner": "memory",
+                "source_id": cid,
+                "excerpt": excerpt[:400],
+                "retrieval_score": None,
+                "retrieval_mode": "owner_read",
+                "subject_fields": sf,
+            })
     if not items:
         return case
     if len(json.dumps(items, ensure_ascii=False).encode()) > MEETING_ACTION_CASE_BYTES:
@@ -702,19 +746,55 @@ def pending_lesson_candidates(governance: Any) -> list[dict[str, str]] | None:
                   key=lambda r: r["lesson_candidate_id"])
 
 
-def lesson_endorsement_waiting(prior_governance: Any, packet_id: str) -> dict[str, Any] | None:
+def lesson_endorsement_waiting(
+    prior_governance: Any,
+    packet_id: str,
+    *,
+    source_recorded_at: str | None = None,
+    identical_to_previous: bool | None = None,
+) -> dict[str, Any] | None:
     """Bounded readback of the persona's own previous governed lesson result for the next daily turn.
-    Ids and reasons only (no candidate content); a human-only endorsement names its real next action."""
+    IDs, statuses and reasons only (no candidate content); human-only endorsements point to the
+    existing operator Trade Journal review (never meeting_action.request_input, which is Research tickets only)."""
     pending = pending_lesson_candidates(prior_governance)
     if not pending:
         return None
     human = [c for c in pending if c["reason"] == "human_endorsement_required"]
-    out: dict[str, Any] = {"source_packet_id": packet_id, "pending_count": len(pending),
-                           "human_endorsement_required_count": len(human),
-                           "candidate_ids": [c["lesson_candidate_id"] for c in pending[:MAX_WAITING_LESSON_IDS]]}
+    non_human_count = len(pending) - len(human)
+    bounded = [dict(c) for c in pending[:MAX_WAITING_LESSON_IDS]]
+    out: dict[str, Any] = {
+        "source_packet_id": packet_id,
+        "pending_count": len(pending),
+        "human_endorsement_required_count": len(human),
+        "non_human_pending_count": non_human_count,
+        "candidate_ids": [c["lesson_candidate_id"] for c in bounded],
+        "candidates": bounded,
+    }
+    if source_recorded_at:
+        out["source_recorded_at"] = source_recorded_at
     if human:
-        out["next_action"] = ("human-only: an operator endorses or rejects these candidates in the memory "
-                              "trade-lesson review; use request_input rather than waiting for a meeting")
+        out["human_endorsement_candidate_ids"] = [c["lesson_candidate_id"] for c in human[:MAX_WAITING_LESSON_IDS]]
+    if len(pending) > MAX_WAITING_LESSON_IDS:
+        out["truncated"] = True
+    if identical_to_previous is not None:
+        out["identical_to_previous"] = bool(identical_to_previous)
+    if human and non_human_count == 0:
+        out["next_action"] = (
+            "human-only: wait for an operator to endorse or reject these exact candidates in "
+            "Persona Trade Journal review; never use meeting_action.request_input (Research tickets only) "
+            "and do not open a meeting just to wait for a human"
+        )
+    elif human:
+        out["next_action"] = (
+            "mixed: human_endorsement_required candidates await operator review in Persona Trade Journal "
+            "(never use meeting_action.request_input); other pending candidates may be investigated with "
+            "offered tools, waited on, or raised in a consult_request only for a specific methodological question"
+        )
+    else:
+        out["next_action"] = (
+            "non-human pending candidates: inspect the recorded reasons and choose research with offered tools, "
+            "wait for the named owner, no_action, or a consult_request only for a specific methodological question"
+        )
     return out
 
 
@@ -1210,14 +1290,56 @@ class PersonaCycleController:
 
     @staticmethod
     def _observe_prior_lessons(persona, observe, snapshots) -> None:
-        """This turn's governance runs after the brokered turn, so show the persona's own latest prior result."""
+        """This turn's governance runs after the brokered turn, so show the persona's own latest prior result.
+        Handles mixed, identical, absent, and unavailable/stale prior results faithfully without fabricating IDs."""
         try:
-            previous = [p for p in snapshots.values() if p.get("tenant_id") == persona["tenant_id"]
-                        and p.get("persona_ids") == [persona["persona_id"]]
-                        and p.get("persona_cycle", {}).get("lesson_governance")]
-            last = max(previous, key=lambda p: p.get("created_at", ""), default=None)
-            waiting = lesson_endorsement_waiting(last["persona_cycle"]["lesson_governance"],
-                                                 last.get("packet_id", "")) if last else None
+            previous = [
+                p for p in snapshots.values()
+                if p.get("tenant_id") == persona["tenant_id"]
+                and p.get("persona_ids") == [persona["persona_id"]]
+                and (p.get("persona_cycle") or {}).get("phase") != "claimed"
+                and isinstance((p.get("persona_cycle") or {}).get("lesson_governance"), Mapping)
+            ]
+            if not previous:
+                return
+            ordered = sorted(
+                previous,
+                key=lambda p: (
+                    (p.get("producer") or {}).get("cron_run_at_ms") or 0,
+                    str(p.get("created_at") or ""),
+                    str(p.get("updated_at") or ""),
+                    str(p.get("packet_id") or ""),
+                ),
+            )
+            last = ordered[-1]
+            lg = last["persona_cycle"]["lesson_governance"]
+            recorded_at = str(last.get("updated_at") or last.get("created_at") or "").strip() or None
+            if lg.get("status") != "completed":
+                entry: dict[str, Any] = {
+                    "status": "unavailable",
+                    "source_packet_id": last.get("packet_id", ""),
+                    "reason": str(lg.get("reason") or "lesson_governance_unavailable")[:120],
+                }
+                if recorded_at:
+                    entry["source_recorded_at"] = recorded_at
+                observe["lesson_endorsement_waiting"] = entry
+                return
+            identical = None
+            prior_completed = [
+                p for p in ordered[:-1]
+                if (p.get("persona_cycle") or {}).get("lesson_governance", {}).get("status") == "completed"
+            ]
+            if prior_completed:
+                prev_pending = pending_lesson_candidates(prior_completed[-1]["persona_cycle"]["lesson_governance"])
+                cur_pending = pending_lesson_candidates(lg)
+                if prev_pending is not None and cur_pending is not None:
+                    identical = (prev_pending == cur_pending)
+            waiting = lesson_endorsement_waiting(
+                lg,
+                last.get("packet_id", ""),
+                source_recorded_at=recorded_at,
+                identical_to_previous=identical,
+            )
             if waiting:
                 observe["lesson_endorsement_waiting"] = waiting
         except Exception:  # advisory readback never fails the cycle
