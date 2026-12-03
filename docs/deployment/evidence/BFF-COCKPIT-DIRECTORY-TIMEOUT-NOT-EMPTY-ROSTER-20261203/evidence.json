@@ -15,16 +15,52 @@
     "budget_path": "cached_owner_call enforces management_read_deadline on lock and source admission; _cached_port_records also catches those TimeoutErrors as unavailable/[]; shared request cache shares the value/failure. No budget or scheduling changes planned.",
     "scope_guard_caveat": "_pulse_operator_scope prechecks narrow port state only for an unpatched canonical facade. Empty-success owner responses and injected/wrapped list methods bypass that protection; the reproduction explicitly uses the real narrow port through an injected facade, and establishes the unsafe downstream empty-list contract. Hosted incident provenance is supplied by the task; no hosted calls made by worker."
   },
-  "validation": [],
+  "validation": [
+    {
+      "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+      "exit_code": 0,
+      "result": "71 passed in 31.75s"
+    },
+    {
+      "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "39 passed in 45.84s"
+    },
+    {
+      "command": "timeout 90 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py acceptance/test_cockpit_roster_under_concurrent_reads.py",
+      "exit_code": 0,
+      "result": "25 passed in 1.79s after adding a two-section event barrier; no wall-clock assertions"
+    },
+    {
+      "command": "python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "test inventory ok"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "command": "git fetch --no-tags origin dev && git rebase origin/dev",
+      "exit_code": 0,
+      "result": "up to date with dev 54e829e323fc662a79f5e9fab3ed66d98a81e946"
+    }
+  ],
   "hosted_acceptance": {
     "status": "pending",
     "owner": "cockpit chain coordinator fce0cde2",
-    "required": "After deploy: ten concurrent six-GET rounds 20 seconds apart plus browser ranking or explicit unavailable state. No VM/SSH access by worker."
+    "required": "After deploy: ten concurrent six-GET rounds 20 seconds apart plus browser ranking or explicit unavailable state. No VM/SSH access by worker.",
+    "probe_note": "Run two five-round invocations with a 20-second gap between the last round start of the first and the first round start of the second (or coordinator equivalent ten-round GET-only harness). Capture per-round scope/today/system and browser. Hosted evidence must identify a release containing the fix."
   },
   "runtime_budget": {
     "new_recurring_jobs": 0,
     "new_persistent_writers": 0,
-    "growth_bytes_per_day": 0
+    "growth_bytes_per_day": 0,
+    "cadence": "Manual release probe only; no new recurring cadence.",
+    "hosted_count_and_size": "Zero retained records/files/cache entries from this change; at most 32 HTTP requests per invocation (login + me + 5*6 GETs), six concurrent; 5 MiB transient response cap each.",
+    "cap": "Five in-memory round reports; no persistent store. Existing CI stdout retention applies.",
+    "cleanup": "ThreadPoolExecutor joins all reads each round; response handles close; transient request/report memory is released on process exit."
   },
   "residual_findings": [],
   "baseline": {
@@ -32,5 +68,53 @@
     "command": "COCKPIT_EXPECT_DIRECTORY_BUG=1 timeout 90 /tmp/pulse-roc-venv/bin/python -m pytest -q -s -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
     "exit_code": 0,
     "result": "4 passed; empty, TimeoutError and RuntimeError each produced partial/verified_runtime_count 0, today ok/persona_count 0, runtime ok/total_runtimes 175, system_health ok. Genuine empty tenant also ok. No runtime changes made before this run."
+  },
+  "implementation": {
+    "scope": "RC6 cockpit row residual R1",
+    "behavior": [
+      "Empty directory with persona-referencing runtime bindings is unavailable/persona_directory_unavailable in pulse scope.",
+      "Today inherits unavailable/partial pulse roster availability instead of reporting healthy zero.",
+      "Runtime health declares degraded/persona_directory_unavailable with null counts; never substitutes the all-population binding count.",
+      "Successful directory keeps pulse/today/runtime-health/system-health byte-identical at fixed snapshot; true empty tenant with no persona bindings remains ok/0."
+    ],
+    "unchanged": [
+      "core/owner_reads.py, source retention and management deadline budget",
+      "cockpit section start order/executors",
+      "ranking metric formulas and return-on-capital units",
+      "routes, auth, jobs, persistent storage"
+    ],
+    "anchors": [
+      "e501fc167 (pre-change source trace and baseline reproduction)",
+      "c4720b54d (runtime availability and read-only probe)"
+    ]
+  },
+  "probe": {
+    "path": "acceptance/probes/cockpit-roster-under-concurrent-reads",
+    "authentication": "Existing ACCEPTANCE_BFF_URL, ACCEPTANCE_VIEWER_CLIENT_ID, ACCEPTANCE_VIEWER_CLIENT_SECRET; single client-credential login then viewer /bff/me check. No new credentials or permissions.",
+    "page_gets": [
+      "/bff/management/quarterly-ranking/formula",
+      "/bff/management/portfolio-book",
+      "/bff/management/cockpit",
+      "/bff/management/shell-summary",
+      "/bff/management/data-sources/summary?page_size=200",
+      "/bff/management/quarterly-ranking"
+    ],
+    "bounds": "Default five rounds; ACCEPTANCE_COCKPIT_ROUNDS only accepts 1..5. Six concurrent GETs per round, starts at least 20 seconds apart; 30 seconds and 5 MiB per response. All futures collected before next round/exit.",
+    "verdicts": {
+      "0": "Every round has a verified nonempty consistent pulse roster, or explicitly unavailable/partial/degraded affected sections. Healthy today and runtime/system counts must match verified pulse rows.",
+      "1": "Any section falsely healthy, missing explicit availability, or mismatching/zero roster; a transport issue cannot mask a collected cockpit defect.",
+      "77": "Missing/invalid stage credentials/configuration or transport unverifiable, without an observed cockpit defect."
+    },
+    "stdout": "One bounded JSON summary per round: pulse scope/reason, verified roster counts, today availability/count, runtime and system availability/total. No raw private records/tokens."
+  },
+  "review": {
+    "status": "pending independent exact-head review",
+    "assigned_reviewer": "Claude",
+    "model_family_independence": "Codex2 owner; Claude reviewer, distinct configured family."
+  },
+  "delivery": {
+    "status": "source review pending; not merged, deployed or accepted",
+    "merge_authority": "canonical supervisor integrator after independent approval",
+    "hosted_authority": "cockpit chain coordinator fce0cde2; task owner makes no hosted calls, VM/SSH access, or secret reads"
   }
 }
