@@ -95,7 +95,7 @@ class TwCorporateActionSpider:
         from datetime import date
         import html
         from urllib.parse import parse_qs, urljoin, urlsplit
-        from .real_parsers import (CorporateActionParseError, corporate_action_table, corporate_action_number,
+        from .real_parsers import (CorporateActionParseError, parse_twse_stock_dividend_detail, corporate_action_table, corporate_action_number,
                                    corporate_action_date, finalize_corporate_action,
                                    parse_corporate_action_report, parse_twse_etf_split_announcement,
                                    parse_twse_par_announcement_ids, parse_twse_par_value_announcement)
@@ -282,10 +282,10 @@ class TwCorporateActionSpider:
                                cash_dividend=corporate_action_number(src["原股每股配發現金股利："]),
                                capital_return=corporate_action_number(src["每股退還股款："]))
                 else:
-                    shares = src["A. 按普通股股東持股比例每千股無償配股"]
-                    row.update(ratio_as_published=shares, quantity_factor=1+corporate_action_number(shares)/1000,
-                               cash_dividend=corporate_action_number(src["(每股配發現金股利)除息"]))
-                    if corporate_action_number(src["按股東持股比例每千股認購"]):
+                    parsed = parse_twse_stock_dividend_detail(src, symbol, row["effective_date"])
+                    rights = parsed.pop("rights")
+                    row.update(parsed)
+                    if rights:
                         row["action_type"] = "rights_issue"
                 row["provenance"].append(proof)
             finalize_corporate_action(row)
