@@ -51,7 +51,16 @@
         "exit_code": 0,
         "output": "diagnostic-focused-after.log"
       },
-      "composed_dev_commit": "1f099df3c34cea08be785ba9b0d860f6798730ba",
+      "post_merge_after": {
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_receipt_tie_order.py services/source_ingestion/tests/test_registry_receipt_summary.py services/source_ingestion/tests/test_scheduled_connector.py",
+        "result": "178 passed, 1 skipped, 1 existing Starlette deprecation warning in 183.42s",
+        "exit_code": 0,
+        "output": "post-merge-tests.log",
+        "tested_merge_commit": "37a4043ea26f9964b9ecefb5608bcea18ed4d634",
+        "composition_note": "Subsequent dev sync through afcb5d59f changed BFF and its evidence/register only; source-ingestion code and tests are byte-identical to the validated state."
+      },
+      "composed_dev_commit": "afcb5d59f73ca762e63ce748baf798dad7f5ce91",
+      "synthetic_replay_repeated_after_merge": {"exit_code": 0, "output": "synthetic-replay.log"},
       "review": "Prior review is invalidated. A new exact-head handoff to assigned reviewer Claude is required."
     },
     "diff_check": {"command": "git diff --check origin/dev...HEAD", "exit_code": 0}
