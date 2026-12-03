@@ -3374,8 +3374,27 @@ def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
         queue_store=q_store,
         backtest_run_store=backtest_store,
     )
-    search = TemplateDemandSearch(store=research_demand_store, gate=gate,
-                                  context_loader=_template_search_context, lock_path=data_dir / "template_search.lock",
+    captured_end_day: List[Optional[str]] = [None]
+
+    def _context_loader(target_demand: Dict[str, Any]) -> Dict[str, Any]:
+        context = _template_search_context(target_demand)
+        captured_end_day[0] = ((context.get("dataset") or {}).get("market_boundary") or {}).get("end_day")
+        return context
+
+    class _EndDayDemandStore:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(research_demand_store, name)
+
+        def record_template_search(
+            self, tenant_id: str, demand_id: str, record: Dict[str, Any], **kwargs: Any
+        ) -> Dict[str, Any]:
+            end_day = captured_end_day[0]
+            if end_day is not None and isinstance(record.get("survivorship"), dict):
+                record = {**record, "survivorship": {"end_day": end_day, **record["survivorship"]}}
+            return research_demand_store.record_template_search(tenant_id, demand_id, record, **kwargs)
+
+    search = TemplateDemandSearch(store=_EndDayDemandStore(), gate=gate,
+                                  context_loader=_context_loader, lock_path=data_dir / "template_search.lock",
                                   registrar=registrar, run_budget=1)
     row = search.run(demand)
     result = (row.get("discovery") or {}).get("template_search") or {}

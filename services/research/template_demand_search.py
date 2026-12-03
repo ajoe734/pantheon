@@ -557,7 +557,6 @@ class TemplateDemandSearch:
                             or market_from_dataset(dataset)}
             market = gate_dataset["candidate_pool_market"]
             record["survivorship"] = {
-                "end_day": (dataset.get("market_boundary") or {}).get("end_day"),
                 "window": (market.get("survivorship_attestation") or {}).get("window"),
                 "screened_sessions_digest": _digest(market.get("trading_sessions") or []),
                 "includes_delisted": market.get("includes_delisted") is True,

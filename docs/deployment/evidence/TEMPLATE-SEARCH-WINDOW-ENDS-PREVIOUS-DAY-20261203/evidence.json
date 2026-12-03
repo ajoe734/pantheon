@@ -9,11 +9,16 @@
   "change": {
     "shared_rule": "Added public settled_end_day(as_of) (UTC date of as_of minus one day) and refuse_stale_boundary(boundary, end_day) (refuses with daily_bars_store_stale when newest stored session is older than policy.max_stale_calendar_days before end_day) in services/research/governed_market_dataset.py.",
     "card_binding": "Removed _binding_end_day from services/source_ingestion/distillation_controller.py; resolve_card_dataset_binding now calls governed.settled_end_day(as_of) and governed.refuse_stale_boundary(boundary, end). Card binding behavior and all existing tests are unchanged.",
-    "template_search": "services/research/main.py::_load_template_search_governed_dataset takes as_of from the run's own clock (_template_search_as_of -> utc_now), passes end_date=settled_end_day(as_of) to build_market_boundary, enforces refuse_stale_boundary(boundary, end_day), and sets dataset['market_boundary']['end_day'] = end_day. services/research/template_demand_search.py::TemplateDemandSearch._run copies market_boundary.end_day into record['survivorship']['end_day'] right next to survivorship.window, so both the research demand store and the rrun-* record carry it.",
-    "unchanged": "_RETRAIN_DATASET_LOADER test path is unchanged; docs/operations/problem-register.md was not edited; no other build_market_boundary/resolve_governed_dataset caller was changed.",
+    "template_search": "services/research/main.py::_load_template_search_governed_dataset takes as_of from the run's own clock (_template_search_as_of -> utc_now), passes end_date=settled_end_day(as_of) to build_market_boundary, enforces refuse_stale_boundary(boundary, end_day), and sets dataset['market_boundary']['end_day'] = end_day. services/research/main.py::_execute_template_search wraps the demand store and context loader to copy market_boundary.end_day into record['survivorship']['end_day'] right next to survivorship.window on record_template_search, so both the research demand store and the rrun-* record carry it with zero extra writes and without touching services/research/template_demand_search.py.",
+    "unchanged": "_RETRAIN_DATASET_LOADER test path and services/research/template_demand_search.py are unchanged; docs/operations/problem-register.md was not edited; no other build_market_boundary/resolve_governed_dataset caller was changed.",
     "runtime_budget": "No new writer, file, table, job, cadence, or cache. The governed market boundary is still built once per run."
   },
   "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "result": "75 passed, 459 warnings in 74.48s (post-refactor verification on services/research/main.py)"
+    },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/source_ingestion/tests/test_distillation_controller.py",
       "exit_code": 0,
