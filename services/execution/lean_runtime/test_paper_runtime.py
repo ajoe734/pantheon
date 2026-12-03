@@ -3334,6 +3334,105 @@ class PaperAccountCarryTest(unittest.TestCase):
                     self.assertIsNone(service._account_adoption_retry)
                     self.assertEqual(service._algo.performance_ledger()['fill_count'], 1)
 
+    def test_loopback_short_http_bodies_retry_without_replacing_book(self):
+        from http.server import BaseHTTPRequestHandler
+        from types import SimpleNamespace
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename, paper_account_identity
+        bindings = self.native_bindings()
+        binding = bindings[-1]
+        history = {'complete': True, 'events': [self.fill('old:1', 'old', 1, 6, 100, 1)],
+                   'initial_cash': 100000, 'paper_account': paper_account_identity(binding),
+                   'binding_lineage': ['old', 'new']}
+        payload = json.dumps(history).encode()
+        # Exercise urllib/http.client framing, including a short body which is
+        # already valid JSON. A complete malformed JSON response stays final.
+        for failure in ('chunked', 'fixed_length', 'fixed_length_valid_json', 'typed_503', 'malformed_json'):
+            for existing_book in (False, True):
+                with self.subTest(failure=failure, existing_book=existing_book), \
+                        tempfile.TemporaryDirectory() as directory, \
+                        patch.dict(os.environ, {'PANTHEON_TENANT_ID': 'tenant-a'}):
+                    reads = []
+
+                    class HistoryHandler(BaseHTTPRequestHandler):
+                        protocol_version = 'HTTP/1.1'
+
+                        def do_GET(self):
+                            reads.append((self.path, self.headers.get('X-Tenant-Id')))
+                            first = len(reads) == 1
+                            body = payload
+                            if first and failure == 'typed_503':
+                                body = b'{"complete":false,"reason":"paper_account_history_page_timeout"}'
+                            elif first and failure == 'malformed_json':
+                                body = b'{invalid json}'
+                            self.send_response(503 if first and failure == 'typed_503' else 200)
+                            self.send_header('Connection', 'close')
+                            if first and failure == 'chunked':
+                                self.send_header('Transfer-Encoding', 'chunked')
+                            else:
+                                advertised = len(body) + (10 if first and failure == 'fixed_length_valid_json' else 0)
+                                self.send_header('Content-Length', str(advertised))
+                            self.end_headers()
+                            if first and failure == 'chunked':
+                                # Close mid-chunk, without a terminal zero chunk.
+                                body = b'%x\r\n' % len(body) + body[:len(body) // 2]
+                            elif first and failure == 'fixed_length':
+                                body = body[:len(body) // 2]
+                            self.wfile.write(body)
+                            self.wfile.flush()
+                            self.close_connection = True
+
+                        def log_message(self, *args):
+                            pass
+
+                    server = ThreadingHTTPServer(('127.0.0.1', 0), HistoryHandler)
+                    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+                    thread.start()
+                    try:
+                        path = Path(directory) / paper_account_state_filename(binding)
+                        if existing_book:
+                            original = PaperExecutionAlgorithm(state_path=path)
+                            self.assertTrue(original.BindPerformanceAccount(bindings[0], bindings[:1], history=history))
+                        before = path.read_bytes() if path.exists() else None
+                        service = PaperRuntimeService.__new__(PaperRuntimeService)
+                        service._algo = PaperExecutionAlgorithm(state_path=path)
+                        service._identity = SimpleNamespace(runtime_id='runtime-a', capital_pool_id='pool-a',
+                            telemetry_url=f'http://127.0.0.1:{server.server_port}')
+                        service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda pid: bindings)
+                        service._account_ledger_enabled = True
+                        service._account_adoption_attempt = None
+                        with patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=100) as clock:
+                            self.assertFalse(service._bind_performance_ledger(binding))
+                            self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                            retryable = failure != 'malformed_json'
+                            if retryable:
+                                self.assertEqual(service._account_adoption_retry[1:], (1, 105))
+                            else:
+                                self.assertIsNone(service._account_adoption_retry)
+                            clock.return_value = 104.9
+                            self.assertFalse(service._bind_performance_ledger(binding))
+                            self.assertEqual(len(reads), 1)
+                            # Same process and binding; no sleep/restart or mocked HTTP read.
+                            clock.return_value = 406
+                            self.assertEqual(service._bind_performance_ledger(binding), retryable)
+                            self.assertEqual(service._bind_performance_ledger(binding), retryable)
+                            self.assertEqual(len(reads), 2 if retryable else 1)
+                            self.assertIsNone(service._account_adoption_retry)
+                            if retryable:
+                                ledger = service._algo.performance_ledger()
+                                self.assertEqual(ledger['cash'], 99400)
+                                self.assertEqual(ledger['fill_count'], 1)
+                                self.assertEqual(ledger['positions'][0]['quantity'], 6)
+                                self.assertEqual(ledger['binding_lineage'], ['old', 'new'])
+                            else:
+                                self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                        self.assertEqual(reads, [('/api/telemetry/paper-accounts/runtime-a/history?binding_id=new', 'tenant-a')]
+                                         * (2 if retryable else 1))
+                    finally:
+                        server.shutdown()
+                        server.server_close()
+                        thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
     def test_retry_backoff_is_capped_and_semantic_refusals_remain_final(self):
         from io import BytesIO
         from types import SimpleNamespace

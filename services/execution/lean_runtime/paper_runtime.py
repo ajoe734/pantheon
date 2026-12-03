@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import math
@@ -8254,12 +8255,19 @@ class PaperRuntimeService:
             with response:
                 try:
                     raw = response.read(32 * 1024 * 1024 + 1)
-                except (TimeoutError, ConnectionError, urllib.error.URLError):
+                except (TimeoutError, ConnectionError, urllib.error.URLError, http.client.IncompleteRead):
                     transient_read = True
                     raise
+                remaining = getattr(response, 'length', None)
             if len(raw) > 32 * 1024 * 1024:
                 transient_read = False
                 raise ValueError('paper_account_history_byte_limit')
+            # HTTPResponse.read(amt) returns short fixed-length bodies at EOF
+            # without raising IncompleteRead. Its remaining length proves the
+            # interrupted transport, even if the received prefix is valid JSON.
+            if isinstance(remaining, int) and remaining > 0:
+                transient_read = True
+                raise http.client.IncompleteRead(raw, remaining)
             history = json.loads(raw)
             if history.get('complete') is not True:
                 reason = history.get('reason') or 'paper_account_fill_history_incomplete'
