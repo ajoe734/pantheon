@@ -21,7 +21,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.execution.lean_runtime.intraday_settlement import PENDING_DISCOVERY_DAYS, index_slot_id, parse_ts
 from services.execution.lean_runtime.instrument_candidates import TAIPEI_TZ
-from services.execution.lean_runtime.paper_signal_producer import fetch_eligible_paper_bindings
+from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer, fetch_eligible_paper_bindings
 from services.execution.lean_runtime.pending_signal_store import RedisPendingSignalStore, binding_queue_key
 
 
@@ -42,16 +42,33 @@ def indexed(store, binding_id, now):
 
 
 def check(bindings, store_for, event_for, *, now, since):
+    by_id = {b["binding_id"]: b for b in bindings}
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
     rows, replacement_rows, failures, waits = [], [], [], []
     for binding in retired:
         bid = binding["binding_id"]
         store = store_for(bid)
+        destination = PaperSignalProducer._shared_successor(binding, by_id)
         for did in indexed(store, bid, now):
             pending = store.get_decision_record(did + "#intraday-pending")
             if pending is None:
                 continue
             settled = store.get_decision_record(did + "#intraday-settlement")
+            pre = parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(binding["retired_at"])
+            if pre and destination:
+                rows.append({"decision_id": did, "retired_binding_id": bid,
+                             "target_open_before_retirement": True})
+                if settled and settled.get("reason") == "superseded_by_publication":
+                    failures.append("pre_retirement_superseded:" + did)
+                elif not settled:
+                    waits.append(("successor_paused:" if destination.get("status") == "paused"
+                                  else "settlement_pending:") + did)
+                elif settled.get("status") == "expired_no_price":
+                    if settled.get("fill") is not None or store.get_decision_record(did + "#intraday-enqueued"):
+                        failures.append("expired_enqueued:" + did)
+                elif settled.get("status") != "settled" or not settled.get("fill"):
+                    failures.append("settlement:" + did)
+                continue
             if settled and settled.get("reason") != "superseded_by_publication":
                 # A terminal settlement already present at cutover is exempt.
                 if settled.get("status") == "settled" or (

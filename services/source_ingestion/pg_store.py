@@ -13,7 +13,10 @@ import os
 import queue
 import re
 import time
+from collections import deque
+from itertools import islice
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict
 
@@ -134,6 +137,10 @@ _DEDUPE_FIELDS_BY_RECORD_TYPE: Dict[str, str] = {
 }
 _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
     (
+        "source_evidence_change_xid_idx",
+        "(evidence_tenant_id, change_xid) WHERE record_type = 'source_record'",
+    ),
+    (
         "source_evidence_dedupe_lookup_idx",
         f"(record_type, {_DEDUPE_KEY_EXPR}, append_id DESC, {_TENANT_SCOPE_EXPR})",
     ),
@@ -169,6 +176,71 @@ SOURCE_RECORD_PAGE_MAX = 1000
 # writes, so writes now dedupe against the indexed owner rows instead.  "1" restores the full replay at start
 # (the behaviour before this task) as an operator fallback.
 EVIDENCE_STARTUP_REPLAY_ENV = "SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY"
+
+
+# SOURCE-INGEST-EVIDENCE-STARTUP-DDL-NO-EXCLUSIVE-LOCK-20261201: start reads the catalog first and issues DDL on
+# source_evidence only for what is missing.  When DDL is needed each attempt waits at most
+# ``DDL_LOCK_TIMEOUT_ENV`` seconds for its lock (default 5 s); LockNotAvailable is retried with doubling backoff
+# (0.5 s, 1 s, ... capped at 8 s).  ``DDL_LOCK_BUDGET_ENV`` (default 60 s) is a monotonic deadline from the first
+# DDL attempt: each attempt's lock_timeout and each backoff are clamped to the time left, and once it is spent the
+# start fails with ``EvidenceBootstrapLockTimeout`` instead of leaning on the container restart policy.
+DDL_LOCK_TIMEOUT_ENV = "SOURCE_INGEST_EVIDENCE_DDL_LOCK_TIMEOUT_S"
+DDL_LOCK_BUDGET_ENV = "SOURCE_INGEST_EVIDENCE_DDL_LOCK_BUDGET_S"
+_DDL_LOCK_TIMEOUT_DEFAULT_S = 5.0
+_DDL_LOCK_BUDGET_DEFAULT_S = 60.0
+_DDL_BACKOFF_FIRST_S = 0.5
+_DDL_BACKOFF_CAP_S = 8.0
+_LOCK_NOT_AVAILABLE_SQLSTATE = "55P03"
+_VERIFIED_MARKER = "verification-record-v2"
+_REWRITTEN_PROJECTIONS = ("evidence_verified", "evidence_credibility_tier")
+_NON_CONCURRENT_INDEXES = ("source_evidence_page_idx", "source_evidence_summary_idx", "source_evidence_linked_types_idx")
+
+
+class EvidenceBootstrapLockTimeout(RuntimeError):
+    """source_evidence DDL could not take its lock within the bootstrap budget (typed start failure)."""
+
+    def __init__(self, statement: str, attempts: int, waited_s: float, budget_s: float, timeout_s: float = 0.0) -> None:
+        self.statement = statement
+        self.attempts = attempts
+        self.waited_s = waited_s
+        self.budget_s = budget_s
+        # Copied onto the evidence_repository startup stage line by runtime.StartupClock when construction fails.
+        self.startup_facts: Dict[str, Any] = {
+            "ddl_skipped": False,
+            "ddl_failed_statement": statement,
+            "ddl_attempts": attempts,
+            "ddl_lock_wait_s": round(waited_s, 3),
+            "ddl_lock_timeout_s": timeout_s,
+            "ddl_lock_budget_s": budget_s,
+        }
+        super().__init__(
+            f"source_evidence DDL {statement!r} could not get its lock: {attempts} attempt(s) over "
+            f"{waited_s:.1f}s exceeded the {budget_s:.1f}s bootstrap budget"
+        )
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+_DEPARSE_CAST_RE = re.compile(r"::[a-z_]+(\[\])?")
+_LINK_TYPES_SCHEMA_RE = re.compile(r"[a-z0-9_]+\.(?=source_evidence_link_types)")
+
+
+def _normalized_generation_expr(expr: Any) -> str:
+    """Comparable form of a generation expression: pg_get_expr output and the source text normalize alike."""
+    text = str(expr or "").lower().replace('"', "")
+    text = _DEPARSE_CAST_RE.sub("", text)
+    text = _LINK_TYPES_SCHEMA_RE.sub("", text)
+    return re.sub(r"[\s()]+", "", text)
+
+
+def _is_lock_not_available(exc: BaseException) -> bool:
+    return getattr(exc, "sqlstate", None) == _LOCK_NOT_AVAILABLE_SQLSTATE or type(exc).__name__ == "LockNotAvailable"
 
 
 def _metadata_dedupe_text(metadata: Any, field: str) -> str:
@@ -218,6 +290,47 @@ def _safe_close(conn: Any) -> None:
         pass
 
 
+class _DdlLockBudget:
+    """Attempts and wall time spent waiting for bootstrap DDL locks, against one total budget."""
+
+    # Below this much time left an attempt cannot usefully wait for a lock; the budget counts as spent.
+    MIN_ATTEMPT_S = 0.01
+
+    def __init__(self, *, timeout_s: float, budget_s: float) -> None:
+        self.timeout_s = timeout_s
+        self.budget_s = budget_s
+        self.attempts = 0
+        self.waited_s = 0.0
+        self._backoff = _DDL_BACKOFF_FIRST_S
+        self._deadline: float | None = None
+
+    def remaining(self) -> float:
+        """Seconds left before the total deadline (the clock starts at the first DDL attempt)."""
+        if self._deadline is None:
+            self._deadline = time.monotonic() + self.budget_s
+        return self._deadline - time.monotonic()
+
+    def attempt_timeout(self) -> float | None:
+        """lock_timeout for the next attempt, clamped to the time left; None when the budget is spent."""
+        left = self.remaining()
+        if left < self.MIN_ATTEMPT_S:
+            return None
+        return min(self.timeout_s, left)
+
+    def next_backoff(self) -> float | None:
+        """Backoff before the next attempt, at most half the time left so the attempt after it still gets the other
+        half; None when that half would be too short to wait for a lock."""
+        delay = self._backoff
+        self._backoff = min(self._backoff * 2, _DDL_BACKOFF_CAP_S)
+        half = self.remaining() / 2
+        if half < self.MIN_ATTEMPT_S:
+            return None
+        return min(delay, half)
+
+    def timeout_error(self, label: str) -> "EvidenceBootstrapLockTimeout":
+        return EvidenceBootstrapLockTimeout(label, self.attempts, self.waited_s, self.budget_s, self.timeout_s)
+
+
 class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
     """Postgres-backed source evidence store for source-ingest.
 
@@ -246,6 +359,8 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         # default stays the full replay so direct callers and their tests keep the behaviour they were written for.
         self.startup_replay = bool(startup_replay)
         self.startup_facts: Dict[str, Any] = {}
+        # What the schema bootstrap did (ddl_skipped, ddl_attempts, ...); merged into the construction stage facts.
+        self._bootstrap_facts: Dict[str, Any] = {}
         # Lazy mode only, never filled at construction.  ``_lazy_inprocess_scope`` (keyed by record type, tenant and
         # id, as the replay keyed records) holds this process's writes whose key or tenant is not round-trip exact
         # through JSON/jsonb (float, object/array, ...): the replay indexed those by ``str()`` of the in-process value,
@@ -395,21 +510,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                     "AND LENGTH(BTRIM(COALESCE(payload->'metadata'->'verification'->>'verified_at', "
                     "payload->'metadata'->'verification'->>'time', ''))) > 0 THEN TRUE ELSE FALSE END"
                 )
-                marker = "verification-record-v2"
-                existing_rows = conn.execute(
-                    "SELECT col_description(a.attrelid, a.attnum) FROM pg_attribute a "
-                    "WHERE a.attrelid = %s::regclass AND a.attname = 'evidence_verified' AND NOT a.attisdropped",
-                    (self.table,),
-                ).fetchall()
-                existing = existing_rows[0] if existing_rows else None
-                rewrite_columns = existing is not None and (
-                    existing[0] if isinstance(existing, tuple) else list(existing.values())[0]
-                ) != marker
-                # Bound the wait for ACCESS EXCLUSIVE so a busy old container cannot hang
-                # service start; the one-time rewrite below is a single atomic ALTER
-                # (drop + re-add in one statement), so an old container reading during
-                # the switch sees either the old or the new column, never none.
-                conn.execute("SET lock_timeout = '15s'")
+                marker = _VERIFIED_MARKER
                 entity_values = " || ".join([
                     "jsonb_path_query_array(document, '$.metadata.linked_entity_type')",
                     "jsonb_path_query_array(document, '$.metadata.linked_object_summary.entity_type')",
@@ -438,30 +539,85 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                     "evidence_credibility_tier": ("TEXT", f"COALESCE(NULLIF(BTRIM(payload->'metadata'->>'credibility_tier'), ''), CASE WHEN ({verified_expr}) THEN 'verified' ELSE 'unverified' END)"),
                     "evidence_verified": ("BOOLEAN", verified_expr),
                 }
-                rewritten = ("evidence_verified", "evidence_credibility_tier")
-                alterations = ", ".join(
-                    ("DROP COLUMN " + name + ", ADD COLUMN " if rewrite_columns and name in rewritten else "ADD COLUMN IF NOT EXISTS ")
-                    + f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED"
-                    for name, (kind, expr) in projections.items()
+                # Catalog-only check (pg_attribute/pg_attrdef/pg_index): a schema that is already current takes no
+                # ACCESS EXCLUSIVE (ALTER TABLE) and no SHARE (CREATE INDEX) lock, so a busy table cannot fail the start.
+                state = self._read_projection_state(conn, {**projections, "change_xid": None})
+                missing = [name for name in projections if name not in state]
+                marker_current = state.get("evidence_verified", {}).get("comment") == marker
+                # Bound the wait for ACCESS EXCLUSIVE so a busy old container cannot hang
+                # service start; the one-time rewrite below is a single atomic ALTER
+                # (drop + re-add in one statement), so an old container reading during
+                # the switch sees either the old or the new column, never none.
+                # A marker rewrite applies only to a column that exists (a new column is created current).
+                rewrite_columns = "evidence_verified" in state and not marker_current
+                budget = _DdlLockBudget(
+                    timeout_s=_env_seconds(DDL_LOCK_TIMEOUT_ENV, _DDL_LOCK_TIMEOUT_DEFAULT_S),
+                    budget_s=_env_seconds(DDL_LOCK_BUDGET_ENV, _DDL_LOCK_BUDGET_DEFAULT_S),
                 )
-                conn.execute(f"ALTER TABLE {self.table} {alterations}")
-                conn.execute("RESET lock_timeout")
-                conn.execute(f"COMMENT ON COLUMN {self.table}.evidence_verified IS '{marker}'")
-                # Paging selects ids from this index only (no payload read for rows
-                # skipped by the offset); size/build time recorded in evidence.
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_page_idx ON {self.table} "
-                    "(evidence_tenant_id, append_id DESC) WHERE record_type = 'evidence_item'"
-                )
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_summary_idx ON {self.table} "
-                    "(evidence_tenant_id, evidence_source_type, evidence_link_type, "
-                    "evidence_credibility_tier, evidence_verified) WHERE record_type = 'evidence_item'"
-                )
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_linked_types_idx ON {self.table} "
-                    "USING GIN (evidence_linked_types) WHERE record_type = 'evidence_item'"
-                )
+                executed: list[str] = []
+                try:
+                    if missing or rewrite_columns or "change_xid" not in state:
+                        alterations = [
+                            ("DROP COLUMN " + name + ", ADD COLUMN " if rewrite_columns and name in _REWRITTEN_PROJECTIONS and name in state else "ADD COLUMN IF NOT EXISTS ")
+                            + f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED"
+                            for name, (kind, expr) in projections.items()
+                            if name in missing or (rewrite_columns and name in _REWRITTEN_PROJECTIONS)
+                        ]
+                        if "change_xid" not in state:
+                            # Nullable, no default: a catalog addition, no rewrite
+                            # or payload backfill on an already current table.
+                            alterations.append("ADD COLUMN IF NOT EXISTS change_xid xid8")
+                        alterations = ", ".join(alterations)
+                        self._execute_ddl_with_lock_retry(conn, f"ALTER TABLE {self.table} {alterations}", "alter_table", budget)
+                        executed.append("alter_table")
+                        state = self._read_projection_state(conn, {**projections, "change_xid": None})
+                    if state.get("evidence_verified", {}).get("comment") != marker:
+                        self._execute_ddl_with_lock_retry(
+                            conn, f"COMMENT ON COLUMN {self.table}.evidence_verified IS '{marker}'", "comment_marker", budget
+                        )
+                        executed.append("comment_marker")
+                    # Paging selects ids from this index only (no payload read for rows
+                    # skipped by the offset); size/build time recorded in evidence.
+                    index_statements = {
+                        "source_evidence_page_idx": (
+                            f"CREATE INDEX IF NOT EXISTS source_evidence_page_idx ON {self.table} "
+                            "(evidence_tenant_id, append_id DESC) WHERE record_type = 'evidence_item'"
+                        ),
+                        "source_evidence_summary_idx": (
+                            f"CREATE INDEX IF NOT EXISTS source_evidence_summary_idx ON {self.table} "
+                            "(evidence_tenant_id, evidence_source_type, evidence_link_type, "
+                            "evidence_credibility_tier, evidence_verified) WHERE record_type = 'evidence_item'"
+                        ),
+                        "source_evidence_linked_types_idx": (
+                            f"CREATE INDEX IF NOT EXISTS source_evidence_linked_types_idx ON {self.table} "
+                            "USING GIN (evidence_linked_types) WHERE record_type = 'evidence_item'"
+                        ),
+                    }
+                    usable = self._usable_index_names(conn)
+                    for index_name in _NON_CONCURRENT_INDEXES:
+                        if index_name in usable:
+                            continue
+                        self._execute_ddl_with_lock_retry(conn, index_statements[index_name], f"create_{index_name}", budget)
+                        executed.append(f"create_{index_name}")
+                except EvidenceBootstrapLockTimeout as exc:
+                    exc.startup_facts["ddl_statements"] = list(executed)
+                    raise
+                self._bootstrap_facts = {
+                    "ddl_skipped": not executed,
+                    "ddl_statements": executed,
+                    "ddl_attempts": budget.attempts,
+                    "ddl_lock_wait_s": round(budget.waited_s, 3),
+                    "ddl_lock_timeout_s": budget.timeout_s,
+                    "ddl_lock_budget_s": budget.budget_s,
+                }
+                expression_drift = self._projection_expression_drift(projections, state)
+                if expression_drift:
+                    self._bootstrap_facts["ddl_expression_drift"] = expression_drift
+                    logger.warning(
+                        "source_evidence generated projection expressions differ from the expected form: %s "
+                        "(not rewritten at start)",
+                        expression_drift,
+                    )
                 self._ensure_concurrent_lookup_indexes(conn)
             finally:
                 if lock_acquired:
@@ -472,6 +628,95 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                         )
                     except Exception:
                         pass
+
+    def _read_projection_state(self, conn: Any, projections: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """Catalog read of the generated projection columns that exist: expression, generated flag, comment."""
+        rows = conn.execute(
+            "SELECT a.attname, a.attgenerated, pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum) "
+            "FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+            "WHERE a.attrelid = %s::regclass AND a.attname = ANY(%s) AND a.attnum > 0 AND NOT a.attisdropped",
+            (self.table, list(projections)),
+        ).fetchall()
+        state: Dict[str, Dict[str, Any]] = {}
+        for row in rows or ():
+            values = list(row.values()) if isinstance(row, dict) else list(row)
+            if len(values) != 4 or not isinstance(values[0], str):
+                continue
+            generated = values[1]
+            if isinstance(generated, bytes):
+                generated = generated.decode()
+            # A same-named column that is not a stored generated one is not the projection: treat it as missing so the
+            # ALTER (ADD COLUMN IF NOT EXISTS) behaves as before; it never rewrites a plain column.
+            if generated != "s" and values[0] != "change_xid":
+                continue
+            state[values[0]] = {"expression": values[2], "comment": values[3]}
+        return state
+
+    def _projection_expression_drift(self, projections: Dict[str, Any], state: Dict[str, Dict[str, Any]]) -> list[str]:
+        """Names whose stored generation expression (catalog read) differs from the expected one.
+
+        No DDL: both sides go through ``_normalized_generation_expr``, which removes what the server's deparse adds
+        (casts, parentheses, layout, quoting, the link-types function schema).  Reports only; a drifted column is
+        never rewritten at start (that would be a full table rewrite).
+        """
+        return sorted(
+            name
+            for name, info in state.items()
+            if name in projections
+            and _normalized_generation_expr(info.get("expression")) != _normalized_generation_expr(projections[name][1])
+        )
+
+    def _usable_index_names(self, conn: Any) -> set[str]:
+        """Non-concurrent bootstrap indexes that exist and are valid and ready (catalog read only)."""
+        rows = conn.execute(
+            "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = COALESCE(NULLIF(%s, ''), current_schema()) AND c.relname = ANY(%s) "
+            "AND i.indisvalid AND i.indisready",
+            (self.schema, list(_NON_CONCURRENT_INDEXES)),
+        ).fetchall()
+        names: set[str] = set()
+        for row in rows or ():
+            name = row.get("relname") if isinstance(row, dict) else (row[0] if isinstance(row, (tuple, list)) and row else None)
+            if isinstance(name, str):
+                names.add(name)
+        return names
+
+    def _execute_ddl_with_lock_retry(self, conn: Any, sql: str, label: str, budget: "_DdlLockBudget") -> None:
+        """Run one DDL statement; LockNotAvailable is retried with bounded backoff inside the total deadline.
+
+        Each attempt's lock_timeout and each backoff are clamped to the time left before the deadline, so the total
+        wait never exceeds the stated budget by more than statement overhead (one lock_timeout no longer overruns it).
+        """
+        last_exc: BaseException | None = None
+        while True:
+            timeout_s = budget.attempt_timeout()
+            if timeout_s is None:
+                raise budget.timeout_error(label) from last_exc
+            budget.attempts += 1
+            started = time.monotonic()
+            try:
+                conn.execute(f"SET lock_timeout = '{max(1, int(timeout_s * 1000))}ms'")
+                try:
+                    conn.execute(sql)
+                finally:
+                    conn.execute("RESET lock_timeout")
+                budget.waited_s += time.monotonic() - started
+                return
+            except Exception as exc:
+                budget.waited_s += time.monotonic() - started
+                if not _is_lock_not_available(exc):
+                    raise
+                last_exc = exc
+                delay = budget.next_backoff()
+                if delay is None:
+                    raise budget.timeout_error(label) from exc
+                logger.warning(
+                    "source_evidence DDL %s: lock not available (attempt %d, %.1fs of %.1fs budget); retrying in %.2fs",
+                    label, budget.attempts, budget.waited_s, budget.budget_s, delay,
+                )
+                time.sleep(delay)
+                budget.waited_s += delay
 
     def _ensure_concurrent_lookup_indexes(self, conn: Any) -> None:
         """Create or repair non-blocking concurrent expression lookup indexes.
@@ -585,6 +830,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self._lazy_written_rows.clear()
         self._lazy_startup_rows.clear()
         facts: Dict[str, Any] = {"mode": "replay" if self.startup_replay else "lazy"}
+        facts.update(self._bootstrap_facts)
         facts.update(self._stored_size_facts())
         if not self.startup_replay:
             facts.update({"rows_read": 0, "bytes_read": 0, "source_records": 0, "evidence_items": 0})
@@ -637,10 +883,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         with self._get_connection() as conn:
             conn.execute(
                 f"""
-                INSERT INTO {self.table} (record_id, record_type, payload)
-                VALUES (%s, %s, %s::jsonb)
+                INSERT INTO {self.table} (record_id, record_type, payload, change_xid)
+                VALUES (%s, %s, %s::jsonb, pg_current_xact_id())
                 ON CONFLICT (record_type, record_id)
-                DO UPDATE SET payload = EXCLUDED.payload
+                DO UPDATE SET payload = EXCLUDED.payload, change_xid = pg_current_xact_id()
                 """,
                 (
                     scoped_id,
@@ -1430,6 +1676,59 @@ def read_source_records_page(
     return matching[start:end], (end if end < len(matching) else None)
 
 
+class SourceAdmissionCapacityError(RuntimeError):
+    """Discovery cannot advance safely beyond its configured row cap."""
+
+
+@dataclass
+class SourceAdmissionCache:
+    """Disposable, bounded discovery and admission memo for one controller.
+
+    Only ``checked`` is a confirmed durable admission. Scan cursors and dirty
+    ids survive a canceled statement; payloads never live here. The commit
+    watermark is a snapshot xmin (xid8), not an append/sequence watermark.
+    The cap includes ineligible rows. Exhaustion fails explicitly before a
+    cursor can skip an untracked row; restart always rebuilds from receipts.
+    """
+
+    max_entries: int = 1_000_000
+    checked: dict[int, str] = field(default_factory=dict)
+    pending: dict[int, str] = field(default_factory=dict)
+    scope: tuple[str, str, str] | None = None
+    revisions: dict[int, str | None] = field(default_factory=dict)
+    eligible: set[int] = field(default_factory=set)
+    dirty: set[int] = field(default_factory=set)
+    ready: dict[int, str] = field(default_factory=dict)
+    prune_ids: deque[int] = field(default_factory=deque)
+    baseline_after: int = -1
+    low_bound: str | None = None
+    high_bound: str | None = None
+    change_after: tuple[str, int] | None = None
+    baseline_complete: bool = False
+
+    def reset(self, scope: tuple[str, str, str]) -> None:
+        fresh = SourceAdmissionCache(max_entries=self.max_entries, scope=scope)
+        self.__dict__.update(fresh.__dict__)
+
+    def forget(self, append_id: int) -> None:
+        for mapping in (self.revisions, self.checked, self.ready, self.pending):
+            mapping.pop(append_id, None)
+        self.eligible.discard(append_id)
+        self.dirty.discard(append_id)
+
+    def remember(self, append_id: int, fingerprint: str) -> None:
+        if append_id in self.checked or len(self.checked) < self.max_entries:
+            self.checked[append_id] = fingerprint
+
+    def confirm_admitted(self) -> None:
+        """Only after catch_up durably admitted the whole returned batch."""
+        for append_id, fingerprint in self.pending.items():
+            self.remember(append_id, fingerprint)
+            if self.ready.get(append_id) == fingerprint:
+                self.ready.pop(append_id)
+        self.pending.clear()
+
+
 def read_source_records_for_tenant(
     *,
     jsonl_path: Path,
@@ -1437,16 +1736,19 @@ def read_source_records_for_tenant(
     limit: int | None = None,
     already_admitted: Callable[[SourceRecord], bool] | None = None,
     summary: dict[str, Any] | None = None,
+    admission_cache: SourceAdmissionCache | None = None,
 ) -> list[SourceRecord]:
     """Read normalized records for one tenant without taking source write ownership.
 
-    Postgres reads query the owner table directly in an explicitly read-only
-    transaction and constrain rows by their persisted tenant claim. JSONL is
+    Postgres reads query the owner table directly with read-only autocommit
+    statements and constrain rows by their persisted tenant claim. JSONL is
     retained for local/test configurations, but the caller still supplies an
     explicit tenant and the repository's tenant index enforces that scope.
-    With ``limit``, SQL filters eligibility and each payload query is limited to
-    that batch size. ``already_admitted`` uses the existing durable version
-    receipts; ``summary`` receives a scalar eligible count from the same snapshot.
+    With ``limit``, stored change_xid ranges detect old-id revisions. Only
+    new/rewritten rows need payloads, eligibility checks or receipt reads.
+    A restart baselines all tenant source ids once, including legacy NULL
+    markers. Every statement releases its snapshot before Python processing.
+    The memo supplies the eligibility count; no per-tick COUNT or JSON filter.
     Without ``limit`` the original read API remains available to other callers.
     """
     tenant = str(tenant_id or "").strip()
@@ -1489,98 +1791,230 @@ def read_source_records_for_tenant(
     except ImportError as exc:
         raise RuntimeError("psycopg is required when SOURCE_INGEST_EVIDENCE_BACKEND=postgres") from exc
 
-    # No schema or writes belong to this consumer. A bounded catch-up read
-    # pages eligible rows by append order. Known versions do not consume the
-    # admission budget; a revised payload at an old append_id is seen next tick.
     records: list[SourceRecord] = []
     where = "record_type = %s AND payload->'metadata'->>'tenant_id' = %s"
     params: tuple[Any, ...] = ("source_record", tenant)
-    if limit is not None:
-        # Match SourceRecord's missing-status default and Python truthiness for
-        # the collector marker, including legacy boolean/container values.
-        where += (
-            " AND COALESCE(payload->>'status', 'normalized') = 'normalized'"
-            " AND NOT (payload->>'source_type' = 'market' AND "
-            "COALESCE(payload->'metadata'->'collector_market_bundle', 'null'::jsonb) "
-            "NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, "
-            "'\"\"'::jsonb, '[]'::jsonb, '{}'::jsonb))"
-        )
+
+    def read_rows(sql: str, values: tuple[Any, ...]) -> list[Any]:
+        # execute() consumes the result before returning; autocommit releases
+        # its snapshot immediately. No transaction spans Python processing,
+        # receipt lookups, or a subsequent payload batch. No schema changes.
+        started = time.monotonic()
+        try:
+            with psycopg.connect(dsn, autocommit=True, application_name="distillation-worker") as conn:
+                conn.execute("SET default_transaction_read_only = on")
+                conn.execute("SET statement_timeout = '4500ms'")
+                return conn.execute(sql, values).fetchall()
+        finally:
+            if summary is not None:
+                summary["source_read_statements"] = summary.get("source_read_statements", 0) + 1
+                summary["source_longest_read_upper_seconds"] = max(
+                    summary.get("source_longest_read_upper_seconds", 0.0), time.monotonic() - started,
+                )
+
+    def decode(row: Any) -> SourceRecord:
+        payload = row[0] if isinstance(row, tuple) else row.get("payload")
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            raise EvidenceValidationError("Source evidence owner returned a malformed source record")
+        source = SourceRecord.from_dict(payload)
+        if source.tenant_id != tenant:
+            raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
+        return source
+
+    read_started = time.monotonic()
+    if summary is not None:
+        summary.update(source_read_statements=0, source_longest_read_upper_seconds=0.0, source_payloads_decoded=0)
     try:
-        with psycopg.connect(dsn) as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            if limit is not None and summary is not None:
-                count_row = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", params).fetchone()
-                total = count_row[0] if isinstance(count_row, tuple) else next(iter(count_row.values()))
-                summary.update(eligible_source_count=int(total), source_read_limit=limit,
-                               source_summary_origin="source-ingest.postgres.tenant_eligible_count")
-            if limit is not None and hasattr(conn, "cursor"):
-                # One read-only server-side cursor in the same snapshot replaces
-                # a Limit/Sort/Seq Scan per keyset page; still bounded to 100.
-                with conn.cursor(name="distillation_eligible_sources") as cur:
-                    cur.execute(
-                        f"SELECT payload, append_id FROM {table} WHERE {where} ORDER BY append_id ASC",
-                        params,
-                    )
-                    while True:
-                        rows = cur.fetchmany(limit)
-                        if not rows:
-                            break
-                        for row in rows:
-                            payload = row[0] if isinstance(row, tuple) else row.get("payload")
-                            if isinstance(payload, str):
-                                payload = json.loads(payload)
-                            if not isinstance(payload, dict):
-                                raise EvidenceValidationError("Source evidence owner returned a malformed source record")
-                            source = SourceRecord.from_dict(payload)
-                            if source.tenant_id != tenant:
-                                raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
-                            if eligible(source) and (
-                                already_admitted is None or not already_admitted(source)
-                            ):
-                                records.append(source)
-                                if len(records) == limit:
-                                    return records
-                        del rows
-                return records
-            after = -1
-            while True:
-                if limit is None:
-                    rows = conn.execute(
-                        f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params,
-                    ).fetchall()
+        if limit is None:
+            rows = read_rows(f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params)
+            return [decode(row) for row in rows]
+
+        cache = admission_cache if admission_cache is not None else SourceAdmissionCache()
+        scope = (dsn, table, tenant)
+        if cache.scope != scope:
+            cache.reset(scope)
+        cache.pending.clear()
+        stored_scope = "record_type = 'source_record' AND evidence_tenant_id = %s"
+        partial = False
+
+        def values(row: Any, *names: str) -> tuple[Any, ...]:
+            return tuple(row[name] for name in names) if isinstance(row, dict) else tuple(row)
+
+        def resumable_read(sql: str, params: tuple[Any, ...]) -> list[Any] | None:
+            nonlocal partial
+            try:
+                return read_rows(sql, params)
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) != "57014" and type(exc).__name__ != "QueryCanceled":
+                    raise
+                partial = True
+                logger.warning("Source discovery statement canceled; retaining cursor and pending ids")
+                return None
+
+        # Fixed-cost, payload-free deletion reconciliation on the existing tick,
+        # independent of change discovery: at most 1000 known ids. There is no
+        # delete writer today. A future retention owner must accept this bounded
+        # delay or provide deletion revisions before enabling retention.
+        probe = list(islice(cache.prune_ids, 1000))
+        if probe:
+            rows = resumable_read(
+                f"SELECT append_id FROM {table} WHERE {stored_scope} AND append_id = ANY(%s)",
+                (tenant, probe),
+            )
+            if rows is not None:
+                live = {int(values(row, "append_id")[0]) for row in rows}
+                for append_id in probe:
+                    cache.prune_ids.popleft()
+                    if append_id in live:
+                        cache.prune_ids.append(append_id)
+                    else:
+                        cache.forget(append_id)
+
+        if cache.high_bound is None:
+            rows = resumable_read("SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS high_bound", ())
+            if rows is not None:
+                cache.high_bound = str(values(rows[0], "high_bound")[0])
+                if cache.low_bound is None:
+                    # Capture BEFORE the baseline. A transaction that allocated
+                    # an old append_id but commits after that page remains >= low.
+                    cache.low_bound = cache.high_bound
+        page_size = 10_000
+        while cache.high_bound is not None:
+            if not cache.baseline_complete:
+                projection = resumable_read(
+                    # Bound physical work even across a long run of other
+                    # record types/tenants. Filtering before LIMIT could scan
+                    # the entire remaining heap just to prove end-of-baseline.
+                    f"WITH batch AS MATERIALIZED (SELECT append_id, record_type, evidence_tenant_id, change_xid "
+                    f"FROM {table} WHERE append_id > %s ORDER BY append_id LIMIT %s) "
+                    "SELECT append_id, change_xid::text AS change_xid, "
+                    "(record_type = 'source_record' AND evidence_tenant_id = %s) AS in_scope "
+                    "FROM batch ORDER BY append_id",
+                    (cache.baseline_after, page_size, tenant),
+                )
+            else:
+                # The fixed high came from an earlier snapshot xmin. Recheck it
+                # in this statement's snapshot too: no transaction spans pages.
+                # No transaction with xid < high can still commit later. A lower
+                # xid still in progress pins xmin, so it cannot be skipped by a
+                # higher xid that happens to commit first.
+                cursor = "" if cache.change_after is None else " AND (change_xid, append_id) > (%s::xid8, %s)"
+                projection = resumable_read(
+                    f"SELECT append_id, change_xid::text AS change_xid FROM {table} "
+                    f"WHERE {stored_scope} AND change_xid >= %s::xid8 AND change_xid < %s::xid8 "
+                    "AND change_xid < pg_snapshot_xmin(pg_current_snapshot())" + cursor +
+                    " ORDER BY change_xid, append_id LIMIT %s",
+                    (tenant, cache.low_bound, cache.high_bound,
+                     *((cache.change_after or ()) if cursor else ()), page_size),
+                )
+            if projection is None:
+                break
+            for row in projection:
+                if not cache.baseline_complete:
+                    append_id, revision, in_scope = values(row, "append_id", "change_xid", "in_scope")
+                    if not in_scope:
+                        cache.baseline_after = int(append_id)
+                        continue
                 else:
-                    rows = conn.execute(
-                        f"SELECT payload, append_id FROM {table} WHERE {where} "
-                        "AND append_id > %s ORDER BY append_id ASC LIMIT %s",
-                        (*params, after, limit),
-                    ).fetchall()
-                if not rows:
-                    break
-                for row in rows:
-                    payload = row[0] if isinstance(row, tuple) else row.get("payload")
-                    if isinstance(payload, str):
-                        payload = json.loads(payload)
-                    if not isinstance(payload, dict):
-                        raise EvidenceValidationError("Source evidence owner returned a malformed source record")
-                    source = SourceRecord.from_dict(payload)
-                    if source.tenant_id != tenant:
-                        raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
-                    if limit is None or (eligible(source) and (
-                        already_admitted is None or not already_admitted(source)
-                    )):
-                        records.append(source)
-                        if limit is not None and len(records) == limit:
-                            return records
-                if limit is None:
-                    break
-                last = rows[-1]
-                after = int(last[1] if isinstance(last, tuple) else last["append_id"])
-                # Release this payload batch before fetching another.
-                del rows, row, last, payload, source
-    except EvidenceValidationError:
+                    append_id, revision = values(row, "append_id", "change_xid")
+                append_id = int(append_id)
+                if append_id not in cache.revisions:
+                    if len(cache.revisions) >= cache.max_entries or len(cache.prune_ids) >= cache.max_entries:
+                        raise SourceAdmissionCapacityError("source admission memo capacity exceeded; increase cap before retry")
+                    cache.prune_ids.append(append_id)
+                    cache.dirty.add(append_id)
+                elif cache.revisions[append_id] != revision:
+                    cache.dirty.add(append_id)
+                cache.revisions[append_id] = revision
+                if not cache.baseline_complete:
+                    cache.baseline_after = append_id
+                else:
+                    cache.change_after = (str(revision), append_id)
+            if len(projection) < page_size:
+                if not cache.baseline_complete:
+                    cache.baseline_complete = True
+                    # Reconcile writes committed during the baseline next tick.
+                else:
+                    cache.low_bound = cache.high_bound
+                cache.high_bound = None
+                cache.change_after = None
+                break
+
+        available: dict[int, SourceRecord] = {}
+
+        def fetch(ids: list[int]) -> bool:
+            rows = resumable_read(
+                f"SELECT payload, append_id, md5(payload::text) AS payload_fingerprint, "
+                f"change_xid::text AS change_xid FROM {table} "
+                f"WHERE {stored_scope} AND append_id = ANY(%s) ORDER BY append_id",
+                (tenant, ids),
+            )
+            if rows is None:
+                return False
+            found = set()
+            for row in rows:
+                source = decode(row)
+                _, append_id, fingerprint, revision = values(row, "payload", "append_id", "payload_fingerprint", "change_xid")
+                append_id = int(append_id)
+                found.add(append_id)
+                cache.revisions[append_id] = revision
+                cache.dirty.discard(append_id)
+                if summary is not None:
+                    summary["source_payloads_decoded"] = summary.get("source_payloads_decoded", 0) + 1
+                if not eligible(source):
+                    cache.eligible.discard(append_id)
+                    cache.checked.pop(append_id, None)
+                    cache.ready.pop(append_id, None)
+                    continue
+                cache.eligible.add(append_id)
+                if cache.checked.get(append_id) == fingerprint:
+                    cache.ready.pop(append_id, None)
+                elif already_admitted is not None and already_admitted(source):
+                    cache.remember(append_id, fingerprint)
+                    cache.ready.pop(append_id, None)
+                else:
+                    cache.ready[append_id] = fingerprint
+                    # Keep at most the first admission batch of decoded bodies.
+                    if len(available) < limit or append_id < max(available):
+                        available[append_id] = source
+                        if len(available) > limit:
+                            del available[max(available)]
+            for append_id in set(ids) - found:
+                cache.forget(append_id)
+            return True
+
+        # Seed/update eligibility even when admission is limited to one batch.
+        # Dirty ids retain canceled payload work independently of the scan cursor.
+        dirty = sorted(cache.dirty)
+        for start in range(0, len(dirty), limit):
+            if not fetch(dirty[start:start + limit]):
+                break
+        selected = sorted(cache.ready)[:limit]
+        missing = [i for i in selected if i not in available and i not in cache.dirty]
+        if missing:
+            fetch(missing)
+        for append_id in selected:
+            if append_id in available and append_id in cache.ready and append_id not in cache.dirty:
+                records.append(available[append_id])
+                cache.pending[append_id] = cache.ready[append_id]
+        if summary is not None:
+            summary.update(eligible_source_count=len(cache.eligible), source_read_limit=limit,
+                           source_summary_origin="source-ingest.postgres.change_xid_memo",
+                           source_scan_complete=cache.baseline_complete and cache.high_bound is None,
+                           source_read_partial=partial, source_eligibility_complete=cache.baseline_complete and not cache.dirty,
+                           source_changed_count=len(dirty), source_cached_count=len(cache.checked),
+                           source_payloads_decoded=summary.get("source_payloads_decoded", 0),
+                           source_pending_reads=len(cache.dirty), source_memo_rows=len(cache.revisions))
+
+    except (EvidenceValidationError, SourceAdmissionCapacityError):
         raise
     except Exception as exc:
         raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
+    finally:
+        if summary is not None:
+            summary["source_read_seconds"] = time.monotonic() - read_started
     return records
 
 

@@ -1292,6 +1292,13 @@ class IngestPipelineService:
                     result.collector_delivery.acknowledge()
                 if result.watermark is not None:
                     self.store.update_watermark(result.watermark)
+            # One observed write per final outcome: only after delivery ack and watermark succeeded.
+            self.runtime.record_run_observed_state(
+                connector.connector_id,
+                run_status=result.run.status.value,
+                records=result.records,
+                run_id=result.run.ingest_run_id,
+            )
         except Exception as exc:
             persist_ingest_receipt(
                 self.store,
@@ -1301,6 +1308,7 @@ class IngestPipelineService:
                 typed_failure=post_processing_typed_failure(exc, stage=post_processing_stage),
                 future_tolerance_seconds=self.runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS,
             )
+            self.runtime.record_run_observed_state(connector.connector_id, run_status="failed")
             raise
         source_search_refresh: dict[str, Any] | None = None
         if result.run.status.value == "completed":

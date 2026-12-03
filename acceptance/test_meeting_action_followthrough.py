@@ -754,3 +754,61 @@ def test_recovered_operator_input_counts_actual_provider_not_inbox_alias():
     assert not fails and not unavailable
     recovery["recipient_recovery"]["resolution"] = "retry_persona"
     assert not maf._human_observed(t, [], [], fetch(docs))
+
+
+def _round_meeting(**over):
+    base = {"meeting_id": "mtg-x", "meeting_type": SCOPE[1], "series_subject_ref": SCOPE[2],
+            "tenant_id": SCOPE[0], "status": "closed", "rounds": [{"round": 1}, {"round": 2}, {"round": 3, "positions": [{"persona_id": "p1"}]}],
+            "new_evidence": [{"item_id": "e1", "received_after_round": 2}],
+            "evidence_cutoff": {"item_ids": ["e1"]}}
+    base.update(over)
+    return base
+
+
+def _in_round(meeting):
+    return maf.check_in_round_evidence(fetch({"/bff/management/meetings/mtg-x": meeting}), "mtg-x", expected_scope=SCOPE)
+
+
+def test_in_round_return_used_by_round_three_passes_and_never_outputs_body():
+    r = _in_round(_round_meeting())
+    assert r["passed"] and r["in_round_item_ids"] == ["e1"]
+
+
+@pytest.mark.parametrize("meeting,verdict", [
+    (_round_meeting(new_evidence=[{"item_id": "e1"}]), "pending"),  # preloaded cannot attest
+    (_round_meeting(new_evidence=[]), "pending"),
+    (_round_meeting(status="running"), "pending"),
+    (_round_meeting(rounds=[{"round": 1}, {"round": 2}]), "violation"),
+    (_round_meeting(evidence_outcome={"status": "not_used"}), "violation"),
+    (_round_meeting(evidence_cutoff={"item_ids": []}), "violation"),
+])
+def test_in_round_return_falsification_and_pending(meeting, verdict):
+    assert _in_round(meeting)["verdict"] == verdict
+
+
+def _bff_meeting(**over):
+    """Operator projection: no new_evidence/evidence_cutoff/evidence_outcome, only case_file_items."""
+    over.setdefault("case_file_items", [{"item_id": "base"}, {"item_id": "e1", "received_after_round": 1}])
+    m = _round_meeting(**over)
+    for k in ("new_evidence", "evidence_cutoff"):
+        m.pop(k)
+    return m
+
+
+def test_in_round_return_passes_on_operator_bff_projection():
+    r = _in_round(_bff_meeting())
+    assert r["passed"] and r["in_round_item_ids"] == ["e1"]
+
+
+@pytest.mark.parametrize("meeting,verdict", [
+    (_bff_meeting(case_file_items=[{"item_id": "base"}]), "pending"),  # preloaded-only
+    (_bff_meeting(case_file_items=[{"item_id": "other"}]), "pending"),  # unrelated item
+    (_bff_meeting(rounds=[{"round": 1}, {"round": 2}, {"round": 3, "positions": []}]), "violation"),
+])
+def test_in_round_return_bff_projection_negatives(meeting, verdict):
+    assert _in_round(meeting)["verdict"] == verdict
+
+
+def test_in_round_check_without_meeting_is_pending_and_unreadable_is_unavailable():
+    assert maf.check_in_round_evidence(fetch({}), None, expected_scope=SCOPE)["verdict"] == "pending"
+    assert maf.check_in_round_evidence(fetch({}), "mtg-x", expected_scope=SCOPE)["verdict"] == "unavailable"

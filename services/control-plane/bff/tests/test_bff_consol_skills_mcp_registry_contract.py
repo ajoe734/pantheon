@@ -403,7 +403,14 @@ def test_memory_only_tool_and_skill_registries_are_not_served_as_catalog_truth()
 
     tools_resp = client.get("/bff/tools", headers=HEADERS)
     assert tools_resp.status_code == 200
-    assert {t["tool_id"] for t in tools_resp.json()["data"]} == {"tool-cp-qlib", "read", "persona_memory_recall", "persona_mental_model_read", "persona_proposal_submit"}
+    assert {t["tool_id"] for t in tools_resp.json()["data"]} == {
+        "tool-cp-qlib",
+        "read",
+        "persona_memory_recall",
+        "persona_mental_model_read",
+        "persona_capability_snapshot",
+        "persona_proposal_submit",
+    }
     assert client.get("/bff/tools/tool-memory-ghost", headers=HEADERS).status_code == 404
 
     skills_resp = client.get("/bff/skills", headers=HEADERS)
@@ -444,7 +451,7 @@ def test_domain_workflow_catalog_port_and_openclaw_adapter_owner_boundary() -> N
     client_missing = TestClient(app_missing)
 
     tools_missing = client_missing.get("/bff/tools", headers=HEADERS).json()
-    assert len(tools_missing["data"]) == 4
+    assert len(tools_missing["data"]) == 5
     assert tools_missing["meta"]["surfaces"]["tool_list"]["status"] == "ok"
     assert tools_missing["meta"]["surfaces"]["tool_list"]["source"] == "code_catalog"
 
@@ -489,7 +496,7 @@ def test_domain_workflow_catalog_port_and_openclaw_adapter_owner_boundary() -> N
     client_empty = TestClient(app_empty)
 
     tools_empty = client_empty.get("/bff/tools", headers=HEADERS).json()
-    assert len(tools_empty["data"]) == 4
+    assert len(tools_empty["data"]) == 5
     assert tools_empty["meta"]["surfaces"]["tool_list"]["status"] == "ok"
     assert tools_empty["meta"]["surfaces"]["tool_list"]["source"] == "code_catalog"
 

@@ -221,6 +221,104 @@ def test_broker_client_registers_and_reads_the_run_record_with_the_service_token
         rt.AdapterToolBrokerClient("http://adapter:1", "", post=post).register_run("p", "daily_cycle", "u")
 
 
+@pytest.mark.parametrize("read_timeout", [15.0, 2.0])
+def test_broker_registration_deadline_does_not_extend_record_reads(monkeypatch, read_timeout):
+    from io import BytesIO
+    calls = []
+
+    def register(req, *, timeout, deadline):
+        assert timeout == rt.BROKER_REGISTER_TIMEOUT_SECONDS
+        calls.append((req.method, deadline - rt.time.monotonic()))
+        return BytesIO(b'{"run":{"run_ref":"ptr-1"}}')
+
+    def read(req, timeout):
+        calls.append((req.method, timeout))
+        return BytesIO(b'{"record":{"run_ref":"ptr-1"}}')
+
+    monkeypatch.setattr(rt, "_urlopen_with_deadline", register)
+    monkeypatch.setattr(rt.urllib.request, "urlopen", read)
+    client = rt.AdapterToolBrokerClient("http://adapter:1", "svc", timeout_seconds=read_timeout)
+    assert rt.BROKER_REGISTER_TIMEOUT_SECONDS >= 90
+    assert client.register_run("p", "daily_cycle", "u") == {"run_ref": "ptr-1"}
+    assert client.run_record("ptr-1") == {"run_ref": "ptr-1"}
+    assert calls[0][0] == "POST"
+    assert calls[0][1] == pytest.approx(rt.BROKER_REGISTER_TIMEOUT_SECONDS, abs=0.01)
+    assert calls[1] == ("GET", read_timeout)
+
+
+def test_broker_registration_actual_http_deadline(monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            release.wait(2)
+            self.close_connection = True
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    monkeypatch.setattr(rt, "BROKER_REGISTER_TIMEOUT_SECONDS", 0.05)
+    try:
+        client = rt.AdapterToolBrokerClient(f"http://127.0.0.1:{server.server_port}", "svc")
+        with pytest.raises(rt.ToolBrokerUnavailable, match="^broker_unreachable:TimeoutError$"):
+            client.register_run("p", "daily_cycle", "u")
+    finally:
+        release.set()
+        server.shutdown()
+        worker.join(5)
+        server.server_close()
+        assert not worker.is_alive()
+
+
+def test_broker_client_register_run_wires_optional_capability_binding_and_preserves_legacy_3_fields():
+    calls = []
+
+    def post(url, body, headers, timeout):
+        payload = json.loads(body)
+        calls.append(payload)
+        return json.dumps({"status": "ok", "run": {"run_ref": f"ptr-{len(calls)}"}}).encode()
+
+    client = rt.AdapterToolBrokerClient("http://adapter:1/", "svc", post=post)
+    # Full trusted binding serialized onto the single registration path.
+    assert client.register_run(
+        "persona-crypto",
+        "daily_cycle",
+        "u-bound",
+        tenant_id="tenant-a",
+        snapshot_id="snap-v1",
+        profile_revision="persona-tool-profile-v2",
+    ) == {"run_ref": "ptr-1"}
+    assert calls[-1] == {
+        "persona_id": "persona-crypto",
+        "purpose": "daily_cycle",
+        "session_user": "u-bound",
+        "tenant_id": "tenant-a",
+        "snapshot_id": "snap-v1",
+        "profile_revision": "persona-tool-profile-v2",
+    }
+    # Blank/None optional fields are omitted (never send empty strings; exact legacy 3-field payload).
+    assert client.register_run(
+        "persona-crypto",
+        "daily_cycle",
+        "u-legacy",
+        tenant_id="   ",
+        snapshot_id=None,
+        profile_revision="",
+    ) == {"run_ref": "ptr-2"}
+    assert calls[-1] == {
+        "persona_id": "persona-crypto",
+        "purpose": "daily_cycle",
+        "session_user": "u-legacy",
+    }
+
+
 def test_blocked_tools_report_and_backend_actually_used_are_named():
     def fake_post(url, body, headers, timeout):
         return json.dumps({"model": "anthropic/claude-sonnet-4-6", "provider": "claude-cli", "output": [

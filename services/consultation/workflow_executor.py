@@ -1695,6 +1695,14 @@ class _HttpMeetingStoreProxy:
             return dict(resp)
         return None
 
+    def freeze_evidence(self, meeting_id: str) -> dict[str, Any] | None:
+        """Ask the owner to freeze the evidence set at the cutoff and return its record."""
+        self._cached_meeting = None
+        resp = _api_post(self.config, f"/api/consult/meetings/{meeting_id}/sync",
+                         {"freeze_evidence": True})
+        meeting = resp.get("meeting") if isinstance(resp, Mapping) else None
+        return dict(meeting) if isinstance(meeting, Mapping) else None
+
     def put_meeting(self, meeting: Mapping[str, Any]) -> None:
         self._cached_meeting = dict(meeting)
         _api_post(

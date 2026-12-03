@@ -1495,7 +1495,7 @@ def _screened_artifact_view_sequence(
     A complete market snapshot is required; parameters.symbols is a legacy
     provisioning identity and does not restrict strategy-owned screens.
     """
-    from services.registry.candidate_pool import canonical_symbol, evaluate_screened_views, _market
+    from services.registry.candidate_pool import canonical_symbol, replay_screened_views, _market
     from services.registry.strategy_artifact import validate_strategy_artifact
 
     _require_artifact_frequency(dataset, artifact)
@@ -1513,11 +1513,12 @@ def _screened_artifact_view_sequence(
         by_instrument = {inst: [] for inst in dataset.instruments}
         positions = {s: {"current_direction": "FLAT", "holding_bars": 0} for s in symbols}
         instrument_days = {inst: set(dataset.dates_by_instrument[inst]) for inst in dataset.instruments}
-        for day in dates:
+        def roll_holdings(_day: Any) -> None:
             for position in positions.values():
                 if position["current_direction"] != "FLAT":
                     position["holding_bars"] += 1
-            views = evaluate_screened_views(artifact, dataset.candidate_pool_market, day, positions=positions)
+
+        def record(day: Any, views: dict[str, dict[str, Any]]) -> None:
             for symbol, inst in keyed.items():
                 view = views[symbol]
                 if day not in instrument_days[inst]:
@@ -1530,6 +1531,9 @@ def _screened_artifact_view_sequence(
                     "current_direction": view.get("target_direction", previous["current_direction"]),
                     "holding_bars": view.get("holding_bars", previous["holding_bars"]),
                 }
+
+        replay_screened_views(artifact, dataset.candidate_pool_market, dates, positions,
+                              before_day=roll_holdings, after_day=record)
         return by_instrument
     except (ValueError, TypeError) as exc:
         raise VectorbtWorkflowError(f"screen evaluation failed: {exc}") from exc

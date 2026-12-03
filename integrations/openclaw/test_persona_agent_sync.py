@@ -601,7 +601,11 @@ def test_soul_stages_memory_candidates_and_never_tells_agent_to_edit_memory_md()
 def test_tool_profile_is_read_only_plus_proposal_and_validator_fails_closed():
     policy = sync.persona_agent_runtime_policy()["tools"]
     assert policy["allow"] == [
-        "read", sync.PERSONA_PROPOSAL_TOOL, sync.PERSONA_MEMORY_RECALL_TOOL, sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        "read",
+        sync.PERSONA_PROPOSAL_TOOL,
+        sync.PERSONA_MEMORY_RECALL_TOOL,
+        sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL,
     ]
     assert "reflect" not in " ".join(policy["allow"])
     for forbidden in ("broker_place_order", "capital_allocate", "lifecycle_promote", "exec"):
@@ -634,6 +638,34 @@ def test_tool_profile_requires_each_brokered_tool_and_every_current_deny():
         sync.assert_persona_agent_tool_profile({**policy, "allow": [*policy["allow"], "persona_reflect"]})
     with pytest.raises(ValueError, match="duplicate"):
         sync.assert_persona_agent_tool_profile({**policy, "allow": [*policy["allow"], "read"]})
+
+
+def test_tool_profile_legacy_compatibility_and_deterministic_revision():
+    import pytest
+
+    current = sync.persona_agent_runtime_policy()["tools"]
+    legacy = {
+        **current,
+        "allow": [t for t in current["allow"] if t != sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+    }
+    with pytest.raises(ValueError, match="missing_tool:persona_capability_snapshot"):
+        sync.assert_persona_agent_tool_profile(legacy)
+    sync.assert_persona_agent_tool_profile(legacy, allow_legacy=True)
+    # Legacy mode still rejects forbidden tools, missing denies, and unlocked exec.
+    with pytest.raises(ValueError, match="forbidden_tool:broker_place_order"):
+        sync.assert_persona_agent_tool_profile(
+            {**legacy, "allow": [*legacy["allow"], "broker_place_order"]}, allow_legacy=True
+        )
+    with pytest.raises(ValueError, match="missing_deny:exec"):
+        sync.assert_persona_agent_tool_profile(
+            {**legacy, "deny": [d for d in legacy["deny"] if d != "exec"]}, allow_legacy=True
+        )
+    rev_current = sync.persona_tool_profile_revision(current)
+    rev_legacy = sync.persona_tool_profile_revision(legacy)
+    assert rev_current.startswith(sync.PERSONA_TOOL_PROFILE_REVISION + ":")
+    assert rev_legacy.startswith(sync.LEGACY_PERSONA_TOOL_PROFILE_REVISION + ":")
+    assert rev_current != rev_legacy
+    assert sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL in sync.build_persona_soul(PERSONA_CRYPTO)
 
 
 def test_invalid_harness_digest_is_reported_not_rendered():

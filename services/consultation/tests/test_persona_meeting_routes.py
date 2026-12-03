@@ -1413,3 +1413,15 @@ def test_cycle_empty_evidence_refs_and_operator_bare_registry_id_compose_normall
     assert _QINGHE_MEMBER_ARTIFACT_ID in bare_detail["evidence_refs"]
     assert f"facts:strategy_pool:{_QINGHE_PERSONA_ID}@11" in bare_by_id
     assert f"facts:member_virtual_book:{_QINGHE_MEMBER_ARTIFACT_ID}" in bare_by_id
+
+
+def test_other_tenant_sync_freeze_changes_nothing(client: TestClient) -> None:
+    record = {"meeting_id": "mtg-victim", "tenant_id": TENANT, "meeting_type": "MT-1", "status": "running",
+              "chair_persona_id": "chair", "new_evidence": []}
+    consultation_main.store.put_meeting(copy.deepcopy(record))
+    for body in ({"freeze_evidence": True}, {"meeting": {"tenant_id": "other", "status": "closed"}},
+                 {"freeze_evidence": True, "meeting": {"status": "closed"}}):
+        resp = client.post("/api/consult/meetings/mtg-victim/sync", json=body,
+                           headers=_headers(tenant="other-tenant"))
+        assert resp.status_code in (403, 404), resp.text
+    assert consultation_main.store.get_meeting("mtg-victim") == record
