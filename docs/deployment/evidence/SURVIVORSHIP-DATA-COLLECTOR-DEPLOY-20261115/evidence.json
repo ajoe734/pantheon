@@ -12,8 +12,8 @@
   "delivery_mode": "evidence_only_closeout",
   "delivery_state": "evidence_submitted_for_independent_review",
   "hosted_acceptance_marked_by_this_task": false,
-  "compiled_at_utc": "2026-12-03T12:48:30Z",
-  "base_dev_commit": "d0c40c7c513c95e698846700d84abedb5e399a52",
+  "compiled_at_utc": "2026-12-03T13:01:00Z",
+  "base_dev_commit": "9a9694fa87e0456eefedd2c674b80a0afbee919d",
   "scope_and_non_mutation_attestation": {
     "scoped_artifacts": [
       "docs/deployment/evidence/SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115/evidence.json"
@@ -24,7 +24,7 @@
     "cursors_modified": false,
     "authenticated_host_contacted": false,
     "credentials_and_host_secrets_redacted": true,
-    "summary": "Evidence-only closeout consolidating dated verified Collector installation, natural status, Source recovery/raw-readback, and Root 48 read-only complete-window attestation receipts into the sole declared evidence.json for independent Codex review. Unresolved current-host-tag and all-history unique-event-count facts are preserved separately for the original Collector/market-data owners. Hosted acceptance is not marked by this task."
+    "summary": "Evidence-only closeout consolidating dated Collector installation (2026-11-22), natural status (2026-12-03), Source recovery/raw-readback, and Root 48 read-only complete-window attestation receipts into the sole declared evidence.json within the 400-line diff budget. Bulky tag, OCI layer, and snapshot payloads are referenced by exact SHA-256 digest. Unresolved current-host-tag and unique-event-count facts stay separate for original owners; hosted acceptance is not marked."
   },
   "prerequisites": [
     {
@@ -51,28 +51,24 @@
   },
   "acceptance_criteria_status": {
     "ac1_collector_code_timers_rollback": {
-      "requirement": "The collector host runs the merged code of COLLECTOR-TW-SUSPENSION-HOLIDAYS-20261115 built per deploy/collector/README.md with the new timers enabled and the previous image kept under a rollback tag",
-      "dated_evidence_state": "verified_at_installation_snapshot_2026-11-22_with_2026-12-03_natural_status_separately_recorded",
-      "summary": "Installation-time receipts captured 2026-11-22T00:13:26Z and 2026-11-22T00:15:20Z prove collector worker image sha256:519fc5318a2c85009d3d08bbb8cf5fc4e798ce1b8357aaccbc2f990c73364ae4 contains PR #7407 (3a5eaf6dbc1d1cf9e8d9e39851b46bbfcd3ca885) via dev reference fee7cb24eaac71b45871699130cc3a25cb1b3b81, enables both holiday and suspension sources, runs both active/enabled systemd timers, and retains previous rollback tags including rollback-13a08deaa-20261118T1245Z. Separate 2026-12-03T00:54:30Z readback proves complete natural runs for both sources, but does not disclose current 2026-12-03 image digest or rollback-tag inventory.",
-      "unresolved_gap_preserved": true
+      "state": "verified_at_installation_snapshot_2026-11-22_with_2026-12-03_natural_status_separate",
+      "unresolved_gap_preserved": true,
+      "summary": "2026-11-22T00:13:26Z/00:15:20Z receipts prove worker image sha256:519fc5318a2c85009d3d08bbb8cf5fc4e798ce1b8357aaccbc2f990c73364ae4 contains PR #7407 (3a5eaf6dbc1d1cf9e8d9e39851b46bbfcd3ca885) via dev ref fee7cb24eaac71b45871699130cc3a25cb1b3b81, enables both sources, runs both enabled/active systemd timers, and retains 9 non-current tags including rollback-13a08deaa-20261118T1245Z. Separate 2026-12-03T00:54:30Z readback proves complete natural runs only and does not disclose current image digest or rollback-tag inventory."
     },
     "ac2_two_year_recovery_counts_and_dates": {
-      "requirement": "The recovery of non-traded rows for the two year history follows the plan recorded by that task and the counts with first and last dates are recorded",
-      "dated_evidence_state": "dated_source_recovery_and_raw_readback_recorded_with_count_meanings_and_unresolved_unique_counts_preserved",
-      "summary": "Dated canonical receipts record the two-year recovery path (README section 5 status-only recollection plan, operator authorization 2026-12-01, Root 38 retained-capture repair across 500 dates, Root 47 native suspension continuation processing 10,000 row deliveries with 0 rejects across 20 completed batches, and Root 47 1,593-item raw bundle hash readback) plus resulting 501-session coverage from 2024-11-11 through 2026-12-02 (489 status-capture overlay sessions 2024-11-11..2026-11-16 + 12 native non-traded sessions 2026-11-17..2026-12-02 per venue, plus 6 both-venue no-data closures and 40 official holiday schedule closures). 10,000 is explicitly documented as cumulative row deliveries (not an all-history unique event count), and collector-side per-batch recollection request/byte totals plus deduplicated all-history unique event counts are preserved as unresolved for the original Collector/market-data owner.",
-      "unresolved_gap_preserved": true
+      "state": "dated_source_recovery_and_raw_readback_recorded_with_unresolved_unique_counts_preserved",
+      "unresolved_gap_preserved": true,
+      "summary": "Dated receipts record the two-year recovery path (README §5 plan, 2026-12-01 operator approval, Root 38 repair across 500 capture dates, Root 47 native suspension continuation of 10,000 cumulative row deliveries / 0 rejects across 20 batches, and 1,593-item raw bundle hash readback) plus 501-session coverage 2024-11-11..2026-12-02 (489 overlay + 12 native per venue, 6 no-data closures, 40 holiday closures). 10,000 is cumulative row deliveries (not unique events); collector per-batch request/byte totals and all-history unique event counts stay unresolved for original owners."
     },
     "ac3_hosted_dev_partitions_and_complete_window_attestation": {
-      "requirement": "Hosted dev shows tw_trading_holidays and tw_trading_suspension partitions and the market feed attestation true for a complete window by read-only readback",
-      "dated_evidence_state": "verified_read_only_on_root48_2026-12-03",
-      "summary": "Verified Root 48 (run 47007488353, identical before/after FE 0f6f453467acd2c12ac29d0be6f816638e52da89 and BFF 6dcef8dc9540de541c5dc7e2351e8cb7fced7b28, Source image sha256:95fe39698fdda6494e01fc79475ce231052ce4a125592ebaf931364cec6396c4) read-only source_survivorship_window_read.v1 --require-complete exited 0 with passed=true, 501 sessions 2024-11-11..2026-12-02, includes_delisted=true, includes_suspended=true, zero gaps, evidence_digest df503c165308ad77a983773accd8a1026f78bd10f6bdb501024168fb7408002b, 1,048 delisted evidence references, and 1,002 suspension evidence references (both are references, not event counts). Earlier dated normalized partition readbacks of tw_trading_holidays and tw_trading_suspension are preserved separately.",
-      "unresolved_gap_preserved": false
+      "state": "verified_read_only_on_root48_2026-12-03",
+      "unresolved_gap_preserved": false,
+      "summary": "Root 48 (run 47007488353, identical before/after FE 0f6f453467acd2c12ac29d0be6f816638e52da89 and BFF 6dcef8dc9540de541c5dc7e2351e8cb7fced7b28, Source image sha256:95fe39698fdda6494e01fc79475ce231052ce4a125592ebaf931364cec6396c4) read-only source_survivorship_window_read.v1 --require-complete exited 0 (passed=true, 501 sessions 2024-11-11..2026-12-02, includes_delisted=true, includes_suspended=true, 0 gaps, evidence_digest df503c165308ad77a983773accd8a1026f78bd10f6bdb501024168fb7408002b, 1,048 delisted & 1,002 suspension evidence references, not event counts). Earlier dated normalized partition readbacks are recorded separately."
     },
     "ac4_evidence_records_commands_counts_timestamps_no_credentials": {
-      "requirement": "evidence.json records commands and counts and timestamps and contains no credential",
-      "dated_evidence_state": "satisfied_by_this_manifest",
-      "summary": "This manifest records commands, dated timestamps, exact file/manifest/attestation SHA-256 digests, explicit count meanings, and unresolved gaps with zero credentials and configured host secrets redacted.",
-      "unresolved_gap_preserved": false
+      "state": "satisfied_by_this_manifest",
+      "unresolved_gap_preserved": false,
+      "summary": "Records commands, dated timestamps, exact SHA-256 digests, explicit count meanings, and unresolved gaps with zero credentials and configured host secrets redacted."
     }
   },
   "collector_installation_evidence_20261122": {
@@ -81,13 +77,12 @@
       "current 2026-12-03 collector container image digest",
       "current 2026-12-03 on-host rollback tag inventory"
     ],
-    "source_receipts": {
+    "receipts": {
       "installed_revision_timers_and_rollback": {
         "path": "~/code/pantheon-artifacts/COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113-20261121.d9lvsr5j/survivorship-collector-installed-revision-timers-and-rollback.json",
         "checked_at": "2026-11-22T00:13:26+00:00",
         "size_bytes": 5677,
         "sha256": "b0b16010aeb0e2aa99029d95d1523166e66aaef8cb83887081c9d8051d606033",
-        "bound_by_oci_proof_field": "timer_and_rollback_evidence_sha256",
         "configured_collector_host_redacted": true
       },
       "oci_native_image_proof": {
@@ -96,184 +91,48 @@
         "size_bytes": 3504,
         "sha256": "1da96834abc4fb042ee7f35f4d4bd9796c18d56ab10bd62defeb5d4f14f8337f",
         "timer_and_rollback_evidence_sha256": "b0b16010aeb0e2aa99029d95d1523166e66aaef8cb83887081c9d8051d606033",
-        "method": "Actual Docker image index, selected OCI platform manifest and small top layers from active local containerd content. SHA-256 checked before file reads. No new containers or image changes."
+        "method": "OCI image index, linux/amd64 manifest, and top containerd layers (87,915 bytes read; SHA-256 verified before read; no new containers or image changes)."
       }
     },
     "installed_image_and_ancestry": {
       "collector_worker_tag": "1.0.0",
+      "platform": "linux/amd64",
+      "image_created": "2026-11-18T12:45:08.933276907Z",
       "image_index_digest": "sha256:519fc5318a2c85009d3d08bbb8cf5fc4e798ce1b8357aaccbc2f990c73364ae4",
       "platform_manifest_digest": "sha256:21cc0f5352f634f237334ca7621d44c73ecc3ef6cece552c3bd328e5e35208b6",
-      "platform": {
-        "os": "linux",
-        "architecture": "amd64"
-      },
-      "image_created": "2026-11-18T12:45:08.933276907Z",
       "required_collector_feature_merge": "3a5eaf6dbc1d1cf9e8d9e39851b46bbfcd3ca885",
       "git_dev_reference": "fee7cb24eaac71b45871699130cc3a25cb1b3b81",
       "feature_merge_is_ancestor_of_reference": true,
-      "read_bytes_in_layers": 87915,
-      "compiled_source_policy": {
-        "collector-tw-trading-holidays": {
-          "enabled": true
-        },
-        "collector-tw-trading-suspension": {
-          "enabled": true
-        }
-      },
-      "verified_image_files": {
-        "app/collector_stack/config.py": {
-          "sha256": "e1c5d73d3b9e7009acb8c0ac00913e5f9309ecff8e7a9b2d4c2323016de88801",
-          "size_bytes": 22907,
-          "layer_digest": "sha256:8c7b3bb894ebfd913fd036b3b57eaa0d36a0f7fa09939378a5db6fe887aaf50e",
-          "matches_active_build_tree_bytes": true,
-          "matches_current_dev_reference_bytes": true,
-          "matches_feature_merge_bytes": true
-        },
-        "app/collector_stack/runner.py": {
-          "sha256": "f7fcb573864daa7c5ce193077adabcd1618fe5e981e54697b4ffe605378331f2",
-          "size_bytes": 31980,
-          "layer_digest": "sha256:8c7b3bb894ebfd913fd036b3b57eaa0d36a0f7fa09939378a5db6fe887aaf50e",
-          "matches_active_build_tree_bytes": true,
-          "matches_current_dev_reference_bytes": true,
-          "matches_feature_merge_bytes": false
-        },
-        "app/collector_stack/spiders.py": {
-          "sha256": "1cda0f1cc77320fc3562d226b8d2d4b3fba1b2809b0a0017fac4183bdc017c0b",
-          "size_bytes": 115858,
-          "layer_digest": "sha256:8c7b3bb894ebfd913fd036b3b57eaa0d36a0f7fa09939378a5db6fe887aaf50e",
-          "matches_active_build_tree_bytes": true,
-          "matches_current_dev_reference_bytes": true,
-          "matches_feature_merge_bytes": false
-        },
-        "app/fetch-policy.json": {
-          "sha256": "043580469b36cf8a050d2471ba312af34a5ff3e634c486cfa5e9947373e4129c",
-          "size_bytes": 29227,
-          "layer_digest": "sha256:6a06aa5ab59103871bf2dfdf72e52d756b88ad7e7ec2d32a4bf6c59c79d290ce",
-          "matches_active_build_tree_bytes": true,
-          "matches_current_dev_reference_bytes": false,
-          "matches_feature_merge_bytes": false,
-          "note": "Differs from repo default because both survivorship sources are explicitly enabled on host per deploy/collector/README.md."
-        }
-      }
+      "enabled_survivorship_sources": [
+        "collector-tw-trading-holidays",
+        "collector-tw-trading-suspension"
+      ],
+      "verified_layer_files_summary": "4 files verified in OCI proof receipt 1da96834abc4fb042ee7f35f4d4bd9796c18d56ab10bd62defeb5d4f14f8337f: app/collector_stack/{config.py,runner.py,spiders.py} (layer sha256:8c7b3bb894ebfd913fd036b3b57eaa0d36a0f7fa09939378a5db6fe887aaf50e) match build tree and dev ref fee7cb24; app/fetch-policy.json (layer sha256:6a06aa5ab59103871bf2dfdf72e52d756b88ad7e7ec2d32a4bf6c59c79d290ce) matches host build tree with both survivorship sources enabled."
     },
     "timers_and_services_at_20261122": {
       "collector-tw-trading-holidays": {
-        "timer": {
-          "LoadState": "loaded",
-          "UnitFileState": "enabled",
-          "ActiveState": "active",
-          "SubState": "waiting",
-          "Result": "success",
-          "LastTriggerUSec": "Sat 2026-11-21 18:15:06 UTC",
-          "NextElapseUSecRealtime": "Sun 2026-11-22 00:17:32 UTC"
-        },
-        "service": {
-          "LoadState": "loaded",
-          "UnitFileState": "static",
-          "ActiveState": "inactive",
-          "SubState": "dead",
-          "Result": "success",
-          "ExecMainExitTimestamp": "Sat 2026-11-21 18:15:43 UTC"
-        },
-        "published_status": {
-          "offered": true,
-          "status": "complete",
-          "last_run_id": "run-20261121T181513Z",
-          "last_run_at": "2026-11-21T18:15:13Z"
-        }
+        "timer": "loaded/enabled/active/waiting/success; last_trigger=2026-11-21T18:15:06Z; next=2026-11-22T00:17:32Z",
+        "service": "loaded/static/inactive/dead/success; exit=2026-11-21T18:15:43Z",
+        "published": "offered=true; status=complete; run-20261121T181513Z @ 2026-11-21T18:15:13Z"
       },
       "collector-tw-trading-suspension": {
-        "timer": {
-          "LoadState": "loaded",
-          "UnitFileState": "enabled",
-          "ActiveState": "active",
-          "SubState": "waiting",
-          "Result": "success",
-          "LastTriggerUSec": "Sat 2026-11-21 18:16:55 UTC",
-          "NextElapseUSecRealtime": "Sun 2026-11-22 00:15:30 UTC"
-        },
-        "service": {
-          "LoadState": "loaded",
-          "UnitFileState": "static",
-          "ActiveState": "inactive",
-          "SubState": "dead",
-          "Result": "success",
-          "ExecMainExitTimestamp": "Sat 2026-11-21 18:17:23 UTC"
-        },
-        "published_status": {
-          "offered": true,
-          "status": "complete",
-          "last_run_id": "run-20261121T181659Z",
-          "last_run_at": "2026-11-21T18:16:59Z"
-        }
+        "timer": "loaded/enabled/active/waiting/success; last_trigger=2026-11-21T18:16:55Z; next=2026-11-22T00:15:30Z",
+        "service": "loaded/static/inactive/dead/success; exit=2026-11-21T18:17:23Z",
+        "published": "offered=true; status=complete; run-20261121T181659Z @ 2026-11-21T18:16:59Z"
       }
     },
     "retained_rollback_tags_at_20261122": {
       "total_tags_observed": 10,
       "current_tag_count": 1,
       "non_current_retained_tag_count": 9,
-      "primary_previous_rollback_tag": {
-        "tag": "rollback-13a08deaa-20261118T1245Z",
-        "image_id": "sha256:a8025a2312929cddfe9d95d07e428df07285c310a456b2af6da3cf720ec57c41",
-        "matches_current": false
-      },
-      "all_observed_tags": [
-        {
-          "tag": "1.0.0",
-          "image_id": "sha256:519fc5318a2c85009d3d08bbb8cf5fc4e798ce1b8357aaccbc2f990c73364ae4",
-          "matches_current": true
-        },
-        {
-          "tag": "rollback-13a08deaa-20261118T1245Z",
-          "image_id": "sha256:a8025a2312929cddfe9d95d07e428df07285c310a456b2af6da3cf720ec57c41",
-          "matches_current": false
-        },
-        {
-          "tag": "rollback-5ec067086-20261117T2337Z",
-          "image_id": "sha256:4a8860929c585d69f9ae22fff24b2524fc7c512c41b51cb77ebd8b485f477f52",
-          "matches_current": false
-        },
-        {
-          "tag": "rollback-eeae5-20261117T0012Z",
-          "image_id": "sha256:4a8860929c585d69f9ae22fff24b2524fc7c512c41b51cb77ebd8b485f477f52",
-          "matches_current": false
-        },
-        {
-          "tag": "pr7329-c215320-20261114t004938z",
-          "image_id": "sha256:4a4d7748afa462ed38872b0c73691c08e11aaf03789f29807a3b7ce61a572594",
-          "matches_current": false
-        },
-        {
-          "tag": "rollback-acc125be0-20261115t101023z",
-          "image_id": "sha256:4a4d7748afa462ed38872b0c73691c08e11aaf03789f29807a3b7ce61a572594",
-          "matches_current": false
-        },
-        {
-          "tag": "rollback-7329-20261114t004938z",
-          "image_id": "sha256:2fd7388af21e001da8425ced9096bc79a3cead84d9c7206ee8f74102cfaff420",
-          "matches_current": false
-        },
-        {
-          "tag": "rollback-5183cbf91",
-          "image_id": "sha256:4d9545f9eefe05c9bdb72ff84586b165bcce3c651827a2c7fda0107ffdfb9224",
-          "matches_current": false
-        },
-        {
-          "tag": "rollback-72faf3187",
-          "image_id": "sha256:32b67d0f66bac0285aa260b6a98afc248b9b032adfab405edca97053b401defa",
-          "matches_current": false
-        },
-        {
-          "tag": "pr",
-          "image_id": "sha256:817d3f281e5b5f5c76dc4cac9bc0a261ef6fd7236651d7ecf670d5b903b5743c",
-          "matches_current": false
-        }
-      ]
+      "primary_previous_rollback_tag": "rollback-13a08deaa-20261118T1245Z",
+      "primary_previous_image_id": "sha256:a8025a2312929cddfe9d95d07e428df07285c310a456b2af6da3cf720ec57c41",
+      "full_tag_inventory_receipt_sha256": "b0b16010aeb0e2aa99029d95d1523166e66aaef8cb83887081c9d8051d606033"
     }
   },
   "collector_natural_status_readback_20261203": {
     "fact_temporal_scope": "natural_status_readback_2026-12-03_only",
-    "source_receipt": {
+    "receipt": {
       "path": "/tmp/pantheon-delivery-audit-20261201/survivorship-collector-natural-status-20261203.json",
       "observed_at": "2026-12-03T00:54:30.423411+00:00",
       "size_bytes": 879,
@@ -284,207 +143,71 @@
     "collector_version": "1.0.0",
     "status_updated_at": "2026-12-03T00:30:11Z",
     "sources": {
-      "collector-tw-trading-holidays": {
-        "offered": true,
-        "last_run_id": "run-20261203T001802Z",
-        "last_run_at": "2026-12-03T00:18:02Z",
-        "status": "complete",
-        "paused_reason": null
-      },
-      "collector-tw-trading-suspension": {
-        "offered": true,
-        "last_run_id": "run-20261203T001513Z",
-        "last_run_at": "2026-12-03T00:15:13Z",
-        "status": "complete",
-        "paused_reason": null
-      }
+      "collector-tw-trading-holidays": "offered=true; status=complete; run-20261203T001802Z @ 2026-12-03T00:18:02Z; paused_reason=null",
+      "collector-tw-trading-suspension": "offered=true; status=complete; run-20261203T001513Z @ 2026-12-03T00:15:13Z; paused_reason=null"
     },
-    "limitations": "Proves complete 2026-12-03 natural runs for both sources; public collector_version 1.0.0 does not disclose a current image digest or current rollback-tag inventory."
+    "limitations": "Proves complete 2026-12-03 natural runs only; public collector_version 1.0.0 does not disclose a current image digest or current rollback-tag inventory."
   },
-  "source_recovery_and_raw_readback_history": {
-    "note": "Chronologically separated milestones from the canonical task history and verified dated receipts. Each count states its exact unit and meaning.",
-    "milestones": [
-      {
-        "stage": "collector_sync_and_price_history_resume",
-        "recorded_at_utc": "2026-11-18T00:20:13Z",
-        "canonical_event_seq": 74780,
-        "details": "After Root 44187386408 (backend 13a08deaa, containing PR #7442 and PR #7472) was accepted, collector host synced 13a08deaa at 23:37Z with trading-holidays and trading-suspension enabled, and price-history sources were resumed at 00:14Z. First post-change 6-hourly runs captured trade date 2026-11-17: TPEx run-20261118T001529Z (13,870 emitted rows including non-traded) and TWSE run-20261118T001721Z (1,391 emitted rows). Subsequent 1-hour hosted growth measurement at 2026-11-18T01:19Z (seq 74816) confirmed ingest_schedule.jsonl stable at 44.5 MB (+0 MB) and source-ingest memory 1.10-1.76 GiB."
+  "source_recovery_and_raw_readback_history": [
+    {
+      "stage": "collector_sync_and_price_history_resume",
+      "recorded_at_utc": "2026-11-18T00:20:13Z",
+      "canonical_event_seqs": [74780, 74816],
+      "summary": "Post-Root 44187386408 (13a08deaa, #7442/#7472), collector synced 13a08deaa at 23:37Z with both sources enabled and resumed price-history at 00:14Z. Trade date 2026-11-17 captured: TPEx run-20261118T001529Z (13,870 emitted rows incl. non-traded), TWSE run-20261118T001721Z (1,391 emitted rows). 01:19Z 1h check: ingest_schedule.jsonl stable 44.5 MB (+0 MB), source-ingest RSS 1.10-1.76 GiB."
+    },
+    {
+      "stage": "dated_normalized_partition_readbacks",
+      "recorded_at_utc": "2026-11-21T15:12:06Z..2026-11-22T19:51:03Z",
+      "canonical_event_seqs": [77906, 79422, 79438],
+      "root_44861265420_snapshot": "tw_trading_holidays: 1,918 normalized rows across versioned deliveries / 74 partitions (2024-01-01..2026-12-25); tw_trading_suspension: 2,000 normalized rows in initial 2,000-row prefix / 26 partitions (2024-04-26..2026-06-10).",
+      "root_45055027298_post_7746_snapshot": "candidate_pool_market_feed_sha256=6f59a0c19f7dde761f15a4f2b91c881e456b6b7c418ad6910d4d1c26727ef795; tw_trading_holidays: 370 partitions, 56 jointly closed two-venue dates; tw_trading_suspension: 189 partitions, TWSE 2,382 official event rows / 2,359 distinct triples (2024-01-01..2026-11-17), TPEx 59 distinct official events across annual windows [2024, 2025, 2026] (snapshot counts before later deliveries)."
+    },
+    {
+      "stage": "gap_diagnosis_operator_approval_and_root38_capture_repair",
+      "recorded_at_utc": "2026-11-29T09:52:13Z..2026-12-01T15:10:57Z",
+      "canonical_event_seqs": [88533, 91831, 92500, 92515],
+      "receipt_digests": {
+        "w49_three_persona_full_day_sha256": "2bf0f03057e1b07ef9c59a5d2a86c12ee5964d12d4cc94793fa3a48041a0d4ed",
+        "root38_preflight_sha256": "c9288e7c0a52be8f4f00dd4152da8052de4249cbc3feeaa0fd3e5943f0ad8e1f"
       },
-      {
-        "stage": "initial_normalized_partition_and_post_scheduler_recovery_readbacks",
-        "recorded_at_utc": "2026-11-21T15:12:06Z to 2026-11-22T19:51:03Z",
-        "canonical_event_seqs": [
-          77906,
-          79422,
-          79438
-        ],
-        "observations": [
-          {
-            "observed_on": "accepted Root 44861265420 (cited 2026-11-21T15:12:06Z, seq 77906)",
-            "tw_trading_holidays": {
-              "count": 1918,
-              "count_meaning": "normalized_rows_stored_across_versioned_deliveries",
-              "partition_count": 74,
-              "first_date": "2024-01-01",
-              "last_date": "2026-12-25"
-            },
-            "tw_trading_suspension": {
-              "count": 2000,
-              "count_meaning": "normalized_rows_stored_in_initial_2000_row_prefix",
-              "partition_count": 26,
-              "first_date": "2024-04-26",
-              "last_date": "2026-06-10"
-            }
-          },
-          {
-            "observed_on": "2026-11-22T19:51:03Z after #7746 scheduler recovery on Root 45055027298 / f78d5368 (seq 79438)",
-            "candidate_pool_market_feed_sha256": "6f59a0c19f7dde761f15a4f2b91c881e456b6b7c418ad6910d4d1c26727ef795",
-            "tw_trading_holidays": {
-              "partition_count": 370,
-              "jointly_closed_two_venue_dates": 56,
-              "count_meaning": "partition_file_count_and_jointly_closed_dates_at_snapshot"
-            },
-            "tw_trading_suspension": {
-              "partition_count": 189,
-              "twse_official_event_rows": 2382,
-              "twse_distinct_triples": 2359,
-              "twse_request_window": "2024-01-01..2026-11-17",
-              "tpex_distinct_official_events": 59,
-              "tpex_annual_windows": [
-                2024,
-                2025,
-                2026
-              ],
-              "count_meaning": "snapshot_partition_row_and_distinct_event_counts_before_later_deliveries"
-            }
-          }
-        ]
+      "summary": "2026-11-29 diagnosis found 489/498 pre-intake sessions (2024-11-11..2026-11-16) missing non-traded status, 72 sessions (2024-11-27..2025-03-19) missing TWSE lineage captures, and 6 weekdays lacking closure proof. #8073 added README §5 opt-in status-only recollection; operator authorized cb4f6795 (OPERATOR_APPROVED_STATUS_RECOLLECTION_20261201) after 2026-12-01T10:20Z W49 proof; Root 38 preflight (15:10Z) confirmed 500 indexed capture dates (413 complete + 87 repaired, 0 partial, all 72 restored)."
+    },
+    {
+      "stage": "root47_pre_continuation_baseline_and_manifest_check",
+      "recorded_at_utc": "2026-12-02T22:56:54Z..2026-12-02T23:07:03Z",
+      "canonical_event_seqs": [95205, 95254],
+      "receipts": [
+        "baseline /tmp/pantheon-delivery-audit-20261201/survivorship-root47-native-20261202.json sha256=d820c1370de22a7439f3929aa0e7c10f02cce149525163c73ab741018e18a149 (501 sessions; delisted=true 1,048 refs; suspended=false 998 refs, 2 missing TWSE dates 2026-12-01..02, digest 1dcd424192c354d8c47ea0af782682fc8913f6c3f1393a6f6cf2adb0296cccde)",
+        "manifest /tmp/pantheon-delivery-audit-20261201/collector-suspension-root47-manifest-read-20261202.json @2026-12-02T23:04:20Z sha256=97945ec1988fe6bcbff07615b525be183db0ab070331b931bf09353f0b083d2a (1,593 items/bundle: run-20261202T061902Z bundle_sha256=f7150df712ff589094f48321a05872caad228719b43157798a13eb5e2bbc0271; run-20261202T121542Z & T181749Z bundle_sha256=a8ee07450588efc2ed6fdb33925be3b75a66665d713fd8f4b9d4d59566748011)",
+        "cursor /tmp/pantheon-delivery-audit-20261201/source-suspension-root47-cursor-read-20261202.json sha256=1c0ee23f3e7bdc110712796c89abdc86e6f79d5c98e043db075c725c6a3bc739 (2026-11-30T12:16:52Z#run-20261130T121652Z|items=500)"
+      ]
+    },
+    {
+      "stage": "root47_native_suspension_continuation_and_full_window_pass",
+      "recorded_at_utc": "2026-12-03T00:29:11Z..2026-12-03T00:43:16Z",
+      "canonical_event_seq": 95600,
+      "served_release": "Root 47 run 46939789344; FE=4a26edd76fa64e9bee8958394fcb6bc90bc6a7b9; BFF=e96aaf77abb8d915eacf36c4b74adc03f245fd00; before_after_identical=true (pair_sha256=03335891452d5675ab10b54828a94aa396f576046bfd5f39b30a47b79e08c415); source_image=sha256:539fcf4c6c0306da417d66a64901275f44250ee66a1659b3d279faa70e9a981f",
+      "continuation": {
+        "summary_receipt": "/tmp/pantheon-discovery-20261203.Eno5Olag/suspension-intake-summary.json (sha256=7bb7a30878c2ba49930d069d2a7c304aa1a912bd8fd7b91889a4b8a463be837c)",
+        "sha256_manifest": "/tmp/pantheon-discovery-20261203.Eno5Olag/source-full-window-sha256.txt (sha256=9f0a6c7d020a22d82b2907a4b5561bb2e3b76eea2a3f12884ecb2aec838e4836)",
+        "successful_batches": 20,
+        "row_deliveries_processed": 10000,
+        "rejected_rows": 0,
+        "count_meaning": "Cumulative row deliveries across 20 completed 500-row native continuation batches; NOT an all-history unique suspension event count.",
+        "watermarks": "2026-11-30T12:16:52Z#run-20261130T121652Z|items=500 -> 2026-12-02T12:15:42Z#run-20261202T121542Z|items=343",
+        "terminal_receipt": "ingest-9e2f9433206c @ 2026-12-03T00:40:15Z",
+        "interrupted_attempt": "ingest-478a9fcec760 @ 2026-12-03T00:29:11Z failed host_not_allowlisted during refresh 47003097770 (0 writes, host redacted, lease release verified 00:34Z)."
       },
-      {
-        "stage": "historical_gap_diagnosis_operator_approval_and_root38_retained_capture_repair",
-        "recorded_at_utc": "2026-11-29T09:52:13Z to 2026-12-01T15:10:57Z",
-        "canonical_event_seqs": [
-          88533,
-          91831,
-          92500,
-          92515
-        ],
-        "details": "2026-11-29 diagnosis found 489 of 498 pre-intake sessions (2024-11-11..2026-11-16) lacked non-traded status, 72 daily_bars sessions (2024-11-27..2025-03-19) lacked TWSE lineage captures, and 6 weekdays (2025-01-23, 2025-01-24, 2026-02-12, 2026-02-13, 2026-07-10, 2026-10-23) lacked closure proof. SURVIVORSHIP-NO-CLOSE-HISTORY-RECOLLECTION-20261129 (#8073, 7a71cef60ddde06310ca479e5b2e7843a23965fc) added opt-in status-only recollection (deploy/collector/README.md section 5). After W49 3-persona full-day verification (2026-12-01T10:20Z, SHA256 2bf0f03057e1b07ef9c59a5d2a86c12ee5964d12d4cc94793fa3a48041a0d4ed), operator authorized execution by market-data owner cb4f6795 (OPERATOR_APPROVED_STATUS_RECOLLECTION_20261201). Root 38 preflight (2026-12-01T15:10Z, SHA256 c9288e7c0a52be8f4f00dd4152da8052de4249cbc3feeaa0fd3e5943f0ad8e1f) confirmed 500 indexed capture dates (413 already complete + 87 repaired, 0 partial captures, all 72 dates in 2024-11-27..2025-03-19 restored)."
-      },
-      {
-        "stage": "root47_pre_continuation_baseline_and_collector_manifest_verification",
-        "recorded_at_utc": "2026-12-02T22:56:54Z to 2026-12-02T23:07:03Z",
-        "canonical_event_seqs": [
-          95205,
-          95254
-        ],
-        "receipts": [
-          {
-            "path": "/tmp/pantheon-delivery-audit-20261201/survivorship-root47-native-20261202.json",
-            "sha256": "d820c1370de22a7439f3929aa0e7c10f02cce149525163c73ab741018e18a149",
-            "result": "501 sessions 2024-11-11..2026-12-02; includes_delisted=true (0 gaps, 1,048 evidence refs); includes_suspended=false (2 missing TWSE suspension dates: 2026-12-01, 2026-12-02; 998 evidence refs; evidence_digest 1dcd424192c354d8c47ea0af782682fc8913f6c3f1393a6f6cf2adb0296cccde)."
-          },
-          {
-            "path": "/tmp/pantheon-delivery-audit-20261201/collector-suspension-root47-manifest-read-20261202.json",
-            "sha256": "97945ec1988fe6bcbff07615b525be183db0ab070331b931bf09353f0b083d2a",
-            "observed_at": "2026-12-02T23:04:20.535178+00:00",
-            "result": "Confirmed complete collector suspension bundles already published: run-20261202T061902Z (1,593 items, TWTAWU 20240101..20261201, bundle_sha256 f7150df712ff589094f48321a05872caad228719b43157798a13eb5e2bbc0271), run-20261202T121542Z and run-20261202T181749Z (1,593 items each, TWTAWU 20240101..20261202, bundle_sha256 a8ee07450588efc2ed6fdb33925be3b75a66665d713fd8f4b9d4d59566748011)."
-          },
-          {
-            "path": "/tmp/pantheon-delivery-audit-20261201/source-suspension-root47-cursor-read-20261202.json",
-            "sha256": "1c0ee23f3e7bdc110712796c89abdc86e6f79d5c98e043db075c725c6a3bc739",
-            "result": "Durable hosted cursor before continuation: 2026-11-30T12:16:52Z#run-20261130T121652Z|items=500."
-          }
-        ]
-      },
-      {
-        "stage": "root47_native_suspension_continuation_and_full_window_pass",
-        "recorded_at_utc": "2026-12-03T00:29:11Z to 2026-12-03T00:43:16Z",
-        "canonical_event_seq": 95600,
-        "served_release_identity": {
-          "github_root_run_id": "46939789344",
-          "frontend_sha": "4a26edd76fa64e9bee8958394fcb6bc90bc6a7b9",
-          "bff_commit": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
-          "before_after_pair_sha256": "03335891452d5675ab10b54828a94aa396f576046bfd5f39b30a47b79e08c415",
-          "before_after_identical": true,
-          "source_ingest_image": "sha256:539fcf4c6c0306da417d66a64901275f44250ee66a1659b3d279faa70e9a981f"
-        },
-        "continuation_summary": {
-          "receipt_path": "/tmp/pantheon-discovery-20261203.Eno5Olag/suspension-intake-summary.json",
-          "receipt_sha256": "7bb7a30878c2ba49930d069d2a7c304aa1a912bd8fd7b91889a4b8a463be837c",
-          "sha256_manifest_path": "/tmp/pantheon-discovery-20261203.Eno5Olag/source-full-window-sha256.txt",
-          "sha256_manifest_sha256": "9f0a6c7d020a22d82b2907a4b5561bb2e3b76eea2a3f12884ecb2aec838e4836",
-          "successful_batches": 20,
-          "row_deliveries_processed": 10000,
-          "rejected_rows": 0,
-          "count_meaning": "Cumulative input/normalized row deliveries across 20 completed 500-row native run-scheduled continuation batches; NOT an all-history unique suspension event count.",
-          "first_watermark": "2026-11-30T12:16:52Z#run-20261130T121652Z|items=500",
-          "last_watermark": "2026-12-02T12:15:42Z#run-20261202T121542Z|items=343",
-          "terminal_scoped_receipt": {
-            "run_id": "ingest-9e2f9433206c",
-            "finished_at": "2026-12-03T00:40:15Z"
-          },
-          "interrupted_attempt": {
-            "run_id": "ingest-478a9fcec760",
-            "finished_at": "2026-12-03T00:29:11Z",
-            "receipt_status": "failed",
-            "reason_code": "host_not_allowlisted",
-            "writes_performed": 0,
-            "configured_collector_host_redacted": true,
-            "note": "Temporary egress allowlist denial during Dev Taiwan refresh run 47003097770; 0 writes; lease release verified 00:34Z before resuming."
-          }
-        },
-        "root47_post_continuation_readback": {
-          "path": "/tmp/pantheon-discovery-20261203.Eno5Olag/survivorship-final.json",
-          "sha256": "ca59c4b85e06e8002b65fac78092bdad5067898db20373299246d5915ce0b03a",
-          "probe": "source_survivorship_window_read.v1",
-          "passed": true,
-          "exit_status": 0,
-          "window_first": "2024-11-11",
-          "window_last": "2026-12-02",
-          "sessions": 501,
-          "includes_delisted": true,
-          "includes_suspended": true,
-          "delisted_gaps": 0,
-          "suspended_gaps": 0,
-          "delisted_evidence_refs_count": 1048,
-          "suspended_evidence_refs_count": 1002,
-          "evidence_refs_meaning": "attestation_evidence_references_not_event_counts",
-          "evidence_digest": "9721d6235e12679661e5ab9c1df1e0fe7b026582a4f740141e8160f1ffb30d82",
-          "cold_seconds": 50.50051938998513,
-          "warm_seconds": 0.47051944700069726,
-          "process_peak_rss_mib": 145.390625
-        }
-      },
-      {
-        "stage": "root47_target_raw_bundle_hash_corroboration",
-        "recorded_at_utc": "2026-12-03T00:49:37Z to 2026-12-03T00:51:35Z",
-        "canonical_event_seq": 95644,
-        "raw_readback_receipt": {
-          "path": "/tmp/pantheon-delivery-audit-20261201/survivorship-twse-target-bundle-raw-readback-20261203.json",
-          "sha256": "0346f8a5157ec9bbf2cd50c4ee2904361ce1cf58d1736963e41e469f68276ffc",
-          "observed_at": "2026-12-03T00:51:13.501609+00:00",
-          "source_image": "sha256:539fcf4c6c0306da417d66a64901275f44250ee66a1659b3d279faa70e9a981f",
-          "bundle": "run-20261202T121542Z",
-          "raw_items_verified": 1593,
-          "count_meaning": "retained_raw_items_in_single_collector_bundle_run-20261202T121542Z_passing_per_item_local_hash_readback",
-          "verified_raw_bytes": 518826,
-          "canonical_manifest_sha256": "4e92a1f6f93be0e1253f9ff02819ad9a61647edcc25e68e61e03f912bf72a1e6",
-          "manifest_bundle_sha256": "a8ee07450588efc2ed6fdb33925be3b75a66665d713fd8f4b9d4d59566748011",
-          "matches_verified_collector_manifest": true
-        },
-        "latest_scheduled_receipt": {
-          "path": "/tmp/pantheon-delivery-audit-20261201/survivorship-latest-scheduled-20261203.json",
-          "sha256": "6fa3221727c9c4befa013b6e40084f2cf547a401892fd5ba0b50f156066fb4c6",
-          "observed_at": "2026-12-03T00:50:27.330963+00:00",
-          "crossing_receipt_run_id": "ingest-65a0633416c6",
-          "finished_at": "2026-12-03T00:49:37Z",
-          "normalized_rows_committed": 500,
-          "watermark_after": "2026-12-02T18:17:49Z#run-20261202T181749Z|items=250"
-        }
-      }
-    ]
-  },
+      "root47_final_readback": "/tmp/pantheon-discovery-20261203.Eno5Olag/survivorship-final.json (sha256=ca59c4b85e06e8002b65fac78092bdad5067898db20373299246d5915ce0b03a): exit=0, passed=true, 501 sessions 2024-11-11..2026-12-02, both flags true, 0 gaps, 1,048 delisted & 1,002 suspension evidence refs (not event counts), digest=9721d6235e12679661e5ab9c1df1e0fe7b026582a4f740141e8160f1ffb30d82, cold=50.50s, warm=0.47s, peak_rss=145.39 MiB."
+    },
+    {
+      "stage": "root47_target_raw_bundle_hash_corroboration",
+      "recorded_at_utc": "2026-12-03T00:49:37Z..2026-12-03T00:51:35Z",
+      "canonical_event_seq": 95644,
+      "raw_readback": "/tmp/pantheon-delivery-audit-20261201/survivorship-twse-target-bundle-raw-readback-20261203.json @2026-12-03T00:51:13Z (sha256=0346f8a5157ec9bbf2cd50c4ee2904361ce1cf58d1736963e41e469f68276ffc): bundle run-20261202T121542Z, 1,593 retained raw items (518,826 bytes) passing per-item local hash readback, canonical_manifest_sha256=4e92a1f6f93be0e1253f9ff02819ad9a61647edcc25e68e61e03f912bf72a1e6, manifest_bundle_sha256=a8ee07450588efc2ed6fdb33925be3b75a66665d713fd8f4b9d4d59566748011 (matches collector).",
+      "latest_scheduled": "/tmp/pantheon-delivery-audit-20261201/survivorship-latest-scheduled-20261203.json @2026-12-03T00:50:27Z (sha256=6fa3221727c9c4befa013b6e40084f2cf547a401892fd5ba0b50f156066fb4c6): ingest-65a0633416c6 @00:49:37Z, 500 normalized rows committed, watermark_after=2026-12-02T18:17:49Z#run-20261202T181749Z|items=250."
+    }
+  ],
   "hosted_dev_readback_root48_20261203": {
     "fact_temporal_scope": "read_only_full_window_attestation_on_root48_2026-12-03",
     "recorded_at_utc": "2026-12-03T03:00:01Z",
@@ -494,8 +217,7 @@
       "release_artifact_url": "https://github.com/ajoe734/pantheon/actions/runs/47007488353/artifacts/15678859220",
       "frontend_sha": "0f6f453467acd2c12ac29d0be6f816638e52da89",
       "bff_commit": "6dcef8dc9540de541c5dc7e2351e8cb7fced7b28",
-      "before_pair_sha256": "05f0e3674e4ccdfa066beb743c8ef507610c1ca7f3523ac16ac6472cf69e98f1",
-      "after_pair_sha256": "05f0e3674e4ccdfa066beb743c8ef507610c1ca7f3523ac16ac6472cf69e98f1",
+      "before_after_pair_sha256": "05f0e3674e4ccdfa066beb743c8ef507610c1ca7f3523ac16ac6472cf69e98f1",
       "before_after_identical": true,
       "source_ingest_image": "sha256:95fe39698fdda6494e01fc79475ce231052ce4a125592ebaf931364cec6396c4",
       "source_image_receipt_sha256": "1f004c21419ca38ba4a0649bd53fc9547fc9d4aa71fd376c178b0a349d8fe555"
@@ -517,104 +239,18 @@
       "schema_version": "survivorship_attestation.v1",
       "store": "daily_bars",
       "evidence_digest": "df503c165308ad77a983773accd8a1026f78bd10f6bdb501024168fb7408002b",
-      "window": {
-        "first": "2024-11-11",
-        "last": "2026-12-02",
-        "sessions": 501
-      },
+      "window_first": "2024-11-11",
+      "window_last": "2026-12-02",
+      "sessions": 501,
       "includes_delisted": true,
       "includes_suspended": true,
-      "delisted": {
-        "attested": true,
-        "first_session": "2024-11-11",
-        "last_session": "2026-12-02",
-        "sessions_covered": 501,
-        "gaps_count": 0,
-        "reasons_count": 0,
-        "evidence_refs_count": 1048,
-        "evidence_refs_meaning": "Attestation evidence references (NOT event counts): 978 venue-session price+status_capture overlay refs + 24 venue-session native price_daily refs + 6 both-venue status_capture no-data closure refs + 40 official both-venue holiday schedule refs.",
-        "evidence_refs_breakdown": {
-          "twse_price_plus_status_capture_overlay_sessions": {
-            "count": 489,
-            "first_date": "2024-11-11",
-            "last_date": "2026-11-16"
-          },
-          "tpex_price_plus_status_capture_overlay_sessions": {
-            "count": 489,
-            "first_date": "2024-11-11",
-            "last_date": "2026-11-16"
-          },
-          "twse_native_non_traded_price_daily_sessions": {
-            "count": 12,
-            "first_date": "2026-11-17",
-            "last_date": "2026-12-02"
-          },
-          "tpex_native_non_traded_price_daily_sessions": {
-            "count": 12,
-            "first_date": "2026-11-17",
-            "last_date": "2026-12-02"
-          },
-          "both_venue_status_capture_no_data_closures": {
-            "count": 6,
-            "dates": [
-              "2025-01-23",
-              "2025-01-24",
-              "2026-02-12",
-              "2026-02-13",
-              "2026-07-10",
-              "2026-10-23"
-            ]
-          },
-          "both_venue_official_holiday_schedule_closures": {
-            "count": 40,
-            "first_date": "2025-01-01",
-            "last_date": "2026-10-26"
-          }
-        }
-      },
-      "suspended": {
-        "attested": true,
-        "first_session": "2024-11-11",
-        "last_session": "2026-12-02",
-        "sessions_covered": 501,
-        "gaps_count": 0,
-        "reasons_count": 0,
-        "evidence_refs_count": 1002,
-        "evidence_refs_meaning": "Attestation evidence references (NOT event counts): 501 TWSE venue-session refs (489 status-capture overlay + 12 native) joined with official TWTAWU query ranges + 501 TPEx venue-session refs (489 status-capture overlay + 12 native) joined with official annual sprcHis query ranges.",
-        "evidence_refs_breakdown": {
-          "twse_overlay_plus_twtawu_refs": {
-            "count": 489,
-            "first_date": "2024-11-11",
-            "last_date": "2026-11-16"
-          },
-          "twse_native_plus_twtawu_refs": {
-            "count": 12,
-            "first_date": "2026-11-17",
-            "last_date": "2026-12-02"
-          },
-          "tpex_overlay_plus_sprchis_refs": {
-            "count": 489,
-            "first_date": "2024-11-11",
-            "last_date": "2026-11-16"
-          },
-          "tpex_native_plus_sprchis_refs": {
-            "count": 12,
-            "first_date": "2026-11-17",
-            "last_date": "2026-12-02"
-          },
-          "official_twse_twtawu_query_coverage": {
-            "start_date": "20240101",
-            "end_dates_referenced_count": 12,
-            "first_end_date": "20261117",
-            "last_end_date": "20261202"
-          },
-          "official_tpex_sprchis_query_years": [
-            2024,
-            2025,
-            2026
-          ]
-        }
-      }
+      "delisted_gaps": 0,
+      "suspended_gaps": 0,
+      "delisted_evidence_refs": 1048,
+      "suspended_evidence_refs": 1002,
+      "evidence_refs_meaning": "Attestation evidence references (NOT event counts); bulky per-session payload referenced by snapshot receipt e35dd85c.",
+      "delisted_breakdown": "TWSE+TPEx overlay 489+489 sessions (2024-11-11..2026-11-16) + TWSE+TPEx native 12+12 sessions (2026-11-17..2026-12-02) + 6 both-venue status_capture no-data closures (2025-01-23, 2025-01-24, 2026-02-12, 2026-02-13, 2026-07-10, 2026-10-23) + 40 official holiday closures (2025-01-01..2026-10-26).",
+      "suspended_breakdown": "TWSE 489 overlay + 12 native joined with TWTAWU (start 20240101, 12 end dates 20261117..20261202) + TPEx 489 overlay + 12 native joined with annual sprcHis ([2024, 2025, 2026])."
     },
     "resource_measurements": {
       "cold_seconds": 64.1012399069732,
@@ -622,7 +258,7 @@
       "baseline_rss_mib": 39.1015625,
       "process_peak_rss_mib": 131.125,
       "function_peak_increment_mib": 92.0234375,
-      "function_process_fits_256_mib": true,
+      "fits_256_mib": true,
       "consumer_dataset_headroom_mib": 124.875,
       "warm_parquet_reads": 0,
       "memo_entries": 1,
@@ -630,42 +266,28 @@
     }
   },
   "commands_recorded": {
-    "deployment_recovery_and_readback_commands": [
-      {
-        "purpose": "Collector policy validation after enabling holiday and suspension sources (deploy/collector/README.md)",
-        "command": "docker compose run --rm collector-worker --policy-file /app/fetch-policy.json validate-config"
-      },
-      {
-        "purpose": "Enable six-hourly systemd timers for both survivorship sources (deploy/collector/README.md §3)",
-        "command": "sudo systemctl enable --now pantheon-collector@collector-tw-trading-holidays.timer pantheon-collector@collector-tw-trading-suspension.timer"
-      },
-      {
-        "purpose": "Read-only status-only recollection planning inventory (deploy/collector/README.md §5)",
-        "command": "python -m services.source_ingestion.survivorship_attestation /data/source-ingest/market_data_store --recollection-inventory"
-      },
-      {
-        "purpose": "Bounded status-only recollection dry-run / execution per venue (deploy/collector/README.md §5)",
-        "command": "python -m collector_stack.cli --root-dir /data recollect-status --source collector-tw-twse-price-history --inventory-file /data/status-recollection-inventory.json --dry-run"
-      },
-      {
-        "purpose": "Read-only complete-window hosted survivorship attestation probe (Root 47 & Root 48, isolated container, no network, 1 CPU, 256 MiB, RO mount)",
-        "command": "python -m services.source_ingestion.survivorship_attestation /data/source-ingest/market_data_store --require-complete"
-      }
+    "deployment_recovery_and_readback": [
+      "docker compose run --rm collector-worker --policy-file /app/fetch-policy.json validate-config",
+      "sudo systemctl enable --now pantheon-collector@collector-tw-trading-holidays.timer pantheon-collector@collector-tw-trading-suspension.timer",
+      "python -m services.source_ingestion.survivorship_attestation /data/source-ingest/market_data_store --recollection-inventory",
+      "python -m collector_stack.cli --root-dir /data recollect-status --source collector-tw-twse-price-history --inventory-file /data/status-recollection-inventory.json --dry-run",
+      "python -m services.source_ingestion.survivorship_attestation /data/source-ingest/market_data_store --require-complete"
     ],
-    "local_evidence_closeout_verification_commands": [
+    "local_closeout_verification": [
       {
-        "purpose": "Verify exact SHA-256 digests of the two named 2026-11-22 Collector receipts, the 2026-12-03 natural status receipt, and the Root 47/48 Source receipts without contacting any host",
         "command": "sha256sum ~/code/pantheon-artifacts/COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113-20261121.d9lvsr5j/survivorship-collector-installed-revision-timers-and-rollback.json ~/code/pantheon-artifacts/COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113-20261121.d9lvsr5j/survivorship-collector-oci-native-image-proof.json /tmp/pantheon-delivery-audit-20261201/survivorship-collector-natural-status-20261203.json /tmp/pantheon-root48-source.jbgRf0sc/survivorship.json",
         "exit_status": 0
       },
       {
-        "purpose": "Verify PR #7407 merge ancestry in dev reference fee7cb24eaac71b45871699130cc3a25cb1b3b81",
         "command": "git merge-base --is-ancestor 3a5eaf6dbc1d1cf9e8d9e39851b46bbfcd3ca885 fee7cb24eaac71b45871699130cc3a25cb1b3b81",
         "exit_status": 0
       },
       {
-        "purpose": "Validate evidence.json JSON structure, internal digest consistency, and absence of credentials or configured host secrets",
-        "command": "python3 -c \"import json, pathlib, re; p=pathlib.Path('docs/deployment/evidence/SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115/evidence.json'); raw=p.read_text(); json.loads(raw); assert not re.search(r'sslip\\.io|Bearer\\s+[A-Za-z0-9]|BEGIN\\s+PRIVATE\\s+KEY|\\\\b\\\\d{1,3}(?:\\\\.\\\\d{1,3}){3}\\\\b', raw); print('OK', len(raw))\"",
+        "command": "python3 scripts/git/diff_budget.py --base 9a9694fa87e0456eefedd2c674b80a0afbee919d --head HEAD",
+        "exit_status": 0
+      },
+      {
+        "command": "python3 -c \"import json, pathlib, re; p=pathlib.Path('docs/deployment/evidence/SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115/evidence.json'); raw=p.read_text(); json.loads(raw); assert not re.search(r'sslip\\.io|Bearer\\s+[A-Za-z0-9]|BEGIN\\s+PRIVATE\\s+KEY|\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b', raw); print('OK', len(raw.splitlines()))\"",
         "exit_status": 0
       }
     ]
@@ -674,12 +296,12 @@
     {
       "id": "UNRESOLVED-CURRENT-COLLECTOR-IMAGE-AND-ROLLBACK-TAGS",
       "owner": "4d1476a3 / cb4f6795 (original Collector and hosted-ops owners)",
-      "description": "The verified Collector image digest (sha256:519fc531...), OCI layer proof, enabled systemd timers, and retained rollback tag inventory (including rollback-13a08deaa-20261118T1245Z) are dated installation-time facts from 2026-11-22T00:13:26Z/00:15:20Z. The 2026-12-03T00:54:30Z public status snapshot shows collector_version 1.0.0 and complete natural runs, which does not disclose a current 2026-12-03 container image digest or current on-host rollback-tag inventory. Current tag confirmation remains with the original Collector owner if required for final archive acceptance."
+      "description": "Verified Collector image digest (sha256:519fc531...), OCI layer proof, enabled timers, and retained rollback tags (including rollback-13a08deaa-20261118T1245Z) are dated installation facts from 2026-11-22T00:13:26Z/00:15:20Z. The 2026-12-03T00:54:30Z status readback shows collector_version 1.0.0 and complete natural runs only, without disclosing current container image digest or rollback-tag inventory."
     },
     {
       "id": "UNRESOLVED-ALL-HISTORY-UNIQUE-EVENT-COUNTS-AND-RECOLLECTION-LEDGER-TOTALS",
       "owner": "cb4f6795 (original market-data / Collector owner)",
-      "description": "The 10,000 figure in the 2026-12-03 Root 47 native continuation is 20 completed batches x 500 row deliveries (0 rejects), not a deduplicated all-history unique suspension/holiday/non-traded event count. The 1,048 delisted and 1,002 suspension counts in survivorship.json are attestation evidence references, not event counts. Collector-side per-batch recollect-status request/byte ledger totals and deduplicated all-history unique event counts were not independently re-queried in this evidence-only closeout and remain with the original market-data / Collector owner."
+      "description": "Root 47's 10,000 figure is 20 completed batches x 500 row deliveries (0 rejects), not an all-history unique event count. Root 48's 1,048 delisted and 1,002 suspension figures are attestation evidence references, not event counts. Collector per-batch recollect-status request/byte ledger totals and deduplicated all-history unique event counts remain with the original owner."
     },
     {
       "id": "HOSTED-ACCEPTANCE-NOT-MARKED-HERE",
@@ -689,23 +311,23 @@
   ],
   "explicit_scope_boundaries_and_non_conditions": {
     "research_replay_and_trading_acceptance_not_added_as_conditions": true,
-    "details": "Separate Research replay, corporate-action / 0050 ETF split notice provenance, Discovery W2 real gate acceptance, and trading acceptance belong to separate work packages and owners (2dc972b7, cb4f6795, 5724fc3b, 77b586b6) and are not turned into new conditions on this Collector evidence contract."
+    "details": "Separate Research replay, corporate-action / 0050 ETF split notice provenance, Discovery W2 real gate acceptance, and trading acceptance belong to separate work packages and owners (2dc972b7, cb4f6795, 5724fc3b, 77b586b6) and are not conditions on this Collector evidence contract."
   },
   "residual_findings_outside_scope": [
     {
       "register_class": "RC2 survivorship / market-data intake (docs/operations/problem-register.md)",
       "owning_work_package": "SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE-BEFORE-SEARCH-20261203 (#8321) and TPEx annual sprcHis publish-rule residual (owner cb4f6795)",
-      "summary": "Same-day TWSE suspension coverage before the 10:00Z search window and TPEx annual sprcHis publish-rule check remain tracked in the existing RC2 survivorship register entry."
+      "summary": "Same-day TWSE suspension coverage before 10:00Z search window and TPEx annual sprcHis publish-rule check remain tracked in the existing RC2 survivorship register entry."
     },
     {
       "register_class": "RC2 corporate actions / ETF split notice coverage (docs/operations/problem-register.md)",
       "owning_work_package": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 / SOURCE-TW-CORPORATE-ACTION-ETF-NOTICES-AND-WINDOWED-HISTORY-20261203 (owner cb4f6795)",
-      "summary": "The 2025-06-11..17 0050 ETF split suspension is absent from MI_INDEX + TWTAWU and is tracked separately under the existing corporate-action work package; not a condition on this Collector evidence closeout."
+      "summary": "2025-06-11..17 0050 ETF split suspension is absent from MI_INDEX + TWTAWU and tracked separately under the existing corporate-action work package."
     },
     {
       "register_class": "RC2 Taiwan refresh egress allowlist and collector continuation backlog (docs/operations/problem-register.md)",
       "owning_work_package": "COLLECTOR-INTAKE-RESOLVED-PARTIAL-CONTINUATION-20261202 (#8256) and Taiwan refresh class (owner cb4f6795)",
-      "summary": "Root 47 interrupted suspension intake attempt ingest-478a9fcec760 (2026-12-03T00:29:11Z, host_not_allowlisted during refresh 47003097770, 0 writes) and #8256 three-connector natural continuation backlog/DLQ tracking remain attached to their existing RC2 register classes."
+      "summary": "Root 47 interrupted suspension intake attempt ingest-478a9fcec760 (2026-12-03T00:29:11Z, host_not_allowlisted during refresh 47003097770, 0 writes) and #8256 continuation backlog/DLQ tracking remain attached to existing RC2 register classes."
     }
   ],
   "runtime_budget": {
