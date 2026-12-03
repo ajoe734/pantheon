@@ -1,0 +1,102 @@
+{
+  "schema_version": "pantheon.review-evidence.v1",
+  "task_id": "OPS-TASKSTORE-HEAD-TEMP-FAILURE-CLEANUP-20261203",
+  "title": "Clean the TaskStore head temp file after a failed write",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "target_repo": "pantheon",
+  "base_commit": "918c0ac2f23aea1580ec7c4cac795bbd1e030c70",
+  "delivery_state": "source_ready_for_independent_review",
+  "prerequisites": [],
+  "problem_register_class": {
+    "root_cause": "RC3",
+    "work_package": "WP3.1",
+    "register_path": "docs/operations/problem-register.md",
+    "sibling_task_in_same_work_package": "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203",
+    "incident_summary": "At 2026-12-03 11:00Z root disk exhaustion on the development host failed git checkout for PR #8332 and left a zero-byte TaskStore head JSON temporary sibling (<head>.<pid>.<tid>.tmp) owned by supervisor PID 588807. After reproducible uv cache cleanup freed 7.5 GiB, the same supervisor thread kept receiving EEXIST on dispatch because _atomic_write_json created the per-thread temporary file with O_CREAT | O_EXCL and only reached its os.unlink(temporary) handler after serialization, os.write, and os.fsync succeeded. Human/Ops quarantined the exact empty inode under the existing task-state lock and verified head sequence 96997 and journal bytes unchanged while held; existing supervisor PID 588807 completed a clean loop at 11:07:44Z."
+  },
+  "scope": {
+    "owned": [
+      ".orchestrator/rewrite/task_state_store.py: extend _atomic_write_json failure cleanup to cover serialization, os.write (including non-positive short-write guard), os.fsync, os.close, and os.replace while keeping O_CREAT | O_EXCL outside the unlink handler and skipping unlink once os.replace succeeds",
+      ".orchestrator/rewrite/test_task_state_store.py: add isolated regressions for serialization failure, ENOSPC (0-byte write, partial write, fsync, and append_state_commit head write) with old snapshot intact and same PID/thread retry, replace failure, preexisting temp EEXIST protection, and successful replacement",
+      "docs/operations/problem-register.md: attach the 2026-12-03 11:00Z development-host incident to RC3 WP3.1 storage retention alongside OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203 and record zero added writers/jobs",
+      "docs/deployment/evidence/OPS-TASKSTORE-HEAD-TEMP-FAILURE-CLEANUP-20261203/evidence.json"
+    ],
+    "not_changing": [
+      "TaskStore head/journal/archive-anchor schema, digest, and lock protocol",
+      "Per-thread exclusive create temp naming (<path.name>.<pid>.<tid>.tmp) and O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW protection",
+      "Journal append-only write path and partial-tail truncation/recovery behavior",
+      "Live command runtime (activation follows normal governed runtime promotion after review and merge)"
+    ],
+    "composes_with": [
+      "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203 (same RC3 WP3.1 development-host storage work package)",
+      ".orchestrator/rewrite/task_state_store.py::_snapshot_from_head_and_tail, _append_state_commit_unlocked, and write_archive_anchor"
+    ]
+  },
+  "implementation": {
+    "summary": "In .orchestrator/rewrite/task_state_store.py::_atomic_write_json, os.open(temporary, flags, 0o600) with O_CREAT | O_EXCL remains outside the cleanup try/except block so a preexisting temporary file owned by another writer raises FileExistsError without being unlinked or modified. Once exclusive creation succeeds, serialization (canonical_json_bytes), the write loop (guarded against written <= 0), os.fsync, and inner finally: os.close(descriptor) execute inside an outer try/except BaseException that also covers os.replace(temporary, path) and tracks replaced = True before _fsync_directory(path.parent). Any BaseException before os.replace completes closes the file descriptor first and unlinks temporary (suppressing unlink OSError so the original exception is never masked) before re-raising.",
+    "invariants_preserved": [
+      "O_CREAT | O_EXCL still raises FileExistsError and never unlinks or modifies a preexisting temporary file owned by another writer",
+      "File descriptor is always closed before unlinking temporary on any pre-replace failure",
+      "Old authoritative head file remains byte-identical when serialization, write, fsync, close, or replace fails",
+      "A retry from the exact same PID and thread succeeds immediately once the fault clears without hitting EEXIST",
+      "Successful replacement preserves mode 0o600, canonical JSON + newline, directory fsync, and zero leftover *.tmp siblings"
+    ]
+  },
+  "regression_before_fix": {
+    "base_commit": "da9544b98",
+    "command": ".venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_task_state_store.py -k \"atomic_write_json or append_state_commit_enospc\" --tb=short",
+    "exit_code": 1,
+    "result": "5 failed, 1 passed, 45 deselected in 0.45s: serialization failure, write_zero_bytes ENOSPC, write_partial ENOSPC, fsync ENOSPC, and append_state_commit head-write ENOSPC all left the <head>.<pid>.<tid>.tmp sibling on disk (assert not temporary.exists() failed), while preexisting-temp EEXIST protection passed."
+  },
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "existing_temporary_writer": {
+      "pattern": "<target>.<pid>.<tid>.tmp (e.g. task-state-events.jsonl.head.json.<pid>.<tid>.tmp and task-state-events.jsonl.legacy-anchor.json.<pid>.<tid>.tmp)",
+      "owner": ".orchestrator/rewrite/task_state_store.py::_atomic_write_json",
+      "cadence": "Unchanged; runs on existing TaskStore head writes (append_state_commit / repair) and one-time archive anchor writes",
+      "size_and_count": "Unchanged; one canonical JSON head snapshot per active write (single file per writing thread)",
+      "growth_per_day": "0 bytes/day persistent temp growth (previously could leak a 0-byte or partial sibling per disk-full or pre-replace failure and block the thread with EEXIST)",
+      "cap": "<= 1 active temp file per writer thread during an atomic write; 0 retained temp siblings after completion or pre-replace failure",
+      "cleanup": "Atomically replaced onto target on success, or closed and unlinked in _atomic_write_json except BaseException on any pre-replace failure"
+    }
+  },
+  "verification": {
+    "status": "passed",
+    "commands": [
+      "python3 scripts/dev/provision_python_distribution.py",
+      "timeout 120 .venv-pantheon/bin/python3 -m pytest -v .orchestrator/rewrite/test_task_state_store.py",
+      "timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_task_state_store.py .orchestrator/rewrite/test_integration_receipt.py .orchestrator/rewrite/test_task_authority_helper_identity.py scripts/test_seed_task_state_v2.py",
+      ".venv-pantheon/bin/python3 -m py_compile .orchestrator/rewrite/task_state_store.py .orchestrator/rewrite/test_task_state_store.py",
+      "git diff --check"
+    ],
+    "results": [
+      "Checkout-scoped .venv-pantheon provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON; imports verified from foreign cwd without PYTHONPATH",
+      "52 passed in 1.79s (.orchestrator/rewrite/test_task_state_store.py, including all 7 new atomic-write failure/ENOSPC/retry/O_EXCL/replace regressions)",
+      "174 passed, 30 subtests passed in 8.95s across task_state_store, integration_receipt, task_authority_helper_identity, and seed_task_state_v2 suites",
+      "py_compile exited 0 on modified Python modules",
+      "git diff --check exited 0 with no whitespace errors"
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-TASK-STATE-RUNTIME-ENV-TEST-STATUS-FILE-KEYERROR-20261203",
+      "suggested_class": "RC1 / development-tooling unit test drift (outside OPS-TASKSTORE-HEAD-TEMP-FAILURE-CLEANUP-20261203 scope)",
+      "location": ".orchestrator/rewrite/test_task_state_runtime_env.py::test_authoritative_store_env_is_added_to_issued_runtime_metadata, test_relative_repo_template_is_rejected_for_status_commands, test_authoritative_store_env_is_added_to_status_commands",
+      "failure_detail": "3 of 6 tests fail with KeyError: 'Missing config path for status_file' at .orchestrator/common.py:822 -> 974 (canonical_task_state_identity) -> 1264 (task_state_store_runtime_env), both with worker env and with PANTHEON_STATUS_ROOT/PANTHEON_TASK_STATE_* unset. Both files are untouched by this task.",
+      "disposition_required": "Development-tooling coordinator to attach this pre-existing test/config-fixture mismatch to its register class or open a scoped test/tooling repair task."
+    }
+  ],
+  "review_handoff": {
+    "status": "ready_for_independent_review",
+    "required_checks": [
+      "Confirm _atomic_write_json closes the descriptor and unlinks temporary on serialization, write, short-write, fsync, close, or replace failure before replacement",
+      "Confirm O_CREAT | O_EXCL remains outside the unlink handler so a preexisting temporary file owned by another writer raises FileExistsError without being unlinked or modified",
+      "Confirm _fsync_directory failure after os.replace does not unlink temporary",
+      "Confirm isolated ENOSPC regressions verify the old authoritative head/snapshot remains intact and retry from the exact same PID and thread succeeds without EEXIST",
+      "Confirm RC3 WP3.1 problem-register attachment and zero added writers/jobs runtime budget are accurate"
+    ]
+  }
+}
