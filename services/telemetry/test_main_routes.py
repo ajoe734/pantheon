@@ -1580,7 +1580,6 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         for index, binding in enumerate(bindings):
             binding.update(tenant_id=self._TENANT, runtime_id='account-replay-runtime',
                            capital_pool_id='account-replay-pool', binding_id=f'account-replay-{index}')
-        bindings[0]['replacement_binding_id'] = bindings[1]['binding_id']
         bindings[1]['metadata']['replacement_parent_binding_id'] = bindings[0]['binding_id']
         rows = []
         for i in range(126):
