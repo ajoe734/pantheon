@@ -40,6 +40,8 @@ class TwCorporateActionSpider:
     dataset = "tw_corporate_action"
     HISTORY_START = "2024-11-11"
     MAX_ANNOUNCEMENT_PAGES = 400
+    MAX_RESPONSE_BYTES_PER_RUN = 64 * 1024 * 1024
+    MAX_ACTION_ROWS = 12000
     REPORTS = (
         ("TWSE", "etf", "https://www.twse.com.tw/rwd/zh/split/TWTCAU"),
         ("TWSE", "par", "https://www.twse.com.tw/rwd/zh/change/TWTB8U"),
@@ -81,11 +83,16 @@ class TwCorporateActionSpider:
             raise CorporateActionParseError("corporate-action history must be within 2024-11-11..today and <=800 days")
         items: list[CollectedItem] = []
         observed: dict[str, Any] = {}
+        response_bytes = 0
 
         def fetch(url: str, label: str):
+            nonlocal response_bytes
             response = self.fetcher.fetch(url)  # the first refusal raises, so there is no retry/next report
             if response.http_status != 200 or len(response.body) > 8 * 1024 * 1024:
                 raise CorporateActionParseError("official report did not return a bounded HTTP 200 response")
+            response_bytes += len(response.body)
+            if response_bytes > self.MAX_RESPONSE_BYTES_PER_RUN:
+                raise CorporateActionParseError("corporate-action response budget exceeds 64 MiB")
             sha = hashlib.sha256(response.body).hexdigest()
             proof = {"endpoint": url, "response_sha256": sha}
             observed[url] = response
@@ -104,7 +111,17 @@ class TwCorporateActionSpider:
             url = self.report_url(venue, endpoint, start.isoformat(), end.isoformat())
             response, proof = fetch(url, f"{venue}:{report}")
             payload = json.loads(response.text)
+            if venue == "TPEx" and payload.get("date") != f"{start:%Y%m%d}~{end:%Y%m%d}":
+                raise CorporateActionParseError(f"{venue} {report}: response range does not match request")
+            if venue == "TWSE":
+                for key in ("strDate", "startDate"):
+                    if key in payload and payload[key] != start.strftime("%Y%m%d"):
+                        raise CorporateActionParseError("TWSE response start does not match request")
+                if "endDate" in payload and payload["endDate"] != end.strftime("%Y%m%d"):
+                    raise CorporateActionParseError("TWSE response end does not match request")
             rows = parse_corporate_action_report(payload, venue=venue, report=report)
+            if len(pending) + len(rows) > self.MAX_ACTION_ROWS:
+                raise CorporateActionParseError("corporate-action run exceeds 12000 event rows")
             # Date-filtered APIs must not silently fall back to today's dataset.
             if any(not start.isoformat() <= r["effective_date"] <= end.isoformat() for r in rows):
                 raise CorporateActionParseError(f"{venue} {report}: response outside requested range")
@@ -146,6 +163,7 @@ class TwCorporateActionSpider:
         # earliest requested date, and reject a truncated bounded walk.
         if etfs:
             reached = False
+            notice_floor = (start - timedelta(days=30)).isoformat()
             for page in range(self.MAX_ANNOUNCEMENT_PAGES):
                 url = f"https://www.twse.com.tw/zh/ETFortune/announcementList?type=other&max=10&offset={page*10}"
                 response, list_proof = fetch(url, "TWSE:ETF:archive")
@@ -158,9 +176,9 @@ class TwCorporateActionSpider:
                     args = parse_qs(urlsplit(link).query)
                     day = corporate_action_date(args["date"][0])
                     symbol = args.get("fund", [""])[0]
-                    if day < start.isoformat():
+                    if day < notice_floor:
                         reached = True
-                    if not start.isoformat() <= day <= end.isoformat() or "分割後單位數" not in title or "參考價" not in title:
+                    if not notice_floor <= day <= end.isoformat() or "分割後單位數" not in title or "參考價" not in title:
                         continue
                     candidates = [r for (s,_),r in etfs.items() if s == symbol]
                     if not candidates:
@@ -172,7 +190,7 @@ class TwCorporateActionSpider:
                     if row is not None:
                         row.update(detail)
                         row["provenance"].extend((list_proof,proof))
-                if reached or len(links) < 10:
+                if reached or len(links) < 10 or all(r.get("quantity_factor") and r.get("halt_start") for r in etfs.values()):
                     reached = True
                     break
             if not reached:

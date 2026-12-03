@@ -23,7 +23,7 @@ MAX_ROW_BYTES = 16 * 1024
 MAX_SYMBOLS = 10_000
 MAX_SPAN_DAYS = 800
 KINDS = frozenset({"split", "reverse_split", "par_value_change", "capital_reduction", "stock_dividend", "cash_dividend", "rights_issue", "unclassified"})
-_VOLATILE = frozenset({"provenance", "available_time", "revision_id", "supersedes_revision", "response_sha256", "bundle_run_id"})
+_VOLATILE = frozenset({"provenance", "available_time", "revision_id", "supersedes_revision", "response_sha256", "bundle_run_id", "raw_fields"})
 
 
 class CorporateActionUnavailable(ValueError):
@@ -163,3 +163,38 @@ def read_corporate_actions(
                               "halt_start": r["halt_start"], "resume_date": r["resume_date"]} for r in actions
                              if r.get("halt_start") and r.get("resume_date") and r["halt_start"] <= end_session and r["resume_date"] > start_session],
             "coverage": "stored_official_events_only; absence_is_not_complete_coverage"}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Read-only acceptance, run by the market-data owner after installation."""
+    import argparse
+    import math
+
+    parser = argparse.ArgumentParser(description="Read-only official Taiwan capital-event acceptance")
+    parser.add_argument("--root", required=True, type=Path, help="Existing source-ingest market_data_store root")
+    args = parser.parse_args(argv)
+    checks = []
+    for symbol,start,resume,reference,quantity in (
+        ("0050","2025-06-11","2025-06-18",47.16,4),
+        ("00631L","2026-03-25","2026-03-31",20.14,22),
+        ("6669","2026-09-02","2026-09-02",2614.99,2.9828),
+    ):
+        result = read_corporate_actions(args.root,[f"{symbol}.TWSE"],start,resume)
+        matches = [r for r in result["actions"] if r["effective_date"] == resume and r["adjustment_eligible"]]
+        ok = len(matches) == 1
+        if ok:
+            row = matches[0]
+            ok = math.isclose(row["reference_price"],reference) and math.isclose(row["quantity_factor"],quantity)
+            ok = ok and (symbol == "6669" or (row.get("halt_start") == start and row.get("resume_date") == resume))
+            ok = ok and bool(row.get("response_sha256") and row.get("bundle_run_id"))
+        checks.append({"symbol":symbol,"passed":bool(ok)})
+    for symbol,day in (("2317","2025-07-30"),("3665","2026-06-10")):
+        result = read_corporate_actions(args.root,[f"{symbol}.TWSE"],day,day)
+        checks.append({"symbol":symbol,"passed":not any(r["adjustment_eligible"] for r in result["actions"])})
+    print(json.dumps({"schema_version":"tw_corporate_action_acceptance.v1","checks":checks,
+                      "passed":all(c["passed"] for c in checks)},sort_keys=True))
+    return 0 if all(c["passed"] for c in checks) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -144,7 +144,8 @@ def parse_corporate_action_report(payload: dict, *, venue: str, report: str) -> 
         halt = detail.get("停止買賣日期")
         # TWSE result links carry the final pre-halt session, NOT the first halt
         # session; do not infer the next day (weekends/holidays are possible).
-        ratio = detail.get("變更股票面額換股率")
+        ratio = (detail.get("變更股票面額換股率") or detail.get("ETF分割率")
+                 or detail.get("分割比率") or detail.get("反分割比率"))
         shares = detail.get("每壹仟股換發新股票")
         cash = detail.get("原股每股配發現金股利")
         if report == "dividend":
