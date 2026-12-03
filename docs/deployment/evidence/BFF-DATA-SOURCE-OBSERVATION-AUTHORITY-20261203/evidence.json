@@ -20,11 +20,19 @@
   "owner": "Antigravity2",
   "reviewer": "Codex2",
   "delivery_state": "in_review",
-  "generated_at": "2026-12-03T22:59:00Z",
-  "base_dev_sha": "3b181ca6baa900a53f6ab7a31c77b84702cf8f57",
+  "generated_at": "2026-12-03T23:30:00Z",
+  "base_dev_sha": "5295302070e14599e8bd99c94aed03503884ded9",
   "updated_datasources_blob": "4977dc97e0130b2166eb160abe13f645199896b8",
   "vm_or_ssh_accessed": false,
   "hosted_fault_induced": false,
+  "review_reopen_response": {
+    "reopened_head_sha": "6e155fa2e8e0a44330d0847d3a8c84f0c300df85",
+    "reopened_by": "Codex2",
+    "pr_number": 8400,
+    "root_cause": "In test_summary_burst_failure_and_recovery_across_cache_window_never_caches_fabricated_health, the leader released its gate immediately after entering get_source without waiting for all 3 followers to join the same ReadSnapshots in-flight read; because ReadSnapshots never caches unavailable results, a late caller could legitimately start a second owner read (list_sources=2).",
+    "fix_summary": "Synchronized a real 4-request concurrent window in the test fixture by observing all 3 followers binding to the leader's in-flight ReadSnapshots slot before releasing the leader, asserting leader_entered, all_followers_joined, followers_joined==3, and leader_waited_ok==True, and adding an explicit failure-not-cached retry inside the 30 s window before recovery, warm burst, and post-TTL refresh. Production failure eviction in services/control-plane/bff/console_gap/datasources.py (blob 4977dc97e0130b2166eb160abe13f645199896b8) is unchanged.",
+    "dev_sync_commit": "d9b5c2550f7dd9d7abb1c60f8eb5c942e0e85991"
+  },
   "milestones": {
     "independent_review": {
       "status": "pending",
@@ -76,7 +84,7 @@
       ]
     },
     "ac3_cache_window_burst_failure_and_recovery": {
-      "summary": "Partial observation failure returns tuple tag 'unavailable' with degraded payload so ReadSnapshots.read single-flights concurrent bursts without caching fabricated or unavailable health; recovery inside the 30 s TTL immediately reads live authoritative stale/healthy state and retains the valid snapshot within existing 16-entry / 2 MiB / 30 s limits.",
+      "summary": "Partial observation failure returns tuple tag 'unavailable' with degraded payload so ReadSnapshots.read single-flights synchronized concurrent bursts without caching fabricated or unavailable health; an explicit retry while failing still hits the owner (never cached), recovery inside the 30 s TTL immediately reads live authoritative stale/healthy state, warm burst hits the cache with 0 extra owner calls, and post-TTL refresh reads live state within existing 16-entry / 2 MiB / 30 s limits.",
       "tests": [
         "services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py::test_summary_burst_failure_and_recovery_across_cache_window_never_caches_fabricated_health",
         "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py::test_data_sources_summary_cache_window_single_flight_and_unavailable_not_cached"
@@ -93,19 +101,29 @@
   },
   "verification": [
     {
+      "command": "for i in $(seq 1 20); do .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py -k test_summary_burst_failure_and_recovery_across_cache_window_never_caches_fabricated_health || exit 1; done",
+      "exit_code": 0,
+      "summary": "20/20 fresh isolated post-merge runs passed (40/40 including pre-merge batch)"
+    },
+    {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_management_data_sources_v2.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py services/control-plane/bff/tests/test_bff_management_gap_003_contract_schema.py services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_bff_discovery_read_surfaces.py -k 'not test_alpha_factory_returns_templates_with_evaluation_metrics'",
       "exit_code": 0,
-      "summary": "133 passed, 1 deselected, 4 warnings in 116.75s"
+      "summary": "133 passed, 1 deselected, 4 warnings in 93.87s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
       "exit_code": 0,
-      "summary": "39 passed, 3 warnings in 60.25s"
+      "summary": "39 passed, 3 warnings in 51.32s"
     },
     {
       "command": "python3 scripts/ci_test_inventory.py check",
       "exit_code": 0,
       "summary": "test inventory ok"
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "summary": "production +353/-65 net +288; test +683/-0 net +683; docs/evidence within budget"
     }
   ],
   "scoped_artifacts": [
