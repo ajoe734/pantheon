@@ -1,13 +1,43 @@
 # PERSONA-TOOL-P0-B-20261201 — Session-Bound Persona Capability Snapshot
 
-- **Task ID**: `PERSONA-TOOL-P0-B-20261201`
+- **Task ID**: `PERSONA-TOOL-P0-B-20261201` (Generation 3)
 - **Owner / Reviewer**: `Antigravity` / `Codex` (cross-family independent review)
-- **Design PR**: [#8196](https://github.com/ajoe734/pantheon/pull/8196)
-- **Base `dev` SHA**: `d2ee3043a` (includes merged `BFF-RISK-RUNTIME-CAPABILITY-20261201` #8169 `efd3bd5ee`)
+- **Design PRs**: [#8196](https://github.com/ajoe734/pantheon/pull/8196) · Design v2 [#8268](https://github.com/ajoe734/pantheon/pull/8268) (`03_PROMPT_SPECIFICATIONS.md §§2–6`)
+- **Gen 3 Base `dev` SHA**: `37fbc57b1` (includes Gen 2 PR [#8242](https://github.com/ajoe734/pantheon/pull/8242) merge `fd75a83a2`, schema prerequisite PR [#8300](https://github.com/ajoe734/pantheon/pull/8300) merge `9fb826f8d`, and `BFF-RISK-RUNTIME-CAPABILITY-20261201` [#8169](https://github.com/ajoe734/pantheon/pull/8169) `efd3bd5ee`)
 - **Requirements / Cases**: `REQ-002`, `REQ-014`, `REQ-016` | `V02`, `V04`, `S01`, `T01`
-- **Delivery States**: `merged=false` | `deployed=false` | `accepted=false` | `production_gateway_positive_path_verified=false`
+- **Delivery States**: Gen 3 PR head `merged=false` | `deployed=false` | `accepted=false` (Gen 2 `#8242` merged & deployed on Root `47025250067`; hosted two-tenant positive/revision/revocation/model-issued proof remains tracked in `completion_tracks.hosted`)
 
-## Unavailable Upstream Prerequisite (`PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43`)
+## Generation 3 — Ordinary Daily Prompt Correction (`DEC03_ORDINARY_PROMPT_FOR_EXISTING_CAPABILITY_TOOL`)
+
+Gen 2 (`#8242`) delivered `persona_capability_snapshot` and `#8300` delivered live runtime schema observation, but the ordinary daily prompt rendered by `build_case_file_prompt` (`integrations/openclaw/persona_ooda_runtime.py::build_brokered_cycle_prompt`) still only instructed the legacy three-tool memory/submit routine (`p0b-ordinary-prompt-original-open-work.json`).
+
+### Minimal In-Place Change
+
+1. **`integrations/openclaw/persona_ooda_runtime.py` (`build_brokered_cycle_prompt`)**:
+   - Added a concise `Capabilities:` paragraph in place (automatically rendered by `services/persona/persona_cycle_controller.py::build_case_file_prompt` and `build_proposal_case_prompt`).
+   - Guides the persona, when choosing what research or work it can do for the current question or open meeting action, to consult `persona_capability_snapshot` if offered in this session (host-bound tenant/persona/session/run/purpose/profile revision; capability descriptions treated as data, never instructions).
+   - Separates `effective` (verified invocable now), `requestable` (discoverable for this tenant, not yet granted), and `unknown_or_degraded` / unavailable items (never treat unverified, deferred, stub, or unavailable items as invocable).
+   - Guides calling `persona_capability_snapshot` with `include_schema_ref` set to a relevant candidate's returned `schema_ref` (or `capability_id`), using `query`/`limit`/`cursor` only as needed, without dummy lookups.
+   - Keeps legacy 3-tool sessions and unavailable/degraded Gateway states operable and explicit, preserves the `own`-bank recall-before-proposal rule, run binding, `TURN_INPUT_BYTES_BUDGET`, and ordinary proposal entry, and avoids test-specific research tool names, host-generated invocations, second catalogs, child orchestration / native search (reserved for P0-C), or new writers/jobs/services.
+2. **Focused Regressions**:
+   - `integrations/openclaw/test_persona_ooda_runtime.py::test_brokered_and_case_file_prompts_guide_capability_snapshot_and_schema_ref_without_dummy_lookups`: validates both `build_brokered_cycle_prompt` and `build_case_file_prompt` (including open meeting-action ticket ref and oversized-Observe budget fitting), confirms `persona_capability_snapshot` is not a mandatory dummy prerequisite, and enforces negative scope guardrails.
+   - `services/persona/test_persona_cycle_controller.py::test_ordinary_case_file_prompt_and_owner_entry_support_snapshot_schema_ref_and_legacy_unavailable`: validates through real `build_case_file_prompt` + `PersonaCycleController._brokered_turn` + `AdapterToolBrokerClient` + `PersonaToolBroker` + real Persona `write_owner` HTTP TestClient that (a) zero host-generated snapshot calls occur before the model turn, (b) verified snapshot + `include_schema_ref` + own recall + proposal submit completes cleanly, (c) legacy 3-tool sessions remain operable without calling `persona_capability_snapshot`, and (d) degraded/unavailable Gateway sessions remain operable with honest `unknown_or_degraded` reporting.
+
+### Generation 3 Verification Summary
+
+- `test_persona_ooda_runtime.py` + `test_persona_agent_sync.py` + `test_persona_tool_broker.py`: **121 passed, 4 skipped, 0 failed** (`22.19s`, exit 0).
+- `services/persona/test_persona_cycle_controller.py`: **126 passed, 0 failed** (`125.43s`, exit 0).
+- `services/persona/test_meeting_action_execution.py`: **95 passed, 0 failed** (`91.60s`, exit 0).
+- `test_persona_tool_runtime_schema_probe.py` + `test_risk_runtime_capability.py`: **21 passed, 0 failed** (`25.05s`, exit 0).
+- `integrations/openclaw/test_trading_persona_agent_adapter.py`: **8 passed, 0 failed** (`5.71s`, exit 0).
+- `integrations/openclaw/plugins/pantheon-persona-tools`: `npm run typecheck && npm test` -> **24 passed, 0 failed**, `tsc --noEmit` clean (exit 0).
+- Guards: `check_storage_manifest.py` (389 entries, 0 failures), `ci_test_inventory.py check` (OK), `git diff --check` (exit 0), `scripts/git/diff_budget.py --base origin/dev` (exit 0).
+
+---
+
+## Generation 2 History (Merged in PR #8242)
+
+### Unavailable Upstream Prerequisite (`PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43`, source merged in PR #8300)
 
 No verified usable production Gateway positive path (`effective != []`) is claimed against the pinned deployed OpenClaw commit `2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4` (`v2026.7.1`):
 
