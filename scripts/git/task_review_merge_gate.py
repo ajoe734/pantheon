@@ -638,9 +638,48 @@ _DIRECTIVE_INTRO_RE = re.compile(
     r"|\b(?:failed|fails|failing|broken|broke|cannot|can't|must|should|please|"
     r"hold|holds|block|blocks|blocked|blocking|refuse|refuses|refused)\b"
 )
-_DIRECTIVE_SUFFIX_RE = re.compile(
-    r"^\s*(?::|\b(?:pr|pull|head|branch|commit|this|that|it|yet|now|until|"
-    r"before|unless|while|because|on|in|for|to)\b)"
+_IMPERATIVE_HOLD_VERB_RE = re.compile(
+    r"\b(?:apply|applies|applied|applying|reapply|re-apply|"
+    r"keep|keeps|kept|keeping|set|sets|setting|"
+    r"retain|retains|retained|retaining|leave|leaves|left|leaving|"
+    r"maintain|maintains|maintained|maintaining|"
+    r"enforce|enforces|enforced|enforcing|"
+    r"put|puts|putting|place|places|placed|placing|"
+    r"mark|marks|marked|marking|flag|flags|flagged|flagging|"
+    r"tag|tags|tagged|tagging|assign|assigns|assigned|assigning|"
+    r"attach|attaches|attached|attaching|impose|imposes|imposed|imposing|"
+    r"restore|restores|restored|restoring|"
+    r"reinstate|reinstates|reinstated|reinstating|"
+    r"treat|treats|treated|treating|raise|raises|raised|raising|"
+    r"issue|issues|issued|issuing|post|posts|posted|posting|"
+    r"require|requires|requiring|need|needs|needed|needing|"
+    r"request|requests|requesting|"
+    r"pending|wait|waits|waited|waiting|await|awaits|awaited|awaiting|"
+    r"stop|stops|stopped|stopping|pause|pauses|paused|pausing|"
+    r"freeze|freezes|froze|frozen|freezing|defer|defers|deferred|deferring|"
+    r"reject|rejects|rejected|rejecting)\b"
+)
+_MARKER_ADD_VERB_RE = re.compile(r"\b(?:add|adds|added|adding)\b")
+_LIVE_TARGET_RE = re.compile(
+    r"\b(?:pr|pull\s+request)\s*#?\d+\b"
+    r"|\bhead\s+[0-9a-f]{7,40}\b"
+    r"|\b(?:this|that|current|live)\s+"
+    r"(?:pr|pull\s+request|head|branch|commit|delivery|merge|patch|task)\b"
+    r"|\b(?:on|to|for|against)\s+"
+    r"(?:(?:this|that|the|current|live)\s+)?(?:pr|pull\s+request|head|branch|commit)\b"
+)
+_HOLD_CONDITION_RE = re.compile(
+    r"\b(?:until|unless|pending|waiting|awaiting|block|blocks|blocked|blocking|"
+    r"refuse|refuses|refused|cannot|can't|should|please|"
+    r"verdict|decision|instruction|directive|"
+    r"failed|fails|failing|failure|broken|broke|missing|misses|"
+    r"incomplete|defect|bug|drift|stale|unreviewed|unverified|untested|"
+    r"yet|now|immediately|in\s+effect|effective|"
+    r"(?:remains?|stays?|is|are)\s+active|"
+    r"(?:applies|applied)\s+to|before\s+merg\w*|while\s+waiting|"
+    r"hold|holds|holding|stop|stopping|pause|paused|freeze|frozen)\b"
+    r"|\bmust\s+(?!not\s+revoke\b)"
+    r"|\bwithout\s+(?!a\s+(?:recent(?:-event)?\s+)?cap\b)"
 )
 _COMMENTARY_NOUN_CORE = (
     r"(?:scenario|case|marker|token|phrase|literal|fixture|example|"
@@ -649,7 +688,7 @@ _COMMENTARY_NOUN_CORE = (
 )
 _QUOTED_METALINGUISTIC_NOUN_RE = re.compile(
     rf"^\s*(?:(?:test|held|revocation|rejection|audit|review)\s+)*"
-    rf"(?:{_COMMENTARY_NOUN_CORE}|(?:test|check|event|state|outcome|path)s?)\b"
+    rf"(?:{_COMMENTARY_NOUN_CORE}|(?:test|check|event|outcome|path)s?)\b"
 )
 _UNQUOTED_METALINGUISTIC_NOUN_RE = re.compile(
     rf"^\s+(?:(?:test|held|revocation|rejection|audit|review)\s+)*"
@@ -658,19 +697,32 @@ _UNQUOTED_METALINGUISTIC_NOUN_RE = re.compile(
 _UNQUOTED_TEST_NOUN_RE = re.compile(
     r"^\s+tests?\b(?!\s+(?:pr|pull|head|branch|commit)\b)"
 )
-_DETERMINER_PREFIX_RE = re.compile(
-    r"\b(?:a|an|the|each|every|this|that|for|of|on|with)\s+$"
-)
-_QUOTATION_CUES_RE = re.compile(
+_DESCRIPTIVE_PREFIX_CUE_RE = re.compile(
     r"\b(?:quot(?:e|es|ed|ing)|mention(?:s|ed|ing)?|match(?:es|ed|ing)?|"
     r"cop(?:y|ies|ied|ying)|list(?:s|ed|ing)?|cover(?:s|ed|ing)?|"
     r"test(?:s|ed|ing)?|verif(?:y|ies|ied|ying)|replay(?:s|ed|ing)?|"
     r"check(?:s|ed|ing)?|handl(?:e|es|ed|ing)|classif(?:y|ies|ied|ying)|"
-    r"contain(?:s|ed|ing)?|trigger(?:s|ed|ing)?|pars(?:e|es|ed|ing)|"
-    r"includ(?:e|es|ed|ing)|describ(?:e|es|ed|ing)|exercis(?:e|es|ed|ing)|"
-    r"validat(?:e|es|ed|ing)|simulat(?:e|es|ed|ing)|distinguish(?:es|ed|ing)?|"
-    r"false\s+positive\s+on|substring|marker|markers|token|tokens|phrase|phrases|"
-    r"literal|literals|case|cases|scenario|scenarios|example|examples)\b"
+    r"contain(?:s|ed|ing)?|pars(?:e|es|ed|ing)|includ(?:e|es|ed|ing)|"
+    r"describ(?:e|es|ed|ing)|exercis(?:e|es|ed|ing)|validat(?:e|es|ed|ing)|"
+    r"simulat(?:e|es|ed|ing)|distinguish(?:es|ed|ing)?|"
+    r"false\s+positive(?:\s+on)?|regression|unit\s+test|audit\s+replay|"
+    r"test\s+(?:description|summary|fixture|suite|case|scenario)|"
+    r"commentary|classifier|predicate)\b"
+)
+_DESCRIPTIVE_AFTER_NOUN_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:match(?:es|ed)?|trigger(?:s|ed)?)\s+(?:a\s+|an\s+|the\s+)?"
+    r"(?:commentary|test|benign|negated)\b"
+    r"|(?:stays?|remains?|is|are)\s+non-resumable\b"
+    r"|(?:must|should|does|do|will|cannot)\s+not\s+revoke\b"
+    r"|(?:in|inside)\s+(?:the\s+|a\s+)?"
+    r"(?:test\s+(?:fixture|fixtures|list|descriptions?|suite|summary)|"
+    r"tests|commentary|prior\s+review\s+summary)\b"
+    r"|across\s+(?:(?:log|audit|activity)\s+)?rotations?\b"
+    r"|for\s+(?:log\s+rotation|audit\s+replay|rotation\s+parity|test\s+coverage)\b"
+    r"|from\s+the\s+blocker\b"
+    r"|(?:passed|passes|passing)\b"
+    r")"
 )
 _EXPLANATORY_LIST_HEADING_RE = re.compile(
     r"\b(?:test|replay|rotation|parity|regression|audit|covered|supported|"
@@ -690,17 +742,43 @@ _EXPLANATORY_LIST_INTRO_RE = re.compile(
     r"demonstrat(?:e|es|ed|ing)|enumerat(?:e|es|ed|ing)|describ(?:e|es|ed|ing)|"
     r"check(?:s|ed|ing)?)\b)"
 )
-_LIST_SEP_RE = re.compile(r"\s*(?:,|/|\b(?:and|or|then)\b)\s*")
+_LIST_SEP_RE = re.compile(
+    r"\s*(?:,\s*(?:(?:and|or|then)\b)?|/|\b(?:and|or|then)\b)\s*"
+)
+_LIST_LEADING_SEP_RE = re.compile(
+    r"^\s*(?:,\s*(?:(?:and|or|then)\b\s*)?|/\s*|\b(?:and|or|then)\b\s+)(.+)$"
+)
 _LIST_ITEM_RE = re.compile(r"^[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,3}$")
-_LIST_CONTINUATION_RE = re.compile(
-    r"^\s*(?:,|/|\b(?:and|or|then)\b)\s*(?:the\s+|a\s+|an\s+)?([a-z0-9_-]+)"
+_LIST_HEAD_NOUN_RE = re.compile(
+    r"^(?:scenario|case|event|state|transition|marker|token|phrase|"
+    r"literal|example|outcome|path|test|check|parity|handling|replay|"
+    r"regression|fixture|note|entry|entries)s?$"
+)
+_EXPLANATORY_LIST_TRAILING_SCOPE_RE = re.compile(
+    r"\s+(?:"
+    r"without\s+a\s+(?:recent(?:-event)?\s+)?cap"
+    r"|across\s+(?:(?:log|audit|activity)\s+)?rotations?"
+    r"|in\s+(?:the\s+)?(?:test\s+(?:fixture|fixtures|suite|descriptions?|summary)|"
+    r"unit\s+tests?|regression\s+tests?|tests|commentary|audit\s+replay|replay)"
+    r"|for\s+(?:log\s+rotation|audit\s+replay|rotation\s+parity|test\s+coverage)"
+    r"|(?:must|should|does|do|will|cannot)\s+not\s+revoke(?:\s+approval)?"
+    r"|(?:stays?|remains?|is|are)\s+non-resumable"
+    r")\s*$"
 )
 _FORBIDDEN_LIST_GAP_WORD_RE = re.compile(
     r"\b(?:found|saw|hit|has|have|had|is|are|was|were|did|does|will|would|"
-    r"failed|fails|failing|broke|broken|missing|misses|need|needs|must|should|"
-    r"cannot|can't|hold|holds|stop|wait|block|blocks|blocked|blocking|bug|"
-    r"defect|error|problem|drift|stale|mismatch|untested|unreviewed|"
-    r"incomplete|please|because|until|unless)\b"
+    r"failed|fails|failing|failure|broke|broken|missing|misses|need|needs|"
+    r"needed|must|should|cannot|can't|hold|holds|holding|held|stop|stops|"
+    r"stopped|wait|waits|waiting|await|awaits|awaiting|pending|"
+    r"block|blocks|blocked|blocking|bug|defect|error|problem|drift|stale|"
+    r"mismatch|untested|unreviewed|unverified|incomplete|please|because|"
+    r"until|unless|before|after|while|during|when|if|since|given|due|"
+    r"without|yet|now|immediately|still|again|first|later|"
+    r"apply|applies|applied|keep|keeps|kept|set|sets|retain|retains|"
+    r"leave|leaves|left|maintain|enforce|put|place|mark|flag|tag|add|added|"
+    r"impose|restore|reinstate|treat|raise|issue|post|reject|rejects|rejected|"
+    r"fix|fixes|fixed|revert|reverts|reverted|pause|paused|freeze|frozen|defer|"
+    r"pr|pull|head|branch|commit|this|that|it|here|active|effective)\b"
 )
 
 
@@ -715,10 +793,28 @@ def _clause_bounds(text: str, start: int, end: int) -> tuple[str, str]:
     break_after = _CLAUSE_BREAK_RE.search(text, end)
     if break_after is not None:
         clause_end = break_after.start()
-    conj_after = _CLAUSE_CONJUNCTION_BREAK_RE.search(text, end, clause_end)
-    if conj_after is not None:
-        clause_end = conj_after.start()
     return text[clause_start:start], text[end:clause_end]
+
+
+def _has_directive_clause_signals(
+    prefix: str,
+    suffix: str,
+    *,
+    forbid_add_verb: bool = True,
+) -> bool:
+    if _DIRECTIVE_INTRO_RE.search(prefix):
+        return True
+    if _IMPERATIVE_HOLD_VERB_RE.search(prefix) or _IMPERATIVE_HOLD_VERB_RE.search(suffix):
+        return True
+    if forbid_add_verb and (
+        _MARKER_ADD_VERB_RE.search(prefix) or _MARKER_ADD_VERB_RE.search(suffix)
+    ):
+        return True
+    if _LIVE_TARGET_RE.search(prefix) or _LIVE_TARGET_RE.search(suffix):
+        return True
+    if _HOLD_CONDITION_RE.search(suffix):
+        return True
+    return False
 
 
 def _is_verified_quotation(prefix: str, suffix: str) -> bool:
@@ -726,16 +822,20 @@ def _is_verified_quotation(prefix: str, suffix: str) -> bool:
         return False
     quote_char = prefix[-1]
     before_quote = prefix[:-1]
-    if _DIRECTIVE_INTRO_RE.search(before_quote):
-        return False
     if re.search(r":\s*$", before_quote) and not _EXPLANATORY_LIST_HEADING_RE.search(
         before_quote
     ):
         return False
 
-    inside_noun = False
+    has_noun = False
     if suffix.startswith(quote_char):
         after_quote = suffix[1:]
+        noun_match = _QUOTED_METALINGUISTIC_NOUN_RE.match(after_quote)
+        if noun_match is not None:
+            has_noun = True
+            after_noun = after_quote[noun_match.end() :]
+        else:
+            after_noun = after_quote
     else:
         inner = re.match(
             rf"^\s+(?:(?:test|held|revocation|rejection|audit|review)\s+)*"
@@ -744,37 +844,103 @@ def _is_verified_quotation(prefix: str, suffix: str) -> bool:
         )
         if inner is None:
             return False
-        inside_noun = True
+        has_noun = True
         after_quote = suffix[inner.end() :]
+        after_noun = after_quote
 
-    if re.match(r"^\s*:", after_quote):
+    if re.match(r"^\s*:", after_quote) or re.match(r"^\s*:", after_noun):
         return False
-    return (
-        inside_noun
-        or _QUOTED_METALINGUISTIC_NOUN_RE.match(after_quote) is not None
-        or _QUOTATION_CUES_RE.search(before_quote) is not None
-    )
-
-
-def _is_test_or_marker_description(prefix: str, marker: str, suffix: str) -> bool:
-    if _DIRECTIVE_INTRO_RE.search(prefix):
+    if _has_directive_clause_signals(before_quote, after_quote):
         return False
-    hyphenated = "-" in marker
-    if _UNQUOTED_METALINGUISTIC_NOUN_RE.match(suffix):
-        return hyphenated or bool(
-            _DETERMINER_PREFIX_RE.search(prefix) or _QUOTATION_CUES_RE.search(prefix)
-        )
-    if _UNQUOTED_TEST_NOUN_RE.match(suffix):
-        return hyphenated or bool(_DETERMINER_PREFIX_RE.search(prefix))
+    if _DESCRIPTIVE_PREFIX_CUE_RE.search(before_quote):
+        return True
+    if has_noun and _DESCRIPTIVE_AFTER_NOUN_RE.match(after_noun):
+        return True
     return False
 
 
+def _is_test_or_marker_description(prefix: str, marker: str, suffix: str) -> bool:
+    if re.search(r":\s*$", prefix) and not _EXPLANATORY_LIST_HEADING_RE.search(prefix):
+        return False
+    noun_match = _UNQUOTED_METALINGUISTIC_NOUN_RE.match(suffix)
+    if noun_match is not None:
+        after_noun = suffix[noun_match.end() :]
+        if re.match(r"^\s*:", after_noun):
+            return False
+        if _has_directive_clause_signals(prefix, after_noun, forbid_add_verb=True):
+            return False
+        return bool(
+            _DESCRIPTIVE_PREFIX_CUE_RE.search(prefix)
+            or _DESCRIPTIVE_AFTER_NOUN_RE.match(after_noun)
+        )
+
+    test_match = _UNQUOTED_TEST_NOUN_RE.match(suffix)
+    if test_match is not None:
+        after_noun = suffix[test_match.end() :]
+        if re.match(r"^\s*:", after_noun):
+            return False
+        if _has_directive_clause_signals(prefix, after_noun, forbid_add_verb=False):
+            return False
+        return bool(
+            _DESCRIPTIVE_PREFIX_CUE_RE.search(prefix)
+            or _DESCRIPTIVE_AFTER_NOUN_RE.match(after_noun)
+        )
+    return False
+
+
+def _validate_explanatory_list_suffix(suffix: str) -> tuple[bool, bool]:
+    """Validate the full remaining clause suffix after a list-item marker.
+
+    Returns ``(valid, suffix_has_separator)``. Any trailing text that is not a
+    compact benign list continuation, a single list head noun, or a narrowly
+    verified descriptive scope phrase fails closed so a real trailing directive
+    cannot hide behind an earlier enumeration.
+    """
+    if re.match(r"^\s*:", suffix):
+        return False, False
+    if _LIVE_TARGET_RE.search(suffix) or _HOLD_CONDITION_RE.search(suffix):
+        return False, False
+
+    remaining = suffix
+    while True:
+        stripped = _EXPLANATORY_LIST_TRAILING_SCOPE_RE.sub("", remaining)
+        if stripped == remaining:
+            break
+        remaining = stripped
+
+    if not remaining.strip():
+        return True, False
+
+    head_noun_match = re.match(r"^\s+([a-z0-9_-]+)\s*$", remaining)
+    if head_noun_match is not None and _LIST_HEAD_NOUN_RE.fullmatch(
+        head_noun_match.group(1)
+    ):
+        return True, False
+
+    sep_match = _LIST_LEADING_SEP_RE.match(remaining)
+    if sep_match is None:
+        return False, False
+
+    rest = sep_match.group(1).strip()
+    if not rest or re.search(r"(?:,|/|\b(?:and|or|then)\b)\s*$", rest):
+        return False, False
+
+    items = [part.strip() for part in _LIST_SEP_RE.split(rest) if part.strip()]
+    if not items:
+        return False, False
+    for item in items:
+        item_core = re.sub(r"^(?:the|a|an)\s+", "", item)
+        if not _LIST_ITEM_RE.match(item_core) or _FORBIDDEN_LIST_GAP_WORD_RE.search(
+            item_core
+        ):
+            return False, False
+    return True, True
+
+
 def _is_explanatory_list_item(prefix: str, marker: str, suffix: str) -> bool:
-    if _DIRECTIVE_INTRO_RE.search(prefix):
+    if _DIRECTIVE_INTRO_RE.search(prefix) or _IMPERATIVE_HOLD_VERB_RE.search(prefix):
         return False
-    if _DIRECTIVE_SUFFIX_RE.match(suffix):
-        return False
-    if marker == "do not merge" and re.match(r"^\s*without\b", suffix):
+    if _MARKER_ADD_VERB_RE.search(prefix) or _LIVE_TARGET_RE.search(prefix):
         return False
 
     intro = None
@@ -784,7 +950,11 @@ def _is_explanatory_list_item(prefix: str, marker: str, suffix: str) -> bool:
         return False
 
     gap = prefix[intro.end() :]
-    if ":" in gap or _FORBIDDEN_LIST_GAP_WORD_RE.search(gap):
+    if (
+        ":" in gap
+        or _FORBIDDEN_LIST_GAP_WORD_RE.search(gap)
+        or re.search(r"\b(?:and|or)\b[^,/]+,", gap)
+    ):
         return False
 
     gap_trimmed = re.sub(
@@ -799,17 +969,21 @@ def _is_explanatory_list_item(prefix: str, marker: str, suffix: str) -> bool:
         if not items or not all(_LIST_ITEM_RE.match(item) for item in items):
             return False
 
-    cont = _LIST_CONTINUATION_RE.match(suffix)
-    suffix_has_sep = cont is not None and not _FORBIDDEN_LIST_GAP_WORD_RE.fullmatch(
-        cont.group(1)
-    )
+    suffix_valid, suffix_has_sep = _validate_explanatory_list_suffix(suffix)
+    if not suffix_valid:
+        return False
     if not (gap_has_sep or suffix_has_sep):
         return False
 
     if "-" not in marker:
         has_suffix_comma = bool(re.match(r"^\s*,", suffix))
         is_heading = _EXPLANATORY_LIST_HEADING_RE.fullmatch(intro.group(0)) is not None
-        if not (has_suffix_comma or is_heading or ("," in gap and len(items) >= 2)):
+        has_coordinated_prefix = bool(
+            "," in gap
+            and len(items) >= 2
+            and re.search(r"(?:,\s*|\s+)(?:and|or|then)\s+$", gap)
+        )
+        if not (has_suffix_comma or is_heading or has_coordinated_prefix):
             return False
     return True
 
@@ -820,10 +994,12 @@ def _is_rejection_note(message: Any) -> bool:
     Inspect each marker occurrence independently so mixed notes carrying an
     actual instruction alongside benign prose still revoke. A marker is
     excused only when locally negated (the `not` inside `do not merge` is
-    never in the prefix), tightly quoted in commentary, used as a test/marker
-    description noun phrase, or listed inside an explanatory/test enumeration.
-    Ambiguous notes stay conservative and revoke. This interpretation happens
-    on read, including for existing audit rows.
+    never in the prefix), tightly quoted with narrowly verified descriptive
+    context, used in a verified descriptive test/marker noun phrase, or listed
+    inside an explanatory/test enumeration whose full remaining clause suffix
+    is validated. Imperative marker/state directives, live PR/head targets,
+    hold conditions, and ambiguous notes stay conservative and revoke. This
+    interpretation happens on read, including for existing audit rows.
     """
 
     text = str(message or "").lower()

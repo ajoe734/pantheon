@@ -18,8 +18,8 @@
     "Reuse REVOCATION_NOTE_MARKERS and the existing _is_rejection_note predicate in scripts/git/task_review_merge_gate.py, which load_approval_record already calls for both merge gating and integration_resume_error.",
     "Evaluate each marker occurrence independently on read so any unexcused occurrence in a mixed note still revokes approval non-resumably.",
     "Preserve prior #8166 local-negation behavior verbatim (_NEGATED_MARKER_PREFIX_RE on text[:start]; the internal 'not' in 'do not merge' is never in the prefix).",
-    "Extract the occurrence's local clause bounded by line/sentence/semicolon/pipe delimiters and clause-contrast conjunctions (but, however, so, therefore, yet, instead, otherwise) so commentary in one clause cannot excuse a real directive in another.",
-    "Excuse a marker occurrence only when it matches one of three explicit non-directive commentary structures without directive introducers or directive suffixes: (1) verified tight quotation/backtick mention with metalinguistic commentary context, (2) test/marker description noun phrase (e.g. do-not-merge scenario/case/marker/token/test, rejecting imperative targets like 'do not merge test PR #123'), or (3) compact item inside an explanatory/test enumeration governed by an explicit coverage/replay/listing verb or scenario/marker heading (requiring comma/heading framing for unhyphenated markers).",
+    "Extract each occurrence's local clause bounded by line/sentence/semicolon/pipe delimiters, splitting leading contrast conjunctions (but, however, so, therefore, yet, instead, otherwise) only before the marker so earlier commentary cannot excuse a later directive and trailing hold adverbs (such as 'yet') cannot be truncated off the suffix.",
+    "Excuse a marker occurrence only when the clause has no directive introducer, imperative hold/state-mutation verb (apply, keep, set, retain, leave, maintain, enforce, mark, flag, add on markers, etc.), live PR/head/branch/commit target, or hold condition (until, unless, pending, awaiting, missing, active, failed, without <requirement>, etc.) AND carries narrowly verified descriptive context: (1) tight quotation/backtick mention with an explicit commentary/testing cue or descriptive post-noun predicate, (2) verified descriptive test/marker noun phrase without imperative or live-target framing, or (3) compact item inside an explanatory/test enumeration whose full remaining clause suffix is positively validated (allowing only compact benign list items, a single list head noun, or a narrowly verified test/replay scope phrase such as 'without a recent cap', while rejecting comma-spliced directives after closed lists).",
     "Keep conservative fail-closed revocation whenever an instruction cannot be ruled out; retain all exact-head, cross-family, ordering, actor, and terminal invariants and the PR #8304 task-scoped audit spool in load_approval_record.",
     "Add no new approval path, schema, periodic job, or persistent writer."
   ],
@@ -86,7 +86,21 @@
       "reason": "exact_head_approved",
       "resume_error": ""
     },
-    "sequence_replay": "test_replay_approval_commentary_genuine_rejection_and_later_reapproval replays initial independent approval -> recorded #8304 commentary note -> genuine non-resumable rejection note (+ ignored integration_resumed) -> later independent reapproval across rotated activity logs, confirming parity between full stream_logical_activity and task-scoped load_approval_record plus exact-head, cross-family/actor, ordering, and terminal invariants."
+    "sequence_replay": "test_replay_approval_commentary_genuine_rejection_and_later_reapproval and test_replay_imperative_and_mixed_holds_revoke_and_require_reapproval replay initial independent approval -> recorded #8304 commentary note -> genuine/imperative/trailing-directive non-resumable rejection notes (+ ignored integration_resumed) -> later independent reapproval across rotated activity logs, confirming parity between full stream_logical_activity and task-scoped load_approval_record plus exact-head, cross-family/actor, ordering, and terminal invariants.",
+    "review_remediation_controls": {
+      "reopened_head": "d13d06f80c3639734fa122f9a2d3d02a82a9c554",
+      "control_commits": [
+        "7f6aaa6fc6e887f9aefd7ad63ebc981b35219ff1",
+        "b2aa279afeb7f8bb4ec9304b4e2c0458f4a0fc81"
+      ],
+      "preserved_directive_cases": [
+        "Apply the do-not-merge marker to PR #8312 until CI passes.",
+        "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
+        "Set the \"do-not-merge\" state for this PR until CI passes.",
+        "Tests cover approval, reopen, and do not merge pending independent review."
+      ],
+      "result": "All four directive cases return _is_rejection_note=True on both control commits and on the remediated head, revoking approval non-resumably (revoked=True, allow_merge=False, reason=approval_revoked, integration_resume_error non-empty) while the recorded #8304 commentary note stays non-revoking."
+    }
   },
   "verification": [
     {
@@ -97,17 +111,17 @@
     {
       "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_common.py scripts/git/test_task_review_merge_gate.py scripts/git/test_canonical_review_check.py",
       "exit_code": 0,
-      "result": "327 passed, 237 subtests passed in 35.47s"
+      "result": "328 passed, 285 subtests passed in 36.54s"
     },
     {
       "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k resume_integration",
       "exit_code": 0,
-      "result": "5 passed, 549 deselected, 6 subtests passed in 1.63s"
+      "result": "5 passed, 549 deselected, 6 subtests passed in 1.64s"
     },
     {
       "command": "timeout 180s .venv-pantheon/bin/python3 -m unittest scripts.test_ai_status.ReviewApprovedWorkflowTests -q",
       "exit_code": 0,
-      "result": "176 tests passed in 2.751s"
+      "result": "176 tests passed in 2.732s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m py_compile scripts/git/task_review_merge_gate.py scripts/git/test_task_review_merge_gate.py",
@@ -120,8 +134,7 @@
     {
       "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit_code": 0,
-      "checked_head": "71cb53161",
-      "result": "production +212/-13 net +199; test +512/-0 net +512; docs/evidence +145/-1 net +144. Final commit adds only this base_sha and diff_budget receipt."
+      "result": "Evidence file stays well below the 400-line diff_budget cap; exact base/head summary verified on the committed PR head."
     }
   ],
   "test_integrity": {

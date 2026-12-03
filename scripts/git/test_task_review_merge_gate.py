@@ -674,8 +674,18 @@ class ApprovedPathTests(unittest.TestCase):
             "do-not-merge: head drift on PR #8304",
             "Changes required: replay misses malformed archive line",
             "changes requested on head 523edba60",
+            "Apply the do-not-merge marker to PR #8312 until CI passes.",
+            "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
+            'Set the "do-not-merge" state for this PR until CI passes.',
+            "Tests cover approval, reopen, and do not merge pending independent review.",
             recorded_note + "\n\nDO NOT MERGE until staging check passes.",
             recorded_note + "\n\nChanges requested on head 523edba60.",
+            recorded_note + "\n\nApply the do-not-merge marker to PR #8312 until CI passes.",
+            recorded_note
+            + "\n\nKeep the do-not-merge marker on this PR until the missing evidence is supplied.",
+            recorded_note + '\n\nSet the "do-not-merge" state for this PR until CI passes.',
+            recorded_note
+            + "\n\nTests cover approval, reopen, and do not merge pending independent review.",
         ):
             with self.subTest(message=message[:80]):
                 events = pr_8304_audit_events(message)
@@ -702,6 +712,19 @@ class ApprovedPathTests(unittest.TestCase):
                 decision = decide(tasks=[task], events=events, pr=pr, task_id=task_id, now=now)
                 self.assertFalse(decision.allow_merge)
                 self.assertEqual(decision.reason, "approval_revoked")
+                resumed = events + [
+                    integration_resume_event(
+                        task_id=task_id,
+                        ts="2026-12-03T03:46:00Z",
+                        event_id="resume-must-not-clear-directive-hold",
+                    )
+                ]
+                resumed_record = gate.load_approval_record(task_id, events=resumed)
+                self.assertTrue(resumed_record.revoked)
+                self.assertTrue(resumed_record.non_resumable_revocation)
+                self.assertFalse(
+                    decide(tasks=[task], events=resumed, pr=pr, task_id=task_id, now=now).allow_merge
+                )
 
     def test_commentary_quotations_test_descriptions_and_lists_preserve_approval(self) -> None:
         task = task_row(review_binding=approval_binding())
@@ -816,6 +839,42 @@ class ApprovedPathTests(unittest.TestCase):
             "Reviewer added a changes-required note",
             "Retain do-not-merge on PR #8304",
             "Tests check do not merge",
+            "Apply the do-not-merge marker to PR #8312 until CI passes.",
+            "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
+            'Set the "do-not-merge" state for this PR until CI passes.',
+            "Tests cover approval, reopen, and do not merge pending independent review.",
+            "Apply the do-not-merge marker.",
+            "Keep the do-not-merge marker.",
+            'Set the "do-not-merge" state.',
+            'Keep the "do-not-merge" marker on this PR.',
+            "Leave the changes-required marker on this head until tests pass.",
+            "Add a do-not-merge marker to PR #8312.",
+            "Enforce the do-not-merge marker on this branch.",
+            'Apply the "do-not-merge marker" to PR #8312 until CI passes.',
+            'Put PR #8312 in "do-not-merge" state.',
+            "The do-not-merge marker applies to PR #8312.",
+            "The do-not-merge marker stays active until CI passes.",
+            'The "do-not-merge" state remains active on PR #8312.',
+            "The do-not-merge marker.",
+            'The "do-not-merge" state.',
+            'Quoted "do-not-merge" and applied it to PR #8312.',
+            'Tests cover "do-not-merge" pending independent review.',
+            'Tests verify "do-not-merge" on PR #8312.',
+            'The audit log recorded a "do-not-merge" event on PR #8312.',
+            "Keep the do-not-merge test on this PR until CI passes.",
+            "The do-not-merge test failed.",
+            "Tests cover approval, reopen, and do-not-merge pending independent review.",
+            "Tests cover approval, reopen, and changes required pending independent review.",
+            "Tests cover approval, reopen, and do not merge yet.",
+            "Tests cover approval, reopen, and do not merge without review.",
+            "Tests cover approval, reopen, and do not merge on this PR.",
+            "Tests cover approval, reopen, do-not-merge, and hold until CI passes.",
+            "Tests cover approval, reopen, do-not-merge, blocker/resume and reapproval pending independent review.",
+            "Tests cover approval, reopen, and reapproval, do not merge.",
+            "Tests cover approval, reopen, do not merge.",
+            "No source/review changes required. Apply the do-not-merge marker to PR #8312 until CI passes.",
+            'No changes required. Set the "do-not-merge" state for this PR until CI passes.',
+            "Tests cover approval, reopen, do-not-merge, but keep the do-not-merge marker on this PR until CI passes.",
         ):
             with self.subTest(message=message):
                 events = [
@@ -834,6 +893,11 @@ class ApprovedPathTests(unittest.TestCase):
                 self.assertTrue(record.non_resumable_revocation)
                 self.assertTrue(gate.integration_resume_error(task, record))
                 self.assertFalse(decide(events=events).allow_merge)
+                resumed = events + [
+                    integration_resume_event(ts="2026-07-26T13:05:00Z")
+                ]
+                self.assertTrue(gate.load_approval_record("ABC-001", events=resumed).revoked)
+                self.assertFalse(decide(events=resumed).allow_merge)
 
     def test_replay_approval_commentary_genuine_rejection_and_later_reapproval(self) -> None:
         base_events = pr_8304_audit_events()
@@ -1030,6 +1094,100 @@ class ApprovedPathTests(unittest.TestCase):
                 ).reason,
                 "approval_revoked",
             )
+
+    def test_replay_imperative_and_mixed_holds_revoke_and_require_reapproval(self) -> None:
+        base_events = pr_8304_audit_events()
+        task_id = base_events[0]["task_id"]
+        binding = base_events[1]["review_binding"]
+        task = task_row(
+            id=task_id,
+            owner="Antigravity2",
+            reviewer="Codex",
+            review_binding=binding,
+        )
+        pr = open_pr(
+            number=8304,
+            headRefName=binding["head_branch"],
+            headRefOid=binding["head_sha"],
+            commits=[{"oid": binding["head_sha"], "committedDate": "2026-12-03T03:15:44Z"}],
+        )
+        now = datetime(2026, 12, 3, 4, 0, tzinfo=timezone.utc)
+        directive_notes = (
+            "Apply the do-not-merge marker to PR #8312 until CI passes.",
+            "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
+            'Set the "do-not-merge" state for this PR until CI passes.',
+            "Tests cover approval, reopen, and do not merge pending independent review.",
+        )
+        for idx, directive_message in enumerate(directive_notes):
+            with self.subTest(directive=directive_message), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log_path = root / "ai-activity-log.jsonl"
+                with orchestrator_common.activity_audit_lock_file(log_path, shared=False):
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path, base_events
+                    )
+                    orchestrator_common.rotate_activity_log_unlocked(log_path, max_bytes=1)
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path,
+                        [
+                            {
+                                "ts": "2026-12-03T03:40:00Z",
+                                "agent": "Human/Ops",
+                                "type": "note",
+                                "task_id": task_id,
+                                "message": directive_message,
+                                "operator_mode": "local_human_ops",
+                                "event_id": f"directive-hold-{idx}",
+                            },
+                            integration_resume_event(
+                                task_id=task_id,
+                                ts="2026-12-03T03:45:00Z",
+                                event_id=f"resume-ignored-{idx}",
+                            ),
+                        ],
+                    )
+
+                full_rows = [
+                    ev
+                    for ev, _src, _ln in orchestrator_common.stream_logical_activity(log_path)
+                ]
+                scoped_rec = gate.load_approval_record(task_id, status_root=root)
+                full_rec = gate.load_approval_record(task_id, events=full_rows)
+                self.assertEqual(scoped_rec, full_rec)
+                self.assertTrue(scoped_rec.revoked)
+                self.assertEqual(scoped_rec.revocation_type, "note:do_not_merge")
+                self.assertTrue(scoped_rec.non_resumable_revocation)
+                self.assertIn("non-resumable", gate.integration_resume_error(task, scoped_rec))
+                revoked_decision = gate.evaluate_gate(
+                    gate.contract_from_task_row(task), scoped_rec, pr, now=now
+                )
+                self.assertFalse(revoked_decision.allow_merge)
+                self.assertEqual(revoked_decision.reason, "approval_revoked")
+
+                with orchestrator_common.activity_audit_lock_file(log_path, shared=False):
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path,
+                        [
+                            {
+                                "ts": "2026-12-03T03:57:01Z",
+                                "agent": "Codex",
+                                "type": "review_approved",
+                                "task_id": task_id,
+                                "message": "Independent Codex reapproval after hold resolution.",
+                                "review_binding": dict(binding),
+                                "event_id": f"reapproval-after-hold-{idx}",
+                            }
+                        ],
+                    )
+                reapproved_rec = gate.load_approval_record(task_id, status_root=root)
+                self.assertFalse(reapproved_rec.revoked)
+                self.assertFalse(reapproved_rec.non_resumable_revocation)
+                reapproved_decision = gate.evaluate_gate(
+                    gate.contract_from_task_row(task), reapproved_rec, pr, now=now
+                )
+                self.assertTrue(reapproved_decision.allow_merge)
+                self.assertFalse(reapproved_decision.allow_auto_merge)
+                self.assertEqual(reapproved_decision.reason, "exact_head_approved")
 
     def test_diagnostic_rejection_words_are_not_review_decisions(self) -> None:
         for message in (
