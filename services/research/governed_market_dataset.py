@@ -60,13 +60,9 @@ class MarketPolicy:
     min_median_traded_value: float = 5_000_000.0  # TWD per day; below it = illiquid
     max_stale_calendar_days: int = 7  # newest stored day older than this vs the as-of date = stale
     min_symbols: int = 1
-    min_history_calendar_days: int = 0  # optional minimum calendar-day span from first to last bar
 
     def as_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        if data["min_history_calendar_days"] <= 0:
-            data.pop("min_history_calendar_days")
-        return data
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -145,18 +141,14 @@ def settled_end_day(as_of: datetime) -> str:
     return (value.astimezone(timezone.utc).date() - timedelta(days=1)).isoformat()
 
 
-def _refuse_stale_day(latest: str, reference_day: str, max_stale_calendar_days: int) -> None:
-    age = (date.fromisoformat(reference_day) - date.fromisoformat(latest)).days
-    if age > max_stale_calendar_days:
-        raise GovernedMarketDatasetError(
-            "daily_bars_store_stale", f"newest stored day {latest} is {age} days before {reference_day}"
-            f" (limit {max_stale_calendar_days})")
-
-
 def refuse_stale_boundary(boundary: MarketBoundary, end_day: str) -> None:
     """Refuse (``daily_bars_store_stale``) a boundary whose newest stored day is more than
     ``policy.max_stale_calendar_days`` before ``end_day``: an ``end_date`` never widens a stale store into a pass."""
-    _refuse_stale_day(boundary.window_end, end_day, boundary.policy.max_stale_calendar_days)
+    age = (date.fromisoformat(end_day) - date.fromisoformat(boundary.window_end)).days
+    if age > boundary.policy.max_stale_calendar_days:
+        raise GovernedMarketDatasetError(
+            "daily_bars_store_stale", f"newest stored day {boundary.window_end} is {age} days before {end_day}"
+            f" (limit {boundary.policy.max_stale_calendar_days})")
 
 
 def _reader(root: Path):
@@ -237,7 +229,7 @@ def _list_stats(reader: Any, window: Sequence[str]) -> dict[str, list[Any]]:
 def build_market_boundary(
     root: str | Path | None = None, *, policy: MarketPolicy | None = None,
     now: Callable[[], datetime] | datetime | None = None, end_date: str | None = None,
-    env: Mapping[str, str] | None = None, check_stale: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> MarketBoundary:
     """The governed market boundary at the newest stored day (or ``end_date``), or a readable refusal."""
     _require_worker()
@@ -246,24 +238,20 @@ def build_market_boundary(
     reader = _reader(Path(root) if root is not None else store_root(env))
     window, digests = _window_manifests(reader, end_date, policy)
     latest = window[-1]
-    if end_date is None:
-        _refuse_stale_day(latest, as_of.date().isoformat(), policy.max_stale_calendar_days)
-    elif check_stale:
-        _refuse_stale_day(latest, end_date, policy.max_stale_calendar_days)
+    age = (as_of.date() - date.fromisoformat(latest)).days
+    if end_date is None and age > policy.max_stale_calendar_days:
+        raise GovernedMarketDatasetError(
+            "daily_bars_store_stale", f"newest stored day {latest} is {age} days before {as_of.date().isoformat()}"
+            f" (limit {policy.max_stale_calendar_days})")
     stats = _list_stats(reader, window)
     exclusions: dict[str, str] = {}
     survivors: list[str] = []
     for symbol in sorted(stats):
-        days, first, last = stats[symbol]
-        span = (date.fromisoformat(last) - date.fromisoformat(first)).days
+        days, _first, last = stats[symbol]
         if last != latest:
             exclusions[symbol] = f"suspended: last bar {last}, no bar on {latest}"
         elif days < policy.min_history_days:
             exclusions[symbol] = f"too_short_history: {days} bars, need {policy.min_history_days}"
-        elif policy.min_history_calendar_days > 0 and span < policy.min_history_calendar_days:
-            exclusions[symbol] = (
-                f"too_short_history: {span} calendar days, need {policy.min_history_calendar_days}"
-            )
         else:
             survivors.append(symbol)
     liquidity_window = window[-policy.liquidity_days:]
@@ -310,138 +298,49 @@ def _iso(value: Any) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if isinstance(value, datetime) else None
 
 
-def _pit_history_span(pit_records: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
-    dates = sorted(str(r["date"])[:10] for r in pit_records)
-    bars = len(dates)
-    cal_days = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days if bars >= 2 else 0
-    return bars, cal_days
-
-
-def _pit_history_exclusion(policy: MarketPolicy, pit_records: Sequence[Mapping[str, Any]]) -> str | None:
-    bars, cal_days = _pit_history_span(pit_records)
-    if bars < policy.min_history_days or (
-        policy.min_history_calendar_days > 0 and cal_days < policy.min_history_calendar_days
-    ):
-        if policy.min_history_calendar_days > 0:
-            return (
-                f"too_short_pit_history: {bars} pit bars, {cal_days} calendar days, "
-                f"need {policy.min_history_days} bars and {policy.min_history_calendar_days} calendar days"
-            )
-        return f"too_short_pit_history: {bars} pit bars, need {policy.min_history_days}"
-    return None
-
-
 def dataset_for(
     boundary: MarketBoundary, symbols: Sequence[str] | None = None, *, root: str | Path | None = None,
     strategy_id: str = "governed-market-dataset", env: Mapping[str, str] | None = None,
-    require_pit_history: bool = False,
 ) -> dict[str, Any]:
     """Records for ``symbols`` of the boundary (default: the most liquid ``MAX_DATASET_SYMBOLS``), in the shape the
-    gate and the template search read: ``dataset_id`` is the snapshot id; nothing is filled or imputed.
-
-    When ``require_pit_history`` is true, each candidate's observed point-in-time bars (``available_time <= as_of``)
-    must satisfy ``boundary.policy.min_history_days`` and ``boundary.policy.min_history_calendar_days``; default
-    selection walks the unchanged liquidity order and replaces any symbol that falls short after PIT filtering."""
+    gate and the template search read: ``dataset_id`` is the snapshot id; nothing is filled or imputed."""
     _require_worker()
+    wanted = list(dict.fromkeys(symbols)) if symbols is not None else select_market_symbols(boundary)
+    if not wanted:
+        raise GovernedMarketDatasetError("dataset_symbols_missing", "no symbol requested")
+    if len(wanted) > MAX_DATASET_SYMBOLS:
+        raise GovernedMarketDatasetError(
+            "dataset_symbols_over_limit", f"{len(wanted)} symbols requested, the limit is {MAX_DATASET_SYMBOLS}")
+    outside = [s for s in wanted if s not in set(boundary.symbols)]
+    if outside:
+        detail = "; ".join(f"{s} ({boundary.exclusions.get(s, 'not in the store')})" for s in outside[:5])
+        raise GovernedMarketDatasetError("symbols_outside_market_boundary", detail)
     reader = _reader(Path(root) if root is not None else store_root(env))
     cutoff = datetime.fromisoformat(boundary.as_of)
-    cols = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "traded_value", "available_time"]
     records: list[dict[str, Any]] = []
     unavailable = 0
-    pit_exclusions: dict[str, str] = {}
-    if require_pit_history and symbols is None:
-        ranked = select_market_symbols(boundary, len(boundary.symbols))
-        wanted: list[str] = []
-        pos = 0
-        while len(wanted) < MAX_DATASET_SYMBOLS and pos < len(ranked):
-            batch_size = min(_READ_CHUNK, MAX_DATASET_SYMBOLS - len(wanted))
-            chunk = ranked[pos:pos + batch_size]
-            pos += len(chunk)
-            rows = reader.read_range(chunk, boundary.window_start, boundary.window_end, columns=cols)
-            for symbol in chunk:
-                sym_records: list[dict[str, Any]] = []
-                sym_unavailable = 0
-                for r in rows[symbol]:
-                    available = r.get("available_time")
-                    if not isinstance(available, datetime) or available > cutoff:
-                        sym_unavailable += 1  # not point in time by its stored available_time: left out, never filled
-                        continue
-                    sym_records.append({
-                        "instrument": symbol, "date": r["trade_date"], "open": r["open"], "high": r["high"],
-                        "low": r["low"], "close": r["close"], "volume": r["volume"],
-                        "traded_value": r["traded_value"], "available_time": _iso(available)})
-                reason = _pit_history_exclusion(boundary.policy, sym_records)
-                if reason is not None:
-                    pit_exclusions[symbol] = reason
+    for chunk in _chunks(wanted, _READ_CHUNK):
+        rows = reader.read_range(
+            chunk, boundary.window_start, boundary.window_end,
+            columns=["symbol", "trade_date", "open", "high", "low", "close", "volume", "traded_value", "available_time"])
+        for symbol in chunk:
+            for r in rows[symbol]:
+                available = r.get("available_time")
+                if not isinstance(available, datetime) or available > cutoff:
+                    unavailable += 1  # not point in time by its stored available_time: left out, never filled
                     continue
-                wanted.append(symbol)
-                records.extend(sym_records)
-                unavailable += sym_unavailable
-        if len(wanted) < boundary.policy.min_symbols:
-            raise GovernedMarketDatasetError(
-                "market_boundary_empty",
-                f"no symbol passes point-in-time history in boundary of {len(boundary.symbols)} symbols",
-            )
-    else:
-        wanted = list(dict.fromkeys(symbols)) if symbols is not None else select_market_symbols(boundary)
-        if not wanted:
-            raise GovernedMarketDatasetError("dataset_symbols_missing", "no symbol requested")
-        if len(wanted) > MAX_DATASET_SYMBOLS:
-            raise GovernedMarketDatasetError(
-                "dataset_symbols_over_limit", f"{len(wanted)} symbols requested, the limit is {MAX_DATASET_SYMBOLS}")
-        outside = [s for s in wanted if s not in set(boundary.symbols)]
-        if outside:
-            detail = "; ".join(f"{s} ({boundary.exclusions.get(s, 'not in the store')})" for s in outside[:5])
-            raise GovernedMarketDatasetError("symbols_outside_market_boundary", detail)
-        for chunk in _chunks(wanted, _READ_CHUNK):
-            rows = reader.read_range(chunk, boundary.window_start, boundary.window_end, columns=cols)
-            for symbol in chunk:
-                sym_records = []
-                sym_unavailable = 0
-                for r in rows[symbol]:
-                    available = r.get("available_time")
-                    if not isinstance(available, datetime) or available > cutoff:
-                        sym_unavailable += 1  # not point in time by its stored available_time: left out, never filled
-                        continue
-                    sym_records.append({
-                        "instrument": symbol, "date": r["trade_date"], "open": r["open"], "high": r["high"],
-                        "low": r["low"], "close": r["close"], "volume": r["volume"],
-                        "traded_value": r["traded_value"], "available_time": _iso(available)})
-                if require_pit_history:
-                    reason = _pit_history_exclusion(boundary.policy, sym_records)
-                    if reason is not None:
-                        pit_exclusions[symbol] = reason
-                        continue
-                records.extend(sym_records)
-                unavailable += sym_unavailable
-        if pit_exclusions:
-            detail = "; ".join(f"{s} ({r})" for s, r in list(pit_exclusions.items())[:5])
-            raise GovernedMarketDatasetError("symbols_outside_market_boundary", detail)
+                records.append({
+                    "instrument": symbol, "date": r["trade_date"], "open": r["open"], "high": r["high"],
+                    "low": r["low"], "close": r["close"], "volume": r["volume"],
+                    "traded_value": r["traded_value"], "available_time": _iso(available)})
     if not records:
         raise GovernedMarketDatasetError("dataset_records_missing", f"no bar of {len(wanted)} symbols is available")
     records.sort(key=lambda r: (r["date"], r["instrument"]))
-    summary = boundary.summary()
-    sel = selection_summary(boundary, wanted, default=symbols is None)
-    if require_pit_history:
-        if pit_exclusions:
-            summary["included"] = len(boundary.symbols) - len(pit_exclusions)
-            summary["excluded"] = len(boundary.exclusions) + len(pit_exclusions)
-            reasons = dict(summary["exclusion_reasons"])
-            for reason in pit_exclusions.values():
-                key = reason.split(":", 1)[0]
-                reasons[key] = reasons.get(key, 0) + 1
-            summary["exclusion_reasons"] = dict(sorted(reasons.items()))
-            if symbols is None:
-                sel["boundary_symbol_count"] = summary["included"]
-        summary["pit_history_qualification"] = {
-            "min_bars": boundary.policy.min_history_days,
-            "min_calendar_days": boundary.policy.min_history_calendar_days,
-            "excluded_in_pit_followup": dict(pit_exclusions),
-        }
     return {
         "dataset_id": boundary.snapshot_id, "strategy_id": strategy_id,
         "source_dataset_refs": [f"daily_bars:{boundary.snapshot_id}"], "data_frequency": "daily",
-        "records": records, "market_boundary": {**summary, "symbol_selection": sel},
+        "records": records, "market_boundary": {
+            **boundary.summary(), "symbol_selection": selection_summary(boundary, wanted, default=symbols is None)},
         "bars_not_point_in_time": unavailable,
     }
 
