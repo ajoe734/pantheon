@@ -7,7 +7,7 @@
   "reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "design_v2_pr": "https://github.com/ajoe734/pantheon/pull/8268",
-  "base_dev_sha": "0950fb78c5a6e38df82e8c223ca55597c36fc225",
+  "base_dev_sha": "37fbc57b14ff7389d4fa39a2dbf12ebae7f6a0e0",
   "gen2_merged_pr": "https://github.com/ajoe734/pantheon/pull/8242",
   "gen2_merge_commit": "fd75a83a2ba2789263b3c961af24bb10b8987762",
   "schema_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8300",

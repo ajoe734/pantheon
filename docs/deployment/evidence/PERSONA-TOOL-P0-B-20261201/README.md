@@ -3,7 +3,7 @@
 - **Task ID**: `PERSONA-TOOL-P0-B-20261201` (Generation 3)
 - **Owner / Reviewer**: `Antigravity` / `Codex` (cross-family independent review)
 - **Design PRs**: [#8196](https://github.com/ajoe734/pantheon/pull/8196) · Design v2 [#8268](https://github.com/ajoe734/pantheon/pull/8268) (`03_PROMPT_SPECIFICATIONS.md §§2–6`)
-- **Gen 3 Base `dev` SHA**: `0950fb78c` (includes Gen 2 PR [#8242](https://github.com/ajoe734/pantheon/pull/8242) merge `fd75a83a2`, schema prerequisite PR [#8300](https://github.com/ajoe734/pantheon/pull/8300) merge `9fb826f8d`, and `BFF-RISK-RUNTIME-CAPABILITY-20261201` [#8169](https://github.com/ajoe734/pantheon/pull/8169) `efd3bd5ee`)
+- **Gen 3 Base `dev` SHA**: `37fbc57b1` (includes Gen 2 PR [#8242](https://github.com/ajoe734/pantheon/pull/8242) merge `fd75a83a2`, schema prerequisite PR [#8300](https://github.com/ajoe734/pantheon/pull/8300) merge `9fb826f8d`, and `BFF-RISK-RUNTIME-CAPABILITY-20261201` [#8169](https://github.com/ajoe734/pantheon/pull/8169) `efd3bd5ee`)
 - **Requirements / Cases**: `REQ-002`, `REQ-014`, `REQ-016` | `V02`, `V04`, `S01`, `T01`
 - **Delivery States**: Gen 3 PR head `merged=false` | `deployed=false` | `accepted=false` (Gen 2 `#8242` merged & deployed on Root `47025250067`; hosted two-tenant positive/revision/revocation/model-issued proof remains tracked in `completion_tracks.hosted`)
 
