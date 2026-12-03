@@ -34,6 +34,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -88,6 +89,9 @@ MAX_CAPABILITY_QUERY_CHARS = 200
 MAX_CAPABILITY_CURSOR_CHARS = 512
 CAPABILITY_CURSOR_TTL_SECONDS = 300.0
 CAPABILITY_SNAPSHOT_SCHEMA_VERSION = "persona_capability_snapshot.v1"
+PLUGIN_ID = "pantheon-persona-tools"
+MAX_PLUGIN_RUNTIME_BYTES = 32768
+PLUGIN_RUNTIME_MAX_AGE_SECONDS = 300.0
 
 _FORBIDDEN_CAPABILITY_MARKERS = (
     "shell", "exec", "bash", "secret", "token", "credential", "admin",
@@ -337,6 +341,11 @@ def _digest(params: Any) -> str:
     ).hexdigest()
 
 
+def _schema_digest(schema: Mapping[str, Any]) -> str:
+    canonical = json.dumps(schema, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -371,6 +380,7 @@ class _Store:
                 CREATE TABLE IF NOT EXISTS authorizations (
                     agent_id TEXT NOT NULL, session_key TEXT NOT NULL, tool_call_id TEXT NOT NULL,
                     tool TEXT NOT NULL, run_id TEXT NOT NULL, at REAL NOT NULL,
+                    runtime_meta TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(agent_id, session_key, tool_call_id));
                 """
             )
@@ -381,6 +391,9 @@ class _Store:
             for col in ("tenant_id", "snapshot_id", "profile_revision"):
                 if col not in run_cols:
                     self._db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+            auth_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(authorizations)").fetchall()}
+            if "runtime_meta" not in auth_cols:
+                self._db.execute("ALTER TABLE authorizations ADD COLUMN runtime_meta TEXT NOT NULL DEFAULT ''")
 
     def _delete_runs_locked(self, run_refs: List[str]) -> None:
         if not run_refs:
@@ -505,25 +518,34 @@ class _Store:
         return matches[0] if len(matches) == 1 else None
 
     def add_authorization(self, agent_id: str, session_key: str, tool_call_id: str, tool: str, run_id: str,
-                          now: float, ttl: float, cap: int) -> None:
+                          now: float, ttl: float, cap: int, *, runtime_meta: str = "") -> None:
         """Record a hook authorization where every plugin instance can consume it (once)."""
         with self._lock, self._db:
             self._db.execute("DELETE FROM authorizations WHERE at<?", (now - ttl,))
             self._db.execute(
-                "INSERT OR REPLACE INTO authorizations(agent_id, session_key, tool_call_id, tool, run_id, at) VALUES(?,?,?,?,?,?)",
-                (agent_id, session_key, tool_call_id, tool, run_id, now),
+                "INSERT OR REPLACE INTO authorizations(agent_id, session_key, tool_call_id, tool, run_id, at, runtime_meta) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (agent_id, session_key, tool_call_id, tool, run_id, now, runtime_meta),
             )
             self._db.execute(
                 "DELETE FROM authorizations WHERE rowid IN (SELECT rowid FROM authorizations ORDER BY at ASC, rowid ASC "
                 "LIMIT max(0, (SELECT count(*) FROM authorizations) - ?))", (cap,),
             )
 
-    def consume_authorization(self, agent_id: str, session_key: str, tool_call_id: str, tool: str,
-                              now: float, ttl: float) -> Optional[str]:
-        """Return the authorized run id and delete the record; None when absent, expired or for another tool."""
+    def consume_authorization_with_runtime(
+        self,
+        agent_id: str,
+        session_key: str,
+        tool_call_id: str,
+        tool: str,
+        now: float,
+        ttl: float,
+    ) -> Optional[tuple[str, str]]:
+        """Return (authorized_run_id, runtime_meta_json) and delete the record; None when absent/expired/wrong tool."""
         with self._lock, self._db:
             row = self._db.execute(
-                "SELECT tool, run_id, at FROM authorizations WHERE agent_id=? AND session_key=? AND tool_call_id=?",
+                "SELECT tool, run_id, at, runtime_meta FROM authorizations "
+                "WHERE agent_id=? AND session_key=? AND tool_call_id=?",
                 (agent_id, session_key, tool_call_id),
             ).fetchone()
             if row is None:
@@ -534,7 +556,13 @@ class _Store:
             )
             if row["tool"] != tool or row["at"] < now - ttl:
                 return None
-            return row["run_id"]
+            return row["run_id"], str(row["runtime_meta"] or "")
+
+    def consume_authorization(self, agent_id: str, session_key: str, tool_call_id: str, tool: str,
+                              now: float, ttl: float) -> Optional[str]:
+        """Return the authorized run id and delete the record; None when absent, expired or for another tool."""
+        consumed = self.consume_authorization_with_runtime(agent_id, session_key, tool_call_id, tool, now, ttl)
+        return consumed[0] if consumed is not None else None
 
     def bind_run_id(self, run_ref: str, run_id: str) -> bool:
         with self._lock, self._db:
@@ -664,6 +692,120 @@ def _sanitize_data_text(raw: Any, *, max_chars: int = 300) -> str:
 def _is_forbidden_capability(name: str, extra: str = "") -> bool:
     combined = f"{name} {extra}".lower()
     return any(marker in combined for marker in _FORBIDDEN_CAPABILITY_MARKERS)
+
+
+def _serialize_plugin_runtime(raw: Any) -> str:
+    """Serialize host-authenticated plugin_runtime for one-time SQLite authorization storage."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, Mapping):
+        return json.dumps({"_invalid": "plugin_runtime_malformed"}, separators=(",", ":"))
+    try:
+        encoded = json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return json.dumps({"_invalid": "plugin_runtime_malformed"}, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) > MAX_PLUGIN_RUNTIME_BYTES:
+        return json.dumps({"_invalid": "plugin_runtime_oversized"}, separators=(",", ":"))
+    return encoded
+
+
+def _validate_plugin_runtime(
+    raw: Any,
+    *,
+    expected_agent_id: str,
+    expected_session_key: str,
+    expected_run_id: str,
+    expected_provenance: str,
+    now: float,
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Fail-closed validation of host-authenticated plugin runtime metadata.
+
+    Only attests tools owned by `pantheon-persona-tools` (`PERSONA_BROKERED_TOOLS`);
+    core/MCP/foreign entries are always ignored so they remain `unknown`.
+    """
+    if raw is None:
+        return None, None
+    if not isinstance(raw, Mapping):
+        return None, "plugin_runtime_malformed"
+    invalid_marker = raw.get("_invalid")
+    if isinstance(invalid_marker, str) and invalid_marker.strip():
+        return None, _sanitize_data_text(invalid_marker, max_chars=80)
+    try:
+        raw_bytes = len(
+            json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+    except (TypeError, ValueError):
+        return None, "plugin_runtime_malformed"
+    if raw_bytes > MAX_PLUGIN_RUNTIME_BYTES:
+        return None, "plugin_runtime_oversized"
+    provenance = str(raw.get("provenance") or "").strip()
+    if provenance != expected_provenance:
+        return None, "plugin_runtime_provenance_mismatch"
+    plugin_id = str(raw.get("plugin_id") or "").strip()
+    if plugin_id != PLUGIN_ID:
+        return None, "plugin_runtime_plugin_id_unverified"
+    plugin_version = str(raw.get("plugin_version") or "").strip()
+    if not plugin_version or plugin_version.lower() == "unknown" or len(plugin_version) > 80:
+        return None, "plugin_runtime_version_unverified"
+    if str(raw.get("agent_id") or "").strip() != expected_agent_id:
+        return None, "plugin_runtime_identity_mismatch"
+    if str(raw.get("session_key") or "").strip() != expected_session_key:
+        return None, "plugin_runtime_identity_mismatch"
+    if expected_provenance == "llm_input_observed":
+        if str(raw.get("run_id") or "").strip() != expected_run_id:
+            return None, "plugin_runtime_run_id_mismatch"
+    observed_at_ms = raw.get("observed_at_ms")
+    if (
+        not isinstance(observed_at_ms, (int, float))
+        or isinstance(observed_at_ms, bool)
+        or not math.isfinite(float(observed_at_ms))
+    ):
+        return None, "plugin_runtime_metadata_stale"
+    age_seconds = float(now) - (float(observed_at_ms) / 1000.0)
+    if age_seconds > PLUGIN_RUNTIME_MAX_AGE_SECONDS or age_seconds < -60.0:
+        return None, "plugin_runtime_metadata_stale"
+    raw_tools = raw.get("tools")
+    if not isinstance(raw_tools, list):
+        return None, "plugin_runtime_malformed"
+    verified_tools: Dict[str, Dict[str, Any]] = {}
+    rejected_tools: Dict[str, str] = {}
+    for item in raw_tools:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name or name not in PERSONA_BROKERED_TOOLS or name in verified_tools:
+            # Core/MCP/foreign tools are outside this plugin's authority and stay unknown.
+            continue
+        parameters = item.get("parameters")
+        if not isinstance(parameters, dict) or parameters.get("type") != "object":
+            rejected_tools[name] = "plugin_runtime_schema_invalid"
+            continue
+        try:
+            computed_digest = _schema_digest(parameters)
+        except (TypeError, ValueError):
+            rejected_tools[name] = "plugin_runtime_schema_invalid"
+            continue
+        claimed_digest = str(item.get("schema_digest") or "").strip()
+        if claimed_digest and not hmac.compare_digest(claimed_digest, computed_digest):
+            rejected_tools[name] = "plugin_runtime_digest_mismatch"
+            continue
+        verified_tools[name] = {
+            "name": name,
+            "parameters": parameters,
+            "schema_digest": computed_digest,
+            "description": _sanitize_data_text(item.get("description") or ""),
+            "schema_transformed": bool(item.get("schema_transformed")),
+        }
+    return {
+        "plugin_id": plugin_id,
+        "plugin_version": _sanitize_data_text(plugin_version, max_chars=80),
+        "provenance": provenance,
+        "provider": _sanitize_data_text(raw.get("provider") or "", max_chars=80),
+        "model": _sanitize_data_text(raw.get("model") or "", max_chars=120),
+        "observed_at_ms": float(observed_at_ms),
+        "tools": verified_tools,
+        "rejected_tools": rejected_tools,
+    }, None
 
 
 class PersonaToolBroker:
@@ -816,6 +958,8 @@ class PersonaToolBroker:
         session_key = body.get("session_key")
         tool_call_id = body.get("tool_call_id")
         params = body.get("params", {})
+        body_plugin_runtime = body.get("plugin_runtime")
+        hook_runtime_raw: Any = None
         if not authorize_only:
             # A call must present the host tool call id the before_tool_call hook authorized (recorded here, so
             # it holds across plugin instances); the run id is the one the hook saw, never one the caller picks.
@@ -823,14 +967,20 @@ class PersonaToolBroker:
             if not ids_ok or not isinstance(params, dict):
                 self._telemetry(outcome="rejected", reason="identity_fields_required")
                 return BrokerResponse(422, {"error": "invalid_body", "reason": "identity_fields_required"})
-            authorized_run = self._store.consume_authorization(
+            consumed = self._store.consume_authorization_with_runtime(
                 agent_id.strip(), session_key.strip(), tool_call_id.strip(), tool.strip(), self._clock(), AUTHORIZATION_TTL_SECONDS)
-            if authorized_run is None:
+            if consumed is None:
                 self._telemetry(outcome="denied", reason="call_not_authorized_by_hook")
                 return BrokerResponse(403, {"error": "refused", "reason": "call_not_authorized_by_hook", "message": ""})
+            authorized_run, raw_meta_json = consumed
             if isinstance(run_id, str) and run_id.strip() and run_id.strip() != authorized_run:
                 return BrokerResponse(403, {"error": "refused", "reason": "run_id_mismatch", "message": ""})
             run_id = authorized_run
+            if raw_meta_json:
+                try:
+                    hook_runtime_raw = json.loads(raw_meta_json)
+                except ValueError:
+                    hook_runtime_raw = {"_invalid": "plugin_runtime_malformed"}
         if not all(isinstance(v, str) and v.strip() for v in (tool, agent_id, run_id, session_key)) or not isinstance(params, dict):
             self._telemetry(outcome="rejected", reason="identity_fields_required")
             return BrokerResponse(422, {"error": "invalid_body", "reason": "identity_fields_required"})
@@ -854,8 +1004,16 @@ class PersonaToolBroker:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             if authorize_only:
                 if isinstance(tool_call_id, str) and tool_call_id.strip():
-                    self._store.add_authorization(agent_id, session_key, tool_call_id.strip(), tool, run_id,
-                                                  self._clock(), AUTHORIZATION_TTL_SECONDS, MAX_AUTHORIZATIONS)
+                    runtime_meta = (
+                        _serialize_plugin_runtime(body_plugin_runtime)
+                        if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL
+                        else ""
+                    )
+                    self._store.add_authorization(
+                        agent_id, session_key, tool_call_id.strip(), tool, run_id,
+                        self._clock(), AUTHORIZATION_TTL_SECONDS, MAX_AUTHORIZATIONS,
+                        runtime_meta=runtime_meta,
+                    )
                 return BrokerResponse(200, {"allowed": True, "persona_id": persona_id, "purpose": run["purpose"],
                                             "allowed_tools": [t for t in agent["profile"]["allow"]
                                                               if t in PERSONA_BROKERED_TOOLS
@@ -869,7 +1027,17 @@ class PersonaToolBroker:
                 raise BrokerRefusal(403, "run_not_registered")
             if cap_error == "call_store_cap_reached":
                 raise BrokerRefusal(429, "call_store_cap_reached", "broker call store cap reached")
-            result, canonical_ids, proposal = self._execute(tool, params, persona_id, run, agent=agent, session_key=session_key)
+            result, canonical_ids, proposal = self._execute(
+                tool,
+                params,
+                persona_id,
+                run,
+                agent=agent,
+                session_key=session_key,
+                run_id=run_id,
+                hook_runtime=hook_runtime_raw,
+                call_runtime=body_plugin_runtime if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL else None,
+            )
         except BrokerRefusal as refusal:
             self._finish(run, run_id, tool, persona_id, digest, [], "refused", refusal.reason, None)
             return BrokerResponse(refusal.status_code, {"error": "refused", "reason": refusal.reason,
@@ -912,13 +1080,25 @@ class PersonaToolBroker:
         *,
         agent: Optional[Mapping[str, Any]] = None,
         session_key: str = "",
+        run_id: str = "",
+        hook_runtime: Any = None,
+        call_runtime: Any = None,
     ):
         if tool == PERSONA_MEMORY_RECALL_TOOL:
             return self._recall(params, persona_id, run)
         if tool == PERSONA_MENTAL_MODEL_READ_TOOL:
             return self._mental_model(params, persona_id, run)
         if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL:
-            return self._capability_snapshot(params, persona_id, run, agent=agent or {}, session_key=session_key)
+            return self._capability_snapshot(
+                params,
+                persona_id,
+                run,
+                agent=agent or {},
+                session_key=session_key,
+                run_id=run_id,
+                hook_runtime=hook_runtime,
+                call_runtime=call_runtime,
+            )
         if tool == PERSONA_PROPOSAL_TOOL:
             return self._proposal(params, persona_id, run)
         raise BrokerRefusal(403, "unknown_tool", f"unknown persona tool: {tool}")
@@ -1083,6 +1263,10 @@ class PersonaToolBroker:
         }
         if reason:
             entry["reason"] = reason
+        if gw.get("schema_provenance"):
+            entry["schema_provenance"] = _sanitize_data_text(gw.get("schema_provenance"), max_chars=80)
+        if "schema_transformed" in gw:
+            entry["schema_transformed"] = bool(gw.get("schema_transformed"))
         raw_schema = gw.get("schema") or gw.get("parameters") or gw.get("inputSchema")
         schema_summary = dict(raw_schema) if isinstance(raw_schema, Mapping) else None
         return entry, schema_summary
@@ -1095,6 +1279,9 @@ class PersonaToolBroker:
         *,
         agent: Mapping[str, Any],
         session_key: str,
+        run_id: str = "",
+        hook_runtime: Any = None,
+        call_runtime: Any = None,
     ):
         if run.get("purpose") != PURPOSE_DAILY_CYCLE:
             raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
@@ -1253,6 +1440,79 @@ class PersonaToolBroker:
             except Exception as exc:  # noqa: BLE001
                 gateway_status = "unavailable"
                 degraded_reasons.append(f"gateway_catalog_unavailable:{type(exc).__name__}")
+
+        # 2b. Reconcile verified host-authenticated plugin runtime metadata with tools.effective.
+        # Only attests tools owned by pantheon-persona-tools (source=="plugin", plugin_id==PLUGIN_ID)
+        # whose post-normalization schema was directly observed on this exact (agent, session, run).
+        # Core/MCP entries and any unverified/stale/split-version metadata stay unknown (fail closed).
+        if gateway_status == "ok" and (hook_runtime is not None or call_runtime is not None):
+            now_ts = self._clock()
+            verified_hook, hook_err = _validate_plugin_runtime(
+                hook_runtime,
+                expected_agent_id=persona_id,
+                expected_session_key=session_key,
+                expected_run_id=run_id,
+                expected_provenance="llm_input_observed",
+                now=now_ts,
+            )
+            verified_call, call_err = _validate_plugin_runtime(
+                call_runtime,
+                expected_agent_id=persona_id,
+                expected_session_key=session_key,
+                expected_run_id=run_id,
+                expected_provenance="tool_factory_registered",
+                now=now_ts,
+            )
+            if hook_err:
+                degraded_reasons.append(hook_err)
+            if call_err:
+                degraded_reasons.append(call_err)
+            if verified_hook is None and hook_err is None and verified_call is not None:
+                # Tool factory metadata alone cannot prove whether the runner normalized or stripped
+                # schema constraints before handing tools to the model; fail closed to unknown.
+                degraded_reasons.append("runtime_schema_provenance_unverified")
+            elif verified_hook is not None and call_err is None:
+                if verified_call is not None and (
+                    verified_call["plugin_id"] != verified_hook["plugin_id"]
+                    or verified_call["plugin_version"] != verified_hook["plugin_version"]
+                ):
+                    degraded_reasons.append("plugin_runtime_version_mismatch")
+                else:
+                    for tool_name, gw_entry in list(gateway_tools.items()):
+                        if tool_name not in PERSONA_BROKERED_TOOLS:
+                            continue
+                        gw_source = str(gw_entry.get("source") or "").strip().lower()
+                        gw_plugin_id = str(gw_entry.get("plugin_id") or "").strip()
+                        if gw_source != "plugin" or gw_plugin_id != PLUGIN_ID:
+                            continue
+                        obs_tool = verified_hook["tools"].get(tool_name)
+                        if obs_tool is None:
+                            rej = verified_hook["rejected_tools"].get(tool_name)
+                            if rej:
+                                degraded_reasons.append(f"{rej}:{tool_name}")
+                            continue
+                        existing_ver = str(gw_entry.get("version") or "").strip()
+                        if existing_ver and existing_ver.lower() != "unknown" and existing_ver != verified_hook["plugin_version"]:
+                            degraded_reasons.append(f"plugin_runtime_version_mismatch:{tool_name}")
+                            continue
+                        existing_dig = str(gw_entry.get("schema_digest") or "").strip()
+                        if existing_dig and existing_dig.lower() != "unknown" and existing_dig != obs_tool["schema_digest"]:
+                            degraded_reasons.append(f"plugin_runtime_digest_mismatch:{tool_name}")
+                            continue
+                        call_tool = verified_call["tools"].get(tool_name) if verified_call is not None else None
+                        transformed = bool(obs_tool["schema_transformed"]) or (
+                            call_tool is not None and call_tool["schema_digest"] != obs_tool["schema_digest"]
+                        )
+                        merged_gw = dict(gw_entry)
+                        merged_gw["server_id"] = verified_hook["plugin_id"]
+                        merged_gw["version"] = verified_hook["plugin_version"]
+                        merged_gw["schema_digest"] = obs_tool["schema_digest"]
+                        merged_gw["schema"] = obs_tool["parameters"]
+                        merged_gw["schema_provenance"] = "llm_input_observed"
+                        merged_gw["schema_transformed"] = transformed
+                        if obs_tool.get("description") and not merged_gw.get("description"):
+                            merged_gw["description"] = obs_tool["description"]
+                        gateway_tools[tool_name] = merged_gw
 
         # 3. Inspect owner receipt revocation/expiry/executability.
         owner_executable = False
@@ -1520,11 +1780,17 @@ class PersonaToolBroker:
                     "capability_id": matched_entry["capability_id"],
                     "status": "found",
                     "schema_digest": matched_entry["schema_digest"],
+                    "version": matched_entry["version"],
+                    "server_id": matched_entry["server_id"],
                     "input_type": matched_entry["input_type"],
                     "output_type": matched_entry["output_type"],
                     "schema": matched_summary if matched_summary is not None else "unknown",
                     "treat_as_data": True,
                 }
+                if matched_entry.get("schema_provenance"):
+                    schema_lookup["schema_provenance"] = matched_entry["schema_provenance"]
+                if "schema_transformed" in matched_entry:
+                    schema_lookup["schema_transformed"] = matched_entry["schema_transformed"]
 
         dedup_reasons = list(dict.fromkeys(r for r in degraded_reasons if r))
         if owner_status == "ok" and owner_executable and gateway_status == "ok":
@@ -1775,6 +2041,7 @@ __all__ = [
     "CapabilityCallError", "GatewayCatalogError", "PersonaToolBroker",
     "MAX_RUNS", "MAX_CALLS", "MAX_AUTHORIZATIONS", "AUTHORIZATION_TTL_SECONDS",
     "MAX_CAPABILITY_CURSOR_CHARS", "MAX_CAPABILITY_QUERY_CHARS",
+    "PLUGIN_ID", "MAX_PLUGIN_RUNTIME_BYTES", "PLUGIN_RUNTIME_MAX_AGE_SECONDS",
     "PURPOSES", "PURPOSE_DAILY_CYCLE", "PURPOSE_PANEL_INTERPRETATION", "PERSONA_AGENT_TOOL_PROFILE",
     "PERSONA_CAPABILITY_SNAPSHOT_TOOL", "CAPABILITY_SNAPSHOT_SCHEMA_VERSION",
     "RECALL_REQUIRED_BEFORE_PROPOSAL", "RECALL_REQUIRED_MESSAGE",

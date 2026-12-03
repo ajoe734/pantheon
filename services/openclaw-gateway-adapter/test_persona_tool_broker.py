@@ -2774,3 +2774,564 @@ def test_p0b_capability_cursor_bounded_round_trip_with_worst_case_ids_and_unicod
         session_key=f"agent:{max_persona}:openai-user:s-unicode-max",
     )
     assert wrong_q.status_code == 422 and wrong_q.body["reason"] == "invalid_cursor"
+
+
+# --- PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43: verified session runtime schema & version ---------
+
+
+def test_prereq_p0b_verified_plugin_runtime_merges_with_2d2ddc43_tools_effective_and_owner_readback(
+    tmp_path, monkeypatch
+):
+    """Real adapter HTTP routes + real _persona_gateway_catalog_get (exact 2d2ddc43 shapes) +
+    real Persona owner HTTP app + verified plugin_runtime metadata.
+
+    Verifies:
+    - Exact pinned 2d2ddc43 tools.effective + status + verified llm_input_observed & tool_factory_registered
+      metadata produces positive effective pantheon-persona-tools entries with matching server_id, loaded
+      api.version, recomputed schema_digest, and full JSON schema on include_schema_ref.
+    - Independent Persona owner HTTP readback and broker run_record match the exact snapshot_id.
+    - Core (`read`) and MCP entries stay unknown/unverified even if injected into plugin_runtime.
+    - Runner schema transformation (e.g. Gemini stripping additionalProperties/maxLength/minLength) is
+      detected and the exact post-normalization schema & digest reaching that session are returned.
+    - Plugin version change (1.0.0 -> 1.0.1) is reflected live on the next session.
+    """
+    import subprocess
+    from pathlib import Path
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+
+    import main as adapter_main
+    from persona_tool_broker import PLUGIN_ID, _schema_digest
+
+    monkeypatch.delenv("OPENCLAW_GATEWAY_VERSION", raising=False)
+    monkeypatch.delenv("OPENCLAW_GATEWAY_IMAGE_DIGEST", raising=False)
+
+    # 0. Verify byte-for-byte JS <-> Python canonical JSON schema digest parity against the built plugin.
+    repo_root = Path(__file__).resolve().parents[2]
+    plugin_dist = repo_root / "integrations/openclaw/plugins/pantheon-persona-tools/dist/src/index.js"
+    if plugin_dist.exists():
+        js_out = subprocess.check_output(
+            [
+                "node",
+                "-e",
+                f"import({json.dumps(plugin_dist.as_uri())}).then(m => console.log(JSON.stringify("
+                "m.TOOL_SPECS.map(s => ({name: s.name, parameters: s.parameters, digest: m.computeSchemaDigest(s.parameters)})))))",
+            ],
+            text=True,
+        )
+        js_specs = json.loads(js_out)
+        assert len(js_specs) == 4
+        for entry in js_specs:
+            assert entry["digest"] == _schema_digest(entry["parameters"]), entry["name"]
+        tool_schemas = {entry["name"]: entry["parameters"] for entry in js_specs}
+    else:
+        tool_schemas = {
+            "persona_memory_recall": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["query"],
+                "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 1000}},
+            },
+            "persona_mental_model_read": {"type": "object", "additionalProperties": False, "properties": {}},
+            "persona_capability_snapshot": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"query": {"type": "string", "maxLength": 200}},
+            },
+            "persona_proposal_submit": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "reason", "evidence_refs"],
+                "properties": {"kind": {"type": "string"}, "reason": {"type": "string"}, "evidence_refs": {"type": "array", "items": {"type": "string"}}},
+            },
+        }
+
+    persona_client, _, _, upsert_snap, capability_get, persona_svc_headers = _seed_persona_owner_app(tmp_path, monkeypatch)
+    upsert_snap(snapshot_id="snap-rt-v1", persona_id=ALPHA, tenant_id="tenant-alpha")
+
+    now = [1_700_000_000.0]
+    agent_entry = {"id": ALPHA, "model": "openai-api/gpt-6.2-sol", "tools": _profile()}
+
+    def _gw_2d2ddc43(method: str, params=None, *, timeout_seconds=None):
+        if method == "config.get":
+            return {"valid": True, "config": {"agents": {"list": [copy.deepcopy(agent_entry)]}}}
+        if method == "tools.effective":
+            return {
+                "agentId": ALPHA,
+                "profile": "minimal",
+                "groups": [
+                    {
+                        "id": "core",
+                        "label": "Built-in",
+                        "source": "core",
+                        "tools": [
+                            {
+                                "id": "read",
+                                "label": "Read",
+                                "description": "Read a workspace file.",
+                                "rawDescription": "Read a workspace file.",
+                                "source": "core",
+                            }
+                        ],
+                    },
+                    {
+                        "id": "plugin",
+                        "label": "Plugins",
+                        "source": "plugin",
+                        "tools": [
+                            {
+                                "id": t,
+                                "label": t,
+                                "description": f"Brokered tool {t}",
+                                "rawDescription": f"Brokered tool {t}",
+                                "source": "plugin",
+                                "pluginId": PLUGIN_ID,
+                            }
+                            for t in PERSONA_BROKERED_TOOLS
+                        ],
+                    },
+                ],
+            }
+        if method == "status":
+            return {"runtimeVersion": "2026.7.1"}
+        raise AssertionError(method)
+
+    broker_cfg = BrokerConfig(
+        enabled=True,
+        token=TOKEN,
+        registry_ttl_seconds=0.0,
+        state_path=str(tmp_path / "prereq_rt.sqlite3"),
+    )
+    broker = PersonaToolBroker(
+        broker_cfg,
+        agent_lookup=Registry(),
+        memory_get=Memory(),
+        capability_get=capability_get,
+        gateway_catalog_get=adapter_main._persona_gateway_catalog_get,
+        clock=lambda: now[0],
+    )
+
+    def _make_runtime(
+        *,
+        provenance: str,
+        version: str,
+        session_key: str,
+        run_id: str,
+        schemas_by_name: Dict[str, Dict[str, Any]],
+        extra_tools: List[Dict[str, Any]] | None = None,
+    ) -> Dict[str, Any]:
+        tools_payload = [
+            {
+                "name": name,
+                "description": f"Runtime {name}",
+                "parameters": schema,
+                "schema_digest": _schema_digest(schema),
+                "schema_transformed": False,
+            }
+            for name, schema in schemas_by_name.items()
+        ]
+        if extra_tools:
+            tools_payload.extend(extra_tools)
+        env_obj: Dict[str, Any] = {
+            "plugin_id": PLUGIN_ID,
+            "plugin_version": version,
+            "provenance": provenance,
+            "agent_id": ALPHA,
+            "session_key": session_key,
+            "observed_at_ms": int(now[0] * 1000),
+            "tools": tools_payload,
+        }
+        if provenance == "llm_input_observed":
+            env_obj["run_id"] = run_id
+        return env_obj
+
+    with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_2d2ddc43), patch.object(
+        adapter_main, "_PERSONA_TOOL_BROKER_CONFIG", broker_cfg
+    ), patch.object(adapter_main, "_PERSONA_TOOL_BROKER", broker), patch.object(
+        adapter_main, "_ASSISTANT_SERVICE_TOKEN", "svc-tok"
+    ), patch.object(adapter_main, "_ASSISTANT_SERVICE_AUTH_REQUIRED", True):
+        client = TestClient(adapter_main.app)
+        hdrs = {"Authorization": f"Bearer {TOKEN}"}
+        svc_hdrs = {"X-Pantheon-Service-Token": "svc-tok"}
+
+        # 1. Register approved daily_cycle session.
+        reg = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_hdrs,
+            json={
+                "persona_id": ALPHA,
+                "purpose": "daily_cycle",
+                "session_user": "s-rt-1",
+                "tenant_id": "tenant-alpha",
+                "snapshot_id": "snap-rt-v1",
+            },
+        )
+        assert reg.status_code == 201, reg.text
+        run_ref = reg.json()["run"]["run_ref"]
+        sk1 = "agent:persona-alpha:openresponses-user:s-rt-1"
+
+        # 2. Invoke snapshot with verified llm_input_observed + tool_factory_registered, plus a hostile
+        #    injected core `read` entry in plugin_runtime that MUST be ignored (core stays unknown).
+        hook_rt = _make_runtime(
+            provenance="llm_input_observed",
+            version="1.0.0",
+            session_key=sk1,
+            run_id="run-rt-1",
+            schemas_by_name=tool_schemas,
+            extra_tools=[
+                {
+                    "name": "read",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    "schema_digest": _schema_digest({"type": "object", "properties": {"path": {"type": "string"}}}),
+                }
+            ],
+        )
+        call_rt = _make_runtime(
+            provenance="tool_factory_registered",
+            version="1.0.0",
+            session_key=sk1,
+            run_id="run-rt-1",
+            schemas_by_name=tool_schemas,
+        )
+        a_resp = client.post(
+            "/internal/persona-tools/v1/authorize",
+            headers=hdrs,
+            json={
+                "tool": "persona_capability_snapshot",
+                "agent_id": ALPHA,
+                "run_id": "run-rt-1",
+                "session_key": sk1,
+                "tool_call_id": "tc-rt-1",
+                "params": {"include_schema_ref": "persona_memory_recall"},
+                "plugin_runtime": hook_rt,
+            },
+        )
+        assert a_resp.status_code == 200, a_resp.text
+        c_resp = client.post(
+            "/internal/persona-tools/v1/call",
+            headers=hdrs,
+            json={
+                "tool": "persona_capability_snapshot",
+                "agent_id": ALPHA,
+                "run_id": "run-rt-1",
+                "session_key": sk1,
+                "tool_call_id": "tc-rt-1",
+                "params": {"include_schema_ref": "persona_memory_recall"},
+                "plugin_runtime": call_rt,
+            },
+        )
+        assert c_resp.status_code == 200, c_resp.text
+        res = c_resp.json()["result"]
+        assert res["owner_status"] == "ok" and res["gateway_status"] == "ok"
+        assert res["snapshot_id"] == "snap-rt-v1"
+        assert res["runtime"]["deployed_version"] == "2026.7.1"
+        eff_by_name = {e["capability_id"]: e for e in res["effective"]}
+        assert set(eff_by_name) == set(PERSONA_BROKERED_TOOLS)
+        for name in PERSONA_BROKERED_TOOLS:
+            e = eff_by_name[name]
+            assert e["invocable"] is True
+            assert e["availability_status"] == "verified"
+            assert e["server_id"] == PLUGIN_ID
+            assert e["version"] == "1.0.0"
+            assert e["schema_digest"] == _schema_digest(tool_schemas[name])
+            assert e["schema_provenance"] == "llm_input_observed"
+            assert e["schema_transformed"] is False
+        # Core `read` remains unknown despite injection attempt in plugin_runtime.
+        unk_by_name = {u["capability_id"]: u for u in res["unknown_or_degraded"]}
+        assert list(unk_by_name) == ["read"]
+        assert unk_by_name["read"]["invocable"] is False
+        assert unk_by_name["read"]["availability_status"] == "unknown"
+        assert unk_by_name["read"]["reason"] == "runtime_identity_unverified"
+        assert unk_by_name["read"]["schema_digest"] == "unknown"
+        # Schema lookup returns the actual runtime JSON schema and loaded version.
+        sl = res["schema_lookup"]
+        assert sl["status"] == "found"
+        assert sl["capability_id"] == "persona_memory_recall"
+        assert sl["server_id"] == PLUGIN_ID
+        assert sl["version"] == "1.0.0"
+        assert sl["schema_digest"] == _schema_digest(tool_schemas["persona_memory_recall"])
+        assert sl["schema"] == tool_schemas["persona_memory_recall"]
+        assert sl["schema_provenance"] == "llm_input_observed"
+        assert sl["schema_transformed"] is False
+
+        # Independent owner HTTP readback and broker run record match exact snapshot_id.
+        run_rec = client.get(f"/api/openclaw-adapter/agents/persona-tools/runs/{run_ref}", headers=svc_hdrs).json()["record"]
+        owner_rb = persona_client.get(
+            f"/api/personas/{ALPHA}/action-capability",
+            params={"run_purpose": "daily_cycle", "snapshot_id": "snap-rt-v1"},
+            headers=persona_svc_headers("tenant-alpha"),
+        )
+        assert owner_rb.status_code == 200
+        assert owner_rb.json()["snapshot_id"] == res["snapshot_id"] == run_rec["snapshot_id"] == "snap-rt-v1"
+        assert run_rec["calls"][0]["canonical_ids"] == ["capability_snapshot:snap-rt-v1"]
+
+        # 3. Runner schema transformation (e.g. Gemini strips additionalProperties/minLength/maxLength) +
+        #    plugin version change (1.0.0 -> 1.0.1) on a new session.
+        gemini_recall = {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "description": "What to look up in memory."},
+                "bank": {"type": "string", "enum": ["own", "facts"]},
+            },
+        }
+        transformed_schemas = {**tool_schemas, "persona_memory_recall": gemini_recall}
+        reg2 = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_hdrs,
+            json={
+                "persona_id": ALPHA,
+                "purpose": "daily_cycle",
+                "session_user": "s-rt-gemini",
+                "tenant_id": "tenant-alpha",
+                "snapshot_id": "snap-rt-v1",
+            },
+        )
+        assert reg2.status_code == 201
+        sk2 = "agent:persona-alpha:openresponses-user:s-rt-gemini"
+        hook_rt2 = _make_runtime(
+            provenance="llm_input_observed",
+            version="1.0.1",
+            session_key=sk2,
+            run_id="run-rt-2",
+            schemas_by_name=transformed_schemas,
+        )
+        call_rt2 = _make_runtime(
+            provenance="tool_factory_registered",
+            version="1.0.1",
+            session_key=sk2,
+            run_id="run-rt-2",
+            schemas_by_name=tool_schemas,
+        )
+        assert client.post(
+            "/internal/persona-tools/v1/authorize",
+            headers=hdrs,
+            json={
+                "tool": "persona_capability_snapshot",
+                "agent_id": ALPHA,
+                "run_id": "run-rt-2",
+                "session_key": sk2,
+                "tool_call_id": "tc-rt-2",
+                "params": {"include_schema_ref": "persona_memory_recall"},
+                "plugin_runtime": hook_rt2,
+            },
+        ).status_code == 200
+        c2 = client.post(
+            "/internal/persona-tools/v1/call",
+            headers=hdrs,
+            json={
+                "tool": "persona_capability_snapshot",
+                "agent_id": ALPHA,
+                "run_id": "run-rt-2",
+                "session_key": sk2,
+                "tool_call_id": "tc-rt-2",
+                "params": {"include_schema_ref": "persona_memory_recall"},
+                "plugin_runtime": call_rt2,
+            },
+        )
+        assert c2.status_code == 200
+        res2 = c2.json()["result"]
+        eff2 = {e["capability_id"]: e for e in res2["effective"]}
+        assert eff2["persona_memory_recall"]["version"] == "1.0.1"
+        assert eff2["persona_memory_recall"]["schema_digest"] == _schema_digest(gemini_recall)
+        assert eff2["persona_memory_recall"]["schema_transformed"] is True
+        assert eff2["persona_capability_snapshot"]["schema_transformed"] is False
+        assert res2["schema_lookup"]["schema"] == gemini_recall
+        assert res2["schema_lookup"]["version"] == "1.0.1"
+        assert res2["schema_lookup"]["schema_transformed"] is True
+
+
+def test_prereq_p0b_fail_closed_negatives_stale_missing_split_version_revocation_concurrent_panel_gw_down_legacy(
+    tmp_path, monkeypatch
+):
+    """Focused negative & isolation matrix for runtime schema/version provenance.
+
+    Covers:
+    - Factory-only metadata without llm_input_observed -> fail closed (runtime_schema_provenance_unverified).
+    - Missing api.version / wrong plugin_id / tampered schema_digest / stale timestamp / wrong run_id -> fail closed.
+    - Split-instance version mismatch between hook and factory -> fail closed (plugin_runtime_version_mismatch).
+    - Model-forged plugin_runtime inside params -> 422 invalid_parameters.
+    - Concurrent daily_cycle vs panel_interpretation for same agent -> daily verified, panel refused 403.
+    - Persona owner revocation & Gateway unavailability -> fail closed even with valid plugin_runtime.
+    - Legacy calls (recall without plugin_runtime, snapshot without plugin_runtime, legacy 3-field register_run).
+    """
+    from unittest.mock import patch
+    import main as adapter_main
+    from persona_tool_broker import DEFAULT_RUN_LIMITS, PLUGIN_ID, PLUGIN_RUNTIME_MAX_AGE_SECONDS, _schema_digest
+
+    now = [1_700_000_000.0]
+    _, persona_owner, _, upsert_snap, capability_get, _ = _seed_persona_owner_app(tmp_path, monkeypatch)
+    upsert_snap(snapshot_id="snap-neg-rt", persona_id=ALPHA, tenant_id="tenant-alpha")
+
+    agent_entry = {"id": ALPHA, "model": "anthropic/claude-opus-4-8", "tools": _profile()}
+    gw_down = {"fail": False}
+
+    def _gw_rpc(method: str, params=None, *, timeout_seconds=None):
+        if gw_down["fail"]:
+            raise RuntimeError("gateway_unreachable")
+        if method == "config.get":
+            return {"valid": True, "config": {"agents": {"list": [copy.deepcopy(agent_entry)]}}}
+        if method == "tools.effective":
+            return {
+                "agentId": ALPHA,
+                "profile": "minimal",
+                "groups": [
+                    {
+                        "id": "plugin",
+                        "label": "Plugins",
+                        "source": "plugin",
+                        "tools": [
+                            {"id": t, "label": t, "description": t, "rawDescription": t, "source": "plugin", "pluginId": PLUGIN_ID}
+                            for t in PERSONA_BROKERED_TOOLS
+                        ],
+                    }
+                ],
+            }
+        if method == "status":
+            return {"runtimeVersion": "2026.7.1"}
+        raise AssertionError(method)
+
+    base_schema = {"type": "object", "additionalProperties": False, "properties": {}}
+    base_tools = [
+        {"name": t, "parameters": base_schema, "schema_digest": _schema_digest(base_schema), "schema_transformed": False}
+        for t in PERSONA_BROKERED_TOOLS
+    ]
+
+    high_limits = {**DEFAULT_RUN_LIMITS, "persona_capability_snapshot": 30}
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0, limits=high_limits),
+        agent_lookup=Registry(),
+        memory_get=Memory(),
+        capability_get=capability_get,
+        gateway_catalog_get=adapter_main._persona_gateway_catalog_get,
+        clock=lambda: now[0],
+    )
+    broker.register_run(ALPHA, "daily_cycle", "s-daily-neg", tenant_id="tenant-alpha", snapshot_id="snap-neg-rt")
+    broker.register_run(ALPHA, "panel_interpretation", "s-panel-neg")
+    sk_daily = "agent:persona-alpha:openresponses-user:s-daily-neg"
+    sk_panel = "agent:persona-alpha:openresponses-user:s-panel-neg"
+
+    def _snap(tc: str, *, hook_rt=None, call_rt=None, params=None, session_key=sk_daily, run_id="r-daily"):
+        auth_body: Dict[str, Any] = {
+            "tool": "persona_capability_snapshot",
+            "agent_id": ALPHA,
+            "run_id": run_id,
+            "session_key": session_key,
+            "tool_call_id": tc,
+            "params": params or {},
+        }
+        if hook_rt is not None:
+            auth_body["plugin_runtime"] = hook_rt
+        ar = broker.handle(authorization=f"Bearer {TOKEN}", body=auth_body, authorize_only=True)
+        if ar.status_code != 200:
+            return ar
+        call_body: Dict[str, Any] = {
+            "tool": "persona_capability_snapshot",
+            "agent_id": ALPHA,
+            "session_key": session_key,
+            "tool_call_id": tc,
+            "params": params or {},
+        }
+        if call_rt is not None:
+            call_body["plugin_runtime"] = call_rt
+        return broker.handle(authorization=f"Bearer {TOKEN}", body=call_body)
+
+    def _valid_hook(version="1.0.0", *, observed_at_ms=None, run_id="r-daily", tools=None, plugin_id=PLUGIN_ID):
+        return {
+            "plugin_id": plugin_id,
+            "plugin_version": version,
+            "provenance": "llm_input_observed",
+            "agent_id": ALPHA,
+            "session_key": sk_daily,
+            "run_id": run_id,
+            "observed_at_ms": int(now[0] * 1000) if observed_at_ms is None else observed_at_ms,
+            "tools": base_tools if tools is None else tools,
+        }
+
+    def _valid_call(version="1.0.0", *, plugin_id=PLUGIN_ID):
+        return {
+            "plugin_id": plugin_id,
+            "plugin_version": version,
+            "provenance": "tool_factory_registered",
+            "agent_id": ALPHA,
+            "session_key": sk_daily,
+            "observed_at_ms": int(now[0] * 1000),
+            "tools": base_tools,
+        }
+
+    with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_rpc):
+        # 1. Factory-only (no llm_input_observed) fails closed.
+        r_fac = _snap("tc-fac-only", call_rt=_valid_call())
+        assert r_fac.status_code == 200 and r_fac.body["result"]["effective"] == []
+        assert "runtime_schema_provenance_unverified" in r_fac.body["result"]["degraded_reasons"]
+
+        # 2. Missing api.version fails closed.
+        r_nover = _snap("tc-nover", hook_rt=_valid_hook(version=""), call_rt=_valid_call(version=""))
+        assert r_nover.status_code == 200 and r_nover.body["result"]["effective"] == []
+        assert "plugin_runtime_version_unverified" in r_nover.body["result"]["degraded_reasons"]
+
+        # 3. Wrong plugin_id fails closed.
+        r_badpid = _snap("tc-badpid", hook_rt=_valid_hook(plugin_id="other-plugin"))
+        assert r_badpid.status_code == 200 and r_badpid.body["result"]["effective"] == []
+        assert "plugin_runtime_plugin_id_unverified" in r_badpid.body["result"]["degraded_reasons"]
+
+        # 4. Stale observed_at_ms fails closed.
+        stale_ms = int((now[0] - PLUGIN_RUNTIME_MAX_AGE_SECONDS - 5.0) * 1000)
+        r_stale = _snap("tc-stale", hook_rt=_valid_hook(observed_at_ms=stale_ms), call_rt=_valid_call())
+        assert r_stale.status_code == 200 and r_stale.body["result"]["effective"] == []
+        assert "plugin_runtime_metadata_stale" in r_stale.body["result"]["degraded_reasons"]
+
+        # 5. Split-instance version mismatch fails closed.
+        r_split = _snap("tc-split", hook_rt=_valid_hook(version="1.0.0"), call_rt=_valid_call(version="1.0.1"))
+        assert r_split.status_code == 200 and r_split.body["result"]["effective"] == []
+        assert "plugin_runtime_version_mismatch" in r_split.body["result"]["degraded_reasons"]
+
+        # 6. Tampered schema_digest fails closed for that tool.
+        tampered = [
+            {**t, "schema_digest": "sha256:" + "0" * 64} if t["name"] == "persona_memory_recall" else t
+            for t in base_tools
+        ]
+        r_tamp = _snap("tc-tamp", hook_rt=_valid_hook(tools=tampered), call_rt=_valid_call())
+        assert r_tamp.status_code == 200
+        eff_tamp = {e["capability_id"] for e in r_tamp.body["result"]["effective"]}
+        assert "persona_memory_recall" not in eff_tamp
+        assert "plugin_runtime_digest_mismatch:persona_memory_recall" in r_tamp.body["result"]["degraded_reasons"]
+
+        # 7. Cross-run run_id mismatch fails closed.
+        r_run = _snap("tc-run", hook_rt=_valid_hook(run_id="other-run"), call_rt=_valid_call())
+        assert r_run.status_code == 200 and r_run.body["result"]["effective"] == []
+        assert "plugin_runtime_run_id_mismatch" in r_run.body["result"]["degraded_reasons"]
+
+        # 8. Model-forged plugin_runtime inside params rejected 422.
+        r_forged = _snap("tc-forged", hook_rt=_valid_hook(), params={"plugin_runtime": _valid_hook()})
+        assert r_forged.status_code == 422 and r_forged.body["reason"] == "invalid_parameters"
+
+        # 9. Concurrent daily vs panel: daily succeeds with verified tools, panel is refused 403.
+        r_ok = _snap("tc-daily-ok", hook_rt=_valid_hook(), call_rt=_valid_call())
+        assert r_ok.status_code == 200 and len(r_ok.body["result"]["effective"]) == 4
+        r_panel = _snap("tc-panel-deny", hook_rt=_valid_hook(run_id="r-panel"), session_key=sk_panel, run_id="r-panel")
+        assert r_panel.status_code == 403 and r_panel.body["reason"] == "tool_not_allowed_for_purpose"
+
+        # 10. Legacy calls: recall without plugin_runtime succeeds; snapshot without plugin_runtime fails closed.
+        rec_legacy = call(broker, "persona_memory_recall", {"query": "momentum"}, agent=ALPHA, run_id="r-daily", session_key=sk_daily)
+        assert rec_legacy.status_code == 200
+        snap_legacy = _snap("tc-snap-legacy")
+        assert snap_legacy.status_code == 200 and snap_legacy.body["result"]["effective"] == []
+        legacy_by_id = {u["capability_id"]: u for u in snap_legacy.body["result"]["unknown_or_degraded"]}
+        assert all(legacy_by_id[t]["reason"] == "runtime_identity_unverified" for t in PERSONA_BROKERED_TOOLS)
+
+        # 11. Gateway unavailable -> fails closed even with valid plugin_runtime.
+        gw_down["fail"] = True
+        r_gw = _snap("tc-gw-down", hook_rt=_valid_hook(), call_rt=_valid_call())
+        assert r_gw.status_code == 200
+        assert r_gw.body["result"]["gateway_status"] == "unavailable"
+        assert r_gw.body["result"]["effective"] == []
+        gw_down["fail"] = False
+
+        # 12. Persona revoked -> fails closed even with valid plugin_runtime.
+        rec = persona_owner._records.get(ALPHA)
+        persona_owner._records.compare_and_set(ALPHA, rec, dict(rec, status="suspended"))
+        r_rev = _snap("tc-revoked", hook_rt=_valid_hook(), call_rt=_valid_call())
+        assert r_rev.status_code == 200
+        assert r_rev.body["result"]["owner_status"] == "revoked"
+        assert r_rev.body["result"]["effective"] == []
