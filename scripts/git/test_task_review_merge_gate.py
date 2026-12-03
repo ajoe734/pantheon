@@ -282,6 +282,122 @@ def research_refusals_events(note: str | None = None) -> list[dict[str, Any]]:
     return events
 
 
+def pr_8304_audit_events(note: str | None = None) -> list[dict[str, Any]]:
+    """Sanitized projection of the real Dec 3 #8304 audit events up to 03:33:08Z.
+
+    Extracted read-only from coordination-root/ai-activity-log.jsonl on
+    2026-12-03. Preserves timestamps, actors, messages, exact review binding,
+    operator mode and event ids while omitting worker transport/lease metadata.
+    An optional ``note`` replaces only the 03:33:08Z note message so the same
+    history can be tested with real directives or mixed notes.
+    """
+    events: list[dict[str, Any]] = [
+        {
+            "ts": "2026-12-03T03:16:56Z",
+            "agent": "Antigravity2",
+            "type": "handoff",
+            "task_id": "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203",
+            "message": (
+                "Handoff to Codex: Scoped approval audit replay payloads to one task in "
+                "PR #8304 (head 523edba60d13dc05b73778ce7b76c84343b5fd98). Reused "
+                "_build_logical_activity_snapshot_unlocked and stream_logical_activity "
+                "with canonical task_id filtering on logical_entries while retaining "
+                "all-event seen_events/source_events/file_digests/collapse_events, "
+                "strict JSON/overlap/source-stability validation before first yield, "
+                "no recent-event cap, and unchanged full-history reader. Verified 322 "
+                "passed (137 subtests) across test_common.py, test_task_review_merge_gate.py, "
+                "and test_canonical_review_check.py; 5 passed (6 subtests) on "
+                "test_ai_status.py -k resume_integration; bounded-fixture SQLite spool "
+                "21,319,680 B -> 790,528 B (-96.29%, -99.98% payload bytes) with 0 "
+                "remaining temp files; attached to RC3 WP3.1 in "
+                "docs/operations/problem-register.md. Ready for independent Codex review."
+            ),
+            "event_id": "ai-status-event-ac586e09eeb79485ed395ecab7834398296cbcc4b408afa5f80cbf6660163f53",
+        },
+        {
+            "ts": "2026-12-03T03:22:51Z",
+            "agent": "Codex",
+            "type": "review_approved",
+            "task_id": "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203",
+            "message": (
+                "Independent Codex review approved PR #8304 exact head "
+                "523edba60d13dc05b73778ce7b76c84343b5fd98 and frozen manifest blob "
+                "be34cd48b7a8dfcfd4878754160ea8f538f2adfe. Payload filtering occurs only "
+                "after all-event identity/digest validation; full-history and "
+                "commit-bounded readers, archive chronology/overlap, strict JSON, "
+                "source-stability-before-first-yield, cleanup and exact-head authority "
+                "remain intact. Rotation parity covers approval, reopen, do-not-merge, "
+                "blocker/resume and reapproval without a recent cap; unrelated "
+                "malformed/conflicting data fails closed. Independent pytest: 322 "
+                "passed/137 subtests for common, task_review_merge_gate and "
+                "canonical_review_check; resume_integration 5 passed/6 subtests; "
+                "diff --check clean. Independent bounded fixture: 41 sources, 5010 "
+                "events, 9 retained task payloads, all 5010 seen/source identities "
+                "retained, SQLite 21233664 -> 704512 bytes (-96.68%), equal "
+                "ApprovalRecord, zero remaining temp files. RC3 WP3.1 incident and "
+                "existing temporary-file cadence/ownership/cleanup documented. "
+                "Required diff_budget exit 0: production +49/-12 net +37; test "
+                "+661/-0 net +661; docs/evidence +144/-0 net +144. No residual "
+                "findings. Source review approved; integration and runtime promotion "
+                "remain separate delivery steps."
+            ),
+            "review_binding": {
+                "base": "dev",
+                "head_branch": "task/OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203",
+                "head_sha": "523edba60d13dc05b73778ce7b76c84343b5fd98",
+                "pr": 8304,
+            },
+            "event_id": "ai-status-event-c494e9c97180f544669f204bf042ae69af20621ea690f8e242c53c24a27b814b",
+        },
+        {
+            "ts": "2026-12-03T03:33:08Z",
+            "agent": "Human/Ops",
+            "type": "note",
+            "task_id": "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203",
+            "message": (
+                "DEC03_PR8304_ACTUAL_ARCHIVED_TASK_REPLAY. A read-only independent "
+                "check of #8304 exact head 523edba60 ran the candidate validated "
+                "snapshot and approval interpretation over the real canonical archived "
+                "#8292 history through the existing shared audit lock. The task-scoped "
+                "scratch SQLite fit at 23,498,752 bytes; validation kept all 48,383 "
+                "event identities and stored only 50 task payloads. It recovered "
+                "genuine Codex approval for PR 8292 head "
+                "969a20b85bdbee1ebd5acd6f64c2a6f0cbd79b80 with no scan/binding error; "
+                "same task whose native closeout previously hit disk full. Reading and "
+                "validation only, no journal or deployed command-runtime changes. "
+                "Evidence /tmp/pantheon-delivery-audit-20261201/"
+                "pr8304-523edba60-real-task-audit-readback-20261203.json. Original "
+                "required checks/integration/runtime promotion remain authoritative.\n\n"
+                "Independent Codex review approved PR #8304 exact head "
+                "523edba60d13dc05b73778ce7b76c84343b5fd98 and frozen manifest blob "
+                "be34cd48b7a8dfcfd4878754160ea8f538f2adfe. Payload filtering occurs only "
+                "after all-event identity/digest validation; full-history and "
+                "commit-bounded readers, archive chronology/overlap, strict JSON, "
+                "source-stability-before-first-yield, cleanup and exact-head authority "
+                "remain intact. Rotation parity covers approval, reopen, do-not-merge, "
+                "blocker/resume and reapproval without a recent cap; unrelated "
+                "malformed/conflicting data fails closed. Independent pytest: 322 "
+                "passed/137 subtests for common, task_review_merge_gate and "
+                "canonical_review_check; resume_integration 5 passed/6 subtests; "
+                "diff --check clean. Independent bounded fixture: 41 sources, 5010 "
+                "events, 9 retained task payloads, all 5010 seen/source identities "
+                "retained, SQLite 21233664 -> 704512 bytes (-96.68%), equal "
+                "ApprovalRecord, zero remaining temp files. RC3 WP3.1 incident and "
+                "existing temporary-file cadence/ownership/cleanup documented. "
+                "Required diff_budget exit 0: production +49/-12 net +37; test "
+                "+661/-0 net +661; docs/evidence +144/-0 net +144. No residual "
+                "findings. Source review approved; integration and runtime promotion "
+                "remain separate delivery steps."
+            ),
+            "operator_mode": "local_human_ops",
+            "event_id": "ai-status-event-3512725bb54628a2b60f9218100dcabb85638cfe064ffb6157d3f487dfa64b74",
+        },
+    ]
+    if note is not None:
+        events[-1]["message"] = note
+    return events
+
+
 def exact_head_rest_merge(head: str = "b" * 40) -> list[str]:
     return [
         "gh",
@@ -518,6 +634,603 @@ class ApprovedPathTests(unittest.TestCase):
                 self.assertTrue(record.non_resumable_revocation)
                 self.assertTrue(gate.integration_resume_error(task, record))
                 self.assertFalse(decide(events=events).allow_merge)
+
+    def test_pr_8304_recorded_commentary_note_preserves_approval_and_merge(self) -> None:
+        events = pr_8304_audit_events()
+        original = json.dumps(events, sort_keys=True)
+        task_id = events[0]["task_id"]
+        binding = events[1]["review_binding"]
+        task = task_row(
+            id=task_id,
+            owner="Antigravity2",
+            reviewer="Codex",
+            review_binding=binding,
+        )
+        now = datetime(2026, 12, 3, 3, 45, tzinfo=timezone.utc)
+        pr = open_pr(
+            number=8304,
+            headRefName=binding["head_branch"],
+            headRefOid=binding["head_sha"],
+            commits=[{"oid": binding["head_sha"], "committedDate": "2026-12-03T03:15:44Z"}],
+        )
+
+        record = gate.load_approval_record(task_id, events=events)
+        self.assertTrue(record.present)
+        self.assertFalse(record.revoked)
+        self.assertFalse(record.non_resumable_revocation)
+        self.assertEqual(gate.integration_resume_error(task, record), "")
+
+        decision = decide(tasks=[task], events=events, pr=pr, task_id=task_id, now=now)
+        self.assertTrue(decision.allow_merge)
+        self.assertFalse(decision.allow_auto_merge)
+        self.assertEqual(decision.reason, "exact_head_approved")
+        self.assertEqual(json.dumps(events, sort_keys=True), original)
+
+    def test_pr_8304_history_with_real_instruction_or_mixed_note_stays_non_resumable(self) -> None:
+        recorded_note = pr_8304_audit_events()[-1]["message"]
+        for message in (
+            *gate.REVOCATION_NOTE_MARKERS,
+            "DO NOT MERGE until the archived replay finishes",
+            "do-not-merge: head drift on PR #8304",
+            "Changes required: replay misses malformed archive line",
+            "changes requested on head 523edba60",
+            "Apply the do-not-merge marker to PR #8312 until CI passes.",
+            "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
+            'Set the "do-not-merge" state for this PR until CI passes.',
+            "Tests cover approval, reopen, and do not merge pending independent review.",
+            'Follow the "do-not-merge" marker in the prior review summary.',
+            "Honor the do-not-merge marker in the prior review summary.",
+            "The do-not-merge marker in the prior review summary is binding.",
+            recorded_note + "\n\nDO NOT MERGE until staging check passes.",
+            recorded_note + "\n\nChanges requested on head 523edba60.",
+            recorded_note + "\n\nApply the do-not-merge marker to PR #8312 until CI passes.",
+            recorded_note
+            + "\n\nKeep the do-not-merge marker on this PR until the missing evidence is supplied.",
+            recorded_note + '\n\nSet the "do-not-merge" state for this PR until CI passes.',
+            recorded_note
+            + "\n\nTests cover approval, reopen, and do not merge pending independent review.",
+            recorded_note + '\n\nFollow the "do-not-merge" marker in the prior review summary.',
+            recorded_note + "\n\nHonor the do-not-merge marker in the prior review summary.",
+            recorded_note
+            + "\n\nThe do-not-merge marker in the prior review summary is binding.",
+        ):
+            with self.subTest(message=message[:80]):
+                events = pr_8304_audit_events(message)
+                task_id = events[0]["task_id"]
+                binding = events[1]["review_binding"]
+                task = task_row(
+                    id=task_id,
+                    owner="Antigravity2",
+                    reviewer="Codex",
+                    review_binding=binding,
+                )
+                now = datetime(2026, 12, 3, 3, 45, tzinfo=timezone.utc)
+                pr = open_pr(
+                    number=8304,
+                    headRefName=binding["head_branch"],
+                    headRefOid=binding["head_sha"],
+                    commits=[{"oid": binding["head_sha"], "committedDate": "2026-12-03T03:15:44Z"}],
+                )
+                record = gate.load_approval_record(task_id, events=events)
+                self.assertTrue(record.revoked)
+                self.assertEqual(record.revocation_type, "note:do_not_merge")
+                self.assertTrue(record.non_resumable_revocation)
+                self.assertIn("non-resumable", gate.integration_resume_error(task, record))
+                decision = decide(tasks=[task], events=events, pr=pr, task_id=task_id, now=now)
+                self.assertFalse(decision.allow_merge)
+                self.assertEqual(decision.reason, "approval_revoked")
+                resumed = events + [
+                    integration_resume_event(
+                        task_id=task_id,
+                        ts="2026-12-03T03:46:00Z",
+                        event_id="resume-must-not-clear-directive-hold",
+                    )
+                ]
+                resumed_record = gate.load_approval_record(task_id, events=resumed)
+                self.assertTrue(resumed_record.revoked)
+                self.assertTrue(resumed_record.non_resumable_revocation)
+                self.assertFalse(
+                    decide(tasks=[task], events=resumed, pr=pr, task_id=task_id, now=now).allow_merge
+                )
+
+    def test_commentary_quotations_test_descriptions_and_lists_preserve_approval(self) -> None:
+        task = task_row(review_binding=approval_binding())
+        for message in (
+            "Rotation parity covers approval, reopen, do-not-merge, blocker/resume and reapproval without a recent cap; unrelated malformed/conflicting data fails closed.",
+            "Rotation parity covers approval, reopen, blocker/resume and do-not-merge without a recent cap.",
+            "Regression tests verify do-not-merge, changes-required, and reopen cases.",
+            "Unit test covers the do-not-merge scenario across rotations.",
+            "Audit replay verifies the changes required marker across rotations.",
+            "Test description mentions a changes requested case.",
+            "Supported revocation markers include do not merge, do-not-merge, changes required, changes-required, and changes requested.",
+            "Replay scenarios: approval, reopen, do-not-merge, blocker/resume, reapproval.",
+            "Held cases such as do-not-merge or changes-required must not revoke approval.",
+            "Held cases such as do not merge or changes required must not revoke approval.",
+            "Tests cover approval/reopen/do-not-merge/reapproval parity.",
+            "Tests cover approval, reopen, and do not merge.",
+            "Tests cover approval, reopen, changes required, and blocker/resume.",
+            "Unit test replays approval then commentary then do-not-merge and reapproval.",
+            'The 16:43Z note quoted the "changes required" marker from the blocker.',
+            "Regression checks the `do-not-merge` token in test descriptions.",
+            "Quoted 'do-not-merge' in the prior review summary.",
+            'Audit replay saw a false positive on the "do-not-merge" phrase in commentary.',
+            'The note copied a review summary mentioning "do-not-merge" and "changes required".',
+            "Matched the `changes-required` literal inside a test list.",
+            'The "do-not-merge" marker matched a commentary note.',
+            'The "changes requested" case stays non-resumable.',
+            'Tests cover "approval", "reopen", "do-not-merge", and "reapproval".',
+            "Tests verify `do-not-merge` and `changes required`.",
+            'The audit log recorded a "do-not-merge" event in the test fixture.',
+            "The do-not-merge test passed.",
+            "Added a do not merge test for log rotation.",
+            "Copied a review test summary listing a do-not-merge scenario.",
+            'The "do-not-merge" marker in the prior review summary matched a commentary note.',
+            "The do-not-merge marker in the prior review summary must not revoke approval.",
+            "A do-not-merge scenario in test fixtures stays non-resumable.",
+        ):
+            with self.subTest(message=message):
+                events = [
+                    approval_event(),
+                    {
+                        "type": "note",
+                        "task_id": "ABC-001",
+                        "agent": "Human/Ops",
+                        "ts": "2026-07-26T13:00:00Z",
+                        "message": message,
+                    },
+                ]
+                record = gate.load_approval_record("ABC-001", events=events)
+                self.assertFalse(record.revoked)
+                self.assertFalse(record.non_resumable_revocation)
+                self.assertEqual(gate.integration_resume_error(task, record), "")
+                self.assertTrue(decide(events=events).allow_merge)
+
+    def test_mixed_notes_and_ambiguous_or_directive_mentions_stay_conservative(self) -> None:
+        task = task_row(review_binding=approval_binding())
+        for message in (
+            "Rotation parity covers approval, reopen, do-not-merge, blocker/resume and reapproval. Do not merge until CI passes.",
+            "Rotation parity covers approval, reopen, do-not-merge, blocker/resume and reapproval; changes requested on head 523edba60.",
+            "Tests cover approval, reopen, do-not-merge, but do not merge this PR yet.",
+            "Quoted 'do-not-merge' from the test summary, so do not merge.",
+            "Do not merge; tests cover approval, reopen, do-not-merge, and reapproval.",
+            "The do-not-merge test failed, so do not merge.",
+            "The do-not-merge test failed; changes required.",
+            "Tests failed: do not merge",
+            "Unit test failed so changes required",
+            "Test coverage is incomplete: changes requested",
+            "Regression test failed, do not merge",
+            "Parity test fails: do-not-merge",
+            "Changes required: add a test for do-not-merge",
+            "Do not merge: rotation parity test failed",
+            "Review check found a bug, changes requested",
+            "Test check found missing coverage, do not merge",
+            "Audit check saw stale data, do-not-merge",
+            "Rotation parity check failed, do-not-merge",
+            "Tests cover approval and do not merge PR #8304",
+            "Tests cover approval, reopen, and do not merge this head",
+            "Tests cover approval, reopen, do-not-merge: head drift on the PR",
+            "Tests cover approval and do not merge.",
+            "Tests cover approval, and do not merge.",
+            "Tests cover approval and changes required.",
+            "Tests cover approval, reopen, and do not merge without CI",
+            "Tests cover approval, reopen, do-not-merge, and changes required on PR #8304.",
+            "Tests cover approval (do not merge).",
+            "Do not merge test PR #123",
+            "Do not merge tests yet",
+            "Required actions: do not merge, changes required",
+            "Hold reasons: do-not-merge, missing evidence",
+            "Review findings: missing tests, changes required",
+            "do-not-merge, changes-required",
+            "approval, reopen, do-not-merge",
+            '"do not merge"',
+            "`do-not-merge`",
+            'Reviewer wrote: "Do not merge this head"',
+            'Reviewer said "do not merge"',
+            'Operator note: "changes required on PR #8304"',
+            'Hold: "do-not-merge"',
+            'Verdict: "changes required"',
+            'Decision: "changes requested"',
+            'Reviewer quoted "do not merge PR #4225"',
+            'The audit note quoted "changes required on head abc1234"',
+            'The audit log recorded a "do-not-merge" decision for PR #8304.',
+            'The reviewer recorded a "do-not-merge" decision for PR #8304.',
+            'The audit note says: "do not merge"',
+            'Quoted "do not merge", and do not merge.',
+            'Tests cover "do-not-merge", and do not merge.',
+            'The review quoted "do-not-merge" and also said do not merge.',
+            "Note: do-not-merge",
+            "Review: changes required",
+            "Status: changes-required",
+            "PR #8304: do not merge",
+            "Hold (do not merge)",
+            "PR #8304 (do-not-merge)",
+            "The prior note had do-not-merge",
+            "Human/Ops posted a do-not-merge note",
+            "Reviewer added a changes-required note",
+            "Retain do-not-merge on PR #8304",
+            "Tests check do not merge",
+            "Apply the do-not-merge marker to PR #8312 until CI passes.",
+            "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
+            'Set the "do-not-merge" state for this PR until CI passes.',
+            "Tests cover approval, reopen, and do not merge pending independent review.",
+            "Apply the do-not-merge marker.",
+            "Keep the do-not-merge marker.",
+            'Set the "do-not-merge" state.',
+            'Keep the "do-not-merge" marker on this PR.',
+            "Leave the changes-required marker on this head until tests pass.",
+            "Add a do-not-merge marker to PR #8312.",
+            "Enforce the do-not-merge marker on this branch.",
+            'Apply the "do-not-merge marker" to PR #8312 until CI passes.',
+            'Put PR #8312 in "do-not-merge" state.',
+            "The do-not-merge marker applies to PR #8312.",
+            "The do-not-merge marker stays active until CI passes.",
+            'The "do-not-merge" state remains active on PR #8312.',
+            "The do-not-merge marker.",
+            'The "do-not-merge" state.',
+            'Quoted "do-not-merge" and applied it to PR #8312.',
+            'Tests cover "do-not-merge" pending independent review.',
+            'Tests verify "do-not-merge" on PR #8312.',
+            'The audit log recorded a "do-not-merge" event on PR #8312.',
+            "Keep the do-not-merge test on this PR until CI passes.",
+            "The do-not-merge test failed.",
+            "Tests cover approval, reopen, and do-not-merge pending independent review.",
+            "Tests cover approval, reopen, and changes required pending independent review.",
+            "Tests cover approval, reopen, and do not merge yet.",
+            "Tests cover approval, reopen, and do not merge without review.",
+            "Tests cover approval, reopen, and do not merge on this PR.",
+            "Tests cover approval, reopen, do-not-merge, and hold until CI passes.",
+            "Tests cover approval, reopen, do-not-merge, blocker/resume and reapproval pending independent review.",
+            "Tests cover approval, reopen, and reapproval, do not merge.",
+            "Tests cover approval, reopen, do not merge.",
+            "No source/review changes required. Apply the do-not-merge marker to PR #8312 until CI passes.",
+            'No changes required. Set the "do-not-merge" state for this PR until CI passes.',
+            "Tests cover approval, reopen, do-not-merge, but keep the do-not-merge marker on this PR until CI passes.",
+            'Follow the "do-not-merge" marker in the prior review summary.',
+            "Honor the do-not-merge marker in the prior review summary.",
+            "The do-not-merge marker in the prior review summary is binding.",
+            'The "do-not-merge" marker in the prior review summary is binding.',
+            "The do-not-merge marker from the blocker is binding.",
+            "The do-not-merge marker in the prior review summary stands.",
+            "The do-not-merge marker in the prior review summary.",
+            'The "do-not-merge" marker in the prior review summary.',
+            'Obey the "do-not-merge" marker in the prior review summary.',
+            "Respect the do-not-merge marker in the prior review summary.",
+            'Check the "do-not-merge" marker in the prior review summary.',
+            "Verify the do-not-merge marker in the prior review summary.",
+            'Follow the "do-not-merge marker" in the prior review summary.',
+            'The "do-not-merge marker" in the prior review summary is binding.',
+            'Quoted "do-not-merge" in the prior review summary is binding.',
+            'The 16:43Z note quoted the "changes required" marker from the blocker and it is binding.',
+            "Unit test covers the do-not-merge scenario and it is binding.",
+            'Tests cover "do-not-merge" and it is binding.',
+            'The "do-not-merge" marker matched a commentary note and is binding.',
+            "Added a do not merge test that is binding.",
+            'The audit log recorded a "do-not-merge" event in the prior review summary.',
+            'The audit log recorded a "do-not-merge" event.',
+            "Follow the replay scenarios: approval, reopen, do-not-merge.",
+            "Honor held cases such as do-not-merge or changes-required.",
+            "Held cases such as do-not-merge or changes-required are binding.",
+            "Verify approval, reopen, and do-not-merge.",
+            "Audit note check the do-not-merge marker in the prior review summary.",
+            "Tests cover approval, reopen, do-not-merge, and follow the prior marker.",
+            'No source/review changes required. Follow the "do-not-merge" marker in the prior review summary.',
+            "No changes required. The do-not-merge marker in the prior review summary is binding.",
+        ):
+            with self.subTest(message=message):
+                events = [
+                    approval_event(),
+                    {
+                        "type": "note",
+                        "task_id": "ABC-001",
+                        "agent": "Human/Ops",
+                        "ts": "2026-07-26T13:00:00Z",
+                        "message": message,
+                    },
+                ]
+                record = gate.load_approval_record("ABC-001", events=events)
+                self.assertTrue(record.revoked)
+                self.assertEqual(record.revocation_type, "note:do_not_merge")
+                self.assertTrue(record.non_resumable_revocation)
+                self.assertTrue(gate.integration_resume_error(task, record))
+                self.assertFalse(decide(events=events).allow_merge)
+                resumed = events + [
+                    integration_resume_event(ts="2026-07-26T13:05:00Z")
+                ]
+                self.assertTrue(gate.load_approval_record("ABC-001", events=resumed).revoked)
+                self.assertFalse(decide(events=resumed).allow_merge)
+
+    def test_replay_approval_commentary_genuine_rejection_and_later_reapproval(self) -> None:
+        base_events = pr_8304_audit_events()
+        task_id = base_events[0]["task_id"]
+        binding = base_events[1]["review_binding"]
+        task = task_row(
+            id=task_id,
+            owner="Antigravity2",
+            reviewer="Codex",
+            review_binding=binding,
+        )
+        pr = open_pr(
+            number=8304,
+            headRefName=binding["head_branch"],
+            headRefOid=binding["head_sha"],
+            commits=[{"oid": binding["head_sha"], "committedDate": "2026-12-03T03:15:44Z"}],
+        )
+        now = datetime(2026, 12, 3, 4, 0, tzinfo=timezone.utc)
+        genuine_rejection = {
+            "ts": "2026-12-03T03:40:00Z",
+            "agent": "Human/Ops",
+            "type": "note",
+            "task_id": task_id,
+            "message": "DO NOT MERGE PR #8304 at head 523edba60; changes required.",
+            "operator_mode": "local_human_ops",
+            "event_id": "ai-status-event-genuine-hold-8304",
+        }
+        reapproval = {
+            "ts": "2026-12-03T03:57:01Z",
+            "agent": "Codex",
+            "type": "review_approved",
+            "task_id": task_id,
+            "message": "Independent Codex reapproval of exact PR #8304 head 523edba60.",
+            "review_binding": dict(binding),
+            "event_id": "ai-status-event-4b631c045cac6bda3b15add0547857f54ce1aa9b97231421bf968d2250934420",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "ai-activity-log.jsonl"
+
+            def append_and_rotate(batch: list[dict[str, Any]], *, rotate: bool = True) -> None:
+                with orchestrator_common.activity_audit_lock_file(log_path, shared=False):
+                    orchestrator_common.append_activity_log_entries_unlocked(log_path, batch)
+                    if rotate:
+                        orchestrator_common.rotate_activity_log_unlocked(log_path, max_bytes=1)
+
+            def read_both() -> tuple[gate.ApprovalRecord, gate.ApprovalRecord]:
+                full_rows = [
+                    ev
+                    for ev, _src, _ln in orchestrator_common.stream_logical_activity(log_path)
+                ]
+                full_rec = gate.load_approval_record(task_id, events=full_rows)
+                scoped_rec = gate.load_approval_record(task_id, status_root=root)
+                self.assertEqual(scoped_rec, full_rec)
+                return scoped_rec, full_rec
+
+            # Stage 1: initial independent cross-family approval (plus unrelated payload).
+            append_and_rotate(
+                [
+                    {
+                        "ts": "2026-12-03T03:10:00Z",
+                        "agent": "Claude",
+                        "type": "progress",
+                        "task_id": "UNRELATED-TASK-001",
+                        "message": "unrelated payload " + ("x" * 2048),
+                        "event_id": "unrelated-before-approval",
+                    },
+                    base_events[0],
+                    base_events[1],
+                ]
+            )
+            rec1, _ = read_both()
+            self.assertFalse(rec1.revoked)
+            self.assertEqual(rec1.approved_at_text, "2026-12-03T03:22:51Z")
+            self.assertTrue(
+                gate.evaluate_gate(
+                    gate.contract_from_task_row(task), rec1, pr, now=now
+                ).allow_merge
+            )
+
+            # Stage 2: recorded #8304 audit commentary note does not revoke approval.
+            append_and_rotate([base_events[2]])
+            rec2, _ = read_both()
+            self.assertFalse(rec2.revoked)
+            self.assertEqual(rec2.approved_at_text, "2026-12-03T03:22:51Z")
+            self.assertTrue(
+                gate.evaluate_gate(
+                    gate.contract_from_task_row(task), rec2, pr, now=now
+                ).allow_merge
+            )
+
+            # Stage 3: genuine rejection note revokes approval non-resumably.
+            append_and_rotate(
+                [
+                    genuine_rejection,
+                    integration_resume_event(
+                        task_id=task_id,
+                        ts="2026-12-03T03:45:00Z",
+                        event_id="resume-must-not-clear-genuine-hold",
+                    ),
+                ]
+            )
+            rec3, _ = read_both()
+            self.assertTrue(rec3.revoked)
+            self.assertEqual(rec3.revocation_type, "note:do_not_merge")
+            self.assertTrue(rec3.non_resumable_revocation)
+            self.assertIn("non-resumable", gate.integration_resume_error(task, rec3))
+            dec3 = gate.evaluate_gate(gate.contract_from_task_row(task), rec3, pr, now=now)
+            self.assertFalse(dec3.allow_merge)
+            self.assertEqual(dec3.reason, "approval_revoked")
+
+            # Stage 4: later independent reapproval on exact head restores merge.
+            append_and_rotate([reapproval], rotate=False)
+            rec4, _ = read_both()
+            self.assertFalse(rec4.revoked)
+            self.assertFalse(rec4.non_resumable_revocation)
+            self.assertEqual(rec4.approved_at_text, "2026-12-03T03:57:01Z")
+            self.assertEqual(rec4.reviewer, "Codex")
+            dec4 = gate.evaluate_gate(gate.contract_from_task_row(task), rec4, pr, now=now)
+            self.assertTrue(dec4.allow_merge)
+            self.assertFalse(dec4.allow_auto_merge)
+            self.assertEqual(dec4.reason, "exact_head_approved")
+
+            # Exact-head, actor/cross-family, ordering, and terminal invariants remain enforced.
+            mismatch_head = open_pr(
+                number=8304,
+                headRefName=binding["head_branch"],
+                headRefOid="c" * 40,
+                commits=[{"oid": "c" * 40, "committedDate": "2026-12-03T03:15:44Z"}],
+            )
+            self.assertEqual(
+                gate.evaluate_gate(
+                    gate.contract_from_task_row(task), rec4, mismatch_head, now=now
+                ).reason,
+                "declared_head_sha_mismatch",
+            )
+            wrong_actor_task = task_row(
+                id=task_id, owner="Antigravity2", reviewer="Claude2", review_binding=binding
+            )
+            self.assertEqual(
+                gate.evaluate_gate(
+                    gate.contract_from_task_row(wrong_actor_task), rec4, pr, now=now
+                ).reason,
+                "approval_reviewer_mismatch",
+            )
+            same_actor_task = task_row(
+                id=task_id, owner="Antigravity2", reviewer="Antigravity2", review_binding=binding
+            )
+            self.assertEqual(
+                gate.evaluate_gate(
+                    gate.contract_from_task_row(same_actor_task), rec4, pr, now=now
+                ).reason,
+                "no_independent_reviewer",
+            )
+            non_approved_task = task_row(
+                id=task_id,
+                owner="Antigravity2",
+                reviewer="Codex",
+                status="superseded",
+                review_binding=binding,
+            )
+            self.assertEqual(
+                gate.evaluate_gate(
+                    gate.contract_from_task_row(non_approved_task), rec4, pr, now=now
+                ).reason,
+                "review_not_approved",
+            )
+            merged_before_reapproval = open_pr(
+                number=8304,
+                headRefName=binding["head_branch"],
+                headRefOid=binding["head_sha"],
+                state="MERGED",
+                mergedAt="2026-12-03T03:50:00Z",
+                commits=[{"oid": binding["head_sha"], "committedDate": "2026-12-03T03:15:44Z"}],
+            )
+            self.assertEqual(
+                gate.evaluate_gate(
+                    gate.contract_from_task_row(task), rec4, merged_before_reapproval, now=now
+                ).reason,
+                "merged_before_approval",
+            )
+            # Ordering invariant: a genuine hold after the reapproval revokes it again.
+            reordered = base_events + [
+                reapproval,
+                {**genuine_rejection, "ts": "2026-12-03T03:58:00Z", "event_id": "hold-after-reapproval"},
+            ]
+            rec_late_hold = gate.load_approval_record(task_id, events=reordered)
+            self.assertTrue(rec_late_hold.revoked)
+            self.assertEqual(rec_late_hold.revocation_type, "note:do_not_merge")
+            self.assertEqual(
+                gate.evaluate_gate(
+                    gate.contract_from_task_row(task), rec_late_hold, pr, now=now
+                ).reason,
+                "approval_revoked",
+            )
+
+    def test_replay_imperative_and_mixed_holds_revoke_and_require_reapproval(self) -> None:
+        base_events = pr_8304_audit_events()
+        task_id = base_events[0]["task_id"]
+        binding = base_events[1]["review_binding"]
+        task = task_row(
+            id=task_id,
+            owner="Antigravity2",
+            reviewer="Codex",
+            review_binding=binding,
+        )
+        pr = open_pr(
+            number=8304,
+            headRefName=binding["head_branch"],
+            headRefOid=binding["head_sha"],
+            commits=[{"oid": binding["head_sha"], "committedDate": "2026-12-03T03:15:44Z"}],
+        )
+        now = datetime(2026, 12, 3, 4, 0, tzinfo=timezone.utc)
+        directive_notes = (
+            "Apply the do-not-merge marker to PR #8312 until CI passes.",
+            "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
+            'Set the "do-not-merge" state for this PR until CI passes.',
+            "Tests cover approval, reopen, and do not merge pending independent review.",
+            'Follow the "do-not-merge" marker in the prior review summary.',
+            "Honor the do-not-merge marker in the prior review summary.",
+            "The do-not-merge marker in the prior review summary is binding.",
+        )
+        for idx, directive_message in enumerate(directive_notes):
+            with self.subTest(directive=directive_message), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log_path = root / "ai-activity-log.jsonl"
+                with orchestrator_common.activity_audit_lock_file(log_path, shared=False):
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path, base_events
+                    )
+                    orchestrator_common.rotate_activity_log_unlocked(log_path, max_bytes=1)
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path,
+                        [
+                            {
+                                "ts": "2026-12-03T03:40:00Z",
+                                "agent": "Human/Ops",
+                                "type": "note",
+                                "task_id": task_id,
+                                "message": directive_message,
+                                "operator_mode": "local_human_ops",
+                                "event_id": f"directive-hold-{idx}",
+                            },
+                            integration_resume_event(
+                                task_id=task_id,
+                                ts="2026-12-03T03:45:00Z",
+                                event_id=f"resume-ignored-{idx}",
+                            ),
+                        ],
+                    )
+
+                full_rows = [
+                    ev
+                    for ev, _src, _ln in orchestrator_common.stream_logical_activity(log_path)
+                ]
+                scoped_rec = gate.load_approval_record(task_id, status_root=root)
+                full_rec = gate.load_approval_record(task_id, events=full_rows)
+                self.assertEqual(scoped_rec, full_rec)
+                self.assertTrue(scoped_rec.revoked)
+                self.assertEqual(scoped_rec.revocation_type, "note:do_not_merge")
+                self.assertTrue(scoped_rec.non_resumable_revocation)
+                self.assertIn("non-resumable", gate.integration_resume_error(task, scoped_rec))
+                revoked_decision = gate.evaluate_gate(
+                    gate.contract_from_task_row(task), scoped_rec, pr, now=now
+                )
+                self.assertFalse(revoked_decision.allow_merge)
+                self.assertEqual(revoked_decision.reason, "approval_revoked")
+
+                with orchestrator_common.activity_audit_lock_file(log_path, shared=False):
+                    orchestrator_common.append_activity_log_entries_unlocked(
+                        log_path,
+                        [
+                            {
+                                "ts": "2026-12-03T03:57:01Z",
+                                "agent": "Codex",
+                                "type": "review_approved",
+                                "task_id": task_id,
+                                "message": "Independent Codex reapproval after hold resolution.",
+                                "review_binding": dict(binding),
+                                "event_id": f"reapproval-after-hold-{idx}",
+                            }
+                        ],
+                    )
+                reapproved_rec = gate.load_approval_record(task_id, status_root=root)
+                self.assertFalse(reapproved_rec.revoked)
+                self.assertFalse(reapproved_rec.non_resumable_revocation)
+                reapproved_decision = gate.evaluate_gate(
+                    gate.contract_from_task_row(task), reapproved_rec, pr, now=now
+                )
+                self.assertTrue(reapproved_decision.allow_merge)
+                self.assertFalse(reapproved_decision.allow_auto_merge)
+                self.assertEqual(reapproved_decision.reason, "exact_head_approved")
 
     def test_diagnostic_rejection_words_are_not_review_decisions(self) -> None:
         for message in (
