@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # acceptance-owner: PAPER-PARKED-OPERATOR-PAUSE-R2-20261202
+# acceptance-compose-service: paper-signal-producer
 """Read-only operator-window and paused-successor proof (runtime GET and Redis GET).
 
 Run in the paper producer environment with SIGNAL_STORE_URL and
