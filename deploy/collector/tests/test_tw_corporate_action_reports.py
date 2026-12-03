@@ -39,24 +39,118 @@ def test_recorded_reference_report(name, venue, report, count):
 
 
 def test_fixtures_are_exact_recorded_responses():
-    for entry in json.loads((FIXTURES / "provenance.json").read_text()):
+    entries = json.loads((FIXTURES / "provenance.json").read_text())
+    for entry in entries:
         body = (FIXTURES / entry["path"]).read_bytes()
         assert hashlib.sha256(body).hexdigest() == entry["sha256"]
         assert entry["status"] == 200
+    by_path = {entry["path"]: entry for entry in entries}
+    for symbol, *_rest in TWSE_ETF_TWELVE_CASES:
+        entry = by_path[f"twse-{symbol}-ann.html"]
+        assert entry["url"].startswith("https://www.twse.com.tw/zh/ETFortune/announcement?")
+        assert f"fund={symbol}" in entry["url"]
+        assert entry["fetched_at"]
 
 
-@pytest.mark.parametrize("symbol,ratio,start,end,reference", [
-    ("0050",4,"2025-06-11","2025-06-18",47.16),
-    ("00631L",22,"2026-03-25","2026-03-31",20.14),
-])
-def test_archived_etf_notices_prove_ratios_and_halts(symbol,ratio,start,end,reference):
-    rows = parse_corporate_action_report(json.loads((FIXTURES / "twse-etf.json").read_bytes()),venue="TWSE",report="etf")
-    row = next(r for r in rows if r["symbol"] == symbol)
-    row.update(parse_twse_etf_split_announcement((FIXTURES / f"twse-{symbol}-ann.html").read_text(),symbol))
+TWSE_ETF_TWELVE_CASES = [
+    ("00632R", "reverse_split", "0.14285714", 0.14285714, "2024-12-04", "2024-12-10", "2024-12-11", 3.28, 22.96),
+    ("00676R", "reverse_split", "0.16666667", 0.16666667, "2025-02-12", "2025-02-18", "2025-02-19", 2.04, 12.23),
+    ("00663L", "split", "7", 7.0, "2025-06-04", "2025-06-10", "2025-06-11", 170.15, 24.30),
+    ("0050", "split", "4", 4.0, "2025-06-11", "2025-06-17", "2025-06-18", 188.65, 47.16),
+    ("00673R", "reverse_split", "0.25", 0.25, "2025-10-15", "2025-10-21", "2025-10-22", 7.02, 28.08),
+    ("00706L", "reverse_split", "0.25", 0.25, "2025-10-15", "2025-10-21", "2025-10-22", 5.54, 22.16),
+    ("0052", "split", "7", 7.0, "2025-11-19", "2025-11-25", "2025-11-26", 245.30, 35.04),
+    ("00715L", "reverse_split", "0.5", 0.5, "2025-12-03", "2025-12-09", "2025-12-10", 10.43, 20.86),
+    ("00631L", "split", "22", 22.0, "2026-03-25", "2026-03-30", "2026-03-31", 443.15, 20.14),
+    ("00674R", "reverse_split", "0.2", 0.2, "2026-04-15", "2026-04-21", "2026-04-22", 5.18, 25.90),
+    ("00685L", "split", "24", 24.0, "2026-07-01", "2026-07-06", "2026-07-07", 306.00, 12.75),
+    ("00662", "split", "5", 5.0, "2026-11-11", "2026-11-16", "2026-11-17", 117.80, 23.56),
+]
+
+
+@pytest.mark.parametrize(
+    "symbol,expected_type,ratio_str,ratio,halt_start,halt_end,resume,prev_close,reference",
+    TWSE_ETF_TWELVE_CASES,
+)
+def test_archived_etf_notices_prove_ratios_and_halts(
+    symbol, expected_type, ratio_str, ratio, halt_start, halt_end, resume, prev_close, reference
+):
+    prov = {entry["path"]: entry for entry in json.loads((FIXTURES / "provenance.json").read_text())}
+    rows = parse_corporate_action_report(json.loads((FIXTURES / "twse-etf.json").read_bytes()), venue="TWSE", report="etf")
+    assert len(rows) == 12
+    row = next(r for r in rows if r["symbol"] == symbol and r["effective_date"] == resume)
+    if symbol == "00631L":
+        assert row["action_type"] == "unclassified"
+    else:
+        assert row["action_type"] == expected_type
+    fname = f"twse-{symbol}-ann.html"
+    detail = parse_twse_etf_split_announcement(
+        (FIXTURES / fname).read_text(encoding="utf-8"),
+        symbol,
+        notice_url=prov[fname]["url"],
+    )
+    row.update(detail)
     finalize_corporate_action(row)
-    assert (row["quantity_factor"],row["halt_start"],row["resume_date"],row["reference_price"]) == (ratio,start,end,reference)
-    assert row["adjustment_eligible"]
-    assert row["price_factor"] == pytest.approx(reference / row["previous_close"])
+    assert row["action_type"] == expected_type
+    assert row["ratio_as_published"] == ratio_str
+    assert (row["quantity_factor"], row["halt_start"], row["halt_end_inclusive"], row["resume_date"]) == (
+        pytest.approx(ratio), halt_start, halt_end, resume,
+    )
+    assert (row["previous_close"], row["reference_price"]) == (pytest.approx(prev_close), pytest.approx(reference))
+    assert row["adjustment_eligible"] is True
+    assert row["price_factor"] == pytest.approx(reference / prev_close)
+    # TWSE ETF tick size: 0.01 below 50 TWD, 0.05 at or above 50 TWD.
+    tick = 0.01 if reference < 50.0 else 0.05
+    assert abs(reference - (prev_close / row["quantity_factor"])) <= tick
+    assert abs((reference / prev_close) - (1.0 / row["quantity_factor"])) <= (tick / prev_close) + 1e-12
+
+
+def test_etf_notice_parser_fails_closed_on_missing_or_contradictory_fields():
+    prov = {entry["path"]: entry for entry in json.loads((FIXTURES / "provenance.json").read_text())}
+    raw_00632r = (FIXTURES / "twse-00632R-ann.html").read_text(encoding="utf-8")
+    url_00632r = prov["twse-00632R-ann.html"]["url"]
+
+    # Missing ratio fails closed.
+    no_ratio = raw_00632r.replace("反分割比率（反分割後受益權單位數/反分割前受益權單位數）：0.14285714", "比率略")
+    with pytest.raises(CorporateActionParseError, match="ratio/halt/resume"):
+        parse_twse_etf_split_announcement(no_ratio, "00632R", notice_url=url_00632r)
+
+    # Missing halt period fails closed.
+    no_halt = raw_00632r.replace("受益憑證停止交易期間：113年12月4日至113年12月10日", "停止交易略")
+    with pytest.raises(CorporateActionParseError, match="ratio/halt/resume"):
+        parse_twse_etf_split_announcement(no_halt, "00632R", notice_url=url_00632r)
+
+    # Missing resume date fails closed.
+    no_resume = raw_00632r.replace("新受益憑證上市(櫃)買賣日：113年12月11日", "恢復買賣略")
+    with pytest.raises(CorporateActionParseError, match="ratio/halt/resume"):
+        parse_twse_etf_split_announcement(no_resume, "00632R", notice_url=url_00632r)
+
+    # Missing explicit split/reverse-split declaration fails closed.
+    no_kind = raw_00632r.replace("辦理受益憑證：反分割", "辦理受益憑證：待定")
+    with pytest.raises(CorporateActionParseError, match="split/reverse-split type"):
+        parse_twse_etf_split_announcement(no_kind, "00632R", notice_url=url_00632r)
+
+    # Contradictory unit ratio fails closed.
+    bad_unit = raw_00632r.replace("= 1：7", "= 1：5")
+    with pytest.raises(CorporateActionParseError, match="unit ratio conflicts"):
+        parse_twse_etf_split_announcement(bad_unit, "00632R", notice_url=url_00632r)
+
+    # Wrong symbol fails closed.
+    with pytest.raises(CorporateActionParseError, match="not a split-reference-price announcement"):
+        parse_twse_etf_split_announcement(raw_00632r, "0050")
+
+    # 00676R omits its code in body text: fails closed without official notice_url binding fund=00676R.
+    raw_00676r = (FIXTURES / "twse-00676R-ann.html").read_text(encoding="utf-8")
+    with pytest.raises(CorporateActionParseError, match="not a split-reference-price announcement"):
+        parse_twse_etf_split_announcement(raw_00676r, "00676R")
+    with pytest.raises(CorporateActionParseError, match="does not match symbol"):
+        parse_twse_etf_split_announcement(
+            raw_00676r, "00676R", notice_url="https://www.twse.com.tw/zh/ETFortune/announcement?fund=00632R&type=other"
+        )
+    with pytest.raises(CorporateActionParseError, match="official TWSE host"):
+        parse_twse_etf_split_announcement(
+            raw_00676r, "00676R", notice_url="https://example.invalid/zh/ETFortune/announcement?fund=00676R&type=other"
+        )
 
 
 def test_6669_is_stock_dividend_not_unexplained_crash():
@@ -274,3 +368,314 @@ def test_twse_par_spider_collects_all_seven_historical_rows_with_authoritative_p
     failing_spider = TwCorporateActionSpider(policy, transport=missing_transport, sleep_fn=lambda _: None)
     with pytest.raises(CorporateActionParseError, match="missing official TWSE par-value announcement"):
         failing_spider.collect(start_date="2024-11-11", end_date="2026-12-02", fetched_at="2026-12-03T00:45:00Z")
+
+
+def test_corporate_action_history_windows_split_and_bounds():
+    from datetime import date, timedelta
+    from collector_stack.backfill import CORPORATE_ACTION_MAX_WINDOW_DAYS, corporate_action_history_windows
+
+    assert CORPORATE_ACTION_MAX_WINDOW_DAYS == 92
+    windows = corporate_action_history_windows("2024-11-11", "2026-12-03")
+    assert len(windows) == 9
+    assert windows[0] == ("2024-11-11", "2025-02-10")
+    assert windows[-1] == ("2026-11-17", "2026-12-03")
+    for idx, (ws, we) in enumerate(windows):
+        ds, de = date.fromisoformat(ws), date.fromisoformat(we)
+        assert 1 <= (de - ds).days + 1 <= 92
+        if idx > 0:
+            prev_end = date.fromisoformat(windows[idx - 1][1])
+            assert ds == prev_end + timedelta(days=1)
+
+    with pytest.raises(ValueError, match="max_window_days"):
+        corporate_action_history_windows("2024-11-11", "2026-12-03", max_window_days=93)
+    with pytest.raises(ValueError, match="max_window_days"):
+        corporate_action_history_windows("2024-11-11", "2026-12-03", max_window_days=0)
+
+
+def _build_two_year_sliced_transport() -> tuple[FixtureTransport, dict[str, int]]:
+    """Build an offline FixtureTransport slicing all 9 recorded reports and real ETF archive offsets."""
+    from urllib.parse import parse_qs, urlsplit
+    from collector_stack.fetchers import FetchResponse
+    from collector_stack.real_parsers import corporate_action_date
+
+    prov = {entry["path"]: entry for entry in json.loads((FIXTURES / "provenance.json").read_text())}
+    report_files = {
+        "/rwd/zh/split/TWTCAU": ("TWSE", "twse-etf.json", 0),
+        "/rwd/zh/change/TWTB8U": ("TWSE", "twse-par-ref.json", 0),
+        "/rwd/zh/reducation/TWTAUU": ("TWSE", "twse-reduction-ref.json", 0),
+        "/rwd/zh/exRight/TWT49U": ("TWSE", "twse-dividend-full.json", 0),
+        "/www/zh-tw/bulletin/etfSplitRslt": ("TPEx", "tpex-etf-ref.json", 0),
+        "/www/zh-tw/bulletin/etfRvsRslt": ("TPEx", "tpex-rev-ref.json", 0),
+        "/www/zh-tw/bulletin/pvChgRslt": ("TPEx", "tpex-par-ref.json", 0),
+        "/www/zh-tw/bulletin/revivt": ("TPEx", "tpex-reduction-ref.json", 0),
+        "/www/zh-tw/bulletin/exDailyQ": ("TPEx", "tpex-dividend-full.json", 0),
+    }
+    loaded_reports = {
+        path: (venue, json.loads((FIXTURES / fname).read_bytes()), col)
+        for path, (venue, fname, col) in report_files.items()
+    }
+    # Real TWSE ETF archive pages measured 2026-12-03 (newest-to-oldest, 10 links/page).
+    etf_archive_offsets = {
+        "00662": (4, "20261116", "公告富邦NASDAQ-100基金(00662)分割後單位數及每受益權單位參考價。"),
+        "00685L": (14, "20260706", "群益臺灣加權正2(00685L)辦理分割後單位數及每受益權單位參考價。"),
+        "00674R": (21, "20260421", "元大S&P黃金反1(00674R)反分割後單位數及每受益權單位參考價。"),
+        "00631L": (23, "20260330", "元大台灣50正2(00631L)分割後單位數及每受益權單位參考價。"),
+        "00715L": (29, "20251209", "期街口布蘭特正2(00715L)反分割後單位數及每受益權單位參考價。"),
+        "0052": (30, "20251125", "富邦科技(0052)分割後單位數及每受益權單位參考價。"),
+        "00673R": (32, "20251021", "期元大S&P原油反1(00673R)反分割後單位數及每受益權單位參考價。"),
+        "00706L": (32, "20251021", "期元大S&P日圓正2(00706L)反分割後單位數及每受益權單位參考價。"),
+        "0050": (40, "20250617", "元大台灣50(0050)分割後單位數及每受益權單位參考價。"),
+        "00663L": (40, "20250610", "國泰臺灣加權正2(00663L)分割後單位數及每受益權單位參考價。"),
+        "00676R": (53, "20250218", "富邦臺灣加權單日反向一倍基金反分割後單位數及每受益權單位參考價。"),
+        "00632R": (55, "20241210", "元大台灣50反1(00632R)反分割後單位數及每受益權單位參考價。"),
+    }
+    by_page: dict[int, list[tuple[str, str, str]]] = {}
+    notice_bodies: dict[str, bytes] = {}
+    for sym, (pg, ymd, title) in etf_archive_offsets.items():
+        fname = f"twse-{sym}-ann.html"
+        full_url = prov[fname]["url"]
+        rel_href = urlsplit(full_url).path + "?" + urlsplit(full_url).query
+        by_page.setdefault(pg, []).append((rel_href, title, ymd))
+        notice_bodies[full_url] = (FIXTURES / fname).read_bytes()
+
+    par_searches = {
+        TwCorporateActionSpider.par_announcement_search_url(sym, resume): (FIXTURES / f"twse-announcement-{sym}.json").read_bytes()
+        for sym, _did, *_mid, resume, _p, _r in TWSE_PAR_B1_CASES
+    }
+    par_details = {
+        TwCorporateActionSpider.par_announcement_detail_url(did): (FIXTURES / f"twse-notice-{sym}.json").read_bytes()
+        for sym, did, *_rest in TWSE_PAR_B1_CASES
+    }
+    red_detail_template = json.loads((FIXTURES / "twse-reduction-detail-json.json").read_bytes())
+    div_detail_template = json.loads((FIXTURES / "twse-6669-detail.json").read_bytes())
+    empty_twtc9u = json.dumps({"stat": "OK", "fields": ["停止買賣日期", "恢復買賣日期", "ETF代號", "分割(反分割)比率"], "data": []}).encode()
+    empty_twtb7u = json.dumps({"stat": "OK", "fields": ["停止買賣日期", "股票代號", "名稱", "恢復買賣日期", "變更股票面額換股率"], "data": []}).encode()
+    list_pad = "<!--" + ("x" * 29000) + "-->"  # match measured ~31.5 KiB real archive page size
+
+    stats = {"requests": 0, "response_bytes": 0}
+
+    def handle(url: str) -> FetchResponse:
+        parsed = urlsplit(url)
+        qs = parse_qs(parsed.query)
+        body: bytes
+        if url in notice_bodies:
+            body = notice_bodies[url]
+        elif url in par_searches:
+            body = par_searches[url]
+        elif url in par_details:
+            body = par_details[url]
+        elif parsed.path == "/rwd/zh/split/TWTC9U":
+            body = empty_twtc9u
+        elif parsed.path == "/rwd/zh/change/TWTB7U":
+            body = empty_twtb7u
+        elif parsed.path == "/zh/ETFortune/announcementList":
+            pg = int(qs["offset"][0]) // 10
+            entries = list(by_page.get(pg, ()))
+            # Monotonic filler date for pages without target notices so archive walks realistically.
+            filler_ymd = "20241001" if pg >= 59 else (entries[-1][2] if entries else "20261203")
+            while len(entries) < 10:
+                entries.append((f"/zh/ETFortune/announcement?company=A00001&date={filler_ymd}&seq={len(entries)+1}&fund=ZZZZ&type=other", "一般重大訊息公告", filler_ymd))
+            anchors = "\n".join(f'<a href="{href.replace("&", "&amp;")}">{title}</a>' for href, title, _ in entries)
+            body = f"<html><body>{anchors}{list_pad}</body></html>".encode("utf-8")
+        elif parsed.path == "/rwd/zh/reducation/TWTAVUDetail":
+            sym = qs["STK_NO"][0]
+            payload = json.loads(json.dumps(red_detail_template))
+            payload["data"][0][0] = sym
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif parsed.path == "/rwd/zh/exRight/TWT49UDetail":
+            sym = qs["STK_NO"][0]
+            payload = json.loads(json.dumps(div_detail_template))
+            payload["data"][0][0] = sym
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif parsed.path in loaded_reports:
+            venue, raw_payload, date_col = loaded_reports[parsed.path]
+            start_iso = corporate_action_date(qs["startDate"][0])
+            end_iso = corporate_action_date(qs["endDate"][0])
+            payload = json.loads(json.dumps(raw_payload))
+            if venue == "TWSE":
+                payload["data"] = [r for r in payload["data"] if start_iso <= corporate_action_date(str(r[date_col])) <= end_iso]
+                if "startDate" in payload:
+                    payload["startDate"] = start_iso.replace("-", "")
+                if "strDate" in payload:
+                    payload["strDate"] = start_iso.replace("-", "")
+                if "endDate" in payload:
+                    payload["endDate"] = end_iso.replace("-", "")
+            else:
+                tbl = payload["tables"][0]
+                tbl["data"] = [r for r in tbl["data"] if start_iso <= corporate_action_date(str(r[date_col])) <= end_iso]
+                tbl["totalCount"] = len(tbl["data"])
+                payload["date"] = f"{start_iso.replace('-', '')}~{end_iso.replace('-', '')}"
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        else:
+            raise AssertionError(f"unexpected URL in offline windowed history test: {url}")
+        stats["requests"] += 1
+        stats["response_bytes"] += len(body)
+        return FetchResponse(requested_url=url, final_url=url, http_status=200, body=body, headers={})
+
+    transport = FixtureTransport()
+    transport.register("https://www.twse.com.tw/", handle)
+    transport.register("https://www.tpex.org.tw/", handle)
+    return transport, stats
+
+
+def test_windowed_two_year_history_runs_under_caps_and_resolves_all_twelve_etfs(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from collector_stack.backfill import run_corporate_action_backfill
+    from collector_stack.fetchers import PolicyEnforcedFetcher
+    from collector_stack.privacy import AuthorHasher
+    from collector_stack.runner import CollectorRunner
+
+    monkeypatch.setattr(PolicyEnforcedFetcher, "_sleep_between_requests", lambda self: None, raising=False)
+    monkeypatch.setattr("collector_stack.fetchers.time.sleep", lambda _: None)
+
+    transport, stats = _build_two_year_sliced_transport()
+    config = load_collector_config(env={})
+    runner = CollectorRunner(config, root_dir=tmp_path, hasher=AuthorHasher(b"test-salt-bytes-0123456789abcdef"), transport=transport)
+
+    per_window_metrics: list[dict[str, int | str]] = []
+    orig_run_source = runner.run_source
+
+    def metered_run_source(source_id, **kwargs):
+        req_before, bytes_before = stats["requests"], stats["response_bytes"]
+        outcome = orig_run_source(source_id, **kwargs)
+        per_window_metrics.append({
+            "run_id": kwargs["run_id"],
+            "requests": stats["requests"] - req_before,
+            "response_bytes": stats["response_bytes"] - bytes_before,
+        })
+        return outcome
+
+    monkeypatch.setattr(runner, "run_source", metered_run_source)
+    result = run_corporate_action_backfill(
+        runner,
+        start_date="2024-11-11",
+        end_date="2026-12-03",
+        allow_disabled=True,
+        now=datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert result["complete"] is True
+    assert result["windows_planned"] == 9
+    assert result["windows_completed"] == 9
+    assert result["stopped_window"] is None
+    assert len(per_window_metrics) == 9
+    for metric in per_window_metrics:
+        assert 11 <= metric["requests"] <= 1024
+        assert metric["response_bytes"] <= 64 * 1024 * 1024
+
+    # One verified bundle per window, covering all 12 ETFs and all 7 TWSE par-value rows.
+    bundle_dirs = sorted((tmp_path / "bundles" / TwCorporateActionSpider.source_id / "2026-12-03").iterdir())
+    assert [p.name for p in bundle_dirs] == [w["run_id"] for w in result["windows"]]
+    resolved_etfs: dict[tuple[str, str], dict] = {}
+    resolved_pars: dict[tuple[str, str], dict] = {}
+    for bdir in bundle_dirs:
+        manifest = json.loads((bdir / "manifest.json").read_text())
+        assert manifest["status"] == "complete"
+        for line in (bdir / "items.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            if row.get("dataset") != "tw_corporate_action" or row.get("venue") != "TWSE":
+                continue
+            if row["action_type"] in {"split", "reverse_split"}:
+                resolved_etfs[(row["symbol"], row["effective_date"])] = row
+            elif row["action_type"] == "par_value_change":
+                resolved_pars[(row["symbol"], row["effective_date"])] = row
+
+    assert len(resolved_etfs) == 12
+    for sym, expected_type, _rstr, ratio, hstart, hend, resume, _prev, _ref in TWSE_ETF_TWELVE_CASES:
+        row = resolved_etfs[(sym, resume)]
+        assert row["action_type"] == expected_type
+        assert row["quantity_factor"] == pytest.approx(ratio)
+        assert (row["halt_start"], row["halt_end_inclusive"], row["resume_date"]) == (hstart, hend, resume)
+        assert row["adjustment_eligible"] is True
+    assert len(resolved_pars) == 7
+    assert all(r["adjustment_eligible"] is True for r in resolved_pars.values())
+
+
+def test_windowed_history_stops_at_first_incomplete_window_with_range(tmp_path, capsys, monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import collector_stack.backfill as backfill_mod
+    from collector_stack.backfill import corporate_action_main, run_corporate_action_backfill
+    from collector_stack.fetchers import FetchResponse
+
+    calls: list[tuple[str, str, str]] = []
+
+    class PartialOnSecondWindow:
+        def run_source(self, source_id, *, run_id, collect_kwargs, **kwargs):
+            ws, we = collect_kwargs["start_date"], collect_kwargs["end_date"]
+            calls.append((run_id, ws, we))
+            if len(calls) == 1:
+                return SimpleNamespace(run_id=run_id, status="complete", bundle=SimpleNamespace(manifest={"reason": None}))
+            return SimpleNamespace(run_id=run_id, status="partial", bundle=SimpleNamespace(manifest={"reason": "parse_failed"}))
+
+    res = run_corporate_action_backfill(
+        PartialOnSecondWindow(),
+        start_date="2024-11-11",
+        end_date="2026-12-03",
+        now=datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc),
+    )
+    assert len(calls) == 2  # stopped immediately; windows 3..9 never attempted
+    assert res["complete"] is False
+    assert res["windows_planned"] == 9
+    assert res["windows_completed"] == 1
+    assert res["stopped_reason"] == "parse_failed"
+    assert res["stopped_window"] == {
+        "start_date": "2025-02-11",
+        "end_date": "2025-05-13",
+        "run_id": "capital-history-2025-02-11-2025-05-13",
+    }
+
+    # Blocked exception on window 2 also stops and reports its window range.
+    blocked_calls: list[str] = []
+
+    class BlockedOnSecondWindow:
+        def run_source(self, source_id, *, run_id, collect_kwargs, **kwargs):
+            blocked_calls.append(run_id)
+            if len(blocked_calls) == 1:
+                return SimpleNamespace(run_id=run_id, status="complete", bundle=SimpleNamespace(manifest={"reason": None}))
+            raise FetchAccessBlockedError(
+                "http_429",
+                FetchResponse(requested_url="https://www.twse.com.tw/rwd/zh/exRight/TWT49U", final_url="https://www.twse.com.tw/rwd/zh/exRight/TWT49U", http_status=429, body=b""),
+            )
+
+    blocked = run_corporate_action_backfill(
+        BlockedOnSecondWindow(),
+        start_date="2024-11-11",
+        end_date="2026-12-03",
+        now=datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc),
+    )
+    assert len(blocked_calls) == 2
+    assert blocked["complete"] is False
+    assert blocked["windows_completed"] == 1
+    assert "http_429" in blocked["stopped_reason"]
+    assert blocked["stopped_window"] == {
+        "start_date": "2025-02-11",
+        "end_date": "2025-05-13",
+        "run_id": "capital-history-2025-02-11-2025-05-13",
+    }
+
+    # CLI exit code and JSON output on incomplete window (enabled policy, no live network).
+    salt = tmp_path / "hmac.salt"
+    salt.write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+    policy_raw = json.loads((Path(__file__).parents[1] / "fetch-policy.json").read_text(encoding="utf-8"))
+    policy_raw["sources"][TwCorporateActionSpider.source_id]["enabled"] = True
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(policy_raw), encoding="utf-8")
+
+    calls.clear()
+    monkeypatch.setattr(backfill_mod, "CollectorRunner", lambda *a, **kw: PartialOnSecondWindow())
+    rc = corporate_action_main([
+        "--root", str(tmp_path),
+        "--policy", str(policy_path),
+        "--salt-file", str(salt),
+        "--start-date", "2024-11-11",
+        "--end-date", "2026-12-03",
+    ])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["complete"] is False
+    assert out["stopped_window"] == {
+        "start_date": "2025-02-11",
+        "end_date": "2025-05-13",
+        "run_id": "capital-history-2025-02-11-2025-05-13",
+    }

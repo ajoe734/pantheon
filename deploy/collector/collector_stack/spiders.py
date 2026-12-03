@@ -204,16 +204,23 @@ class TwCorporateActionSpider:
                         reached = True
                     if not notice_floor <= day <= end.isoformat() or "分割後單位數" not in title or "參考價" not in title:
                         continue
-                    candidates = [r for (s,_),r in etfs.items() if s == symbol]
+                    candidates = [
+                        r for (s, _), r in etfs.items()
+                        if s == symbol and not (r.get("quantity_factor") and r.get("halt_start"))
+                    ]
                     if not candidates:
                         continue
                     notice_url = urljoin("https://www.twse.com.tw", link)
                     notice, proof = fetch(notice_url, "TWSE:ETF:split_notice")
-                    detail = parse_twse_etf_split_announcement(notice.text, symbol)
-                    row = etfs.get((symbol,detail["resume_date"]))
+                    detail = parse_twse_etf_split_announcement(notice.text, symbol, notice_url=notice_url)
+                    row = etfs.get((symbol, detail["resume_date"]))
                     if row is not None:
+                        if row["action_type"] != "unclassified" and row["action_type"] != detail["action_type"]:
+                            raise CorporateActionParseError(
+                                f"ETF notice action_type {detail['action_type']} conflicts with TWTCAU {row['action_type']} for {symbol}"
+                            )
                         row.update(detail)
-                        row["provenance"].extend((list_proof,proof))
+                        row["provenance"].extend((list_proof, proof))
                 if reached or len(links) < 10 or all(r.get("quantity_factor") and r.get("halt_start") for r in etfs.values()):
                     reached = True
                     break
