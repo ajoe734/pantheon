@@ -76,11 +76,52 @@
       "command": "timeout 60s env RESEARCH_MEETING_TEST_DSN=<disposable-local-postgres> PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/consultation/tests/test_persona_meeting_action_loop.py services/persona/test_meeting_action_execution.py -q --tb=short -k \"reviewer_snapshot or assigned_chair_strings\"",
       "exit_status": 0,
       "result": "3 passed, 9.21 seconds. PG independent chair readback uses the production _source_meeting implementation and ConsultationServiceClient under consultation-svc, with the real required-tenant/service authenticator; both snapshot GET identities are asserted independently from the Persona principal."
+    },
+    {
+      "batch": "source-actions",
+      "command": "timeout 240s env RESEARCH_MEETING_TEST_DSN=<disposable-local-postgres> PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/persona/test_meeting_action_execution.py -q --tb=short",
+      "exit_status": 0,
+      "result": "131 passed, no skips, 130.35s; before the final three budget tests and six-proposal assertions, covered subsequently below.",
+      "terminal_log": "/tmp/return-sources-search-actions.log",
+      "log_sha256": "84f4c04082d49dd397d58553856fd03ea6e325438ee04e9ca6c73eb9030dd799"
+    },
+    {
+      "batch": "source-contracts",
+      "command": "timeout 240s env RESEARCH_MEETING_TEST_DSN=<disposable-local-postgres> PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest integrations/openclaw/test_persona_ooda_runtime.py services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/research/tests/test_meeting_action_tickets.py acceptance/test_meeting_action_followthrough.py -q --tb=short",
+      "exit_status": 0,
+      "result": "386 passed, no skips, 125.29s.",
+      "terminal_log": "/tmp/return-sources-search-contracts.log",
+      "log_sha256": "994a5eb4a591a9ec991c0947aa238c7ed54971e0b1389adce1804f429bd0eddf"
+    },
+    {
+      "batch": "source-final-focus",
+      "command": "timeout 90s env RESEARCH_MEETING_TEST_DSN=<disposable-local-postgres> PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/persona/test_meeting_action_execution.py services/consultation/tests/test_persona_meeting_action_loop.py -q --tb=short -k \"archived_search or reviewer_snapshot\"",
+      "exit_status": 0,
+      "result": "19 passed, no skips, 27.86s; final production code with count/deadline/byte bounds, four PG retry/restart scenarios and independent source readback.",
+      "terminal_log": "/tmp/return-sources-search-final-focus.log",
+      "log_sha256": "698adbbfd83e58aac160c0c31765b019e899c42ad047a85892af56fde19bfde4"
+    },
+    {
+      "batch": "source-six-citation-rejections",
+      "command": "timeout 45s env PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/persona/test_meeting_action_execution.py -q --tb=short -k archived_search_sources_checked",
+      "exit_status": 0,
+      "result": "1 passed, 5.36s; final assertions reject all six exact-snapshot fixture citations before normal ordinary-Source submission.",
+      "terminal_log": "/tmp/return-sources-search-six-citations.log",
+      "log_sha256": "b6b8118a1a3b74ea3092ea92095fbc34a65d702493b8c2d56ccd4fe590cb6798"
+    },
+    {
+      "batch": "source-daily-controller",
+      "command": "timeout 240s env PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/persona/test_persona_cycle_controller.py -q --tb=short",
+      "exit_status": 0,
+      "result": "130 passed, 116.34s; daily cycle, recovery, dense prompt and revision regressions.",
+      "terminal_log": "/tmp/return-sources-search-controller.log",
+      "log_sha256": "6b12d930a96f137b790be5dfa148c5e15d6575ddcdb78bd683ef4ccc6fc1aba2"
     }
   ],
   "superseded_validation_attempts": [
     "An initial combined exploratory 300-second batch timed out (exit 124), never counted as passed. Batches were split and all terminal output/statuses collected.",
-    "Early exact-reference assertions and 3 old prompt-shape regressions were corrected; final listed batches cover them."
+    "Early exact-reference assertions and 3 old prompt-shape regressions were corrected; final listed batches cover them.",
+    "First new source tests assumed reviewer_sources retained evidence_refs; existing reader folds them into the action allowlist. Those eight assertion failures were corrected; source-actions, source-final-focus and source-six-citation-rejections passed."
   ],
   "residual_findings": [
     {
@@ -98,13 +139,30 @@
     {
       "owner": "RC2 Consultation reader / RC3 owner-read budget",
       "finding": "Existing meeting detail GET can additionally refresh live status of recorded actions; frozen source proofs do not use that live projection."
+    },
+    {
+      "owner": "RC2 WP2.3 / PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+      "finding": "No new Consultation Source principal is issued. A deployed consumer without an existing Source credential/base URL explicitly reports search_source_owner_unconfigured; independently usable facts remain. Deployment configuration observation belongs to existing hosted acceptance."
     }
   ],
   "base_refresh": {
-    "included_base": "3c70c5bdb",
+    "included_base": "1bb00fb62",
     "reason": "Review admission observed newer dev after the initial PR was published. Normal merge preserves the published task branch; no force push.",
     "scoped_product_and_test_diff": "git diff --quiet 075f217e7d54d812eb35874d59b5d23b1197d9cc HEAD -- <all nine scoped product/test paths>: exit 0; incoming changes do not alter this task code/tests.",
     "register_composition": "Both WP2.3 instance and incoming runtime-hang register update are retained.",
-    "validation_base_sha": "ad5e76a3053783ca0cf081de3ef4dcb193d18420"
+    "validation_base_sha": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
+    "source_provenance_refresh": "Normal merge c4638a3f6 includes latest dev register-only WP4.3 acceptance; task production/test files unchanged by incoming base."
+  },
+  "review_return_correction": {
+    "rejected_head": "28cf8f455d8f6d1cee708cb97f2f38b4008e20d5",
+    "finding": "Six archived Search citations admitted across two November 30 cases; three upstream Source objects carry recorded E2E provenance.",
+    "historical_receipts": "archived-search-provenance.json",
+    "repair": "Existing tenant-bound Source knowledge-object GET, exact ID/tenant/bundle binding, deployed Search is_test_origin_record classifier at ordinary Persona source admission and independent Consultation note readback.",
+    "positive": "Comparable-text ordinary Source object constructed through real Source builder/repository, read by existing strict tenant-authenticated route; ordinary broker submission and independent PostgreSQL chair readback both pass.",
+    "negative": "All six local exact-snapshot proposals citing the three recorded fixture origins are rejected; no note is written for them. Owner refusal/unavailable, tenant/bundle mismatch and source count/deadline/byte budgets have explicit outcomes; independent @14 facts survive.",
+    "limits": "Classifier covers recorded Source knowledge-object provenance and explicit frozen-case flags; no universal synthetic-content detection claim. Historical receipts are genuine GETs; Source objects/meetings in controlled replay are reconstructed local fixtures, not fresh hosted proof.",
+    "authority": "No new principal, permission or hosted mutation. Independent consumer lacking an existing Source credential/base URL reports search_source_owner_unconfigured.",
+    "read_budget": "Per invocation <=64 unique Source objects, one 10s admission window, <=1MiB/response; only bounded eligibility receipts cached within call. Three daily Personas <=192 GETs/day, <=192MiB/day worst-case traffic, zero added persistent growth; independent requests retain per-invocation cap.",
+    "cleanup": "Disposable local PostgreSQL container persona-return-source-test-20261203 and its anonymous volume removed after collecting all PG batches; no new runtime writer."
   }
 }

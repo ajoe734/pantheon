@@ -1724,6 +1724,18 @@ def test_archived_search_sources_checked_in_ordinary_observe_and_submission(acti
     assert [r['reason'] for r in review['unavailable']]==['test_source_forbidden']*3
     assert len(source.calls)==4  # shared cache across original and reviewing cases
     assert research['meetings']==before
+    from types import SimpleNamespace
+    # Six attempts across the two snapshots cannot reintroduce the three
+    # provenance-confirmed origins by supplying the exact meeting/digest.
+    for meeting in (old,new):
+        for item in source.items[:3]:
+            proposal=SimpleNamespace(parameters={'action':'submit','title':'Correction','analysis':'Cited analysis',
+                'evidence_refs':[{'kind':'meeting_case_item','artifact_id':item['item_id'],
+                    'checksum':meeting['case_file']['digest'],'meeting_id':meeting['meeting_id'],
+                    'case_file_id':meeting['case_file']['case_file_id']}]})
+            with pytest.raises(ValueError,match='unapproved_analysis_reference'):
+                controller.owners.meeting_action_plan(persona,observed,proposal,
+                    {'packet_id':'isolated-no-write','persona_cycle':{'tool_use':{'run_ref':'run','run_id':'run'}}})
     chosen=next(r for r in observed['evidence_refs'] if 'ko-ordinary-research' in r['artifact_id']
                 and r.get('meeting_id')==new['meeting_id'])
     propose(gateway,raw['ticket_id'],analysis='Independent ordinary Source evidence supports the correction.',
