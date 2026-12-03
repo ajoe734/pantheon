@@ -40,3 +40,13 @@ Scope: source-level proof through the actual controller / trigger / case-file / 
 - Excluded: test-origin items, and operator `evidence_search.status` of empty/unavailable. No second judge, score, store, service or model call; the ordinary prompt teaches the optional field only.
 - Tests: `acceptance/test_persona_day.py`, `integrations/openclaw/test_persona_ooda_runtime.py` (99 passed); persona controller/trigger suites 182 passed.
 - Still unproven: a real hosted model proposal carrying these assessments; observational until fresh events.
+
+## PR8349 direct owner fact replay (head after 1130af556)
+`classify_meeting_origin` now judges each assessed shared item on its own origin. A search excerpt still needs its own
+usable source/citations, the question in its retrieval query and an ok Search outcome. A versioned owner fact
+(`source_id` containing `@`, `retrieval_mode=owner_read`) is validated on the owner read; empty/unavailable Search
+only describes Search. The public query is read from `evidence_search.query`. Unassessed, unresolved, other-item,
+test-origin, unversioned and non-owner-read controls remain unproven. Replay of the five-case reproducer:
+`direct-owner-fact-replay.json` (direct fact True, searched article True, unassessed None, unresolved None, direct fact
+with Search unavailable True). Local stand-in owners; no hosted opening, no live model claimed.
+Tests: acceptance/test_persona_day.py + test_meeting_action_followthrough.py 193 passed.
