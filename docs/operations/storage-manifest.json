@@ -7145,9 +7145,9 @@
     "bound_status": "bounded",
     "writer": ".github/workflows/dependency-alert-reachability.yml job weekly-oss-inventory (scripts/security/oss_weekly_inventory.py)",
     "cadence": "Tuesday 01:00 UTC (09:00 Asia/Taipei) schedule plus workflow_dispatch; dev ref only; concurrency group oss-weekly-inventory serializes runs; at most 3 manual dispatches per UTC day (step 'Bound manual reruns per day' fails the 4th before upload)",
-    "size": "one JSON file, at most 10485760 bytes measured on the exact written bytes (enforce_cap/serialize); measured 2026-12-02 with runner fields: 642771 bytes online (the hosted mode), 609882 bytes offline",
+    "size": "one JSON file, at most 10485760 bytes measured on the exact written bytes (enforce_cap/serialize); measured 2026-12-03 with every lock/runner row evaluated (304 distinct PyPI lookups, default budget 400): 816706 bytes online (the hosted mode, deterministic injected fetch), 610041 bytes offline",
     "count_at_hosted_scale": "one artifact per ISO week after supersession; at most 5 weeks live (MAX_LIVE_WEEKS); transiently one extra same-week artifact between upload and the supersede step of the same run",
-    "growth_per_day": "0 net after the first 5 weeks (one new week in, one week expired or deleted); about 0.65 MB/week before that",
+    "growth_per_day": "0 net after the first 5 weeks (one new week in, one week expired or deleted); about 0.82 MB/week before that",
     "cap": "<= 5 live artifacts x <= 10 MiB = <= 50 MiB, plus one transient <= 10 MiB",
     "cleanup": "step 'Supersede same-week and over-count artifacts' deletes older same-week artifacts, artifacts from non-dev branches and weeks beyond 5 via the artifacts API (plan_artifacts); 30-day retention-days expiry as backstop",
     "readers": [

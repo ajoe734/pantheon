@@ -281,30 +281,57 @@ def decide(comp: dict) -> str:
     return "test_candidate_major" if b[0] > a[0] else "test_candidate"
 
 
+def lookup_order(comps: list[dict]) -> list[str]:
+    """Distinct package names, most important first, so a budget cut is predictable.
+
+    Packages installed by a repo image (actual runner rows) come first, then packages
+    of any other row with a known Python, then the rest; alphabetical within a tier.
+    """
+    tier: dict[str, int] = {}
+    for c in comps:
+        t = 0 if c.get("runner_status") == "repo_image" else 1 if c.get("python") else 2
+        tier[c["name"]] = min(t, tier.get(c["name"], 2))
+    return sorted(tier, key=lambda n: (tier[n], n))
+
+
+def resolve_latest(comps: list[dict], fetch: Fetcher | None, max_lookups: int) -> dict:
+    """One bounded release lookup per distinct package, applied to every lock/runner row.
+
+    Each row keeps its own ``locked_version`` and ``python``: the cached release list is
+    evaluated per row, so the same package can be ``keep`` on one runner and
+    ``blocked_requires_python`` on another. Budget and source failures stay explicit.
+    """
+    if fetch is None:
+        for c in comps:
+            c["latest_status"] = "not_queried"
+        return {"status": "offline", "budget": max_lookups, "distinct_packages":
+                len({c["name"] for c in comps}), "queried": 0, "budget_exhausted": 0}
+    order = lookup_order(comps)
+    lookups: dict[str, dict] = {}
+    for i, name in enumerate(order):
+        lookups[name] = (latest_pypi(name, fetch) if i < max_lookups
+                         else {"latest_status": "lookup_budget_exhausted"})
+    for c in comps:
+        found = lookups[c["name"]]
+        c.update({k: v for k, v in found.items() if not k.startswith("_")})
+        if found.get("latest_status") == "ok":
+            apply_runner_python(c, found["_stable_desc"])
+    statuses: dict[str, int] = {}
+    for found in lookups.values():
+        statuses[found["latest_status"]] = statuses.get(found["latest_status"], 0) + 1
+    return {"status": "online", "budget": max_lookups, "distinct_packages": len(order),
+            "queried": min(len(order), max_lookups),
+            "budget_exhausted": statuses.get("lookup_budget_exhausted", 0),
+            "package_status_counts": dict(sorted(statuses.items()))}
+
+
 def build_report(root: Path, today: dt.date, fetch: Fetcher | None, head_sha: str,
                  max_lookups: int, owners_hint: str = "see OSS_INTEGRATION_CHECKLIST.md",
                  receipt: Path | None = None, previous: Path | None = None,
                  environment: str = "unknown") -> dict:
     files, comps = scan_python(root)
     images, actions = scan_images(root), scan_actions(root)
-    # one lookup per distinct package; constraints are the shared baseline
-    lookups: dict[str, dict] = {}
-    if fetch is None:
-        for c in comps:
-            c.update({"latest_status": "not_queried"})
-    else:
-        for c in comps:
-            if c["source_kind"] != "constraint":
-                c.update({"latest_status": "not_queried_lock_transitive"})
-                continue
-            if c["name"] not in lookups:
-                lookups[c["name"]] = (latest_pypi(c["name"], fetch)
-                                      if len(lookups) < max_lookups
-                                      else {"latest_status": "lookup_budget_exhausted"})
-            found = lookups[c["name"]]
-            c.update({k: v for k, v in found.items() if not k.startswith("_")})
-            if found.get("latest_status") == "ok":
-                apply_runner_python(c, found["_stable_desc"])
+    lookup_summary = resolve_latest(comps, fetch, max_lookups)
     for c in comps:
         c["disposition"] = decide(c) if "latest_status" in c else "unknown_source"
         c["owner"] = owners_hint
@@ -330,6 +357,7 @@ def build_report(root: Path, today: dt.date, fetch: Fetcher | None, head_sha: st
         "unavailable": ["frontend npm lock (execute-plans repo owner)",
                         "inline pip installs not enumerated"],
         "deployed": deployed_readback(receipt, root, today),
+        "lookups": lookup_summary,
         "truncated": False,
         "components": comps, "images": images, "actions": actions,
     }

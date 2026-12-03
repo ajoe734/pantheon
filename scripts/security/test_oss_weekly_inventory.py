@@ -55,7 +55,11 @@ class InventoryTests(unittest.TestCase):
         by = {(c["name"], c["source_kind"]): c for c in r["components"]}
         self.assertEqual(by[("fastapi", "constraint")]["latest_stable"], "0.2.0")
         self.assertEqual(by[("numpy", "constraint")]["disposition"], "test_candidate_major")
-        self.assertEqual(by[("anyio", "lock")]["latest_status"], "not_queried_lock_transitive")
+        # lock rows are evaluated too (anyio has no source here: explicit, not success)
+        self.assertEqual(by[("anyio", "lock")]["latest_status"], "source_unreachable")
+        self.assertEqual(by[("anyio", "lock")]["disposition"], "unknown_source")
+        self.assertEqual(by[("fastapi", "lock")]["latest_stable"], "0.2.0")
+        self.assertEqual(r["lookups"]["queried"], 3)
 
     def test_runner_python_separates_candidate_from_actual_runner(self) -> None:
         # Research shape (2026-12-02 Dev readback): the image installs the py3.11 lock;
@@ -109,6 +113,58 @@ class InventoryTests(unittest.TestCase):
             r = inv.build_report(Path(d), TODAY, fake_fetch, "sha", 1)
         statuses = {c["name"]: c["latest_status"] for c in r["components"] if c["source_kind"] == "constraint"}
         self.assertEqual(statuses["numpy"], "lookup_budget_exhausted")
+        self.assertEqual((r["lookups"]["queried"], r["lookups"]["budget_exhausted"]), (1, 2))
+        self.assertEqual(r["lookups"]["package_status_counts"],
+                         {"lookup_budget_exhausted": 2, "source_unreachable": 1})
+
+    def test_active_lock_rows_use_own_version_and_runner_python(self) -> None:
+        # Real layout (PR #8239 review): constraints-research.txt is stale (numpy 1.26.4) and
+        # bound to no image; the active services-research.txt lock is numpy 2.4.6 on a
+        # python:3.11 image; OSS packages (numba, vectorbt) exist only in service locks.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "dependencies/locks").mkdir(parents=True)
+            (root / "dependencies/constraints-research.txt").write_text("numpy==1.26.4\n")
+            (root / "dependencies/locks/services-research.txt").write_text(
+                "#    uv pip compile --python-version 3.11 x\n"
+                "numpy==2.4.6\nnumba==0.68.1\nvectorbt==1.1.1\n")
+            (root / "dependencies/locks/services-research-vectorbt.txt").write_text(
+                "#    uv pip compile --python-version 3.12 x\nnumpy==2.5.3\n")
+            (root / "dependencies/locks/zz-unbound.txt").write_text("aaa-extra==1.0\n")
+            (root / "svc").mkdir()
+            (root / "svc/Dockerfile").write_text(
+                "FROM python:3.11-slim\nCOPY dependencies/locks/services-research.txt ./r.lock\n")
+            calls: list[str] = []
+
+            def fetch(url: str) -> dict:
+                calls.append(url)
+                if "/numpy/" in url:
+                    return {"releases": {"1.26.4": [{"requires_python": ">=3.9"}],
+                                         "2.4.6": [{"requires_python": ">=3.11"}],
+                                         "2.5.5": [{"requires_python": ">=3.12"}]}}
+                if "/numba/" in url:
+                    return {"releases": {"0.68.1": [{"requires_python": ">=3.10"}]}}
+                raise RuntimeError("down")
+
+            r = inv.build_report(root, TODAY, fetch, "sha", 3)
+        by = {(c["name"], c["source"].rsplit("/", 1)[-1]): c for c in r["components"]}
+        active = by[("numpy", "services-research.txt")]
+        self.assertEqual((active["python"], active["latest_status"]), ("3.11", "ok"))
+        self.assertEqual(active["runner_python_check"], "latest_requires_newer_python")
+        self.assertEqual(active["latest_for_runner"], "2.4.6")
+        self.assertEqual(active["disposition"], "blocked_requires_python")
+        stale = by[("numpy", "constraints-research.txt")]
+        self.assertEqual((stale["runner_python_check"], stale["disposition"]),
+                         ("no_runner_python", "test_candidate_major"))
+        cand = by[("numpy", "services-research-vectorbt.txt")]
+        self.assertEqual((cand["runner_python_check"], cand["disposition"]), ("ok", "test_candidate"))
+        self.assertEqual(by[("numba", "services-research.txt")]["disposition"], "keep")
+        vbt = by[("vectorbt", "services-research.txt")]
+        self.assertEqual((vbt["latest_status"], vbt["disposition"]), ("source_unreachable", "unknown_source"))
+        # one lookup per package; runner-installed packages are queried before unbound ones
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(by[("aaa-extra", "zz-unbound.txt")]["latest_status"], "lookup_budget_exhausted")
+        self.assertEqual(r["lookups"]["budget_exhausted"], 1)
 
     def test_host_allowlist(self) -> None:
         with self.assertRaises(ValueError):
