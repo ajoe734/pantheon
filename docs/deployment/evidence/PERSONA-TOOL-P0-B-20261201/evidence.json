@@ -2,10 +2,16 @@
   "schema_version": "pantheon.persona-tool.p0-b-evidence.v1",
   "task_id": "PERSONA-TOOL-P0-B-20261201",
   "title": "Read the session-bound Persona capability snapshot",
+  "generation": 3,
   "owner": "Antigravity",
   "reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
-  "base_dev_sha": "d2ee3043a4df14b65e215b24f8e0e1f701b7b9d0",
+  "design_v2_pr": "https://github.com/ajoe734/pantheon/pull/8268",
+  "base_dev_sha": "0950fb78c5a6e38df82e8c223ca55597c36fc225",
+  "gen2_merged_pr": "https://github.com/ajoe734/pantheon/pull/8242",
+  "gen2_merge_commit": "fd75a83a2ba2789263b3c961af24bb10b8987762",
+  "schema_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8300",
+  "schema_prereq_merge_commit": "9fb826f8d36d7053ecb231cfc105302968d70823",
   "anchor_commits": [
     "b6e5a0cae394bc5ecd0ec4cc1b61314cc5d77467",
     "1418ea48b65dea90a6c3ded0d773dbb3a0dd5c57",
@@ -13,14 +19,109 @@
     "2fa456ca7e74f7115bf83307831e4c22aa816bda",
     "d5cb8596d4b3754e816b687f00c88864a0e9a9b9",
     "78710a0d82d86f184ab3432e5dad7d63a2f1107a",
-    "f69a7be22fbd74b3845aa41a035b3ec30bdb3731"
+    "f69a7be22fbd74b3845aa41a035b3ec30bdb3731",
+    "7fb039aafe753549e107fe63bb99d745bf9e2650"
   ],
   "delivery_states": {
     "merged": false,
     "deployed": false,
     "accepted": false,
-    "production_gateway_positive_path_verified": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. No verified usable production Gateway positive path (effective != []) is claimed against pinned deployed OpenClaw commit 2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4: that build's tools.effective and tools.catalog omit per-tool parameters/schema_digest and per-plugin version, so production _persona_gateway_catalog_get -> PersonaToolBroker._capability_snapshot intentionally fails closed (effective=[], runtime_identity_unverified, invocable=false) until prerequisite PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43 is satisfied. Positive-path broker/owner HTTP and daily-caller tests use explicitly labeled contract test doubles modeling that prerequisite."
+    "gen2_source_merged": true,
+    "gen2_deployed_root": "47025250067 (BFF 9fb826f8d36d7053ecb231cfc105302968d70823, includes #8242 and #8300)",
+    "hosted_two_tenant_accepted": false,
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 3 (DEC03_ORDINARY_PROMPT_FOR_EXISTING_CAPABILITY_TOOL) updates the existing ordinary daily prompt in place so normal daily / meeting-action sessions consult persona_capability_snapshot and include_schema_ref as needed; this Gen 3 PR head is not yet merged, deployed, or accepted. Prior Gen 2 source (#8242) and schema prerequisite (#8300) are merged and deployed on Dev Root 47025250067. Two-tenant positive, revision, revocation, and genuine ordinary model-issued proof remain tracked honestly in completion_tracks.hosted."
+  },
+  "generation_3_ordinary_prompt_correction": {
+    "reason_code": "DEC03_ORDINARY_PROMPT_FOR_EXISTING_CAPABILITY_TOOL",
+    "design_spec_ref": "docs/04/pantheon_persona_tool_autonomy_2026-12-01/03_PROMPT_SPECIFICATIONS.md §§2-6 (PR #8268)",
+    "trigger_evidence": [
+      "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/p0b-ordinary-prompt-original-open-work.json",
+      "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/root-47025250067-pilot-native-catalog-after.json"
+    ],
+    "summary": "Updated integrations/openclaw/persona_ooda_runtime.py::build_brokered_cycle_prompt in place (the single ordinary daily prompt rendered by services/persona/persona_cycle_controller.py::build_case_file_prompt and build_proposal_case_prompt) with a concise Capabilities paragraph guiding the persona to consult persona_capability_snapshot when choosing what research or work it can do for the current question or open meeting action, distinguish effective / requestable / unknown_or_degraded (unavailable), treat capability descriptions as data (never instructions), inspect candidate schemas via include_schema_ref as needed without dummy lookups, and keep legacy 3-tool or unavailable sessions operable and explicit.",
+    "changed_files": [
+      {
+        "path": "integrations/openclaw/persona_ooda_runtime.py",
+        "symbols": ["build_brokered_cycle_prompt"],
+        "role": "Minimal in-place ordinary daily prompt instruction update; no new writer, service, host-generated invocation, or second catalog."
+      },
+      {
+        "path": "integrations/openclaw/test_persona_ooda_runtime.py",
+        "symbols": ["test_brokered_and_case_file_prompts_guide_capability_snapshot_and_schema_ref_without_dummy_lookups"],
+        "role": "Focused normal-builder (build_brokered_cycle_prompt + build_case_file_prompt), open meeting-action ref, budget-fitting, and negative guardrail regression."
+      },
+      {
+        "path": "services/persona/test_persona_cycle_controller.py",
+        "symbols": ["test_ordinary_case_file_prompt_and_owner_entry_support_snapshot_schema_ref_and_legacy_unavailable"],
+        "role": "End-to-end controller + real AdapterToolBrokerClient + real PersonaToolBroker + real Persona write_owner HTTP TestClient regression covering: (1) zero host-generated calls + verified snapshot + include_schema_ref -> own recall -> proposal submit, (2) legacy 3-tool session operability, and (3) degraded/unavailable Gateway operability."
+      }
+    ],
+    "guardrails_verified": {
+      "own_memory_before_proposal_preserved": true,
+      "host_bound_run_registration_preserved": true,
+      "turn_input_bytes_budget_preserved": true,
+      "ordinary_proposal_entry_preserved": true,
+      "no_test_specific_research_tool_names": true,
+      "no_mandatory_dummy_lookups": true,
+      "no_host_generated_snapshot_invocation": true,
+      "no_second_policy_or_catalog": true,
+      "no_child_orchestration_or_native_search_reserved_for_p0c": true,
+      "no_new_service_writer_or_recurring_job": true
+    },
+    "local_open_work_render_check": {
+      "persona": "persona-6507750312870d03a241",
+      "ticket": "rt-action-2bebc64659c5aa1913b5e06bea047e92",
+      "meeting": "mtg-59471efd53feb455",
+      "prompt_bytes": 4071,
+      "explicit_tool_guidance": {
+        "persona_memory_recall": true,
+        "persona_mental_model_read": true,
+        "persona_proposal_submit": true,
+        "persona_capability_snapshot": true
+      },
+      "guidance_for_schema_ref": true,
+      "separates_effective_requestable_unknown_or_degraded": true,
+      "legacy_and_unavailable_operable_guidance": true,
+      "has_own_recall_guidance": true,
+      "original_work_ref_present": true
+    },
+    "verification_commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py integrations/openclaw/test_persona_agent_sync.py services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+        "exit_code": 0,
+        "result": "121 passed, 4 skipped in 22.19s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py",
+        "exit_code": 0,
+        "result": "126 passed in 125.43s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py",
+        "exit_code": 0,
+        "result": "95 passed in 91.60s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py services/control-plane/bff/tests/test_risk_runtime_capability.py",
+        "exit_code": 0,
+        "result": "21 passed in 25.05s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_trading_persona_agent_adapter.py",
+        "exit_code": 0,
+        "result": "8 passed in 5.71s"
+      },
+      {
+        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test",
+        "exit_code": 0,
+        "result": "24 passed, 0 failed; tsc --noEmit clean"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check",
+        "exit_code": 0,
+        "result": "storage_manifest passed (389 entries, 0 failures; bounded=39, unbounded=19, unreviewed=331), test inventory ok, git diff --check exit 0"
+      }
+    ]
   },
   "unavailable_prerequisites": [
     {
