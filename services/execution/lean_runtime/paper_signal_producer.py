@@ -3298,15 +3298,28 @@ class PaperSignalProducer:
         return binding if binding.get("status") in {"active", "paused"} else None
 
     @staticmethod
+    def _operator_paused_source(source):
+        metadata = source.get("metadata") or {}
+        window = metadata.get("operator_pause_window") or {}
+        admission_reason = (metadata.get("session_admission") or {}).get("reason_code")
+        return (source.get("status") == "paused" and source.get("deployment_mode") == "paper"
+                and not source.get("replacement_binding_id")
+                and not _is_trader_servant_paper_book_binding(source)
+                and window.get("reason_code") == "operator_requested_pause"
+                and bool(window.get("paused_at")) and not window.get("resumed_at")
+                and admission_reason in {None, "operator_requested_pause"})
+
+    @staticmethod
     def _hold_deadline_reached(source, pending, now):
-        if source.get("status") != "retired":
+        retired = source.get("status") == "retired"
+        if not retired and not PaperSignalProducer._operator_paused_source(source):
             return False
         plan = pending["plan"]
         # The index uses the source bar day; records use the later decision
         # clock. Either bound can win after late data or a long market holiday.
         return (now >= parse_ts(plan["decision_time"]) + timedelta(days=29)
                 or (now.astimezone(TAIPEI_TZ).date() - date.fromisoformat(plan["decision_day"])).days >= PENDING_DISCOVERY_DAYS - 1
-                or now >= parse_ts(source["retired_at"]) + timedelta(days=PENDING_DISCOVERY_DAYS - 1))
+                or (retired and now >= parse_ts(source["retired_at"]) + timedelta(days=PENDING_DISCOVERY_DAYS - 1)))
 
     def _hold_paused(self, source, destination, now, store, decision_ids=None):
         """Hold without settlement writes, except the explicit bounded-retention close.
@@ -3316,19 +3329,38 @@ class PaperSignalProducer:
         """
         for did in (decision_ids if decision_ids is not None else self._pending_ids(source, now, store)):
             pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
-            if not isinstance(pending, Mapping) or store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX):
+            if not isinstance(pending, Mapping):
                 continue
+            existing = store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX)
+            if existing:
+                if existing.get("status") == STATUS_EXPIRED and isinstance(pending.get("decision_out"), Mapping):
+                    journey = self._decision_journey(store, source, pending)
+                    self._emit_decision_state(store, did, journey)
+                    self._emit_decision_state(store, did, journey, existing)
+                continue
+            standalone = source.get("status") != "retired" and self._operator_paused_source(source)
             self.settlement_waits.append({"binding_id": source["binding_id"], "decision_id": did,
-                "target_open": pending["plan"]["execution_target_bar_start"], "reason": "successor_paused"})
+                "target_open": pending["plan"]["execution_target_bar_start"],
+                "reason": "operator_paused_hold" if standalone else "successor_paused"})
             if not self._hold_deadline_reached(source, pending, now):
                 continue
+            if standalone:
+                window = (source.get("metadata") or {})["operator_pause_window"]
+                covered = (operator_pause_covers_target(pending, window)
+                           and parse_ts(pending["plan"]["execution_target_bar_start"]) <= now)
+                context = {"reason": "operator_paused" if covered else "held_past_retention",
+                           "hold_reason": "operator_paused_hold",
+                           "operator_pause_window": dict(window)}
+            else:
+                context = {"reason": "held_past_discovery_window",
+                    "retired_at": source["retired_at"], "retired_binding_id": source["binding_id"],
+                    "replacement_binding_id": destination["binding_id"],
+                    "release_binding": self._lifecycle_binding(destination)}
             settled = store.put_decision_record(did + SETTLEMENT_RECORD_SUFFIX, {
                 **pending, "status": STATUS_EXPIRED, "fill": None,
-                "reason": "held_past_discovery_window", "expired_at": now.isoformat(),
+                "expired_at": now.isoformat(),
                 "target_day": pending["plan"]["target_day"],
-                "retired_at": source["retired_at"], "retired_binding_id": source["binding_id"],
-                "replacement_binding_id": destination["binding_id"],
-                "release_binding": self._lifecycle_binding(destination),
+                **context,
             })
             if isinstance(pending.get("decision_out"), Mapping):
                 journey = self._decision_journey(store, source, pending)
@@ -3422,7 +3454,7 @@ def fetch_eligible_paper_bindings(
     discovery_snapshot: list[Any] | None = None,
     include_paused_for_acceptance: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch active paper bindings, recent retirees and reachable paused successors.
+    """Fetch active paper bindings, retirees, paused successors and operator holds.
 
     Production isolates retired read failures. Read-only acceptance may require
     complete retirement discovery so a partial read cannot become a false pass.
@@ -3497,9 +3529,11 @@ def fetch_eligible_paper_bindings(
     children = {(b.get("metadata") or {}).get("replacement_parent_binding_id"): b["binding_id"]
                 for b in summaries.values() if (b.get("metadata") or {}).get("replacement_kind") == "forward"}
     details = {b["binding_id"]: b for b in hydrated}
+    lineage_ids = set()
 
     def hydrate_lineage(summary, seen):
         bid = summary["binding_id"]
+        lineage_ids.add(bid)
         if bid in seen:
             raise ValueError("cyclic forward binding lineage")
         if bid not in details:
@@ -3532,12 +3566,24 @@ def fetch_eligible_paper_bindings(
             log.warning("Skipping retired paper binding %s: %s", binding.get("binding_id"), exc)
             if require_retired_complete:
                 raise ValueError("retired paper binding discovery incomplete") from exc
-    if include_paused_for_acceptance:
-        for binding in summaries.values():
-            if binding.get("status") == "paused" and binding.get("deployment_mode") == "paper":
+    for binding in summaries.values():
+        standalone_hold = (binding["binding_id"] not in lineage_ids
+                           and PaperSignalProducer._operator_paused_source(binding)
+                           and not children.get(binding["binding_id"]))
+        if standalone_hold or (include_paused_for_acceptance and
+                binding.get("status") == "paused" and binding.get("deployment_mode") == "paper"):
+            try:
                 detail = details.get(binding["binding_id"]) or _hydrate(binding)
-                if detail not in hydrated:
+                if detail not in hydrated and (include_paused_for_acceptance or
+                        PaperSignalProducer._operator_paused_source(detail)):
                     hydrated.append(detail)
+                    if discovery_snapshot is not None:
+                        discovery_snapshot.append(detail)
+            except Exception:
+                # A missing hold must not silently lose its records to the TTL.
+                if raise_on_error or include_paused_for_acceptance:
+                    raise
+                log.warning("Failed to fetch operator-paused paper binding %s", binding["binding_id"])
     return hydrated
 
 
