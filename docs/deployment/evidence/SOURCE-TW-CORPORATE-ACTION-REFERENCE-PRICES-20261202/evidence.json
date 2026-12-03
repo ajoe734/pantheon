@@ -5,8 +5,8 @@
   "prior_draft_owner": "Codex",
   "prior_draft_reviewer": "Claude2",
   "rework_id": "DEC03_8298_CONNECTOR_CONTRACT_TEST_REWORK",
-  "updated_at": "2026-12-03T02:27:30Z",
-  "status": "B1+B2+B3 (including post-SQLite publication-mark preservation and idempotent recovery) and Human/Ops-admitted connector-contract test alignments (59 definitions, 40 configured connectors, 33 current-revision bindings preserving 32 pre-change assertion and existing read-cost import) implemented and verified offline; ready for Smoke CI and independent Codex2 review; source disabled; operator hold on collector install/backfill and 3-day hosted proof preserved",
+  "updated_at": "2026-12-03T02:50:30Z",
+  "status": "B1+B2+B3, admitted connector-contract test alignments (59/40/33 preserving 32 pre-change & read-cost import), and config.py dual-import spider fix verified offline; CI run 47020132662 passed Commit trailers, Runtime mirror guard, Test inventory guard, all 4 Service suites, both Test sweep shards, and 3822/3825 source_ingestion tests (shards 1/2/3 zero failures); blocked on Human/Ops artifact-contract admission for 1 remaining out-of-scope test file (services/source_ingestion/tests/test_scheduled_connector.py) whose _admission_bundle_files helper synthesizes generic daily-bar rows without official corporate-action provenance for collector-tw-corporate-actions; source disabled; operator hold preserved",
   "pr": "https://github.com/ajoe734/pantheon/pull/8298",
   "delivery": {
     "merged": false,
@@ -170,11 +170,18 @@
       "terminal_output_sha256": "2756a9ad6dd539e58d2e99cb6411b52d8c47bdd431a83e810b5c55195010d712 / b58748f5b0ef91e5e8ce3a9b23917b925fa5e243a4425121803f319aed835f59"
     },
     {
-      "name": "B1+B2+B3+pubmark-preserve batch 2: complete collector test suite",
+      "name": "CI shard-0 dual-import fix: test_collector_outcome_truth + test_tw_corporate_action_intake (no PYTHONPATH)",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_tw_corporate_action_intake.py -q",
+      "exit_code": 0,
+      "result": "140 passed in 23.28s (previously 2 failed on CI run 47020132662 shard 0 when deploy.collector.collector_stack.config patched collector_stack.runner with deploy.collector.collector_stack.spiders)",
+      "terminal_output_sha256": "5269a2549b2c7c1cb0282bc57f6cc00c6d7d934942f21672c1202efd699bb02a"
+    },
+    {
+      "name": "B1+B2+B3+config-fix batch 2: complete collector test suite",
       "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q",
       "exit_code": 0,
-      "result": "374 passed, 6 skipped in 34.22s",
-      "terminal_output_sha256": "a064a2981067362d065088b134af55dc7cab4d16557351d1b190ef4a9e8da370"
+      "result": "374 passed, 6 skipped in 33.20s",
+      "terminal_output_sha256": "fc56e4ebb76ff4ad969fe2dc7bf174d0203fe687008709b3070af33401195b8c"
     },
     {
       "name": "B1+B2+B3+pubmark-preserve batch 3: collector bundle connector contracts",
@@ -239,7 +246,13 @@
       "id": "B4_CI_SCOPE",
       "status": "resolved_pending_review",
       "owner": "Antigravity (aligned after Human/Ops artifact-contract admission) / Codex2 (independent review)",
-      "reason": "Human/Ops admitted test_source_management_import.py and test_reconcile_tolerates_newer_state.py into the task artifact contract. Updated exact counts for the added default collector-tw-corporate-actions connector (59 code definitions, 40 hosted-shaped configured connectors, 33 current-revision bindings and readback snapshots) while preserving the historical PRE_CHANGE_REVISION 32-binding assertion, named identity/behavior tests, and test_source_registry_read_cost.py's existing import (27 passed, 0 failed)."
+      "reason": "Human/Ops admitted test_source_management_import.py and test_reconcile_tolerates_newer_state.py into the task artifact contract. Updated exact counts for the added default collector-tw-corporate-actions connector (59 code definitions, 40 hosted-shaped configured connectors, 33 current-revision bindings and readback snapshots) while preserving the historical PRE_CHANGE_REVISION 32-binding assertion, named identity/behavior tests, and test_source_registry_read_cost.py's existing import (27 passed, 0 failed; CI run 47020132662 shards 1/2/3 all 0 failures)."
+    },
+    {
+      "id": "B5_CI_SCHEDULED_ADMISSION_FIXTURE",
+      "status": "blocked_waiting_human_ops",
+      "owner": "Human/Ops (artifact-contract admission)",
+      "reason": "Remaining 1/3825 failure in Smoke acceptance CI run 47020132662/job/143959822160 (reproduced locally: 1 failed, 73 passed, 1 skipped in test_scheduled_connector.py): services/source_ingestion/tests/test_scheduled_connector.py::test_full_collector_steady_tick_from_default_desired_state_pulls_every_admitted_source. Its out-of-scope helper _admission_bundle_files (lines 2033-2053) falls back to generic daily-bar rows (url=https://example.test/..., symbol/trade_date/close) for collector-tw-corporate-actions without official TWSE/TPEx provenance (https://www.twse.com.tw/..., response_sha256, venue, action_type, effective_date, action_id), so fail-closed CollectorBundleAdapter rightly raises SourceEvidenceError('invalid official corporate-action provenance'). Same precedent as TW-SUSPENSION-HOLIDAYS-INTAKE-20261115 at lines 2044-2051. Requires Human/Ops artifact-contract admission for services/source_ingestion/tests/test_scheduled_connector.py."
     }
   ],
   "residual_findings": [
@@ -263,6 +276,13 @@
       "owner": "cb4f6795",
       "finding": "TPEx ETF split/reverse-split tables are verified empty for 2024-11-11..2026-12-02; future positive TPEx ETF records and additional preview/issuer prose formats remain to be validated when published.",
       "disposition": "Verified empty for validated range; explicit fail-closed parser guards stay in place with no false complete-future-format claim."
+    },
+    {
+      "id": "R4",
+      "class": "RC4",
+      "owner": "delivery-ci",
+      "finding": "Advisory fail-open Build-input reader inventory guard (scripts/test_auto_deploy_dev_pair.py) flags 10 new runtime-store directory scan sites added by B2 pruning in collector_bundle.py (8) and market_data_storage.py (2).",
+      "disposition": "Advisory step (continue-on-error: true per CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202) passes Smoke acceptance; inventory refresh belongs to docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json owner."
     }
   ],
   "hosted_acceptance": {
@@ -278,6 +298,7 @@
     "probe_test": "Offline test requires all three positive events, proves fail before 6669 evidence and success after, and verifies database mtime/size unchanged. Not hosted evidence."
   },
   "acceptance_remaining": [
+    "Human/Ops artifact-contract admission for out-of-scope services/source_ingestion/tests/test_scheduled_connector.py (_admission_bundle_files lines 2033-2053) so Smoke acceptance passes 3825/3825",
     "Green required Branch CI Gate checks (including Smoke acceptance) on the new PR #8298 head and independent Codex2 review of exact B1+B2+B3+connector-contract-test head",
     "Coordinator relay/acknowledgement of frozen consumer contract from 2dc972b7, 77b586b6, and 5724fc3b before merge",
     "Separate explicit operator hold: collector install/backfill, first serving Root, known-instance read-only probe, three trading days without dead letters"
