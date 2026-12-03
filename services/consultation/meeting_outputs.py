@@ -1331,7 +1331,65 @@ def select_action_source(ref: Mapping[str, Any], available: Sequence[Mapping[str
     return source_identity(next(iter(unique.values())))
 
 
-def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str) -> dict:
+def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
+                            env: Mapping[str, str], *, persona_reader: bool) -> None:
+    """Check frozen Search provenance at its existing tenant-scoped Source owner.
+
+    Minutes remain immutable. Neither an excerpt's wording nor absence of test
+    flags in an old case proves that its upstream record is eligible.
+    """
+    from services.knowledge.evidence.models import KnowledgeObject
+    from services.search.filters import is_test_origin_record
+
+    sid = item.get("source_id")
+    if not isinstance(sid, str) or not sid or not item.get("evidence_bundle_id"):
+        raise ValueError("search_source_identity_unavailable")
+    key = ("search_source", tenant, sid)
+    if key not in cache:
+        if sum(isinstance(k, tuple) and k[0] == "search_source" for k in cache) >= 64:
+            raise ValueError("search_source_read_budget_exceeded")
+        try:
+            base = next((env[k].strip() for k in ("PANTHEON_SOURCE_INGEST_API_URL",
+                "PANTHEON_SOURCE_INGEST_URL", "SOURCE_INGEST_URL") if env.get(k, "").strip()), "")
+            keys = (("PERSONA_SOURCE_INGEST_SERVICE_TOKEN", "PERSONA_POOL_SOURCE_READ_TOKEN")
+                    if persona_reader else ("PANTHEON_SOURCE_INGEST_SERVICE_TOKEN", "SOURCE_INGEST_SERVICE_TOKEN"))
+            token = next((configured_service_token(k, env) for k in keys
+                          if env.get(k, "").strip() or env.get(k + "_FILE", "").strip()), "")
+            if not base or not token:
+                raise ValueError("search_source_owner_unconfigured")
+            request = urllib.request.Request(base.rstrip("/") + "/api/source-ingest/evidence/knowledge-objects/"
+                + urllib.parse.quote(sid, safe=""), headers={"Authorization": "Bearer " + token,
+                "X-Tenant-Id": tenant, "Accept": "application/json"}, method="GET")
+            with urllib.request.urlopen(request, timeout=10) as response:
+                raw = response.read(1048577)
+            if len(raw) > 1048576:
+                raise ValueError("search_source_response_budget_exceeded")
+            saved = KnowledgeObject.from_dict(json.loads(raw)["knowledge_object"])
+            if saved.knowledge_object_id != sid or saved.tenant_id != tenant:
+                raise ValueError("search_source_scope_mismatch")
+            cache[key] = saved
+        except urllib.error.HTTPError as exc:
+            cache[key] = ValueError(f"search_source_owner_http_{exc.code}")
+        except ValueError as exc:
+            # Only our fixed reasons may reach the public case, never JSON/error bodies.
+            cache[key] = ValueError(str(exc) if str(exc).startswith("search_source_")
+                                    else "search_source_owner_invalid_response")
+        except Exception:
+            cache[key] = ValueError("search_source_owner_unavailable")
+    saved = cache[key]
+    if isinstance(saved, Exception):
+        raise saved
+    if saved.evidence_bundle_id != item["evidence_bundle_id"]:
+        raise ValueError("search_source_bundle_mismatch")
+    if is_test_origin_record(saved):
+        raise ValueError("test_source_forbidden")
+    if "public" not in saved.access_scope or saved.persona_scope or saved.workspace_scope:
+        raise ValueError("private_source_forbidden")
+
+
+def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str, *,
+                          source_cache: dict | None = None, env: Mapping[str, str] | None = None,
+                          persona_reader: bool = False) -> dict:
     """The frozen shared case, never a live URL, private bank or prior submitted note."""
     if meeting.get("tenant_id") != tenant:
         raise ValueError("meeting_source_scope_mismatch")
@@ -1359,6 +1417,9 @@ def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str)
     excerpt = str(item.get("excerpt") or "")
     if not excerpt or excerpt in {item_id, item.get("source_id")}:
         raise ValueError("meeting_source_content_missing")
+    if item.get("source_owner") == "search" or item.get("kind") == "search_excerpt":
+        _archived_search_source(item, tenant, {} if source_cache is None else source_cache,
+                                os.environ if env is None else env, persona_reader=persona_reader)
     ref = {"kind": "meeting_case_item", "artifact_id": item_id, "checksum": case["digest"],
            "meeting_id": meeting["meeting_id"], "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
     if case.get("case_file_id"):
@@ -1401,7 +1462,7 @@ def validate_return_source(ticket: Mapping[str, Any], review: Mapping[str, Any],
 
 def _source_meeting(mid: str, tenant: str, cache: dict) -> dict:
     if mid not in cache:
-        if len(cache) >= 8:
+        if sum(isinstance(k, str) for k in cache) >= 8:
             raise ValueError("source_meeting_read_budget_exceeded")
         try:
             from services.consultation.client import ConsultationServiceClient
@@ -1462,7 +1523,8 @@ def _note_meeting_sources(note: Mapping[str, Any], ticket: Mapping[str, Any], te
         candidates, rejected = [], []
         for source in meetings:
             try:
-                candidates.append(public_meeting_source(source, ref.get("artifact_id"), tenant))
+                candidates.append(public_meeting_source(source, ref.get("artifact_id"), tenant,
+                                                        source_cache=cache))
             except ValueError as exc:
                 rejected.append(str(exc))
         try:

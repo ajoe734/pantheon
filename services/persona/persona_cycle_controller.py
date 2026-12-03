@@ -1655,7 +1655,8 @@ class CycleOwners:
                 raise ValueError("unsupported_evidence_reference")
             from services.consultation.meeting_outputs import public_meeting_source
             meeting = self._action_meeting(persona, meeting_id, {} if cache is None else cache)
-            return public_meeting_source(meeting, ref, persona["tenant_id"])
+            return public_meeting_source(meeting, ref, persona["tenant_id"], source_cache=cache,
+                                         env=self.env, persona_reader=True)
         if not isinstance(ref, dict):
             raise ValueError("unresolved_source_reference")
         if ref.get("tenant_id") and ref["tenant_id"] != persona["tenant_id"]:
@@ -2073,7 +2074,8 @@ class CycleOwners:
             for item in items[:8]:
                 ref = item.get("item_id")
                 try:
-                    result["evidence_refs"].append(public_meeting_source(meeting, ref, persona["tenant_id"]))
+                    result["evidence_refs"].append(public_meeting_source(meeting, ref, persona["tenant_id"],
+                        source_cache=source_cases, env=self.env, persona_reader=True))
                 except ValueError as exc:
                     result["unavailable"].append({"source_ref": ref, "reason": str(exc)})
             if len(items) > 8:
