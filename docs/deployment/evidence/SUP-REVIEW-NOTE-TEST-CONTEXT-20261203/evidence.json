@@ -11,7 +11,7 @@
   "delivery": {
     "repository": "ajoe734/pantheon",
     "branch": "task/SUP-REVIEW-NOTE-TEST-CONTEXT-20261203",
-    "base_sha": "b2aa279afeb7f8bb4ec9304b4e2c0458f4a0fc81",
+    "base_sha": "50559ed95bca2a43ce5fd892f56b53a8185bae4d",
     "scope": "Development tooling shared rejection-note classifier predicate, focused regression/replay tests, WP4.3 register update, and task evidence. Source review pending; no live command-runtime promotion or operational acceptance performed."
   },
   "implementation": [
@@ -19,7 +19,7 @@
     "Evaluate each marker occurrence independently on read so any unexcused occurrence in a mixed note still revokes approval non-resumably.",
     "Preserve prior #8166 local-negation behavior verbatim (_NEGATED_MARKER_PREFIX_RE on text[:start]; the internal 'not' in 'do not merge' is never in the prefix).",
     "Extract each occurrence's local clause bounded by line/sentence/semicolon/pipe delimiters, splitting leading contrast conjunctions (but, however, so, therefore, yet, instead, otherwise) only before the marker so earlier commentary cannot excuse a later directive and trailing hold adverbs (such as 'yet') cannot be truncated off the suffix.",
-    "Excuse a marker occurrence only when the clause has no directive introducer, imperative hold/state-mutation verb (apply, keep, set, retain, leave, maintain, enforce, mark, flag, add on markers, etc.), live PR/head/branch/commit target, or hold condition (until, unless, pending, awaiting, missing, active, failed, without <requirement>, etc.) AND carries narrowly verified descriptive context: (1) tight quotation/backtick mention with an explicit commentary/testing cue or descriptive post-noun predicate, (2) verified descriptive test/marker noun phrase without imperative or live-target framing, or (3) compact item inside an explanatory/test enumeration whose full remaining clause suffix is positively validated (allowing only compact benign list items, a single list head noun, or a narrowly verified test/replay scope phrase such as 'without a recent cap', while rejecting comma-spliced directives after closed lists).",
+    "Require positive full-clause validation of both the entire prefix and the entire remaining suffix (in addition to directive-signal, live-target, and hold-condition guards) for every non-negated exception: (1) verified quotations and unquoted test/marker noun phrases must fullmatch either a pure subject determiner prefix plus a safe descriptive predicate to end-of-clause, a benign descriptive subject/verb prefix (with singular/plural agreement and no subjectless base-form imperatives) plus safe trailing scope/quoted-series modifiers to end-of-clause, or narrow log-recorded-in-test-fixture / test-added forms, preventing partial descriptive suffixes from excusing unknown imperatives ('Follow...', 'Honor...') or binding assertions ('... is binding.'); (2) explanatory/test enumerations positively validate both the prefix before the list introducer and the full remaining clause suffix (rejecting unknown imperative/binding tokens and internal articles in list items as well as comma-spliced directives).",
     "Keep conservative fail-closed revocation whenever an instruction cannot be ruled out; retain all exact-head, cross-family, ordering, actor, and terminal invariants and the PR #8304 task-scoped audit spool in load_approval_record.",
     "Add no new approval path, schema, periodic job, or persistent writer."
   ],
@@ -88,43 +88,54 @@
     },
     "sequence_replay": "test_replay_approval_commentary_genuine_rejection_and_later_reapproval and test_replay_imperative_and_mixed_holds_revoke_and_require_reapproval replay initial independent approval -> recorded #8304 commentary note -> genuine/imperative/trailing-directive non-resumable rejection notes (+ ignored integration_resumed) -> later independent reapproval across rotated activity logs, confirming parity between full stream_logical_activity and task-scoped load_approval_record plus exact-head, cross-family/actor, ordering, and terminal invariants.",
     "review_remediation_controls": {
-      "reopened_head": "d13d06f80c3639734fa122f9a2d3d02a82a9c554",
+      "reopened_heads": [
+        "d13d06f80c3639734fa122f9a2d3d02a82a9c554",
+        "b5fcbf98c514adbd4b3c2ea29c84cf10e959a3f8"
+      ],
       "control_commits": [
         "7f6aaa6fc6e887f9aefd7ad63ebc981b35219ff1",
-        "b2aa279afeb7f8bb4ec9304b4e2c0458f4a0fc81"
+        "b2aa279afeb7f8bb4ec9304b4e2c0458f4a0fc81",
+        "50559ed95bca2a43ce5fd892f56b53a8185bae4d"
       ],
       "preserved_directive_cases": [
         "Apply the do-not-merge marker to PR #8312 until CI passes.",
         "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
         "Set the \"do-not-merge\" state for this PR until CI passes.",
-        "Tests cover approval, reopen, and do not merge pending independent review."
+        "Tests cover approval, reopen, and do not merge pending independent review.",
+        "Follow the \"do-not-merge\" marker in the prior review summary.",
+        "Honor the do-not-merge marker in the prior review summary.",
+        "The do-not-merge marker in the prior review summary is binding."
       ],
-      "result": "All four directive cases return _is_rejection_note=True on both control commits and on the remediated head, revoking approval non-resumably (revoked=True, allow_merge=False, reason=approval_revoked, integration_resume_error non-empty) while the recorded #8304 commentary note stays non-revoking."
+      "result": "All seven directive cases return _is_rejection_note=True on all control commits and on the remediated head, revoking approval non-resumably (revoked=True, non_resumable_revocation=True, allow_merge=False, reason=approval_revoked, integration_resume_error non-empty, ignored integration_resumed) while the recorded #8304 commentary note stays non-revoking."
     }
   },
   "verification": [
     {
-      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
       "exit_code": 0,
-      "result": "Checkout-scoped editable distribution provisioned and verified from foreign cwd without PYTHONPATH."
+      "result": "Checkout-scoped editable distribution verified from foreign cwd without PYTHONPATH."
     },
     {
       "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_common.py scripts/git/test_task_review_merge_gate.py scripts/git/test_canonical_review_check.py",
       "exit_code": 0,
-      "result": "328 passed, 285 subtests passed in 36.54s"
+      "result": "328 passed, 327 subtests passed"
     },
     {
       "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k resume_integration",
       "exit_code": 0,
-      "result": "5 passed, 549 deselected, 6 subtests passed in 1.64s"
+      "result": "5 passed, 549 deselected, 6 subtests passed"
     },
     {
       "command": "timeout 180s .venv-pantheon/bin/python3 -m unittest scripts.test_ai_status.ReviewApprovedWorkflowTests -q",
       "exit_code": 0,
-      "result": "176 tests passed in 2.732s"
+      "result": "176 tests passed"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m py_compile scripts/git/task_review_merge_gate.py scripts/git/test_task_review_merge_gate.py",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/SUP-REVIEW-NOTE-TEST-CONTEXT-20261203/evidence.json >/dev/null",
       "exit_code": 0
     },
     {
