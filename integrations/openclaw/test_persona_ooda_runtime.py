@@ -183,11 +183,15 @@ def test_brokered_prompt_names_the_tools_and_has_no_json_reply_contract():
 def test_brokered_prompt_teaches_original_work_and_consult_request_fields_without_quota():
     p = rt.build_brokered_cycle_prompt({"persona_id": "persona-crypto", "mandate": "m"}, {"pool": {}})
     for needle in ("original question or work", "meeting_type", "MT-2", "question", "case_file_item_ids",
-                   "request_input", "kind=no_action", "never cite private memory"):
+                   "request_input", "kind=no_action", "never cite private memory",
+                   "Trade Journal review", "only real Research tickets can use meeting_action.request_input",
+                   "continue_ticket_id", "continue_series=true", "state=submitted", "not yet adopted",
+                   "pending lessons including >=3 never auto-open a meeting"):
         assert needle in p, needle
     lowered = p.lower()
     assert "at least one meeting" not in lowered and "must propose a meeting" not in lowered
     assert "no meeting is required" in lowered
+    assert len(p.encode("utf-8")) < rt.TURN_INPUT_BYTES_BUDGET
 
 
 def test_brokered_prompt_requires_own_bank_recall_before_first_proposal_and_keeps_facts_and_mental_model_optional():
