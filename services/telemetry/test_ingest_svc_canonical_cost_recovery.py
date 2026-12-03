@@ -157,6 +157,61 @@ class CompletePaperAccountHistoryTest(unittest.TestCase):
                 )
                 self.assertEqual(replay._fill_count, len(history['events']))
                 self.assertAlmostEqual(replay._cash, case['expected_cash'], places=6)
+                self.assertAlmostEqual(replay._total_costs, case['expected_total_costs'], places=6)
+                self.assertAlmostEqual(replay._realized_pnl, case['expected_realized_pnl'], places=6)
+                self.assertAlmostEqual(
+                    replay._realized_pnl - replay._total_costs,
+                    case['expected_net_realized'],
+                    places=6,
+                )
+
+    def test_closed_segment_known_cost_retains_explicit_fee_against_control(self):
+        import copy
+        from services.execution.lean_runtime.paper_runtime import (
+            PaperExecutionAlgorithm, paper_account_identity,
+        )
+        qh = self.fixture.hosted_closed_segment_fixtures()['rt-ad81501b']
+        results = {}
+        for variant, omit_idx in (('control', None), ('mixed_fallback', 1)):
+            bindings = copy.deepcopy(qh['bindings'])
+            fills = copy.deepcopy(qh['fills'])
+            snap = copy.deepcopy(qh['snapshot'])
+            for i in range(4):
+                fills[i]['metadata']['fee'] = 0.0
+                fills[i]['metadata']['tax'] = 0.0
+                fills[i]['metadata']['ledger_cash'] -= 7.0
+            fills[0]['metadata']['fee'] = 7.0
+            snap['metrics']['cash'] -= 7.0
+            snap['metrics']['pnl'] -= 7.0
+            if omit_idx is not None:
+                del fills[omit_idx]['metadata']['fee']
+                del fills[omit_idx]['metadata']['tax']
+            def _src(*_a, **_kw):
+                raise AssertionError('legacy partial reader must never be used')
+            _src.paper_account_snapshot = lambda _ids, _tenant, r=list(fills) + [snap]: {
+                'complete': True, 'events': r,
+            }
+            history = CanonicalFillHistoryReader(_Empty(), _src).complete_paper_account_history(
+                bindings[-1], bindings,
+            )
+            self.assertTrue(history['complete'], (variant, history))
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                paper_account_identity(bindings[-1]),
+                history['binding_lineage'],
+                history['events'],
+                history['initial_cash'],
+                pnl_snapshots=history.get('pnl_snapshots'),
+            )
+            results[variant] = replay
+        for variant, replay in results.items():
+            with self.subTest(variant=variant):
+                self.assertAlmostEqual(replay._cash, 88667.09, places=6)
+                self.assertAlmostEqual(replay._total_costs, 84.91, places=6)
+                self.assertAlmostEqual(replay._realized_pnl, 1730.0, places=6)
+                self.assertAlmostEqual(replay._realized_pnl - replay._total_costs, 1645.09, places=6)
+                self.assertEqual(replay._fill_count, 7)
+        self.assertEqual(results['control']._verified_closed_segments, [])
+        self.assertEqual(results['mixed_fallback']._verified_closed_segments, ['rb-3823397e'])
 
     def test_closed_segment_refusals_and_agora_unfunded_path(self):
         import copy

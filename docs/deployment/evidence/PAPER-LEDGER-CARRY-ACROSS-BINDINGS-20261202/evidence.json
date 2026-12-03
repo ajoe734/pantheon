@@ -4,12 +4,12 @@
   "reviewer": "Claude",
   "register_class": "RC2",
   "coordination_owner": "persona-loop owner 77b586b6",
-  "implementation_stage": "generation_5_closed_ancestor_segment_ready_for_independent_review",
+  "implementation_stage": "generation_6_closed_segment_known_cost_ready_for_independent_review",
   "delivery": {
-    "source": "Generation 5 adds verified closed retired-ancestor segment support for legacy no-cost cash-share fills and closed stock-future round trips across runtime adoption, Telemetry complete_paper_account_history, RuntimeSummaryProjectionStore, and acceptance/probes/paper-ledger-carry-across-bindings, plus paper_account metadata on post-rebuild pnl_snapshot emission. Generations 1-3 are merged; Generation 5 requires a fresh exact-head Claude review and canonical integration.",
-    "anchor": "52441e042",
+    "source": "Generation 6 retains explicitly recorded non-negative fee/tax components across verified closed retired-ancestor segments in PaperExecutionAlgorithm._verify_closed_ancestor_segment and _replay_account_fills (preserving cash, holdings, net realized PnL, reconciliation, and refusal boundaries without inventing missing costs), adds an independent recorded-cost check to acceptance/probes/paper-ledger-carry-across-bindings, and extends targeted proofs to independently compare the known-cost control vs mixed-cost closed-segment fallback. Prior PRs #8274, #8302, #8311, and #8328 are merged; Generation 6 requires a fresh exact-head Claude review and canonical integration.",
+    "anchor": "f3d6088a6",
     "merged": false,
-    "hosted": "Generation 5 has no deployment or hosted acceptance receipt. No hosted ledger edits, hand replay, or live hosted reads were performed by this worker.",
+    "hosted": "Generation 6 has no deployment or hosted acceptance receipt. No hosted ledger edits, hand replay, or live hosted reads were performed by this worker.",
     "no_hosted_mutation_performed": true,
     "source_anchors": [
       "4e1077f0d",
@@ -25,7 +25,8 @@
       "a39f8a946",
       "1b81decf9baef8d5a4910f7134d26e57daf3c5e8",
       "9880fb936",
-      "52441e042"
+      "52441e042",
+      "f3d6088a6"
     ],
     "previous_delivery": {
       "pr": 8274,
@@ -48,6 +49,13 @@
       "merge_commit": "a4dd368cee1409399a065959caab7316184a24e5",
       "status": "merged",
       "hosted_acceptance": "pending; retained by existing owner"
+    },
+    "prior_generation_5": {
+      "pr": 8328,
+      "approved_head": "b0a9ed1ddef5e058046e9e5ef5ea02221c91e4d3",
+      "merge_commit": "5ff4dc224ded3125d9680e28190fb2c5259fdc78",
+      "status": "merged",
+      "hosted_acceptance": "pending; superseded for known-cost retention by generation 6"
     }
   },
   "implemented": [
@@ -730,5 +738,70 @@
     ],
     "review_required": "Fresh exact-head independent review by Claude (different model family from Antigravity).",
     "hosted_obligations": "Unchanged three-account signed fill/count/holdings reconciliation (rt-3b65a843, rt-3252fa75, rt-ad81501b), Agora rb-95ca4efd unfunded adoption, BFF trading-pulse and portfolio-book readbacks, and next natural binding replacement continuity after an authorized publish cut and Root deployment. Owned by RC2 persona-loop owner 77b586b6; no hosted mutation performed."
+  },
+  "known_cost_rework_20261203": {
+    "generation": 6,
+    "owner": "Antigravity",
+    "reviewer": "Claude",
+    "reopened_candidate": "b0a9ed1ddef5e058046e9e5ef5ea02221c91e4d3",
+    "reopened_pr_merge": "5ff4dc224ded3125d9680e28190fb2c5259fdc78",
+    "source_base": "9667cf40c",
+    "anchor": "f3d6088a650f06a926b799d582d6aa65ce2a9205",
+    "dispatch_evidence": {
+      "path": "/tmp/pantheon-delivery-audit-20261201/pr8328-b0a9ed1dd-known-legacy-cost-counterexample-20261203.json",
+      "sha256": "3d4446ae3d4d0c38a720234e48ef564bba0688d6559bb46090d12ea23259b6a1",
+      "reproduced_before_fix": "On HEAD 9667cf40c, control (all cost fields present, fee=7.0 on fill 1) yielded total_costs=84.91, gross_realized=1730.00, net_realized=1645.09, cash=88667.09, holdings={2330.TWSE: 6.0}, fill_count=7; omitting zero fee/tax on fill 2 dropped recorded fee=7.0 to total_costs=77.91 and gross_realized=1723.00 while probe passed tautologically."
+    },
+    "scope": "PaperExecutionAlgorithm._verify_closed_ancestor_segment and _replay_account_fills, acceptance/probes/paper-ledger-carry-across-bindings independent recorded-cost check, targeted unit/probe/telemetry/summary proofs, and this evidence manifest. No alternate writer, provider, storage-manifest edit, SQL/cursor edit, or hosted write.",
+    "contract": [
+      "During verified closed-ancestor-segment replay, every explicitly recorded non-negative finite fee and tax component in segment fill metadata is summed into known_costs instead of being discarded.",
+      "Segment replay initializes cash = snap_cash, total_costs = known_costs, and realized_pnl = (snap_cash - starting_cash) + known_costs, preserving cash, holdings, fill_count, net realized PnL (realized_pnl - total_costs == snap_cash - starting_cash), and assert_ledger_reconciliation() exactly.",
+      "Missing fee or tax keys are never invented: pure legacy no-cost segments keep known_costs = 0.0, partial fee-only/tax-only fills retain only the recorded component, and unrecorded historical cash drops stay reflected in cash and net PnL without inflating total_costs.",
+      "Closed stock-future ancestor segments (e.g., 衡岳 rt-3b65a843 rb-3516fc86 with explicit fee/tax summing to 170.17) also retain their proven recorded costs (219.06 total_costs, 15875.00 gross realized, 15655.94 net realized), matching RuntimeSummaryProjectionStore.",
+      "All existing refusal boundaries (negative/None/bool/non-finite fee or tax, open positions, cash/snapshot/count/initial_cash mismatches, active tail bindings, and non-initial segments) remain unchanged.",
+      "acceptance/probes/paper-ledger-carry-across-bindings independently sums recorded fee/tax across history['events'] and checks ledger['total_costs'] against it, preventing tautological passes if _replay_account_fills ever drops known costs."
+    ],
+    "validation": [
+      {
+        "command": "timeout 90s .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry",
+        "exit_code": 0,
+        "result": "55 passed, 77 subtests passed in 9.61s. Independently verifies all three hosted shapes (including 衡岳 total_costs=219.06, realized_pnl=15875.00), control vs mixed-cost fallback equality (84.91 / 1730.00 / 1645.09 / 88667.09), partial fee-only/tax-only retention, non-invention of unrecorded 5.0 cash drop, independent probe failure even under mocked regressed replay, RuntimeSummaryProjectionStore agreement, and fail-closed invalid cost refusals. Also pinned deterministic algo.Time on test_settled_predecessor_sell_consumed_by_successor_closes_long after 2026-12-02T09:00:00Z crossed the 24h SignalConsumer staleness wall-clock boundary. Bounded foreground batch; terminal output and exit status collected."
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py scripts/test_dev_acceptance_stage.py",
+        "exit_code": 0,
+        "result": "391 passed, 2 skipped, 1 warning, 86 subtests passed in 51.37s. Bounded foreground batch; terminal output and exit status collected. Skipped tests are not counted as passing proof."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "exit_code": 0,
+        "result": "414 passed, 47 warnings, 118 subtests passed in 56.70s. Bounded foreground batch; terminal output and exit status collected."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-gen6-storage-check.json; .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help; git diff --check",
+        "exit_code": 0,
+        "result": "Storage manifest passed=true, failures=[]; probe CLI valid; clean whitespace. No new storage writer or manifest edit."
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+        "exit_code": 1,
+        "result": "1 failed in 40.03s. Same 15 pre-existing unaudited reader sites outside this task's files (scripts/security/oss_weekly_inventory.py, services/source_ingestion/connectors/collector_bundle.py, services/source_ingestion/market_data_storage.py); zero reader-guard errors on any file modified by this task. Preserved in residual_findings; not claimed as passing."
+      }
+    ],
+    "runtime_budget": {
+      "new_jobs_emitters_writers": 0,
+      "cadence": "Unchanged: existing boot/adoption, Telemetry recovery, and read-only probe boundaries; zero extra queries, HTTP requests, or disk writes.",
+      "size_and_count": "0 additional fields, files, tables, queues, or persistent bytes; reuses existing total_costs and realized_pnl fields in the existing per-account ledger.",
+      "growth_per_day": "0 additional persistent bytes or files per day.",
+      "cap_and_cleanup": "Unchanged existing storage-manifest registration, 8 MiB/account ledger cap, <5000-row / 32 MiB history cap, and 4096-member lineage cap."
+    },
+    "residual_findings": [
+      {
+        "finding": "scripts/test_auto_deploy_dev_pair.py reader inventory guard continues to report 15 pre-existing unaudited reader sites outside this task's scope (4 in scripts/security/oss_weekly_inventory.py, 8 in services/source_ingestion/connectors/collector_bundle.py, 3 in services/source_ingestion/market_data_storage.py). Zero sites in any file modified by this task.",
+        "disposition": "Remains routed to RC1 WP1.4 pipeline owner f4c32790 and respective security/source-ingestion domain owners for governed inventory audit; no out-of-scope edits performed here."
+      }
+    ],
+    "review_required": "Fresh exact-head independent review by original reviewer Claude (different model family from Antigravity).",
+    "hosted_obligations": "Original hosted financial lifecycle checks remain unchanged and pending until an authorized Root serves this change: three-account signed fill/count/holdings reconciliation (rt-3b65a843, rt-3252fa75, rt-ad81501b), Agora rb-95ca4efd unfunded adoption, BFF trading-pulse and portfolio-book readbacks, and next natural binding replacement continuity. Owned by RC2 persona-loop owner 77b586b6; no production, hosted ledger, or capital writes performed."
   }
 }
