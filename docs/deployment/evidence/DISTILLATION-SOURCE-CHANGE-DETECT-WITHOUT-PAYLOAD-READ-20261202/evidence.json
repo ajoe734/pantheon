@@ -23,12 +23,7 @@
       "first_whole_day_on_or_above_one_second": "2027-03-01",
       "interpretation": "Capacity estimate, not a measured future date. Even the supplied best full-listing measurement triggers AC4. Pagination can bound individual statements but leaves the total listing proportional to history."
     },
-    "needed_contract": [
-      "cb4f6795 agreement to an indexed source-owned revision/change contract within the existing owner table, or an explicitly approved alternative that satisfies AC4.",
-      "Commit-safe discovery of old-append-id revisions: a bare sequence or timestamp high-water mark can skip a late-committing writer.",
-      "Deletion and eligibility-count semantics without a new table, queue, job, or cadence.",
-      "Migration/backfill, source-writer concurrency budget, rollback, and ownership of every write path."
-    ],
+    "needed_contract": ["cb4f6795 agreement to an indexed source-owned revision/change contract within the existing owner table, or an explicitly approved alternative that satisfies AC4.", "Commit-safe discovery of old-append-id revisions: a bare sequence or timestamp high-water mark can skip a late-committing writer.", "Deletion and eligibility-count semantics without a new table, queue, job, or cadence.", "Migration/backfill, source-writer concurrency budget, rollback, and ownership of every write path."],
     "agreement_evidence": "https://github.com/ajoe734/pantheon/pull/8286#issuecomment-7361925476",
     "implementation_decision": "Use the agreed nullable change_xid marker and indexed commit-safe range. The historical full-xmin listing feasibility below is rejected as a steady-state design, not delivered.",
     "status": "design_hold_resolved"
@@ -89,311 +84,55 @@
       "result": "Synthetic complete 24h window exits 0; missing inflow/revision evidence exits 1. This is helper validation only, not hosted proof."
     },
     "failed_development_batches": [
-      {
-        "command": "Initial optional-pg focused suite in temporary venv",
-        "exit_code": 1,
-        "result": "4 failed, 23 passed, 1 skipped: missing jsonschema dependency, cap error message, reused summary counter. Provisioned governed interpreter and corrected errors; final focused suite above passes."
-      },
-      {
-        "command": "First combined focused suite",
-        "exit_code": 1,
-        "result": "97 passed, 2 failed, 3 skipped: summary counter and extra ALTER expectation; fixed by resetting summary and combining nullable addition with existing lock-budgeted ALTER."
-      },
-      {
-        "command": "Two combined focused runs while separate fixture inserts held cluster snapshots",
-        "exit_code": 124,
-        "result": "Timeout; never reported passed. One later collected run was 101 passed, 1 failed, 3 skipped because an older unrelated transaction pinned xmin after the revision committed. Tests now explicitly wait until the committed revision enters the safe range; final suite passes."
-      },
-      {
-        "command": "Phase-1 1x/2x/10x budget",
-        "exit_code": 143,
-        "result": "Worker terminated its own Python after 10x end-of-baseline QueryCanceled exposed the unbounded final scan. Completed 1x/2x observations are historical only; no successful 10x result claimed for that command. Fixed physical baseline page and reran final budget to exit 0."
-      },
-      {
-        "command": "First final-budget copy",
-        "exit_code": 1,
-        "result": "Fixture copy tried to insert generated tenant column; corrected explicit column list."
-      },
-      {
-        "command": "Second final budget",
-        "exit_code": 1,
-        "result": "Inflow assertion ran while another local insert pinned xmin, so committed changes correctly deferred. Final measurement waits for safe boundary before timing the 83-change tick and records that wait separately."
-      },
-      {
-        "command": "Realistic-payload full-application startup fixture seed",
-        "exit_code": 124,
-        "result": "Timed out. Canceled the still-running task-owned PG statement after collecting the client exit; retried bounded chunks with lightweight startup payloads. Startup measurements explicitly describe that smaller payload shape."
-      },
-      {
-        "command": "First full-owner writer-budget metadata lookup",
-        "exit_code": 1,
-        "result": "Index-size lookup used the old fixture index name; corrected to source_evidence_change_xid_idx and reran the entire before/after sample to exit 0."
-      }
+      {"command": "Initial optional-pg focused suite in temporary venv", "exit_code": 1, "result": "4 failed, 23 passed, 1 skipped: missing jsonschema dependency, cap error message, reused summary counter. Provisioned governed interpreter and corrected errors; final focused suite above passes."},
+      {"command": "First combined focused suite", "exit_code": 1, "result": "97 passed, 2 failed, 3 skipped: summary counter and extra ALTER expectation; fixed by resetting summary and combining nullable addition with existing lock-budgeted ALTER."},
+      {"command": "Two combined focused runs while separate fixture inserts held cluster snapshots", "exit_code": 124, "result": "Timeout; never reported passed. One later collected run was 101 passed, 1 failed, 3 skipped because an older unrelated transaction pinned xmin after the revision committed. Tests now explicitly wait until the committed revision enters the safe range; final suite passes."},
+      {"command": "Phase-1 1x/2x/10x budget", "exit_code": 143, "result": "Worker terminated its own Python after 10x end-of-baseline QueryCanceled exposed the unbounded final scan. Completed 1x/2x observations are historical only; no successful 10x result claimed for that command. Fixed physical baseline page and reran final budget to exit 0."},
+      {"command": "First final-budget copy", "exit_code": 1, "result": "Fixture copy tried to insert generated tenant column; corrected explicit column list."},
+      {"command": "Second final budget", "exit_code": 1, "result": "Inflow assertion ran while another local insert pinned xmin, so committed changes correctly deferred. Final measurement waits for safe boundary before timing the 83-change tick and records that wait separately."},
+      {"command": "Realistic-payload full-application startup fixture seed", "exit_code": 124, "result": "Timed out. Canceled the still-running task-owned PG statement after collecting the client exit; retried bounded chunks with lightweight startup payloads. Startup measurements explicitly describe that smaller payload shape."},
+      {"command": "First full-owner writer-budget metadata lookup", "exit_code": 1, "result": "Index-size lookup used the old fixture index name; corrected to source_evidence_change_xid_idx and reran the entire before/after sample to exit 0."}
     ],
     "storage_manifest": {
       "command": "python3 scripts/check_storage_manifest.py --output <task-local-result>",
       "exit_code": 0,
       "scope_check": "Only existing source_ingest.source_evidence entry changed; no entries added/removed; bound_status/cap/RC3 owner unchanged."
+    },
+    "review_rework": {
+      "command": "timeout 240 .venv-pantheon/bin/python -m pytest services/source_ingestion/test_postgres_store.py services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py services/source_ingestion/test_pg_store.py -q",
+      "exit_code": 0,
+      "result": "80 passed, 25 skipped, 2 existing warnings in 39.45s; no PostgreSQL DSN configured for this evidence-only revision. Earlier real-PG results above are historical and were not rerun. Storage manifest checker also exits 0; raw evidence and all reproduction digests verified; retained hosted scripts compile; synthetic log verifier accepts complete proof (0) and rejects missing evidence refs (1). No hosted proof claimed."
     }
   },
   "residual_findings": [
-    {
-      "path": "services/search/pg_store.py::source_watermarks",
-      "disposition": "Known payload-wide read already recorded in the RC2 discovery register class; unchanged here. Coordinator must retain its separate ownership."
-    },
-    {
-      "path": "services/source_ingestion/pg_store.py::SourceAdmissionCache",
-      "disposition": "Coordinator retains RC2 capacity follow-up: no retention today, 1M-row memo fails closed after roughly 193 days at supplied growth; do not claim permanent capacity or a bounded source table."
-    },
-    {
-      "path": "hosted acceptance / source-ingest",
-      "disposition": "AC5 24h proof, writer fill/index validity and first/warm hosted startup remain with coordinator/source owner after first serving Root. Local 2x first baseline upper bound 1.105s is recorded, not waived."
-    }
+    {"path": "services/search/pg_store.py::source_watermarks", "disposition": "Known payload-wide read already recorded in the RC2 discovery register class; unchanged here. Coordinator must retain its separate ownership."},
+    {"path": "services/source_ingestion/pg_store.py::SourceAdmissionCache", "disposition": "Coordinator retains RC2 capacity follow-up: no retention today, 1M-row memo fails closed after roughly 193 days at supplied growth; do not claim permanent capacity or a bounded source table."},
+    {"path": "hosted acceptance / source-ingest", "disposition": "AC5 24h proof, writer fill/index validity and first/warm hosted startup remain with coordinator/source owner after first serving Root. Local 2x first baseline upper bound 1.105s is recorded, not waived."}
   ],
   "recorded_at": "2026-12-02T23:59:31.180058+00:00",
   "isolated_feasibility": {
+    "disposition": "Rejected full-xmin-listing design; raw measurements retained by immutable digest, not delivered as steady-state behavior.",
     "postgres_version": "PostgreSQL 16.15 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
     "environment": "Disposable postgres:16-alpine container; 128 MiB default shared_buffers, 1 GiB container memory limit, task-local loopback port. Not hosted, not a controller tick.",
     "shape": "201858 total / 58535 source / 58422 tenant-source rows at 1x; multiplied at 2x/10x. Each source body is 2048 bytes of distinct MD5-generated text; other records have a 640-byte body. Rows are grouped by type in each 201858-row block, not naturally interleaved as on hosted. Heap/TOAST distribution and concurrent workload differ from hosted.",
     "index_caveat": "Initial benchmark adds a hypothetical partial (evidence_tenant_id, append_id) index on source records. This is not an existing owner index or an authorized schema change. It deliberately measures an optimistic listing. Follow-up removes it and tests one full listing over 1x/2x/10x append-id prefixes of the 10x table. That prefix experiment is not three independently-sized tables.",
     "measurement_caveat": "server_listing_ms sums EXPLAIN ANALYZE execution times. longest_fetch_seconds includes client round trip and result transfer. client_wall_including_explain_seconds also includes a second execution of every page for EXPLAIN and must not be read as a production tick duration. These measure change detection only, not queue receipts, admission, source selection, restart or worker processing.",
-    "optimistic_index_projection_comparison": [
-      {
-        "scale": 1,
-        "rows": 201858,
-        "source_rows": 58535,
-        "tenant_source_rows": 58422,
-        "heap_bytes": 135405568,
-        "total_bytes": 304955392,
-        "xmin_paged_runs": [
-          {
-            "run": 0,
-            "client_wall_including_explain_seconds": 0.088990165037103,
-            "longest_fetch_seconds": 0.012417439022101462,
-            "server_listing_ms": 21.72,
-            "shared_hit_blocks": 913,
-            "shared_read_blocks": 0,
-            "rows": 58422,
-            "statements": 6,
-            "payloads_fetched": 0
-          },
-          {
-            "run": 1,
-            "client_wall_including_explain_seconds": 0.08638581493869424,
-            "longest_fetch_seconds": 0.01230259903240949,
-            "server_listing_ms": 24.947999999999997,
-            "shared_hit_blocks": 913,
-            "shared_read_blocks": 0,
-            "rows": 58422,
-            "statements": 6,
-            "payloads_fetched": 0
-          },
-          {
-            "run": 2,
-            "client_wall_including_explain_seconds": 0.07849281607195735,
-            "longest_fetch_seconds": 0.01077395910397172,
-            "server_listing_ms": 24.572,
-            "shared_hit_blocks": 913,
-            "shared_read_blocks": 0,
-            "rows": 58422,
-            "statements": 6,
-            "payloads_fetched": 0
-          }
-        ],
-        "old_projection": {
-          "server_listing_ms": 6430.879999999999,
-          "longest_statement_ms": 1193.108,
-          "shared_hit_blocks": 682167,
-          "shared_read_blocks": 36398,
-          "statements": 21,
-          "payloads_hashed": 58422,
-          "payloads_returned_to_python": 0
-        }
-      },
-      {
-        "scale": 2,
-        "rows": 403716,
-        "source_rows": 117070,
-        "tenant_source_rows": 116844,
-        "heap_bytes": 270761984,
-        "total_bytes": 611663872,
-        "xmin_paged_runs": [
-          {
-            "run": 0,
-            "client_wall_including_explain_seconds": 0.5116370610194281,
-            "longest_fetch_seconds": 0.10292633401695639,
-            "server_listing_ms": 219.51600000000002,
-            "shared_hit_blocks": 1853,
-            "shared_read_blocks": 32600,
-            "rows": 116844,
-            "statements": 12,
-            "payloads_fetched": 0
-          },
-          {
-            "run": 1,
-            "client_wall_including_explain_seconds": 0.5791850780369714,
-            "longest_fetch_seconds": 0.10884443297982216,
-            "server_listing_ms": 234.01700000000002,
-            "shared_hit_blocks": 1855,
-            "shared_read_blocks": 32598,
-            "rows": 116844,
-            "statements": 12,
-            "payloads_fetched": 0
-          },
-          {
-            "run": 2,
-            "client_wall_including_explain_seconds": 0.4818215330597013,
-            "longest_fetch_seconds": 0.08462213492020965,
-            "server_listing_ms": 197.25900000000001,
-            "shared_hit_blocks": 1855,
-            "shared_read_blocks": 32598,
-            "rows": 116844,
-            "statements": 12,
-            "payloads_fetched": 0
-          }
-        ],
-        "old_projection": {
-          "server_listing_ms": 16348.537000000004,
-          "longest_statement_ms": 1458.085,
-          "shared_hit_blocks": 1831168,
-          "shared_read_blocks": 73822,
-          "statements": 41,
-          "payloads_hashed": 116844,
-          "payloads_returned_to_python": 0
-        }
-      },
-      {
-        "scale": 10,
-        "rows": 2018580,
-        "source_rows": 585350,
-        "tenant_source_rows": 584220,
-        "heap_bytes": 1339523072,
-        "total_bytes": 3051216896,
-        "xmin_paged_runs": [
-          {
-            "run": 0,
-            "client_wall_including_explain_seconds": 8.98208126600366,
-            "longest_fetch_seconds": 0.7865005750209093,
-            "server_listing_ms": 2815.007,
-            "shared_hit_blocks": 91709,
-            "shared_read_blocks": 99289,
-            "rows": 584220,
-            "statements": 59,
-            "payloads_fetched": 0
-          },
-          {
-            "run": 1,
-            "client_wall_including_explain_seconds": 8.021438549971208,
-            "longest_fetch_seconds": 0.6957743209786713,
-            "server_listing_ms": 2427.348000000001,
-            "shared_hit_blocks": 91709,
-            "shared_read_blocks": 99289,
-            "rows": 584220,
-            "statements": 59,
-            "payloads_fetched": 0
-          },
-          {
-            "run": 2,
-            "client_wall_including_explain_seconds": 8.046324948081747,
-            "longest_fetch_seconds": 0.7540225769625977,
-            "server_listing_ms": 2415.184999999999,
-            "shared_hit_blocks": 91709,
-            "shared_read_blocks": 99289,
-            "rows": 584220,
-            "statements": 59,
-            "payloads_fetched": 0
-          }
-        ],
-        "old_projection": {
-          "server_listing_ms": 81944.96900000001,
-          "longest_statement_ms": 2692.388,
-          "shared_hit_blocks": 9160353,
-          "shared_read_blocks": 447206,
-          "statements": 202,
-          "payloads_hashed": 584220,
-          "payloads_returned_to_python": 0
-        }
-      }
-    ],
-    "no_extra_index_full_listing": [
-      {
-        "scale": 1,
-        "rows": 58422,
-        "payloads_fetched": 0,
-        "server_listing_ms": [
-          86.411,
-          96.135,
-          82.747
-        ],
-        "fetch_wall_seconds": [
-          0.5987004159251228,
-          0.12184245290700346,
-          0.11948989308439195
-        ],
-        "shared_hit_blocks": [
-          5,
-          4,
-          0
-        ],
-        "shared_read_blocks": [
-          17079,
-          17080,
-          17084
-        ],
-        "plan_nodes": [
-          "Index Scan"
-        ]
-      },
-      {
-        "scale": 2,
-        "rows": 116844,
-        "payloads_fetched": 0,
-        "server_listing_ms": [
-          168.018,
-          183.311,
-          173.391
-        ],
-        "fetch_wall_seconds": [
-          1.3850345930550247,
-          0.22146239702124149,
-          0.2312201060121879
-        ],
-        "shared_hit_blocks": [
-          252,
-          252,
-          252
-        ],
-        "shared_read_blocks": [
-          34159,
-          34159,
-          34159
-        ],
-        "plan_nodes": [
-          "Index Scan"
-        ]
-      },
-      {
-        "scale": 10,
-        "failure": "QueryCanceled at the 4500ms statement_timeout on the first full listing; no successful 10x timing or buffer result"
-      }
-    ]
+    "summary": "Optimistic-index old SQL totals at 1x/2x/10x: 6430.880/16348.537/81944.969 ms; longest 1193.108/1458.085/2692.388 ms. No-extra-index 10x listing canceled at 4500 ms; not a passing result. AC4 forecast/decision remains in acceptance_hold."
   },
   "reproduction": {
-    "steps": [
-      "Start a task-owned disposable postgres:16-alpine container with 1 GiB memory, default 128 MiB shared_buffers, a loopback-only port, and no mounted hosted data. Create a temporary Python venv and install psycopg[binary].",
-      "Extract budget_python and followup_python to temporary .py files, run the two bounded commands in validation sequentially, then remove that container with docker rm -fv. DSN is a disposable local test identity only.",
-      "Initial draft failed with AmbiguousFunction for generate_series(smallint,smallint); corrected script explicitly casts bounds to bigint. The scale-measurement batch later exited 1 on parallel VACUUM shared-memory allocation; execute the bounded serial-freeze retry script before the no-extra-index follow-up. That follow-up also exited 1: the first 10x full listing was QueryCanceled at 4500ms. Capture its JSON output lines for completed 1x/2x observations. Failed invocations are not reported passed."
-    ],
-    "budget_python": "import datetime\nimport json\nimport statistics\nimport sys\nimport time\n\nimport psycopg\n\ndsn = sys.argv[1]\nout = sys.argv[2]\nresults = {\"kind\": \"isolated_design_feasibility_not_acceptance\", \"scales\": []}\nwith psycopg.connect(dsn, autocommit=True) as conn:\n    results[\"postgres_version\"] = conn.execute(\"select version()\").fetchone()[0]\n    conn.execute(\"set statement_timeout = '55s'\")\n    conn.execute(\"create table source_evidence (append_id bigint primary key, record_type text, payload jsonb, evidence_tenant_id text generated always as (payload->'metadata'->>'tenant_id') stored)\")\n    conn.execute(\"create index on source_evidence (evidence_tenant_id, append_id) where record_type='source_record'\")\n    for scale in (1, 2, 10):\n        total, sources = 201858 * scale, 58535 * scale\n        conn.execute(\"truncate source_evidence\")\n        # Bounded inserts. All source bodies contain 2 KiB of uncompressible\n        # synthetic text; non-source rows retain 640 B, with types interleaved.\n        for start in range(1, total + 1, 10000):\n            conn.execute(\"\"\"\n                insert into source_evidence\n                (append_id, record_type, payload)\n                select n, case when (n-1) %% 201858 < 58535 then 'source_record' else 'evidence_item' end,\n                  jsonb_build_object('source_id','s-'||n, 'status','normalized',\n                    'source_type','paper', 'title','Synthetic paper '||n,\n                    'metadata',jsonb_build_object('tenant_id',\n                      case when (n-1) %% 201858 < 58422 then 'tenant-dev' else 'tenant-other' end,\n                      'body', case when (n-1) %% 201858 < 58535 then\n                        (select string_agg(md5(n::text || '-' || k::text),'') from generate_series(1,64) k)\n                        else repeat('e',640) end))\n                from generate_series(%s::bigint,%s::bigint) n\n            \"\"\", (start, min(total, start + 9999)))\n        conn.execute(\"analyze source_evidence\")\n        counts = conn.execute(\"select count(*), count(*) filter (where record_type='source_record'), count(*) filter (where record_type='source_record' and evidence_tenant_id='tenant-dev'), pg_relation_size('source_evidence'), pg_total_relation_size('source_evidence') from source_evidence\").fetchone()\n        row = {\"scale\": scale, \"rows\": counts[0], \"source_rows\": counts[1], \"tenant_source_rows\": counts[2], \"heap_bytes\": counts[3], \"total_bytes\": counts[4]}\n        new_sql = \"select append_id, xmin::text from source_evidence where record_type='source_record' and evidence_tenant_id='tenant-dev' and append_id > %s order by append_id limit 10000\"\n        runs = []\n        for run in range(3):\n            after, count, statements, longest, db_ms, blocks_hit, blocks_read = 0, 0, 0, 0, 0, 0, 0\n            started = time.monotonic()\n            while True:\n                t = time.monotonic()\n                batch = conn.execute(new_sql, (after,)).fetchall()\n                longest = max(longest, time.monotonic() - t)\n                plan = conn.execute('explain (analyze, buffers, format json) ' + new_sql, (after,)).fetchone()[0][0]\n                db_ms += plan['Execution Time']\n                blocks_hit += plan['Plan'].get('Shared Hit Blocks', 0)\n                blocks_read += plan['Plan'].get('Shared Read Blocks', 0)\n                statements += 1\n                count += len(batch)\n                if len(batch) < 10000:\n                    break\n                after = batch[-1][0]\n            runs.append(dict(run=run, client_wall_including_explain_seconds=time.monotonic()-started,\n                             longest_fetch_seconds=longest, server_listing_ms=db_ms,\n                             shared_hit_blocks=blocks_hit, shared_read_blocks=blocks_read,\n                             rows=count, statements=statements, payloads_fetched=0))\n        row['xmin_paged_runs'] = runs\n        old_db_ms, old_longest, hit, read, after, statements = 0, 0, 0, 0, 0, 0\n        while True:\n            plan = conn.execute(\"\"\"explain (analyze, buffers, format json)\n                with batch as materialized (\n                  select append_id, case when record_type='source_record'\n                    and payload->'metadata'->>'tenant_id'='tenant-dev'\n                    and coalesce(payload->>'status','normalized')='normalized'\n                    and not (payload->>'source_type'='market' and\n                      coalesce(payload->'metadata'->'collector_market_bundle','null'::jsonb)\n                      not in ('null'::jsonb,'false'::jsonb,'0'::jsonb,'\\\"\\\"'::jsonb,'[]'::jsonb,'{}'::jsonb))\n                    then md5(payload::text) end as payload_fingerprint\n                  from source_evidence where append_id > %s order by append_id limit 10000)\n                select append_id, payload_fingerprint from batch order by append_id\n            \"\"\", (after,)).fetchone()[0][0]\n            ms = plan['Execution Time']\n            old_db_ms += ms\n            old_longest = max(old_longest, ms)\n            hit += plan['Plan'].get('Shared Hit Blocks',0)\n            read += plan['Plan'].get('Shared Read Blocks',0)\n            statements += 1\n            after += 10000\n            if after >= total:\n                break\n        row['old_projection'] = dict(server_listing_ms=old_db_ms, longest_statement_ms=old_longest,\n                                     shared_hit_blocks=hit, shared_read_blocks=read, statements=statements,\n                                     payloads_hashed=counts[2], payloads_returned_to_python=0)\n        results['scales'].append(row)\n        with open(out, 'w') as f:\n            json.dump(results, f, indent=2)\n        print(json.dumps(row), flush=True)\n    # Verify PG16's public xmin before and after freeze and no-op update.\n    before = conn.execute(\"select xmin::text from source_evidence where append_id=1\").fetchone()[0]\n    conn.execute('vacuum (freeze) source_evidence')\n    frozen = conn.execute(\"select xmin::text from source_evidence where append_id=1\").fetchone()[0]\n    conn.execute('update source_evidence set payload=payload where append_id=1')\n    rewritten = conn.execute(\"select xmin::text from source_evidence where append_id=1\").fetchone()[0]\n    assert before == frozen and frozen != rewritten\n    results['freeze'] = dict(before=before, frozen=frozen, after_noop_update=rewritten)\n    with open(out, 'w') as f:\n        json.dump(results, f, indent=2)\n    print(json.dumps({'freeze':results['freeze']}), flush=True)\n",
-    "freeze_retry_python": "import json\nimport sys\nimport psycopg\n\nwith psycopg.connect(sys.argv[1],autocommit=True) as conn:\n    conn.execute(\"set statement_timeout='55s'\")\n    before=conn.execute('select xmin::text from source_evidence where append_id=1').fetchone()[0]\n    conn.execute('vacuum (freeze, parallel 0) source_evidence')\n    frozen=conn.execute('select xmin::text from source_evidence where append_id=1').fetchone()[0]\n    conn.execute('update source_evidence set payload=payload where append_id=1')\n    rewritten=conn.execute('select xmin::text from source_evidence where append_id=1').fetchone()[0]\n    assert before==frozen and frozen!=rewritten\nresult=json.load(open(sys.argv[2]))\nresult['freeze']=dict(before=before,frozen=frozen,after_noop_update=rewritten)\nwith open(sys.argv[2],'w') as f:\n    json.dump(result,f,indent=2)\nprint(json.dumps(result['freeze']))\n",
-    "followup_python": "import json\nimport sys\nimport time\nimport psycopg\n\nwith psycopg.connect(sys.argv[1], autocommit=True) as conn:\n    conn.execute(\"set statement_timeout='4500ms'\")\n    conn.execute('drop index source_evidence_evidence_tenant_id_append_id_idx')\n    measurements = []\n    for scale in (1, 2, 10):\n        sql = (\"select append_id, xmin::text from source_evidence \"\n               \"where record_type='source_record' and evidence_tenant_id='tenant-dev' \"\n               \"and append_id <= %s order by append_id\")\n        runs = []\n        for run in range(3):\n            started = time.monotonic()\n            rows = conn.execute(sql, (201858 * scale,)).fetchall()\n            wall = time.monotonic() - started\n            assert len(rows) == 58422 * scale\n            plan = conn.execute('explain (analyze,buffers,format json) '+sql,\n                                (201858 * scale,)).fetchone()[0][0]\n            runs.append(dict(rows=len(rows), fetch_wall_seconds=wall,\n                             server_listing_ms=plan['Execution Time'],\n                             shared_hit_blocks=plan['Plan'].get('Shared Hit Blocks',0),\n                             shared_read_blocks=plan['Plan'].get('Shared Read Blocks',0),\n                             plan=plan))\n            del rows\n        measurements.append(dict(scale=scale, runs=runs))\n        print(json.dumps(measurements[-1]), flush=True)\n    with open(sys.argv[2],'w') as f:\n        json.dump(measurements,f,indent=2)\n",
-    "final_budget_python": "import collections\nimport gc\nimport json\nimport os\nimport sys\nimport time\nfrom pathlib import Path\nimport psycopg\nfrom services.source_ingestion.pg_store import SourceAdmissionCache,read_source_records_for_tenant\nDSN=sys.argv[1]\nout=[]\nreal_connect=psycopg.connect\nmetrics={}\nclass Measured:\n def __init__(self,*a,**kw):self.conn=real_connect(*a,**kw)\n def __enter__(self):self.conn.__enter__();return self\n def __exit__(self,*a):return self.conn.__exit__(*a)\n def execute(self,sql,*params):\n  start=time.monotonic()\n  try:return self.conn.execute(sql,*params)\n  finally:\n   if not sql.startswith('SET'):\n    elapsed=time.monotonic()-start\n    metrics['db_client_upper_seconds']=metrics.get('db_client_upper_seconds',0)+elapsed\n    metrics['longest_execute_upper_seconds']=max(metrics.get('longest_execute_upper_seconds',0),elapsed)\n    metrics['selects']=metrics.get('selects',0)+1\npsycopg.connect=Measured\nos.environ.update(SOURCE_INGEST_EVIDENCE_BACKEND='postgres',SOURCE_INGEST_EVIDENCE_DSN=DSN)\nwith real_connect(DSN,autocommit=True) as c:\n for scale in (1,2,10):\n  table='change_budget.source_evidence' if scale==10 else f'change_budget.scale{scale}'\n  if scale!=10:\n   c.execute(f'CREATE TABLE IF NOT EXISTS {table} (LIKE change_budget.source_evidence INCLUDING ALL)')\n   c.execute(f'TRUNCATE {table}')\n   c.execute(f'INSERT INTO {table} (append_id,record_type,record_id,payload,change_xid) SELECT append_id,record_type,record_id,payload,change_xid FROM change_budget.source_evidence WHERE append_id <= %s OR (append_id > 584220 AND append_id <= %s)',(58422*scale,584220+143436*scale))\n  c.execute(f'ANALYZE {table}')\n  os.environ['SOURCE_INGEST_EVIDENCE_TABLE']=table\n  row={'scale':scale,'counts':c.execute(f\"SELECT count(*),count(*) FILTER(WHERE record_type='source_record') FROM {table}\").fetchone()}\n  assert tuple(row['counts'])==(201858*scale,58422*scale),row\n  cache=SourceAdmissionCache();summary={}\n  def read(admitted=lambda _:True):\n   metrics.clear();start=time.monotonic()\n   batch=read_source_records_for_tenant(jsonl_path=Path('/unused'),tenant_id='tenant-a',limit=100,admission_cache=cache,already_admitted=admitted,summary=summary)\n   return batch,dict(wall_seconds=time.monotonic()-start,summary=dict(summary),**metrics)\n  batch,row['first_tick']=read()\n  assert not batch and summary['source_eligibility_complete'] and not summary['source_read_partial'],row['first_tick']\n  row['steady_ticks']=[]\n  for _ in range(3):\n   batch,m=read(lambda _:(_ for _ in ()).throw(AssertionError('unchanged payload fetched')))\n   assert not batch and m['summary']['source_payloads_decoded']==0 and not m['summary']['source_read_partial']\n   row['steady_ticks'].append(m)\n  low=cache.low_bound\n  write_xid=c.execute(f'UPDATE {table} SET change_xid=pg_current_xact_id() WHERE append_id<=83 RETURNING change_xid::text').fetchone()[0]\n  wait_started=time.monotonic()\n  while int(c.execute('SELECT pg_snapshot_xmin(pg_current_snapshot())::text').fetchone()[0]) <= int(write_xid):\n   assert time.monotonic()-wait_started<30,'external local transaction pins xmin'\n   time.sleep(.02)\n  row['inflow_safe_boundary_wait_seconds']=time.monotonic()-wait_started\n  batch,row['inflow_tick']=read()\n  assert not batch and summary['source_payloads_decoded']==83,row['inflow_tick']\n  seen=set()\n  def size(x):\n   if id(x) in seen:return 0\n   seen.add(id(x));n=sys.getsizeof(x)\n   if isinstance(x,dict):n+=sum(size(k)+size(v) for k,v in x.items())\n   elif isinstance(x,(list,tuple,set,collections.deque)):n+=sum(size(v) for v in x)\n   return n\n  row['memo_deep_bytes']=size(cache.__dict__)\n  # Full per-tick server/buffer budgets: prune + boundary + indexed listing,\n  # plus the bounded payload fetch for 83 rewrites. EXPLAINs are separate\n  # measurements and are not included in wall timing above.\n  high=c.execute('SELECT pg_snapshot_xmin(pg_current_snapshot())::text').fetchone()[0]\n  plans={}\n  common=[(f\"SELECT append_id FROM {table} WHERE record_type='source_record' AND evidence_tenant_id='tenant-a' AND append_id=ANY(%s)\",(list(range(1,1001)),)),('SELECT pg_snapshot_xmin(pg_current_snapshot())::text',())]\n  for mode,lower in [('steady',high),('changed',low)]:\n   queries=common+[(f\"SELECT append_id,change_xid::text FROM {table} WHERE record_type='source_record' AND evidence_tenant_id='tenant-a' AND change_xid>=%s::xid8 AND change_xid<%s::xid8 AND change_xid<pg_snapshot_xmin(pg_current_snapshot()) ORDER BY change_xid,append_id LIMIT 10000\",(lower,high))]\n   if mode=='changed':queries.append((f\"SELECT payload,append_id,md5(payload::text),change_xid::text FROM {table} WHERE record_type='source_record' AND evidence_tenant_id='tenant-a' AND append_id=ANY(%s) ORDER BY append_id\",(list(range(1,84)),)))\n   details=[]\n   for sql,params in queries:\n    p=c.execute('EXPLAIN(ANALYZE,BUFFERS,FORMAT JSON) '+sql,params).fetchone()[0][0]\n    details.append(dict(db_ms=p['Execution Time'],hit_blocks=p['Plan'].get('Shared Hit Blocks',0),read_blocks=p['Plan'].get('Shared Read Blocks',0),rows=p['Plan']['Actual Rows']))\n   plans[mode]={'total_db_ms':sum(d['db_ms'] for d in details),'longest_statement_ms':max(d['db_ms'] for d in details),'hit_blocks':sum(d['hit_blocks'] for d in details),'read_blocks':sum(d['read_blocks'] for d in details),'statements':details}\n  row['plans']=plans\n  out.append(row);Path(sys.argv[2]).write_text(json.dumps(out,indent=2)+'\\n');print(json.dumps(row),flush=True)\n  del cache;gc.collect()\nprint('FINAL_BUDGET_COMPLETE',flush=True)\n",
-    "index_density_python": "import json\nimport sys\nimport time\nimport psycopg\nout=[]\nwith psycopg.connect(sys.argv[1],autocommit=True) as c:\n c.execute('CREATE TABLE change_budget.index_shape(append_id bigint,record_type text,evidence_tenant_id text,change_xid xid8)')\n for scale in (1,2,10):\n  c.execute('TRUNCATE change_budget.index_shape')\n  c.execute(\"INSERT INTO change_budget.index_shape SELECT n,'source_record','tenant-a',n::text::xid8 FROM generate_series(1,%s) n\",(58422*scale,))\n  if scale==1:\n   start=time.monotonic(); c.execute(\"CREATE INDEX CONCURRENTLY index_shape_idx ON change_budget.index_shape(evidence_tenant_id,change_xid) WHERE record_type='source_record'\");build=time.monotonic()-start\n  else:c.execute('REINDEX INDEX CONCURRENTLY change_budget.index_shape_idx')\n  c.execute('ANALYZE change_budget.index_shape')\n  size=c.execute(\"SELECT pg_relation_size('change_budget.index_shape_idx')\").fetchone()[0]\n  row=dict(scale=scale,rows=58422*scale,index_bytes=size,bytes_per_source_row=size/(58422*scale))\n  if scale==1:row['first_build_seconds']=build\n  for name,low,high in [('steady',58422*scale+1,58422*scale+1),('changed',1,84)]:\n   plan=c.execute(\"EXPLAIN(ANALYZE,BUFFERS,FORMAT JSON) SELECT append_id,change_xid::text FROM change_budget.index_shape WHERE record_type='source_record' AND evidence_tenant_id='tenant-a' AND change_xid >= %s::xid8 AND change_xid < %s::xid8 AND change_xid < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY change_xid,append_id LIMIT 10000\",(str(low),str(high))).fetchone()[0][0]\n   row[name]={'db_ms':plan['Execution Time'],'rows':plan['Plan']['Actual Rows'],'hit_blocks':plan['Plan'].get('Shared Hit Blocks',0),'read_blocks':plan['Plan'].get('Shared Read Blocks',0),'plan':plan}\n  out.append(row)\nopen(sys.argv[2],'w').write(json.dumps(out,indent=2)+'\\n')\nprint(json.dumps([{k:v for k,v in r.items() if k not in ('steady','changed')} for r in out]))\n",
-    "phase1_fixture_and_historical_budget_python": "import gc\nimport json\nimport os\nimport statistics\nimport sys\nimport time\nimport tracemalloc\nfrom pathlib import Path\n\nimport psycopg\nfrom services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant\n\nDSN=sys.argv[1]\nOUT=Path(sys.argv[2])\nresult={'kind':'isolated_postgres16_change_xid_measurement','scales':[]}\nos.environ.update(SOURCE_INGEST_EVIDENCE_BACKEND='postgres',SOURCE_INGEST_EVIDENCE_DSN=DSN,SOURCE_INGEST_EVIDENCE_TABLE='change_budget.source_evidence')\nTABLE='change_budget.source_evidence'\nbase={'source_id':'paper','connector_id':'papers','source_type':'paper','title':'Paper','content_ref':'ref://paper','status':'normalized','metadata':{'tenant_id':'tenant-a'}}\n\ndef persist():\n    OUT.write_text(json.dumps(result,indent=2)+'\\n')\n\ndef timed_plan(conn,sql,params=()):\n    p=conn.execute('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) '+sql,params).fetchone()[0][0]\n    return {'db_ms':p['Execution Time'],'hit_blocks':p['Plan'].get('Shared Hit Blocks',0),'read_blocks':p['Plan'].get('Shared Read Blocks',0),'rows':p['Plan']['Actual Rows']}\n\nwith psycopg.connect(DSN,autocommit=True) as conn:\n    conn.execute('CREATE SCHEMA change_budget')\n    conn.execute(f'''CREATE TABLE {TABLE} (append_id bigserial PRIMARY KEY, record_type text,\n        record_id text, payload jsonb, change_xid xid8,\n        evidence_tenant_id text GENERATED ALWAYS AS (payload->'metadata'->>'tenant_id') STORED,\n        UNIQUE(record_type,record_id))''')\n    conn.execute(\"SET statement_timeout='55s'\")\n    result['postgres_version']=conn.execute('SELECT version()').fetchone()[0]\n    for scale in (1,2,10):\n        conn.execute(f'TRUNCATE {TABLE} RESTART IDENTITY')\n        total, sources = 201858*scale,58422*scale\n        for start in range(1,total+1,10000):\n            conn.execute(f'''INSERT INTO {TABLE} (record_type,record_id,payload,change_xid)\n              SELECT CASE WHEN n <= %s THEN 'source_record' ELSE 'evidence_item' END,n::text,\n                %s::jsonb || jsonb_build_object('source_id','s-'||n,'metadata',\n                  jsonb_build_object('tenant_id','tenant-a','body',\n                    CASE WHEN n <= %s THEN (SELECT string_agg(md5(n::text||'-'||k::text),'') FROM generate_series(1,64) k)\n                    ELSE repeat('e',640) END)),NULL\n              FROM generate_series(%s::bigint,%s::bigint) n''',\n              (sources,json.dumps(base),sources,start,min(total,start+9999)))\n        conn.execute(f'ANALYZE {TABLE}')\n        if scale==1:\n            began=time.monotonic()\n            conn.execute(f\"CREATE INDEX CONCURRENTLY source_evidence_change_xid_idx ON {TABLE} (evidence_tenant_id,change_xid) WHERE record_type='source_record'\")\n            build=time.monotonic()-began\n        conn.execute(f'ANALYZE {TABLE}')\n        size=conn.execute(\"SELECT pg_relation_size('change_budget.source_evidence_change_xid_idx'), pg_table_size(%s::regclass), pg_total_relation_size(%s::regclass)\",(TABLE,TABLE)).fetchone()\n        row={'scale':scale,'rows':total,'source_rows':sources,'index_bytes':size[0],'table_bytes':size[1],'total_bytes':size[2]}\n        if scale==1:\n            row['first_concurrent_build_seconds']=build\n            row['nullable_column_bytes']=conn.execute('SELECT pg_column_size(pg_current_xact_id())').fetchone()[0]\n            # Same payload, same table shape and unique index; isolate only marker/index maintenance.\n            old=f'INSERT INTO {TABLE} (record_type,record_id,payload) VALUES (\\'source_record\\',\\'1\\',%s::jsonb) ON CONFLICT(record_type,record_id) DO UPDATE SET payload=excluded.payload'\n            new=f'INSERT INTO {TABLE} (record_type,record_id,payload,change_xid) VALUES (\\'source_record\\',\\'1\\',%s::jsonb,pg_current_xact_id()) ON CONFLICT(record_type,record_id) DO UPDATE SET payload=excluded.payload,change_xid=pg_current_xact_id()'\n            payload=conn.execute(f'SELECT payload FROM {TABLE} WHERE append_id=1').fetchone()[0]\n            latency={}\n            for name,sql in [('before',old),('after',new)]:\n                if name=='before':\n                    conn.execute('DROP INDEX change_budget.source_evidence_change_xid_idx')\n                else:\n                    conn.execute(f\"CREATE INDEX CONCURRENTLY source_evidence_change_xid_idx ON {TABLE} (evidence_tenant_id,change_xid) WHERE record_type='source_record'\")\n                times=[]\n                for _ in range(220):\n                    began=time.perf_counter();conn.execute(sql,(json.dumps(payload),));times.append((time.perf_counter()-began)*1000)\n                samples=sorted(times[20:])\n                latency[name]={'n':len(samples),'p50_ms':statistics.median(samples),'p95_ms':samples[int(.95*(len(samples)-1))]}\n            row['upsert_latency']=latency\n        cache=SourceAdmissionCache();summary={}\n        began=time.monotonic()\n        assert read_source_records_for_tenant(jsonl_path=Path('/unused'),tenant_id='tenant-a',limit=100,admission_cache=cache,already_admitted=lambda _:True,summary=summary)==[]\n        row['first_tick']={'wall_seconds':time.monotonic()-began,'summary':dict(summary)}\n        warm=[]\n        for _ in range(3):\n            began=time.monotonic()\n            assert read_source_records_for_tenant(jsonl_path=Path('/unused'),tenant_id='tenant-a',limit=100,admission_cache=cache,already_admitted=lambda _:(_ for _ in ()).throw(AssertionError('steady payload')),summary=summary)==[]\n            warm.append({'wall_seconds':time.monotonic()-began,'summary':dict(summary)})\n        row['steady_ticks']=warm\n        # An old-id revision and the number of rows arriving in one minute at\n        # the supplied daily growth. All use the actual owner marker expression.\n        per_tick=82\n        conn.execute(f\"UPDATE {TABLE} SET change_xid=pg_current_xact_id(),payload=payload||'{{\\\"title\\\":\\\"revised\\\"}}'::jsonb WHERE append_id=1\")\n        conn.execute(f\"INSERT INTO {TABLE} (record_type,record_id,payload,change_xid) SELECT 'source_record','new-'||n,%s::jsonb||jsonb_build_object('source_id','new-'||n),pg_current_xact_id() FROM generate_series(1,%s) n\",(json.dumps(base),per_tick))\n        began=time.monotonic()\n        assert read_source_records_for_tenant(jsonl_path=Path('/unused'),tenant_id='tenant-a',limit=100,admission_cache=cache,already_admitted=lambda _:True,summary=summary)==[]\n        row['inflow_tick']={'wall_seconds':time.monotonic()-began,'summary':dict(summary)}\n        low=cache.low_bound\n        conn.execute(f\"UPDATE {TABLE} SET change_xid=pg_current_xact_id() WHERE append_id=2\")\n        high=conn.execute('SELECT pg_snapshot_xmin(pg_current_snapshot())::text').fetchone()[0]\n        row['steady_plan']=timed_plan(conn,f\"SELECT append_id,change_xid::text FROM {TABLE} WHERE record_type='source_record' AND evidence_tenant_id='tenant-a' AND change_xid >= %s::xid8 AND change_xid < %s::xid8 AND change_xid < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY change_xid,append_id LIMIT 10000\",(high,high))\n        row['inflow_plan']=timed_plan(conn,f\"SELECT append_id,change_xid::text FROM {TABLE} WHERE record_type='source_record' AND evidence_tenant_id='tenant-a' AND change_xid >= %s::xid8 AND change_xid < %s::xid8 AND change_xid < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY change_xid,append_id LIMIT 10000\",(low,high))\n        # Measure memo container/element bytes without allocating a second memo.\n        seen=set()\n        def deep_size(v):\n            if id(v) in seen:return 0\n            seen.add(id(v)); n=sys.getsizeof(v)\n            if isinstance(v,dict):n+=sum(deep_size(k)+deep_size(x) for k,x in v.items())\n            elif isinstance(v,(tuple,list,set, __import__('collections').deque)):n+=sum(deep_size(x) for x in v)\n            return n\n        row['memo_deep_bytes']=deep_size(cache.__dict__)\n        result['scales'].append(row);persist();print(json.dumps(row),flush=True)\n        del cache;gc.collect()\nprint('MEASUREMENTS_COMPLETE',flush=True)\n",
-    "full_writer_budget_python": "import json\nimport statistics\nimport sys\nimport time\nimport psycopg\nwith psycopg.connect(sys.argv[1],autocommit=True,options='-c statement_timeout=45000') as c:\n c.execute('ALTER TABLE start_budget.source_evidence DROP COLUMN change_xid CASCADE')\n c.execute('ANALYZE start_budget.source_evidence')\n p=c.execute('SELECT payload FROM change_budget.scale1 WHERE append_id=1').fetchone()[0]\n result={'rows':201858,'source_rows':58422,'payload_bytes':len(json.dumps(p).encode()),'samples_per_case':200}\n for case in ('before','after'):\n  if case=='after':\n   start=time.monotonic();c.execute('ALTER TABLE start_budget.source_evidence ADD COLUMN IF NOT EXISTS change_xid xid8');result['nullable_column_add_seconds']=time.monotonic()-start\n   start=time.monotonic();c.execute(\"CREATE INDEX CONCURRENTLY source_evidence_change_xid_idx ON start_budget.source_evidence(evidence_tenant_id,change_xid) WHERE record_type='source_record'\");result['first_concurrent_index_build_seconds']=time.monotonic()-start\n   result['index_bytes_after_build']=c.execute(\"SELECT pg_relation_size('start_budget.source_evidence_change_xid_idx')\").fetchone()[0]\n  sql=(\"INSERT INTO start_budget.source_evidence(record_type,record_id,payload\"+(',change_xid' if case=='after' else '')+\") VALUES('source_record','1',%s::jsonb\"+(',pg_current_xact_id()' if case=='after' else '')+\") ON CONFLICT(record_type,record_id) DO UPDATE SET payload=EXCLUDED.payload\"+(',change_xid=pg_current_xact_id()' if case=='after' else ''))\n  times=[]\n  for _ in range(220):\n   start=time.perf_counter();c.execute(sql,(json.dumps(p),));times.append((time.perf_counter()-start)*1000)\n  times=sorted(times[20:]);result[case]={'p50_ms':statistics.median(times),'p95_ms':times[int(.95*(len(times)-1))]}\nopen(sys.argv[2],'w').write(json.dumps(result,indent=2)+'\\n')\nprint(json.dumps(result),flush=True)\n",
-    "startup_probe_python": "import os\nimport sys\nimport time\nimport json\nfrom pathlib import Path\nstart=time.monotonic()\n# Optional old owner module for a controlled pre-change comparison.\nif len(sys.argv)>1:\n    import types\n    module=types.ModuleType('services.source_ingestion.pg_store')\n    module.__file__=sys.argv[1]\n    sys.modules[module.__name__]=module\n    exec(compile(Path(sys.argv[1]).read_text(),module.__file__,'exec'),module.__dict__)\nfrom fastapi.testclient import TestClient\nfrom services.source_ingestion.main import app,runtime\nwith TestClient(app) as client:\n    r=client.get('/livez')\n    assert r.status_code==200,r.text\n    print('STARTUP_PROBE='+json.dumps({'start_to_livez_seconds':time.monotonic()-start,'repository':runtime.evidence_repository.startup_facts}),flush=True)\nruntime.evidence_repository.close()\nruntime.snapshot_universe.stop_background_sweeps()\n",
-    "startup_fixture_python": "import json\nimport psycopg\nwith psycopg.connect('postgresql://postgres:local-test@127.0.0.1:55439/postgres',autocommit=True,options='-c statement_timeout=45000') as c:\n c.execute('TRUNCATE start_budget.source_evidence')\n base={'source_id':'paper','connector_id':'papers','source_type':'paper','title':'Paper','content_ref':'ref://paper','status':'normalized','metadata':{'tenant_id':'tenant-a'}}\n for start in range(1,201859,10000):\n  c.execute(\"INSERT INTO start_budget.source_evidence(record_id,record_type,payload) SELECT n::text, CASE WHEN n<=58422 THEN 'source_record' ELSE 'evidence_item' END, %s::jsonb||jsonb_build_object('source_id','s-'||n) FROM generate_series(%s::bigint,%s::bigint) n\",(json.dumps(base),start,min(201858,start+9999)))\n c.execute('ANALYZE start_budget.source_evidence')\n c.execute('DROP INDEX start_budget.source_evidence_change_xid_idx')\n c.execute('ALTER TABLE start_budget.source_evidence DROP COLUMN change_xid')\n print(c.execute(\"SELECT count(*),count(*) FILTER(WHERE record_type='source_record') FROM start_budget.source_evidence\").fetchone())\n",
-    "startup_comparison_python": "import json\nimport os\nimport subprocess\nimport sys\nfrom pathlib import Path\nenv=dict(os.environ,SOURCE_INGEST_DATA_DIR='/tmp/distill-change-startup-data',SOURCE_INGEST_EVIDENCE_BACKEND='postgres',SOURCE_INGEST_EVIDENCE_DSN='postgresql://postgres:local-test@127.0.0.1:55439/postgres',SOURCE_INGEST_EVIDENCE_TABLE='start_budget.source_evidence')\nfor name in ('first','warm'):\n r=subprocess.run([sys.executable,'/tmp/distill-change-startup-probe.py'],env=env,capture_output=True,text=True,timeout=60)\n Path('/tmp/distill-change-startup-'+name+'.log').write_text(r.stdout+r.stderr)\n print(json.dumps({'case':name,'exit_code':r.returncode}),flush=True)\n print(next((line for line in r.stdout.splitlines() if line.startswith('STARTUP_PROBE=')),r.stderr[-1000:]),flush=True)\n if r.returncode:raise SystemExit(r.returncode)\n",
+    "steps": ["Retrieve raw_evidence_reference from the immutable commit and verify its SHA256. Parse its JSON to extract the named reproduction.*_python scripts; hashes below are SHA256 of the decoded UTF-8 script strings.", "Run the recorded bounded local commands against a new task-owned isolated PG16 instance, following the archived reproduction steps/notes. The committed hosted-mix pytest remains directly executable. Remove only task-owned fixtures and containers afterwards."],
+    "script_sha256": {
+      "budget_python": "f36c713bcf63285519e216ced91702275db1135c15a85e33e886c1145de51deb",
+      "freeze_retry_python": "87138785c3dfe51cc0ad80366b11be7da7cbfec2cc387841d7b7ff6fa0f6f35c",
+      "followup_python": "77e2e716315a94f81c26e6b7dc9ab7170ec5ff29cad6787ed2d9afa4437ac6c0",
+      "final_budget_python": "0fc0933947a69a5446c6e719d7e239a8405a3799b720c1cf6e6eea73b65f29dc",
+      "index_density_python": "33618d395020f86a78158da2af024dcf26723aa57ed98a2998dfc3fbb769e34b",
+      "phase1_fixture_and_historical_budget_python": "7404dba09461389926cded8fe2da98b67cadf55ba9da2223ab3f49cb880327d0",
+      "full_writer_budget_python": "a3bd060c4a9bf5149c0d4700e87e5c3cc71cf024bbad5e997527f5a4b3819c8a",
+      "startup_probe_python": "c494552eba966d797598f6d71b8be998c14558fde18d629962db77742f3988f0",
+      "startup_fixture_python": "8691531bac8d889e6c534a65eeedcde870f1de96ea52f345c9d50d5b672a7686",
+      "startup_comparison_python": "2eb07197ad39aa36c8ab5d050f0b49305aec53aad85426cd1a6f71abe09ad9cf"
+    },
     "notes": "All DSNs/ports in embedded local fixture helpers are disposable test identities; parameterize them for a task-owned isolated PG16 instance, never hosted. Provision with scripts/dev/provision_python_distribution.py first. Initial phase-1 script seeds the exact 10x fixture; its old read is historical and may fail at end-of-baseline. Final budget reuses that fixture and copies scale1/scale2 with explicit writable columns; index-density uses distinct synthetic xid8 values only for plans/bytes, not a real safe-watermark receipt. Startup fixture requires a bootstrap-current empty start_budget.source_evidence table (then removes only its marker/index for the old-code control); old module was taken from commit 61046bd01 before this task. All local fixture tables disappear with the disposable container/volume."
   },
   "ac4_source_owner_agreement": {
@@ -426,545 +165,53 @@
     "measurements": [
       {
         "scale": 1,
-        "counts": [
-          201858,
-          58422
-        ],
-        "first_tick": {
-          "wall_seconds": 18.38933424698189,
-          "summary": {
-            "source_read_statements": 607,
-            "source_longest_read_upper_seconds": 0.061176107032224536,
-            "source_payloads_decoded": 58422,
-            "eligible_source_count": 58422,
-            "source_read_limit": 100,
-            "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-            "source_scan_complete": true,
-            "source_read_partial": false,
-            "source_eligibility_complete": true,
-            "source_changed_count": 58422,
-            "source_cached_count": 58422,
-            "source_pending_reads": 0,
-            "source_memo_rows": 58422,
-            "source_read_seconds": 18.388692916953005
-          },
-          "db_client_upper_seconds": 9.735538004431874,
-          "longest_execute_upper_seconds": 0.04230123700108379,
-          "selects": 607
-        },
+        "counts": [201858, 58422],
+        "first_tick": {"wall_seconds": 18.38933424698189, "db_client_upper_seconds": 9.735538004431874, "longest_execute_upper_seconds": 0.04230123700108379, "selects": 607, "source_longest_read_upper_seconds": 0.061176107032224536, "source_payloads_decoded": 58422, "eligible_source_count": 58422, "source_read_partial": false, "source_eligibility_complete": true},
         "steady_ticks": [
-          {
-            "wall_seconds": 0.05364241695497185,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.02050938899628818,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 58422,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 58422,
-              "source_pending_reads": 0,
-              "source_memo_rows": 58422,
-              "source_read_seconds": 0.053540066932328045
-            },
-            "db_client_upper_seconds": 0.014267200022004545,
-            "longest_execute_upper_seconds": 0.007330400054343045,
-            "selects": 3
-          },
-          {
-            "wall_seconds": 0.046185366925783455,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.01786113902926445,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 58422,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 58422,
-              "source_pending_reads": 0,
-              "source_memo_rows": 58422,
-              "source_read_seconds": 0.04610114707611501
-            },
-            "db_client_upper_seconds": 0.012487638858146966,
-            "longest_execute_upper_seconds": 0.007211228949017823,
-            "selects": 3
-          },
-          {
-            "wall_seconds": 0.048513846937566996,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.01945060899015516,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 58422,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 58422,
-              "source_pending_reads": 0,
-              "source_memo_rows": 58422,
-              "source_read_seconds": 0.04842510796152055
-            },
-            "db_client_upper_seconds": 0.012661748914979398,
-            "longest_execute_upper_seconds": 0.007358248927630484,
-            "selects": 3
-          }
+          {"wall_seconds": 0.05364241695497185, "db_client_upper_seconds": 0.014267200022004545, "longest_execute_upper_seconds": 0.007330400054343045, "selects": 3, "source_longest_read_upper_seconds": 0.02050938899628818, "source_payloads_decoded": 0, "eligible_source_count": 58422, "source_read_partial": false, "source_eligibility_complete": true},
+          {"wall_seconds": 0.046185366925783455, "db_client_upper_seconds": 0.012487638858146966, "longest_execute_upper_seconds": 0.007211228949017823, "selects": 3, "source_longest_read_upper_seconds": 0.01786113902926445, "source_payloads_decoded": 0, "eligible_source_count": 58422, "source_read_partial": false, "source_eligibility_complete": true},
+          {"wall_seconds": 0.048513846937566996, "db_client_upper_seconds": 0.012661748914979398, "longest_execute_upper_seconds": 0.007358248927630484, "selects": 3, "source_longest_read_upper_seconds": 0.01945060899015516, "source_payloads_decoded": 0, "eligible_source_count": 58422, "source_read_partial": false, "source_eligibility_complete": true}
         ],
         "inflow_safe_boundary_wait_seconds": 0.0006799509283155203,
-        "inflow_tick": {
-          "wall_seconds": 0.07021980592980981,
-          "summary": {
-            "source_read_statements": 4,
-            "source_longest_read_upper_seconds": 0.02333799807820469,
-            "source_payloads_decoded": 83,
-            "eligible_source_count": 58422,
-            "source_read_limit": 100,
-            "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-            "source_scan_complete": true,
-            "source_read_partial": false,
-            "source_eligibility_complete": true,
-            "source_changed_count": 83,
-            "source_cached_count": 58422,
-            "source_pending_reads": 0,
-            "source_memo_rows": 58422,
-            "source_read_seconds": 0.07012643606867641
-          },
-          "db_client_upper_seconds": 0.025716327829286456,
-          "longest_execute_upper_seconds": 0.012413358897902071,
-          "selects": 4
-        },
+        "inflow_tick": {"wall_seconds": 0.07021980592980981, "db_client_upper_seconds": 0.025716327829286456, "longest_execute_upper_seconds": 0.012413358897902071, "selects": 4, "source_longest_read_upper_seconds": 0.02333799807820469, "source_payloads_decoded": 83, "eligible_source_count": 58422, "source_read_partial": false, "source_eligibility_complete": true},
         "memo_deep_bytes": 17454632,
         "plans": {
-          "steady": {
-            "total_db_ms": 1.4300000000000002,
-            "longest_statement_ms": 1.366,
-            "hit_blocks": 3174,
-            "read_blocks": 0,
-            "statements": [
-              {
-                "db_ms": 1.366,
-                "hit_blocks": 3172,
-                "read_blocks": 0,
-                "rows": 1000
-              },
-              {
-                "db_ms": 0.008,
-                "hit_blocks": 0,
-                "read_blocks": 0,
-                "rows": 1
-              },
-              {
-                "db_ms": 0.056,
-                "hit_blocks": 2,
-                "read_blocks": 0,
-                "rows": 0
-              }
-            ]
-          },
-          "changed": {
-            "total_db_ms": 5.684,
-            "longest_statement_ms": 4.336,
-            "hit_blocks": 3831,
-            "read_blocks": 0,
-            "statements": [
-              {
-                "db_ms": 1.202,
-                "hit_blocks": 3166,
-                "read_blocks": 0,
-                "rows": 1000
-              },
-              {
-                "db_ms": 0.008,
-                "hit_blocks": 0,
-                "read_blocks": 0,
-                "rows": 1
-              },
-              {
-                "db_ms": 0.138,
-                "hit_blocks": 12,
-                "read_blocks": 0,
-                "rows": 83
-              },
-              {
-                "db_ms": 4.336,
-                "hit_blocks": 653,
-                "read_blocks": 0,
-                "rows": 83
-              }
-            ]
-          }
+          "steady": {"total_db_ms": 1.4300000000000002, "longest_statement_ms": 1.366, "hit_blocks": 3174, "read_blocks": 0},
+          "changed": {"total_db_ms": 5.684, "longest_statement_ms": 4.336, "hit_blocks": 3831, "read_blocks": 0}
         }
       },
       {
         "scale": 2,
-        "counts": [
-          403716,
-          116844
-        ],
-        "first_tick": {
-          "wall_seconds": 38.605688008945435,
-          "summary": {
-            "source_read_statements": 1211,
-            "source_longest_read_upper_seconds": 1.1053755480097607,
-            "source_payloads_decoded": 116844,
-            "eligible_source_count": 116844,
-            "source_read_limit": 100,
-            "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-            "source_scan_complete": true,
-            "source_read_partial": false,
-            "source_eligibility_complete": true,
-            "source_changed_count": 116844,
-            "source_cached_count": 116844,
-            "source_pending_reads": 0,
-            "source_memo_rows": 116844,
-            "source_read_seconds": 38.60488344996702
-          },
-          "db_client_upper_seconds": 21.992769955541007,
-          "longest_execute_upper_seconds": 1.0929050280246884,
-          "selects": 1211
-        },
+        "counts": [403716, 116844],
+        "first_tick": {"wall_seconds": 38.605688008945435, "db_client_upper_seconds": 21.992769955541007, "longest_execute_upper_seconds": 1.0929050280246884, "selects": 1211, "source_longest_read_upper_seconds": 1.1053755480097607, "source_payloads_decoded": 116844, "eligible_source_count": 116844, "source_read_partial": false, "source_eligibility_complete": true},
         "steady_ticks": [
-          {
-            "wall_seconds": 0.048120127990841866,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.019752888940274715,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 116844,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 116844,
-              "source_pending_reads": 0,
-              "source_memo_rows": 116844,
-              "source_read_seconds": 0.04798084695357829
-            },
-            "db_client_upper_seconds": 0.016457169083878398,
-            "longest_execute_upper_seconds": 0.009374949033372104,
-            "selects": 3
-          },
-          {
-            "wall_seconds": 0.044996407930739224,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.01802568801213056,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 116844,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 116844,
-              "source_pending_reads": 0,
-              "source_memo_rows": 116844,
-              "source_read_seconds": 0.0448839069576934
-            },
-            "db_client_upper_seconds": 0.012879170011729002,
-            "longest_execute_upper_seconds": 0.007210380048491061,
-            "selects": 3
-          },
-          {
-            "wall_seconds": 0.04266850801650435,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.017106599058024585,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 116844,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 116844,
-              "source_pending_reads": 0,
-              "source_memo_rows": 116844,
-              "source_read_seconds": 0.0425665769726038
-            },
-            "db_client_upper_seconds": 0.011921239900402725,
-            "longest_execute_upper_seconds": 0.006447619991376996,
-            "selects": 3
-          }
+          {"wall_seconds": 0.048120127990841866, "db_client_upper_seconds": 0.016457169083878398, "longest_execute_upper_seconds": 0.009374949033372104, "selects": 3, "source_longest_read_upper_seconds": 0.019752888940274715, "source_payloads_decoded": 0, "eligible_source_count": 116844, "source_read_partial": false, "source_eligibility_complete": true},
+          {"wall_seconds": 0.044996407930739224, "db_client_upper_seconds": 0.012879170011729002, "longest_execute_upper_seconds": 0.007210380048491061, "selects": 3, "source_longest_read_upper_seconds": 0.01802568801213056, "source_payloads_decoded": 0, "eligible_source_count": 116844, "source_read_partial": false, "source_eligibility_complete": true},
+          {"wall_seconds": 0.04266850801650435, "db_client_upper_seconds": 0.011921239900402725, "longest_execute_upper_seconds": 0.006447619991376996, "selects": 3, "source_longest_read_upper_seconds": 0.017106599058024585, "source_payloads_decoded": 0, "eligible_source_count": 116844, "source_read_partial": false, "source_eligibility_complete": true}
         ],
         "inflow_safe_boundary_wait_seconds": 0.0006866400362923741,
-        "inflow_tick": {
-          "wall_seconds": 0.0812076450092718,
-          "summary": {
-            "source_read_statements": 4,
-            "source_longest_read_upper_seconds": 0.03180828795302659,
-            "source_payloads_decoded": 83,
-            "eligible_source_count": 116844,
-            "source_read_limit": 100,
-            "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-            "source_scan_complete": true,
-            "source_read_partial": false,
-            "source_eligibility_complete": true,
-            "source_changed_count": 83,
-            "source_cached_count": 116844,
-            "source_pending_reads": 0,
-            "source_memo_rows": 116844,
-            "source_read_seconds": 0.08110670500900596
-          },
-          "db_client_upper_seconds": 0.03196560905780643,
-          "longest_execute_upper_seconds": 0.01876421901397407,
-          "selects": 4
-        },
+        "inflow_tick": {"wall_seconds": 0.0812076450092718, "db_client_upper_seconds": 0.03196560905780643, "longest_execute_upper_seconds": 0.01876421901397407, "selects": 4, "source_longest_read_upper_seconds": 0.03180828795302659, "source_payloads_decoded": 83, "eligible_source_count": 116844, "source_read_partial": false, "source_eligibility_complete": true},
         "memo_deep_bytes": 34910286,
         "plans": {
-          "steady": {
-            "total_db_ms": 2.409,
-            "longest_statement_ms": 2.291,
-            "hit_blocks": 3167,
-            "read_blocks": 0,
-            "statements": [
-              {
-                "db_ms": 2.291,
-                "hit_blocks": 3165,
-                "read_blocks": 0,
-                "rows": 1000
-              },
-              {
-                "db_ms": 0.021,
-                "hit_blocks": 0,
-                "read_blocks": 0,
-                "rows": 1
-              },
-              {
-                "db_ms": 0.097,
-                "hit_blocks": 2,
-                "read_blocks": 0,
-                "rows": 0
-              }
-            ]
-          },
-          "changed": {
-            "total_db_ms": 9.823,
-            "longest_statement_ms": 7.245,
-            "hit_blocks": 3910,
-            "read_blocks": 0,
-            "statements": [
-              {
-                "db_ms": 2.313,
-                "hit_blocks": 3165,
-                "read_blocks": 0,
-                "rows": 1000
-              },
-              {
-                "db_ms": 0.019,
-                "hit_blocks": 0,
-                "read_blocks": 0,
-                "rows": 1
-              },
-              {
-                "db_ms": 0.246,
-                "hit_blocks": 10,
-                "read_blocks": 0,
-                "rows": 83
-              },
-              {
-                "db_ms": 7.245,
-                "hit_blocks": 735,
-                "read_blocks": 0,
-                "rows": 83
-              }
-            ]
-          }
+          "steady": {"total_db_ms": 2.409, "longest_statement_ms": 2.291, "hit_blocks": 3167, "read_blocks": 0},
+          "changed": {"total_db_ms": 9.823, "longest_statement_ms": 7.245, "hit_blocks": 3910, "read_blocks": 0}
         }
       },
       {
         "scale": 10,
-        "counts": [
-          2018580,
-          584220
-        ],
-        "first_tick": {
-          "wall_seconds": 186.51138017093763,
-          "summary": {
-            "source_read_statements": 6046,
-            "source_longest_read_upper_seconds": 0.10421400400809944,
-            "source_payloads_decoded": 584220,
-            "eligible_source_count": 584220,
-            "source_read_limit": 100,
-            "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-            "source_scan_complete": true,
-            "source_read_partial": false,
-            "source_eligibility_complete": true,
-            "source_changed_count": 584220,
-            "source_cached_count": 584220,
-            "source_pending_reads": 0,
-            "source_memo_rows": 584220,
-            "source_read_seconds": 186.50785013195127
-          },
-          "db_client_upper_seconds": 100.47937643481418,
-          "longest_execute_upper_seconds": 0.08914443501271307,
-          "selects": 6046
-        },
+        "counts": [2018580, 584220],
+        "first_tick": {"wall_seconds": 186.51138017093763, "db_client_upper_seconds": 100.47937643481418, "longest_execute_upper_seconds": 0.08914443501271307, "selects": 6046, "source_longest_read_upper_seconds": 0.10421400400809944, "source_payloads_decoded": 584220, "eligible_source_count": 584220, "source_read_partial": false, "source_eligibility_complete": true},
         "steady_ticks": [
-          {
-            "wall_seconds": 0.0895674949279055,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.03427614795509726,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 584220,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 584220,
-              "source_pending_reads": 0,
-              "source_memo_rows": 584220,
-              "source_read_seconds": 0.08944390597753227
-            },
-            "db_client_upper_seconds": 0.026284929015673697,
-            "longest_execute_upper_seconds": 0.01528763899113983,
-            "selects": 3
-          },
-          {
-            "wall_seconds": 0.07319352601189166,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.025721977930516005,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 584220,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 584220,
-              "source_pending_reads": 0,
-              "source_memo_rows": 584220,
-              "source_read_seconds": 0.07306585600599647
-            },
-            "db_client_upper_seconds": 0.01812216790858656,
-            "longest_execute_upper_seconds": 0.00926783902104944,
-            "selects": 3
-          },
-          {
-            "wall_seconds": 0.07266280590556562,
-            "summary": {
-              "source_read_statements": 3,
-              "source_longest_read_upper_seconds": 0.028242129017598927,
-              "source_payloads_decoded": 0,
-              "eligible_source_count": 584220,
-              "source_read_limit": 100,
-              "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-              "source_scan_complete": true,
-              "source_read_partial": false,
-              "source_eligibility_complete": true,
-              "source_changed_count": 0,
-              "source_cached_count": 584220,
-              "source_pending_reads": 0,
-              "source_memo_rows": 584220,
-              "source_read_seconds": 0.07255662593524903
-            },
-            "db_client_upper_seconds": 0.022367900935932994,
-            "longest_execute_upper_seconds": 0.01339268998708576,
-            "selects": 3
-          }
+          {"wall_seconds": 0.0895674949279055, "db_client_upper_seconds": 0.026284929015673697, "longest_execute_upper_seconds": 0.01528763899113983, "selects": 3, "source_longest_read_upper_seconds": 0.03427614795509726, "source_payloads_decoded": 0, "eligible_source_count": 584220, "source_read_partial": false, "source_eligibility_complete": true},
+          {"wall_seconds": 0.07319352601189166, "db_client_upper_seconds": 0.01812216790858656, "longest_execute_upper_seconds": 0.00926783902104944, "selects": 3, "source_longest_read_upper_seconds": 0.025721977930516005, "source_payloads_decoded": 0, "eligible_source_count": 584220, "source_read_partial": false, "source_eligibility_complete": true},
+          {"wall_seconds": 0.07266280590556562, "db_client_upper_seconds": 0.022367900935932994, "longest_execute_upper_seconds": 0.01339268998708576, "selects": 3, "source_longest_read_upper_seconds": 0.028242129017598927, "source_payloads_decoded": 0, "eligible_source_count": 584220, "source_read_partial": false, "source_eligibility_complete": true}
         ],
         "inflow_safe_boundary_wait_seconds": 0.0006906898925080895,
-        "inflow_tick": {
-          "wall_seconds": 0.11780902300961316,
-          "summary": {
-            "source_read_statements": 4,
-            "source_longest_read_upper_seconds": 0.04605833790265024,
-            "source_payloads_decoded": 83,
-            "eligible_source_count": 584220,
-            "source_read_limit": 100,
-            "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-            "source_scan_complete": true,
-            "source_read_partial": false,
-            "source_eligibility_complete": true,
-            "source_changed_count": 83,
-            "source_cached_count": 584220,
-            "source_pending_reads": 0,
-            "source_memo_rows": 584220,
-            "source_read_seconds": 0.11770299298223108
-          },
-          "db_client_upper_seconds": 0.04541072796564549,
-          "longest_execute_upper_seconds": 0.02477139898110181,
-          "selects": 4
-        },
+        "inflow_tick": {"wall_seconds": 0.11780902300961316, "db_client_upper_seconds": 0.04541072796564549, "longest_execute_upper_seconds": 0.02477139898110181, "selects": 4, "source_longest_read_upper_seconds": 0.04605833790265024, "source_payloads_decoded": 83, "eligible_source_count": 584220, "source_read_partial": false, "source_eligibility_complete": true},
         "memo_deep_bytes": 155680871,
         "plans": {
-          "steady": {
-            "total_db_ms": 1.318,
-            "longest_statement_ms": 1.231,
-            "hit_blocks": 3168,
-            "read_blocks": 0,
-            "statements": [
-              {
-                "db_ms": 1.231,
-                "hit_blocks": 3165,
-                "read_blocks": 0,
-                "rows": 1000
-              },
-              {
-                "db_ms": 0.01,
-                "hit_blocks": 0,
-                "read_blocks": 0,
-                "rows": 1
-              },
-              {
-                "db_ms": 0.077,
-                "hit_blocks": 3,
-                "read_blocks": 0,
-                "rows": 0
-              }
-            ]
-          },
-          "changed": {
-            "total_db_ms": 4.626,
-            "longest_statement_ms": 3.02,
-            "hit_blocks": 3915,
-            "read_blocks": 0,
-            "statements": [
-              {
-                "db_ms": 1.442,
-                "hit_blocks": 3165,
-                "read_blocks": 0,
-                "rows": 1000
-              },
-              {
-                "db_ms": 0.012,
-                "hit_blocks": 0,
-                "read_blocks": 0,
-                "rows": 1
-              },
-              {
-                "db_ms": 0.152,
-                "hit_blocks": 15,
-                "read_blocks": 0,
-                "rows": 83
-              },
-              {
-                "db_ms": 3.02,
-                "hit_blocks": 735,
-                "read_blocks": 0,
-                "rows": 83
-              }
-            ]
-          }
+          "steady": {"total_db_ms": 1.318, "longest_statement_ms": 1.231, "hit_blocks": 3168, "read_blocks": 0},
+          "changed": {"total_db_ms": 4.626, "longest_statement_ms": 3.02, "hit_blocks": 3915, "read_blocks": 0}
         }
       }
     ],
@@ -976,691 +223,9 @@
     "memo_10x_deep_bytes": 155680871,
     "memo_cap_limit": "The row cap, not storage retention, bounds memory; at supplied growth the tenant reaches the 1M row cap after about 193 days if there are no removals. Coordinator must plan capacity/eligibility-state ownership before then. This change does not claim indefinite capacity.",
     "index_density": [
-      {
-        "scale": 1,
-        "rows": 58422,
-        "index_bytes": 2392064,
-        "bytes_per_source_row": 40.94457567354764,
-        "first_build_seconds": 0.08288972498849034,
-        "steady": {
-          "db_ms": 0.126,
-          "rows": 0,
-          "hit_blocks": 3,
-          "read_blocks": 0,
-          "plan": {
-            "Plan": {
-              "Node Type": "Limit",
-              "Parallel Aware": false,
-              "Async Capable": false,
-              "Startup Cost": 426.26,
-              "Total Cost": 426.99,
-              "Plan Rows": 292,
-              "Plan Width": 40,
-              "Actual Startup Time": 0.06,
-              "Actual Total Time": 0.061,
-              "Actual Rows": 0,
-              "Actual Loops": 1,
-              "Shared Hit Blocks": 3,
-              "Shared Read Blocks": 0,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0,
-              "Plans": [
-                {
-                  "Node Type": "Sort",
-                  "Parent Relationship": "Outer",
-                  "Parallel Aware": false,
-                  "Async Capable": false,
-                  "Startup Cost": 426.26,
-                  "Total Cost": 426.99,
-                  "Plan Rows": 292,
-                  "Plan Width": 40,
-                  "Actual Startup Time": 0.059,
-                  "Actual Total Time": 0.059,
-                  "Actual Rows": 0,
-                  "Actual Loops": 1,
-                  "Sort Key": [
-                    "((change_xid)::text)",
-                    "append_id"
-                  ],
-                  "Sort Method": "quicksort",
-                  "Sort Space Used": 25,
-                  "Sort Space Type": "Memory",
-                  "Shared Hit Blocks": 3,
-                  "Shared Read Blocks": 0,
-                  "Shared Dirtied Blocks": 0,
-                  "Shared Written Blocks": 0,
-                  "Local Hit Blocks": 0,
-                  "Local Read Blocks": 0,
-                  "Local Dirtied Blocks": 0,
-                  "Local Written Blocks": 0,
-                  "Temp Read Blocks": 0,
-                  "Temp Written Blocks": 0,
-                  "Plans": [
-                    {
-                      "Node Type": "Index Scan",
-                      "Parent Relationship": "Outer",
-                      "Parallel Aware": false,
-                      "Async Capable": false,
-                      "Scan Direction": "Forward",
-                      "Index Name": "index_shape_idx",
-                      "Relation Name": "index_shape",
-                      "Alias": "index_shape",
-                      "Startup Cost": 0.42,
-                      "Total Cost": 414.31,
-                      "Plan Rows": 292,
-                      "Plan Width": 40,
-                      "Actual Startup Time": 0.03,
-                      "Actual Total Time": 0.03,
-                      "Actual Rows": 0,
-                      "Actual Loops": 1,
-                      "Index Cond": "((evidence_tenant_id = 'tenant-a'::text) AND (change_xid >= '58423'::xid8) AND (change_xid < '58423'::xid8) AND (change_xid < pg_snapshot_xmin(pg_current_snapshot())))",
-                      "Rows Removed by Index Recheck": 0,
-                      "Shared Hit Blocks": 3,
-                      "Shared Read Blocks": 0,
-                      "Shared Dirtied Blocks": 0,
-                      "Shared Written Blocks": 0,
-                      "Local Hit Blocks": 0,
-                      "Local Read Blocks": 0,
-                      "Local Dirtied Blocks": 0,
-                      "Local Written Blocks": 0,
-                      "Temp Read Blocks": 0,
-                      "Temp Written Blocks": 0
-                    }
-                  ]
-                }
-              ]
-            },
-            "Planning": {
-              "Shared Hit Blocks": 38,
-              "Shared Read Blocks": 1,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0
-            },
-            "Planning Time": 0.563,
-            "Triggers": [],
-            "Execution Time": 0.126
-          }
-        },
-        "changed": {
-          "db_ms": 0.229,
-          "rows": 83,
-          "hit_blocks": 4,
-          "read_blocks": 0,
-          "plan": {
-            "Plan": {
-              "Node Type": "Limit",
-              "Parallel Aware": false,
-              "Async Capable": false,
-              "Startup Cost": 420.54,
-              "Total Cost": 421.26,
-              "Plan Rows": 286,
-              "Plan Width": 40,
-              "Actual Startup Time": 0.169,
-              "Actual Total Time": 0.182,
-              "Actual Rows": 83,
-              "Actual Loops": 1,
-              "Shared Hit Blocks": 4,
-              "Shared Read Blocks": 0,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0,
-              "Plans": [
-                {
-                  "Node Type": "Sort",
-                  "Parent Relationship": "Outer",
-                  "Parallel Aware": false,
-                  "Async Capable": false,
-                  "Startup Cost": 420.54,
-                  "Total Cost": 421.26,
-                  "Plan Rows": 286,
-                  "Plan Width": 40,
-                  "Actual Startup Time": 0.168,
-                  "Actual Total Time": 0.174,
-                  "Actual Rows": 83,
-                  "Actual Loops": 1,
-                  "Sort Key": [
-                    "((change_xid)::text)",
-                    "append_id"
-                  ],
-                  "Sort Method": "quicksort",
-                  "Sort Space Used": 28,
-                  "Sort Space Type": "Memory",
-                  "Shared Hit Blocks": 4,
-                  "Shared Read Blocks": 0,
-                  "Shared Dirtied Blocks": 0,
-                  "Shared Written Blocks": 0,
-                  "Local Hit Blocks": 0,
-                  "Local Read Blocks": 0,
-                  "Local Dirtied Blocks": 0,
-                  "Local Written Blocks": 0,
-                  "Temp Read Blocks": 0,
-                  "Temp Written Blocks": 0,
-                  "Plans": [
-                    {
-                      "Node Type": "Index Scan",
-                      "Parent Relationship": "Outer",
-                      "Parallel Aware": false,
-                      "Async Capable": false,
-                      "Scan Direction": "Forward",
-                      "Index Name": "index_shape_idx",
-                      "Relation Name": "index_shape",
-                      "Alias": "index_shape",
-                      "Startup Cost": 0.42,
-                      "Total Cost": 408.88,
-                      "Plan Rows": 286,
-                      "Plan Width": 40,
-                      "Actual Startup Time": 0.05,
-                      "Actual Total Time": 0.083,
-                      "Actual Rows": 83,
-                      "Actual Loops": 1,
-                      "Index Cond": "((evidence_tenant_id = 'tenant-a'::text) AND (change_xid >= '1'::xid8) AND (change_xid < '84'::xid8) AND (change_xid < pg_snapshot_xmin(pg_current_snapshot())))",
-                      "Rows Removed by Index Recheck": 0,
-                      "Shared Hit Blocks": 4,
-                      "Shared Read Blocks": 0,
-                      "Shared Dirtied Blocks": 0,
-                      "Shared Written Blocks": 0,
-                      "Local Hit Blocks": 0,
-                      "Local Read Blocks": 0,
-                      "Local Dirtied Blocks": 0,
-                      "Local Written Blocks": 0,
-                      "Temp Read Blocks": 0,
-                      "Temp Written Blocks": 0
-                    }
-                  ]
-                }
-              ]
-            },
-            "Planning": {
-              "Shared Hit Blocks": 0,
-              "Shared Read Blocks": 0,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0
-            },
-            "Planning Time": 0.133,
-            "Triggers": [],
-            "Execution Time": 0.229
-          }
-        }
-      },
-      {
-        "scale": 2,
-        "rows": 116844,
-        "index_bytes": 4767744,
-        "bytes_per_source_row": 40.80435452398069,
-        "steady": {
-          "db_ms": 0.144,
-          "rows": 0,
-          "hit_blocks": 3,
-          "read_blocks": 0,
-          "plan": {
-            "Plan": {
-              "Node Type": "Limit",
-              "Parallel Aware": false,
-              "Async Capable": false,
-              "Startup Cost": 848.78,
-              "Total Cost": 850.24,
-              "Plan Rows": 584,
-              "Plan Width": 40,
-              "Actual Startup Time": 0.062,
-              "Actual Total Time": 0.063,
-              "Actual Rows": 0,
-              "Actual Loops": 1,
-              "Shared Hit Blocks": 3,
-              "Shared Read Blocks": 0,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0,
-              "Plans": [
-                {
-                  "Node Type": "Sort",
-                  "Parent Relationship": "Outer",
-                  "Parallel Aware": false,
-                  "Async Capable": false,
-                  "Startup Cost": 848.78,
-                  "Total Cost": 850.24,
-                  "Plan Rows": 584,
-                  "Plan Width": 40,
-                  "Actual Startup Time": 0.061,
-                  "Actual Total Time": 0.061,
-                  "Actual Rows": 0,
-                  "Actual Loops": 1,
-                  "Sort Key": [
-                    "((change_xid)::text)",
-                    "append_id"
-                  ],
-                  "Sort Method": "quicksort",
-                  "Sort Space Used": 25,
-                  "Sort Space Type": "Memory",
-                  "Shared Hit Blocks": 3,
-                  "Shared Read Blocks": 0,
-                  "Shared Dirtied Blocks": 0,
-                  "Shared Written Blocks": 0,
-                  "Local Hit Blocks": 0,
-                  "Local Read Blocks": 0,
-                  "Local Dirtied Blocks": 0,
-                  "Local Written Blocks": 0,
-                  "Temp Read Blocks": 0,
-                  "Temp Written Blocks": 0,
-                  "Plans": [
-                    {
-                      "Node Type": "Index Scan",
-                      "Parent Relationship": "Outer",
-                      "Parallel Aware": false,
-                      "Async Capable": false,
-                      "Scan Direction": "Forward",
-                      "Index Name": "index_shape_idx",
-                      "Relation Name": "index_shape",
-                      "Alias": "index_shape",
-                      "Startup Cost": 0.42,
-                      "Total Cost": 821.94,
-                      "Plan Rows": 584,
-                      "Plan Width": 40,
-                      "Actual Startup Time": 0.037,
-                      "Actual Total Time": 0.038,
-                      "Actual Rows": 0,
-                      "Actual Loops": 1,
-                      "Index Cond": "((evidence_tenant_id = 'tenant-a'::text) AND (change_xid >= '116845'::xid8) AND (change_xid < '116845'::xid8) AND (change_xid < pg_snapshot_xmin(pg_current_snapshot())))",
-                      "Rows Removed by Index Recheck": 0,
-                      "Shared Hit Blocks": 3,
-                      "Shared Read Blocks": 0,
-                      "Shared Dirtied Blocks": 0,
-                      "Shared Written Blocks": 0,
-                      "Local Hit Blocks": 0,
-                      "Local Read Blocks": 0,
-                      "Local Dirtied Blocks": 0,
-                      "Local Written Blocks": 0,
-                      "Temp Read Blocks": 0,
-                      "Temp Written Blocks": 0
-                    }
-                  ]
-                }
-              ]
-            },
-            "Planning": {
-              "Shared Hit Blocks": 14,
-              "Shared Read Blocks": 1,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0
-            },
-            "Planning Time": 0.502,
-            "Triggers": [],
-            "Execution Time": 0.144
-          }
-        },
-        "changed": {
-          "db_ms": 0.287,
-          "rows": 83,
-          "hit_blocks": 4,
-          "read_blocks": 0,
-          "plan": {
-            "Plan": {
-              "Node Type": "Limit",
-              "Parallel Aware": false,
-              "Async Capable": false,
-              "Startup Cost": 835.53,
-              "Total Cost": 836.96,
-              "Plan Rows": 572,
-              "Plan Width": 40,
-              "Actual Startup Time": 0.168,
-              "Actual Total Time": 0.181,
-              "Actual Rows": 83,
-              "Actual Loops": 1,
-              "Shared Hit Blocks": 4,
-              "Shared Read Blocks": 0,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0,
-              "Plans": [
-                {
-                  "Node Type": "Sort",
-                  "Parent Relationship": "Outer",
-                  "Parallel Aware": false,
-                  "Async Capable": false,
-                  "Startup Cost": 835.53,
-                  "Total Cost": 836.96,
-                  "Plan Rows": 572,
-                  "Plan Width": 40,
-                  "Actual Startup Time": 0.167,
-                  "Actual Total Time": 0.173,
-                  "Actual Rows": 83,
-                  "Actual Loops": 1,
-                  "Sort Key": [
-                    "((change_xid)::text)",
-                    "append_id"
-                  ],
-                  "Sort Method": "quicksort",
-                  "Sort Space Used": 28,
-                  "Sort Space Type": "Memory",
-                  "Shared Hit Blocks": 4,
-                  "Shared Read Blocks": 0,
-                  "Shared Dirtied Blocks": 0,
-                  "Shared Written Blocks": 0,
-                  "Local Hit Blocks": 0,
-                  "Local Read Blocks": 0,
-                  "Local Dirtied Blocks": 0,
-                  "Local Written Blocks": 0,
-                  "Temp Read Blocks": 0,
-                  "Temp Written Blocks": 0,
-                  "Plans": [
-                    {
-                      "Node Type": "Index Scan",
-                      "Parent Relationship": "Outer",
-                      "Parallel Aware": false,
-                      "Async Capable": false,
-                      "Scan Direction": "Forward",
-                      "Index Name": "index_shape_idx",
-                      "Relation Name": "index_shape",
-                      "Alias": "index_shape",
-                      "Startup Cost": 0.42,
-                      "Total Cost": 809.33,
-                      "Plan Rows": 572,
-                      "Plan Width": 40,
-                      "Actual Startup Time": 0.053,
-                      "Actual Total Time": 0.087,
-                      "Actual Rows": 83,
-                      "Actual Loops": 1,
-                      "Index Cond": "((evidence_tenant_id = 'tenant-a'::text) AND (change_xid >= '1'::xid8) AND (change_xid < '84'::xid8) AND (change_xid < pg_snapshot_xmin(pg_current_snapshot())))",
-                      "Rows Removed by Index Recheck": 0,
-                      "Shared Hit Blocks": 4,
-                      "Shared Read Blocks": 0,
-                      "Shared Dirtied Blocks": 0,
-                      "Shared Written Blocks": 0,
-                      "Local Hit Blocks": 0,
-                      "Local Read Blocks": 0,
-                      "Local Dirtied Blocks": 0,
-                      "Local Written Blocks": 0,
-                      "Temp Read Blocks": 0,
-                      "Temp Written Blocks": 0
-                    }
-                  ]
-                }
-              ]
-            },
-            "Planning": {
-              "Shared Hit Blocks": 0,
-              "Shared Read Blocks": 0,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0
-            },
-            "Planning Time": 0.115,
-            "Triggers": [],
-            "Execution Time": 0.287
-          }
-        }
-      },
-      {
-        "scale": 10,
-        "rows": 584220,
-        "index_bytes": 23748608,
-        "bytes_per_source_row": 40.650111259457056,
-        "steady": {
-          "db_ms": 0.119,
-          "rows": 0,
-          "hit_blocks": 2,
-          "read_blocks": 1,
-          "plan": {
-            "Plan": {
-              "Node Type": "Limit",
-              "Parallel Aware": false,
-              "Async Capable": false,
-              "Startup Cost": 4264.2,
-              "Total Cost": 4271.5,
-              "Plan Rows": 2921,
-              "Plan Width": 40,
-              "Actual Startup Time": 0.079,
-              "Actual Total Time": 0.08,
-              "Actual Rows": 0,
-              "Actual Loops": 1,
-              "Shared Hit Blocks": 2,
-              "Shared Read Blocks": 1,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0,
-              "Plans": [
-                {
-                  "Node Type": "Sort",
-                  "Parent Relationship": "Outer",
-                  "Parallel Aware": false,
-                  "Async Capable": false,
-                  "Startup Cost": 4264.2,
-                  "Total Cost": 4271.5,
-                  "Plan Rows": 2921,
-                  "Plan Width": 40,
-                  "Actual Startup Time": 0.078,
-                  "Actual Total Time": 0.079,
-                  "Actual Rows": 0,
-                  "Actual Loops": 1,
-                  "Sort Key": [
-                    "((change_xid)::text)",
-                    "append_id"
-                  ],
-                  "Sort Method": "quicksort",
-                  "Sort Space Used": 25,
-                  "Sort Space Type": "Memory",
-                  "Shared Hit Blocks": 2,
-                  "Shared Read Blocks": 1,
-                  "Shared Dirtied Blocks": 0,
-                  "Shared Written Blocks": 0,
-                  "Local Hit Blocks": 0,
-                  "Local Read Blocks": 0,
-                  "Local Dirtied Blocks": 0,
-                  "Local Written Blocks": 0,
-                  "Temp Read Blocks": 0,
-                  "Temp Written Blocks": 0,
-                  "Plans": [
-                    {
-                      "Node Type": "Index Scan",
-                      "Parent Relationship": "Outer",
-                      "Parallel Aware": false,
-                      "Async Capable": false,
-                      "Scan Direction": "Forward",
-                      "Index Name": "index_shape_idx",
-                      "Relation Name": "index_shape",
-                      "Alias": "index_shape",
-                      "Startup Cost": 0.43,
-                      "Total Cost": 4096.06,
-                      "Plan Rows": 2921,
-                      "Plan Width": 40,
-                      "Actual Startup Time": 0.053,
-                      "Actual Total Time": 0.053,
-                      "Actual Rows": 0,
-                      "Actual Loops": 1,
-                      "Index Cond": "((evidence_tenant_id = 'tenant-a'::text) AND (change_xid >= '584221'::xid8) AND (change_xid < '584221'::xid8) AND (change_xid < pg_snapshot_xmin(pg_current_snapshot())))",
-                      "Rows Removed by Index Recheck": 0,
-                      "Shared Hit Blocks": 2,
-                      "Shared Read Blocks": 1,
-                      "Shared Dirtied Blocks": 0,
-                      "Shared Written Blocks": 0,
-                      "Local Hit Blocks": 0,
-                      "Local Read Blocks": 0,
-                      "Local Dirtied Blocks": 0,
-                      "Local Written Blocks": 0,
-                      "Temp Read Blocks": 0,
-                      "Temp Written Blocks": 0
-                    }
-                  ]
-                }
-              ]
-            },
-            "Planning": {
-              "Shared Hit Blocks": 14,
-              "Shared Read Blocks": 1,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0
-            },
-            "Planning Time": 0.381,
-            "Triggers": [],
-            "Execution Time": 0.119
-          }
-        },
-        "changed": {
-          "db_ms": 0.174,
-          "rows": 83,
-          "hit_blocks": 2,
-          "read_blocks": 2,
-          "plan": {
-            "Plan": {
-              "Node Type": "Limit",
-              "Parallel Aware": false,
-              "Async Capable": false,
-              "Startup Cost": 4196.8,
-              "Total Cost": 4203.95,
-              "Plan Rows": 2862,
-              "Plan Width": 40,
-              "Actual Startup Time": 0.129,
-              "Actual Total Time": 0.139,
-              "Actual Rows": 83,
-              "Actual Loops": 1,
-              "Shared Hit Blocks": 2,
-              "Shared Read Blocks": 2,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0,
-              "Plans": [
-                {
-                  "Node Type": "Sort",
-                  "Parent Relationship": "Outer",
-                  "Parallel Aware": false,
-                  "Async Capable": false,
-                  "Startup Cost": 4196.8,
-                  "Total Cost": 4203.95,
-                  "Plan Rows": 2862,
-                  "Plan Width": 40,
-                  "Actual Startup Time": 0.128,
-                  "Actual Total Time": 0.132,
-                  "Actual Rows": 83,
-                  "Actual Loops": 1,
-                  "Sort Key": [
-                    "((change_xid)::text)",
-                    "append_id"
-                  ],
-                  "Sort Method": "quicksort",
-                  "Sort Space Used": 28,
-                  "Sort Space Type": "Memory",
-                  "Shared Hit Blocks": 2,
-                  "Shared Read Blocks": 2,
-                  "Shared Dirtied Blocks": 0,
-                  "Shared Written Blocks": 0,
-                  "Local Hit Blocks": 0,
-                  "Local Read Blocks": 0,
-                  "Local Dirtied Blocks": 0,
-                  "Local Written Blocks": 0,
-                  "Temp Read Blocks": 0,
-                  "Temp Written Blocks": 0,
-                  "Plans": [
-                    {
-                      "Node Type": "Index Scan",
-                      "Parent Relationship": "Outer",
-                      "Parallel Aware": false,
-                      "Async Capable": false,
-                      "Scan Direction": "Forward",
-                      "Index Name": "index_shape_idx",
-                      "Relation Name": "index_shape",
-                      "Alias": "index_shape",
-                      "Startup Cost": 0.43,
-                      "Total Cost": 4032.48,
-                      "Plan Rows": 2862,
-                      "Plan Width": 40,
-                      "Actual Startup Time": 0.057,
-                      "Actual Total Time": 0.077,
-                      "Actual Rows": 83,
-                      "Actual Loops": 1,
-                      "Index Cond": "((evidence_tenant_id = 'tenant-a'::text) AND (change_xid >= '1'::xid8) AND (change_xid < '84'::xid8) AND (change_xid < pg_snapshot_xmin(pg_current_snapshot())))",
-                      "Rows Removed by Index Recheck": 0,
-                      "Shared Hit Blocks": 2,
-                      "Shared Read Blocks": 2,
-                      "Shared Dirtied Blocks": 0,
-                      "Shared Written Blocks": 0,
-                      "Local Hit Blocks": 0,
-                      "Local Read Blocks": 0,
-                      "Local Dirtied Blocks": 0,
-                      "Local Written Blocks": 0,
-                      "Temp Read Blocks": 0,
-                      "Temp Written Blocks": 0
-                    }
-                  ]
-                }
-              ]
-            },
-            "Planning": {
-              "Shared Hit Blocks": 0,
-              "Shared Read Blocks": 0,
-              "Shared Dirtied Blocks": 0,
-              "Shared Written Blocks": 0,
-              "Local Hit Blocks": 0,
-              "Local Read Blocks": 0,
-              "Local Dirtied Blocks": 0,
-              "Local Written Blocks": 0,
-              "Temp Read Blocks": 0,
-              "Temp Written Blocks": 0
-            },
-            "Planning Time": 0.097,
-            "Triggers": [],
-            "Execution Time": 0.174
-          }
-        }
-      }
+      {"scale": 1, "rows": 58422, "index_bytes": 2392064, "bytes_per_source_row": 40.94457567354764, "first_build_seconds": 0.08288972498849034, "steady": {"db_ms": 0.126, "rows": 0, "hit_blocks": 3, "read_blocks": 0}, "changed": {"db_ms": 0.229, "rows": 83, "hit_blocks": 4, "read_blocks": 0}},
+      {"scale": 2, "rows": 116844, "index_bytes": 4767744, "bytes_per_source_row": 40.80435452398069, "steady": {"db_ms": 0.144, "rows": 0, "hit_blocks": 3, "read_blocks": 0}, "changed": {"db_ms": 0.287, "rows": 83, "hit_blocks": 4, "read_blocks": 0}},
+      {"scale": 10, "rows": 584220, "index_bytes": 23748608, "bytes_per_source_row": 40.650111259457056, "steady": {"db_ms": 0.119, "rows": 0, "hit_blocks": 2, "read_blocks": 1}, "changed": {"db_ms": 0.174, "rows": 83, "hit_blocks": 2, "read_blocks": 2}}
     ],
     "writer_cost": {
       "rows": 201858,
@@ -1688,57 +253,34 @@
     "before": {
       "start_to_livez_seconds": 4.148744931910187,
       "repository": {
-        "mode": "lazy",
         "ddl_skipped": true,
         "ddl_statements": [],
         "ddl_attempts": 0,
         "ddl_lock_wait_s": 0.0,
-        "ddl_lock_timeout_s": 5.0,
-        "ddl_lock_budget_s": 60.0,
         "stored_rows_estimate": 201858,
-        "table_bytes": 68960256,
-        "rows_read": 0,
-        "bytes_read": 0,
-        "source_records": 0,
-        "evidence_items": 0
+        "table_bytes": 68960256
       }
     },
     "first_after_marker": {
       "start_to_livez_seconds": 4.3119510129326954,
       "repository": {
-        "mode": "lazy",
         "ddl_skipped": false,
-        "ddl_statements": [
-          "alter_table"
-        ],
+        "ddl_statements": ["alter_table"],
         "ddl_attempts": 1,
         "ddl_lock_wait_s": 0.003,
-        "ddl_lock_timeout_s": 5.0,
-        "ddl_lock_budget_s": 60.0,
         "stored_rows_estimate": 201858,
-        "table_bytes": 68960256,
-        "rows_read": 0,
-        "bytes_read": 0,
-        "source_records": 0,
-        "evidence_items": 0
+        "table_bytes": 68960256
       }
     },
     "warm": {
       "start_to_livez_seconds": 3.3801034059142694,
       "repository": {
-        "mode": "lazy",
         "ddl_skipped": true,
         "ddl_statements": [],
         "ddl_attempts": 0,
         "ddl_lock_wait_s": 0.0,
-        "ddl_lock_timeout_s": 5.0,
-        "ddl_lock_budget_s": 60.0,
         "stored_rows_estimate": 201858,
-        "table_bytes": 68960256,
-        "rows_read": 0,
-        "bytes_read": 0,
-        "source_records": 0,
-        "evidence_items": 0
+        "table_bytes": 68960256
       }
     },
     "first_delta_seconds": 0.16320608102250844,
@@ -1755,138 +297,12 @@
     },
     "exit_code": 0,
     "ticks": [
-      {
-        "tick": 0,
-        "old_seconds": 11.635880833957344,
-        "new_seconds": 18.354793129023165,
-        "selected": 100,
-        "summary": {
-          "source_read_statements": 607,
-          "source_longest_read_upper_seconds": 0.053514866973273456,
-          "source_payloads_decoded": 58422,
-          "eligible_source_count": 58422,
-          "source_read_limit": 100,
-          "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-          "source_scan_complete": true,
-          "source_read_partial": false,
-          "source_eligibility_complete": true,
-          "source_changed_count": 58422,
-          "source_cached_count": 58217,
-          "source_pending_reads": 0,
-          "source_memo_rows": 58422,
-          "source_read_seconds": 18.354313659947366
-        }
-      },
-      {
-        "tick": 1,
-        "old_seconds": 2.177419636049308,
-        "new_seconds": 18.913408596999943,
-        "selected": 100,
-        "summary": {
-          "source_read_statements": 607,
-          "source_longest_read_upper_seconds": 0.046775678056292236,
-          "source_payloads_decoded": 58422,
-          "eligible_source_count": 58422,
-          "source_read_limit": 100,
-          "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-          "source_scan_complete": true,
-          "source_read_partial": false,
-          "source_eligibility_complete": true,
-          "source_changed_count": 58422,
-          "source_cached_count": 58317,
-          "source_pending_reads": 0,
-          "source_memo_rows": 58422,
-          "source_read_seconds": 18.912868357030675
-        }
-      },
-      {
-        "tick": 2,
-        "old_seconds": 1.7965199670288712,
-        "new_seconds": 0.09592017496470362,
-        "selected": 5,
-        "summary": {
-          "source_read_statements": 4,
-          "source_longest_read_upper_seconds": 0.04646406800020486,
-          "source_payloads_decoded": 5,
-          "eligible_source_count": 58422,
-          "source_read_limit": 100,
-          "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-          "source_scan_complete": true,
-          "source_read_partial": false,
-          "source_eligibility_complete": true,
-          "source_changed_count": 0,
-          "source_cached_count": 58417,
-          "source_pending_reads": 0,
-          "source_memo_rows": 58422,
-          "source_read_seconds": 0.09575763496104628
-        }
-      },
-      {
-        "tick": 3,
-        "old_seconds": 2.1744554250035435,
-        "new_seconds": 0.09269212500657886,
-        "selected": 0,
-        "summary": {
-          "source_read_statements": 3,
-          "source_longest_read_upper_seconds": 0.05376079701818526,
-          "source_payloads_decoded": 0,
-          "eligible_source_count": 58422,
-          "source_read_limit": 100,
-          "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-          "source_scan_complete": true,
-          "source_read_partial": false,
-          "source_eligibility_complete": true,
-          "source_changed_count": 0,
-          "source_cached_count": 58422,
-          "source_pending_reads": 0,
-          "source_memo_rows": 58422,
-          "source_read_seconds": 0.09259965503588319
-        }
-      },
-      {
-        "tick": 4,
-        "old_seconds": 2.262250460102223,
-        "new_seconds": 0.10767221404239535,
-        "selected": 2,
-        "summary": {
-          "source_read_statements": 4,
-          "source_longest_read_upper_seconds": 0.05648027698043734,
-          "source_payloads_decoded": 5,
-          "eligible_source_count": 58423,
-          "source_read_limit": 100,
-          "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-          "source_scan_complete": true,
-          "source_read_partial": false,
-          "source_eligibility_complete": true,
-          "source_changed_count": 5,
-          "source_cached_count": 58422,
-          "source_pending_reads": 0,
-          "source_memo_rows": 58425,
-          "source_read_seconds": 0.10760210396256298
-        }
-      },
-      {
-        "tick": 5,
-        "old_seconds": 2.428270400967449,
-        "new_seconds": 0.08981688495259732,
-        "selected": 0,
-        "summary": {
-          "source_read_statements": 3,
-          "source_longest_read_upper_seconds": 0.05418445693794638,
-          "source_payloads_decoded": 0,
-          "eligible_source_count": 58423,
-          "source_read_limit": 100,
-          "source_summary_origin": "source-ingest.postgres.change_xid_memo",
-          "source_scan_complete": true,
-          "source_read_partial": false,
-          "source_eligibility_complete": true,
-          "source_changed_count": 0,
-          "source_cached_count": 58423,
-          "source_pending_reads": 0,
-          "source_memo_rows": 58425,
-          "source_read_seconds": 0.08972959499806166
-        }
-      }
+      {"tick": 0, "old_seconds": 11.635880833957344, "new_seconds": 18.354793129023165, "selected": 100, "source_longest_read_upper_seconds": 0.053514866973273456, "source_payloads_decoded": 58422, "eligible_source_count": 58422},
+      {"tick": 1, "old_seconds": 2.177419636049308, "new_seconds": 18.913408596999943, "selected": 100, "source_longest_read_upper_seconds": 0.046775678056292236, "source_payloads_decoded": 58422, "eligible_source_count": 58422},
+      {"tick": 2, "old_seconds": 1.7965199670288712, "new_seconds": 0.09592017496470362, "selected": 5, "source_longest_read_upper_seconds": 0.04646406800020486, "source_payloads_decoded": 5, "eligible_source_count": 58422},
+      {"tick": 3, "old_seconds": 2.1744554250035435, "new_seconds": 0.09269212500657886, "selected": 0, "source_longest_read_upper_seconds": 0.05376079701818526, "source_payloads_decoded": 0, "eligible_source_count": 58422},
+      {"tick": 4, "old_seconds": 2.262250460102223, "new_seconds": 0.10767221404239535, "selected": 2, "source_longest_read_upper_seconds": 0.05648027698043734, "source_payloads_decoded": 5, "eligible_source_count": 58423},
+      {"tick": 5, "old_seconds": 2.428270400967449, "new_seconds": 0.08981688495259732, "selected": 0, "source_longest_read_upper_seconds": 0.05418445693794638, "source_payloads_decoded": 0, "eligible_source_count": 58423}
     ],
     "assertions": "Old #8208 SQL fingerprint path, new production reader, and JSONL produce identical payloads/order: 100,100,5,0,2,0. Restart between initial backlog batches; old-id revision, no-op, eligible append, rejected/collector-market exclusions, foreign/untenanted exclusions. Separate deletion/middle-page cancellation/opposite commit-order tests also pass."
   },
@@ -1896,12 +312,25 @@
     "activity_probe_python": "import argparse\nimport json\nimport os\nimport time\nfrom pathlib import Path\nimport psycopg\n\nparser = argparse.ArgumentParser(description='Read-only, finite distillation activity/CPU sampler; stdout only')\nparser.add_argument('--seconds', type=int, default=300)\nparser.add_argument('--worker-client-address')\nparser.add_argument('--worker-pid', type=int)\nparser.add_argument('--deployment-sha', required=True)\nparser.add_argument('--release-root', required=True)\nparser.add_argument('--expected-database', default='pantheon')\nargs = parser.parse_args()\nif not 1 <= args.seconds <= 86400:\n    parser.error('--seconds must be between 1 and 86400')\ndsn = os.environ['SOURCE_INGEST_EVIDENCE_DSN']\nstarted = time.monotonic()\nlast_poll = started\nmax_gap = max_transaction = max_statement = 0.0\nseen = cpu_samples = polls = 0\nvisibility_unknown = False\ncpu_previous = None\ncpu_previous_at = started\ncpu_next_at = started + 12\nclock_ticks = os.sysconf('SC_CLK_TCK')\n\ndef cpu_seconds():\n    # comm can contain spaces; fields after ') ' start with field 3 (state).\n    fields = Path(f'/proc/{args.worker_pid}/stat').read_text().rsplit(') ', 1)[1].split()\n    return (int(fields[11]) + int(fields[12])) / clock_ticks\n\nif args.worker_pid:\n    cpu_previous = cpu_seconds()\nprint(json.dumps({'event': 'start', 'deployment_sha': args.deployment_sha,\n                  'release_root': args.release_root, 'seconds': args.seconds,\n                  'scope': 'all_worker_connections_by_address_and_tag' if args.worker_client_address\n                           else 'tagged_source_admission_connections_only'}), flush=True)\nwith psycopg.connect(dsn, autocommit=True, application_name='distillation-acceptance-probe',\n                     options='-c default_transaction_read_only=on -c statement_timeout=1000') as conn:\n    database = conn.execute('SELECT current_database()').fetchone()[0]\n    if database != args.expected_database:\n        raise RuntimeError('Sampler connected to a different database than --expected-database')\n    while time.monotonic() - started < args.seconds:\n        now = time.monotonic()\n        max_gap = max(max_gap, now - last_poll)\n        last_poll = now\n        rows = conn.execute('''SELECT pid, state,\n            EXTRACT(epoch FROM clock_timestamp() - xact_start),\n            CASE WHEN state = 'active' THEN EXTRACT(epoch FROM clock_timestamp() - query_start) ELSE 0 END,\n            (usename = current_user OR current_setting('is_superuser') = 'on'\n             OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')) AS stats_visible\n            FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()\n            AND (application_name = 'distillation-worker' OR client_addr = %s::inet)\n            AND state IS DISTINCT FROM 'idle' ''', (args.worker_client_address,)).fetchall()\n        polls += 1\n        for pid, state, transaction, statement, stats_visible in rows:\n            if state is None:\n                # A visible backend can briefly have NULL state at startup.\n                # Hidden other-role stats remain a hard evidence failure.\n                visibility_unknown |= not stats_visible\n                continue\n            seen += 1\n            tx, stmt = float(transaction or 0), float(statement or 0)\n            max_transaction, max_statement = max(max_transaction, tx), max(max_statement, stmt)\n            if seen <= 10000:\n                print(json.dumps({'event': 'activity', 'elapsed_seconds': now - started, 'pid': pid,\n                              'state': state, 'transaction_seconds': tx, 'statement_seconds': stmt}), flush=True)\n        if args.worker_pid and cpu_samples < 10 and now >= cpu_next_at:\n            current = cpu_seconds()\n            print(json.dumps({'event': 'cpu', 'elapsed_seconds': now - started,\n                              'cpu_seconds': current - cpu_previous,\n                              'window_seconds': now - cpu_previous_at,\n                              'cpu_cores': (current - cpu_previous) / (now - cpu_previous_at)}), flush=True)\n            cpu_previous, cpu_previous_at = current, now\n            cpu_next_at += 12\n            cpu_samples += 1\n        time.sleep(min(1.0, max(0, args.seconds - (time.monotonic() - started))))\nsummary = {'event': 'summary', 'database': database, 'elapsed_seconds': time.monotonic() - started,\n           'polls': polls, 'activity_samples': seen, 'cpu_samples': cpu_samples,\n           'activity_records_emitted': min(seen, 10000), 'activity_records_truncated': seen > 10000,\n           'max_poll_gap_seconds': max_gap, 'max_transaction_seconds': max_transaction,\n           'max_statement_seconds': max_statement, 'visibility_unknown': visibility_unknown,\n           'full_24h_window': args.seconds == 86400,\n           'scope_complete': bool(args.worker_client_address),\n           'below_5s_observed': max_transaction < 5 and max_statement < 5}\nprint(json.dumps(summary), flush=True)\n# Empty/invisible activity is unproven, never a passing hosted measurement.\nraise SystemExit(1 if not seen or visibility_unknown or max_gap >= 5\n                 or max_transaction >= 5 or max_statement >= 5 else 0)\n",
     "activity_probe_budget": "Finite --seconds 1..86400, one read-only pg_stat_activity query per second, max 10 CPU windows at 12s intervals across 2 minutes. No job, table or state file is installed. Stdout only; at most 10,000 activity records plus 10 CPU records/start/summary (about 3MB). Caller retains the task evidence then removes temporary collections after publication. Summary continues measuring maxima after the output cap. No activity, hidden stats, >=5s poll gaps or >=5s statement/transaction fail the sampler.",
     "log_verifier_python": "import argparse\nimport datetime as dt\nimport json\nimport statistics\nfrom pathlib import Path\np=argparse.ArgumentParser(description='Read-only verification of timestamped distillation logs and 24h activity evidence')\np.add_argument('--logs',type=Path,required=True)\np.add_argument('--activity',type=Path,required=True)\np.add_argument('--switch',required=True)\np.add_argument('--expected-sha',required=True)\np.add_argument('--intake-proof',type=Path,required=True)\na=p.parse_args()\ndef stamp(s):return dt.datetime.fromisoformat(s.replace('Z','+00:00')).timestamp()\nstart=stamp(a.switch);end=start+86400\nrows=[];failures=[];identities=[]\nfor line in a.logs.open():\n try:\n  ts,body=line.strip().split(' ',1);t=stamp(ts);x=json.loads(body)\n except (ValueError,TypeError):continue\n if not start<=t<=end:continue\n if x.get('event')=='startup':identities.append(x.get('deployment',{}).get('git_sha'))\n if 'tick' not in x:continue\n if x.get('status')!='success':failures.append(x)\n else:rows.append((t,x))\nrows.sort(key=lambda pair:pair[0])\nerrors=[]\nif not rows:errors.append('no successful ticks')\nif not identities or any(not sha or not (sha.startswith(a.expected_sha) or a.expected_sha.startswith(sha)) for sha in identities):errors.append('missing or different deployment identity')\nif failures:errors.append('failed ticks')\nif rows:\n times=[t for t,_ in rows]\n gaps=[b-a for a,b in zip(times,times[1:])]\n if times[0]-start>90 or end-times[-1]>90 or max(gaps,default=86400)>90:errors.append('missing log coverage')\n for _,x in rows:\n  d=x.get('desired',{})\n  if d.get('source_read_partial') or d.get('source_eligibility_complete') is not True:errors.append('incomplete discovery tick');break\n  if d.get('source_longest_read_upper_seconds',float('inf'))>=1:errors.append('source statement upper bound >=1s');break\n steady=statistics.median(x.get('tick_wall_seconds',float('inf')) for _,x in rows[1:]) if len(rows)>1 else None\n if steady is None or steady>=2:errors.append('steady tick median >=2s')\nelse:steady=None\nactivity=[json.loads(line) for line in a.activity.read_text().splitlines() if line.strip()]\nsummary=next((x for x in reversed(activity) if x.get('event')=='summary'),{})\nif not (summary.get('full_24h_window') and summary.get('scope_complete') and summary.get('activity_samples',0)>0 and not summary.get('visibility_unknown',True) and summary.get('below_5s_observed') and summary.get('max_poll_gap_seconds',5)<5):errors.append('activity proof incomplete or over budget')\nintake=json.loads(a.intake_proof.read_text())\n# Intake comparison is a separate owner read: new eligible rows and revised\n# versions vs durable queue receipts, by tick and day, including the oldest\n# unadmitted version. The checker fails closed until that evidence exists.\nif not (intake.get('accepted') is True and intake.get('covers_revisions') is True and intake.get('window_start')==a.switch and intake.get('max_backlog_age_seconds',float('inf'))<=60 and intake.get('evidence_refs')):errors.append('inflow/revision/admission proof missing')\nresult={'accepted':not errors,'expected_sha':a.expected_sha,'switch':a.switch,'successful_ticks':len(rows),'desired_read_failures':sum(x.get('stage')=='desired_read' for x in failures),'failed_ticks':len(failures),'first_tick':rows[0][1] if rows else None,'steady_tick_median_seconds':steady,'enqueued_total':sum(x.get('reconcile',{}).get('enqueued',0) for _,x in rows),'errors':errors}\nprint(json.dumps(result,allow_nan=False))\nraise SystemExit(0 if result['accepted'] else 1)\n",
-    "log_verifier_fixture_python": "import datetime as dt\nimport json\nimport subprocess\nimport sys\nimport tempfile\nfrom pathlib import Path\nwith tempfile.TemporaryDirectory(prefix='distill-change-proof-') as folder:\n root=Path(folder);start='2026-12-02T00:00:00Z';epoch=dt.datetime.fromisoformat(start.replace('Z','+00:00'))\n lines=[start+' '+json.dumps({'event':'startup','deployment':{'git_sha':'abc1234'}})]\n for tick in range(1440):\n  ts=(epoch+dt.timedelta(seconds=10+tick*60)).isoformat()\n  lines.append(ts+' '+json.dumps({'tick':tick,'status':'success','tick_wall_seconds':.1,'desired':{'source_eligibility_complete':True,'source_longest_read_upper_seconds':.02},'reconcile':{'enqueued':2}}))\n (root/'logs').write_text('\\n'.join(lines))\n (root/'activity').write_text(json.dumps({'event':'summary','full_24h_window':True,'scope_complete':True,'activity_samples':10,'visibility_unknown':False,'below_5s_observed':True,'max_poll_gap_seconds':1}))\n intake={'accepted':True,'covers_revisions':True,'window_start':start,'max_backlog_age_seconds':50,'evidence_refs':['fixture-only']}\n (root/'intake').write_text(json.dumps(intake))\n args=[sys.executable,'/tmp/distill-change-log-proof.py','--logs',str(root/'logs'),'--activity',str(root/'activity'),'--switch',start,'--expected-sha','abc1234','--intake-proof',str(root/'intake')]\n passed=subprocess.run(args,capture_output=True,text=True);assert passed.returncode==0,passed.stdout+passed.stderr\n del intake['evidence_refs'];(root/'intake').write_text(json.dumps(intake))\n refused=subprocess.run(args,capture_output=True,text=True);assert refused.returncode==1,refused.stdout+refused.stderr\n print(json.dumps({'synthetic_complete_window_exit':passed.returncode,'missing_inflow_proof_exit':refused.returncode}))\n",
-    "runbook": [
-      "Extract the embedded finite read-only activity sampler to a temporary local file on the authorized dev host. Supply read-only pantheon DSN, exact worker client address, worker PID, served deployment SHA and Root. Run --seconds 86400 through the coordinator bounded foreground collection mechanism; retain terminal exit and stdout. Missing visibility, no observations, gaps >=5s or any >=5s worker statement/transaction fail proof.",
-      "Capture timestamped worker logs from switch through +24h and keep raw evidence bounded by the existing host logging policy. The verifier checks deployment identity, window edges/gaps, desired_read failures, all source statement upper bounds <1s, complete discovery and steady median tick <2s; first tick is reported separately.",
-      "Owner performs the separate read-only inflow/revision-to-durable-receipt comparison by tick and day, including oldest unadmitted version. The verifier requires an intake-proof JSON with accepted=true, covers_revisions=true, window_start equal to switch, max_backlog_age_seconds<=60, and nonempty evidence_refs. Do not assert these fields without the underlying owner read evidence.",
-      "Run the embedded log verifier with --logs, --activity, --switch, --expected-sha and --intake-proof. Retain result and terminal exit. A synthetic helper pass is never hosted acceptance. Remove temporary collections after evidence publication; install no cron/table/job."
-    ]
+    "runbook": ["Extract the embedded finite read-only activity sampler to a temporary local file on the authorized dev host. Supply read-only pantheon DSN, exact worker client address, worker PID, served deployment SHA and Root. Run --seconds 86400 through the coordinator bounded foreground collection mechanism; retain terminal exit and stdout. Missing visibility, no observations, gaps >=5s or any >=5s worker statement/transaction fail proof.", "Capture timestamped worker logs from switch through +24h and keep raw evidence bounded by the existing host logging policy. The verifier checks deployment identity, window edges/gaps, desired_read failures, all source statement upper bounds <1s, complete discovery and steady median tick <2s; first tick is reported separately.", "Owner performs the separate read-only inflow/revision-to-durable-receipt comparison by tick and day, including oldest unadmitted version. The verifier requires an intake-proof JSON with accepted=true, covers_revisions=true, window_start equal to switch, max_backlog_age_seconds<=60, and nonempty evidence_refs. Do not assert these fields without the underlying owner read evidence.", "Run the embedded log verifier with --logs, --activity, --switch, --expected-sha and --intake-proof. Retain result and terminal exit. A synthetic helper pass is never hosted acceptance. Remove temporary collections after evidence publication; install no cron/table/job."],
+    "log_verifier_fixture_reference": {
+      "path_in_raw_evidence": "hosted_acceptance.log_verifier_fixture_python",
+      "sha256": "cdf3e600036e92ae4f5c0d717590ee9a6a456ee62d280a8cd59d4317606eb27e"
+    },
+    "deployment_order_and_N1": "Source-owner pre-review N1: coordinator must first run/verify the new source-ingest schema (change_xid exists, index valid), then switch the distillation worker. AC5 starts at that worker switch, whose first tick is after the column exists. Do not switch the worker against the old schema or silently reset the 24h window: any early UndefinedColumn desired_read failure prevents acceptance of that window. The worker does not perform hosted operations.",
+    "rollback_and_N2": "Source-owner N2: an older writer after rollback inserts NULL or updates payload without changing change_xid. Incremental discovery cannot guarantee visibility until the distillation worker restarts and re-baselines. Coordinator must restart/re-baseline after an older writer is restored; this is an explicit rollback limitation accepted by the source owner, not a trigger guarantee."
+  },
+  "raw_evidence_reference": {
+    "commit": "e2d3a082b38f2ca021abd90fccf9b3c72e900469",
+    "path": "docs/deployment/evidence/DISTILLATION-SOURCE-CHANGE-DETECT-WITHOUT-PAYLOAD-READ-20261202/evidence.json",
+    "git_blob": "9ab7728c8ea1bb3983a008cf6c7ddf5b46fbf512",
+    "sha256": "96254f098545806017fef6ca50c89abff883c4515b91476c30e80ba82da6d91f",
+    "contents": "Immutable pre-compaction evidence: full per-tick summaries, EXPLAIN/buffer statement results, all feasibility observations and local reproduction scripts. Retrieve with git show <commit>:<path>; verify SHA256 before extracting scripts. This is historical local evidence, never hosted acceptance."
+  },
+  "source_owner_pre_review": {
+    "url": "https://github.com/ajoe734/pantheon/pull/8286#issuecomment-7362827394",
+    "head": "e2d3a082b38f2ca021abd90fccf9b3c72e900469",
+    "decision": "Writer-side contract items 1-8 met; no writer-side blocking findings. Assigned exact-head review remains Claude.",
+    "responses": "N1 deployment order and N2 older-writer limitation above; N3 memo-cap residual retained; N4 restore unrelated manifest serialization. No runtime source change in this revision."
   }
 }
