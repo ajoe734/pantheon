@@ -506,8 +506,13 @@ def _dispatch_command(payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         body = {"reason": payload.get("reason")} if sub else {"action": decision, "operator_id": payload.get("actor") or "operator", "reason": payload.get("reason"), "audit_receipt_id": payload.get("facts_snapshot_ref") or "gov-approval-default", "episodes": payload.get("episodes"), "target_env": payload.get("target_env"), "promotion_stage": payload.get("promotion_stage")}
         st, res = _http_call(path, body, headers)
         if st not in (200, 202): return st, res
-        rev = res.get("review_state", "accepted")
-        return 202, {"data": {"receipt_id": f"lesson-{r_id}", "action": act, "persona_id": res.get("persona_id", p_id), "resource_id": r_id, "status": "accepted", "review_state": rev, "receipt": res.get("receipt")}, "audit": {"durable": True, "record_ref": f"memory:trade-lesson:{r_id}:{rev}"}, "meta": res.get("meta", {})}
+        rev = res.get("review_state")
+        if (res.get("lesson_candidate_id") != r_id or res.get("persona_id") != p_id
+                or res.get("tenant_id") != tenant or not isinstance(rev, str) or rev not in {
+                    "proposed", "pending_review", "endorsed", "rejected", "quarantined", "expired", "merged"}
+                or (not sub and not isinstance(res.get("receipt"), Mapping))):
+            raise RuntimeError("Memory command result is missing scoped state or receipt")
+        return 202, {"data": {"receipt_id": f"lesson-{r_id}", "commandId": f"lesson-{r_id}", "action": act, "persona_id": res.get("persona_id", p_id), "resource_id": r_id, "status": "accepted", "review_state": rev, "receipt": res.get("receipt")}, "audit": {"durable": True, "record_ref": f"memory:trade-lesson:{r_id}:{rev}"}, "meta": res.get("meta", {})}
     raise RuntimeError(f"unsupported action: {act}")
 
 
@@ -657,6 +662,11 @@ def create_trade_journal_router(*, extract_identity: Callable[..., Any], require
             return _err(503, "DEPENDENCY_UNAVAILABLE", "Durable trade journal command owner is unavailable", retryable=True)
         if status not in (200, 202):
             error = downstream.get("error") or (downstream.get("detail", {}).get("error") if isinstance(downstream.get("detail"), Mapping) else downstream.get("detail")) if isinstance(downstream, Mapping) else None
+            # Memory uses {detail: {error: <code>, message: <required evidence>}}.
+            # Preserve the owner's actionable denial rather than discarding it.
+            detail = downstream.get("detail") if isinstance(downstream, Mapping) else None
+            if isinstance(error, str) and isinstance(detail, Mapping) and detail.get("message"):
+                error = {"code": error, "message": detail["message"], "retryable": detail.get("retryable", False)}
             if isinstance(error, Mapping):
                 return _err(status, str(error.get("code", "COMMAND_REJECTED")), str(error.get("message", "Command owner rejected the command")), retryable=bool(error.get("retryable")))
             if isinstance(error, str):

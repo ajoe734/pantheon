@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
@@ -33,6 +36,261 @@ def headers(tenant="alpha", **claims):
     if tenant is not None:
         payload["tenant_id"] = tenant
     return {"Authorization": "Bearer " + encode_jwt_hs256(payload, secret=SECRET)}
+
+
+def _lesson_test_stack(persona_path):
+    """Real mounted owner routes; replace only HTTP transport, including after OS restart."""
+    from services.memory.main import app as memory_app
+
+    persona = TestClient(create_app(PersistentPersonaOwner.from_json_path(persona_path)))
+    memory = TestClient(memory_app)
+    calls = []
+
+    def transport(req, timeout=5):
+        calls.append((req.get_method(), req.full_url, dict(req.header_items())))
+        prefix, client = ("http://test-memory", memory) if req.full_url.startswith("http://test-memory") else ("http://test-persona", persona)
+        assert req.full_url.startswith(prefix), req.full_url
+        response = client.request(req.get_method(), req.full_url.removeprefix(prefix),
+                                  content=req.data, headers=dict(req.header_items()))
+        if response.status_code >= 400:
+            raise HTTPError(req.full_url, response.status_code, "owner rejection", {}, io.BytesIO(response.content))
+        result = io.BytesIO(response.content)
+        result.status = response.status_code
+        return result
+
+    # Composition constructs its read ports at import time. Bind the same owner
+    # transport before importing, as in the original mounted-owner fixture.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(trade_journal.urllib_request, "urlopen", transport)
+        from services.control_plane.bff import main
+    return TestClient(main.app), memory, calls, transport
+
+
+@pytest.fixture
+def lesson_owners(owners, monkeypatch, tmp_path):
+    monkeypatch.delenv("PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL", raising=False)
+    monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://test-memory")
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_DATA_DIR", str(tmp_path / "governance"))
+    candidate_path = tmp_path / "trade_lesson_candidates.json"
+    monkeypatch.setenv("PANTHEON_TRADE_LESSON_CANDIDATE_STORE", str(candidate_path))
+    persona_path = tmp_path / "lesson-personas.json"
+    persona = PersistentPersonaOwner.from_json_path(persona_path)
+    snapshots = [{"lesson_candidate_id": f"lesson-{i}", "id": "stale-alias",
+                  "scope": "execution", "proposed_change": "Inspect order timing", "confidence": .8,
+                  "review_state": "proposed"} for i in range(1, 5)]
+    # Older reflection data used only id and may have stale receipt/state fields.
+    snapshots.append({"id": "legacy-id", "review_state": "endorsed", "receipt": {"reason": "stale"}})
+    snapshots.append({"id": "not-registered", "review_state": "endorsed"})
+    reflection = {"reflection_id": "r1", "persona_id": "p1", "trigger": "scheduled_pattern",
+                  "environment": "paper", "review_state": "proposed", "mistakes": [],
+                  "counterfactuals": [], "lesson_candidates": snapshots}
+    persona.create(CreatePersonaRequest(actor_id="fixture", persona_id="p1", name="Fixture", mandate="Test only",
+                                       tenant_id="alpha", metadata={"trade_reflections": [reflection]}))
+    client, memory, calls, transport = _lesson_test_stack(persona_path)
+    monkeypatch.setattr(trade_journal.urllib_request, "urlopen", transport)
+    for candidate_id, persona_id, tenant in [(f"lesson-{i}", "p1", "alpha") for i in range(1, 5)] + [
+        ("legacy-id", "p1", "alpha"), ("other-persona", "p2", "alpha"), ("other-tenant", "p1", "beta")
+    ]:
+        candidate = {"lesson_candidate_id": candidate_id, "reflection_id": "r1", "persona_id": persona_id,
+                     "tenant_id": tenant, "trade_episode_ids": ["e0"], "scope": "execution",
+                     "proposed_change": "Increase capital allocation" if candidate_id == "lesson-4" else "Inspect order timing",
+                     "confidence": .8, "review_state": "proposed", "created_at": "2026-12-01T00:00:00Z",
+                     "updated_at": "2026-12-01T00:00:00Z", "expiry": "2027-12-01T00:00:00Z", "reflection_version": "v1"}
+        response = memory.post("/api/memory/trade-lessons", json=candidate, headers=headers(tenant))
+        assert response.status_code == 201, response.text
+    return client, calls, candidate_path, persona_path
+
+
+def _decide(client, candidate_id, decision, *, key=None, **extra):
+    return client.post(PATH + f"/trade-lessons/{candidate_id}:decide",
+                       headers={**headers(), "Idempotency-Key": key or f"browser-{candidate_id}"},
+                       json={"reason": "Operator reviewed the evidence", "decision": decision, **extra})
+
+
+def _candidates(client):
+    response = client.get(PATH + "/trade-reflections", headers=headers())
+    assert response.status_code == 200, response.text
+    return {c["id"]: c for c in response.json()["data"][0]["lesson_candidates"]}
+
+
+def test_shipped_browser_decisions_actual_memory_and_restart(lesson_owners, monkeypatch):
+    client, calls, candidate_path, persona_path = lesson_owners
+    receipts = {}
+    for i, decision in enumerate(("endorsed", "rejected", "quarantined"), 1):
+        candidate_id = f"lesson-{i}"
+        response = _decide(client, candidate_id, decision)
+        assert response.status_code == 202, response.text
+        data = response.json()["data"]
+        assert data["review_state"] == decision
+        assert data["resource_id"] == candidate_id
+        assert data["commandId"] == data["receipt_id"] == f"lesson-{candidate_id}"
+        assert data["receipt"]["action"] == {"endorsed": "endorse", "rejected": "reject", "quarantined": "quarantine"}[decision]
+        assert data["receipt"]["operator_id"] == "test-operator"
+        receipts[candidate_id] = data
+        replay = _decide(client, candidate_id, decision)
+        assert replay.status_code == 202 and replay.json()["meta"]["idempotent_replay"] is True
+        assert replay.json()["data"] == data
+    # Change one candidate later; the old idempotency response must stay the original endorsement.
+    updated = _decide(client, "lesson-1", "endorse", key="later-endorsement", target_env="paper")
+    assert updated.status_code == 202, updated.text
+    assert updated.json()["data"]["receipt"]["decided_at"] != receipts["lesson-1"]["receipt"]["decided_at"]
+    calls.clear()
+    candidates = _candidates(client)
+    assert [candidates[f"lesson-{i}"]["review_state"] for i in range(1, 5)] == ["endorsed", "rejected", "quarantined", "proposed"]
+    assert candidates["lesson-1"]["receipt"] == updated.json()["data"]["receipt"]
+    assert candidates["not-registered"]["review_state"] == "unknown"
+    assert candidates["legacy-id"]["receipt"] is None
+    assert candidates["legacy-id"]["review_state"] == "proposed"
+    memory_reads = [c for c in calls if c[1].startswith("http://test-memory")]
+    assert len(memory_reads) == 1 and memory_reads[0][0] == "GET"
+    assert memory_reads[0][1].endswith("?persona_id=p1")
+    assert memory_reads[0][2]["X-tenant-id"] == "alpha"
+    saved = json.loads(candidate_path.read_text())
+    assert len(saved["idempotency"]) == 4  # one per new command, no duplicate decision on retry
+    assert len(saved["candidates"]) == 7
+    # A genuinely separate interpreter rebuilds Memory, Persona and the mounted BFF from disk.
+    code = '''
+import json, os, runpy, sys
+from pathlib import Path
+m = runpy.run_path(sys.argv[1])
+client, memory, calls, transport = m["_lesson_test_stack"](Path(sys.argv[2]))
+m["trade_journal"].urllib_request.urlopen = transport
+data = m["_candidates"](client)
+assert [data[f"lesson-{i}"]["review_state"] for i in range(1, 5)] == ["endorsed", "rejected", "quarantined", "proposed"]
+replay = m["_decide"](client, "lesson-1", "endorsed")
+assert replay.status_code == 202 and replay.json()["meta"]["idempotent_replay"]
+print(json.dumps(replay.json()["data"]))
+'''
+    process = subprocess.run([sys.executable, "-c", code, str(Path(__file__).resolve()), str(persona_path)],
+                             capture_output=True, text=True, timeout=45)
+    assert process.returncode == 0, process.stderr
+    assert json.loads(process.stdout.strip().splitlines()[-1]) == receipts["lesson-1"]
+
+
+@pytest.mark.parametrize("decision,state", [("endorse", "endorsed"), ("reject", "rejected"),
+                                            ("quarantine", "quarantined"), ("expire", "expired")])
+def test_valid_owner_verbs_remain_valid(lesson_owners, decision, state):
+    client, _, _, _ = lesson_owners
+    response = _decide(client, "lesson-1", decision)
+    assert response.status_code == 202, response.text
+    assert response.json()["data"]["review_state"] == state
+    assert _candidates(client)["lesson-1"]["receipt"] == response.json()["data"]["receipt"]
+
+
+@pytest.mark.parametrize("row_count", [0, 1, 100])
+def test_reflection_owner_read_count_is_independent_of_rows(lesson_owners, monkeypatch, row_count):
+    _, _, _, persona_path = lesson_owners
+    owner = PersistentPersonaOwner.from_json_path(persona_path)
+    owner.try_metadata_cas("p1", guard=lambda _: True, metadata_updates=lambda cur: {
+        "trade_reflections": [{**cur.metadata["trade_reflections"][0], "reflection_id": f"r-{i}"}
+                              for i in range(row_count)],
+    }, actor_id="fixture")
+    client, _, calls, transport = _lesson_test_stack(persona_path)
+    monkeypatch.setattr(trade_journal.urllib_request, "urlopen", transport)
+    response = client.get(PATH + "/trade-reflections?limit=100", headers=headers())
+    assert response.status_code == 200, response.text
+    assert len(response.json()["data"]) == row_count
+    assert sum(url.startswith("http://test-memory") for _, url, _ in calls) == (1 if row_count else 0)
+    calls.clear()
+    response = client.get(PATH + "/trade-reflections?cursor=100&limit=100", headers=headers())
+    assert response.status_code == 200 and response.json()["data"] == []
+    assert not any(url.startswith("http://test-memory") for _, url, _ in calls)
+
+
+def test_existing_owner_receipt_in_legacy_id_snapshot_is_preserved(lesson_owners):
+    client, _, candidate_path, _ = lesson_owners
+    from services.persona.lesson_governance import TradeLessonCandidateStore
+    store = TradeLessonCandidateStore(candidate_path)
+    old = store.get("legacy-id")
+    receipt = {"operator_id": "previous-operator", "decided_at": "2026-11-01T00:00:00Z",
+               "action": "reject", "reason": "Recorded historic decision"}
+    store.update({**old, "review_state": "rejected", "receipt": receipt})
+    candidate = _candidates(client)["legacy-id"]
+    assert candidate["id"] == "legacy-id" and candidate["review_state"] == "rejected"
+    assert candidate["receipt"] == receipt  # Older owner receipts have no audit_receipt_id.
+
+
+def test_sensitive_evidence_errors_and_access_checks(lesson_owners):
+    client, calls, candidate_path, _ = lesson_owners
+    before = candidate_path.read_bytes()
+    denied = _decide(client, "lesson-4", "endorsed")
+    assert denied.status_code == 403, denied.text
+    assert "Governance decision gov-approval-default not found" in denied.json()["error"]["message"]
+    assert candidate_path.read_bytes() == before
+    for candidate_id in ("other-persona", "other-tenant", "missing"):
+        assert _decide(client, candidate_id, "rejected").status_code == 404
+        assert candidate_path.read_bytes() == before
+    for auth, status in [({}, 401), (headers(roles=["viewer"]), 403), (headers(persona_ids=["p2"]), 403),
+                         ({**headers(), "X-Tenant-Id": "beta"}, 403)]:
+        calls.clear()
+        response = client.post(PATH + "/trade-lessons/lesson-1:decide",
+                               headers={**auth, "Idempotency-Key": "denied"},
+                               json={"reason": "Operator reviewed the evidence", "decision": "rejected"})
+        assert response.status_code == status
+        assert calls == []
+    assert _decide(client, "lesson-1", "unsupported").status_code == 422
+    accepted = _decide(client, "lesson-1", "reject")
+    assert accepted.status_code == 202
+    conflict = _decide(client, "lesson-1", "quarantine")
+    assert conflict.status_code == 409 and conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    client.cookies.set("pantheon_session", headers()["Authorization"].removeprefix("Bearer "))
+    response = client.post(PATH + "/trade-lessons/lesson-2:decide", headers={"Idempotency-Key": "cookie"},
+                           json={"reason": "Operator reviewed the evidence", "decision": "quarantined"})
+    assert response.status_code == 202, response.text
+
+
+@pytest.mark.parametrize("bad", [{}, {"persona_id": "p2"}, {"tenant_id": "beta"},
+                                  {"review_state": []}, {"receipt": None}])
+def test_direct_success_requires_actual_scoped_receipt(lesson_owners, monkeypatch, bad):
+    client, _, _, _ = lesson_owners
+    original = trade_journal._http_call
+
+    def call(url, data, *args, **kwargs):
+        status, body = original(url, data, *args, **kwargs)
+        if data is not None and url.endswith("/decide") and status == 200:
+            return status, ({**body, **bad} if bad else {})
+        return status, body
+
+    monkeypatch.setattr(trade_journal, "_http_call", call)
+    response = _decide(client, "lesson-1", "rejected")
+    assert response.status_code == 503
+    # The real mutation is durable; retry confirms it via the original idempotency response.
+    monkeypatch.setattr(trade_journal, "_http_call", original)
+    retry = _decide(client, "lesson-1", "rejected")
+    assert retry.status_code == 202 and retry.json()["meta"]["idempotent_replay"] is True
+
+
+@pytest.mark.parametrize("failure", ["unconfigured", "unreachable", "denied", "malformed", "wrong-tenant", "wrong-persona", "duplicate"])
+def test_memory_read_failure_never_reuses_snapshot_state(lesson_owners, monkeypatch, failure):
+    client, _, _, _ = lesson_owners
+    original = trade_journal._http_call
+
+    def read(url, *args, **kwargs):
+        if not url.startswith("http://test-memory"):
+            return original(url, *args, **kwargs)
+        if failure == "unreachable":
+            raise RuntimeError("owner down")
+        if failure == "denied":
+            return 403, {"detail": "denied"}
+        if failure == "malformed":
+            return 200, {"candidates": {}}
+        status, body = original(url, *args, **kwargs)
+        if failure == "wrong-tenant":
+            body["candidates"][0]["tenant_id"] = "beta"
+        elif failure == "wrong-persona":
+            body["candidates"][0]["persona_id"] = "p2"
+        elif failure == "duplicate":
+            body["candidates"].append(body["candidates"][0])
+        return status, body
+
+    monkeypatch.setattr(trade_journal, "_http_call", read)
+    if failure == "unconfigured":
+        for key in ("PANTHEON_MEMORY_API_URL", "PANTHEON_MEMORY_SERVICE_URL", "MEMORY_URL"):
+            monkeypatch.delenv(key, raising=False)
+    candidates = _candidates(client)
+    assert all(c["review_state"] == "unknown" and c["receipt"] is None
+               and c["memory_review"]["status"] == "unavailable" for c in candidates.values())
 
 
 @pytest.fixture
@@ -57,7 +315,7 @@ def owners(monkeypatch, tmp_path):
             "event_id": f"event-{i}", "event_type": "trade_episode.opened", "schema_version": "1.0",
             "trade_episode_id": f"e{i}", "persona_id": "p1", "tenant_id": tenant,
             "environment": "paper", "occurred_at": f"2026-10-05T00:00:0{i}Z", "sequence_number": 1,
-            "payload": {"instrument_id": "SPY", "requested_quantity": 4, "invalidation_conditions": ["halt"]},
+            "payload": {"instrument_id": "SPY", "requested_quantity": 4, "invalidation_conditions": ["halt"], "fees": 0},
         })
     reflection = {
         "reflection_id": "r1", "persona_id": "p1", "trade_episode_id": "e0", "trigger": "manual_retry",
@@ -265,7 +523,7 @@ def test_pattern_review_producer_end_to_end_reads_through_mounted_bff(monkeypatc
         def reflect(self, *, facts, trigger):
             Provider.calls += 1
             assert trigger == "scheduled_pattern" and [e["trade_episode_id"] for e in facts["episodes"]] == ["e0", "e1"]
-            return {"attribution": "process", "mistakes": ["late exits"], "counterfactuals": [], "lesson_candidates": []}
+            return {"expected_vs_actual": {}, "attribution": "process", "mistakes": ["late exits"], "counterfactuals": [], "lesson_candidates": []}
 
     def telemetry_transport(req, timeout=10):
         response = telemetry_client.get(req.full_url.removeprefix("http://test-telemetry"), headers=dict(req.header_items()))
