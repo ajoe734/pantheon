@@ -2,18 +2,149 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import os
 import shutil
 import sys
 import tempfile
+import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from services.source_ingestion.scheduler import JsonlIngestScheduleStore
+
+
+_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS = 30.0
+
+
+def _is_within_dir(path: Any, root: Path) -> bool:
+    if path is None:
+        return False
+    try:
+        Path(path).resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _quiesce_runtime_for_tempdir(runtime: Any, tempdir: Path, errors: list[str]) -> None:
+    if runtime is None:
+        return
+    data_dir = getattr(runtime, "DATA_DIR", None)
+    if data_dir is not None and not _is_within_dir(data_dir, tempdir):
+        return
+
+    universe = getattr(runtime, "snapshot_universe", None)
+    if universe is not None:
+        stop_sweeps = getattr(universe, "stop_background_sweeps", None)
+        if callable(stop_sweeps):
+            atexit.unregister(stop_sweeps)
+            try:
+                stop_sweeps()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"snapshot_universe.stop_background_sweeps failed: {exc!r}")
+        sweep_thread = getattr(universe, "_sweep_thread", None)
+        if sweep_thread is not None and sweep_thread.is_alive():
+            errors.append(f"snapshot-universe-sweep thread still alive: {sweep_thread.name}")
+
+    queue = getattr(runtime, "distillation_job_queue", None)
+    integrity_thread = getattr(queue, "_integrity_thread", None)
+    if integrity_thread is not None:
+        integrity_thread.join(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+        if integrity_thread.is_alive():
+            errors.append(f"distillation-queue-quick-check thread still alive: {integrity_thread.name}")
+
+    snapshot_store = getattr(runtime, "latest_market_snapshot_store", None)
+    export_lock = getattr(snapshot_store, "_export_lock", None)
+    if export_lock is not None:
+        acquired = export_lock.acquire(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+        if acquired:
+            export_lock.release()
+        else:
+            errors.append("latest_market_snapshot_store export thread still active")
+
+    evidence_repo = getattr(runtime, "evidence_repository", None)
+    close_repo = getattr(evidence_repo, "close", None)
+    if callable(close_repo):
+        try:
+            close_repo()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"evidence_repository.close failed: {exc!r}")
+
+    try:
+        from services.source_ingestion.runtime import register_instrument_authority_summary
+
+        storage_root = getattr(runtime, "MARKET_DATA_STORAGE_ROOT", None)
+        if storage_root is not None:
+            register_instrument_authority_summary(storage_root, None)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from services.source_ingestion.security_listing import hosted_listing, set_hosted_listing
+
+        if hosted_listing() is getattr(runtime, "hosted_listing", None):
+            set_hosted_listing(None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _quiesce_tempdir_threads(tempdir: Path, errors: list[str]) -> None:
+    """Stop and join any fixture-owned daemon threads still targeting ``tempdir``.
+
+    Covers setup interruptions inside ``SourceIngestionRuntime.__init__`` / ``create_app``
+    (before ``module.runtime`` is returned) and tests that call ``importlib.reload(module)``
+    more than once.
+    """
+    current = threading.current_thread()
+    for thread in list(threading.enumerate()):
+        if thread is current or not thread.is_alive():
+            continue
+        target = getattr(thread, "_target", None)
+        if target is None:
+            continue
+        if thread.name == "distillation-queue-quick-check":
+            owner = getattr(target, "__self__", None)
+            if _is_within_dir(getattr(owner, "path", None), tempdir):
+                thread.join(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+                if thread.is_alive():
+                    errors.append(f"orphaned distillation-queue-quick-check thread still alive: {thread.name}")
+        elif thread.name == "snapshot-universe-sweep":
+            for cell in getattr(target, "__closure__", None) or ():
+                try:
+                    value = cell.cell_contents
+                except ValueError:
+                    continue
+                if isinstance(value, weakref.ReferenceType):
+                    universe = value()
+                    if universe is not None and _is_within_dir(getattr(universe, "state_path", None), tempdir):
+                        stop_sweeps = getattr(universe, "stop_background_sweeps", None)
+                        if callable(stop_sweeps):
+                            atexit.unregister(stop_sweeps)
+                            try:
+                                stop_sweeps()
+                            except Exception as exc:  # noqa: BLE001
+                                errors.append(f"orphaned snapshot_universe.stop_background_sweeps failed: {exc!r}")
+                        if thread.is_alive():
+                            errors.append(f"orphaned snapshot-universe-sweep thread still alive: {thread.name}")
+                        break
+        elif thread.name == "snapshot-compat-export":
+            owner = getattr(target, "__self__", None)
+            if _is_within_dir(getattr(owner, "path", None), tempdir):
+                thread.join(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+                if thread.is_alive():
+                    errors.append(f"orphaned snapshot-compat-export thread still alive: {thread.name}")
+        elif thread.name == "daily-bars-completion":
+            owner = getattr(target, "__self__", None)
+            if _is_within_dir(getattr(owner, "root", None), tempdir):
+                thread.join(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+                if thread.is_alive():
+                    errors.append(f"orphaned daily-bars-completion thread still alive: {thread.name}")
 
 
 def _read_headers(tenant: str = "tenant-a") -> dict[str, str]:
@@ -29,6 +160,7 @@ def _read_headers(tenant: str = "tenant-a") -> dict[str, str]:
 @pytest.fixture()
 def client():
     tempdir = tempfile.mkdtemp(prefix="source_ingest_scheduled_")
+    tempdir_path = Path(tempdir)
     env_backup = {
         "SOURCE_INGEST_DATA_DIR": os.environ.get("SOURCE_INGEST_DATA_DIR"),
         "SOURCE_INGEST_MAX_RECORDS": os.environ.get("SOURCE_INGEST_MAX_RECORDS"),
@@ -37,26 +169,56 @@ def client():
         "SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS": os.environ.get("SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS"),
         "PANTHEON_RUNTIME_JWT_SECRET": os.environ.get("PANTHEON_RUNTIME_JWT_SECRET"),
     }
-    os.environ["SOURCE_INGEST_DATA_DIR"] = tempdir
-    os.environ["SOURCE_INGEST_MAX_RECORDS"] = "10"
-    os.environ["SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY"] = "1"
-    os.environ["SOURCE_INGEST_FRONTIER_MAX_ATTEMPTS"] = "2"
-    os.environ["SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS"] = "300"
-    os.environ["PANTHEON_RUNTIME_JWT_SECRET"] = "source-test-secret"
-
-    sys.modules.pop("services.source_ingestion.main", None)
-    module = importlib.import_module("services.source_ingestion.main")
-    module = importlib.reload(module)
+    module: Any = None
+    initial_runtime: Any = None
+    test_client: TestClient | None = None
 
     try:
-        yield TestClient(module.app, headers=_read_headers()), Path(tempdir), module
+        os.environ["SOURCE_INGEST_DATA_DIR"] = tempdir
+        os.environ["SOURCE_INGEST_MAX_RECORDS"] = "10"
+        os.environ["SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY"] = "1"
+        os.environ["SOURCE_INGEST_FRONTIER_MAX_ATTEMPTS"] = "2"
+        os.environ["SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS"] = "300"
+        os.environ["PANTHEON_RUNTIME_JWT_SECRET"] = "source-test-secret"
+
+        sys.modules.pop("services.source_ingestion.main", None)
+        module = importlib.import_module("services.source_ingestion.main")
+        initial_runtime = getattr(module, "runtime", None)
+        test_client = TestClient(module.app, headers=_read_headers())
+        yield test_client, tempdir_path, module
     finally:
-        shutil.rmtree(tempdir, ignore_errors=True)
-        for key, value in env_backup.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        cleanup_errors: list[str] = []
+        try:
+            if test_client is not None:
+                try:
+                    test_client.close()
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_errors.append(f"TestClient.close failed: {exc!r}")
+
+            runtimes: list[Any] = []
+            seen_runtime_ids: set[int] = set()
+            for candidate in (initial_runtime, getattr(module, "runtime", None)):
+                if candidate is not None and id(candidate) not in seen_runtime_ids:
+                    seen_runtime_ids.add(id(candidate))
+                    runtimes.append(candidate)
+            for runtime in runtimes:
+                _quiesce_runtime_for_tempdir(runtime, tempdir_path, cleanup_errors)
+
+            _quiesce_tempdir_threads(tempdir_path, cleanup_errors)
+
+            if tempdir_path.exists():
+                shutil.rmtree(tempdir_path)
+
+            if cleanup_errors:
+                raise RuntimeError(
+                    f"client fixture teardown failed for {tempdir_path}: {'; '.join(cleanup_errors)}"
+                )
+        finally:
+            for key, value in env_backup.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 def _connector(**overrides):
