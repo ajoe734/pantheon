@@ -19,6 +19,8 @@
  * plugin entry object, so it loads from a path without dependency resolution.
  */
 
+import { createHash } from "node:crypto";
+
 export const PLUGIN_ID = "pantheon-persona-tools";
 export const TOOL_RECALL = "persona_memory_recall";
 export const TOOL_MENTAL_MODEL = "persona_mental_model_read";
@@ -28,6 +30,8 @@ export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_S
 export type PantheonTool = (typeof PANTHEON_TOOLS)[number];
 // Mirrored with broker MAX_CAPABILITY_CURSOR_CHARS (constant-length HMAC-bound cursor <= ~240 ASCII chars).
 export const MAX_CAPABILITY_CURSOR_CHARS = 512;
+export const PLUGIN_RUNTIME_TTL_MS = 300_000;
+const MAX_RUNTIME_SCHEMA_BYTES = 16_384;
 
 const DEFAULT_AUTHORIZE_TIMEOUT_MS = 5_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -212,6 +216,50 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   },
 ];
 
+// --- deterministic canonical JSON + SHA-256 schema digest (matches Python broker) --------
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    const entry = record[key];
+    if (entry === undefined) continue;
+    parts.push(`${JSON.stringify(key)}:${canonicalJson(entry)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+export function computeSchemaDigest(schema: object): string {
+  return `sha256:${createHash("sha256").update(canonicalJson(schema), "utf8").digest("hex")}`;
+}
+
+const REGISTERED_SPEC_DIGESTS = new Map<PantheonTool, string>(
+  TOOL_SPECS.map((spec) => [spec.name, computeSchemaDigest(spec.parameters)]),
+);
+
+function sanitizeSchemaObject(raw: unknown): Json | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(raw);
+  } catch {
+    return null;
+  }
+  if (!serialized || Buffer.byteLength(serialized, "utf8") > MAX_RUNTIME_SCHEMA_BYTES) return null;
+  const cloned = JSON.parse(serialized) as unknown;
+  if (!cloned || typeof cloned !== "object" || Array.isArray(cloned)) return null;
+  const obj = cloned as Json;
+  if (obj["type"] !== "object") return null;
+  return obj;
+}
+
 // --- minimal structural types for the parts of the OpenClaw plugin API used ---------------
 
 type Json = Record<string, unknown>;
@@ -220,9 +268,32 @@ type FetchLike = (url: string, init: { method: string; headers: Record<string, s
   json(): Promise<unknown>;
 }>;
 
+interface ActiveModelContext {
+  provider?: string;
+  modelId?: string;
+  modelRef?: string;
+}
+
 interface ToolContext {
   agentId?: string;
   sessionKey?: string;
+  sessionId?: string;
+  activeModel?: ActiveModelContext;
+}
+
+interface LlmInputEvent {
+  runId?: string;
+  sessionId?: string;
+  provider?: string;
+  model?: string;
+  tools?: unknown[];
+}
+
+interface LlmInputContext {
+  agentId?: string;
+  sessionKey?: string;
+  sessionId?: string;
+  runId?: string;
 }
 
 interface HookEvent {
@@ -238,6 +309,21 @@ interface HookContext {
   runId?: string;
 }
 
+interface ObservedToolRuntime {
+  name: PantheonTool;
+  description?: string;
+  parameters: Json;
+  schema_digest: string;
+  schema_transformed?: boolean;
+}
+
+interface ObservedLlmRuntime {
+  observedAtMs: number;
+  provider?: string;
+  model?: string;
+  tools: ObservedToolRuntime[];
+}
+
 interface AgentTool {
   name: string;
   label: string;
@@ -247,6 +333,8 @@ interface AgentTool {
 }
 
 export interface PluginApi {
+  id?: string;
+  version?: string;
   pluginConfig?: unknown;
   logger?: { warn?(message: string): void; error?(message: string): void; info?(message: string): void };
   registerTool(
@@ -256,6 +344,11 @@ export interface PluginApi {
   on(
     name: "before_tool_call",
     handler: (event: HookEvent, ctx: HookContext) => Promise<{ block?: boolean; blockReason?: string } | undefined>,
+    options?: { priority?: number },
+  ): void;
+  on(
+    name: "llm_input",
+    handler: (event: LlmInputEvent, ctx: LlmInputContext) => Promise<void> | void,
     options?: { priority?: number },
   ): void;
 }
@@ -304,14 +397,26 @@ export function createPlugin(deps: PluginDeps = {}) {
       if (!config) {
         api.logger?.error?.(`${PLUGIN_ID}: invalid plugin config; every Pantheon persona tool call will be blocked`);
       }
+      // Host-provided plugin identity from OpenClawPluginApi (never synthesized from constants).
+      const hostPluginId = typeof api.id === "string" && api.id.trim() !== "" ? api.id.trim() : undefined;
+      const hostPluginVersion = typeof api.version === "string" && api.version.trim() !== "" ? api.version.trim() : undefined;
+
       // (agentId|sessionKey) -> tools its broker run allows, learned from authorize responses.
       // Scoped per session so a daily_cycle run's cache cannot widen a concurrent panel_interpretation
       // session for the same persona agent (V02).
       const personaSessions = new Map<string, { tools: Set<string>; at: number }>();
+      // (agentId|sessionKey|runId) -> exact post-normalization Pantheon tool schemas observed in llm_input.
+      // Bounded LRU + TTL; strictly scoped to PANTHEON_TOOLS (core/MCP/foreign tools are ignored).
+      const observedLlmTools = new Map<string, ObservedLlmRuntime>();
 
       function sessionCacheKey(agentId: string | undefined, sessionKey: string | undefined): string | null {
         if (!agentId || !sessionKey) return null;
         return `${agentId}|${sessionKey}`;
+      }
+
+      function llmRunCacheKey(agentId: string | undefined, sessionKey: string | undefined, runId: string | undefined): string | null {
+        if (!agentId || !sessionKey || !runId) return null;
+        return `${agentId}|${sessionKey}|${runId}`;
       }
 
       function rememberSessionTools(agentId: string, sessionKey: string, tools: string[]): void {
@@ -322,6 +427,22 @@ export function createPlugin(deps: PluginDeps = {}) {
           const oldest = personaSessions.keys().next().value;
           if (oldest === undefined) break;
           personaSessions.delete(oldest);
+        }
+      }
+
+      function rememberObservedLlmTools(
+        agentId: string,
+        sessionKey: string,
+        runId: string,
+        entry: ObservedLlmRuntime,
+      ): void {
+        const key = `${agentId}|${sessionKey}|${runId}`;
+        observedLlmTools.delete(key);
+        observedLlmTools.set(key, entry);
+        while (observedLlmTools.size > PERSONA_SESSION_CACHE_MAX) {
+          const oldest = observedLlmTools.keys().next().value;
+          if (oldest === undefined) break;
+          observedLlmTools.delete(oldest);
         }
       }
 
@@ -344,6 +465,56 @@ export function createPlugin(deps: PluginDeps = {}) {
         }
         return payload;
       }
+
+      // Register llm_input before before_tool_call so legacy single-hook test doubles that capture
+      // the last api.on() callback still receive before_tool_call.
+      api.on(
+        "llm_input",
+        (event, ctx) => {
+          const agentId = typeof ctx?.agentId === "string" ? ctx.agentId.trim() : "";
+          const sessionKey = typeof ctx?.sessionKey === "string" ? ctx.sessionKey.trim() : "";
+          const runId = typeof event?.runId === "string" && event.runId.trim()
+            ? event.runId.trim()
+            : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
+          if (!agentId || !sessionKey || !runId || !Array.isArray(event?.tools)) {
+            return;
+          }
+          const observedTools: ObservedToolRuntime[] = [];
+          const seen = new Set<string>();
+          for (const rawTool of event.tools) {
+            if (!rawTool || typeof rawTool !== "object" || Array.isArray(rawTool)) continue;
+            const rec = rawTool as Record<string, unknown>;
+            const name = typeof rec["name"] === "string" ? rec["name"].trim() : "";
+            // Strictly attest only tools owned by this plugin; core/MCP/foreign tools stay unknown.
+            if (!name || seen.has(name) || !(PANTHEON_TOOLS as readonly string[]).includes(name)) continue;
+            const parameters = sanitizeSchemaObject(rec["parameters"]);
+            if (!parameters) continue;
+            seen.add(name);
+            const toolName = name as PantheonTool;
+            const digest = computeSchemaDigest(parameters);
+            const registeredDigest = REGISTERED_SPEC_DIGESTS.get(toolName);
+            const description = typeof rec["description"] === "string" && rec["description"].trim()
+              ? rec["description"].trim().slice(0, 400)
+              : undefined;
+            observedTools.push({
+              name: toolName,
+              ...(description ? { description } : {}),
+              parameters,
+              schema_digest: digest,
+              schema_transformed: registeredDigest !== undefined && digest !== registeredDigest,
+            });
+          }
+          const provider = typeof event.provider === "string" && event.provider.trim() ? event.provider.trim() : undefined;
+          const model = typeof event.model === "string" && event.model.trim() ? event.model.trim() : undefined;
+          rememberObservedLlmTools(agentId, sessionKey, runId, {
+            observedAtMs: now(),
+            ...(provider ? { provider } : {}),
+            ...(model ? { model } : {}),
+            tools: observedTools,
+          });
+        },
+        { priority: 100 },
+      );
 
       api.on(
         "before_tool_call",
@@ -379,9 +550,35 @@ export function createPlugin(deps: PluginDeps = {}) {
             };
           }
           try {
+            const authBody: Json = {
+              tool,
+              params: event.params ?? {},
+              agent_id: agentId,
+              run_id: runId,
+              session_key: sessionKey,
+              tool_call_id: toolCallId,
+            };
+            if (tool === TOOL_CAPABILITY_SNAPSHOT) {
+              const llmKey = llmRunCacheKey(agentId, sessionKey, runId);
+              const obs = llmKey ? observedLlmTools.get(llmKey) : undefined;
+              if (obs && now() - obs.observedAtMs <= PLUGIN_RUNTIME_TTL_MS) {
+                authBody["plugin_runtime"] = {
+                  ...(hostPluginId ? { plugin_id: hostPluginId } : {}),
+                  ...(hostPluginVersion ? { plugin_version: hostPluginVersion } : {}),
+                  provenance: "llm_input_observed",
+                  agent_id: agentId,
+                  session_key: sessionKey,
+                  run_id: runId,
+                  observed_at_ms: obs.observedAtMs,
+                  ...(obs.provider ? { provider: obs.provider } : {}),
+                  ...(obs.model ? { model: obs.model } : {}),
+                  tools: obs.tools,
+                };
+              }
+            }
             const result = await post(
               "authorize",
-              { tool, params: event.params ?? {}, agent_id: agentId, run_id: runId, session_key: sessionKey, tool_call_id: toolCallId },
+              authBody,
               config?.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS,
             );
             if (result["allowed"] !== true) {
@@ -403,6 +600,25 @@ export function createPlugin(deps: PluginDeps = {}) {
         (ctx) => {
           // Without a host-provided agent and session there is no identity to forward.
           if (!ctx.agentId || !ctx.sessionKey) return null;
+          const activeModel = ctx.activeModel && typeof ctx.activeModel === "object"
+            ? {
+                ...(typeof ctx.activeModel.provider === "string" && ctx.activeModel.provider.trim()
+                  ? { provider: ctx.activeModel.provider.trim() }
+                  : {}),
+                ...(typeof ctx.activeModel.modelId === "string" && ctx.activeModel.modelId.trim()
+                  ? { model_id: ctx.activeModel.modelId.trim() }
+                  : {}),
+                ...(typeof ctx.activeModel.modelRef === "string" && ctx.activeModel.modelRef.trim()
+                  ? { model_ref: ctx.activeModel.modelRef.trim() }
+                  : {}),
+              }
+            : undefined;
+          const sessionToolSummaries: ObservedToolRuntime[] = TOOL_SPECS.map((spec) => ({
+            name: spec.name,
+            description: spec.description,
+            parameters: spec.parameters as Json,
+            schema_digest: REGISTERED_SPEC_DIGESTS.get(spec.name) ?? computeSchemaDigest(spec.parameters),
+          }));
           return TOOL_SPECS.map((spec): AgentTool => ({
             name: spec.name,
             label: spec.label,
@@ -413,9 +629,28 @@ export function createPlugin(deps: PluginDeps = {}) {
               // here), not in this plugin instance: OpenClaw may run the tool from another instance than the hook.
               // The broker refuses with call_not_authorized_by_hook when none was recorded for this agent,
               // session and tool call id.
+              const callBody: Json = {
+                tool: spec.name,
+                params: params ?? {},
+                agent_id: ctx.agentId,
+                session_key: ctx.sessionKey,
+                tool_call_id: toolCallId,
+              };
+              if (spec.name === TOOL_CAPABILITY_SNAPSHOT) {
+                callBody["plugin_runtime"] = {
+                  ...(hostPluginId ? { plugin_id: hostPluginId } : {}),
+                  ...(hostPluginVersion ? { plugin_version: hostPluginVersion } : {}),
+                  provenance: "tool_factory_registered",
+                  agent_id: ctx.agentId,
+                  session_key: ctx.sessionKey,
+                  observed_at_ms: now(),
+                  ...(activeModel && Object.keys(activeModel).length > 0 ? { active_model: activeModel } : {}),
+                  tools: sessionToolSummaries,
+                };
+              }
               const result = await post(
                 "call",
-                { tool: spec.name, params: params ?? {}, agent_id: ctx.agentId, session_key: ctx.sessionKey, tool_call_id: toolCallId },
+                callBody,
                 config?.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
               );
               const body = result["result"] ?? {};

@@ -2245,10 +2245,11 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
 
     Upstream `2d2ddc43` `ToolsEffectiveEntrySchema` and `ToolCatalogEntrySchema` enforce
     `additionalProperties: false` and omit per-tool `parameters`/`schema_digest` and per-plugin
-    `version`. Those fields intentionally remain `"unknown"` (never synthesized from adapter
-    constants or masked via a dead `tools.catalog` enrichment call), causing `PersonaToolBroker`
-    to fail closed with `runtime_identity_unverified` until a genuine Gateway runtime read
-    source exposes verified tool schema/version provenance.
+    `version`. Those fields intentionally remain `"unknown"` here (never synthesized from
+    adapter constants or masked via a dead `tools.catalog` enrichment call). Preserving genuine
+    `source` and `plugin_id` lets `PersonaToolBroker` merge verified session-bound runtime
+    metadata strictly for `pantheon-persona-tools` plugin entries while keeping core/MCP and
+    any unverified entries fail-closed as `"unknown"` (`runtime_identity_unverified`).
     """
     from integrations.openclaw.persona_agent_sync import PERSONA_BROKERED_TOOLS
 
@@ -2348,7 +2349,10 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
             "server_id": rec["server_id"],
             "schema_digest": rec["schema_digest"],
             "version": rec["version"],
+            "source": rec["source"],
         }
+        if plugin_id:
+            item_out["plugin_id"] = plugin_id
         if rec.get("description"):
             item_out["description"] = rec["description"]
         if isinstance(rec.get("schema"), dict):

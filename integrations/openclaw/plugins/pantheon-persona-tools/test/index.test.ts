@@ -7,11 +7,15 @@ import { dirname, join } from "node:path";
 import plugin, {
   MAX_CAPABILITY_CURSOR_CHARS,
   PANTHEON_TOOLS,
+  PLUGIN_ID,
+  PLUGIN_RUNTIME_TTL_MS,
   TOOL_CAPABILITY_SNAPSHOT,
   TOOL_MENTAL_MODEL,
   TOOL_PROPOSAL,
   TOOL_RECALL,
   TOOL_SPECS,
+  canonicalJson,
+  computeSchemaDigest,
   createPlugin,
   parseConfig,
 } from "../src/index.js";
@@ -41,7 +45,14 @@ function fakeBroker() {
   };
 }
 
-function harness(opts: { respond?: (call: Call) => { status: number; body: unknown } | Promise<never>; config?: unknown; broker?: ReturnType<typeof fakeBroker> } = {}) {
+function harness(opts: {
+  respond?: (call: Call) => { status: number; body: unknown } | Promise<never>;
+  config?: unknown;
+  broker?: ReturnType<typeof fakeBroker>;
+  apiId?: string;
+  apiVersion?: string;
+  now?: () => number;
+} = {}) {
   const calls: Call[] = [];
   const respond = opts.respond ?? (opts.broker ?? fakeBroker());
   const fetchImpl = async (url: string, init: any) => {
@@ -50,27 +61,53 @@ function harness(opts: { respond?: (call: Call) => { status: number; body: unkno
     const out = await respond(call);
     return { status: out.status, json: async () => out.body };
   };
-  const instance = createPlugin({ fetchImpl: fetchImpl as any, env: {} });
+  const instance = createPlugin({ fetchImpl: fetchImpl as any, env: {}, ...(opts.now ? { now: opts.now } : {}) });
   let hook: Handler | undefined;
+  let llmInputHook: Handler | undefined;
   let factory: ((ctx: any) => any) | undefined;
   let toolOptions: any;
-  const registerOn = (target: { hook?: Handler; factory?: (ctx: any) => any; options?: any }) =>
+  const registerOn = (
+    target: { hook?: Handler; llmInputHook?: Handler; factory?: (ctx: any) => any; options?: any },
+    override?: { apiId?: string; apiVersion?: string },
+  ) =>
     instance.register({
+      ...(override && "apiId" in override ? { id: override.apiId } : "apiId" in opts ? { id: opts.apiId } : {}),
+      ...(override && "apiVersion" in override
+        ? { version: override.apiVersion }
+        : "apiVersion" in opts
+          ? { version: opts.apiVersion }
+          : {}),
       pluginConfig: "config" in opts ? opts.config : CONFIG,
       registerTool(f: any, o: any) {
         target.factory = f;
         target.options = o;
       },
-      on(_name: string, handler: Handler) {
-        target.hook = handler;
+      on(name: string, handler: Handler) {
+        if (name === "llm_input") {
+          target.llmInputHook = handler;
+        } else {
+          target.hook = handler;
+        }
       },
     } as any);
-  const first: { hook?: Handler; factory?: (ctx: any) => any; options?: any } = {};
+  const first: { hook?: Handler; llmInputHook?: Handler; factory?: (ctx: any) => any; options?: any } = {};
   registerOn(first);
   hook = first.hook;
+  llmInputHook = first.llmInputHook;
   factory = first.factory;
   toolOptions = first.options;
-  return { calls, hook: hook!, factory: factory!, toolOptions, registerAgain: () => { const t: any = {}; registerOn(t); return t as { hook: Handler; factory: (ctx: any) => any }; } };
+  return {
+    calls,
+    hook: hook!,
+    llmInputHook: llmInputHook!,
+    factory: factory!,
+    toolOptions,
+    registerAgain: (override?: { apiId?: string; apiVersion?: string }) => {
+      const t: any = {};
+      registerOn(t, override);
+      return t as { hook: Handler; llmInputHook: Handler; factory: (ctx: any) => any };
+    },
+  };
 }
 
 const HOOK_CTX = { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openresponses-user:s1", runId: "run-1" };
@@ -381,4 +418,128 @@ test("an empty validated plugin config object (what the gateway hands register) 
   let badHook: Handler | undefined;
   createPlugin({ env, fetchImpl }).register({ pluginConfig: { brokerUrl: "nope" }, registerTool() {}, on(_n: string, h: Handler) { badHook = h; } } as any);
   assert.equal((await badHook!({ toolName: TOOL_RECALL, params: {}, toolCallId: "t" }, HOOK_CTX)).block, true);
+});
+
+test("llm_input and tool factory carry verified plugin_id, loaded api.version and runner-normalized schemas on snapshot calls only", async () => {
+  let clock = 1_700_000_000_000;
+  const { calls, hook, llmInputHook, factory } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.2.3",
+    now: () => clock,
+  });
+  const factoryTools = factory({
+    agentId: HOOK_CTX.agentId,
+    sessionKey: HOOK_CTX.sessionKey,
+    activeModel: { provider: "google", modelId: "gemini-2.5-pro", modelRef: "google/gemini-2.5-pro" },
+  });
+  // Simulate runner schema transformation (e.g. Gemini stripping additionalProperties/maxLength/minLength)
+  // plus foreign core/MCP tools in event.tools that MUST NOT be attested by this plugin.
+  const geminiRecallSchema = {
+    type: "object",
+    required: ["query"],
+    properties: {
+      query: { type: "string", description: "What to look up in memory." },
+      bank: { type: "string", enum: ["own", "facts"] },
+    },
+  };
+  await llmInputHook(
+    {
+      runId: HOOK_CTX.runId,
+      sessionId: "sess-1",
+      provider: "google",
+      model: "gemini-2.5-pro",
+      tools: [
+        { name: "read", description: "core read", parameters: { type: "object", properties: { path: { type: "string" } } } },
+        { name: "mcp__vendor__search", description: "mcp tool", parameters: { type: "object", properties: {} } },
+        { name: TOOL_RECALL, description: "Recall memory", parameters: geminiRecallSchema },
+        { name: TOOL_CAPABILITY_SNAPSHOT, description: "Snapshot", parameters: TOOL_SPECS[2]!.parameters },
+      ],
+    },
+    HOOK_CTX,
+  );
+  assert.equal(await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-snap-1" }, HOOK_CTX), undefined);
+  const snapTool = factoryTools.find((t: any) => t.name === TOOL_CAPABILITY_SNAPSHOT);
+  await snapTool.execute("tc-snap-1", {});
+
+  const authBody = calls[0]!.body;
+  assert.equal(authBody.plugin_runtime.plugin_id, PLUGIN_ID);
+  assert.equal(authBody.plugin_runtime.plugin_version, "1.2.3");
+  assert.equal(authBody.plugin_runtime.provenance, "llm_input_observed");
+  assert.equal(authBody.plugin_runtime.agent_id, HOOK_CTX.agentId);
+  assert.equal(authBody.plugin_runtime.session_key, HOOK_CTX.sessionKey);
+  assert.equal(authBody.plugin_runtime.run_id, HOOK_CTX.runId);
+  assert.equal(authBody.plugin_runtime.observed_at_ms, clock);
+  assert.deepEqual(
+    authBody.plugin_runtime.tools.map((t: any) => t.name),
+    [TOOL_RECALL, TOOL_CAPABILITY_SNAPSHOT],
+  );
+  // Core and MCP entries must never be emitted by the plugin.
+  assert.ok(!authBody.plugin_runtime.tools.some((t: any) => t.name === "read" || t.name.startsWith("mcp__")));
+  const observedRecall = authBody.plugin_runtime.tools.find((t: any) => t.name === TOOL_RECALL);
+  assert.deepEqual(observedRecall.parameters, geminiRecallSchema);
+  assert.equal(observedRecall.schema_digest, computeSchemaDigest(geminiRecallSchema));
+  assert.equal(observedRecall.schema_transformed, true);
+  const observedSnap = authBody.plugin_runtime.tools.find((t: any) => t.name === TOOL_CAPABILITY_SNAPSHOT);
+  assert.equal(observedSnap.schema_transformed, false);
+
+  const callBody = calls[1]!.body;
+  assert.equal(callBody.plugin_runtime.plugin_id, PLUGIN_ID);
+  assert.equal(callBody.plugin_runtime.plugin_version, "1.2.3");
+  assert.equal(callBody.plugin_runtime.provenance, "tool_factory_registered");
+  assert.deepEqual(callBody.plugin_runtime.active_model, {
+    provider: "google",
+    model_id: "gemini-2.5-pro",
+    model_ref: "google/gemini-2.5-pro",
+  });
+  assert.deepEqual(
+    callBody.plugin_runtime.tools.map((t: any) => t.name),
+    [...PANTHEON_TOOLS],
+  );
+
+  // Non-snapshot calls never carry plugin_runtime.
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-rec-1" }, HOOK_CTX), undefined);
+  const recallTool = factoryTools.find((t: any) => t.name === TOOL_RECALL);
+  await recallTool.execute("tc-rec-1", { query: "q" });
+  assert.equal(calls[2]!.body.plugin_runtime, undefined);
+  assert.equal(calls[3]!.body.plugin_runtime, undefined);
+});
+
+test("omitted api.version/api.id, stale llm_input observations, and different runs never fabricate metadata", async () => {
+  let clock = 1_700_000_000_000;
+  const { calls, hook, llmInputHook, factory } = harness({ now: () => clock });
+  await llmInputHook(
+    {
+      runId: HOOK_CTX.runId,
+      tools: TOOL_SPECS.map((s) => ({ name: s.name, description: s.description, parameters: s.parameters })),
+    },
+    HOOK_CTX,
+  );
+  // Missing api.id and api.version must NOT be defaulted from constants.
+  assert.equal(await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-no-ver" }, HOOK_CTX), undefined);
+  const snapTool = factory({ agentId: HOOK_CTX.agentId, sessionKey: HOOK_CTX.sessionKey })
+    .find((t: any) => t.name === TOOL_CAPABILITY_SNAPSHOT);
+  await snapTool.execute("tc-no-ver", {});
+  assert.equal(calls[0]!.body.plugin_runtime.plugin_id, undefined);
+  assert.equal(calls[0]!.body.plugin_runtime.plugin_version, undefined);
+  assert.equal(calls[1]!.body.plugin_runtime.plugin_id, undefined);
+  assert.equal(calls[1]!.body.plugin_runtime.plugin_version, undefined);
+
+  // Another run_id on the same session does not reuse the first run's llm_input observation.
+  assert.equal(
+    await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-other-run" }, { ...HOOK_CTX, runId: "run-2" }),
+    undefined,
+  );
+  assert.equal(calls[2]!.body.plugin_runtime, undefined);
+
+  // Stale llm_input observation past TTL is dropped.
+  clock += PLUGIN_RUNTIME_TTL_MS + 1;
+  assert.equal(await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-stale" }, HOOK_CTX), undefined);
+  assert.equal(calls[3]!.body.plugin_runtime, undefined);
+
+  // canonicalJson is deterministic regardless of key insertion order.
+  assert.equal(
+    computeSchemaDigest({ b: 2, a: { y: true, x: [1, { d: 4, c: 3 }] } }),
+    computeSchemaDigest({ a: { x: [1, { c: 3, d: 4 }], y: true }, b: 2 }),
+  );
+  assert.equal(canonicalJson({ b: 2, a: 1 }), '{"a":1,"b":2}');
 });
