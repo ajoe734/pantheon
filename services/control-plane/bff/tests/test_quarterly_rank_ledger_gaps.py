@@ -174,6 +174,23 @@ def test_multi_runtime_absent_series_incompatible_or_missing_fails_closed(monkey
         assert item["rank"] is None
 
 
+def test_multi_runtime_missing_or_invalid_period_start_fails_closed(monkeypatch, tmp_path):
+    for bad in (None, "not-a-date"):
+        parts = [_gap_only(100.0), _gap_only(900.0)]
+        for part in parts:
+            part["initial_cash"] = 1000.0
+            part["pnl_period_start_at"] = bad
+        single = _gap_only(200.0)
+        single["initial_cash"] = 1000.0
+        with _client(monkeypatch, tmp_path, [("multi", parts), ("single", single)]) as client:
+            q = _quarterly(client)
+            items = {i["persona_id"]: i for i in q["items"]}
+            league = _league_ranks(client)
+        assert items["multi"]["rank"] is None
+        assert items["single"]["rank"] == 1
+        assert league["single"] == 1 and league.get("multi") != 1
+
+
 def _lineage_samples(runtime_id: str):
     def sample(at, pnl, binding):
         s = _quarter_test_observation(runtime_id, {"pnl": pnl, "initial_cash": 100000.0,

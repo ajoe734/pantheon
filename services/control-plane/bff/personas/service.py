@@ -10087,7 +10087,11 @@ def _pm12_aggregate_runtime_ledger_perf(
             (_audit_datetime(p["as_of"]), _audit_datetime(p["period_start_at"]), p["currency"])
             for p in perfs
         }) == 1
-        and bool(perfs[0]["currency"] and _audit_datetime(perfs[0]["as_of"]))
+        and bool(
+            perfs[0]["currency"]
+            and _audit_datetime(perfs[0]["as_of"])
+            and _audit_datetime(perfs[0]["period_start_at"])
+        )
     )
     if not compatible:
         out.update(
