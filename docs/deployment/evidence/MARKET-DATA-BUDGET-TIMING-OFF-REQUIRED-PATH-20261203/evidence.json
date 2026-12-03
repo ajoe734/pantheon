@@ -2,7 +2,7 @@
   "task_id": "MARKET-DATA-BUDGET-TIMING-OFF-REQUIRED-PATH-20261203",
   "owner": "Codex2",
   "reviewer": "Claude",
-  "base_dev_commit": "d012459b8f2b0b0d46b680382360f60269603fe4",
+  "base_dev_commit": "ab2f662952695f51762d3cbfad24bad3cfda2c9c",
   "problem_class": "RC1 / Same class, writer-transaction timing on the required path (market-data owner cb4f6795)",
   "delivery": {
     "state": "source prepared for independent review; not merged, deployed or accepted",
@@ -267,5 +267,11 @@
         "exit_code": 0
       }
     ]
+  },
+  "admission_refresh": {
+    "base_dev_commit": "ab2f662952695f51762d3cbfad24bad3cfda2c9c",
+    "reason": "First re-handoff rejected because dev advanced during validation (behind_by=8).",
+    "changes": "Incoming BFF quarterly rank implementation and its evidence/tests merged without conflict; no changes to budget checker, tests, workflow, register or measurement input stores.",
+    "validation": "Reuse collected terminal exit-0 focused results above; git diff --check rerun after integration. No new change justifies repeating full-volume tests."
   }
 }
