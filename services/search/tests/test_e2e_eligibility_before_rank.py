@@ -1062,7 +1062,226 @@ def test_pg_incremental_pipeline_refreshes_bundle_correction_and_probe_verdicts(
         assert rc == 0
         assert report_ok["status"] == "ok_readonly_verified"
         assert report_ok["verification_basis"] == "owner_exact_ordinary_citation"
+
+        # (e) Real PG non-ordinary desk lookup receipt after --since -> MUST NOT credit as ok_readonly_verified
+        from datetime import datetime, timedelta, timezone
+
+        pid = "ordinary-2330"
+        t_before_desk = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        hit = RetrievalHitItem(
+            id="collector-only-2330", record_kind="knowledge_object", title="2330 collector paper",
+            search_text="2330 collector paper study", content_ref="note://collector-only-2330",
+            citation_label="cite:collector-only-2330", evidence_bundle_id="collector-only-b",
+            evidence_item_id="evi-collector-only-2330", score=1.0, component_scores={"rrf": 1.0},
+            ranker_version="postgres-hybrid-v1", matched_terms=["2330"], metadata={}, updated_at="",
+        )
+        p_ctx = SearchAccessContext(
+            persona_id=pid, workspace_id=unent_tenant, tenant_id=unent_tenant,
+            access_scopes=("research",), license_scopes=("internal", "open", "collector_public_web"),
+            entitlements=("paper-research",),
+        )
+        backend.record_query(
+            context=p_ctx, request_id="desk-library-only", query="Desk library inventory",
+            retrieval_mode="hybrid", hits=[hit], latency_ms=2.0,
+            caller_decision_type="manual_desk_research", source_event_id="desk-library-receipt",
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(["--tenant-id", unent_tenant, "--persona-id", pid, "--dsn", dsn, "--since", t_before_desk])
+        report_desk = json.loads(buf.getvalue())
+        assert rc == 0
+        assert report_desk["status"] == "no_post_release_positive_evidence"
+        assert report_desk["no_post_release_reason"] == "only_non_ordinary_or_unbound_post_release_receipts"
+        assert report_desk["postgres_readonly"]["post_release_ordinary_positive_receipts"] == 0
+        assert report_desk["postgres_readonly"]["recent_query_receipts"][0]["caller_decision_type"] == "manual_desk_research"
+        assert report_desk["postgres_readonly"]["recent_query_receipts"][0]["ordinary_case_file_bound"] is False
+
+        # (f) Real PG ordinary CaseFile receipt with --since OMITTED -> unbound, NOT post-release!
+        t_cutoff = datetime.now(timezone.utc).isoformat()
+        backend.record_query(
+            context=p_ctx, request_id="case-file-normal-original-momentum", query="2330 momentum",
+            retrieval_mode="hybrid", hits=[hit], latency_ms=2.0,
+            caller_decision_type="consult", source_event_id="ordinary-original-2330",
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(["--tenant-id", unent_tenant, "--persona-id", pid, "--dsn", dsn])
+        report_no_since = json.loads(buf.getvalue())
+        assert rc == 0
+        assert report_no_since["status"] == "no_post_release_positive_evidence"
+        assert report_no_since["no_post_release_reason"] == "release_boundary_since_not_supplied"
+        assert report_no_since["postgres_readonly"]["post_release_ordinary_positive_receipts"] == 0
+        assert all(not r["in_post_release_window"] for r in report_no_since["postgres_readonly"]["recent_query_receipts"])
+
+        # (g) Real PG ordinary CaseFile receipt with valid --since -> ok_readonly_verified + zero writes
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(["--tenant-id", unent_tenant, "--persona-id", pid, "--dsn", dsn, "--since", t_cutoff])
+        report_ord_ok = json.loads(buf.getvalue())
+        assert rc == 0
+        assert report_ord_ok["status"] == "ok_readonly_verified"
+        assert report_ord_ok["verification_basis"] == "post_release_ordinary_receipts"
+        assert report_ord_ok["postgres_readonly"]["post_release_ordinary_positive_receipts"] == 1
+        assert report_ord_ok["postgres_readonly"]["recent_query_receipts_checked"] == 2
     finally:
         probe.search_owner_from_env = orig_owner
         probe._search_caller_grants = orig_grants
+        probe.resolve_search_citation = orig_resolve
+
+
+def test_read_hosted_search_eligibility_receipt_binding_and_release_boundary():
+    """DEC03_8395_GENUINE_RECEIPT_WRONG_WORKFLOW unit regression:
+    1. Non-ordinary receipts (manual_desk_research, non-case-file request_id, missing source_event_id,
+       missing/mismatched persona_id, non-hybrid mode, mismatched workspace_id) stay informative
+       without crediting post_release_ordinary_positive_receipts.
+    2. Omitting --since never labels any receipt (desk or ordinary) as post-release.
+    3. Authentic post-cutoff ordinary CaseFile receipts (DECISION_TYPES, case-file-<session>,
+       valid source_event_id, hybrid, matching persona & workspace) credit ok_readonly_verified,
+       and optional --decision-type/--source-event-id/--session-id filters narrow binding strictly.
+    4. Owner-exact route remains intact with or without --since and does not falsely claim
+       post-release receipts when none are bound.
+    """
+    import importlib.util
+    import io
+    from contextlib import redirect_stdout
+    from datetime import datetime, timezone
+    from services.knowledge.case_file import OwnerEndpoint
+
+    probe_path = (
+        Path(__file__).resolve().parents[3]
+        / "docs/deployment/evidence/SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203/read_hosted_search_eligibility.py"
+    )
+    spec = importlib.util.spec_from_file_location("read_hosted_search_eligibility_unit", probe_path)
+    assert spec is not None and spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+
+    tenant = "isolated-case-2330"
+    pid = "ordinary-2330"
+    returned_status = {"paper-2330": {"is_test_origin": False, "matches_reader_index_policy": True}}
+    cutoff = datetime(2026, 12, 3, 22, 0, 0, tzinfo=timezone.utc)
+    after = datetime(2026, 12, 3, 22, 5, 0, tzinfo=timezone.utc)
+    before = datetime(2026, 12, 3, 21, 55, 0, tzinfo=timezone.utc)
+
+    desk_row = {
+        "request_id": "desk-library-only", "persona_id": pid, "workspace_id": tenant,
+        "retrieval_mode": "hybrid", "caller_decision_type": "manual_desk_research",
+        "source_event_id": "desk-library-receipt", "attribution_missing_reason": None,
+        "returned_ids": ["paper-2330"], "origin": "live_request", "recorded_at": after,
+    }
+    ordinary_row = {
+        "request_id": "case-file-normal-original-momentum", "persona_id": pid, "workspace_id": tenant,
+        "retrieval_mode": "hybrid", "caller_decision_type": "consult",
+        "source_event_id": "ordinary-original-2330", "attribution_missing_reason": None,
+        "returned_ids": ["paper-2330"], "origin": "live_request", "recorded_at": after,
+    }
+
+    # Non-ordinary desk lookup after cutoff is NOT credited, stays informative
+    s_desk = probe._classify_query_receipts([desk_row], returned_status, tenant_id=tenant, persona_id=pid, since_dt=cutoff)
+    assert s_desk["post_release_ordinary_positive_receipts"] == 0
+    assert s_desk["post_release_non_ordinary_receipts_checked"] == 1
+    assert s_desk["recent_query_receipts"][0]["in_post_release_window"] is True
+    assert s_desk["recent_query_receipts"][0]["ordinary_case_file_bound"] is False
+    assert set(s_desk["recent_query_receipts"][0]["ordinary_binding_issues"]) == {
+        "non_ordinary_decision_type", "non_case_file_request_id",
+    }
+
+    # Unbound / malformed ordinary variants are all rejected with explicit reasons
+    for bad_patch, expected_issue in [
+        ({"request_id": "ad-hoc-123"}, "non_case_file_request_id"),
+        ({"request_id": "case-file-"}, "non_case_file_request_id"),
+        ({"source_event_id": None}, "missing_source_event_attribution"),
+        ({"attribution_missing_reason": "missing:source_event_id"}, "missing_source_event_attribution"),
+        ({"retrieval_mode": "keyword"}, "non_ordinary_retrieval_mode"),
+        ({"persona_id": None}, "missing_persona_id"),
+        ({"persona_id": "other-persona"}, "persona_mismatch"),
+        ({"workspace_id": "other-tenant"}, "workspace_mismatch"),
+    ]:
+        bad_row = {**ordinary_row, **bad_patch}
+        res = probe._classify_query_receipts([bad_row], returned_status, tenant_id=tenant, persona_id=pid, since_dt=cutoff)
+        assert res["post_release_ordinary_positive_receipts"] == 0, bad_patch
+        assert expected_issue in res["recent_query_receipts"][0]["ordinary_binding_issues"], bad_patch
+
+    # Omitting --since never labels even an ordinary CaseFile receipt as post-release
+    s_no_since = probe._classify_query_receipts([ordinary_row], returned_status, tenant_id=tenant, persona_id=pid, since_dt=None)
+    assert s_no_since["release_boundary_supplied"] is False
+    assert s_no_since["post_release_receipts_checked"] == 0
+    assert s_no_since["post_release_ordinary_positive_receipts"] == 0
+    assert s_no_since["unbound_release_boundary_receipts_checked"] == 1
+    assert s_no_since["recent_query_receipts"][0]["in_post_release_window"] is False
+    assert s_no_since["recent_query_receipts"][0]["ordinary_case_file_bound"] is True
+
+    # Pre-cutoff ordinary receipt stays historical
+    s_pre = probe._classify_query_receipts(
+        [{**ordinary_row, "recorded_at": before}], returned_status, tenant_id=tenant, persona_id=pid, since_dt=cutoff,
+    )
+    assert s_pre["historical_receipts_checked"] == 1
+    assert s_pre["post_release_ordinary_positive_receipts"] == 0
+
+    # Authentic post-cutoff ordinary CaseFile receipt credits ok_readonly_verified via main()
+    secret = "probe-unit-secret-32-bytes-minimum-key"
+    ent_tok = encode_jwt_hs256(
+        {
+            "sub": "isolated-research", "roles": ["researcher"], "tenant_id": tenant,
+            "license_scopes": ["internal", "open", "collector_public_web"],
+            "entitlements": ["paper-research"], "exp": int(time.time()) + 300,
+        },
+        secret=secret,
+    )
+    cohorts = [{"source_type": "paper", "license_scope": "collector_public_web", "active_rows": 1,
+                "excluded_test_origin_rows": 0, "index_candidate_non_test_rows": 1,
+                "blocked_by_license_rows": 0, "blocked_by_entitlement_rows": 0, "blocked_by_other_acl_rows": 0}]
+
+    orig_owner, orig_pg, orig_resolve = probe.search_owner_from_env, probe._inspect_postgres_readonly, probe.resolve_search_citation
+    try:
+        probe.search_owner_from_env = lambda *a, **kw: OwnerEndpoint("http://search.invalid", ent_tok)
+        probe.resolve_search_citation = lambda *a, **kw: {
+            "eligible": True, "knowledge_object_id": "paper-2330", "evidence_bundle_id": "b-2330", "source_type": "paper",
+        }
+
+        def _run_with_rows(rows_list, extra_args):
+            probe._inspect_postgres_readonly = lambda *a, **kw: {
+                "cohorts": cohorts,
+                **probe._classify_query_receipts(
+                    rows_list, returned_status, tenant_id=kw["tenant_id"], persona_id=kw["persona_id"],
+                    since_dt=kw["since_dt"], decision_type=kw["decision_type"],
+                    source_event_id=kw["source_event_id"], expected_request_id=kw["expected_request_id"],
+                ),
+            }
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = probe.main(["--tenant-id", tenant, "--persona-id", pid, "--reader", "persona_ordinary", "--dsn", "postgresql://mock", *extra_args])
+            return rc, json.loads(buf.getvalue())
+
+        rc, r_desk = _run_with_rows([desk_row], ["--since", cutoff.isoformat()])
+        assert rc == 0 and r_desk["status"] == "no_post_release_positive_evidence"
+        assert r_desk["no_post_release_reason"] == "only_non_ordinary_or_unbound_post_release_receipts"
+
+        rc, r_omitted = _run_with_rows([ordinary_row], [])
+        assert rc == 0 and r_omitted["status"] == "no_post_release_positive_evidence"
+        assert r_omitted["no_post_release_reason"] == "release_boundary_since_not_supplied"
+
+        rc, r_ok = _run_with_rows([ordinary_row, desk_row], ["--since", cutoff.isoformat()])
+        assert rc == 0 and r_ok["status"] == "ok_readonly_verified"
+        assert r_ok["verification_basis"] == "post_release_ordinary_receipts"
+        assert r_ok["postgres_readonly"]["post_release_ordinary_positive_receipts"] == 1
+
+        # Optional CLI filters narrow binding strictly
+        rc, r_mismatch = _run_with_rows([ordinary_row], ["--since", cutoff.isoformat(), "--source-event-id", "other-evt"])
+        assert rc == 0 and r_mismatch["status"] == "no_post_release_positive_evidence"
+
+        rc, r_exact_filter = _run_with_rows(
+            [ordinary_row],
+            ["--since", cutoff.isoformat(), "--decision-type", "consult",
+             "--source-event-id", "ordinary-original-2330", "--session-id", "normal-original-momentum"],
+        )
+        assert rc == 0 and r_exact_filter["status"] == "ok_readonly_verified"
+
+        # Owner-exact route preserved without --since and does not falsely claim post-release receipts
+        rc, r_owner_exact = _run_with_rows([desk_row], ["--ordinary-source-id", "paper-2330", "--ordinary-bundle-id", "b-2330"])
+        assert rc == 0 and r_owner_exact["status"] == "ok_readonly_verified"
+        assert r_owner_exact["verification_basis"] == "owner_exact_ordinary_citation"
+    finally:
+        probe.search_owner_from_env = orig_owner
+        probe._inspect_postgres_readonly = orig_pg
         probe.resolve_search_citation = orig_resolve
