@@ -13,6 +13,17 @@ import urllib.request
 from typing import Any, Mapping
 
 DEFAULT_SINCE = "2026-11-26"  # the first trade date collected after the fix is deployed (override: ACCEPTANCE_DAILY_BARS_FIX_DATE)
+SOURCE_INGEST_URL_ENV_KEYS = ("ACCEPTANCE_SOURCE_INGEST_URL", "SOURCE_INGEST_API_URL")
+
+
+def resolve_base_url(env: Mapping[str, str] | None = None) -> str:
+    """Resolve the source-ingest base URL: explicit acceptance override first, else container env."""
+    source = os.environ if env is None else env
+    for key in SOURCE_INGEST_URL_ENV_KEYS:
+        value = source.get(key, "").strip()
+        if value:
+            return value
+    return ""
 
 
 def evaluate(volume: Mapping[str, Any], since: str) -> tuple[bool, str]:
@@ -38,7 +49,7 @@ def fetch(base_url: str, token: str | None = None) -> Mapping[str, Any]:
 
 
 def main() -> int:
-    base = os.environ.get("ACCEPTANCE_SOURCE_INGEST_URL", "").strip()
+    base = resolve_base_url()
     if not base:
         print("skipped: ACCEPTANCE_SOURCE_INGEST_URL is not set")
         return 77

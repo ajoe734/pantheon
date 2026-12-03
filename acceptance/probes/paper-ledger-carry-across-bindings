@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # acceptance-owner: PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202
+# acceptance-compose-service: paper-fleet-reconciler
 """Read-only ledger audit against a complete telemetry-owner history export.
 
 Run inside the hosted reconciler (or against read-only copies):
