@@ -24,15 +24,31 @@
   "ac2_release_case_readers_on_origin_dev": [
     {
       "path": ".github/workflows/nonprod-deploy.yml",
-      "use": "creates the case key dev-paper-release-<run>-<attempt> and runs the four retire steps; all gated on PAPER_BOOTSTRAP_REQUESTED"
+      "use": "creates the case key dev-paper-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}, runs the four retire steps (all gated on PAPER_BOOTSTRAP_REQUESTED), and runs the natural-mode lifecycle probe step (lines 2115-2117, 2142-2153) passing its own run-scoped case key; that step requires manual workflow_dispatch with inputs.run_loop_prod_tel_002_probe and TARGET_COMPONENT == 'root', which implies PAPER_BOOTSTRAP_REQUESTED == 'true' (line 211), admits only strict dev/root (line 311), and runs paper_bootstrap first (lines 1935-1937)"
     },
     {
       "path": "scripts/run_dev_paper_baseline_with_diagnostics.sh",
-      "use": "creates the baseline case in a bootstrapped Root only"
+      "use": "creates the run-scoped baseline case (lines 190-196) in a bootstrapped Root only; its hosted_lifecycle_probe invocation at line 201 passes --print-high-watermark only (pre-bootstrap high-water mark, does not read any release case)"
     },
     {
       "path": "scripts/retire_dev_paper_release_cases.py",
       "use": "the retire script used here"
+    },
+    {
+      "path": "scripts/run_loop_prod_tel_002_hosted_probe.sh",
+      "use": "natural-mode case-key consumer wrapper: line 73 requires --case-key when --mode natural and lines 145-153 pass it through to services.trade_journey.hosted_lifecycle_probe; its repository workflow caller is .github/workflows/nonprod-deploy.yml lines 2115-2117 and 2142-2153, passing that bootstrapped strict dev/root run's own dev-paper-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} key (lines 211, 311, 1935-1937)"
+    },
+    {
+      "path": "services/trade_journey/hosted_lifecycle_probe.py",
+      "use": "natural-mode case-key consumer: get_case() (lines 857-866) reads one explicitly requested idempotency_key from persona_provisioning via _readonly_conn, and _resolve_case() (lines 1068-1081, called at line 1237 in natural mode; CLI guard lines 1476-1477) requires an explicit case_key with no fallback to a prior Root's served release case; baseline diagnostics at scripts/run_dev_paper_baseline_with_diagnostics.sh line 201 reads only --print-high-watermark"
+    },
+    {
+      "path": "acceptance/probes/mgmt-strategy-meeting-research-readable",
+      "use": "exclusion probe: _strategy_failures() (lines 48-76) reads the ordinary strategy list and fails (stub_or_probe_strategies_listed) if any strategy named 'Pantheon Dev Paper Release*' is visible (lines 64-67); expects exclusion"
+    },
+    {
+      "path": "acceptance/probes/paper-risk-policy-binding",
+      "use": "exclusion probe: run() (lines 369-399) audits explicitly expected trading personas and rejects non-paper_owner, non-paper, is_probe, or 'Pantheon Dev Paper Release'/'probe-'/'test-' name prefixes before selecting a binding (lines 393-399); acceptance/probes/paper-risk-journey (lines 20-23, 96, 136) loads and invokes this evaluator (and rejects persona_is_probe rows), while acceptance/probes/persona-risk-profile-change (lines 16-20, 23-40, 110-114) loads its transport/helpers and requires explicit ACCEPTANCE_EXPECTED_PERSONA_IDS for isolated paper personas rather than targeting any release case"
     },
     {
       "path": "services/control-plane/bff/command_adapters/persona_adapter.py",
@@ -59,7 +75,16 @@
       "use": "recorded offline fixtures that mention the persona; not live readers"
     }
   ],
-  "ac2_conclusion": "No live reader needs the served release case between bootstrapped Roots; readers either create or retire cases in a bootstrapped Root or only exclude them. Earlier note (2026-12-01): deploy_nonprod_vm.sh derives SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS from active paper bindings and rb-23c9d71a is the only binding on 2330.TW, so the next deploy drops 2330.TW; the market-data owner cb4f6795 had no objection (2330 stays collected as 2330.TWSE).",
+  "ac2_readonly_audit": {
+    "audit_id": "DEC03_8299_AC2_READERS_READONLY_AUDIT",
+    "addresses_review_id": 6166519441,
+    "addresses_reopened_head": "6fe78c2c882d99453bb4aebb33bca4b6bf9b1226",
+    "audited_origin_dev_commit": "856d541608539f5966f136acfe2d430b4925c7d6",
+    "compared_frozen_base_commit": "63b965432f07e359d1437bf3fa40596b61fab827",
+    "git_diff_empty_for_audited_readers_and_workflow": true,
+    "method": "Read-only Git inspection on origin/dev; no retirement or other hosted operation was rerun."
+  },
+  "ac2_conclusion": "Confined to the checked repository workflow callers and ordinary deploy scheduling on origin/dev, no live reader needs a prior Root's served release case between bootstrapped Roots: strategy/persona/risk probes and BFF/registry listings expect release cases to be excluded or rejected, while the lifecycle probes (scripts/run_loop_prod_tel_002_hosted_probe.sh and services/trade_journey/hosted_lifecycle_probe.py) consume one explicitly requested case key in natural mode with no fallback to a prior Root's case and are invoked in .github/workflows/nonprod-deploy.yml only inside a manually dispatched strict dev/root run with PAPER_BOOTSTRAP_REQUESTED=true using that run's own newly bootstrapped key (standalone natural-mode CLI invocation can still target an explicit case key if intentionally invoked). Earlier note (2026-12-01): deploy_nonprod_vm.sh derives SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS from active paper bindings and rb-23c9d71a is the only binding on 2330.TW, so the next deploy drops 2330.TW; the market-data owner cb4f6795 had no objection (2330 stays collected as 2330.TWSE).",
   "script": {
     "path": "scripts/retire_dev_paper_release_cases.py",
     "served_backend_commit": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
