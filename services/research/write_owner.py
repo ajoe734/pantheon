@@ -348,6 +348,7 @@ class ResearchWriteOwner:
         "submit": ({"open", "in_progress", "returned"}, "submitted"),
         "return": ({"submitted"}, "returned"),
         "accept": ({"submitted"}, "accepted"),
+        "retire_duplicate": ({"open"}, "superseded"),
     }
 
     @staticmethod
@@ -408,7 +409,7 @@ class ResearchWriteOwner:
             return {}
         keys = ("tenant_id", "meeting_action", "action_state", "revision", "evidence_refs",
                 "submitted_at", "reviewed_at", "reviewer_id", "required_actor", "input_request",
-                "human_input", "review_decision")
+                "human_input", "review_decision", "duplicate_disposition")
         out = {k: json.loads(json.dumps(ticket.get(k))) for k in keys}
         out.update(action_id=ticket["ticket_id"], assignee=ticket["owner"],
                    assignee_kind=ticket["meeting_action"]["assignee_kind"])
@@ -545,16 +546,26 @@ class ResearchWriteOwner:
 
     def _patch_meeting_ticket(self, ticket: Dict[str, Any], *, patch: Dict[str, Any],
                               actor_id: str, context: Any, conn: Any = None) -> Dict[str, Any]:
-        if "evidence_note" in patch and conn is None:
+        if patch.get("action") == "retire_duplicate":
+            ctx = self._action_auth(context, actor_id)
+            if not self._action_human_operator(ctx):
+                self._action_error("Only a human operator can retire historical duplicate work", 403)
+        if ("evidence_note" in patch or patch.get("action") == "retire_duplicate") and conn is None:
             # Serialize with all CAS writers on the original ticket. The note
             # owner and ticket owner share one commit: neither an invalid/stale
             # command nor a partial failure can leave an unattached note behind.
             with self._tickets_store.transaction() as write_conn:
-                row = write_conn.execute(f"SELECT payload FROM {self._tickets_store.table} "
-                    "WHERE record_id = %s FOR UPDATE", (ticket["ticket_id"],)).fetchone()
-                if not row:
+                # Lock both identities in stable order. The original is read-only
+                # but its revision/review must remain stable through this commit.
+                ids = [ticket["ticket_id"]]
+                if patch.get("action") == "retire_duplicate":
+                    ids.append(self._action_text(patch.get("original_ticket_id"), "original_ticket_id", 256))
+                rows = write_conn.execute(f"SELECT record_id, payload FROM {self._tickets_store.table} "
+                    "WHERE record_id = ANY(%s) ORDER BY record_id FOR UPDATE", (ids,)).fetchall()
+                locked = {r[0]: self._tickets_store._decode_payload(r[1]) for r in rows}
+                current = locked.get(ticket["ticket_id"])
+                if not current:
                     self._action_error("Research ticket not found", 404)
-                current = self._tickets_store._decode_payload(row[0])
                 result = self._patch_meeting_ticket(current, patch=patch, actor_id=actor_id,
                                                     context=context, conn=write_conn)
             return result
@@ -590,6 +601,7 @@ class ResearchWriteOwner:
         fields = {"action", "expected_revision", "idempotency_key"}
         fields |= {"request_input": {"reason", "human_actor_id"}, "provide_input": {"evidence_refs", "evidence_note", "reason"},
                    "recover_input_recipient": {"reason", "resolution", "missing_requirement"},
+                   "retire_duplicate": {"reason", "original_ticket_id", "expected_original_revision"},
                    "submit": {"evidence_refs", "evidence_note"}, "return": {"reason", "review_source"},
                    "accept": {"reason", "review_source"}}.get(action, set())
         if set(patch) - fields:
@@ -608,7 +620,7 @@ class ResearchWriteOwner:
         allowed, target = self._ACTION_STATES[action]
         if prev not in allowed:
             self._action_error(f"Cannot {action} from {prev}")
-        if action == "recover_input_recipient":
+        if action in {"recover_input_recipient", "retire_duplicate"}:
             authorized = self._action_human_operator(ctx)
         elif action in {"return", "accept"}:
             authorized = self._action_operator(ctx) or (ctx.actor_id == ticket["reviewer_id"] and
@@ -626,7 +638,48 @@ class ResearchWriteOwner:
             self._action_error("Actor cannot perform this ticket action", 403)
         updated = json.loads(json.dumps(ticket))
         now = _utc_now_rfc3339()
-        if action == "request_input":
+        if action == "retire_duplicate":
+            original_id = self._action_text(patch.get("original_ticket_id"), "original_ticket_id", 256)
+            row = conn.execute(f"SELECT payload FROM {self._tickets_store.table} WHERE record_id = %s",
+                               (original_id,)).fetchone()
+            original = self._tickets_store._decode_payload(row[0]) if row else None
+            if not original or not self._action_visible(original, ctx):
+                self._action_error("Original Research ticket not found", 404)
+            origin, prior = ticket["meeting_action"], original.get("meeting_action") or {}
+            review = original.get("review_decision") or {}
+            if (original_id == ticket["ticket_id"]
+                    or original.get("tenant_id") != ticket["tenant_id"]
+                    or original.get("owner") != ticket["owner"]
+                    or origin.get("assignee_kind") != "persona" or prior.get("assignee_kind") != "persona"
+                    or not origin.get("meeting_id") or origin.get("meeting_id") == prior.get("meeting_id")
+                    or any(not origin.get(k) or origin.get(k) != prior.get(k)
+                           for k in ("meeting_type", "subject_ref"))
+                    or origin.get("source_action_id") != original_id
+                    or original.get("action_state") != "returned"
+                    or review.get("decision") != "return" or review.get("review_source") != origin["meeting_id"]
+                    or not any(e.get("action") == "return" and e.get("revision") == original.get("revision")
+                               and e.get("review_decision") == review for e in original.get("lifecycle_history", []))):
+                self._action_error("Persisted identities do not prove a duplicate of the returned original")
+            if (type(patch.get("expected_original_revision")) is not int
+                    or patch["expected_original_revision"] != original.get("revision")):
+                self._action_error("Stale expected_original_revision")
+            if (ticket["revision"] != 0 or ticket["status"] != "open"
+                    or len(ticket["lifecycle_history"]) != 1
+                    or any(ticket.get(k) for k in ("submitted_at", "reviewed_at", "review_decision", "human_input",
+                                                   "input_request", "evidence_refs", "linked_artifacts", "linked_experiments"))):
+                self._action_error("Only untouched, unsubmitted historical duplicate work can be retired")
+            notes = conn.execute(f"SELECT 1 FROM {self._notes_store.table} "
+                "WHERE payload->'_meeting_binding'->>'tenant_id' = %s "
+                "AND payload->'_meeting_binding'->>'ticket_id' = %s LIMIT 1",
+                (ticket["tenant_id"], ticket["ticket_id"])).fetchone()
+            if notes:
+                self._action_error("Duplicate already has saved work")
+            updated["duplicate_disposition"] = {"original_ticket_id": original_id,
+                "original_revision": original["revision"], "original_meeting_id": prior["meeting_id"],
+                "duplicate_meeting_id": origin["meeting_id"], "reason": self._action_text(patch.get("reason"), "reason"),
+                "recorded_by": actor_id, "recorded_at": now}
+            updated.update(required_actor=None, closed_at=now)
+        elif action == "request_input":
             human = self._action_text(patch.get("human_actor_id"), "human_actor_id", 256)
             if (self._action_internal_recipient(ticket, human)
                     or (human != "operator" and not self._action_human_operator(ctx))):
@@ -704,7 +757,7 @@ class ResearchWriteOwner:
             updated["required_actor"] = None if action == "accept" else ticket["owner"]
         else:
             updated["required_actor"] = ticket["owner"]
-        updated.update(action_state=target, status="closed" if target == "accepted" else "in_progress",
+        updated.update(action_state=target, status="closed" if target in {"accepted", "superseded"} else "in_progress",
                        updated_at=now, revision=ticket["revision"] + 1)
         event = {"from_status": ticket["status"], "to_status": updated["status"],
                  "from_action_state": prev, "to_action_state": target, "action": action,
@@ -715,6 +768,8 @@ class ResearchWriteOwner:
         if action == "recover_input_recipient":
             event["recipient_recovery"] = {"from_actor": former, "to_actor": updated["required_actor"],
                                            "resolution": resolution, "reason": patch["reason"].strip()}
+        if action == "retire_duplicate":
+            event["duplicate_disposition"] = updated["duplicate_disposition"]
         updated["lifecycle_history"].append(event)
         if len(updated["lifecycle_history"]) > self._ACTION_HISTORY_MAX or len(json.dumps(updated).encode()) > self._ACTION_MAX_BYTES:
             self._action_error("Ticket history capacity reached; preserve obligation for owner intervention")
@@ -1296,6 +1351,14 @@ class ResearchWriteOwner:
     def _create_meeting_note(self, note: Dict[str, Any], context: Any, *,
                              ticket: Optional[Dict[str, Any]] = None, conn: Any = None) -> Dict[str, Any]:
         ctx = self._action_auth(context)
+        if conn is None and note.get("meeting_ticket_id"):
+            # Standalone saved work must serialize with terminal disposition,
+            # just as inline evidence already serializes with ticket updates.
+            with self._tickets_store.transaction() as write_conn:
+                row = write_conn.execute(f"SELECT payload FROM {self._tickets_store.table} "
+                    "WHERE record_id = %s FOR UPDATE", (note["meeting_ticket_id"],)).fetchone()
+                current = self._tickets_store._decode_payload(row[0]) if row else None
+                return self._create_meeting_note(note, context, ticket=current, conn=write_conn)
         if any(str(k).startswith("_meeting_") for k in note):
             self._action_error("Reserved evidence binding fields", 400)
         if note.get("tenant_id", ctx.tenant_id) != ctx.tenant_id or note.get("actor_id", ctx.actor_id) != ctx.actor_id:
@@ -1305,8 +1368,8 @@ class ResearchWriteOwner:
         ticket = ticket if ticket is not None else self._tickets_store.get(str(note["meeting_ticket_id"]))
         if not ticket or not ticket.get("meeting_action") or not self._action_visible(ticket, ctx):
             self._action_error("Research ticket not found", 404)
-        if ticket["action_state"] == "accepted":
-            self._action_error("Accepted assignment is immutable")
+        if ticket["action_state"] in {"accepted", "superseded"}:
+            self._action_error("Terminal assignment is immutable")
         if not (ctx.actor_id in {ticket["owner"], ticket["required_actor"]} or self._action_operator(ctx)
                 or (ticket["meeting_action"]["assignee_kind"] == "persona" and self._action_controller(ctx, "persona-pool-cycle"))):
             self._action_error("Actor cannot supply this assignment's evidence", 403)
