@@ -87,6 +87,11 @@
     {
       "command": "git diff --check",
       "exit_code": 0
+    },
+    {
+      "command": "timeout 180 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q acceptance/test_trading_pulse_operator.py",
+      "exit_code": 0,
+      "result": "91 passed on final probe code"
     }
   ],
   "regressions": [
@@ -124,5 +129,11 @@
       "owner": "Existing RC6 Trading Pulse/active paper evaluation data owners",
       "disposition": "Preserved as measured residual on same row; original assertions remain intact and next hosted verdict must resolve them."
     }
-  ]
+  ],
+  "source_check": {
+    "origin_dev_sha": "54e829e323fc662a79f5e9fab3ed66d98a81e946",
+    "git_merge_base_is_ancestor_origin_dev_HEAD": 0,
+    "behind_origin_dev": 0,
+    "scope": "Seven declared task files; clean task worktree; no state mirror or frontend source included."
+  }
 }
